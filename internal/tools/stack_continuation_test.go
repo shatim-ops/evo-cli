@@ -32,6 +32,7 @@ var stepShapes = []stepShape{
 	}},
 	{"cut off without an id", func(st *stack.Step) { st.Interrupted = true }},
 	{"unknown outcome", func(st *stack.Step) { st.WriteSent, st.UnknownOutcome = true, true }},
+	{"ambiguous outcome", func(st *stack.Step) { st.WriteSent, st.UnknownOutcome, st.AmbiguousOutcome = true, true, true }},
 	{"waiting", func(st *stack.Step) {
 		st.Status, st.ResourceID, st.OpID = "waiting", "00000000-0000-4000-8000-0000000000a3", "op-1"
 	}},

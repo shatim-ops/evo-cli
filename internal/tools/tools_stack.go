@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -118,13 +119,70 @@ func stepFinder(st *stack.Step) (f stepFind, ok bool) {
 	return f, f.name != ""
 }
 
+// ambiguousStepDetail is the localized message persisted on a step once
+// reconciliation has observed multiple live candidates with the target name.
+func ambiguousStepDetail() string {
+	return i18n.T(
+		"multiple live resources with this name were observed; automatic identification and deletion are disabled — inspect the cloud and reconcile manually",
+		"обнаружено несколько действующих ресурсов с этим именем; автоматическое определение и удаление отключены — проверьте облако и выполните сверку вручную",
+	)
+}
+
+// hasPendingNetworkIntent reports whether an open local intent record matches
+// network step st in job's project, so stack_destroy never marks a job
+// destroyed while a billable network create's outcome is still pending.
+func (s *Registry) hasPendingNetworkIntent(ctx context.Context, job *stack.Job, st *stack.Step) bool {
+	if !networkCreate(st.Tool) || s.newEngine == nil {
+		return false
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return false
+	}
+	project := projectscope.Canonical(job.ProjectID)
+	if project == "" {
+		if eng, err := s.engineOfProjectCall(ctx, st.Args); err == nil && eng != nil {
+			project = projectscope.Canonical(eng.Config.ProjectID)
+		}
+	}
+	name, target, err := s.resourceOf(ctx, st.Tool, st.Args)
+	if err != nil {
+		return true
+	}
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return true
+		}
+		for _, in := range records {
+			if in.Tool != st.Tool || !networkTargetsOverlap(st.Tool, name, target, in.Name, in.Target) {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Held && !in.InFlight() && !in.Ended {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // findStepID finds only a listed resource with a usable ID.
 func (s *Registry) findStepID(ctx context.Context, st *stack.Step) string {
 	if st.VMRequest != "" {
 		id, _ := s.findStepResource(ctx, st)
 		return id
 	}
-	id, _ := s.stackNamedResource(ctx, st, false)
+	if st.AmbiguousOutcome && st.ResourceID == "" {
+		return ""
+	}
+	id, err := s.stackNamedResource(ctx, st, false)
+	if isAmbiguousMatch(err) && st.ResourceID == "" {
+		st.AmbiguousOutcome = true
+		return ""
+	}
 	return id
 }
 
@@ -164,7 +222,7 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 				return "", fmt.Errorf(i18n.T("%s listed %q without an id", "%s вернул %q без id"), f.list, f.name)
 			}
 			if id != "" {
-				return "", errors.New(i18n.T("snat_list returned multiple gateways with this name and zone", "snat_list вернул несколько шлюзов с таким именем в этой зоне"))
+				return "", ambiguousMatchError{errors.New(i18n.T("snat_list returned multiple gateways with this name and zone", "snat_list вернул несколько шлюзов с таким именем в этой зоне"))}
 			}
 			id = cur
 		}
@@ -250,7 +308,14 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		if st.Tool == "snat_create" && st.ResourceID == "" {
 			return "", ""
 		}
-		id, _ := s.stackNamedResource(ctx, st, false)
+		if st.AmbiguousOutcome && st.ResourceID == "" {
+			return "", ""
+		}
+		id, err := s.stackNamedResource(ctx, st, false)
+		if isAmbiguousMatch(err) && st.ResourceID == "" {
+			st.AmbiguousOutcome = true
+			return "", ""
+		}
 		if st.ResourceID != "" && id != st.ResourceID {
 			return "", ""
 		}
@@ -269,6 +334,9 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 			return "", ""
 		}
 		return vm.ID, provisionStatus(vm.Status)
+	}
+	if st.AmbiguousOutcome && st.ResourceID == "" {
+		return "", ""
 	}
 	res, err := s.callTool(ctx, f.list, f.args)
 	if err != nil {
@@ -293,7 +361,13 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		if err != nil || t.Before(st.StartedAt.Add(-vmClockSkew)) {
 			continue
 		}
-		if vid == "" || matchID != "" {
+		if matchID != "" {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		if vid == "" {
 			return "", ""
 		}
 		matchID = vid
@@ -727,9 +801,9 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 				if !depsDone(st, job) {
 					continue
 				}
-				if st.UnknownOutcome {
-					// A previous write left the client with an unknown outcome
-					// (408, 5xx, dropped connection). Subsequent polls only
+				if st.UnknownOutcome || st.AmbiguousOutcome {
+					// A previous write left the client with an unknown or ambiguous
+					// outcome (408, 5xx, dropped connection). Subsequent polls only
 					// read/reconcile; never send a second POST automatically.
 					id, state := st.ResourceID, ""
 					if id == "" {
@@ -740,6 +814,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					}
 					if id != "" {
 						st.UnknownOutcome = false
+						st.AmbiguousOutcome = false
 						st.Interrupted = false
 						foundAgain(st)
 						if st.Tool == "provision" && state != "" {
@@ -757,6 +832,20 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					check := st.Tool
 					if f, ok := stepFinder(st); ok {
 						check = f.list
+					}
+					if st.AmbiguousOutcome {
+						st.UnknownOutcome = true
+						if stepMissing(job, st, ambiguousStepDetail(), check, clierrors.CodeAPIError) {
+							return
+						}
+						continue
+					}
+					if networkCreate(st.Tool) {
+						read := everySendIsAChange[st.Tool].read
+						st.Detail = i18n.Tf("An earlier request may still take effect. Check %s. If another send is needed, use %s directly and ask the person for fresh approval.",
+							"Предыдущий запрос ещё может вступить в силу. Проверьте %s. Если нужна повторная отправка, вызовите %s напрямую и запросите новое согласие человека.", read, st.Tool)
+						failStep(job, st, clierrors.ReasonInterrupted, st.Detail)
+						return
 					}
 					if stepMissing(job, st, i18n.T("creation not yet confirmed", "создание ещё не подтверждено"), check, clierrors.CodeNotFound) {
 						return
@@ -780,6 +869,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					}
 					st.Interrupted = false
 					if id != "" {
+						st.AmbiguousOutcome = false
 						if st.Tool == "provision" && state != "" {
 							s.adoptVM(ctx, job, st, id, state)
 							if job.Failed() {
@@ -790,6 +880,11 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						}
 						st.Detail = "adopted after an interrupted create"
 						progress = true
+						continue
+					}
+					if st.AmbiguousOutcome {
+						st.UnknownOutcome = true
+						st.Detail = ambiguousStepDetail()
 						continue
 					}
 				}
@@ -870,6 +965,11 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					return
 				}
 				if st.Tool == "snat_create" && stringArg(res, "existing_id") != "" {
+					if writes > 0 {
+						st.WriteSent = true
+						st.UnknownOutcome = true
+						st.Attempts++
+					}
 					failStep(job, st, clierrors.CodeUsage, i18n.T("A gateway already exists. Check snat_list before changing it.", "Шлюз уже существует. Проверьте snat_list перед изменением."))
 					return
 				}
@@ -978,6 +1078,9 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						continue
 					}
 					st.Attempts++
+					if tracker.ambiguous && st.ResourceID == "" {
+						st.AmbiguousOutcome = true
+					}
 					// Reconcile before holding: a create can fail the RESPONSE yet
 					// succeed server-side (e.g. 408 or 504 after the backend
 					// applied it). If the resource now exists uniquely by name,
@@ -985,6 +1088,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// double-provision).
 					if id, state := s.findStepResource(ctx, st); id != "" {
 						st.UnknownOutcome = false
+						st.AmbiguousOutcome = false
 						if st.Tool == "provision" {
 							s.adoptVM(ctx, job, st, id, state)
 							if job.Failed() {
@@ -997,19 +1101,14 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						continue
 					}
 					// The write may have been accepted while the list lags.
-					// Network create steps keep their own intent reservation
-					// across stack cranks (gate.go:178 + line 718); for all
-					// other steps record UnknownOutcome so later stack_status
-					// cranks only read/reconcile and never send a second POST.
+					// Record UnknownOutcome for both regular and network steps so
+					// later cranks only reconcile (never re-POST) and stack_destroy
+					// never prematurely marks the job destroyed.
 					st.WriteSent = true
-					if networkCreate(st.Tool) && tracker.usedGate {
-						if st.Attempts >= maxStepAttempts {
-							failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.Attempts))
-							return
-						}
-						continue
-					}
 					st.UnknownOutcome = true
+					if st.AmbiguousOutcome {
+						st.Detail = ambiguousStepDetail()
+					}
 					if _, findable := stepFinder(st); !findable && st.Tool != "provision" {
 						failStep(job, st, reason, fmt.Sprintf("%s: %s (create request was sent with unknown outcome; check the cloud before retrying)", st.Key, err.Error()))
 						return
@@ -1193,17 +1292,24 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	if unknown := unknownFields(raw, reflect.TypeOf(stack.Manifest{}), "manifest"); len(unknown) > 0 {
 		return unknownManifestFields(unknown), true
 	}
+	// Reject conflicting case-variants of the same logical field (e.g. "kafka"
+	// and "Kafka") before decoding and normalize keys to their canonical JSON
+	// names so presence checks, decoding and value validation share one input.
+	canon, err := canonicalizeManifest(raw, reflect.TypeOf(stack.Manifest{}), "manifest")
+	if err != nil {
+		return errResult(err), true
+	}
 	// A scope field of the manifest given empty is refused here, at the
 	// plan: decoded, it reads as «not set» and the step would work in the
 	// zone or the project of the profile (D100) — or stop a stack half
 	// made.
-	if path := emptyScopeField(raw, "manifest"); path != "" {
+	if path := emptyScopeField(canon, "manifest"); path != "" {
 		return errResult(clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%s is empty; nothing was planned", "%s пустой; план не создан", path),
 			i18n.Tf("Give %s a value or drop the field: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите поле: пустое значение не читается как «не задано».", path))), true
 	}
-	b, _ := json.Marshal(raw)
+	b, _ := json.Marshal(canon)
 	var m stack.Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
 		return errResult(manifestDecodeError(err)), true
@@ -1222,8 +1328,10 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 			i18n.T("Set manifest.nlb.external: true, or give manifest.dns.target an address.",
 				"Задайте manifest.nlb.external: true или укажите адрес в manifest.dns.target."))), true
 	}
-	if err := validateStackManifest(raw, m); err != nil {
-		return errResult(err), true
+	if canonMap, _ := canon.(map[string]any); canonMap != nil {
+		if err := validateStackManifest(canonMap); err != nil {
+			return errResult(err), true
+		}
 	}
 	// Validate + normalize the manifest BEFORE planning, so a malformed field
 	// fails fast at plan time (nothing created) instead of wedging the stack in
@@ -1294,95 +1402,40 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	return toJSON(out), false
 }
 
-// mapLookupFold looks up key in m (exact first, then case-insensitively to
-// match encoding/json field matching on stack.Manifest).
-func mapLookupFold(m map[string]any, key string) (any, bool) {
-	if m == nil {
-		return nil, false
-	}
-	if v, ok := m[key]; ok {
-		return v, true
-	}
-	for k, v := range m {
-		if strings.EqualFold(k, key) {
-			return v, true
-		}
-	}
-	return nil, false
-}
-
-// validateStackManifest checks numeric minimums and shape rules on the raw
-// manifest map before normalization, cloud reads or job persistence, so
-// explicitly passed non-positive values (including 0) are rejected with USAGE
-// while omitted fields keep their defaults.
-func validateStackManifest(raw any, m stack.Manifest) error {
-	root, _ := raw.(map[string]any)
+// validateStackManifest checks numeric minimums and shape rules on the
+// canonicalized manifest map before normalization, cloud reads or job
+// persistence, reusing the shared tool validators so explicitly passed
+// non-positive or invalid values (including 0) are rejected with USAGE while
+// omitted fields keep their defaults.
+func validateStackManifest(canon map[string]any) error {
 	section := func(name string) map[string]any {
-		v, ok := mapLookupFold(root, name)
-		if !ok {
-			return nil
-		}
-		s, _ := v.(map[string]any)
+		s, _ := canon[name].(map[string]any)
 		return s
 	}
-	checkPos := func(secName string, keys ...string) error {
-		sec := section(secName)
-		if sec == nil {
-			return nil
-		}
-		for _, k := range keys {
-			v, ok := mapLookupFold(sec, k)
-			if !ok || v == nil {
-				continue
-			}
-			if n, ok := numberValue(v); ok && n < 1 {
-				return usageErr("manifest.%s.%s is below the minimum 1", "manifest.%s.%s меньше минимума 1", secName, k)
-			}
-		}
-		return nil
-	}
-	if m.Postgres != nil {
-		if err := checkPos("postgres", "cpu", "ram", "storage_gb"); err != nil {
+	if sec := section("postgres"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.postgres", sec, "cpu", "ram", "storage_gb"); err != nil {
 			return err
 		}
 	}
-	if m.Kafka != nil {
-		if err := checkPos("kafka", "cpu", "ram", "storage_gib", "brokers"); err != nil {
+	if sec := section("kafka"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.kafka", sec, "cpu", "ram", "storage_gib", "brokers"); err != nil {
 			return err
 		}
 	}
-	if r := m.Redis; r != nil {
-		if err := checkPos("redis", "cpu", "ram", "storage_gb", "shards"); err != nil {
+	if sec := section("redis"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.redis", sec, "cpu", "ram", "storage_gb", "shards"); err != nil {
 			return err
 		}
-		rawRedis := section("redis")
-		ra := map[string]any{}
-		if r.Type != "" {
-			ra["type"] = r.Type
-		}
-		if v, has := mapLookupFold(rawRedis, "shards"); has && v != nil {
-			ra["shards"] = r.Shards
-		}
-		if v, has := mapLookupFold(rawRedis, "replicas"); has && v != nil {
-			ra["replicas"] = r.Replicas
-		}
-		if _, _, _, err := redisShape(ra); err != nil {
+		if _, _, _, err := redisShape(sec); err != nil {
 			return clierrors.New(clierrors.CodeUsage, fmt.Sprintf("manifest.redis: %s", err.Error()), "")
 		}
 	}
-	if m.K8s != nil {
-		if err := checkPos("k8s", "cpu", "ram_gb"); err != nil {
+	if sec := section("k8s"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.k8s", sec, "cpu", "ram_gb"); err != nil {
 			return err
 		}
-		rawK8s := section("k8s")
-		if v, has := mapLookupFold(rawK8s, "master_count"); has && v != nil {
-			switch m.K8s.MasterCount {
-			case 1, 3, 5:
-			default:
-				return clierrors.New(clierrors.CodeUsage,
-					i18n.T("master_count must be 1, 3 or 5", "master_count должен быть 1, 3 или 5"),
-					i18n.T("1 — a zonal control plane; 3 or 5 — a highly available one.", "1 — зональные мастер-узлы; 3 или 5 — отказоустойчивые."))
-			}
+		if err := checkK8sMasterCount(sec); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1865,12 +1918,22 @@ func (s *Registry) stackSteps(job *stack.Job) (create, finish, reconcile, failed
 			if st.UnknownOutcome {
 				row["unknown_outcome"] = true
 			}
+			if st.AmbiguousOutcome {
+				row["ambiguous_outcome"] = true
+			}
 			failed = append(failed, row)
 			continue
-		case st.UnknownOutcome:
-			row := map[string]any{"step": st.Key, "tool": st.Tool, "state": "unknown_outcome"}
+		case st.AmbiguousOutcome || st.UnknownOutcome:
+			state := "unknown_outcome"
+			if st.AmbiguousOutcome {
+				state = "ambiguous_outcome"
+			}
+			row := map[string]any{"step": st.Key, "tool": st.Tool, "state": state}
 			if st.ResourceID != "" {
 				row["resource_id"] = st.ResourceID
+			}
+			if st.AmbiguousOutcome {
+				row["ambiguous_outcome"] = true
 			}
 			if f, ok := stepFinder(st); ok {
 				row["name"] = f.name
@@ -2258,6 +2321,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// Outputs — without this, destroying mid-deploy would ORPHAN it. Also resolve
 		// by-name for async resources whose op hadn't completed.
 		var unresolved []string
+		unresolvedAmbiguous := map[string]bool{}
 		for _, st := range job.Steps {
 			if job.Outputs[st.Key] != "" {
 				continue
@@ -2265,15 +2329,23 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			if st.ResourceID != "" {
 				job.Outputs[st.Key] = st.ResourceID
 				st.UnknownOutcome = false
+				st.AmbiguousOutcome = false
 			} else if st.MayHaveCreated() {
 				if id, _ := s.findStepResource(ctx, st); id != "" {
 					job.Outputs[st.Key] = id
 					st.ResourceID = id
 					st.UnknownOutcome = false
+					st.AmbiguousOutcome = false
 				} else if st.VMRequest != "" && st.Interrupted {
 					err := clierrors.New(clierrors.CodeAPIError, i18n.T("cannot verify the VM of the interrupted request", "не удалось установить ВМ прерванного запроса"), i18n.T("Check the VM in the project and repeat stack_destroy.", "Проверьте ВМ в проекте и повторите удаление стека."))
 					return stackAccessError(err, s.compactJob(ctx, job)), true
-				} else if st.UnknownOutcome {
+				} else if st.AmbiguousOutcome {
+					st.UnknownOutcome = true
+					st.Detail = ambiguousStepDetail()
+					unresolved = append(unresolved, st.Key)
+					unresolvedAmbiguous[st.Key] = true
+				} else if st.UnknownOutcome || (networkCreate(st.Tool) && s.hasPendingNetworkIntent(ctx, job, st)) {
+					st.UnknownOutcome = true
 					unresolved = append(unresolved, st.Key)
 				}
 			}
@@ -2355,6 +2427,12 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			}
 		}
 		for _, key := range unresolved {
+			if unresolvedAmbiguous[key] {
+				failed = append(failed, key+": "+i18n.T(
+					"multiple live resources with the same name were observed (ambiguous ownership); automatic DELETE is disabled — inspect the cloud and reconcile manually",
+					"обнаружено несколько действующих ресурсов с этим именем (неоднозначная принадлежность); автоматическое удаление отключено — проверьте облако и выполните сверку вручную"))
+				continue
+			}
 			failed = append(failed, key+": "+i18n.T(
 				"create outcome is still unknown (the resource may appear later or cannot be uniquely identified); check the cloud and repeat stack_destroy",
 				"исход создания всё ещё неизвестен (ресурс может появиться позднее или не определяется однозначно); проверьте облако и повторите stack_destroy"))
@@ -2435,6 +2513,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		}
 		if st.UnknownOutcome {
 			row["unknown_outcome"] = true
+		}
+		if st.AmbiguousOutcome {
+			row["ambiguous_outcome"] = true
 		}
 		if f, ok := stepFinder(st); ok {
 			row["name"] = f.name

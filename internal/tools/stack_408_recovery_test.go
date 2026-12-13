@@ -16,6 +16,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 )
@@ -779,4 +780,520 @@ func TestR3_ARCreate408_StrictActiveReadinessViaGetByID(t *testing.T) {
 			}
 		})
 	}
+}
+
+// R1 (audit R2): Once reconciliation observes two live same-named candidates
+// after 408, AmbiguousOutcome is persisted in the stack job so later list
+// shrinkage (2 -> 1, 2 -> 0 -> 1, or across a process restart) never
+// auto-assigns an ID or sends an automatic DELETE. A reliably identified own
+// resource (known ResourceID) still deletes normally.
+func TestR1_PGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testing.T) {
+	const foreignA = "55555555-1111-4333-8444-5555555555b1"
+	const foreignB = "55555555-1111-4333-8444-5555555555b2"
+	const ownID = "55555555-1111-4333-8444-5555555555b3"
+
+	makeServer := func(mode *atomic.Int32, posts, deletes *atomic.Int32, deletedID *atomic.Value) *apiFake {
+		return &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if !strings.Contains(req.URL.Host, "postgresql") {
+				return false
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+				switch mode.Load() {
+				case 0: // pre-write empty
+					_, _ = w.Write([]byte(`{"clusters":[]}`))
+				case 1: // two live candidates
+					_, _ = w.Write([]byte(`{"clusters":[{"id":"` + foreignA + `","name":"db","status":"READY"},{"id":"` + foreignB + `","name":"db","status":"READY"}]}`))
+				case 2: // only one candidate remains
+					_, _ = w.Write([]byte(`{"clusters":[{"id":"` + foreignB + `","name":"db","status":"READY"}]}`))
+				case 3: // own cluster present alongside foreignB
+					_, _ = w.Write([]byte(`{"clusters":[{"id":"` + ownID + `","name":"db","status":"READY"},{"id":"` + foreignB + `","name":"db","status":"READY"}]}`))
+				}
+				return true
+			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/clusters/"+ownID):
+				_, _ = w.Write([]byte(`{"id":"` + ownID + `","name":"db","status":"READY"}`))
+				return true
+			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/versions"):
+				_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
+				return true
+			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
+				_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+				return true
+			case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+				posts.Add(1)
+				if mode.Load() == 0 {
+					mode.Store(1) // two candidates appear after POST
+				}
+				http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+				return true
+			case req.Method == http.MethodDelete:
+				deletes.Add(1)
+				if deletedID != nil {
+					deletedID.Store(req.URL.Path)
+				}
+				_, _ = w.Write([]byte(`{"id":"op-del-1","done":true}`))
+				return true
+			}
+			return false
+		}}
+	}
+
+	t.Run("two candidates then one candidate sends 0 automatic DELETEs", func(t *testing.T) {
+		stackHome(t)
+		prevInterval := stackCrankInterval
+		stackCrankInterval = time.Millisecond
+		t.Cleanup(func() { stackCrankInterval = prevInterval })
+		var mode, posts, deletes atomic.Int32
+		f := makeServer(&mode, &posts, &deletes, nil)
+		r := apiFakeRegistry(t, f)
+
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+		if got["status"] == "done" {
+			t.Fatalf("ambiguous 408 must not finish done: %v", got)
+		}
+		saved, err := stack.LoadJob(j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.Steps[0].AmbiguousOutcome || !saved.Steps[0].UnknownOutcome || saved.Steps[0].ResourceID != "" {
+			t.Fatalf("expected persisted AmbiguousOutcome=true UnknownOutcome=true ResourceID=\"\", got %+v", saved.Steps[0])
+		}
+
+		// One of the two candidates disappears, leaving only foreignB.
+		mode.Store(2)
+
+		// Polling must NOT adopt foreignB and must NOT send another POST.
+		stRes, _ := stackCall(t, r, "stack_status", map[string]any{"job_id": j.ID, "wait_seconds": 1})
+		if stRes["status"] == "done" {
+			t.Fatalf("stack_status must not adopt remaining candidate after ambiguity: %v", stRes)
+		}
+		if posts.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", posts.Load())
+		}
+
+		// Confirmed stack_destroy must send 0 DELETEs and stay unresolved.
+		destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if deletes.Load() != 0 {
+			t.Fatalf("stack_destroy sent %d DELETEs after 2->1 candidates, want 0", deletes.Load())
+		}
+		if !isErr || destroyRes["status"] == "destroyed" {
+			t.Fatalf("ambiguous destroy must stay unresolved: isErr=%v res=%v", isErr, destroyRes)
+		}
+		persisted, err := stack.LoadJob(j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if persisted.Destroyed() || !persisted.Steps[0].AmbiguousOutcome || persisted.Steps[0].ResourceID != "" {
+			t.Fatalf("persisted state lost ambiguity or assigned ID: status=%q step=%+v", persisted.Status, persisted.Steps[0])
+		}
+	})
+
+	t.Run("two candidates then empty list then one candidate sends 0 automatic DELETEs", func(t *testing.T) {
+		stackHome(t)
+		prevInterval := stackCrankInterval
+		stackCrankInterval = time.Millisecond
+		t.Cleanup(func() { stackCrankInterval = prevInterval })
+		var mode, posts, deletes atomic.Int32
+		f := makeServer(&mode, &posts, &deletes, nil)
+		r := apiFakeRegistry(t, f)
+
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+
+		// List becomes empty on intermediate poll.
+		mode.Store(0)
+		_, _ = stackCall(t, r, "stack_status", map[string]any{"job_id": j.ID, "wait_seconds": 1})
+
+		// Later a single candidate appears.
+		mode.Store(2)
+		_, _ = stackCall(t, r, "stack_status", map[string]any{"job_id": j.ID, "wait_seconds": 1})
+		destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if deletes.Load() != 0 {
+			t.Fatalf("stack_destroy sent %d DELETEs after 2->0->1 candidates, want 0", deletes.Load())
+		}
+		if posts.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", posts.Load())
+		}
+		if !isErr || destroyRes["status"] == "destroyed" {
+			t.Fatalf("ambiguous 2->0->1 destroy must stay unresolved: isErr=%v res=%v", isErr, destroyRes)
+		}
+	})
+
+	t.Run("process restart preserves persisted ambiguity", func(t *testing.T) {
+		stackHome(t)
+		prevInterval := stackCrankInterval
+		stackCrankInterval = time.Millisecond
+		t.Cleanup(func() { stackCrankInterval = prevInterval })
+		var mode, posts, deletes atomic.Int32
+		f := makeServer(&mode, &posts, &deletes, nil)
+		r1 := apiFakeRegistry(t, f)
+
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		_, _ = stackCall(t, r1, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+
+		// Restart with a fresh Registry while only one candidate remains.
+		mode.Store(2)
+		r2 := apiFakeRegistry(t, f)
+		reloaded, err := stack.LoadJob(j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reloaded.Steps[0].AmbiguousOutcome {
+			t.Fatalf("AmbiguousOutcome did not persist across restart: %+v", reloaded.Steps[0])
+		}
+		destroyText, isErr := r2.gated("stack_destroy", r2.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if deletes.Load() != 0 {
+			t.Fatalf("after restart stack_destroy sent %d DELETEs, want 0", deletes.Load())
+		}
+		if !isErr || destroyRes["status"] == "destroyed" {
+			t.Fatalf("after restart ambiguous destroy must stay unresolved: isErr=%v res=%v", isErr, destroyRes)
+		}
+	})
+
+	t.Run("reliably identified own resource deletes normally", func(t *testing.T) {
+		stackHome(t)
+		var mode, posts, deletes atomic.Int32
+		var deletedPath atomic.Value
+		mode.Store(3)
+		f := makeServer(&mode, &posts, &deletes, &deletedPath)
+		r := apiFakeRegistry(t, f)
+
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		j.Status = "running"
+		j.Steps[0].Status = "waiting"
+		j.Steps[0].ResourceID = ownID
+		j.Steps[0].WriteSent = true
+		if err := j.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if isErr {
+			t.Fatalf("reliably identified resource destroy failed: %s", destroyText)
+		}
+		if deletes.Load() != 1 {
+			t.Fatalf("DELETE count = %d, want 1", deletes.Load())
+		}
+		if gotPath, _ := deletedPath.Load().(string); !strings.HasSuffix(gotPath, "/v1/clusters/"+ownID) {
+			t.Fatalf("DELETE targeted %q, want own cluster %s", gotPath, ownID)
+		}
+		if destroyRes["status"] != "destroyed" && destroyRes["status"] != "deleting" {
+			t.Fatalf("expected destroyed/deleting status, got: %v", destroyRes)
+		}
+	})
+}
+
+// R2 (audit R2): Network create steps (snat_create, vpc_create,
+// dns_record_create) must not be prematurely marked destroyed by stack_destroy
+// after 408 with an empty list / open intent; the unresolved state must
+// survive process restart, repeated reconciliation must send 0 duplicate POSTs,
+// SNAT zone/project ownership limits remain enforced, and confirmed cleanup of
+// an own resource completes the job.
+func TestR2_NetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing.T) {
+	const azID = "11111111-1111-4111-8111-111111111111"
+	const ownSNATID = "22222222-2222-4222-8222-222222222201"
+	const ownVPCID = "33333333-3333-4333-8333-333333333301"
+	const ownDNSID = "44444444-4444-4444-8444-444444444401"
+
+	t.Run("snat_create 408 empty list keeps unresolved across destroy and restart", func(t *testing.T) {
+		stackHome(t)
+		stateDir := t.TempDir()
+		var posts, deletes atomic.Int32
+		var foreignVisible atomic.Bool
+
+		f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+				_, _ = w.Write([]byte(`{"items":[{"id":"` + azID + `","name":"ru.AZ-1","enabled":true}],"total":1}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
+				if foreignVisible.Load() {
+					_, _ = w.Write([]byte(`{"items":[{"id":"` + ownSNATID + `","name":"gw","nat_type":"public_snat","state":"created","availability_zone_id":"` + azID + `"}],"total":1}`))
+				} else {
+					_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+				}
+				return true
+			case req.Method == http.MethodPost && req.URL.Path == "/api/v1/nat-gateways":
+				posts.Add(1)
+				http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+				return true
+			case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/api/v1/nat-gateways/"):
+				deletes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+			return false
+		}}
+		r := apiFakeRegistry(t, f)
+		r.SetStateDir(stateDir)
+
+		j := planJob(t, `{"name":"net","snat":{"name":"gw","zone":"ru.AZ-1"}}`)
+		got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+		if got["status"] == "done" {
+			t.Fatalf("snat 408 must not complete done: %v", got)
+		}
+		if posts.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", posts.Load())
+		}
+		saved, err := stack.LoadJob(j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !saved.Steps[0].WriteSent || !saved.Steps[0].UnknownOutcome || saved.Steps[0].Attempts != 1 {
+			t.Fatalf("snat 408 must persist WriteSent=true UnknownOutcome=true Attempts=1, got %+v", saved.Steps[0])
+		}
+		if pending := intent.Pending(intent.Dir(stateDir)); len(pending) != 1 {
+			t.Fatalf("expected 1 open SNAT intent, got %d", len(pending))
+		}
+
+		// Preview lists snat in will_reconcile, not will_create.
+		previewText, _ := r.handlers["stack_apply"](context.Background(), map[string]any{"job_id": j.ID})
+		if rows := continuationRows(t, previewText, "will_create"); len(rows) != 0 {
+			t.Errorf("unknown-outcome SNAT must not appear in will_create: %v", rows)
+		}
+		if rows := continuationRows(t, previewText, "will_reconcile"); len(rows) != 1 || rows[0]["step"] != "snat" {
+			t.Errorf("unknown-outcome SNAT must appear in will_reconcile, got %v", rows)
+		}
+
+		// stack_destroy MUST NOT return destroyed while outcome is unknown / intent open.
+		destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if !isErr || destroyRes["status"] == "destroyed" {
+			t.Fatalf("snat 408 destroy prematurely returned destroyed: isErr=%v res=%v", isErr, destroyRes)
+		}
+		if deletes.Load() != 0 {
+			t.Fatalf("DELETE count = %d, want 0", deletes.Load())
+		}
+		persisted, err := stack.LoadJob(j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if persisted.Destroyed() || persisted.Status == stack.StatusDestroyed {
+			t.Fatalf("persisted job must not be destroyed: status=%q", persisted.Status)
+		}
+
+		// Simulate process restart with the same stateDir: unresolved state persists,
+		// repeated reconciliation sends 0 duplicate POSTs, and SNAT ownership limits
+		// prevent auto-deleting a same-named gateway without ResourceID.
+		r2 := apiFakeRegistry(t, f)
+		r2.SetStateDir(stateDir)
+		foreignVisible.Store(true)
+		destroyText2, isErr2 := r2.gated("stack_destroy", r2.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes2 := decode(t, destroyText2)
+		if !isErr2 || destroyRes2["status"] == "destroyed" {
+			t.Fatalf("after restart SNAT without ResourceID must stay unresolved: isErr=%v res=%v", isErr2, destroyRes2)
+		}
+		if deletes.Load() != 0 {
+			t.Fatalf("SNAT without ResourceID sent %d DELETEs, want 0", deletes.Load())
+		}
+
+		// Repeated status/reconcile sends 0 duplicate POSTs.
+		_, _ = stackCall(t, r2, "stack_status", map[string]any{"job_id": j.ID, "wait_seconds": 1})
+		if posts.Load() != 1 {
+			t.Fatalf("repeated reconcile sent extra POST: posts=%d, want 1", posts.Load())
+		}
+	})
+
+	t.Run("snat_create confirmed cleanup of own resource finishes destroyed", func(t *testing.T) {
+		stackHome(t)
+		var posts, deletes atomic.Int32
+		var exists atomic.Bool
+		var deletedPath string
+
+		f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+				_, _ = w.Write([]byte(`{"items":[{"id":"` + azID + `","name":"ru.AZ-1","enabled":true}],"total":1}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
+				if exists.Load() {
+					_, _ = w.Write([]byte(`{"items":[{"id":"` + ownSNATID + `","name":"gw","nat_type":"public_snat","state":"created","availability_zone_id":"` + azID + `"}],"total":1}`))
+				} else {
+					_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+				}
+				return true
+			case req.Method == http.MethodPost && req.URL.Path == "/api/v1/nat-gateways":
+				posts.Add(1)
+				exists.Store(true)
+				_, _ = w.Write([]byte(`{"id":"` + ownSNATID + `","name":"gw","nat_type":"public_snat","state":"created","availability_zone_id":"` + azID + `"}`))
+				return true
+			case req.Method == http.MethodDelete && req.URL.Path == "/api/v1/nat-gateways/"+ownSNATID:
+				deletes.Add(1)
+				deletedPath = req.URL.Path
+				exists.Store(false)
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+			return false
+		}}
+		r := apiFakeRegistry(t, f)
+
+		j := planJob(t, `{"name":"net-own","snat":{"name":"gw","zone":"ru.AZ-1"}}`)
+		got, isErr := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+		if isErr || got["status"] != "done" || posts.Load() != 1 {
+			t.Fatalf("own SNAT apply failed: isErr=%v posts=%d got=%v", isErr, posts.Load(), got)
+		}
+		destroyText, dErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if dErr || destroyRes["status"] != "destroyed" {
+			t.Fatalf("own SNAT destroy failed: dErr=%v res=%v", dErr, destroyRes)
+		}
+		if deletes.Load() != 1 || deletedPath != "/api/v1/nat-gateways/"+ownSNATID {
+			t.Fatalf("expected 1 DELETE of %s, got count=%d path=%q", ownSNATID, deletes.Load(), deletedPath)
+		}
+		persisted, err := stack.LoadJob(j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !persisted.Destroyed() {
+			t.Fatalf("persisted job must be destroyed after own SNAT cleanup, got status=%q", persisted.Status)
+		}
+	})
+
+	t.Run("vpc_create 408 empty list blocks premature destroy then cleans up when visible", func(t *testing.T) {
+		stackHome(t)
+		var posts, deletes atomic.Int32
+		var visible atomic.Bool
+
+		f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			if !strings.Contains(req.URL.Host, "vpc") {
+				return false
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs":
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"vpcs":[{"id":"` + ownVPCID + `","name":"main-vpc"}]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"vpcs":[]}`))
+				}
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+ownVPCID:
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"id":"` + ownVPCID + `","name":"main-vpc"}`))
+				} else {
+					http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+				}
+				return true
+			case req.Method == http.MethodPost && req.URL.Path == "/v1/vpcs":
+				posts.Add(1)
+				http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+				return true
+			case req.Method == http.MethodDelete && req.URL.Path == "/v1/vpcs/"+ownVPCID:
+				deletes.Add(1)
+				visible.Store(false)
+				_, _ = w.Write([]byte(`{"id":"op-vpc-del","done":true}`))
+				return true
+			}
+			return false
+		}}
+		r := apiFakeRegistry(t, f)
+
+		j := planJob(t, `{"name":"net-vpc","vpc":{"name":"main-vpc"}}`)
+		_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+		if posts.Load() != 1 {
+			t.Fatalf("vpc POST count = %d, want 1", posts.Load())
+		}
+
+		// Destroy while list is empty must NOT mark destroyed.
+		destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if !isErr || destroyRes["status"] == "destroyed" || deletes.Load() != 0 {
+			t.Fatalf("vpc 408 empty list destroy must stay unresolved: isErr=%v deletes=%d res=%v", isErr, deletes.Load(), destroyRes)
+		}
+
+		// After restart and resource becoming visible, destroy cleans it up and finishes destroyed.
+		r2 := apiFakeRegistry(t, f)
+		visible.Store(true)
+		destroyText, isErr = r2.gated("stack_destroy", r2.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes = decode(t, destroyText)
+		if isErr || deletes.Load() != 1 || posts.Load() != 1 {
+			t.Fatalf("vpc delayed destroy failed: isErr=%v deletes=%d posts=%d res=%v", isErr, deletes.Load(), posts.Load(), destroyRes)
+		}
+		if destroyRes["status"] != "destroyed" && destroyRes["status"] != "deleting" {
+			t.Fatalf("expected destroyed/deleting status for vpc, got %v", destroyRes)
+		}
+	})
+
+	t.Run("dns_record_create 408 empty list blocks premature destroy then cleans up when visible", func(t *testing.T) {
+		stackHome(t)
+		stateDir := t.TempDir()
+		var posts, deletes atomic.Int32
+		var visible atomic.Bool
+
+		f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones":
+				_, _ = w.Write([]byte(`{"zones":[{"id":"east","domain":"east.example."}]}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole":
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"records":[{"id":"` + ownDNSID + `","name":"www","type":"A","value":"192.0.2.1"}]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"records":[]}`))
+				}
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole/"+ownDNSID:
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"id":"` + ownDNSID + `","name":"www","type":"A","value":"192.0.2.1"}`))
+				} else {
+					http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+				}
+				return true
+			case req.Method == http.MethodPost && req.URL.Path == "/v1/publicRecordsSole":
+				posts.Add(1)
+				http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+				return true
+			case req.Method == http.MethodDelete && req.URL.Path == "/v1/publicRecordsSole/"+ownDNSID:
+				deletes.Add(1)
+				visible.Store(false)
+				_, _ = w.Write([]byte(`{"id":"op-dns-del","done":true}`))
+				return true
+			}
+			return false
+		}}
+		r := apiFakeRegistry(t, f)
+		r.SetStateDir(stateDir)
+
+		j := planJob(t, `{"name":"net-dns","dns":{"zone_id":"east","name":"www","target":"192.0.2.1"}}`)
+		_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+		if posts.Load() != 1 {
+			t.Fatalf("dns POST count = %d, want 1", posts.Load())
+		}
+
+		// Destroy while list is empty must NOT mark destroyed.
+		destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes := decode(t, destroyText)
+		if !isErr || destroyRes["status"] == "destroyed" || deletes.Load() != 0 {
+			t.Fatalf("dns 408 empty list destroy must stay unresolved: isErr=%v deletes=%d res=%v", isErr, deletes.Load(), destroyRes)
+		}
+
+		// Restart keeps unresolved state; repeated reconcile sends 0 duplicate POSTs.
+		r2 := apiFakeRegistry(t, f)
+		r2.SetStateDir(stateDir)
+		_, _ = stackCall(t, r2, "stack_status", map[string]any{"job_id": j.ID, "wait_seconds": 1})
+		if posts.Load() != 1 {
+			t.Fatalf("dns repeated reconcile sent extra POST: posts=%d, want 1", posts.Load())
+		}
+
+		// Once the DNS record appears, stack_destroy deletes it and finishes destroyed.
+		visible.Store(true)
+		destroyText, isErr = r2.gated("stack_destroy", r2.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+		destroyRes = decode(t, destroyText)
+		if isErr || deletes.Load() != 1 || posts.Load() != 1 {
+			t.Fatalf("dns delayed destroy failed: isErr=%v deletes=%d posts=%d res=%v", isErr, deletes.Load(), posts.Load(), destroyRes)
+		}
+		if destroyRes["status"] != "destroyed" && destroyRes["status"] != "deleting" {
+			t.Fatalf("expected destroyed/deleting status for dns, got %v", destroyRes)
+		}
+	})
 }

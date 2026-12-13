@@ -121,13 +121,23 @@ func pgInt(args map[string]any, key string, def int) int {
 // is below 1 before any cloud call, while allowing omitted keys (or nil) to
 // keep their defaults. Never echoes the caller's number.
 func checkPositiveIntArgs(args map[string]any, keys ...string) error {
+	return checkPositiveIntArgsAt("", args, keys...)
+}
+
+// checkPositiveIntArgsAt is the shared positive-integer validator used by both
+// direct create tools and stack_plan manifest validation (with section prefix).
+func checkPositiveIntArgsAt(prefix string, args map[string]any, keys ...string) error {
 	for _, k := range keys {
 		v, ok := args[k]
 		if !ok || v == nil {
 			continue
 		}
 		if n, ok := numberValue(v); ok && n < 1 {
-			return usageErr("%s is below the minimum 1", "%s меньше минимума 1", k)
+			name := k
+			if prefix != "" {
+				name = prefix + "." + k
+			}
+			return usageErr("%s is below the minimum 1", "%s меньше минимума 1", name)
 		}
 	}
 	return nil

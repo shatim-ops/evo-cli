@@ -77,10 +77,18 @@ type Planner func(ctx context.Context, args map[string]any) (*Plan, error)
 type stepExecKey struct{}
 
 // stepExecTracker lets stack advance tell a failure inside a tool's read-only
-// planner apart from a failure after Execute was entered.
+// planner apart from a failure after Execute was entered, and records whether
+// post-write name reconciliation observed multiple live candidates.
 type stepExecTracker struct {
-	usedGate bool
-	executed bool
+	usedGate  bool
+	executed  bool
+	ambiguous bool
+}
+
+func noteStepAmbiguous(ctx context.Context) {
+	if tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker); tr != nil {
+		tr.ambiguous = true
+	}
 }
 
 // gated is the handler of tool name on its planner: the plan first, then

@@ -201,6 +201,12 @@ type Step struct {
 	// UnknownOutcome marks a sent write whose outcome is unknown (e.g. 408, 5xx,
 	// dropped connection); subsequent polls only read/reconcile without re-POSTing.
 	UnknownOutcome bool `json:"unknown_outcome,omitempty"`
+	// AmbiguousOutcome marks that reconciliation saw multiple live candidates
+	// for this step's target name. Once observed, name-only lookup may never
+	// auto-assign a ResourceID or auto-delete a candidate on later cranks or
+	// stack_destroy; only an authoritative binding (known ResourceID or
+	// VMRequest) can identify the step's own resource.
+	AmbiguousOutcome bool `json:"ambiguous_outcome,omitempty"`
 	// Missing counts the cranks that did not find the step's resource by
 	// its id while the step waits, since MissingSince, the first of them; a
 	// read that finds it resets both. A read right after a create may lag,
@@ -364,6 +370,8 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 		for _, st := range j.Steps {
 			if st.ResourceID != "" {
 				res = append(res, st.Key+"="+st.ResourceID)
+			} else if st.AmbiguousOutcome {
+				res = append(res, st.Key+"=ambiguous")
 			} else if st.UnknownOutcome {
 				res = append(res, st.Key+"=unknown")
 			}
@@ -381,7 +389,7 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 // (403/429/4xx other than 408) records WriteSent/RefusedAttempts without
 // making MayHaveCreated true.
 func (st *Step) MayHaveCreated() bool {
-	if st.ResourceID != "" || st.Interrupted || st.UnknownOutcome || st.Attempts > 0 || st.OpID != "" {
+	if st.ResourceID != "" || st.Interrupted || st.UnknownOutcome || st.AmbiguousOutcome || st.Attempts > 0 || st.OpID != "" {
 		return true
 	}
 	switch st.Status {

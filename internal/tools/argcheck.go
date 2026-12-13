@@ -641,6 +641,69 @@ func unknownFields(v any, rt reflect.Type, path string) []unknownField {
 	return out
 }
 
+// canonicalizeManifest rejects conflicting case-variants of the same logical
+// field at any level of a manifest (e.g. "kafka" and "Kafka", or "cpu" and
+// "CPU") with USAGE and returns a normalized copy whose struct keys match
+// their canonical JSON tag names. Using this single canonical representation
+// for presence checks, JSON decoding and value validation prevents split-brain
+// between raw maps and encoding/json case-insensitive merging.
+func canonicalizeManifest(v any, rt reflect.Type, path string) (any, error) {
+	for rt.Kind() == reflect.Pointer {
+		rt = rt.Elem()
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if rt.Kind() != reflect.Struct || manifestFree[path] != "" {
+			return v, nil
+		}
+		fields := manifestFields(rt)
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		canon := make(map[string]any, len(x))
+		seen := make(map[string]string, len(x))
+		for _, k := range keys {
+			i := slices.IndexFunc(fields, func(f manifestField) bool { return strings.EqualFold(f.name, k) })
+			if i < 0 {
+				continue
+			}
+			cname := fields[i].name
+			if prev, dup := seen[cname]; dup {
+				return nil, clierrors.New(clierrors.CodeUsage,
+					i18n.Tf("invalid manifest: %s is specified more than once with different letter cases (%s and %s); nothing was planned",
+						"неверный манифест: поле %s указано несколько раз в разном регистре (%s и %s); план не создан",
+						path+"."+cname, fieldSegment(prev), fieldSegment(k)),
+					i18n.T("Keep one spelling of the field in the manifest and try again.",
+						"Оставьте одно написание поля в манифесте и повторите попытку."))
+			}
+			seen[cname] = k
+			child, err := canonicalizeManifest(x[k], fields[i].typ, path+"."+cname)
+			if err != nil {
+				return nil, err
+			}
+			canon[cname] = child
+		}
+		return canon, nil
+	case []any:
+		if rt.Kind() != reflect.Slice && rt.Kind() != reflect.Array {
+			return v, nil
+		}
+		out := make([]any, len(x))
+		for i, e := range x {
+			child, err := canonicalizeManifest(e, rt.Elem(), path+"["+strconv.Itoa(i)+"]")
+			if err != nil {
+				return nil, err
+			}
+			out[i] = child
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
+}
+
 // nearestName is the name of known nearest to name by its letters, when
 // it is within a third of its length: a typo, not another word.
 func nearestName(name string, known []string) string {

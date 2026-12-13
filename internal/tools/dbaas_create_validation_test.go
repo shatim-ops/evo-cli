@@ -464,3 +464,181 @@ func TestR4_NonPositiveAndShapeValidationBeforeNetworkAndConsent(t *testing.T) {
 		}
 	})
 }
+
+// R4 (audit R2): Conflicting case-variants of the same logical manifest section
+// or field must be rejected with USAGE before decoding (0 HTTP, 0 saved jobs),
+// while non-conflicting case-variants, omitted fields and explicit 0 values
+// validate through the single canonical representation and shared validators.
+func TestR4_StackPlanCaseFoldConflictsAndValidCaseVariants(t *testing.T) {
+	t.Run("conflicting case-variants refuse with USAGE, 0 HTTP and 0 saved jobs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			manifest map[string]any
+			wantPath string
+			forbid   []string
+		}{
+			{
+				name: "kafka + Kafka with brokers=-1",
+				manifest: map[string]any{
+					"name":  "app",
+					"kafka": map[string]any{"name": "kf"},
+					"Kafka": map[string]any{"brokers": float64(-1)},
+				},
+				wantPath: "manifest.kafka",
+				forbid:   []string{"-1"},
+			},
+			{
+				name: "redis + Redis with replicas=-1",
+				manifest: map[string]any{
+					"name":  "app",
+					"redis": map[string]any{"name": "rd"},
+					"Redis": map[string]any{"replicas": float64(-1)},
+				},
+				wantPath: "manifest.redis",
+				forbid:   []string{"-1"},
+			},
+			{
+				name: "k8s + K8s with master_count=2",
+				manifest: map[string]any{
+					"name": "app",
+					"k8s":  map[string]any{"name": "k8s-app"},
+					"K8s":  map[string]any{"master_count": float64(2)},
+				},
+				wantPath: "manifest.k8s",
+			},
+			{
+				name: "postgres + Postgres with cpu=-7",
+				manifest: map[string]any{
+					"name":     "app",
+					"postgres": map[string]any{"name": "db"},
+					"Postgres": map[string]any{"cpu": float64(-7)},
+				},
+				wantPath: "manifest.postgres",
+				forbid:   []string{"-7"},
+			},
+			{
+				name: "nested cpu + CPU inside postgres",
+				manifest: map[string]any{
+					"name":     "app",
+					"postgres": map[string]any{"name": "db", "cpu": float64(2), "CPU": float64(-7)},
+				},
+				wantPath: "manifest.postgres.cpu",
+				forbid:   []string{"-7"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := stackHome(t)
+				var httpCalls atomic.Int32
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					httpCalls.Add(1)
+					return false
+				}})
+				m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": tc.manifest})
+				if !isErr {
+					t.Fatalf("expected USAGE error, got: %s", text)
+				}
+				wantReason(t, tc.name, m, text, clierrors.CodeUsage)
+				if !strings.Contains(text, tc.wantPath) {
+					t.Errorf("error must name %q: %s", tc.wantPath, text)
+				}
+				for _, tok := range tc.forbid {
+					if strings.Contains(text, tok) {
+						t.Errorf("error leaked %q: %s", tok, text)
+					}
+				}
+				if m["job_id"] != nil {
+					t.Errorf("refused manifest returned job_id=%v", m["job_id"])
+				}
+				if n := httpCalls.Load(); n != 0 {
+					t.Errorf("refused manifest sent %d HTTP requests, want 0", n)
+				}
+				if entries, err := os.ReadDir(filepath.Join(home, ".evo", "stack-jobs")); err == nil && len(entries) != 0 {
+					t.Errorf("refused manifest saved %d job file(s), want 0", len(entries))
+				}
+			})
+		}
+	})
+
+	t.Run("non-conflicting case-variants validate explicit 0 and invalid values with USAGE", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			manifest map[string]any
+		}{
+			{
+				name:     "Postgres CPU=0",
+				manifest: map[string]any{"Name": "app", "Postgres": map[string]any{"Name": "db", "CPU": float64(0)}},
+			},
+			{
+				name:     "Kafka Brokers=0",
+				manifest: map[string]any{"Name": "app", "Kafka": map[string]any{"Name": "kf", "Brokers": float64(0)}},
+			},
+			{
+				name:     "Redis Replicas=0 default type",
+				manifest: map[string]any{"Name": "app", "Redis": map[string]any{"Name": "rd", "Replicas": float64(0)}},
+			},
+			{
+				name:     "K8s Master_Count=2",
+				manifest: map[string]any{"Name": "app", "K8s": map[string]any{"Name": "k8s-app", "Master_Count": float64(2)}},
+			},
+			{
+				name:     "K8s Master_Count=0",
+				manifest: map[string]any{"Name": "app", "K8s": map[string]any{"Name": "k8s-app", "Master_Count": float64(0)}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := stackHome(t)
+				var httpCalls atomic.Int32
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					httpCalls.Add(1)
+					return false
+				}})
+				m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": tc.manifest})
+				if !isErr {
+					t.Fatalf("%s: expected USAGE error, got: %s", tc.name, text)
+				}
+				wantReason(t, tc.name, m, text, clierrors.CodeUsage)
+				if m["job_id"] != nil || httpCalls.Load() != 0 {
+					t.Errorf("%s: job_id=%v http=%d, want nil and 0", tc.name, m["job_id"], httpCalls.Load())
+				}
+				if entries, err := os.ReadDir(filepath.Join(home, ".evo", "stack-jobs")); err == nil && len(entries) != 0 {
+					t.Errorf("%s: saved %d job file(s), want 0", tc.name, len(entries))
+				}
+			})
+		}
+	})
+
+	t.Run("non-conflicting case-variants with valid values and omitted params plan cleanly", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			manifest map[string]any
+		}{
+			{
+				name: "valid mixed-case sections with explicit values",
+				manifest: map[string]any{
+					"Name":     "app",
+					"Postgres": map[string]any{"Name": "db", "CPU": float64(2)},
+					"Kafka":    map[string]any{"Name": "kf", "Brokers": float64(3)},
+					"Redis":    map[string]any{"Name": "rd", "Type": "STANDALONE", "Replicas": float64(0)},
+					"K8s":      map[string]any{"Name": "k8s-app", "Master_Count": float64(3)},
+				},
+			},
+			{
+				name: "mixed-case sections with omitted optional params",
+				manifest: map[string]any{
+					"Name":     "app",
+					"Postgres": map[string]any{"Name": "db"},
+					"K8s":      map[string]any{"Name": "k8s-app"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stackHome(t)
+				r := apiFakeRegistry(t, &apiFake{})
+				m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": tc.manifest})
+				if isErr || m["status"] != "planned" || m["job_id"] == nil {
+					t.Fatalf("%s: want planned job, got isErr=%v: %s", tc.name, isErr, text)
+				}
+			})
+		}
+	})
+}

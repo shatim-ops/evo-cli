@@ -67,19 +67,39 @@ func uniqueLiveName(items []map[string]any, name string) (map[string]any, error)
 	return uniqueLiveMatch(items, name, true)
 }
 
+// ambiguousMatchError marks a list reconciliation failure caused by two or
+// more live candidates matching the same target name while preserving the
+// underlying localized error text and CLIError code.
+type ambiguousMatchError struct{ err error }
+
+func (e ambiguousMatchError) Error() string { return e.err.Error() }
+func (e ambiguousMatchError) Unwrap() error { return e.err }
+
+func isAmbiguousMatch(err error) bool {
+	var ae ambiguousMatchError
+	return stderrors.As(err, &ae)
+}
+
 // uniqueLiveMatch finds the single non-gone resource named name in items.
 // When requireID is true (server-assigned identities), any matching row
 // without a non-empty id or a second live match fails reconciliation.
 func uniqueLiveMatch(items []map[string]any, name string, requireID bool) (map[string]any, error) {
 	var match map[string]any
+	var missingID bool
 	for _, row := range items {
 		if stringArg(row, "name") != name || statusGone(rowStatus(row)) {
 			continue
 		}
-		if (requireID && strings.TrimSpace(stringArg(row, "id")) == "") || match != nil {
-			return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
+		if match != nil {
+			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
+		}
+		if requireID && strings.TrimSpace(stringArg(row, "id")) == "" {
+			missingID = true
 		}
 		match = row
+	}
+	if missingID {
+		return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
 	}
 	return match, nil
 }
@@ -198,6 +218,9 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	if err == nil {
 		var match map[string]any
 		match, err = uniqueLiveMatch(items, name, c.arg == "")
+		if isAmbiguousMatch(err) {
+			noteStepAmbiguous(ctx)
+		}
 		if err == nil && match != nil {
 			id = stringArg(match, "id")
 			if network {
