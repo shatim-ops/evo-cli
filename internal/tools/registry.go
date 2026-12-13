@@ -452,7 +452,7 @@ var (
 
 func staticToolTemplates() ([]Tool, map[string]int) {
 	toolTemplatesOnce.Do(func() {
-		tools := defineTools()
+		tools := registerTools()
 		idx := make(map[string]int, len(tools))
 		for i := range tools {
 			t := &tools[i]

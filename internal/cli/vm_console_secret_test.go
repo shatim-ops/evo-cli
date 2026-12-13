@@ -408,11 +408,6 @@ func consoleLeaksCompiled(text string, compiled []consoleFieldForms) []string {
 	return out
 }
 
-// consoleLeaks names the marks in text.
-func consoleLeaks(text string, fields []string) []string {
-	return consoleLeaksCompiled(text, compileConsoleForms(fields))
-}
-
 type consoleFileState struct {
 	size    int64
 	modTime time.Time
