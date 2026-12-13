@@ -67,8 +67,8 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
-				"Returns access_file for the owner, state_dir (key, state).",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'); " +
+				"access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
@@ -80,10 +80,10 @@ func (s *Registry) registerTools() {
 					"description": "Meta"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "Ports"},
-				"cidr":         cidrProp("SG CIDR"),
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet)"),
 				"disk_size":    atLeast(0, intProp("GB")),
-				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("Private VM"),
+				"subnet_id":    strProp("UUID/name"),
+				"no_public_ip": boolProp("Private"),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -2289,9 +2289,12 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		return nil, err
 	}
 	// The repeat of a call its budget cut (D69) finishes that VM: the
-	// question names it, as the call adopts it (creatingVM).
+	// question names it, as the call adopts it (creatingVM). When the call is
+	// bound to a specific VM UUID (from next_args or an open receipt), it must
+	// adopt that exact VM or refuse without creating another.
+	boundID := firstNonEmptyStr(stringArg(args, continuedVMArg), provisionAdoptIDOf(ctx))
 	actx, cancel := context.WithTimeout(ctx, engine.PreviewLookupTimeout)
-	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), false)
+	rec, vm, err := creatingVM(actx, eng, stringArg(args, "name"), boundID, false)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -2305,6 +2308,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		cancel()
 		if refused {
 			return answered(ans, true), nil
+		}
+		if boundID != "" {
+			return nil, continuedVMNotFoundError("provision", boundID)
 		}
 	}
 	preview := provisionPreview(eng.Config, zone, args)
@@ -2439,9 +2445,18 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	diskSize, diskNote := provision.BootDiskGB(eng.Config.DiskSize, imgDetail.MinDisk)
 
 	// Continue the recorded VM with the access methods installed at its creation.
-	adoptRec, adopted, err := creatingVM(ctx, eng, stringArg(args, "name"), true)
+	// A call bound to a specific VM UUID must adopt that exact VM or refuse
+	// without falling back to CreateVM.
+	boundID := firstNonEmptyStr(stringArg(args, continuedVMArg), provisionAdoptIDOf(ctx))
+	adoptRec, adopted, err := creatingVM(ctx, eng, stringArg(args, "name"), boundID, boundID == "")
 	if err != nil {
 		return errResult(err), true
+	}
+	if adopted == nil && boundID != "" {
+		return errResult(continuedVMNotFoundError("provision", boundID)), true
+	}
+	if adopted != nil && adopted.Name != "" && stringArg(args, "name") == "" {
+		vmName = adopted.Name
 	}
 	// image_metadata by the image's declared fields (internal/images, the
 	// same rules as the CLI deploy and deploy_apply). An EMPTY public_key
@@ -2745,6 +2760,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	vm := adopted
 	if vm != nil {
 		pp.StepDone(i18n.Tf("VM %s (id %s), which an earlier call left creating, is adopted: no second VM", "ВМ %s (id %s), которую оставил создаваться прошлый вызов, подхвачена: второй ВМ не будет", vmName, vm.ID))
+	} else if boundID != "" {
+		return errResult(continuedVMNotFoundError("provision", boundID)), true
 	} else {
 		createStart := time.Now()
 		removeFile = false
@@ -4781,7 +4798,7 @@ const deleteWaitDesc = "false: answer deleting at once. Default: wait up to ~45 
 // waitDesc is the wait argument of a tool that waits for what it creates
 // (D69): over MCP the call answers within MCPCallBudget, in the CLI it
 // waits until the work ends.
-const waitDesc = "false: creating; true: wait; default: MCP ~45s."
+const waitDesc = "false: no wait; true: wait; ~45s."
 
 const confirmedDesc = "Omit for the preview; true only after the person approved it."
 

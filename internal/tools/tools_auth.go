@@ -601,7 +601,14 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
-			scope, _, nameOnly := s.doctorCreateListKey(in, recordedID)
+			scope, exactID, nameOnly := s.doctorCreateListKey(in, recordedID)
+			if exactID != "" && id != exactID {
+				reason := i18n.Tf("the listed ID %s does not match the recorded ID %s. The record remains open.",
+					"ID %s в списке не совпадает с сохранённым ID %s. Запись остаётся открытой.",
+					quoteCloud(id), quoteCloud(exactID))
+				checks = append(checks, pendingCheck(CheckWarn, s.pendingNote(in, eng)+"; "+reason))
+				continue
+			}
 			if nameOnly {
 				group := doctorNameGroup{scope: scope, name: in.Name}
 				if count := nameGroupCounts[group]; count > 1 {

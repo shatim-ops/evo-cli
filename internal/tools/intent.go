@@ -200,6 +200,14 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		// the outcome of which is known (not intent.OutcomeUnknown):
 		// nothing goes on, though its next step is the same call — a
 		// delete refused while a restore runs (FB19I-22).
+		retireApproved := func() {
+			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil && len(own.retireOnSend) > 0 {
+				for _, old := range own.retireOnSend {
+					intent.Close(old, history.Outcome{Result: history.Unknown})
+				}
+				own.retireOnSend = nil
+			}
+		}
 		if next, goesOn := sameToolNext(name, answer); goesOn && !isErr && answerReason(answer) == "" {
 			// Named as a call of the step would be (the same rule of the
 			// project of a call addressed by id).
@@ -209,6 +217,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			intent.Hold(rec, out)
 			rec.Held = true
+			retireApproved()
 			// Only a terminal result may settle an earlier create; an
 			// intermediate in-progress step keeps earlier cut creates open.
 			if _, isCreate := createdOf(name); !isCreate {
@@ -239,8 +248,14 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			forgetDeletedMadeFor(root, doneForMade, args, answer, r.sameRecordProject(firstNonEmptyStr(deletedProject, callProj)), eng)
 		}
 		intent.Close(rec, out)
+		if !isErr && answerReason(answer) == "" {
+			retireApproved()
+		}
 		if networkCreate(name) {
 			return // Earlier sends are closed only by observed evidence or a redeemed decision.
+		}
+		if decls[name].RetryReview != nil && (isErr || out.Reason != "" || out.Result == history.Error) {
+			return // A failed or refused retry never resolves an earlier unknown send.
 		}
 		settledOut := settledOf(out)
 		if answerRulesOnlyDestroy(answer) && !out.CleanupPending {
@@ -1626,6 +1641,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		// is another operation («Риск», conclusion 176, У4).
 		if (in.Name == resource && in.Target == target && (resource != "" || target != "")) ||
 			(in.Name == "" && answerNames(answer, in.Target)) ||
+			(in.Name == resource && resource != "" && target == "" && answerNames(answer, in.Target)) ||
 			(namelessCreate && (in.Name == "" || resource == "" || in.Name == resource) && in.Target == target && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
 			held = append(held, in)
 		}
@@ -2452,13 +2468,22 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		c.field = "vms"
 	}
 	parentArg, targetID, isDelete := strings.Cut(in.Target, "=")
-	// A continuation of provision targets the VM itself. Other targets
-	// of creates can be inputs (an image, subnet or parent cluster).
-	if c.id == continuedVMArg && parentArg == continuedVMArg && targetID != "" {
-		recordedVMID = targetID
-	}
-	if recordedVMID == "" && c.id == continuedVMArg && in.AcceptedID != "" {
-		recordedVMID = in.AcceptedID
+	// A create with an accepted ID or an own-resource target ID must match
+	// that exact ID in the list for all resource types, never falling back to
+	// name-only matching against a different resource.
+	if isCreate {
+		d, _ := deleteOf(c.delete)
+		if in.AcceptedID != "" && recordedVMID != "" && in.AcceptedID != recordedVMID {
+			return i18n.Tf("recorded IDs %s and %s do not match. The record remains open.",
+				"сохранённые ID %s и %s не совпадают. Запись остаётся открытой.",
+				quoteCloud(in.AcceptedID), quoteCloud(recordedVMID)), false, ""
+		}
+		if recordedVMID == "" && hasCreateIDTarget(in.Target, c, d) && targetID != "" {
+			recordedVMID = targetID
+		}
+		if recordedVMID == "" && in.AcceptedID != "" {
+			recordedVMID = in.AcceptedID
+		}
 	}
 	if !isCreate {
 		for _, cc := range allCreated() {
@@ -2535,8 +2560,12 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
 		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
 	case recordedVMID != "":
-		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
-			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
+		if c.id == continuedVMArg {
+			return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
+				"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
+		}
+		return i18n.Tf("no resource in %s has the recorded ID %s. The record remains open.",
+			"в %s нет ресурса с сохранённым ID %s. Запись остаётся открытой.", c.list, quoteCloud(recordedVMID)), false, ""
 	case isCreate:
 		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
 	case matches == 0:

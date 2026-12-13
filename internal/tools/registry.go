@@ -32,7 +32,6 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
-	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -285,8 +284,16 @@ type callRecords struct {
 	open    intent.Intent
 	hasOpen bool
 	// retireOnSend holds superseded open receipts approved by an explicit
-	// retry_confirmation decision; they close once the new write is marked sent.
+	// retry_confirmation decision; they close only once the approved retry
+	// completes without error (never on HTTP 4xx/5xx refusal or lost reply).
 	retireOnSend []intent.Intent
+	// provisionAdoptID binds a provision call to an existing VM UUID (from a
+	// held or observed receipt) so it may only adopt that VM or refuse, never
+	// fall back to CreateVM.
+	provisionAdoptID string
+	// releaseLock releases a per-target ReserveTarget lock as soon as the
+	// durable sent mark is persisted on disk.
+	releaseLock func()
 
 	// deletedProject, deletedNames, and deletedParent carry the cloud-verified
 	// canonical project ID, name(s), and optional parent ("arg=id") read by a
@@ -407,10 +414,10 @@ func markSent(ctx context.Context, parties func() []string) (marked bool, err er
 		return false, err
 	}
 	c.open.Sent = true
-	for _, old := range c.retireOnSend {
-		intent.Close(old, history.Outcome{Result: history.Unknown})
+	if c.releaseLock != nil {
+		c.releaseLock()
+		c.releaseLock = nil
 	}
-	c.retireOnSend = nil
 	return true, nil
 }
 
@@ -426,7 +433,7 @@ type callRecordsKey struct{}
 // answer what earlier calls left.
 func (r *Registry) budgeted(name string, next Handler) Handler {
 	_, isDelete := deleteOf(name)
-	hardBudget := isDelete || decls[name].ReserveTarget != nil
+	hardBudget := isDelete || (decls[name].ReserveTarget != nil && decls[name].Irreversible)
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			if raw, ok := args["project_id"].(string); ok {

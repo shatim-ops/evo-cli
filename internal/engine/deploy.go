@@ -197,7 +197,12 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			return nil // --dry-run
 		}
 		if opts.OnVMAccepted != nil && existing.VMID != "" {
-			_ = opts.OnVMAccepted(ctx, existing.VMID)
+			if err := opts.OnVMAccepted(ctx, existing.VMID); err != nil {
+				return clerrors.Wrap(clerrors.CodeConfigInvalid,
+					i18n.Tf("could not record accepted VM %q before redeploy", "не удалось записать ID ВМ %q перед повторным развёртыванием", existing.VMID),
+					i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."),
+					err)
+			}
 		}
 	}
 
@@ -1041,8 +1046,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			i18n.Tf("VM %q was created, but its deployment record could not be saved", "ВМ %q создана, но записать развёртывание не удалось", vm.ID),
 			i18n.T("Ask the server operator to reconcile the billed VM in the deployment state.", "Попросите оператора сервера сверить оплачиваемую ВМ с записями состояния."))
 	}
+	var acceptedErr error
 	if opts.OnVMAccepted != nil && vm.ID != "" {
-		_ = opts.OnVMAccepted(ctx, vm.ID)
+		acceptedErr = opts.OnVMAccepted(ctx, vm.ID)
 	}
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {
@@ -1053,6 +1059,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			i18n.Tf("VM %s is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
 				"ВМ %s работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", vm.ID),
 			e.deployStateError(err))
+	}
+	if acceptedErr != nil {
+		return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+			i18n.Tf("VM %q was created, but its ID could not be saved for recovery", "ВМ %q создана, но сохранить её ID для восстановления не удалось", vm.ID),
+			i18n.Tf("VM %q is billed and recorded in the state: check access to the state directory and verify the VM with 'evo vm get %q' before retrying.",
+				"ВМ %q тарифицируется и записана в state: проверьте доступ к каталогу состояния и проверьте ВМ через 'evo vm get %q' перед повтором.", vm.ID, vm.ID),
+			acceptedErr)
 	}
 	if createErr != nil {
 		return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,

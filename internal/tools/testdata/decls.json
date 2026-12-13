@@ -916,6 +916,7 @@
     "group": "vm",
     "project": true,
     "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.provisionRetryReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.provisionReserve",
     "created": "{id:vm_id lost: arg: none: list:vm_list field:vms listArgs:[] read: delete:destroy}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [

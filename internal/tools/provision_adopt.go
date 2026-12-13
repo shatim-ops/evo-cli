@@ -23,11 +23,14 @@ import (
 // folder — cut by the budget of its MCP call or by wait=false (D69) — with
 // its record: the repeat of the call adopts it and finishes it instead of
 // creating a second VM. The record is the evidence the VM is this folder's
-// own: a VM of the name the state does not hold is not adopted (D73). A
-// record whose VM the cloud no longer has is dropped when drop is set (the
-// call, not the preview, which writes nothing). nil, nil: nothing to adopt.
-func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool) (*state.DeploymentRecord, *provision.VM, error) {
-	if name == "" {
+// own: a VM of the name the state does not hold is not adopted (D73). When
+// wantID is non-empty, adoption is restricted to that exact VM UUID and a 404
+// on GetVM never drops the local record (the 404 may be temporary). A record
+// whose VM the cloud no longer has is dropped when drop is set and wantID is
+// empty (the call, not the preview, which writes nothing). nil, nil: nothing
+// to adopt.
+func creatingVM(ctx context.Context, eng *engine.Engine, name, wantID string, drop bool) (*state.DeploymentRecord, *provision.VM, error) {
+	if name == "" && wantID == "" {
 		return nil, nil, nil
 	}
 	path := state.DefaultPath(eng.StateDir)
@@ -43,10 +46,20 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 		if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
 			continue
 		}
-		if d.Source == state.SourceProvision && d.Status == "creating" && d.VMName == name &&
-			d.Region == eng.Config.Region {
-			rec = d
+		if d.Source != state.SourceProvision || d.Status != "creating" || d.Region != eng.Config.Region {
+			continue
 		}
+		if wantID != "" {
+			if d.VMID != wantID {
+				continue
+			}
+			if name != "" && d.VMName != "" && d.VMName != name {
+				continue
+			}
+		} else if d.VMName != name {
+			continue
+		}
+		rec = d
 	}
 	if rec == nil {
 		return nil, nil, nil
@@ -55,7 +68,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name string, drop bool)
 	var ce *clierrors.CLIError
 	switch {
 	case stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
-		if drop {
+		if drop && wantID == "" {
 			err := state.Update(path, stateLockWait, func(sf *state.File) error {
 				if callProject(ctx) == "" {
 					sf.RemoveDeployment(rec.ID)
@@ -147,6 +160,14 @@ const continuedVMDesc = "next_args VM"
 // VM of another name is not the one the call would adopt, and is refused
 // too. nil when the call names no VM (a call of its own, not a step) or
 // the VM is there under that name.
+func continuedVMNotFoundError(tool, id string) error {
+	return clierrors.New(clierrors.CodeVMNotFound,
+		i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created", "ВМ, которую продолжал вызов (%s), больше нет; новая не создана", id),
+		i18n.Tf("A new VM needs a new consent: ask the person; a call of %[1]s without %[2]s and without confirmed shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (destroy vm_id=%[3]s from the same folder) — ask the person.",
+			"Новой ВМ нужно новое согласие: спросите человека; вызов %[1]s без %[2]s и без confirmed покажет превью. Оборванный вызов мог оставить floating IP и запись этой ВМ в папке: убирать ли их (destroy vm_id=%[3]s из той же папки) — спросите человека.",
+			tool, continuedVMArg, id))
+}
+
 func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string]any, name string) error {
 	id := stringArg(args, continuedVMArg)
 	if id == "" {
@@ -164,11 +185,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 		// unasked («Риск», conclusion 129, У1). And what the cut call left
 		// — a floating IP, the folder's record — is named with its way
 		// out (axis 3, У2), for the person to decide.
-		return clierrors.New(clierrors.CodeVMNotFound,
-			i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created", "ВМ, которую продолжал вызов (%s), больше нет; новая не создана", id),
-			i18n.Tf("A new VM needs a new consent: ask the person; a call of %[1]s without %[2]s and without confirmed shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (destroy vm_id=%[3]s from the same folder) — ask the person.",
-				"Новой ВМ нужно новое согласие: спросите человека; вызов %[1]s без %[2]s и без confirmed покажет превью. Оборванный вызов мог оставить floating IP и запись этой ВМ в папке: убирать ли их (destroy vm_id=%[3]s из той же папки) — спросите человека.",
-				tool, continuedVMArg, id))
+		return continuedVMNotFoundError(tool, id)
 	}
 	if err != nil {
 		if tool == "provision" {

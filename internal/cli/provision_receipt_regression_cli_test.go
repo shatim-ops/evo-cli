@@ -521,3 +521,177 @@ func TestProvisionPollGETDropTimeout_KeepsAcceptedIDReceipt_CLI(t *testing.T) {
 	}
 	assertReceiptFilesAbsent(t, dir, recID)
 }
+
+// End-to-end CLI and MCP regression tests for flip-list visibility ([] -> [VM]
+// -> []) after a lost POST and unnamed MCP provision across seconds.
+func TestProvisionAudit_FlipListCLIAndUnnamedMCP(t *testing.T) {
+	t.Run("CLI --yes with [] -> [VM] -> [] list keeps POST==1", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			if jc, ok := e.Cloud.(jsonCloud); ok {
+				e.Cloud = cutProvisionCloud{jsonCloud: jc}
+			}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		const vmUUID = "dddddddd-dddd-4ddd-8ddd-ddddddddd901"
+		var mu sync.Mutex
+		postCount := 0
+		dropPost := true
+		listPhase := 0
+		inner := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" {
+				p := r.URL.Path
+				switch {
+				case r.Method == http.MethodPost && (p == "/api/v1.1/vms" || p == "/api/v1/vms"):
+					mu.Lock()
+					postCount++
+					drop := dropPost
+					mu.Unlock()
+					if drop {
+						return nil, errors.New("connection reset by peer")
+					}
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(rec, `{"id":%q,"name":"qa-flip","state":"creating"}`, vmUUID)
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+					mu.Lock()
+					phase := listPhase
+					if phase == 1 {
+						listPhase = 2
+					}
+					mu.Unlock()
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					if phase == 1 {
+						_, _ = fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"qa-flip","state":"active"}]}`, vmUUID)
+					} else {
+						_, _ = io.WriteString(rec, `{"items":[]}`)
+					}
+					return rec.Result(), nil
+				}
+			}
+			return inner(r)
+		}
+
+		oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+		t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+		confirm.StdinIsTTY = func() bool { return false }
+
+		newProcess()
+		code1, _, _ := runCLI(t, "", "--json", "--yes", "vm", "create", "qa-flip",
+			"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+		mu.Lock()
+		p1 := postCount
+		dropPost = false
+		listPhase = 1
+		mu.Unlock()
+		if code1 == 0 || p1 != 1 {
+			t.Fatalf("initial lost CLI create: code=%d posts=%d, want non-zero and posts=1", code1, p1)
+		}
+
+		// Repeat with --yes when vm_list flips [VM] -> []: must refuse without sending POST #2.
+		newProcess()
+		code2, out2, err2 := runCLI(t, "", "--json", "--yes", "vm", "create", "qa-flip",
+			"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+		mu.Lock()
+		p2 := postCount
+		mu.Unlock()
+		if code2 == 0 || p2 != 1 {
+			t.Fatalf("CLI --yes with flip-list sent duplicate POST: code=%d posts=%d\nstdout: %s\nstderr: %s", code2, p2, out2, err2)
+		}
+	})
+
+	t.Run("MCP stdio unnamed provision repeat in next second keeps POST==1", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			if jc, ok := e.Cloud.(jsonCloud); ok {
+				e.Cloud = cutProvisionCloud{jsonCloud: jc}
+			}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		now := time.Date(2026, 12, 13, 13, 0, 0, 0, time.UTC)
+		prevNow := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = prevNow })
+
+		var mu sync.Mutex
+		postCount := 0
+		dropPost := true
+		inner := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" {
+				p := r.URL.Path
+				switch {
+				case r.Method == http.MethodPost && (p == "/api/v1.1/vms" || p == "/api/v1/vms"):
+					mu.Lock()
+					postCount++
+					n := postCount
+					drop := dropPost
+					mu.Unlock()
+					if drop {
+						return nil, errors.New("connection reset by peer")
+					}
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(rec, `{"id":"dddddddd-dddd-4ddd-8ddd-%012d","name":"evo-next","state":"creating"}`, n)
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(rec, `{"items":[]}`)
+					return rec.Result(), nil
+				}
+			}
+			return inner(r)
+		}
+
+		newProcess()
+		agent := mcp.New(toolEngine, "fixture")
+		declareStateDir(agent)
+
+		args := map[string]any{
+			"no_public_ip":   true,
+			"wait":           false,
+			"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
+			"confirmed":      true,
+		}
+		r1, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": args})
+		mu.Lock()
+		p1 := postCount
+		dropPost = false
+		mu.Unlock()
+		if !r1.isErr || p1 != 1 {
+			t.Fatalf("initial unnamed MCP create: err=%v posts=%d text=%s", r1.isErr, p1, r1.text)
+		}
+
+		// Retry in the next second without name: must require retry_confirmation and keep POST == 1.
+		now = now.Add(2 * time.Second)
+		r2, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": args})
+		mu.Lock()
+		p2 := postCount
+		mu.Unlock()
+		var m2 map[string]any
+		_ = json.Unmarshal([]byte(r2.text), &m2)
+		interrupted, _ := m2["interrupted"].(map[string]any)
+		token, _ := interrupted["retry_confirmation"].(string)
+		if !r2.isErr || m2["status"] != "confirmation_required" || token == "" || p2 != 1 {
+			t.Fatalf("unnamed MCP retry must stop with retry_confirmation and posts=1: err=%v posts=%d text=%s", r2.isErr, p2, r2.text)
+		}
+	})
+}

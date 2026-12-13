@@ -7,6 +7,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -14,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -121,14 +126,81 @@ func (r *Registry) pendingAccessHint(in intent.Intent, checked *engine.Engine) s
 	return note
 }
 
+func provisionAdoptIDOf(ctx context.Context) string {
+	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && c != nil {
+		return c.provisionAdoptID
+	}
+	return ""
+}
+
+func setProvisionAdoptID(ctx context.Context, id string) {
+	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && c != nil {
+		c.provisionAdoptID = id
+	}
+}
+
+func provisionLockScope(project, vmName, contID string) string {
+	if vmName == "" && contID != "" {
+		return "provision\x00" + project + "\x00id=" + projectscope.Canonical(contID)
+	}
+	return "provision\x00" + project + "\x00" + vmName
+}
+
+// provisionReserve is the declarative ReserveTarget hook for provision.
+// It serializes pending-receipt inspection and intent opening across
+// processes sharing a state directory for the same (project, name) target
+// (or per-project unnamed target when name is omitted), holding the lock
+// until markSent durably records the send or the call exits.
+func provisionReserve(ctx context.Context, r *Registry, _ Tool, args map[string]any) (context.Context, func(), error) {
+	if !confirmAttempted(ctx) {
+		return ctx, nil, nil
+	}
+	root, rooted := r.stateDir()
+	if !rooted {
+		return ctx, nil, nil
+	}
+	project := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"))
+	if project == "" && r.newEngine != nil {
+		if eng, err := r.engineOfProjectCall(ctx, args); err == nil && eng != nil {
+			project = eng.Config.ProjectID
+		}
+	}
+	project = projectscope.Canonical(project)
+	if project == "" {
+		return ctx, nil, nil
+	}
+	scope := provisionLockScope(project, stringArg(args, "name"), stringArg(args, continuedVMArg))
+	lock, err := intent.LockCreate(ctx, intent.Dir(root), scope)
+	if err != nil {
+		if stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, context.Canceled) {
+			return ctx, nil, err
+		}
+		return ctx, nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not lock the state directory for this VM creation.", "Не удалось заблокировать каталог состояния для создания ВМ."),
+			i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err)
+	}
+	forgetPending(ctx)
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = lock.Close()
+		})
+	}
+	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
+		own.releaseLock = release
+	}
+	return ctx, release, nil
+}
+
 // provisionRetryReview is the declarative RetryReview hook for provision.
 // Before sending a new VM create request, it checks for any open sent
-// provision receipt for the same project and VM name. If the VM is now
-// listed in vm_list, non-held receipts are settled and normal planning
-// proceeds (which adopts a creating VM or refuses a taken name without
-// sending another create). While the VM is not listed, a repeat with the
-// prior consent (--yes / confirmed=true) stops and requires an explicit
-// one-use retry_confirmation decision.
+// provision receipt for the same project and VM name (or unnamed target).
+// When a receipt's VM is uniquely observed in vm_list, it either binds this
+// call exclusively to adopting that exact UUID or refuses immediately without
+// re-reading vm_list or falling back to CreateVM. While the VM is not listed,
+// or when multiple ID-less receipts share the name, a repeat with prior
+// consent (--yes / confirmed=true) stops and requires an explicit one-use
+// retry_confirmation decision.
 var provisionRetryReviewImpl func(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string
 
 func init() {
@@ -137,6 +209,82 @@ func init() {
 
 func provisionRetryReview(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string {
 	return provisionRetryReviewImpl(ctx, r, t, args, token, confirmed, preview)
+}
+
+type provisionListedVM struct {
+	id     string
+	name   string
+	status string
+}
+
+func listProvisionVMs(ctx context.Context, r *Registry, project string) ([]provisionListedVM, bool) {
+	t, ok := r.Lookup("vm_list")
+	if !ok || t.Handler == nil {
+		return nil, false
+	}
+	listCtx := ctx
+	if project != "" {
+		listCtx = withCallProject(listCtx, project)
+	}
+	listArgs := map[string]any{}
+	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && project != "" {
+		listArgs["project_id"] = project
+	}
+	text, isErr := t.Handler(listCtx, listArgs)
+	var m map[string]any
+	if isErr || json.Unmarshal([]byte(text), &m) != nil {
+		return nil, false
+	}
+	items, _ := m["vms"].([]any)
+	out := make([]provisionListedVM, 0, len(items))
+	for _, it := range items {
+		o, _ := it.(map[string]any)
+		status := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
+		if statusGone(status) {
+			continue
+		}
+		out = append(out, provisionListedVM{
+			id:     stringArg(o, "id"),
+			name:   stringArg(o, "name"),
+			status: status,
+		})
+	}
+	return out, true
+}
+
+func receiptExactVMID(in intent.Intent) string {
+	if in.AcceptedID != "" {
+		return in.AcceptedID
+	}
+	if id, ok := strings.CutPrefix(in.Target, continuedVMArg+"="); ok && id != "" {
+		return id
+	}
+	return ""
+}
+
+func provisionRetrySubject(vmName string) string {
+	if vmName != "" {
+		return quoteCloud(vmName)
+	}
+	return i18n.T("an unnamed VM", "безымянной ВМ")
+}
+
+func provisionObservedRefusal(ctx context.Context, eng *engine.Engine, vmName, id, status string) string {
+	if vmName != "" {
+		if slices.Contains(folderVMs(planDeploymentView(ctx, eng)), id) {
+			ans, _ := recordedVMResult(vmName, id, status)
+			return ans
+		}
+		ans, _ := foreignVMResult(vmName, id, status)
+		return ans
+	}
+	return errAnswer(clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("an earlier unnamed provision created VM %s; nothing new was created",
+			"предыдущий безымянный вызов provision создал ВМ %s; новая ВМ не создана",
+			provision.VMIDStatus(id, status)),
+		i18n.Tf("Check that VM with vm_get vm_id=%s; pass an explicit name if you want another VM.",
+			"Проверьте эту ВМ через vm_get vm_id=%s; если нужна ещё одна ВМ, укажите явное имя.", id)),
+		map[string]any{"existing_id": id})
 }
 
 func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string {
@@ -150,7 +298,7 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 	}
 	vmName := stringArg(args, "name")
 	root, rooted := r.stateDir()
-	if !rooted || vmName == "" {
+	if !rooted {
 		if token != "" && r.provisionHasProject(ctx, args) {
 			return safeRetryStop(false)
 		}
@@ -187,9 +335,11 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 	cur, fingerprint := eng.Maker(), makerFingerprint(eng)
 	sf, _ := state.Read(state.DefaultPath(root))
 
-	var pending []intent.Intent
 	var going []intent.Intent
-	var sources []string
+	var exactEligible []intent.Intent
+	var idlessEligible []intent.Intent
+	claimedIDs := map[string]bool{}
+	nameOnlyCount := 0
 	for _, in := range candidates {
 		inProj := projectscope.Canonical(in.ProjectID)
 		if r.projectBound {
@@ -222,27 +372,28 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 		}
 		if in.InFlight() {
 			going = append(going, in)
+			if exactID := receiptExactVMID(in); exactID != "" {
+				claimedIDs[exactID] = true
+			} else if in.Name != "" {
+				nameOnlyCount++
+			}
 			continue
 		}
 		if in.Counts && !in.Sent && !in.Held {
 			continue
 		}
-		if provisionStoppedAtBootFIP(sf, project, vmName, in) || provisionHasCreatingState(sf, project, in) {
+		if provisionStoppedAtBootFIP(sf, project, vmName, in) {
 			continue
 		}
-		listCtx := ctx
-		if project != "" {
-			listCtx = withCallProject(listCtx, project)
-		}
-		if _, listed, listedID := r.checkByList(listCtx, in, project); listed {
-			if !in.Held {
-				intent.Close(in, settledOutcome(in, listedID))
-				forgetPending(ctx)
+		if exactID := receiptExactVMID(in); exactID != "" {
+			claimedIDs[exactID] = true
+			exactEligible = append(exactEligible, in)
+		} else {
+			if in.Name != "" {
+				nameOnlyCount++
 			}
-			continue
+			idlessEligible = append(idlessEligible, in)
 		}
-		pending = append(pending, in)
-		sources = append(sources, in.Dir+"\x00"+in.ID)
 	}
 	if len(going) > 0 {
 		last := going[len(going)-1]
@@ -253,11 +404,105 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 			"message": i18n.Tf(
 				"An earlier %s of %s, started %s, has not returned yet: it is going on. A call now would create a second billed VM, so nothing was sent. Once it returns, %s shows the VM; whether to create another is the person's decision.",
 				"Предыдущий вызов %s для %s, начатый %s, ещё не вернулся: он идёт. Новый вызов может создать вторую платную ВМ, поэтому ничего не отправлено. Когда он вернётся, ВМ покажет %s; создавать ли ещё одну — решение человека.",
-				t.Name, quoteCloud(vmName), last.StartedAt.Local().Format("02.01.2006 15:04"), "vm_list",
+				t.Name, provisionRetrySubject(vmName), last.StartedAt.Local().Format("02.01.2006 15:04"), "vm_list",
 			),
 		})
 	}
+
+	var listedVMs []provisionListedVM
+	listLoaded := false
+	listOK := false
+	getListed := func() ([]provisionListedVM, bool) {
+		if !listLoaded {
+			listedVMs, listOK = listProvisionVMs(ctx, r, project)
+			listLoaded = true
+		}
+		return listedVMs, listOK
+	}
+
+	var pending []intent.Intent
+	var sources []string
+	var adoptID string
+	var observedID, observedStatus string
+
+	for _, in := range exactEligible {
+		exactID := receiptExactVMID(in)
+		adoptable := provisionHasCreatingStateFor(sf, project, vmName, exactID, eng)
+		if in.Held && adoptable {
+			adoptID = exactID
+			continue
+		}
+		vms, ok := getListed()
+		var matched *provisionListedVM
+		if ok {
+			for i := range vms {
+				if vms[i].id == exactID {
+					matched = &vms[i]
+					break
+				}
+			}
+		}
+		if matched != nil {
+			if adoptable {
+				adoptID = exactID
+				continue
+			}
+			if !in.Held {
+				intent.Close(in, settledOutcome(in, exactID))
+				forgetPending(ctx)
+			}
+			observedID, observedStatus = exactID, matched.status
+			continue
+		}
+		pending = append(pending, in)
+		sources = append(sources, in.Dir+"\x00"+in.ID)
+	}
+
+	for _, in := range idlessEligible {
+		// Unnamed receipts and ambiguous multi-receipt name groups cannot be
+		// matched unambiguously to a single listed VM and must stay open.
+		if in.Name == "" || nameOnlyCount > 1 {
+			pending = append(pending, in)
+			sources = append(sources, in.Dir+"\x00"+in.ID)
+			continue
+		}
+		vms, ok := getListed()
+		var matches []provisionListedVM
+		if ok {
+			for _, vm := range vms {
+				if vm.name == in.Name {
+					matches = append(matches, vm)
+				}
+			}
+		}
+		if len(matches) == 1 && matches[0].id != "" && !claimedIDs[matches[0].id] {
+			claimedIDs[matches[0].id] = true
+			if provisionHasCreatingStateFor(sf, project, vmName, matches[0].id, eng) {
+				adoptID = matches[0].id
+				continue
+			}
+			if !in.Held {
+				intent.Close(in, settledOutcome(in, matches[0].id))
+				forgetPending(ctx)
+			}
+			observedID, observedStatus = matches[0].id, matches[0].status
+			continue
+		}
+		pending = append(pending, in)
+		sources = append(sources, in.Dir+"\x00"+in.ID)
+	}
+
 	if len(pending) == 0 {
+		if adoptID != "" {
+			if token != "" {
+				return safeRetryStop(false)
+			}
+			setProvisionAdoptID(ctx, adoptID)
+			return ""
+		}
+		if observedID != "" {
+			return provisionObservedRefusal(ctx, eng, vmName, observedID, observedStatus)
+		}
 		if token != "" {
 			return safeRetryStop(false)
 		}
@@ -268,6 +513,9 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 	}
 	fresh, authorized := r.retryDecision(project, fingerprint, t.Name, vmName, "", r.canonArgs(t.Name, args), sources, token)
 	if authorized {
+		if observedID != "" {
+			return provisionObservedRefusal(ctx, eng, vmName, observedID, observedStatus)
+		}
 		if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
 			own.retireOnSend = append(own.retireOnSend, pending...)
 		}
@@ -294,7 +542,7 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 	warning := i18n.Tf(
 		"An earlier %s of %s, started %s, got no final confirmation — the request may have been accepted and the VM may not be listed in %s yet. Nothing was sent. A yes now may create a second billed VM: check %s first, ask the person whether to send one more %s, and pass retry_confirmation only after their explicit yes.",
 		"Предыдущий вызов %s для %s, начатый %s, не получил итогового подтверждения — запрос мог быть принят, а ВМ может ещё не отображаться в %s. Ничего не отправлено. «Да» сейчас может создать вторую платную ВМ: сначала проверьте %s, спросите человека, отправлять ли ещё один %s, и передавайте retry_confirmation только после его явного «да».",
-		t.Name, quoteCloud(vmName), last.StartedAt.Local().Format("02.01.2006 15:04"), "vm_list", "vm_list", t.Name,
+		t.Name, provisionRetrySubject(vmName), last.StartedAt.Local().Format("02.01.2006 15:04"), "vm_list", "vm_list", t.Name,
 	)
 	if was, _ := out["message"].(string); was != "" {
 		warning += " " + was
@@ -317,7 +565,7 @@ func (r *Registry) provisionHasProject(ctx context.Context, args map[string]any)
 // from a lost boot floating IP reservation before CreateVM was ever sent
 // (which has its own addressQuestion recovery flow in planProvision).
 func provisionStoppedAtBootFIP(sf *state.File, project, vmName string, in intent.Intent) bool {
-	if sf == nil || in.AcceptedID != "" || in.Held {
+	if sf == nil || vmName == "" || receiptExactVMID(in) != "" || in.Held {
 		return false
 	}
 	for _, m := range sf.LostFloatingIPs {
@@ -334,19 +582,28 @@ func provisionStoppedAtBootFIP(sf *state.File, project, vmName string, in intent
 	return false
 }
 
-// provisionHasCreatingState reports whether local state already tracks an
-// in-progress creating deployment for the held receipt's accepted VM ID
-// (so planProvision's creatingVM handles adoption or safe error reporting
-// without issuing a new CreateVM).
-func provisionHasCreatingState(sf *state.File, project string, in intent.Intent) bool {
-	if sf == nil || !in.Held || in.AcceptedID == "" {
+// provisionHasCreatingStateFor reports whether local state already tracks an
+// adoptable in-progress creating deployment for vmID in project.
+func provisionHasCreatingStateFor(sf *state.File, project, vmName, vmID string, eng *engine.Engine) bool {
+	if sf == nil || vmID == "" {
 		return false
 	}
-	for _, d := range sf.Deployments {
-		if d.VMID != in.AcceptedID || d.Status != "creating" {
+	for _, d := range sf.ActiveDeployments() {
+		if d.Source != state.SourceProvision || d.Status != "creating" || d.VMID != vmID {
 			continue
 		}
 		if project != "" && d.ProjectID != "" && projectscope.Canonical(d.ProjectID) != project {
+			continue
+		}
+		if eng != nil {
+			if eng.Config.Region != "" && d.Region != "" && d.Region != eng.Config.Region {
+				continue
+			}
+			if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
+				continue
+			}
+		}
+		if vmName != "" && d.VMName != "" && d.VMName != vmName {
 			continue
 		}
 		return true
