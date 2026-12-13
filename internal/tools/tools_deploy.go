@@ -1642,18 +1642,21 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	if err != nil {
 		return nil, err
 	}
-	projectID := eng.Config.ProjectID
+	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
 
 	// Resolve to a concrete FIP (id, address, state), before the question:
 	// one that is not there is already released (D26).
 	var fipID, fipIP, state string
 	onNAT := false
 	if id != "" {
-		f, e := eng.Cloud.GetFloatingIP(ctx, id)
+		f, e := eng.Cloud.GetFloatingIP(provision.WithExpectedProject(ctx, projectID), id)
 		if e != nil {
 			return answered(s.deleteFailed("release_floating_ip", id, fmt.Errorf(i18n.T("floating IP %q: %w", "адрес floating IP %q: %w"), id, e))), nil
 		}
-		if p := strings.TrimSpace(f.ProjectID); p != "" && stringArg(args, "project_id") != "" && projectscope.Canonical(p) != projectscope.Canonical(projectID) {
+		if p := strings.TrimSpace(f.ProjectID); p != "" && projectID != "" && projectscope.Canonical(p) != projectscope.Canonical(projectID) {
+			if s.projectBound {
+				return nil, notInProject(kindFIP, id)
+			}
 			return nil, clierrors.New(clierrors.CodeAPIError,
 				i18n.Tf("floating IP %q belongs to project %s, not %s; nothing was released",
 					"адрес floating IP %q принадлежит проекту %s, а не %s; ничего не освобождено", id, quoteCloud(p), projectID),
@@ -1671,6 +1674,13 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 				continue
 			}
 			if p := strings.TrimSpace(f.ProjectID); p != "" && projectID != "" && projectscope.Canonical(p) != projectscope.Canonical(projectID) {
+				if s.projectBound {
+					return nil, clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("floating IP %q in the list does not belong to the allowed project; nothing was released",
+							"адрес floating IP %q в списке не принадлежит разрешённому проекту; ничего не освобождено", ip),
+						i18n.T("Check list_floating_ips before retrying.",
+							"Проверьте list_floating_ips перед повтором."))
+				}
 				return nil, clierrors.New(clierrors.CodeAPIError,
 					i18n.Tf("floating IP %q in the list belongs to project %s, not %s; nothing was released",
 						"адрес floating IP %q в списке принадлежит проекту %s, а не %s; ничего не освобождено", ip, quoteCloud(p), projectID),

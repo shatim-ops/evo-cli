@@ -56,6 +56,17 @@ func TestGetFloatingIP_RequiresCompleteCardOrServiceAbsence(t *testing.T) {
 		{name: "ambiguous 410 gateway error_msg", status: 410, body: `{"error_msg":"Route not found","message":"floating ip gone"}`, wantReason: clierrors.CodeAPIError},
 		{name: "ambiguous 410 partial content range", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone"}`, contentRange: "bytes 0-10/100", wantReason: clierrors.CodeAPIError},
 		{name: "ambiguous 410 truncated", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone"}`, truncated: true, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 bare resource gone", status: 410, body: `{"message":"resource gone"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 generic code resource gone", status: 410, body: `{"code":"resource_gone","message":"resource gone"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 resource gone foreign id", status: 410, body: `{"code":5,"message":"resource gone","id":"fip-other"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 resource gone foreign resource_id", status: 410, body: `{"code":5,"message":"resource gone","resource_id":"fip-other"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 resource gone foreign uuid", status: 410, body: `{"code":5,"message":"resource gone","uuid":"fip-other"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 resource gone foreign project_id", status: 410, body: `{"code":5,"message":"resource gone","project_id":"proj-other"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 profile code foreign floating_ip_id", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"fip-other"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 profile code foreign id", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone","id":"fip-other"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 profile code foreign project_id", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone","project_id":"proj-other"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 wrong resource id field", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone","disk_id":"fip-1"}`, wantReason: clierrors.CodeAPIError},
+		{name: "service 410 matching id and project", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"fip-1","project_id":"proj-want"}`, wantReason: clierrors.CodeNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +86,7 @@ func TestGetFloatingIP_RequiresCompleteCardOrServiceAbsence(t *testing.T) {
 			})
 			defer srv.Close()
 
-			got, err := ReadFloatingIPForCleanup(t.Context(), adapter, id)
+			got, err := ReadFloatingIPForCleanup(WithExpectedProject(t.Context(), "proj-want"), adapter, id)
 			if reason := clierrors.Reason(err); reason != tc.wantReason {
 				t.Fatalf("GetFloatingIP: reason %q, want %q (err %v)", reason, tc.wantReason, err)
 			}

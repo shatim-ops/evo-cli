@@ -39,7 +39,7 @@ func (a *CloudRuAdapter) ListDisks(ctx context.Context, projectID string) ([]map
 // not there is a 404 error.
 func (a *CloudRuAdapter) GetDisk(ctx context.Context, diskID string) (map[string]any, error) {
 	path := fmt.Sprintf("/api/v1/disks/%s", seg(diskID))
-	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, verifyDiskMissing)
+	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, verifyDiskMissing(diskID))
 	if err != nil {
 		return nil, err
 	}
@@ -59,34 +59,37 @@ func (a *CloudRuAdapter) GetDisk(ctx context.Context, diskID string) (map[string
 }
 
 // A partial or redirected 404/410 does not establish that the recorded disk is gone.
-func verifyDiskMissing(req *http.Request, resp *http.Response) error {
-	defer resp.Body.Close()
-	if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
-		if resp.StatusCode == http.StatusGone {
+func verifyDiskMissing(diskID string) func(*http.Request, *http.Response) error {
+	return func(req *http.Request, resp *http.Response) error {
+		defer resp.Body.Close()
+		if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
+			if resp.StatusCode == http.StatusGone {
+				return clierrors.Wrap(clierrors.CodeAPIError,
+					i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
+					hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+			}
+			return invalidDiskReply()
+		}
+		body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusGone && !diskGoneReply(body, diskID, expectedProjectFrom(req.Context())) {
 			return clierrors.Wrap(clierrors.CodeAPIError,
 				i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
-				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: hideConsole(body)})
 		}
-		return invalidDiskReply()
+		return nil
 	}
-	body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == http.StatusGone && !diskGoneReply(body) {
-		return clierrors.Wrap(clierrors.CodeAPIError,
-			i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
-			hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: hideConsole(body)})
-	}
-	return nil
 }
 
 // diskGoneReply requires a service-confirmed 410 Gone specifically for the
 // requested disk. Routing/gateway errors, missing-parent errors, wrong
-// resource codes, and generic bare "Gone" bodies are rejected.
-func diskGoneReply(body []byte) bool {
-	code, message, ok := computeRefusal(body)
-	if !ok {
+// resource codes, generic bare messages without a service code, and replies
+// naming a different resource ID or project ID are rejected.
+func diskGoneReply(body []byte, wantID, wantProject string) bool {
+	fields, code, message, ok := computeRefusalFields(body)
+	if !ok || !refusalIdentityMatches(fields, "disk", wantID, wantProject) {
 		return false
 	}
 	if string(code) == "5" {
@@ -96,15 +99,17 @@ func diskGoneReply(body []byte) bool {
 		}
 		return false
 	}
-	hasSpecificCode := false
+	hasDiskCode := false
 	if code != nil {
 		var value string
 		if json.Unmarshal(code, &value) != nil {
 			return false
 		}
 		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "disk_not_found", "disk_gone", "disk_deleted", "volume_not_found", "volume_gone", "volume_deleted", "resource_gone":
-			hasSpecificCode = true
+		case "disk_not_found", "disk_gone", "disk_deleted", "volume_not_found", "volume_gone", "volume_deleted":
+			hasDiskCode = true
+		case "resource_gone":
+			// Generic code still requires a disk/volume-specific message below.
 		default:
 			return false
 		}
@@ -113,11 +118,10 @@ func diskGoneReply(body []byte) bool {
 	case "disk not found", "disk with this id is not found",
 		"disk gone", "disk is gone", "disk with this id is gone",
 		"disk deleted", "disk is deleted", "disk already deleted", "disk has been deleted", "disk was deleted",
-		"volume gone", "volume is gone", "volume deleted", "volume is deleted",
-		"resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		"volume gone", "volume is gone", "volume deleted", "volume is deleted":
 		return true
-	case "gone":
-		return hasSpecificCode
+	case "gone", "resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		return hasDiskCode
 	}
 	return false
 }

@@ -761,7 +761,8 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	// A disk that is not in the project is already deleted (D26): the
 	// preview asked consent for any id.
-	disk, err := eng.Cloud.GetDisk(ctx, diskID)
+	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
+	disk, err := eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, projectID), diskID)
 	if err != nil {
 		return answered(s.deleteFailed("disk_delete", diskID, err)), nil
 	}

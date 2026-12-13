@@ -663,7 +663,7 @@ func diskOwnerKind() *ownerKind {
 		if err != nil {
 			return nil, err
 		}
-		return eng.Cloud.GetDisk(ctx, id)
+		return eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, firstNonEmptyStr(callProject(ctx), eng.Config.ProjectID)), id)
 	}
 	return k
 }
@@ -794,11 +794,29 @@ var (
 	kindDisk = diskOwnerKind()
 	kindFIP  = inProjectList("floating IP", "list_floating_ips", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		fips, err := eng.Cloud.ListFloatingIPs(ctx, eng.Config.ProjectID)
-		ids := make([]string, 0, len(fips))
-		for _, f := range fips {
-			ids = append(ids, f.ID)
+		if err != nil {
+			return nil, err
 		}
-		return ids, err
+		wantProject := projectscope.Canonical(eng.Config.ProjectID)
+		conflicting := map[string]bool{}
+		candidates := make([]string, 0, len(fips))
+		for _, f := range fips {
+			if f == nil || strings.TrimSpace(f.ID) == "" {
+				continue
+			}
+			if p := strings.TrimSpace(f.ProjectID); p != "" && wantProject != "" && projectscope.Canonical(p) != wantProject {
+				conflicting[f.ID] = true
+				continue
+			}
+			candidates = append(candidates, f.ID)
+		}
+		ids := make([]string, 0, len(candidates))
+		for _, id := range candidates {
+			if !conflicting[id] {
+				ids = append(ids, id)
+			}
+		}
+		return ids, nil
 	}))
 	kindNAT = inProjectList("SNAT gateway", "snat_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		gws, err := eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID)

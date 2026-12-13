@@ -34,6 +34,7 @@ type networkDeletion struct {
 	intentDir, file string
 	observed        bool
 	standalone      bool
+	gen             uint64
 	before          []byte
 	made            madeCall
 	eng             *engine.Engine
@@ -51,6 +52,77 @@ func standaloneDeleteKey(mc madeCall) string {
 
 func standaloneDeleteLockScope(tool, project, target, id string) string {
 	return tool + ":delete\x00" + project + "\x00" + target + "\x00" + id
+}
+
+func standaloneDeleteGenDir(intentDir string) string {
+	return filepath.Join(intentDir, "deleting-gen")
+}
+
+func standaloneDeleteGenFile(intentDir, key string) string {
+	base := strings.TrimSuffix(key, ".json")
+	return filepath.Join(standaloneDeleteGenDir(intentDir), base+".gen")
+}
+
+func readStandaloneDeleteGen(intentDir, key string) (uint64, bool) {
+	data, err := config.ReadFileNoFollow(standaloneDeleteGenFile(intentDir, key))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, true
+	}
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// bumpStandaloneDeleteGenLocked advances the monotonic per-route delete
+// generation while holding intent.LockCreate for the standalone delete scope.
+func bumpStandaloneDeleteGenLocked(intentDir, key string) (uint64, bool) {
+	cur, ok := readStandaloneDeleteGen(intentDir, key)
+	if !ok {
+		return 0, false
+	}
+	dir := standaloneDeleteGenDir(intentDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, false
+	}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return 0, false
+	}
+	next := cur + 1
+	if config.WriteFileAtomic(standaloneDeleteGenFile(intentDir, key), []byte(strconv.FormatUint(next, 10)), 0o600) != nil {
+		return 0, false
+	}
+	return next, true
+}
+
+// snapshotStandaloneRouteDeleteGen records the route's standalone delete
+// generation before the pre-delete GET runs, so concurrent callers with a
+// stale GET observation cannot send a second DELETE after another caller
+// reserves, completes, or leaves an unknown DELETE outcome.
+func (r *Registry) snapshotStandaloneRouteDeleteGen(ctx context.Context, args map[string]any, routeID string) (uint64, bool) {
+	root, ok := r.stateDir()
+	if !ok || routeID == "" {
+		return 0, false
+	}
+	vpcID := projectscope.Canonical(stringArg(args, "vpc_id"))
+	if vpcID == "" {
+		return 0, false
+	}
+	eng, err := r.engineFor(ctx, nil)
+	if err != nil || eng == nil || eng.Config.ProjectID == "" || !r.admitRecordProject(eng.Config.ProjectID) {
+		return 0, false
+	}
+	key := standaloneDeleteKey(madeCall{
+		Tool:      "vpc_route_create",
+		Target:    "vpc_id=" + vpcID,
+		ProjectID: eng.Config.ProjectID,
+		ID:        routeID,
+	})
+	return readStandaloneDeleteGen(intent.Dir(root), key)
 }
 
 // An unknown return after a counted DELETE proves an attempt on a live ID.
@@ -125,6 +197,8 @@ func (r *Registry) reserveStandaloneRouteDelete(
 	ctx context.Context,
 	args map[string]any,
 	routeID string,
+	expectedGen uint64,
+	hasExpectedGen bool,
 	resolvePending func(context.Context, *networkDeletion, string) (string, bool, bool),
 ) (reserved *networkDeletion, created bool, answer string, isErr, handled bool) {
 	root, ok := r.stateDir()
@@ -150,7 +224,7 @@ func (r *Registry) reserveStandaloneRouteDelete(
 	scope := standaloneDeleteLockScope("vpc_route_create", projectscope.Canonical(eng.Config.ProjectID), target, routeID)
 
 	for attempt := 0; attempt < 2; attempt++ {
-		existing, freshlyReserved, stop := r.tryReserveStandaloneRouteDelete(ctx, intentDir, dir, scope, eng, fp, target, routeID)
+		existing, freshlyReserved, stale, stop := r.tryReserveStandaloneRouteDelete(ctx, intentDir, dir, scope, eng, fp, target, routeID, expectedGen, hasExpectedGen)
 		if stop {
 			return nil, false, safeRetryStop(false), true, true
 		}
@@ -163,8 +237,16 @@ func (r *Registry) reserveStandaloneRouteDelete(
 		if ans, errOut, done := resolvePending(ctx, existing, ""); done {
 			return nil, false, ans, errOut, true
 		}
+		if stale {
+			// Another caller changed this route's delete state after our GET
+			// began (e.g., returned 503/unknown or finished DELETE). Do not
+			// issue a second DELETE based on a stale GET observation.
+			return nil, false, safeRetryStop(false), true, true
+		}
 		if len(existing.before) == 0 {
-			// resolvePending retired a refused or expired standalone receipt.
+			// resolvePending retired a refused or expired standalone receipt
+			// that was already present before our GET.
+			expectedGen = existing.gen
 			continue
 		}
 		// Existing receipt has no operation and its sender is no longer active;
@@ -179,10 +261,12 @@ func (r *Registry) tryReserveStandaloneRouteDelete(
 	intentDir, dir, scope string,
 	eng *engine.Engine,
 	fp, target, routeID string,
-) (existing, reserved *networkDeletion, stop bool) {
+	expectedGen uint64,
+	hasExpectedGen bool,
+) (existing, reserved *networkDeletion, stale, stop bool) {
 	lock, err := intent.LockCreate(ctx, intentDir, scope)
 	if err != nil {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 	defer lock.Close()
 
@@ -202,10 +286,15 @@ func (r *Registry) tryReserveStandaloneRouteDelete(
 	}
 	mc.DeleteMAC = mc.deleteMAC(eng)
 	if len(mc.DeleteMAC) == 0 {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 	key := standaloneDeleteKey(mc)
 	file := filepath.Join(dir, key)
+	curGen, genOK := readStandaloneDeleteGen(intentDir, key)
+	if !genOK {
+		return nil, nil, false, true
+	}
+	stale = hasExpectedGen && curGen != expectedGen
 
 	if data, err := config.ReadFileNoFollow(file); err == nil {
 		var prior madeCall
@@ -216,38 +305,53 @@ func (r *Registry) tryReserveStandaloneRouteDelete(
 			projectscope.Canonical(prior.ProjectID) != projectscope.Canonical(eng.Config.ProjectID) ||
 			!prior.sameNetworkMaker(eng) ||
 			!prior.deleting(eng) {
-			return nil, nil, true
+			return nil, nil, stale, true
 		}
 		return &networkDeletion{
 			intentDir:  intentDir,
 			file:       file,
 			standalone: true,
+			gen:        curGen,
 			before:     data,
 			made:       prior,
 			eng:        eng,
-		}, nil, false
+		}, nil, stale, false
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, true
+		return nil, nil, stale, true
+	}
+
+	if stale {
+		// Another caller already reserved and completed/retired a delete of
+		// this route after our pre-delete GET started.
+		return nil, nil, true, true
 	}
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 	data, err := json.Marshal(mc)
-	if err != nil || config.WriteFileAtomic(file, data, 0600) != nil {
-		return nil, nil, true
+	if err != nil {
+		return nil, nil, false, true
+	}
+	nextGen, ok := bumpStandaloneDeleteGenLocked(intentDir, key)
+	if !ok {
+		return nil, nil, false, true
+	}
+	if config.WriteFileAtomic(file, data, 0600) != nil {
+		return nil, nil, false, true
 	}
 	return nil, &networkDeletion{
 		intentDir:  intentDir,
 		file:       file,
 		standalone: true,
+		gen:        nextGen,
 		before:     data,
 		made:       mc,
 		eng:        eng,
-	}, false
+	}, false, false
 }
 
 // The signed delete operation records that this exact object and key were
@@ -356,19 +460,42 @@ func (d *networkDeletion) replaceLocked(next *madeCall) bool {
 		return false
 	}
 	if next == nil {
+		var nextGen uint64
+		if d.standalone {
+			var ok bool
+			if nextGen, ok = bumpStandaloneDeleteGenLocked(d.intentDir, filepath.Base(d.file)); !ok {
+				return false
+			}
+		}
 		forgetMadeOf(d.intentDir, d.file)
 		if _, err := os.Lstat(d.file); !os.IsNotExist(err) {
 			return false
 		}
 		d.before = nil
 		d.made = madeCall{}
+		if d.standalone {
+			d.gen = nextGen
+		}
 		return true
 	}
 	data, err := json.Marshal(next)
-	if err != nil || config.WriteFileAtomic(d.file, data, 0600) != nil {
+	if err != nil {
+		return false
+	}
+	var nextGen uint64
+	if d.standalone {
+		var ok bool
+		if nextGen, ok = bumpStandaloneDeleteGenLocked(d.intentDir, filepath.Base(d.file)); !ok {
+			return false
+		}
+	}
+	if config.WriteFileAtomic(d.file, data, 0600) != nil {
 		return false
 	}
 	d.before, d.made = data, *next
+	if d.standalone {
+		d.gen = nextGen
+	}
 	return true
 }
 
@@ -484,14 +611,19 @@ func hasLiveNamedRowID(rows []map[string]any, name, id string) bool {
 // acknowledgment binds its operation to the observed ID for a later poll.
 func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 	return func(ctx context.Context, args map[string]any) (*Plan, error) {
+		standaloneAsync := create == "vpc_route_create"
+		tool := decls[create].Created.delete
+		id := stringArg(args, decls[tool].Delete.arg)
+		var preGen uint64
+		var hasPreGen bool
+		if standaloneAsync {
+			preGen, hasPreGen = r.snapshotStandaloneRouteDeleteGen(ctx, args, id)
+		}
 		receipts := r.deletionReceipts(ctx, create)
 		p, err := plan(ctx, args)
-		standaloneAsync := create == "vpc_route_create"
 		if err != nil || (len(receipts) == 0 && !standaloneAsync) {
 			return p, err
 		}
-		tool := decls[create].Created.delete
-		id := stringArg(args, decls[tool].Delete.arg)
 		async := receiptOperation(create) != ""
 		retireReceipt := func(target *networkDeletion) {
 			for i := range receipts {
@@ -572,6 +704,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							return safeRetryStop(false), true, true
 						}
 						return "", false, false
+					}
+					if hasPreGen {
+						preGen = d.gen
 					}
 					retireReceipt(d)
 				} else {
@@ -663,7 +798,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				}
 				var ans string
 				var isErr, handled bool
-				d, createdStandalone, ans, isErr, handled = r.reserveStandaloneRouteDelete(ctx, args, id, resolvePending)
+				d, createdStandalone, ans, isErr, handled = r.reserveStandaloneRouteDelete(ctx, args, id, preGen, hasPreGen, resolvePending)
 				if handled {
 					return ans, isErr
 				}

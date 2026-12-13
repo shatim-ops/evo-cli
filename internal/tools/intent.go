@@ -266,6 +266,8 @@ func answerSettlesEarlier(tool, answer string, out history.Outcome) bool {
 // for the same tool, key, project, and mutable selector targeted a different
 // resolved resource ID than resolvedID.
 func (r *Registry) priorDeleteTargetMismatch(ctx context.Context, eng *engine.Engine, tool, projectID, selector, targetArg, resolvedID string) (string, bool) {
+	selector = strings.TrimSpace(selector)
+	resolvedID = strings.TrimSpace(resolvedID)
 	if tool == "" || selector == "" || targetArg == "" || resolvedID == "" {
 		return "", false
 	}
@@ -291,7 +293,7 @@ func (r *Registry) priorDeleteTargetMismatch(ctx context.Context, eng *engine.En
 		if own != nil && own.hasOpen && in.ID == own.open.ID {
 			continue
 		}
-		if in.Tool != tool || in.Name != selector {
+		if in.Tool != tool || strings.TrimSpace(in.Name) != selector {
 			continue
 		}
 		if !(in.Sent || !in.Counts) {
@@ -308,6 +310,7 @@ func (r *Registry) priorDeleteTargetMismatch(ctx context.Context, eng *engine.En
 			continue
 		}
 		arg, priorID, ok := strings.Cut(in.Target, "=")
+		priorID = strings.TrimSpace(priorID)
 		if !ok || arg != targetArg || priorID == "" || priorID == resolvedID {
 			continue
 		}
@@ -569,11 +572,30 @@ var waitArgs = map[string]bool{"wait": true, "wait_seconds": true}
 // (CLISpec.SecretFiles) — a secret does not enter the print at all, so two
 // calls that differ only in it are one call, as they were before the
 // print («Риск», conclusion 177, У4).
+// normalizeDeleteSelector applies the same whitespace trimming as the planner
+// (oneOfArgs) so intent names, canonical arguments, and repeat checks agree.
+func normalizeDeleteSelector(tool, arg, value string) string {
+	if tool == "release_floating_ip" && (arg == "ip_address" || arg == "id") {
+		return strings.TrimSpace(value)
+	}
+	return value
+}
+
+func sameIntentName(tool, a, b string) bool {
+	if tool == "release_floating_ip" {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return a == b
+}
+
 func (r *Registry) canonArgs(name string, args map[string]any) []byte {
 	t, _ := r.Lookup(name)
 	sig := make(map[string]any, len(args))
 	for k, v := range args {
 		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
+			if sv, ok := v.(string); ok {
+				v = normalizeDeleteSelector(name, k, sv)
+			}
 			sig[k] = v
 		}
 	}
@@ -1259,7 +1281,7 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 		if r.projectBound && (in.OpenedHere() || (own != nil && slices.Contains(own.ids, in.ID))) {
 			continue
 		}
-		if in.Tool == name && in.Name == resource && in.Target == target && in.Key != nil {
+		if in.Tool == name && sameIntentName(name, in.Name, resource) && in.Target == target && in.Key != nil {
 			same = append(same, in)
 		}
 	}
@@ -1313,7 +1335,9 @@ func intentResource(tool string, args map[string]any) (name, target string) {
 			continue
 		}
 		if v, _ := args[a.name].(string); v != "" {
-			return name, a.name + "=" + v
+			if v = normalizeDeleteSelector(tool, a.name, v); v != "" {
+				return name, a.name + "=" + v
+			}
 		}
 	}
 	// A delete that also accepts an alternative selector (such as ip_address
@@ -1329,7 +1353,9 @@ func intentResource(tool string, args map[string]any) (name, target string) {
 						continue
 					}
 					if v, _ := args[alt].(string); v != "" {
-						return v, ""
+						if v = normalizeDeleteSelector(tool, alt, v); v != "" {
+							return v, ""
+						}
 					}
 				}
 			}
@@ -1544,7 +1570,7 @@ func callOn(tool string, args map[string]any) callResource {
 // names tells a record of the resource: by its name or by its target,
 // whichever tool left it — a delete after a cut create of it.
 func (c callResource) names(in intent.Intent) bool {
-	return c.name != "" && in.Name == c.name || c.target != "" && in.Target == c.target
+	return c.name != "" && sameIntentName(in.Tool, in.Name, c.name) || c.target != "" && in.Target == c.target
 }
 
 // foldPendingAfter is how many records of cut calls the first answer and

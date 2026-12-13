@@ -364,7 +364,7 @@ func ReadFloatingIPForCleanup(ctx context.Context, cloud CloudAPI, id string) (*
 // GetFloatingIP retrieves a floating IP by ID via GET /api/v1/floating-ips/{id}.
 func (a *CloudRuAdapter) GetFloatingIP(ctx context.Context, id string) (*FloatingIP, error) {
 	path := fmt.Sprintf("/api/v1/floating-ips/%s", seg(id))
-	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, verifyFloatingIPMissing)
+	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, verifyFloatingIPMissing(id))
 	if err != nil {
 		return nil, err
 	}
@@ -387,39 +387,42 @@ func (a *CloudRuAdapter) GetFloatingIP(ctx context.Context, id string) (*Floatin
 	return &fip, nil
 }
 
-func verifyFloatingIPMissing(req *http.Request, resp *http.Response) error {
-	defer resp.Body.Close()
-	if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
-		if resp.StatusCode == http.StatusGone {
-			return clierrors.Wrap(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."), hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+func verifyFloatingIPMissing(fipID string) func(*http.Request, *http.Response) error {
+	return func(req *http.Request, resp *http.Response) error {
+		defer resp.Body.Close()
+		if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
+			if resp.StatusCode == http.StatusGone {
+				return clierrors.Wrap(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."), hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+			}
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
 		}
-		return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
-	}
-	body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode == http.StatusGone {
-		if !floatingIPGoneReply(body) {
-			return clierrors.Wrap(clierrors.CodeAPIError,
-				i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."),
-				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: hideConsole(body)})
+		body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusGone {
+			if !floatingIPGoneReply(body, fipID, expectedProjectFrom(req.Context())) {
+				return clierrors.Wrap(clierrors.CodeAPIError,
+					i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."),
+					hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: hideConsole(body)})
+			}
+			return nil
+		}
+		strict, _ := req.Context().Value(cleanupIPReadKey{}).(bool)
+		if strict && !floatingIPMissingReply(body) {
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
 		}
 		return nil
 	}
-	strict, _ := req.Context().Value(cleanupIPReadKey{}).(bool)
-	if strict && !floatingIPMissingReply(body) {
-		return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
-	}
-	return nil
 }
 
 // floatingIPGoneReply requires a service-confirmed 410 Gone specifically for
 // the requested floating IP. Routing/gateway errors, missing-parent errors,
-// wrong resource codes, and generic bare "Gone" bodies are rejected.
-func floatingIPGoneReply(body []byte) bool {
-	code, message, ok := computeRefusal(body)
-	if !ok {
+// wrong resource codes, generic bare messages without a service code, and
+// replies naming a different resource ID or project ID are rejected.
+func floatingIPGoneReply(body []byte, wantID, wantProject string) bool {
+	fields, code, message, ok := computeRefusalFields(body)
+	if !ok || !refusalIdentityMatches(fields, "floating_ip", wantID, wantProject) {
 		return false
 	}
 	if string(code) == "5" {
@@ -429,15 +432,17 @@ func floatingIPGoneReply(body []byte) bool {
 		}
 		return false
 	}
-	hasSpecificCode := false
+	hasFIPCode := false
 	if code != nil {
 		var value string
 		if json.Unmarshal(code, &value) != nil {
 			return false
 		}
 		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "floating_ip_not_found", "floating_ip_gone", "floating_ip_deleted", "resource_gone":
-			hasSpecificCode = true
+		case "floating_ip_not_found", "floating_ip_gone", "floating_ip_deleted":
+			hasFIPCode = true
+		case "resource_gone":
+			// Generic code still requires a floating-IP-specific message below.
 		default:
 			return false
 		}
@@ -445,11 +450,10 @@ func floatingIPGoneReply(body []byte) bool {
 	switch message {
 	case "floating ip not found", "floating ip with this id is not found", "floatingip with this id is not found",
 		"floating ip gone", "floating ip is gone", "floating ip with this id is gone",
-		"floating ip deleted", "floating ip is deleted", "floating ip already deleted", "floating ip has been deleted", "floating ip was deleted",
-		"resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		"floating ip deleted", "floating ip is deleted", "floating ip already deleted", "floating ip has been deleted", "floating ip was deleted":
 		return true
-	case "gone":
-		return hasSpecificCode
+	case "gone", "resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		return hasFIPCode
 	}
 	return false
 }

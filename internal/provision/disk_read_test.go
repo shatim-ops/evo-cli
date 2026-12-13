@@ -41,6 +41,17 @@ func TestGetDiskRequiresACompleteReply(t *testing.T) {
 		{"ambiguous 410 wrong resource", `{"code":"floating_ip_gone","message":"floating ip gone"}`, 410, false, false, clierrors.CodeAPIError},
 		{"ambiguous 410 truncated", `{"code":"disk_gone","message":"disk gone"}`, 410, false, true, clierrors.CodeAPIError},
 		{"ambiguous 410 partial", `{"code":"disk_gone","message":"disk gone"}`, 410, true, false, clierrors.CodeAPIError},
+		{"ambiguous 410 bare resource gone", `{"message":"resource gone"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 generic code resource gone", `{"code":"resource_gone","message":"resource gone"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 resource gone foreign id", `{"code":5,"message":"resource gone","id":"disk-other"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 resource gone foreign resource_id", `{"code":5,"message":"resource gone","resource_id":"disk-other"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 resource gone foreign uuid", `{"code":5,"message":"resource gone","uuid":"disk-other"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 resource gone foreign project_id", `{"code":5,"message":"resource gone","project_id":"proj-other"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 profile code foreign disk_id", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-other"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 profile code foreign id", `{"code":"disk_gone","message":"disk gone","id":"disk-other"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 profile code foreign project_id", `{"code":"disk_gone","message":"disk gone","project_id":"proj-other"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 wrong resource id field", `{"code":"disk_gone","message":"disk gone","floating_ip_id":"disk-test"}`, 410, false, false, clierrors.CodeAPIError},
+		{"service 410 matching id and project", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project_id":"proj-want"}`, 410, false, false, clierrors.CodeNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +68,7 @@ func TestGetDiskRequiresACompleteReply(t *testing.T) {
 				fmt.Fprint(w, tc.body)
 			})
 			defer srv.Close()
-			m, err := adapter.GetDisk(t.Context(), "disk-test")
+			m, err := adapter.GetDisk(WithExpectedProject(t.Context(), "proj-want"), "disk-test")
 			if reason := clierrors.Reason(err); reason != tc.wantReason || (err != nil && m != nil) || (err == nil && m["id"] != "disk-test") {
 				t.Fatalf("card=%v err=%v reason=%s, want %s", m, err, reason, tc.wantReason)
 			}
