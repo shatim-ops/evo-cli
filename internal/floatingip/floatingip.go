@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -98,6 +99,15 @@ func HasCreateMarker(description string) bool {
 	return strings.HasPrefix(description, CreateDescriptionPrefix) && len(description) > len(CreateDescriptionPrefix)
 }
 
+// ReserveHooks persist an in-flight floating IP create attempt before POST
+// /floating-ips, clear it on definite refusal, and persist the created resource
+// ID as soon as it is known — before any subsequent network call.
+type ReserveHooks struct {
+	BeforeCreate func(attempt string) error
+	OnRefused    func(attempt string)
+	OnCreated    func(fip *provision.FloatingIP, attempt string) error
+}
+
 // Reserve sends the create of req once. An answer with the address is the
 // address; a refusal (Refused) is its error — the caller may send another.
 // Any other outcome — no answer, a 5xx, an answer without an id, a cut —
@@ -105,10 +115,20 @@ func HasCreateMarker(description string) bool {
 // those matching both the request description and own. A LostError keeps
 // the attempt for a later check. interval is
 // the pause between the reads of a cut call; say, when not nil, shows what
-// the call does while it reads.
+// the call does while it reads. Optional hooks persist the attempt before
+// POST and the created ID before any subsequent network call.
 func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.CreateFloatingIPRequest,
-	own func(provision.FloatingIP) bool, interval time.Duration, say func(string)) (*provision.FloatingIP, error) {
+	own func(provision.FloatingIP) bool, interval time.Duration, say func(string), optHooks ...ReserveHooks) (*provision.FloatingIP, error) {
+	var hooks ReserveHooks
+	if len(optHooks) > 0 {
+		hooks = optHooks[0]
+	}
 	req.Description = CreateDescriptionPrefix + rand.Text()
+	if hooks.BeforeCreate != nil {
+		if err := hooks.BeforeCreate(req.Description); err != nil {
+			return nil, err
+		}
+	}
 	fip, err := cloud.CreateFloatingIP(ctx, req)
 	// A caller that sent secret VM metadata may need to reject an echo
 	// before the reservation is reported or recorded.
@@ -122,9 +142,18 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	// an assigned public IP and attachment must verify IPAddress and binding
 	// before treating the network step as complete.
 	if err == nil && fip != nil && fip.ID != "" {
+		if fip.Name == "" {
+			fip.Name = req.Name
+		}
+		if hooks.OnCreated != nil {
+			_ = hooks.OnCreated(fip, req.Description)
+		}
 		return fip, nil
 	}
 	if Refused(err) {
+		if hooks.OnRefused != nil {
+			hooks.OnRefused(req.Description)
+		}
 		return nil, err
 	}
 	if err == nil {
@@ -132,6 +161,12 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	}
 	match := func(f provision.FloatingIP) bool { return f.Description == req.Description && (own == nil || own(f)) }
 	if f := Lookup(ctx, cloud, req.ProjectID, req.Name, match, interval, say); f != nil {
+		if f.Name == "" {
+			f.Name = req.Name
+		}
+		if hooks.OnCreated != nil {
+			_ = hooks.OnCreated(f, req.Description)
+		}
 		return f, nil
 	}
 	return nil, &LostError{Name: req.Name, Attempt: req.Description, Err: err}
@@ -258,6 +293,20 @@ func Forget(sf *state.File, mark state.LostFloatingIP) {
 	}
 }
 
+// ForgetByID removes any receipt in projectID whose confirmed ID matches id.
+func ForgetByID(sf *state.File, projectID, id string) {
+	if sf == nil || id == "" {
+		return
+	}
+	want := projectscope.Canonical(projectID)
+	sf.LostFloatingIPs = slices.DeleteFunc(sf.LostFloatingIPs, func(m state.LostFloatingIP) bool {
+		return m.ID == id && (want == "" || projectscope.Canonical(m.ProjectID) == want)
+	})
+	if len(sf.LostFloatingIPs) == 0 {
+		sf.LostFloatingIPs = nil
+	}
+}
+
 // Answer records that a person answered the question about the mark of
 // name: the mark stays (the first address may still come), and asks no
 // more.
@@ -327,6 +376,36 @@ func SettleIn(fips []*provision.FloatingIP, sf *state.File, projectID, vmName, v
 	for _, m := range marks {
 		if f := addressOfMark(fips, m, own); f != nil {
 			Forget(sf, m)
+			return f, nil
+		}
+		if !m.Answered && ask == nil {
+			m := m
+			ask = &m
+		}
+	}
+	if ask != nil {
+		return nil, &AskError{Mark: *ask}
+	}
+	return nil, nil
+}
+
+// SettleKeepIn is like SettleIn, but records the confirmed ID on the matching
+// receipt instead of forgetting it immediately: callers keep the receipt on
+// disk until the floating IP is durably recorded on the VM's deployment record
+// or deleted, so a crash before CreateVM finishes never loses the ID.
+func SettleKeepIn(fips []*provision.FloatingIP, sf *state.File, projectID, vmName, vmID string,
+	own func(provision.FloatingIP) bool) (*provision.FloatingIP, error) {
+	marks := Of(sf, projectID, vmName, vmID)
+	if len(marks) == 0 {
+		return nil, nil
+	}
+	var ask *state.LostFloatingIP
+	for _, m := range marks {
+		if f := addressOfMark(fips, m, own); f != nil {
+			if m.ID == "" {
+				m.ID = f.ID
+				Note(sf, m)
+			}
 			return f, nil
 		}
 		if !m.Answered && ask == nil {
@@ -501,7 +580,7 @@ func sameMaker(a, b *state.Maker) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return *a == *b
+	return a.ServiceAccountID == b.ServiceAccountID && a.KeyID == b.KeyID
 }
 
 // Release cleans up addresses identified by the create attempt. Once an ID is

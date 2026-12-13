@@ -29,6 +29,11 @@ type DeploymentRecord struct {
 	// evo resumed/continued it and was not proved to be created by evo: destroy
 	// keeps it by default and only releases it when release_ip=true is explicit.
 	FloatingIPExternal bool `json:"floating_ip_external,omitempty"`
+	// FloatingIPConflict records that FloatingIPID (or PendingFloatingIPID) was
+	// observed bound to another VM or NAT gateway. A subsequent 404 on that ID
+	// keeps the conflict and original ID intact until explicit reconciliation
+	// instead of creating a new floating IP.
+	FloatingIPConflict bool `json:"floating_ip_conflict,omitempty"`
 	// A legacy receipt that was ambiguous stays pending across empty lists.
 	LegacyFloatingIPPending bool `json:"legacy_floating_ip_pending,omitempty"`
 	// Each entry records the human's independent evidence for one exact receipt.

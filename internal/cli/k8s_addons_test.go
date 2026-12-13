@@ -640,14 +640,38 @@ func TestK8sAddAddon_StrictResolveMode(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(prev) })
 	api := withAddonAPI(t)
 
-	for _, bad := range []string{"overwrite", "None", "OVERWRITE ", "bogus"} {
+	for _, bad := range []string{"", "   ", "overwrite", "None", "OVERWRITE ", " NONE", "bogus"} {
 		_, errOut, code := execCLI(t, "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", bad)
 		if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE: resolve_mode: the value is not one of NONE, OVERWRITE") {
 			t.Errorf("--resolve-mode %q: exit %d, want 1 USAGE with exact enum error:\n%s", bad, code, errOut)
 		}
 	}
+	// Explicit empty flag form (--resolve-mode=) and tools call (--arg resolve_mode=)
+	// must also be rejected with USAGE and 0 HTTP calls in EN, RU, and JSON.
+	for _, argv := range [][]string{
+		{"k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode="},
+		{"--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode="},
+		{"tools", "call", "k8s_add_addon", "--arg", "cluster_id=" + addonClusterID, "--arg", "name=cert-manager", "--arg", "resolve_mode="},
+	} {
+		_, errOut, code := execCLI(t, argv...)
+		if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE") || !strings.Contains(errOut, "resolve_mode: the value is not one of NONE, OVERWRITE") {
+			t.Errorf("%v: exit %d, want 1 USAGE with exact enum error:\n%s", argv, code, errOut)
+		}
+	}
+	i18n.SetLang(i18n.RU)
+	_, errOutRU, codeRU := execCLI(t, "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode=")
+	if codeRU != clerrors.ExitGeneral || !strings.Contains(errOutRU, "USAGE") {
+		t.Errorf("RU --resolve-mode=: exit %d, want 1 USAGE:\n%s", codeRU, errOutRU)
+	}
+	i18n.SetLang(i18n.EN)
 	if len(api.reqs) != 0 {
 		t.Fatalf("invalid --resolve-mode reached the API: %v", api.reqs)
+	}
+
+	// Omitting --resolve-mode still defaults to RESOLVE_CONFLICTS_MODE_NONE.
+	outDefault, errDefault, codeDefault := execCLI(t, "--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--dry-run")
+	if codeDefault != 0 || !strings.Contains(outDefault+errDefault, `"RESOLVE_CONFLICTS_MODE_NONE"`) {
+		t.Errorf("omitted --resolve-mode --dry-run: exit %d, want 0 with RESOLVE_CONFLICTS_MODE_NONE:\nout=%s\nerr=%s", codeDefault, outDefault, errDefault)
 	}
 
 	for mode, wantAPI := range map[string]string{

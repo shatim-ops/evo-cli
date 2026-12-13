@@ -130,9 +130,10 @@ type Plan struct {
 	// binds that ID to the VM recorded under this plan so another VM cannot
 	// inherit it. RecordedFIPOwned records whether local state carries explicit
 	// evo provenance proof for RecordedFIPID.
-	RecordedFIPID    string `json:"-"`
-	RecordedFIPVMID  string `json:"-"`
-	RecordedFIPOwned bool   `json:"-"`
+	RecordedFIPID       string `json:"-"`
+	RecordedFIPVMID     string `json:"-"`
+	RecordedFIPOwned    bool   `json:"-"`
+	RecordedFIPConflict bool   `json:"-"`
 	// PendingFIPID tracks a floating IP ID for resuming an unfinished apply
 	// without granting automatic evo release provenance (e.g. an older plan's
 	// attach_fip_id or an attaching external address).

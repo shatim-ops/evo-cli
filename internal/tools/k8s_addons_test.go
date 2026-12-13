@@ -440,7 +440,7 @@ func TestK8sAddAddon_StrictResolveMode(t *testing.T) {
 		pools:       `{"nodePools":[{"scalePolicy":{"fixedScale":{"count":1}}}]}`,
 	}
 	r := addonRegistry(t, f)
-	for _, bad := range []string{"overwrite", "None", "OVERWRITE ", "bogus"} {
+	for _, bad := range []string{"", "   ", "overwrite", "None", "OVERWRITE ", " NONE", "bogus"} {
 		m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{
 			"cluster_id":   addonCluster,
 			"name":         "cert-manager",
@@ -452,6 +452,13 @@ func TestK8sAddAddon_StrictResolveMode(t *testing.T) {
 	}
 	if len(f.reqs) != 0 {
 		t.Fatalf("invalid resolve_mode reached the API: %v", f.reqs)
+	}
+	// Omitting resolve_mode still defaults to NONE.
+	if m, text, _ := callNamed(t, r, "k8s_add_addon", map[string]any{
+		"cluster_id": addonCluster,
+		"name":       "cert-manager",
+	}); m["status"] != "confirmation_required" || !strings.Contains(text, `"RESOLVE_CONFLICTS_MODE_NONE"`) {
+		t.Errorf("omitted resolve_mode: want preview with RESOLVE_CONFLICTS_MODE_NONE, got %s", text)
 	}
 	for mode, wantAPI := range map[string]string{
 		"NONE":      "RESOLVE_CONFLICTS_MODE_NONE",

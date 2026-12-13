@@ -68,7 +68,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP (no_public_ip: private); image/flavor/subnet: name/UUID. " +
 				"Returns ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
@@ -84,9 +84,9 @@ func (s *Registry) registerTools() {
 				"cidr":         cidrProp("0.0.0.0/0"),
 				"disk_size":    atLeast(0, intProp("GB")),
 				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("No IP"),
+				"no_public_ip": boolProp("no FIP"),
 				"confirmed":    confirmedProp(),
-				"wait":         boolProp(waitDesc),
+				"wait":         boolProp("false: creating"),
 				continuedVMArg: uuidProp(continuedVMDesc),
 			}),
 		},
@@ -2922,8 +2922,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		if hasConfirmedPreview {
 			fipCtx = engine.WithExpectedFIP(ctx, plannedFIP.Choice())
 		}
-		err, werr := withProvisionAddressMarks(ctx, statePath, func(sf *state.File) (err error) {
-			bootFIP, bootFIPCreated, err = eng.CreateBootFIP(fipCtx, projectID, region, vmName, sf)
+		err, werr := withProvisionAddressMarksFlush(ctx, statePath, func(sf *state.File, flush func() error) (err error) {
+			bootFIP, bootFIPCreated, err = eng.CreateBootFIPWithSave(fipCtx, projectID, region, vmName, sf, flush)
 			return err
 		})
 		if _, changed := engine.AsFIPChoiceChanged(err); changed {
@@ -2986,6 +2986,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			}
 			rec.SetVMAccessID(access.fileID)
 			sf.UpsertDeployment(rec)
+			if fipID != "" && !fipExternal {
+				floatingip.ForgetByID(sf, recordProject, fipID)
+			}
 			return nil
 		})
 	}
@@ -3026,6 +3029,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			var fipErr error
 			if bootFIPCreated {
 				fipErr = eng.ReleaseBootFIP(bootFIP, projectID)
+				if fipErr == nil && bootFIP != nil {
+					forgetProvisionAddressMark(ctx, statePath, projectID, bootFIP.ID)
+				}
 			}
 			if provision.IsNameTaken(err) {
 				return fipLeftAnswer(clierrors.Wrap(clierrors.CodeUsage,
@@ -3057,6 +3063,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			var fipErr error
 			if bootFIPCreated {
 				fipErr = eng.ReleaseBootFIP(bootFIP, projectID)
+				if fipErr == nil && bootFIP != nil {
+					forgetProvisionAddressMark(ctx, statePath, projectID, bootFIP.ID)
+				}
 			}
 			if access.fileID != "" {
 				createErr = unknownVMCreateError(err)
@@ -3188,8 +3197,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if hasConfirmedPreview {
 						assignCtx = engine.WithExpectedFIP(readCtx, plannedFIP.Choice())
 					}
-					err, werr := withProvisionAddressMarks(readCtx, statePath, func(sf *state.File) (err error) {
-						assigned, err = eng.AssignFloatingIPNamed(assignCtx, vm.ID, vmName, fipBase, projectID, region, sf)
+					err, werr := withProvisionAddressMarksFlush(readCtx, statePath, func(sf *state.File, flush func() error) (err error) {
+						assigned, err = eng.AssignFloatingIPNamedWithSave(assignCtx, vm.ID, vmName, fipBase, projectID, region, sf, flush)
 						return err
 					})
 					if _, changed := engine.AsFIPChoiceChanged(err); changed {

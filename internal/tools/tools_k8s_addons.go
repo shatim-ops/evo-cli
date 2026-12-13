@@ -534,10 +534,21 @@ func (s *Registry) planK8sAddAddon(ctx context.Context, args map[string]any) (*P
 	if err != nil {
 		return answered(usageResult(err), true), nil
 	}
-	// Always sent: the API requires it (default NONE).
-	resolveMode, err := mk8s.ResolveModeValue(stringArg(args, "resolve_mode"))
-	if err != nil {
-		return answered(usageResult(err), true), nil
+	// Always sent: the API requires it (default NONE when omitted).
+	// An explicit empty string is rejected rather than silently treated as NONE.
+	resolveMode := mk8s.DefaultResolveMode
+	if raw, present := args["resolve_mode"]; present && raw != nil {
+		rawStr, _ := raw.(string)
+		if rawStr == "" {
+			return answered(usageResult(clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("resolve_mode: the value is not one of %s", "resolve_mode: значение не входит в список: %s", strings.Join(mk8s.ResolveModes, ", ")),
+				i18n.Tf("Pass resolve_mode as one of: %s.", "Допустимые значения resolve_mode: %s.", strings.Join(mk8s.ResolveModes, ", ")))), true), nil
+		}
+		var err error
+		resolveMode, err = mk8s.ResolveModeValue(rawStr)
+		if err != nil {
+			return answered(usageResult(err), true), nil
+		}
 	}
 	cli, _, _, err := s.k8sClient(ctx)
 	if err != nil {

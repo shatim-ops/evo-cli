@@ -1254,6 +1254,12 @@ func toolError(text string, h toolHints) error {
 			}
 		}
 		reason, _ = m["reason"].(string)
+		if reason == "" && m["status"] == "confirmation_required" {
+			reason = clerrors.CodeConfirmationRequired
+			if w, ok := m["warning"].(string); ok && w != "" {
+				msg, msgKey = w, "warning"
+			}
+		}
 		hint, _ = m["hint"].(string)
 		if cli := missingInputHint(m, h); cli != "" {
 			hint = cli

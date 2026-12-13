@@ -222,7 +222,7 @@ func enumValue(k string, p map[string]any, s string) (string, error) {
 
 func enumValueMatch(k string, p map[string]any, s string, exact bool) (string, error) {
 	enum, _ := p["enum"].([]any)
-	if len(enum) == 0 || s == "" {
+	if len(enum) == 0 || (!exact && s == "") {
 		return s, nil
 	}
 	var allowed []string

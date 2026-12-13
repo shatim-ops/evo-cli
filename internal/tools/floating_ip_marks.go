@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -49,23 +50,85 @@ func saveAddressMarks(path string, before, after []state.LostFloatingIP) error {
 	})
 }
 
+func withAddressMarksFlush(statePath string, reserve func(sf *state.File, flush func() error) error) (rerr, werr error) {
+	sf, err := state.Read(statePath)
+	if err != nil {
+		sf = &state.File{}
+	}
+	lastSaved := slices.Clone(sf.LostFloatingIPs)
+	var firstWerr error
+	flush := func() error {
+		cur := slices.Clone(sf.LostFloatingIPs)
+		if slices.Equal(lastSaved, cur) {
+			return nil
+		}
+		if err := saveAddressMarks(statePath, lastSaved, cur); err != nil {
+			if firstWerr == nil {
+				firstWerr = err
+			}
+			return err
+		}
+		lastSaved = cur
+		return nil
+	}
+	rerr = reserve(sf, flush)
+	if err := flush(); err != nil && firstWerr == nil {
+		firstWerr = err
+	}
+	return rerr, firstWerr
+}
+
 func withProvisionAddressMarks(ctx context.Context, path string, reserve func(*state.File) error) (error, error) {
+	return withProvisionAddressMarksFlush(ctx, path, func(sf *state.File, _ func() error) error {
+		return reserve(sf)
+	})
+}
+
+func withProvisionAddressMarksFlush(ctx context.Context, path string, reserve func(sf *state.File, flush func() error) error) (error, error) {
 	project := callProject(ctx)
 	if project == "" {
-		return withAddressMarks(path, reserve)
+		return withAddressMarksFlush(path, reserve)
 	}
 	sf, err := state.Read(path)
 	if err != nil {
 		return state.UnavailableError(err), nil
 	}
 	view := addressProjectView(sf, project)
-	before := view.StoredAddressMarks()
-	err = reserve(view)
-	after := view.StoredAddressMarks()
-	if slices.Equal(before, after) {
-		return err, nil
+	lastSaved := view.StoredAddressMarks()
+	var firstWerr error
+	flush := func() error {
+		cur := view.StoredAddressMarks()
+		if slices.Equal(lastSaved, cur) {
+			return nil
+		}
+		if err := saveAddressMarks(path, lastSaved, cur); err != nil {
+			if firstWerr == nil {
+				firstWerr = err
+			}
+			return err
+		}
+		lastSaved = cur
+		return nil
 	}
-	return err, saveAddressMarks(path, before, after)
+	rerr := reserve(view, flush)
+	if err := flush(); err != nil && firstWerr == nil {
+		firstWerr = err
+	}
+	return rerr, firstWerr
+}
+
+func forgetProvisionAddressMark(ctx context.Context, path, projectID, fipID string) {
+	if fipID == "" {
+		return
+	}
+	project := callProject(ctx)
+	if project == "" {
+		project = projectID
+	}
+	_ = state.Update(path, stateLockWait, func(sf *state.File) error {
+		floatingip.ForgetByID(sf, project, fipID)
+		return nil
+	})
 }
 
 func addressProjectView(sf *state.File, project string) *state.File {
@@ -152,6 +215,19 @@ func (p deployApplyFIPPlan) sig() string {
 		action = "reuse"
 	}
 	return fmt.Sprintf("action=%s|id=%q|fip=%q", action, p.ID, p.Name)
+}
+
+func sigFIPName(sig string) string {
+	const prefix = "|fip="
+	_, after, ok := strings.Cut(sig, prefix)
+	if !ok {
+		return ""
+	}
+	name, err := strconv.Unquote(after)
+	if err != nil {
+		return ""
+	}
+	return name
 }
 
 // settleStateForTarget returns the state view whose receipts apply to
@@ -257,8 +333,9 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		}
 	}
 	var recordedFIPID, pendingFIPID string
+	var recordedFIPConflict bool
 	if targetVMID != "" && sf != nil {
-		recordedFIPID, _, _, pendingFIPID, _ = recordedPlanFIP(sf, plan, targetVMID)
+		recordedFIPID, _, _, pendingFIPID, _, recordedFIPConflict = recordedPlanFIPState(sf, plan, targetVMID)
 	}
 	if targetVMID != "" {
 		if detail, derr := eng.Cloud.GetVMDetail(lctx, targetVMID); derr == nil && detail != nil {
@@ -300,6 +377,11 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	if recordedFIPID != "" {
 		if f, gerr := eng.Cloud.GetFloatingIP(lctx, recordedFIPID); gerr == nil && f != nil && f.ID == recordedFIPID && !f.OnNATGateway() {
 			return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
+		} else if recordedFIPConflict {
+			// A previously observed foreign-binding conflict on recordedFIPID
+			// survives a subsequent 404: hold recordedFIPID so apply reports
+			// the conflict instead of proposing or creating a new floating IP.
+			return deployApplyFIPPlan{ID: recordedFIPID, Reused: true, OmitPreviewKey: true, Checked: true}
 		} else if !floatingip.ServiceNotFound(gerr) {
 			return deployApplyFIPPlan{ID: recordedFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
 		}
@@ -307,6 +389,8 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	if pendingFIPID != "" && pendingFIPID != plan.Network.AttachFIPID && pendingFIPID != recordedFIPID {
 		if f, gerr := eng.Cloud.GetFloatingIP(lctx, pendingFIPID); gerr == nil && f != nil && f.ID == pendingFIPID && !f.OnNATGateway() {
 			return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, OmitPreviewKey: true, Checked: true}
+		} else if recordedFIPConflict {
+			return deployApplyFIPPlan{ID: pendingFIPID, Reused: true, OmitPreviewKey: true, Checked: true}
 		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
 			return deployApplyFIPPlan{ID: pendingFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
 		}
