@@ -111,8 +111,10 @@ Usage: python3 scripts/api-contract-check.py [--specs .cache/cloudru-specs]
 """
 import argparse
 import fnmatch
+from fractions import Fraction
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -235,47 +237,531 @@ def variants(s):
     return [s]
 
 
+_VALID_SCHEMA_TYPES = frozenset({"null", "boolean", "object", "array", "number", "string", "integer"})
+_COMBINATOR_KEYWORDS = ("allOf", "oneOf", "anyOf")
+_UNSUPPORTED_SCHEMA_KEYWORDS = ("not", "if", "then", "else", "dependentSchemas")
+_MAX_EXPANDED_BRANCHES = 256
+_HANDLED_INTERSECT_KEYS = frozenset({
+    "type", "nullable", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "multipleOf", "minLength", "maxLength", "pattern", "_patterns",
+    "minProperties", "maxProperties", "enum", "const",
+    "properties", "required", "additionalProperties", "items",
+    "allOf", "oneOf", "anyOf",
+})
+
+
+def _is_finite_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _is_nonneg_int(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _json_equal(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _dedup_json(vals):
+    out = []
+    for v in vals:
+        if not any(_json_equal(v, u) for u in out):
+            out.append(v)
+    return out
+
+
+def _tighten_lower(cur, val, excl):
+    if cur is None:
+        return (val, excl)
+    cval, cexcl = cur
+    if val > cval:
+        return (val, excl)
+    if val < cval:
+        return cur
+    return (val, cexcl or excl)
+
+
+def _tighten_upper(cur, val, excl):
+    if cur is None:
+        return (val, excl)
+    cval, cexcl = cur
+    if val < cval:
+        return (val, excl)
+    if val > cval:
+        return cur
+    return (val, cexcl or excl)
+
+
+def _lcm_fraction(a, b):
+    lcm_num = (a.numerator // math.gcd(a.numerator, b.numerator)) * b.numerator
+    gcd_den = math.gcd(a.denominator, b.denominator)
+    return Fraction(lcm_num, gcd_den)
+
+
+def _extract_type_info(s):
+    """Return (non_null_types_or_None, is_nullable), or None if malformed."""
+    nullable = False
+    if "nullable" in s:
+        if not isinstance(s["nullable"], bool):
+            return None
+        nullable = s["nullable"]
+    if "type" not in s:
+        return None, nullable
+    t = s["type"]
+    if isinstance(t, str):
+        if t not in _VALID_SCHEMA_TYPES:
+            return None
+        tset = {t}
+    elif isinstance(t, list):
+        if not t or any(not isinstance(x, str) or x not in _VALID_SCHEMA_TYPES for x in t):
+            return None
+        tset = set(t)
+    else:
+        return None
+    if "null" in tset:
+        nullable = True
+        tset.discard("null")
+    return frozenset(tset), nullable
+
+
+def _extract_numeric_bounds(s):
+    """Return (low, high, mult_fraction), or None if malformed."""
+    low, high, mult = None, None, None
+    if "minimum" in s:
+        v = s["minimum"]
+        if not _is_finite_number(v):
+            return None
+        low = _tighten_lower(low, v, s.get("exclusiveMinimum") is True)
+    if "exclusiveMinimum" in s:
+        ex = s["exclusiveMinimum"]
+        if isinstance(ex, bool):
+            if ex and "minimum" not in s:
+                return None
+        elif _is_finite_number(ex):
+            low = _tighten_lower(low, ex, True)
+        else:
+            return None
+    if "maximum" in s:
+        v = s["maximum"]
+        if not _is_finite_number(v):
+            return None
+        high = _tighten_upper(high, v, s.get("exclusiveMaximum") is True)
+    if "exclusiveMaximum" in s:
+        ex = s["exclusiveMaximum"]
+        if isinstance(ex, bool):
+            if ex and "maximum" not in s:
+                return None
+        elif _is_finite_number(ex):
+            high = _tighten_upper(high, ex, True)
+        else:
+            return None
+    if "multipleOf" in s:
+        m = s["multipleOf"]
+        if isinstance(m, Fraction):
+            if m <= 0:
+                return None
+            mult = m
+        elif _is_finite_number(m) and m > 0:
+            mult = Fraction(str(m))
+        else:
+            return None
+    return low, high, mult
+
+
+def _integer_bounds(low, high, mult):
+    """Return (int_min, int_max) for integer values satisfying (low, high, mult)."""
+    int_min = (math.floor(low[0]) + 1 if low[1] else math.ceil(low[0])) if low is not None else None
+    int_max = (math.ceil(high[0]) - 1 if high[1] else math.floor(high[0])) if high is not None else None
+    if mult is not None:
+        step = mult.numerator
+        if int_min is not None:
+            int_min = ((int_min + step - 1) // step) * step
+        if int_max is not None:
+            int_max = (int_max // step) * step
+    return int_min, int_max
+
+
+def _extract_string_bounds(s):
+    """Return (min_len, max_len, patterns_tuple), or None if malformed."""
+    min_len, max_len = None, None
+    if "minLength" in s:
+        v = s["minLength"]
+        if not _is_nonneg_int(v):
+            return None
+        min_len = v
+    if "maxLength" in s:
+        v = s["maxLength"]
+        if not _is_nonneg_int(v):
+            return None
+        max_len = v
+    patterns = []
+    if "_patterns" in s:
+        for p in s["_patterns"]:
+            if not isinstance(p, str):
+                return None
+            if p not in patterns:
+                patterns.append(p)
+    if "pattern" in s:
+        p = s["pattern"]
+        if not isinstance(p, str):
+            return None
+        if p not in patterns:
+            patterns.append(p)
+    return min_len, max_len, tuple(patterns)
+
+
+def _extract_obj_bounds(s):
+    """Return (min_props, max_props), or None if malformed."""
+    min_p, max_p = None, None
+    if "minProperties" in s:
+        v = s["minProperties"]
+        if not _is_nonneg_int(v):
+            return None
+        min_p = v
+    if "maxProperties" in s:
+        v = s["maxProperties"]
+        if not _is_nonneg_int(v):
+            return None
+        max_p = v
+    return min_p, max_p
+
+
+def _extract_enum(s):
+    """Return (has_enum, values_list_or_None), or None if malformed or empty."""
+    has = False
+    vals = None
+    if "enum" in s:
+        ev = s["enum"]
+        if not isinstance(ev, list) or not ev:
+            return None
+        has = True
+        vals = _dedup_json(ev)
+    if "const" in s:
+        cv = s["const"]
+        if has:
+            vals = [x for x in vals if _json_equal(x, cv)]
+            if not vals:
+                return None
+        else:
+            has = True
+            vals = [cv]
+    return has, vals
+
+
+def _value_satisfies(val, types, nullable, low, high, mult, min_len, max_len, compiled_patterns, min_props, max_props):
+    if types is not None:
+        if val is None:
+            if not nullable:
+                return False
+        elif isinstance(val, bool):
+            if "boolean" not in types:
+                return False
+        elif isinstance(val, int):
+            if "integer" not in types and "number" not in types:
+                return False
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                return False
+            if "number" not in types and not (val.is_integer() and "integer" in types):
+                return False
+        elif isinstance(val, str):
+            if "string" not in types:
+                return False
+        elif isinstance(val, list):
+            if "array" not in types:
+                return False
+        elif isinstance(val, dict):
+            if "object" not in types:
+                return False
+        else:
+            return False
+    if _is_finite_number(val):
+        if low is not None and ((val <= low[0]) if low[1] else (val < low[0])):
+            return False
+        if high is not None and ((val >= high[0]) if high[1] else (val > high[0])):
+            return False
+        if mult is not None and Fraction(str(val)) % mult != 0:
+            return False
+    if isinstance(val, str):
+        if min_len is not None and len(val) < min_len:
+            return False
+        if max_len is not None and len(val) > max_len:
+            return False
+        for rx in compiled_patterns:
+            if rx.search(val) is None:
+                return False
+    if isinstance(val, dict):
+        if min_props is not None and len(val) < min_props:
+            return False
+        if max_props is not None and len(val) > max_props:
+            return False
+    return True
+
+
+def _intersect_schemas(a, b):
+    """Intersect constraints of two schema dicts; return None if contradictory,
+    empty, malformed, or compatibility cannot be proven (fail-closed)."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return None
+    if any(k in a or k in b for k in _UNSUPPORTED_SCHEMA_KEYWORDS):
+        return None
+
+    ti_a = _extract_type_info(a)
+    ti_b = _extract_type_info(b)
+    if ti_a is None or ti_b is None:
+        return None
+    ta, na = ti_a
+    tb, nb = ti_b
+    nullable = na or nb
+    if ta is None:
+        types = tb
+    elif tb is None:
+        types = ta
+    else:
+        inter = set(ta & tb)
+        if ("integer" in ta and "number" in tb) or ("number" in ta and "integer" in tb):
+            inter.add("integer")
+        if not inter:
+            return None
+        types = frozenset(inter)
+
+    nb_a = _extract_numeric_bounds(a)
+    nb_b = _extract_numeric_bounds(b)
+    if nb_a is None or nb_b is None:
+        return None
+    low = _tighten_lower(nb_a[0], *nb_b[0]) if nb_b[0] is not None else nb_a[0]
+    high = _tighten_upper(nb_a[1], *nb_b[1]) if nb_b[1] is not None else nb_a[1]
+    if nb_a[2] is not None and nb_b[2] is not None:
+        mult = _lcm_fraction(nb_a[2], nb_b[2])
+    else:
+        mult = nb_a[2] if nb_a[2] is not None else nb_b[2]
+
+    if low is not None and high is not None:
+        if low[0] > high[0] or (low[0] == high[0] and (low[1] or high[1])):
+            return None
+    if types == frozenset({"integer"}):
+        int_min, int_max = _integer_bounds(low, high, mult)
+        if int_min is not None and int_max is not None and int_min > int_max:
+            return None
+    elif types == frozenset({"number"}) and mult is not None and low is not None and high is not None:
+        q_low = Fraction(str(low[0])) / mult
+        q_high = Fraction(str(high[0])) / mult
+        k_min = (math.floor(q_low) + 1) if low[1] else math.ceil(q_low)
+        k_max = (math.ceil(q_high) - 1) if high[1] else math.floor(q_high)
+        if k_min > k_max:
+            return None
+
+    sb_a = _extract_string_bounds(a)
+    sb_b = _extract_string_bounds(b)
+    if sb_a is None or sb_b is None:
+        return None
+    min_lens = [x for x in (sb_a[0], sb_b[0]) if x is not None]
+    max_lens = [x for x in (sb_a[1], sb_b[1]) if x is not None]
+    min_len = max(min_lens) if min_lens else None
+    max_len = min(max_lens) if max_lens else None
+    if min_len is not None and max_len is not None and min_len > max_len:
+        return None
+    patterns = tuple(dict.fromkeys(sb_a[2] + sb_b[2]))
+
+    ob_a = _extract_obj_bounds(a)
+    ob_b = _extract_obj_bounds(b)
+    if ob_a is None or ob_b is None:
+        return None
+    min_ps = [x for x in (ob_a[0], ob_b[0]) if x is not None]
+    max_ps = [x for x in (ob_a[1], ob_b[1]) if x is not None]
+    min_props = max(min_ps) if min_ps else None
+    max_props = min(max_ps) if max_ps else None
+    if min_props is not None and max_props is not None and min_props > max_props:
+        return None
+
+    ea = _extract_enum(a)
+    eb = _extract_enum(b)
+    if ea is None or eb is None:
+        return None
+    has_a, vals_a = ea
+    has_b, vals_b = eb
+    if has_a and has_b:
+        enum_vals = [x for x in vals_a if any(_json_equal(x, y) for y in vals_b)]
+    elif has_a:
+        enum_vals = list(vals_a)
+    elif has_b:
+        enum_vals = list(vals_b)
+    else:
+        enum_vals = None
+
+    if enum_vals is not None:
+        compiled_patterns = []
+        if patterns and any(isinstance(v, str) for v in enum_vals):
+            try:
+                compiled_patterns = [re.compile(p) for p in patterns]
+            except re.error:
+                return None
+        enum_vals = [
+            v for v in enum_vals
+            if _value_satisfies(v, types, nullable, low, high, mult, min_len, max_len, compiled_patterns, min_props, max_props)
+        ]
+        if not enum_vals:
+            return None
+    elif len(patterns) > 1 and (types is None or "string" in types):
+        return None
+
+    merged = {k: v for k, v in a.items() if k not in _HANDLED_INTERSECT_KEYS}
+    for k, v in b.items():
+        if k not in _HANDLED_INTERSECT_KEYS:
+            merged[k] = v
+
+    if types is not None:
+        if not types:
+            merged["type"] = "null"
+        elif len(types) == 1:
+            merged["type"] = next(iter(types))
+        else:
+            merged["type"] = sorted(types)
+    if nullable:
+        merged["nullable"] = True
+    if low is not None:
+        merged["exclusiveMinimum" if low[1] else "minimum"] = low[0]
+    if high is not None:
+        merged["exclusiveMaximum" if high[1] else "maximum"] = high[0]
+    if mult is not None:
+        merged["multipleOf"] = mult
+    if min_len is not None:
+        merged["minLength"] = min_len
+    if max_len is not None:
+        merged["maxLength"] = max_len
+    if patterns:
+        merged["pattern"] = patterns[0]
+        merged["_patterns"] = patterns
+    if min_props is not None:
+        merged["minProperties"] = min_props
+    if max_props is not None:
+        merged["maxProperties"] = max_props
+    if enum_vals is not None:
+        merged["enum"] = enum_vals
+
+    a_props = a.get("properties")
+    b_props = b.get("properties")
+    if a_props is not None and not isinstance(a_props, dict):
+        return None
+    if b_props is not None and not isinstance(b_props, dict):
+        return None
+    if a_props or b_props:
+        a_props = a_props or {}
+        b_props = b_props or {}
+        merged_props = {}
+        for k in sorted(set(a_props) | set(b_props)):
+            if k in a_props and k in b_props:
+                merged_props[k] = {"allOf": [a_props[k], b_props[k]]}
+            elif k in a_props:
+                merged_props[k] = a_props[k]
+            else:
+                merged_props[k] = b_props[k]
+        merged["properties"] = merged_props
+
+    a_req = a.get("required")
+    b_req = b.get("required")
+    if a_req is not None and not isinstance(a_req, list):
+        return None
+    if b_req is not None and not isinstance(b_req, list):
+        return None
+    if a_req or b_req:
+        merged["required"] = sorted(set(a_req or []) | set(b_req or []))
+        if max_props is not None and len(merged["required"]) > max_props:
+            return None
+
+    a_addl = a.get("additionalProperties")
+    b_addl = b.get("additionalProperties")
+    if a_addl is False or b_addl is False:
+        merged["additionalProperties"] = False
+    elif a_addl is not None and b_addl is not None:
+        if isinstance(a_addl, dict) and isinstance(b_addl, dict):
+            merged["additionalProperties"] = {"allOf": [a_addl, b_addl]}
+        else:
+            merged["additionalProperties"] = b_addl if a_addl is True else a_addl
+    elif a_addl is not None:
+        merged["additionalProperties"] = a_addl
+    elif b_addl is not None:
+        merged["additionalProperties"] = b_addl
+
+    if "items" in a and "items" in b:
+        if not isinstance(a["items"], dict) or not isinstance(b["items"], dict):
+            return None
+        merged["items"] = {"allOf": [a["items"], b["items"]]}
+    elif "items" in a:
+        merged["items"] = a["items"]
+    elif "items" in b:
+        merged["items"] = b["items"]
+
+    return merged
+
+
+def _intersect_branch_lists(left, right):
+    out = []
+    for b in left:
+        for r in right:
+            merged = _intersect_schemas(b, r)
+            if merged is None:
+                return []
+            out.append(merged)
+            if len(out) > _MAX_EXPANDED_BRANCHES:
+                return []
+    return out
+
+
 def _expand_variants(s, depth=0):
-    """Expand oneOf/anyOf/allOf of schema s into concrete schema branches."""
+    """Expand oneOf/anyOf/allOf of schema s into concrete schema branches,
+    preserving outer constraints and intersecting every combined branch."""
     if not isinstance(s, dict) or depth > 12 or s.get("x-recursive"):
         return []
-    if s.get("oneOf") or s.get("anyOf"):
-        alts = s.get("oneOf") or s.get("anyOf")
-        out = []
-        for a in alts:
-            sub = _expand_variants(a, depth + 1)
-            if not sub:
-                return []
-            for b in sub:
-                if s.get("nullable") is True:
-                    b = {**b, "nullable": True}
-                out.append(b)
-        return out
-    if s.get("allOf"):
-        base = {k: v for k, v in s.items() if k != "allOf"}
-        branches = [base]
-        for part in s["allOf"]:
+    if any(k in s for k in _UNSUPPORTED_SCHEMA_KEYWORDS):
+        return []
+
+    base_raw = {k: v for k, v in s.items() if k not in _COMBINATOR_KEYWORDS}
+    base = _intersect_schemas(base_raw, {})
+    if base is None:
+        return []
+    branches = [base]
+
+    if "allOf" in s:
+        parts = s["allOf"]
+        if not isinstance(parts, list) or not parts:
+            return []
+        for part in parts:
             part_variants = _expand_variants(part, depth + 1)
             if not part_variants:
                 return []
-            next_branches = []
-            for b in branches:
-                for pv in part_variants:
-                    merged = {**b}
-                    for k, v in pv.items():
-                        if k in ("properties", "required", "allOf"):
-                            continue
-                        if k == "type" and b.get("type") is not None and v is not None and b.get("type") != v:
-                            merged["type"] = "__conflict__"
-                        else:
-                            merged[k] = v
-                    merged["properties"] = {**(b.get("properties") or {}), **(pv.get("properties") or {})}
-                    if b.get("nullable") is True or pv.get("nullable") is True:
-                        merged["nullable"] = True
-                    next_branches.append(merged)
-            branches = next_branches
-        return branches
-    return [s]
+            branches = _intersect_branch_lists(branches, part_variants)
+            if not branches:
+                return []
+
+    for comb in ("oneOf", "anyOf"):
+        if comb in s:
+            alts = s[comb]
+            if not isinstance(alts, list) or not alts:
+                return []
+            alt_variants = []
+            for a in alts:
+                sub = _expand_variants(a, depth + 1)
+                if not sub:
+                    return []
+                alt_variants.extend(sub)
+                if len(alt_variants) > _MAX_EXPANDED_BRANCHES:
+                    return []
+            branches = _intersect_branch_lists(branches, alt_variants)
+            if not branches:
+                return []
+
+    return branches
 
 
 def _is_nullable(schema):
@@ -319,26 +805,33 @@ def typed_id_schema(schema, want_type):
         elif t != want_type:
             return False
         if want_type == "integer":
-            mx = br.get("maximum")
-            ex = br.get("exclusiveMaximum")
-            if isinstance(mx, (int, float)) and not isinstance(mx, bool):
-                if mx < 1 or (ex is True and mx <= 1):
-                    return False
-            if isinstance(ex, (int, float)) and not isinstance(ex, bool) and ex <= 1:
+            nb = _extract_numeric_bounds(br)
+            if nb is None:
+                return False
+            int_min, int_max = _integer_bounds(*nb)
+            if int_min is not None and int_max is not None and int_min > int_max:
+                return False
+            if int_max is not None and int_max < 1:
                 return False
             if "const" in br:
                 v = br["const"]
-                if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                if isinstance(v, bool) or not _is_finite_number(v) or v < 1 or (isinstance(v, float) and not v.is_integer()):
                     return False
             if "enum" in br:
                 vals = br["enum"]
                 if not isinstance(vals, list) or not vals or any(
-                    isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in vals
+                    isinstance(v, bool) or not _is_finite_number(v) or v < 1 or (isinstance(v, float) and not v.is_integer())
+                    for v in vals
                 ):
                     return False
         elif want_type == "string":
-            ml = br.get("maxLength")
-            if isinstance(ml, int) and not isinstance(ml, bool) and ml == 0:
+            sb = _extract_string_bounds(br)
+            if sb is None:
+                return False
+            min_len, max_len, _ = sb
+            if max_len is not None and max_len == 0:
+                return False
+            if min_len is not None and max_len is not None and min_len > max_len:
                 return False
             if "const" in br:
                 v = br["const"]
@@ -388,10 +881,19 @@ def walk_all(schema, dotted):
             if name:
                 if not _is_object_branch(br):
                     return None
-                props, _, _ = merge_schema(br)
+                if isinstance(br.get("maxProperties"), int) and not isinstance(br.get("maxProperties"), bool) and br["maxProperties"] == 0:
+                    return None
+                props = br.get("properties") or {}
                 if name not in props:
                     return None
                 sub = props[name]
+                if "enum" in br:
+                    vals = br["enum"]
+                    if not isinstance(vals, list) or not vals or any(
+                        not isinstance(v, dict) or name not in v for v in vals
+                    ):
+                        return None
+                    sub = {"allOf": [sub, {"enum": [v[name] for v in vals]}]}
             if is_list:
                 sub_branches = _expand_variants(sub)
                 if not sub_branches:

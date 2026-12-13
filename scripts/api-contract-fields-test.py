@@ -573,6 +573,136 @@ class CreateAnswer(unittest.TestCase):
                     self.assertEqual(len(lines), 1, (label, lines))
                     self.assertIn("create-answer-no-id", lines[0])
 
+    def test_composite_schema_constraint_intersection_and_outer_preservation(self):
+        # allOf must intersect constraints independently of branch order and
+        # reject empty/conflicting/unprovable intersections; oneOf/anyOf must
+        # preserve every outer constraint of the parent schema.
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        int_cases = [
+            # Outer enum/const + anyOf/oneOf
+            ("outer_enum_zero_anyOf", "{enum: [0], anyOf: [{type: integer}, {type: integer, format: int64}]}", 1),
+            ("outer_enum_zero_oneOf", "{enum: [0], oneOf: [{type: integer, format: int32}, {type: integer, format: int64}]}", 1),
+            ("outer_const_zero_anyOf", "{const: 0, anyOf: [{type: integer}, {type: integer, format: int64}]}", 1),
+            # allOf maximums in both orders
+            ("allOf_max_0_then_5", "{allOf: [{type: integer, maximum: 0}, {type: integer, maximum: 5}]}", 1),
+            ("allOf_max_5_then_0", "{allOf: [{type: integer, maximum: 5}, {type: integer, maximum: 0}]}", 1),
+            # allOf ranges 0..0 and 0..5 in both orders
+            ("allOf_range_0_0_then_0_5", "{allOf: [{type: integer, minimum: 0, maximum: 0}, {type: integer, minimum: 0, maximum: 5}]}", 1),
+            ("allOf_range_0_5_then_0_0", "{allOf: [{type: integer, minimum: 0, maximum: 5}, {type: integer, minimum: 0, maximum: 0}]}", 1),
+            # Compatible positive ranges in both orders
+            ("allOf_pos_range_1_10_then_1_5", "{allOf: [{type: integer, minimum: 1, maximum: 10}, {type: integer, minimum: 1, maximum: 5}]}", 0),
+            ("allOf_pos_range_1_5_then_1_10", "{allOf: [{type: integer, minimum: 1, maximum: 5}, {type: integer, minimum: 1, maximum: 10}]}", 0),
+            # Disjoint positive ranges (empty intersection) in both orders
+            ("allOf_disjoint_1_5_then_6_10", "{allOf: [{type: integer, minimum: 1, maximum: 5}, {type: integer, minimum: 6, maximum: 10}]}", 1),
+            ("allOf_disjoint_6_10_then_1_5", "{allOf: [{type: integer, minimum: 6, maximum: 10}, {type: integer, minimum: 1, maximum: 5}]}", 1),
+            # exclusiveMinimum / exclusiveMaximum (OpenAPI 3.0 boolean and 3.1 numeric)
+            ("allOf_excl_max_bool_then_5", "{allOf: [{type: integer, maximum: 1, exclusiveMaximum: true}, {type: integer, maximum: 5}]}", 1),
+            ("allOf_5_then_excl_max_bool", "{allOf: [{type: integer, maximum: 5}, {type: integer, maximum: 1, exclusiveMaximum: true}]}", 1),
+            ("allOf_excl_max_num_then_5", "{allOf: [{type: integer, exclusiveMaximum: 1}, {type: integer, maximum: 5}]}", 1),
+            ("allOf_5_then_excl_max_num", "{allOf: [{type: integer, maximum: 5}, {type: integer, exclusiveMaximum: 1}]}", 1),
+            ("allOf_empty_excl_int_interval", "{allOf: [{type: integer, exclusiveMinimum: 1}, {type: integer, exclusiveMaximum: 2}]}", 1),
+            ("allOf_valid_excl_int_interval", "{allOf: [{type: integer, exclusiveMinimum: 0}, {type: integer, exclusiveMaximum: 3}]}", 0),
+            # enum / const intersection in allOf
+            ("allOf_enum_inter_zero", "{allOf: [{type: integer, enum: [0, 1]}, {type: integer, enum: [0, 2]}]}", 1),
+            ("allOf_enum_inter_empty", "{allOf: [{type: integer, enum: [1, 2]}, {type: integer, enum: [3, 4]}]}", 1),
+            ("allOf_enum_inter_pos", "{allOf: [{type: integer, enum: [1, 2]}, {type: integer, enum: [2, 3]}]}", 0),
+            ("allOf_const_zero_then_max5", "{allOf: [{type: integer, const: 0}, {type: integer, maximum: 5}]}", 1),
+            ("allOf_const_conflict", "{allOf: [{type: integer, const: 1}, {type: integer, const: 2}]}", 1),
+            # Incompatible types & nullable in allOf
+            ("allOf_type_int_then_str", "{allOf: [{type: integer}, {type: string}]}", 1),
+            ("allOf_type_str_then_int", "{allOf: [{type: string}, {type: integer}]}", 1),
+            ("allOf_nullable_first", "{allOf: [{type: integer, nullable: true}, {type: integer}]}", 1),
+            ("allOf_nullable_outer", "{nullable: true, allOf: [{type: integer}]}", 1),
+            # Outer constraints + oneOf / anyOf (negative and positive controls)
+            ("outer_max_zero_oneOf", "{maximum: 0, oneOf: [{type: integer, maximum: 5}, {type: integer, maximum: 10}]}", 1),
+            ("outer_excl_max_one_anyOf", "{exclusiveMaximum: 1, anyOf: [{type: integer}, {type: integer, format: int64}]}", 1),
+            ("outer_pos_min_oneOf", "{type: integer, minimum: 1, oneOf: [{maximum: 5}, {maximum: 10}]}", 0),
+            ("outer_pos_min_anyOf", "{type: integer, minimum: 1, anyOf: [{format: int32, maximum: 10}, {format: int64, maximum: 100}]}", 0),
+            ("outer_pos_enum_anyOf", "{type: integer, enum: [1, 2], anyOf: [{minimum: 1}, {maximum: 10}]}", 0),
+            # Unprovable negation fails closed
+            ("negation_not_positive", "{type: integer, not: {minimum: 1}}", 1),
+        ]
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
+        for label, id_schema, want_rc in int_cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace("id: {type: integer}", "id: " + id_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+        # Overlapping object properties across allOf branches must also intersect.
+        base_ver = "version: {type: object, properties: {id: {type: integer}}}"
+        obj_cases = [
+            (
+                "obj_allOf_prop_0_0_then_0_5",
+                "version: {allOf: [{type: object, properties: {id: {type: integer, minimum: 0, maximum: 0}}}, {type: object, properties: {id: {type: integer, minimum: 0, maximum: 5}}}]}",
+                1,
+            ),
+            (
+                "obj_allOf_prop_0_5_then_0_0",
+                "version: {allOf: [{type: object, properties: {id: {type: integer, minimum: 0, maximum: 5}}}, {type: object, properties: {id: {type: integer, minimum: 0, maximum: 0}}}]}",
+                1,
+            ),
+            (
+                "obj_allOf_prop_pos_1_10_and_1_5",
+                "version: {allOf: [{type: object, properties: {id: {type: integer, minimum: 1, maximum: 10}}}, {type: object, properties: {id: {type: integer, minimum: 1, maximum: 5}}}]}",
+                0,
+            ),
+        ]
+        for label, ver_schema, want_rc in obj_cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace(base_ver, ver_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+        # String receipt (/v2/secret -> secret.id): length intersection and outer constraints.
+        str_cases = [
+            ("str_allOf_maxLen_0_then_10", "{allOf: [{type: string, maxLength: 0}, {type: string, maxLength: 10}]}", 1),
+            ("str_allOf_maxLen_10_then_0", "{allOf: [{type: string, maxLength: 10}, {type: string, maxLength: 0}]}", 1),
+            ("str_allOf_disjoint_len_5_3", "{allOf: [{type: string, minLength: 5}, {type: string, maxLength: 3}]}", 1),
+            ("str_allOf_disjoint_len_3_5", "{allOf: [{type: string, maxLength: 3}, {type: string, minLength: 5}]}", 1),
+            ("str_allOf_valid_len", "{allOf: [{type: string, minLength: 1, maxLength: 10}, {type: string, minLength: 2, maxLength: 5}]}", 0),
+            ("str_outer_empty_enum_anyOf", '{enum: [""], anyOf: [{type: string}, {type: string, maxLength: 10}]}', 1),
+            ("str_outer_maxLen_0_oneOf", "{maxLength: 0, oneOf: [{type: string, maxLength: 10}, {type: string}]}", 1),
+            ("str_outer_minLen_1_oneOf", "{type: string, minLength: 1, oneOf: [{maxLength: 32}, {maxLength: 64}]}", 0),
+        ]
+        self.requests = [{"method": "POST", "path": "/v2/secret", "creates": ["secret_create"], "body": ["name"], "reads": ["secret.id"]}]
+        for label, id_schema, want_rc in str_cases:
+            with self.subTest(label=label):
+                spec = (
+                    "openapi: 3.0.0\n"
+                    "paths:\n"
+                    "  /v2/secret:\n"
+                    "    post:\n"
+                    "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                    "      responses:\n"
+                    f'        "200": {{content: {{application/json: {{schema: {{type: object, properties: {{secret: {{type: object, properties: {{id: {id_schema}}}}}}}}}}}}}}}\n'
+                )
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
 
 CONSOLE_SPEC = """
 openapi: 3.0.0
