@@ -1504,5 +1504,410 @@ class ConsoleFields(unittest.TestCase):
         self.assertEqual((rc, lines), (0, []))
 
 
+class SchemaBudgetExhaustion(unittest.TestCase):
+    """NO_SILENT_SKIP when Spec.resolve() or schema_fields() exhausts its node
+    budget: report an explicit schema-budget-exceeded error (rc=1), do not mark
+    unchecked fields as field-gone, refuse to overwrite the baseline on
+    --update-fields, and keep checking subsequent independent operations."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.dir, "specs", "svc"))
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def _run(self, spec_doc, requests, baseline_bytes, *extra):
+        sp = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        cp = os.path.join(self.dir, "contract.json")
+        fp = os.path.join(self.dir, "fields.json")
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump(spec_doc, f)
+        with open(cp, "w", encoding="utf-8") as f:
+            json.dump({"services": [{"name": "svc", "spec": "svc/api.yaml", "requests": requests}]}, f)
+        with open(fp, "wb") as f:
+            f.write(baseline_bytes)
+        argv = [
+            "api-contract-check.py",
+            "--specs", os.path.join(self.dir, "specs"),
+            "--contract", cp,
+            "--root", self.dir,
+            "--fields", fp,
+            "--states", os.path.join(self.dir, "no-states.json"),
+            *extra,
+        ]
+        out, err = io.StringIO(), io.StringIO()
+        old = sys.argv
+        sys.argv = argv
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = check.main()
+        finally:
+            sys.argv = old
+        with open(fp, "rb") as f:
+            after_bytes = f.read()
+        return rc, out.getvalue(), err.getvalue(), after_bytes
+
+    def test_normal_schema_passes(self):
+        spec_doc = {
+            "openapi": "3.0.0",
+            "paths": {
+                "/v1/normal": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                                "name": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/v1/other": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+        }
+        requests = [
+            {"method": "GET", "path": "/v1/normal", "reads": ["id", "name"]},
+            {"method": "GET", "path": "/v1/other", "reads": ["id"]},
+        ]
+        baseline_bytes = json.dumps({
+            "requests": {
+                "svc GET /v1/normal": ["id", "name"],
+                "svc GET /v1/other": ["id"],
+            }
+        }).encode("utf-8")
+        rc, out, _, _ = self._run(spec_doc, requests, baseline_bytes)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("schema-budget-exceeded", out)
+        self.assertNotIn("[error", out)
+
+        rc_upd, out_upd, _, written = self._run(spec_doc, requests, baseline_bytes, "--update-fields")
+        self.assertEqual(rc_upd, 0, out_upd)
+        self.assertEqual(
+            json.loads(written.decode("utf-8"))["requests"],
+            {"svc GET /v1/normal": ["id", "name"], "svc GET /v1/other": ["id"]},
+        )
+
+    def test_resolve_budget_exceeded_flat_schema(self):
+        # 5100 flat string properties exceed _MAX_RESOLVE_NODES (10000) in
+        # Spec.resolve() because each property dict + type string consumes >2 nodes.
+        flat_names = [f"f_{i:04d}" for i in range(5100)]
+        flat_props = {name: {"type": "string"} for name in flat_names}
+        spec_doc = {
+            "openapi": "3.0.0",
+            "paths": {
+                "/v1/big-flat": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"type": "object", "properties": flat_props}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/v1/after": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                                "added": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/v1/clean": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {"id": {"type": "string"}},
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+        }
+        requests = [
+            {"method": "GET", "path": "/v1/big-flat", "reads": ["f_0000", "f_5099"]},
+            {"method": "GET", "path": "/v1/after", "reads": ["id"]},
+            {"method": "GET", "path": "/v1/clean", "reads": ["id"]},
+        ]
+        baseline_bytes = (json.dumps({
+            "_comment": "preserve-exact-bytes",
+            "requests": {
+                "svc GET /v1/big-flat": flat_names,
+                "svc GET /v1/after": ["id"],
+                "svc GET /v1/clean": ["id"],
+            },
+        }, indent=2) + "\n").encode("utf-8")
+
+        rc, out, _, _ = self._run(spec_doc, requests, baseline_bytes)
+        self.assertEqual(rc, 1, out)
+        big_lines = [l for l in out.splitlines() if "/v1/big-flat" in l]
+        self.assertTrue(any("[error" in l and "schema-budget-exceeded" in l and "resolve" in l for l in big_lines), big_lines)
+        self.assertFalse(any("field-gone" in l for l in big_lines), big_lines)
+        self.assertFalse(any("read-unknown" in l for l in big_lines), big_lines)
+        self.assertFalse(any("[ok" in l for l in big_lines), big_lines)
+        # Subsequent independent operations are still checked.
+        after_lines = [l for l in out.splitlines() if "/v1/after" in l]
+        self.assertTrue(any("field-new:added" in l for l in after_lines), after_lines)
+        clean_lines = [l for l in out.splitlines() if "/v1/clean" in l]
+        self.assertTrue(clean_lines, out)
+        self.assertFalse(any("[error" in l or "field-" in l or "schema-budget-exceeded" in l for l in clean_lines), clean_lines)
+
+        # Even if accepted tries to suppress schema-budget-exceeded, it must stay an error.
+        accepted_requests = [dict(r) for r in requests]
+        accepted_requests[0]["accepted"] = {"schema-budget-exceeded": "cannot hide incomplete check"}
+        rc_acc, out_acc, _, _ = self._run(spec_doc, accepted_requests, baseline_bytes)
+        self.assertEqual(rc_acc, 1, out_acc)
+        self.assertTrue(
+            any("/v1/big-flat" in l and "[error" in l and "schema-budget-exceeded" in l for l in out_acc.splitlines()),
+            out_acc,
+        )
+
+        # --update-fields must NOT overwrite the baseline and must return rc=1.
+        rc_upd, out_upd, err_upd, after_bytes = self._run(spec_doc, requests, baseline_bytes, "--update-fields")
+        self.assertEqual(rc_upd, 1, out_upd)
+        self.assertEqual(after_bytes, baseline_bytes)
+        self.assertIn("schema-budget-exceeded", out_upd)
+        self.assertIn("эталон полей не обновлён", err_upd)
+
+    def test_schema_fields_budget_exceeded_reused_objects(self):
+        # 101 properties referencing a single 100-field component schema stay well
+        # under Spec.resolve()'s node budget thanks to _ref_cache, while expanding
+        # 101 * 100 + 101 = 10201 paths exceeds _MAX_SCHEMA_FIELDS_NODES (10000).
+        leaf_names = [f"p_{j:02d}" for j in range(100)]
+        block_props = {p: {"type": "string"} for p in leaf_names}
+        reused_props = {f"b_{i:03d}": {"$ref": "#/components/schemas/Block"} for i in range(101)}
+        reused_props["extra_new"] = {"type": "string"}
+        known_reused = []
+        for i in range(101):
+            known_reused.append(f"b_{i:03d}")
+            for p in leaf_names:
+                known_reused.append(f"b_{i:03d}.{p}")
+        spec_doc = {
+            "openapi": "3.0.0",
+            "paths": {
+                "/v1/big-reused": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"type": "object", "properties": reused_props}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/v1/after": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                                "added": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/v1/clean": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {"id": {"type": "string"}},
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+            "components": {
+                "schemas": {
+                    "Block": {"type": "object", "properties": block_props},
+                }
+            },
+        }
+        requests = [
+            {"method": "GET", "path": "/v1/big-reused", "reads": ["b_000.p_00"]},
+            {"method": "GET", "path": "/v1/after", "reads": ["id"]},
+            {"method": "GET", "path": "/v1/clean", "reads": ["id"]},
+        ]
+        baseline_bytes = (json.dumps({
+            "_comment": "preserve-exact-bytes",
+            "requests": {
+                "svc GET /v1/big-reused": sorted(known_reused),
+                "svc GET /v1/after": ["id"],
+                "svc GET /v1/clean": ["id"],
+            },
+        }, indent=2) + "\n").encode("utf-8")
+
+        rc, out, _, _ = self._run(spec_doc, requests, baseline_bytes)
+        self.assertEqual(rc, 1, out)
+        big_lines = [l for l in out.splitlines() if "/v1/big-reused" in l]
+        self.assertTrue(
+            any("[error" in l and "schema-budget-exceeded" in l and "schema_fields" in l and "resolve" not in l for l in big_lines),
+            big_lines,
+        )
+        self.assertFalse(any("field-gone" in l for l in big_lines), big_lines)
+        self.assertFalse(any("[ok" in l for l in big_lines), big_lines)
+        # Subsequent independent operations are still checked.
+        after_lines = [l for l in out.splitlines() if "/v1/after" in l]
+        self.assertTrue(any("field-new:added" in l for l in after_lines), after_lines)
+        clean_lines = [l for l in out.splitlines() if "/v1/clean" in l]
+        self.assertTrue(clean_lines, out)
+        self.assertFalse(any("[error" in l or "field-" in l or "schema-budget-exceeded" in l for l in clean_lines), clean_lines)
+
+        # --update-fields must NOT overwrite the baseline and must return rc=1.
+        rc_upd, out_upd, err_upd, after_bytes = self._run(spec_doc, requests, baseline_bytes, "--update-fields")
+        self.assertEqual(rc_upd, 1, out_upd)
+        self.assertEqual(after_bytes, baseline_bytes)
+        self.assertIn("schema-budget-exceeded", out_upd)
+        self.assertIn("эталон полей не обновлён", err_upd)
+
+    def test_post_request_body_budget_exceeded_preserves_baseline(self):
+        # Both resolve and schema_fields budget exhaustion on POST requestBody
+        # must fail with schema-budget-exceeded, avoid field-gone, preserve
+        # fields.json byte-for-byte on --update-fields, and keep checking later ops.
+        flat_names = [f"f_{i:04d}" for i in range(5100)]
+        flat_props = {name: {"type": "string"} for name in flat_names}
+        leaf_names = [f"p_{j:02d}" for j in range(100)]
+        block_props = {p: {"type": "string"} for p in leaf_names}
+        reused_props = {f"b_{i:03d}": {"$ref": "#/components/schemas/Block"} for i in range(101)}
+        known_reused = []
+        for i in range(101):
+            known_reused.append(f"b_{i:03d}")
+            for p in leaf_names:
+                known_reused.append(f"b_{i:03d}.{p}")
+
+        for label, body_props, known_paths, want_reason in (
+            ("post_resolve", flat_props, flat_names, "resolve"),
+            ("post_schema_fields", reused_props, sorted(known_reused), "schema_fields"),
+        ):
+            with self.subTest(label=label):
+                spec_doc = {
+                    "openapi": "3.0.0",
+                    "paths": {
+                        "/v1/big-post": {
+                            "post": {
+                                "requestBody": {
+                                    "content": {
+                                        "application/json": {
+                                            "schema": {"type": "object", "properties": body_props}
+                                        }
+                                    }
+                                },
+                                "responses": {"200": {"description": "ok"}},
+                            }
+                        },
+                        "/v1/after": {
+                            "get": {
+                                "responses": {
+                                    "200": {
+                                        "content": {
+                                            "application/json": {
+                                                "schema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "id": {"type": "string"},
+                                                        "added": {"type": "string"},
+                                                    },
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    },
+                    "components": {"schemas": {"Block": {"type": "object", "properties": block_props}}},
+                }
+                requests = [
+                    {"method": "POST", "path": "/v1/big-post", "body": [known_paths[0]]},
+                    {"method": "GET", "path": "/v1/after", "reads": ["id"]},
+                ]
+                baseline_bytes = (json.dumps({
+                    "requests": {
+                        "svc POST /v1/big-post": known_paths,
+                        "svc GET /v1/after": ["id"],
+                    }
+                }) + "\n").encode("utf-8")
+
+                rc, out, _, _ = self._run(spec_doc, requests, baseline_bytes)
+                self.assertEqual(rc, 1, (label, out))
+                post_lines = [l for l in out.splitlines() if "/v1/big-post" in l]
+                self.assertTrue(
+                    any("[error" in l and "schema-budget-exceeded" in l and want_reason in l for l in post_lines),
+                    (label, post_lines),
+                )
+                self.assertFalse(any("field-gone" in l for l in post_lines), (label, post_lines))
+                after_lines = [l for l in out.splitlines() if "/v1/after" in l]
+                self.assertTrue(any("field-new:added" in l for l in after_lines), (label, after_lines))
+
+                rc_upd, out_upd, _, after_bytes = self._run(spec_doc, requests, baseline_bytes, "--update-fields")
+                self.assertEqual(rc_upd, 1, (label, out_upd))
+                self.assertEqual(after_bytes, baseline_bytes, label)
+                self.assertIn("schema-budget-exceeded", out_upd, label)
+
+
 if __name__ == "__main__":
     unittest.main()

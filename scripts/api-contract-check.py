@@ -45,6 +45,10 @@ last update, no more of the spec) it also reports, per request:
                 not with every field under it.
   field-gone    a field of the baseline the spec no longer has: `info`
   field-baseline-missing  a request without a baseline: `warn`
+  schema-budget-exceeded  schema traversal hit its node budget (resolve or
+                          schema_fields): `error` — check is incomplete,
+                          missing fields are not treated as gone, and
+                          --update-fields refuses to overwrite the baseline
   impact-unknown  a field of "impact" (the fields of a create that bear on
                   its price, work or security) the body of the spec does
                   not have: `error`
@@ -214,6 +218,13 @@ class Spec:
             return out
         return node
 
+    def resolve_checked(self, node):
+        """Expand $ref like resolve() and also report whether the node budget
+        was exhausted."""
+        state = {"min_cycle": _INF, "depth_hit": False, "budget_hit": False}
+        res = self.resolve(node, _budget=[_MAX_RESOLVE_NODES], _depth_memo={}, _state=state)
+        return res, bool(state["budget_hit"])
+
     def find_path(self, path):
         """Match a concrete or templated path; parameter names may differ."""
         if path in self.paths:
@@ -243,18 +254,19 @@ class Spec:
         self._raw_op_cache[key] = res
         return res
 
-    def operation(self, method, path):
+    def operation_checked(self, method, path):
         p, raw_item, raw_op = self.raw_operation(method, path)
         if p is None or raw_op is None:
-            return p, raw_item, None
+            return p, raw_item, None, False
         m = method.lower()
         key = (m, p)
         if key in self._op_cache:
             return self._op_cache[key]
-        item_params = self.resolve(raw_item.get("parameters") or [])
-        op = self.resolve(raw_op)
+        item_params, params_truncated = self.resolve_checked(raw_item.get("parameters") or [])
+        op, op_truncated = self.resolve_checked(raw_op)
+        truncated = params_truncated or op_truncated
         if not isinstance(op, dict):
-            res = (p, raw_item, None)
+            res = (p, raw_item, None, truncated)
         else:
             op_params = op.get("parameters")
             params = (list(item_params) if isinstance(item_params, list) else []) + (
@@ -262,9 +274,13 @@ class Spec:
             )
             op = dict(op)
             op["_params"] = params
-            res = (p, raw_item, op)
+            res = (p, raw_item, op, truncated)
         self._op_cache[key] = res
         return res
+
+    def operation(self, method, path):
+        p, raw_item, op, _ = self.operation_checked(method, path)
+        return p, raw_item, op
 
 
 def merge_schema(s):
@@ -1063,30 +1079,66 @@ def walk(schema, dotted):
     return cur if isinstance(cur, dict) else None
 
 
-def schema_fields(schema, prefix="", depth=0, _budget=None):
+def _budget_finding(reasons):
+    detail = ", ".join(sorted(set(reasons)))
+    return [
+        "error",
+        "schema-budget-exceeded",
+        f"исчерпан бюджет обхода схемы ({detail}): проверка неполна, непроверенные поля не считаются исчезнувшими",
+    ]
+
+
+def schema_fields(schema, prefix="", depth=0, _budget=None, _state=None):
     """Every field path of schema, as `a.b[].c`, with its flags: readOnly,
     deprecated, and mini (a field of an object with no more than id and
     name). A top-level array is entered without `[]`, as walk() does."""
     out = {}
     if _budget is None:
         _budget = [_MAX_SCHEMA_FIELDS_NODES]
-    if not isinstance(schema, dict) or depth > 12 or schema.get("x-recursive") or _budget[0] <= 0:
+    if _state is None:
+        _state = {"budget_hit": False}
+    if not isinstance(schema, dict):
+        return out
+    if schema.get("x-recursive"):
+        if schema.get("x-recursive") == "$budget":
+            _state["budget_hit"] = True
+        return out
+    if depth > 12:
+        return out
+    if _budget[0] <= 0:
+        _state["budget_hit"] = True
         return out
     _budget[0] -= 1
     if depth == 0 and schema.get("type") == "array":
         schema = schema.get("items") or {}
         if not isinstance(schema, dict):
             return out
-    for v in variants(schema):
-        if _budget[0] <= 0:
+        if schema.get("x-recursive"):
+            if schema.get("x-recursive") == "$budget":
+                _state["budget_hit"] = True
+            return out
+    for idx, v in enumerate(variants(schema)):
+        if idx > 0 and _budget[0] <= 0:
+            _state["budget_hit"] = True
             break
+        if v.get("x-recursive"):
+            if v.get("x-recursive") == "$budget":
+                _state["budget_hit"] = True
+            continue
+        raw_allof = v.get("allOf")
+        if isinstance(raw_allof, list) and any(
+            isinstance(part, dict) and part.get("x-recursive") == "$budget"
+            for part in raw_allof
+        ):
+            _state["budget_hit"] = True
         props, _, _ = merge_schema(v)
         mini = depth > 0 and set(props) <= {"id", "name"}
         for name, sub in props.items():
-            if _budget[0] <= 0:
-                break
             if not isinstance(sub, dict):
                 continue
+            if _budget[0] <= 0:
+                _state["budget_hit"] = True
+                break
             path = prefix + name
             inner = sub
             arr_depth = 0
@@ -1100,30 +1152,64 @@ def schema_fields(schema, prefix="", depth=0, _budget=None):
                 inner = inner.get("items") or {}
                 arr_depth += 1
             out.setdefault(path, {"readOnly": bool(sub.get("readOnly")), "deprecated": bool(sub.get("deprecated")), "mini": mini})
-            for k, meta in schema_fields(inner, path + ".", depth + 1, _budget=_budget).items():
+            for k, meta in schema_fields(inner, path + ".", depth + 1, _budget=_budget, _state=_state).items():
                 out.setdefault(k, meta)
     return out
+
+
+def schema_fields_checked(schema):
+    """Collect field paths like schema_fields() and also report whether the
+    traversal budget was exhausted."""
+    if not schema:
+        return {}, False
+    state = {"budget_hit": False}
+    fields = schema_fields(schema, _budget=[_MAX_SCHEMA_FIELDS_NODES], _state=state)
+    return fields, bool(state["budget_hit"])
+
+
+def request_fields_checked(spec, req):
+    """Return (fields, budget_reasons) for a request: fields is the dict of
+    field paths (or None when the spec has no such operation), and
+    budget_reasons lists budgets ('resolve', 'schema_fields') exhausted during
+    traversal."""
+    _, raw_item, raw_op = spec.raw_operation(req["method"], req["path"])
+    if raw_op is None:
+        return None, []
+    reasons = []
+    if req["method"] == "GET":
+        _, _, op, resolve_hit = spec.operation_checked(req["method"], req["path"])
+        if resolve_hit:
+            reasons.append("resolve")
+        schema = success_schema(op) if op is not None else None
+    else:
+        raw_rb = _resolve_ref_dict(raw_op.get("requestBody"), spec.doc) if isinstance(raw_op.get("requestBody"), dict) else None
+        if raw_rb is not None:
+            resolved_rb, resolve_hit = spec.resolve_checked(raw_rb)
+            if resolve_hit:
+                reasons.append("resolve")
+            schema = body_schema({"requestBody": resolved_rb, "_params": []})
+        else:
+            item_p = raw_item.get("parameters")
+            op_p = raw_op.get("parameters")
+            raw_params = (list(item_p) if isinstance(item_p, list) else []) + (list(op_p) if isinstance(op_p, list) else [])
+            resolved_params, resolve_hit = spec.resolve_checked(raw_params)
+            if resolve_hit:
+                reasons.append("resolve")
+            schema = body_schema({"_params": resolved_params})
+    if schema:
+        fields, fields_hit = schema_fields_checked(schema)
+        if fields_hit:
+            reasons.append("schema_fields")
+    else:
+        fields = {}
+    return fields, reasons
 
 
 def request_fields(spec, req):
     """The fields of a request the baseline keeps: the answer of a GET, the
     body of any other method. None when the spec has no such operation."""
-    _, raw_item, raw_op = spec.raw_operation(req["method"], req["path"])
-    if raw_op is None:
-        return None
-    if req["method"] == "GET":
-        _, _, op = spec.operation(req["method"], req["path"])
-        schema = success_schema(op) if op is not None else None
-    else:
-        raw_rb = _resolve_ref_dict(raw_op.get("requestBody"), spec.doc) if isinstance(raw_op.get("requestBody"), dict) else None
-        if raw_rb is not None:
-            schema = body_schema({"requestBody": spec.resolve(raw_rb), "_params": []})
-        else:
-            item_p = raw_item.get("parameters")
-            op_p = raw_op.get("parameters")
-            raw_params = (list(item_p) if isinstance(item_p, list) else []) + (list(op_p) if isinstance(op_p, list) else [])
-            schema = body_schema({"_params": spec.resolve(raw_params)})
-    return schema_fields(schema) if schema else {}
+    fields, _ = request_fields_checked(spec, req)
+    return fields
 
 
 def request_key(svc, req):
@@ -1162,14 +1248,19 @@ def console_path(path, declared):
     return field_name(path) in (declared or [])
 
 
-def check_console(spec, svc, req, declared):
+def check_console_checked(spec, svc, req, declared):
     """console-field-undeclared of the answer of one request of a VM path of
-    Compute, and the names of the fields of that answer."""
+    Compute, the names of the fields of that answer, and any exhausted
+    traversal budgets."""
     if svc["name"] != "compute" or not VM_PATH_RE.match(req["path"]):
-        return [], None
-    _, _, op = spec.operation(req["method"], req["path"])
+        return [], None, []
+    _, _, op, resolve_hit = spec.operation_checked(req["method"], req["path"])
+    if resolve_hit:
+        return [], None, ["resolve"]
     schema = success_schema(op) if op is not None else None
-    fields = schema_fields(schema) if schema else {}
+    fields, fields_hit = schema_fields_checked(schema)
+    if fields_hit:
+        return [], None, ["schema_fields"]
     names, out = set(), []
     for path in sorted(fields):
         name = field_name(path)
@@ -1177,6 +1268,15 @@ def check_console(spec, svc, req, declared):
         if CONSOLE_NAME_RE.search(name) and name not in (declared or []):
             out.append(["error", f"console-field-undeclared:{path}",
                         f"поле ответа `{path}` по имени — консоль ВМ, но его нет в provision.consoleFields: evo не скроет его значение — добавить в перечень"])
+    return out, names, []
+
+
+def check_console(spec, svc, req, declared):
+    """console-field-undeclared of the answer of one request of a VM path of
+    Compute, and the names of the fields of that answer."""
+    out, names, reasons = check_console_checked(spec, svc, req, declared)
+    if reasons:
+        out = out + [_budget_finding(reasons)]
     return out, names
 
 
@@ -1190,9 +1290,12 @@ def ignored_field(path, meta, body):
             or bool(TIME_RE.search(last)) or bool(DISPLAY_RE.match(last)))
 
 
-def check_fields(svc, req, current, baseline, declared=None):
+def check_fields(svc, req, current, baseline, declared=None, budget_reasons=None):
     """field-new / field-gone / field-baseline-missing of one request."""
     out = []
+    if budget_reasons:
+        out.append(_budget_finding(budget_reasons))
+        return out
     key = request_key(svc, req)
     if current is None:
         return out
@@ -1221,6 +1324,38 @@ def check_fields(svc, req, current, baseline, declared=None):
     return out
 
 
+def spec_enum_checked(spec, name):
+    """Return (enum_values, budget_hit) for a key of the states."""
+    schemas = (spec.doc.get("components") or {}).get("schemas") or spec.doc.get("definitions") or {}
+
+    def enum_of(node):
+        node, hit = spec.resolve_checked(node)
+        if hit:
+            return None, True
+        for _ in range(4):
+            if not isinstance(node, dict):
+                return None, False
+            if isinstance(node.get("enum"), list):
+                return list(node["enum"]), False
+            # A field that wraps its enum: an array of it, or allOf of one.
+            raw_allof = node.get("allOf")
+            inner = [node.get("items")] if node.get("type") == "array" else (list(raw_allof) if isinstance(raw_allof, list) else [])
+            node = next((n for n in inner if isinstance(n, dict)), None)
+        return None, False
+
+    if name in schemas:
+        return enum_of(schemas[name])
+    schema, _, field = name.rpartition(".")
+    if schema in schemas:
+        resolved_schema, hit = spec.resolve_checked(schemas[schema])
+        if hit:
+            return None, True
+        props = merge_schema(resolved_schema)[0]
+        if field in props:
+            return enum_of(props[field])
+    return None, False
+
+
 def spec_enum(spec, name):
     """The enum of a key of the states: a schema, or a field of a schema.
 
@@ -1228,29 +1363,8 @@ def spec_enum(spec, name):
     so the whole name is tried as a schema first, then all but the last part
     as the schema and the last as its field. None when it is not there.
     """
-    schemas = (spec.doc.get("components") or {}).get("schemas") or spec.doc.get("definitions") or {}
-
-    def enum_of(node):
-        node = spec.resolve(node)
-        for _ in range(4):
-            if not isinstance(node, dict):
-                return None
-            if isinstance(node.get("enum"), list):
-                return list(node["enum"])
-            # A field that wraps its enum: an array of it, or allOf of one.
-            raw_allof = node.get("allOf")
-            inner = [node.get("items")] if node.get("type") == "array" else (list(raw_allof) if isinstance(raw_allof, list) else [])
-            node = next((n for n in inner if isinstance(n, dict)), None)
-        return None
-
-    if name in schemas:
-        return enum_of(schemas[name])
-    schema, _, field = name.rpartition(".")
-    if schema in schemas:
-        props = merge_schema(spec.resolve(schemas[schema]))[0]
-        if field in props:
-            return enum_of(props[field])
-    return None
+    val, _ = spec_enum_checked(spec, name)
+    return val
 
 
 def check_states(states, spec_of):
@@ -1267,7 +1381,12 @@ def check_states(states, spec_of):
             fresh[key] = states[key]
             rows.append((key, "error", "state-spec-missing", f"сервиса `{svc}` нет в описи или нет его спецификации"))
             continue
-        current = spec_enum(spec, name)
+        current, budget_hit = spec_enum_checked(spec, name)
+        if budget_hit:
+            fresh[key] = states[key]
+            rows.append((key, "error", "schema-budget-exceeded",
+                         f"исчерпан бюджет обхода схемы (resolve) для перечня `{name}`: проверка неполна"))
+            continue
         if current is None:
             fresh[key] = states[key]
             rows.append((key, "error", "state-enum-missing",
@@ -1293,8 +1412,9 @@ def param_schema(p):
     return p.get("schema") or {k: p[k] for k in ("type", "enum", "maximum", "default") if k in p}
 
 
-def check_request(spec, req):
+def check_request_checked(spec, req):
     out = []  # (level, id, text)
+    budget_reasons = []
 
     def add(level, fid, text):
         out.append([level, fid, text])
@@ -1303,11 +1423,11 @@ def check_request(spec, req):
     p, raw_item, raw_op = spec.raw_operation(method, path)
     if p is None:
         add("error", "path-missing", f"путь {path} отсутствует в спецификации")
-        return out
+        return out, budget_reasons
     if raw_op is None:
         have = [m.upper() for m in (raw_item or {}) if m in METHODS]
         add("error", "method-missing", f"метод {method} не описан для {p} (есть: {', '.join(have)})")
-        return out
+        return out, budget_reasons
 
     # Evaluate explicit create receipt contracts on the raw (unresolved) response
     # schema BEFORE full Spec.resolve(), expanding $ref lazily within a budget.
@@ -1319,11 +1439,20 @@ def check_request(spec, req):
             receipt_field, receipt_type = receipt_contract_info
             receipt_contract_ok = receipt_matches(raw_op, req, receipt_field, receipt_type, doc=spec.doc)
 
-    _, item, op = spec.operation(method, path)
+    _, item, op, op_truncated = spec.operation_checked(method, path)
+    if op_truncated:
+        budget_reasons.append("resolve")
+        if receipt_contract_info is not None and not receipt_contract_ok:
+            receipt_field, receipt_type = receipt_contract_info
+            add("error", "create-answer-no-id",
+                f"ответ создания не несёт квитанцию `{receipt_field}` типа {receipt_type} в каждом успешном объекте: "
+                "повтор принятого запроса, ресурс которого ещё не в списке, шлёт второй — объявите в accepted тест, "
+                "который это держит, либо почему второй не создаётся")
+        return out, budget_reasons
     if op is None:
         have = [m.upper() for m in (item or {}) if m in METHODS]
         add("error", "method-missing", f"метод {method} не описан для {p} (есть: {', '.join(have)})")
-        return out
+        return out, budget_reasons
     if p != path:
         add("info", "path-param-name", f"в спецификации путь записан как {p}")
     if op.get("deprecated"):
@@ -1418,13 +1547,17 @@ def check_request(spec, req):
                     "который это держит, либо почему второй не создаётся")
         else:
             ss = success_schema(op)
-            fields = set(schema_fields(ss)) if ss else set()
-            top = {f for f in fields if "." not in f and "[" not in f}
-            named = "id" in top or (len(top) == 1 and next(iter(top)) + ".id" in fields)
-            if not named:
-                add("error", "create-answer-no-id",
-                    "ответ создания не несёт id созданного: повтор принятого запроса, ресурс которого ещё не в списке, "
-                    "шлёт второй — объявите в accepted тест, который это держит, либо почему второй не создаётся")
+            fields_map, fields_hit = schema_fields_checked(ss)
+            if fields_hit:
+                budget_reasons.append("schema_fields")
+            else:
+                fields = set(fields_map)
+                top = {f for f in fields if "." not in f and "[" not in f}
+                named = "id" in top or (len(top) == 1 and next(iter(top)) + ".id" in fields)
+                if not named:
+                    add("error", "create-answer-no-id",
+                        "ответ создания не несёт id созданного: повтор принятого запроса, ресурс которого ещё не в списке, "
+                        "шлёт второй — объявите в accepted тест, который это держит, либо почему второй не создаётся")
 
     # --- fields of impact (CLAUDE.md §6, axis 4): each is a field of the body ---
     impact = req.get("impact") or {}
@@ -1459,6 +1592,13 @@ def check_request(spec, req):
     for st in req.get("statuses", []):
         if str(st) not in documented:
             add("info", f"status-undocumented:{st}", f"код обрабатывает HTTP {st}, спецификация его не описывает")
+    return out, budget_reasons
+
+
+def check_request(spec, req):
+    out, reasons = check_request_checked(spec, req)
+    if reasons:
+        out = out + [_budget_finding(reasons)]
     return out
 
 
@@ -1772,7 +1912,7 @@ def main():
         if not findings:
             rows.append((svc["name"], where, req.get("code", ""), "ok", "", ""))
         for level, fid, text in findings:
-            if fid in accepted or any(fnmatch.fnmatch(fid, a) for a in accepted):
+            if fid != "schema-budget-exceeded" and (fid in accepted or any(fnmatch.fnmatch(fid, a) for a in accepted)):
                 why = accepted.get(fid) or next(v for a, v in accepted.items() if fnmatch.fnmatch(fid, a))
                 rows.append((svc["name"], where, req.get("code", ""), "accepted", fid, f"{text} — принято: {why}"))
                 continue
@@ -1783,6 +1923,8 @@ def main():
     specs = {}
     declared = console_fields(args.root)
     console_names = None  # the fields of the answers of the VM paths
+    console_incomplete = False
+    fields_incomplete = False
     for svc in contract["services"]:
         if args.code_only:
             for req in svc["requests"]:
@@ -1795,32 +1937,43 @@ def main():
             continue
         spec = specs[svc["name"]] = Spec(files[0])
         for req in svc["requests"]:
-            current = request_fields(spec, req)
+            current, field_budget = request_fields_checked(spec, req)
             # No operation in the spec (path-missing): an empty baseline, so
             # the operation's fields are new once the spec has it.
             fresh[request_key(svc, req)] = sorted(p for p in (current or {}) if not console_path(p, declared))
-            fields = [] if args.update_fields else check_fields(svc, req, current, baseline, declared)
-            console, names = check_console(spec, svc, req, declared)
-            if names is not None:
+            fields = [] if (args.update_fields or field_budget) else check_fields(svc, req, current, baseline, declared)
+            console, names, console_budget = check_console_checked(spec, svc, req, declared)
+            if console_budget:
+                console_incomplete = True
+            elif names is not None:
                 console_names = (console_names or set()) | names
-            emit(svc, req, check_code_ref(req, used) + check_request(spec, req) + fields + console)
+            req_findings, req_budget = check_request_checked(spec, req)
+            budget_reasons = sorted(set(field_budget) | set(console_budget) | set(req_budget))
+            if budget_reasons:
+                fields_incomplete = True
+            budget_findings = [_budget_finding(budget_reasons)] if budget_reasons else []
+            emit(svc, req, check_code_ref(req, used) + req_findings + fields + console + budget_findings)
 
-    if console_names is not None:
+    if console_names is not None or console_incomplete:
         if declared is None:
             rows.append(("compute", "—", "internal/provision", "error", "console-fields-missing",
                          "перечень полей консоли ВМ `consoleFields` не объявлен ровно один раз в internal/provision вне тестов"))
             failed += 1
-        for name in sorted(set(declared or []) - console_names):
-            rows.append(("compute", "—", "internal/provision", "error", f"console-field-gone:{name}",
-                         f"поля `{name}` перечня consoleFields нет ни в одном ответе путей ВМ спецификации: имя разошлось — новое evo не скроет"))
-            failed += 1
+        if not console_incomplete:
+            for name in sorted(set(declared or []) - (console_names or set())):
+                rows.append(("compute", "—", "internal/provision", "error", f"console-field-gone:{name}",
+                             f"поля `{name}` перечня consoleFields нет ни в одном ответе путей ВМ спецификации: имя разошлось — новое evo не скроет"))
+                failed += 1
 
     if args.update_fields and not args.code_only:
-        doc = {"_comment": baseline_doc.get("_comment") or FIELDS_COMMENT, "requests": dict(sorted(fresh.items()))}
-        with open(args.fields, "w", encoding="utf-8") as f:
-            json.dump(doc, f, ensure_ascii=False, indent=1)
-            f.write("\n")
-        print(f"эталон полей: {len(fresh)} запросов → {args.fields}", file=sys.stderr)
+        if fields_incomplete:
+            print(f"эталон полей не обновлён: исчерпан бюджет обхода схемы ({args.fields})", file=sys.stderr)
+        else:
+            doc = {"_comment": baseline_doc.get("_comment") or FIELDS_COMMENT, "requests": dict(sorted(fresh.items()))}
+            with open(args.fields, "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False, indent=1)
+                f.write("\n")
+            print(f"эталон полей: {len(fresh)} запросов → {args.fields}", file=sys.stderr)
 
     if not args.code_only:
         try:
@@ -1828,6 +1981,7 @@ def main():
         except FileNotFoundError:
             states_doc = {}
         found, current = check_states(states_doc.get("states") or {}, specs.get)
+        states_incomplete = any(fid == "schema-budget-exceeded" for _, _, fid, _ in found)
         for key, level, fid, text in found:
             if args.update_states and fid.startswith(("state-new:", "state-gone:")):
                 continue
@@ -1835,11 +1989,14 @@ def main():
                 failed += 1
             rows.append((key.partition(":")[0], key.partition(":")[2], os.path.basename(args.states), level, fid, text))
         if args.update_states:
-            states_doc["states"] = current
-            with open(args.states, "w", encoding="utf-8") as f:
-                json.dump(states_doc, f, ensure_ascii=False, indent=1)
-                f.write("\n")
-            print(f"состояния: {len(current)} перечней → {args.states}", file=sys.stderr)
+            if states_incomplete:
+                print(f"состояния не обновлены: исчерпан бюджет обхода схемы ({args.states})", file=sys.stderr)
+            else:
+                states_doc["states"] = current
+                with open(args.states, "w", encoding="utf-8") as f:
+                    json.dump(states_doc, f, ensure_ascii=False, indent=1)
+                    f.write("\n")
+                print(f"состояния: {len(current)} перечней → {args.states}", file=sys.stderr)
 
     if args.markdown:
         print("| сервис | запрос | код | уровень | проверка | детали |")
