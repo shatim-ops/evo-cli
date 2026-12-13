@@ -145,3 +145,55 @@ func TestStatusError_LiteralSanitizesOnError(t *testing.T) {
 		t.Errorf("Error() = %q", got)
 	}
 }
+
+func TestComputeRequest_HTTP408MutatingReturnsUnknownOutcomeHint(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	for _, lang := range []struct {
+		code       string
+		wantSub    string
+		forbidHint string
+	}{
+		{code: i18n.EN, wantSub: "outcome is unknown", forbidHint: "Cloud.ru rejected the request"},
+		{code: i18n.RU, wantSub: "исход операции неизвестен", forbidHint: "Cloud.ru отклонил запрос"},
+	} {
+		t.Run(lang.code, func(t *testing.T) {
+			i18n.SetLang(lang.code)
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusRequestTimeout)
+				_, _ = w.Write([]byte(`{"message":"request timed out"}`))
+			})
+			defer srv.Close()
+
+			_, errCreate := adapter.CreateVM(context.Background(), CreateVMRequest{Name: "vm-timeout"})
+			errDelete := adapter.DeleteDisk(context.Background(), "00000000-0000-4000-8000-000000000000", "00000000-0000-4000-8000-000000000001")
+
+			for _, item := range []struct {
+				op  string
+				err error
+			}{
+				{op: "POST CreateVM", err: errCreate},
+				{op: "DELETE DeleteDisk", err: errDelete},
+			} {
+				if item.err == nil {
+					t.Fatalf("%s: expected 408 error, got nil", item.op)
+				}
+				var ce *clierrors.CLIError
+				if !errors.As(item.err, &ce) {
+					t.Fatalf("%s: expected *CLIError, got %T", item.op, item.err)
+				}
+				if got := HTTPStatus(item.err); got != http.StatusRequestTimeout {
+					t.Errorf("%s: HTTPStatus = %d, want 408", item.op, got)
+				}
+				if !strings.Contains(ce.Hint, lang.wantSub) {
+					t.Errorf("%s: Hint = %q, want substring %q", item.op, ce.Hint, lang.wantSub)
+				}
+				if strings.Contains(ce.Hint, lang.forbidHint) {
+					t.Errorf("%s: Hint must not claim rejection: %q", item.op, ce.Hint)
+				}
+			}
+		})
+	}
+}

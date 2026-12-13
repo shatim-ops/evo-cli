@@ -604,7 +604,10 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		respBody := readErrorBody(resp)
 		msg := i18n.Tf("API returned status %d: %s", "API вернул статус %d: %s", resp.StatusCode, respBody)
 		hint := hintStatusPage()
-		if resp.StatusCode < 500 {
+		switch {
+		case resp.StatusCode == http.StatusRequestTimeout:
+			hint = clierrors.RequestTimeoutHint()
+		case resp.StatusCode < 500:
 			// 400/409/422: this request is refused; waiting will not help.
 			hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
 		}

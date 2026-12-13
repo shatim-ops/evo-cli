@@ -7,11 +7,16 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"html"
+	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/minio/minio-go/v7"
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -326,6 +331,484 @@ func TestReflectedAPISecrets_MaskedAcrossCLIRUENJSONAndMCP(t *testing.T) {
 
 			if hits < 4 {
 				t.Fatalf("fault handler hit %d times, want >= 4 (EN, RU, --json, MCP)", hits)
+			}
+		})
+	}
+}
+
+// TestReflectedAPISecrets_ComplexEncodingsAndS3AcrossFourSurfaces verifies that
+// synthetic secrets containing special characters (+/="qa) reflected across raw,
+// URL-encoded, JSON-escaped (\/ and double-escaped), and XML entity forms yield
+// zero matches across CLI EN, CLI RU, CLI --json, and MCP stdio, and that S3
+// preserves the numeric HTTP status for both XML and JSON errors.
+func TestReflectedAPISecrets_ComplexEncodingsAndS3AcrossFourSurfaces(t *testing.T) {
+	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })
+
+	const (
+		iamMarker    = "CPLX-IAM-90817263"
+		bearerMarker = "CPLX-BRR-54637281"
+		s3Marker     = "CPLX-S3K-19283746"
+		jwtMarker    = "CPLXJWTMARKER7744"
+
+		iamSecret    = iamMarker + `+/="qa`
+		opaqueBearer = bearerMarker + `+/=qa`
+		s3Secret     = s3Marker + `+/=qa`
+		jwtBearer    = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI" + jwtMarker + "In0.sig-99887766"
+	)
+
+	jsonSlash := func(s string) string {
+		b, _ := json.Marshal(s)
+		return strings.ReplaceAll(string(b[1:len(b)-1]), "/", `\/`)
+	}
+
+	opaqueMsg := fmt.Sprintf(
+		"Authorization: Bearer %s CLOUDRU_SECRET=%s values %s | %s | %s | %s | %s | %s | %s | %s | %s",
+		opaqueBearer, iamSecret,
+		iamSecret, strings.ToLower(url.QueryEscape(iamSecret)), jsonSlash(iamSecret),
+		opaqueBearer, url.PathEscape(opaqueBearer), jsonSlash(opaqueBearer),
+		s3Secret, url.QueryEscape(s3Secret), jsonSlash(s3Secret),
+	)
+	jwtMsg := fmt.Sprintf(
+		"Authorization: Bearer %s CLOUDRU_SECRET=%s values %s | %s | %s | %s | %s | %s",
+		jwtBearer, iamSecret,
+		iamSecret, url.QueryEscape(iamSecret), jsonSlash(iamSecret),
+		jwtBearer, strings.ReplaceAll(jwtBearer, ".", "%2E"), `\u0065`+jwtBearer[1:],
+	)
+
+	jsonOpaqueBody, _ := json.Marshal(map[string]string{"message": opaqueMsg})
+	jsonJWTBody, _ := json.Marshal(map[string]string{"message": jwtMsg})
+	detailBody, _ := json.Marshal(map[string]any{
+		"detail": []map[string]any{{
+			"type":  "value_error",
+			"loc":   []string{"body", "name"},
+			"msg":   "invalid name: " + opaqueMsg,
+			"input": map[string]string{"secret": iamSecret, "bearer": opaqueBearer},
+		}},
+	})
+	truncatedBody := fmt.Sprintf(
+		`{"detail":[{"loc":["body","name"],"type":"value_error","msg":"Authorization: Bearer %s CLOUDRU_SECRET=%s %s %s","input":"%s`,
+		opaqueBearer,
+		strings.ReplaceAll(iamSecret, `"`, `\"`),
+		strings.ReplaceAll(jsonSlash(iamSecret), `\`, `\\`),
+		strings.ReplaceAll(jsonSlash(opaqueBearer), `\`, `\\`),
+		strings.ReplaceAll(iamSecret, `"`, `\"`),
+	)
+	s3XMLSecretBody := fmt.Sprintf(
+		`<Error><Code>ServiceUnavailable</Code><Message>%s</Message></Error>`,
+		strings.ReplaceAll(html.EscapeString(opaqueMsg), "&#34;", "&quot;"),
+	)
+	s3XMLControlBody := `<Error><Code>ServiceUnavailable</Code><Message>quota exceeded for vm</Message></Error>`
+
+	markers := []string{iamMarker, bearerMarker, s3Marker, jwtMarker, `[REDACTED]"qa`, `[REDACTED]\"qa`}
+
+	type surfaceCase struct {
+		name           string
+		tool           string
+		cliArgs        []string
+		isS3           bool
+		matchPath      string
+		status         int
+		contentType    string
+		body           string
+		bearerToken    string
+		wantExit       int
+		wantDetailMeta bool
+		wantKeep       string
+	}
+
+	cases := []surfaceCase{
+		{
+			name:        "compute json message opaque",
+			tool:        "vm_list",
+			cliArgs:     []string{"vm", "list"},
+			matchPath:   "/api/v1/vms",
+			status:      http.StatusRequestTimeout,
+			contentType: "application/json",
+			body:        string(jsonOpaqueBody),
+			bearerToken: opaqueBearer,
+			wantExit:    clerrors.ExitAPI,
+		},
+		{
+			name:        "vpc json message jwt",
+			tool:        "vpc_list",
+			cliArgs:     []string{"vpc", "list"},
+			matchPath:   "/v1/vpcs",
+			status:      http.StatusBadRequest,
+			contentType: "application/json",
+			body:        string(jsonJWTBody),
+			bearerToken: jwtBearer,
+			wantExit:    clerrors.ExitAPI,
+		},
+		{
+			name:           "compute 422 detail.input complex",
+			tool:           "vm_list",
+			cliArgs:        []string{"vm", "list"},
+			matchPath:      "/api/v1/vms",
+			status:         http.StatusUnprocessableEntity,
+			contentType:    "application/json",
+			body:           string(detailBody),
+			bearerToken:    opaqueBearer,
+			wantExit:       clerrors.ExitAPI,
+			wantDetailMeta: true,
+		},
+		{
+			name:           "vpc 422 truncated json complex",
+			tool:           "vpc_list",
+			cliArgs:        []string{"vpc", "list"},
+			matchPath:      "/v1/vpcs",
+			status:         http.StatusUnprocessableEntity,
+			contentType:    "application/json",
+			body:           truncatedBody,
+			bearerToken:    opaqueBearer,
+			wantExit:       clerrors.ExitAPI,
+			wantDetailMeta: true,
+		},
+		{
+			name:        "s3 xml 400 complex secrets",
+			tool:        "s3_buckets",
+			cliArgs:     []string{"s3", "buckets"},
+			isS3:        true,
+			status:      http.StatusBadRequest,
+			contentType: "application/xml",
+			body:        s3XMLSecretBody,
+			wantExit:    clerrors.ExitAPI,
+		},
+		{
+			name:        "s3 xml 403 complex secrets",
+			tool:        "s3_buckets",
+			cliArgs:     []string{"s3", "buckets"},
+			isS3:        true,
+			status:      http.StatusForbidden,
+			contentType: "application/xml",
+			body:        s3XMLSecretBody,
+			wantExit:    clerrors.ExitAPI,
+		},
+		{
+			name:        "s3 xml 408 complex secrets",
+			tool:        "s3_buckets",
+			cliArgs:     []string{"s3", "buckets"},
+			isS3:        true,
+			status:      http.StatusRequestTimeout,
+			contentType: "application/xml",
+			body:        s3XMLSecretBody,
+			wantExit:    clerrors.ExitAPI,
+		},
+		{
+			name:        "s3 json 422 complex secrets",
+			tool:        "s3_buckets",
+			cliArgs:     []string{"s3", "buckets"},
+			isS3:        true,
+			status:      http.StatusUnprocessableEntity,
+			contentType: "application/json",
+			body:        string(jsonOpaqueBody),
+			wantExit:    clerrors.ExitAPI,
+		},
+		{
+			name:        "s3 xml 503 non-secret control",
+			tool:        "s3_buckets",
+			cliArgs:     []string{"s3", "buckets"},
+			isS3:        true,
+			status:      http.StatusServiceUnavailable,
+			contentType: "application/xml",
+			body:        s3XMLControlBody,
+			wantExit:    clerrors.ExitAPI,
+			wantKeep:    "quota exceeded for vm",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+			t.Setenv("CLOUDRU_SECRET", iamSecret)
+			t.Setenv("CLOUDRU_S3_ACCESS_KEY", "tenant:s3key")
+			t.Setenv("CLOUDRU_S3_SECRET_KEY", s3Secret)
+
+			statusStr := strconv.Itoa(tc.status)
+			hits := 0
+
+			if tc.isS3 {
+				origExtra := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if strings.Contains(r.URL.Host, "s3.cloud.ru") && r.URL.Path == "/" {
+						hits++
+						return &http.Response{
+							StatusCode: tc.status,
+							Status:     fmt.Sprintf("%d %s", tc.status, http.StatusText(tc.status)),
+							Header:     http.Header{"Content-Type": {tc.contentType}},
+							Body:       io.NopCloser(strings.NewReader(tc.body)),
+							Request:    r,
+						}, nil
+					}
+					return origExtra(r)
+				}
+			} else {
+				origExtra := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/v1/auth/token" {
+						return httpFault(http.StatusOK, fmt.Sprintf(`{"access_token":%q,"expires_in":3600}`, tc.bearerToken))(r)
+					}
+					if r.URL.Path == tc.matchPath {
+						hits++
+						return httpFault(tc.status, tc.body)(r)
+					}
+					return origExtra(r)
+				}
+
+				iam := auth.NewIAMProvider(
+					auth.Credentials{KeyID: "00000000000000000000000000000000", Secret: iamSecret},
+					&http.Client{Transport: w.rt},
+					nil,
+				)
+				compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+				compute.SetToken(tc.bearerToken)
+				compute.Backoff = time.Millisecond
+
+				prevEngine := toolEngine
+				toolEngine = func(o map[string]any) (*engine.Engine, error) {
+					e, err := prevEngine(o)
+					if err != nil {
+						return nil, err
+					}
+					e.Auth = iam
+					e.Cloud = compute
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prevEngine })
+			}
+
+			srv := parityServers(t)
+
+			checkOutput := func(surface, text string) {
+				t.Helper()
+				for _, bad := range markers {
+					if strings.Contains(text, bad) {
+						t.Errorf("%s leaked %q in:\n%s", surface, bad, text)
+					}
+				}
+				if !strings.Contains(text, statusStr) {
+					t.Errorf("%s missing HTTP status %s in:\n%s", surface, statusStr, text)
+				}
+				if tc.wantDetailMeta {
+					for _, keep := range []string{"value_error", "name", "[REDACTED]"} {
+						if !strings.Contains(text, keep) {
+							t.Errorf("%s lost detail metadata %q in:\n%s", surface, keep, text)
+						}
+					}
+				}
+				if tc.wantKeep != "" && !strings.Contains(text, tc.wantKeep) {
+					t.Errorf("%s lost non-secret text %q in:\n%s", surface, tc.wantKeep, text)
+				}
+			}
+
+			// 1. CLI EN
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			codeEN, outEN, errEN := runCLI(t, "", tc.cliArgs...)
+			if codeEN != tc.wantExit {
+				t.Errorf("CLI EN exit = %d, want %d (stdout=%q stderr=%q)", codeEN, tc.wantExit, outEN, errEN)
+			}
+			checkOutput("CLI EN", outEN+errEN)
+
+			// 2. CLI RU
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			codeRU, outRU, errRU := runCLI(t, "", tc.cliArgs...)
+			if codeRU != tc.wantExit {
+				t.Errorf("CLI RU exit = %d, want %d (stdout=%q stderr=%q)", codeRU, tc.wantExit, outRU, errRU)
+			}
+			checkOutput("CLI RU", outRU+errRU)
+
+			// 3. CLI --json
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			codeJSON, outJSON, errJSON := runCLI(t, "", append(append([]string{}, tc.cliArgs...), "--json")...)
+			if codeJSON != tc.wantExit {
+				t.Errorf("CLI --json exit = %d, want %d (stdout=%q stderr=%q)", codeJSON, tc.wantExit, outJSON, errJSON)
+			}
+			checkOutput("CLI --json", outJSON+errJSON)
+
+			// 4. MCP stdio
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			mcpRaw := string(stdioRaw(t, srv.stdio, tc.tool, map[string]any{}))
+			checkOutput("MCP stdio", mcpRaw)
+
+			if hits < 4 {
+				t.Fatalf("fault handler hit %d times, want >= 4", hits)
+			}
+		})
+	}
+}
+
+// TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces verifies that HTTP
+// 408 on mutating POST/DELETE requests (Compute, VPC, K8s) emits the localized
+// unknown-outcome hint across CLI EN, CLI RU, CLI --json, and MCP stdio instead
+// of claiming the request was definitively rejected.
+func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
+	cases := []struct {
+		name      string
+		tool      string
+		cliArgs   []string
+		mcpArgs   map[string]any
+		method    string
+		matchPath string
+	}{
+		{
+			name:      "compute DELETE disk",
+			tool:      "disk_delete",
+			cliArgs:   []string{"--yes", "disk", "delete", parityVM},
+			mcpArgs:   map[string]any{"disk_id": parityVM, "confirmed": true},
+			method:    http.MethodDelete,
+			matchPath: "/api/v1/disks/" + parityVM,
+		},
+		{
+			name:      "vpc DELETE route",
+			tool:      "vpc_route_delete",
+			cliArgs:   []string{"--yes", "vpc", "route-delete", parityVM, parityVM},
+			mcpArgs:   map[string]any{"vpc_id": parityVM, "route_id": parityVM, "confirmed": true},
+			method:    http.MethodDelete,
+			matchPath: "/v1/vpcs/" + parityVM + "/routes/static/" + parityVM,
+		},
+		{
+			name:      "k8s POST add-addon",
+			tool:      "k8s_add_addon",
+			cliArgs:   []string{"--yes", "k8s", "add-addon", addonClusterID, "cert-manager"},
+			mcpArgs:   map[string]any{"cluster_id": addonClusterID, "name": "cert-manager", "confirmed": true},
+			method:    http.MethodPost,
+			matchPath: "/v3/clusterAddons",
+		},
+		{
+			name:    "compute POST vm create",
+			tool:    "provision",
+			cliArgs: []string{"--yes", "vm", "create", "timeout-vm", "--no-public-ip", "--meta", "public_key=" + vmCreateOwnerKey},
+			mcpArgs: map[string]any{
+				"name":           "timeout-vm",
+				"no_public_ip":   true,
+				"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
+				"confirmed":      true,
+			},
+			method:    http.MethodPost,
+			matchPath: "/api/v1.1/vms",
+		},
+	}
+
+	const (
+		enHintSub  = "outcome is unknown"
+		ruHintSub  = "исход операции неизвестен"
+		enForbid   = "Cloud.ru rejected the request"
+		ruForbid   = "Cloud.ru отклонил запрос; причина"
+		timeoutMsg = `{"message":"request timed out"}`
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+
+			origExtra := w.rt.extra
+			hits := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == tc.method && r.URL.Path == tc.matchPath {
+					hits++
+					return httpFault(http.StatusRequestTimeout, timeoutMsg)(r)
+				}
+				return origExtra(r)
+			}
+
+			srv := parityServers(t)
+
+			// 1. CLI EN
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			codeEN, outEN, errEN := runCLI(t, "", tc.cliArgs...)
+			if codeEN != clerrors.ExitAPI {
+				t.Errorf("CLI EN exit = %d, want %d (stdout=%q stderr=%q)", codeEN, clerrors.ExitAPI, outEN, errEN)
+			}
+			if !strings.Contains(outEN+errEN, enHintSub) {
+				t.Errorf("CLI EN missing 408 unknown-outcome hint %q in:\n%s", enHintSub, outEN+errEN)
+			}
+			if strings.Contains(outEN+errEN, enForbid) {
+				t.Errorf("CLI EN must not claim rejection on 408:\n%s", outEN+errEN)
+			}
+
+			// 2. CLI RU
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			codeRU, outRU, errRU := runCLI(t, "", tc.cliArgs...)
+			if codeRU != clerrors.ExitAPI {
+				t.Errorf("CLI RU exit = %d, want %d (stdout=%q stderr=%q)", codeRU, clerrors.ExitAPI, outRU, errRU)
+			}
+			if !strings.Contains(outRU+errRU, ruHintSub) {
+				t.Errorf("CLI RU missing 408 unknown-outcome hint %q in:\n%s", ruHintSub, outRU+errRU)
+			}
+			if strings.Contains(outRU+errRU, ruForbid) {
+				t.Errorf("CLI RU must not claim rejection on 408:\n%s", outRU+errRU)
+			}
+
+			// 3. CLI --json (mutating --yes emits a confirmed NDJSON line before the error line)
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			codeJSON, outJSON, errJSON := runCLI(t, "", append(append([]string{}, tc.cliArgs...), "--json")...)
+			if codeJSON != clerrors.ExitAPI {
+				t.Errorf("CLI --json exit = %d, want %d (stdout=%q stderr=%q)", codeJSON, clerrors.ExitAPI, outJSON, errJSON)
+			}
+			var errLine string
+			for _, line := range strings.Split(strings.TrimSpace(errJSON), "\n") {
+				if strings.TrimSpace(line) != "" {
+					errLine = line
+				}
+			}
+			var cliJSON map[string]any
+			if err := json.Unmarshal([]byte(errLine), &cliJSON); err != nil {
+				t.Fatalf("CLI --json stderr not JSON: %v (stdout=%q stderr=%q)", err, outJSON, errJSON)
+			}
+			errObj, _ := cliJSON["error"].(map[string]any)
+			hintJSON, _ := errObj["hint"].(string)
+			if !strings.Contains(hintJSON, enHintSub) {
+				t.Errorf("CLI --json error.hint = %q, want substring %q (%q)", hintJSON, enHintSub, errJSON)
+			}
+			if strings.Contains(hintJSON, enForbid) {
+				t.Errorf("CLI --json error.hint must not claim rejection: %q", hintJSON)
+			}
+
+			// 4. MCP stdio
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			mcpRaw := string(stdioRaw(t, srv.stdio, tc.tool, tc.mcpArgs))
+			var mcpEnv struct {
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(mcpRaw), &mcpEnv); err != nil {
+				t.Fatalf("MCP response not JSON: %v (%q)", err, mcpRaw)
+			}
+			if !mcpEnv.Result.IsError || len(mcpEnv.Result.Content) == 0 {
+				t.Fatalf("expected MCP error content, got %q", mcpRaw)
+			}
+			var mcpPayload map[string]any
+			if err := json.Unmarshal([]byte(mcpEnv.Result.Content[0].Text), &mcpPayload); err != nil {
+				t.Fatalf("MCP content not JSON: %v (%q)", err, mcpEnv.Result.Content[0].Text)
+			}
+			mcpHint, _ := mcpPayload["hint"].(string)
+			if !strings.Contains(mcpHint, enHintSub) {
+				t.Errorf("MCP hint = %q, want substring %q (%q)", mcpHint, enHintSub, mcpEnv.Result.Content[0].Text)
+			}
+			if strings.Contains(mcpHint, enForbid) {
+				t.Errorf("MCP hint must not claim rejection: %q", mcpHint)
+			}
+
+			if hits < 4 {
+				t.Fatalf("408 fault handler hit %d times, want >= 4", hits)
 			}
 		})
 	}

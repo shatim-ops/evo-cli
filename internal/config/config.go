@@ -489,6 +489,7 @@ func applyProfile(cfg *Config, name string, explicit bool, origins map[string]st
 	set("Timeout", p.Timeout != 0)
 
 	if c.KeyID != "" || c.Secret != "" {
+		clerrors.RegisterProcessSecret(c.Secret)
 		cfg.KeyID, cfg.Secret = c.KeyID, c.Secret
 		origins["KeyID"], origins["Secret"] = OriginProfile, OriginProfile
 		cfg.KeyExpiresAt, cfg.ServiceAccountID, cfg.ServiceAccountName = "", "", ""
@@ -501,6 +502,7 @@ func applyProfile(cfg *Config, name string, explicit bool, origins map[string]st
 		}
 	}
 	if c.S3 != nil {
+		clerrors.RegisterProcessSecret(c.S3.SecretKey)
 		mergeS3(&cfg.S3, *c.S3, origins, OriginProfile)
 	}
 	return nil

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"html"
 	"net/url"
 	"strings"
 	"sync"
@@ -250,4 +251,161 @@ func TestSanitizeCloudBody_ConcurrentRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestSanitizeCloudBody_ComplexSpecialCharsAllEncodings(t *testing.T) {
+	const (
+		iamMarker    = "SYNTH-IAM-99442211"
+		bearerMarker = "SYNTH-BRR-88331100"
+		s3Marker     = "SYNTH-S3K-77220099"
+		jwtMarker    = "SYNTHJWTMARKER6611"
+
+		iamSecret    = iamMarker + `+/="qa`
+		opaqueBearer = bearerMarker + `+/=qa`
+		s3Secret     = s3Marker + `+/=qa`
+		jwtBearer    = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI" + jwtMarker + "In0.sig-abcdef123456"
+	)
+
+	t.Setenv("CLOUDRU_SECRET", iamSecret)
+	t.Setenv("CLOUDRU_S3_SECRET_KEY", s3Secret)
+	RegisterProcessSecret(iamSecret)
+	RegisterProcessSecret(s3Secret)
+	// Intentionally do NOT register opaqueBearer or jwtBearer to cover S3
+	// responses where the command never contacted IAM.
+
+	jsonSlashEscape := func(s string) string {
+		b, _ := json.Marshal(s)
+		inner := string(b[1 : len(b)-1])
+		return strings.ReplaceAll(inner, "/", `\/`)
+	}
+
+	iamQueryLower := strings.ToLower(url.QueryEscape(iamSecret))
+	iamPath := url.PathEscape(iamSecret)
+	iamJSONSlash := jsonSlashEscape(iamSecret)
+	iamHTMLQuot := strings.ReplaceAll(html.EscapeString(iamSecret), "&#34;", "&quot;")
+	iamHTMLNum := html.EscapeString(iamSecret)
+	iamHTMLHex := strings.ReplaceAll(iamSecret, `"`, "&#x22;")
+
+	opaqueQuery := url.QueryEscape(opaqueBearer)
+	opaquePath := url.PathEscape(opaqueBearer)
+	opaqueJSONSlash := jsonSlashEscape(opaqueBearer)
+
+	s3Query := url.QueryEscape(s3Secret)
+	s3JSONSlash := jsonSlashEscape(s3Secret)
+
+	jwtURLDot := strings.ReplaceAll(jwtBearer, ".", "%2E")
+	jwtURLFirst := "%65" + jwtBearer[1:]
+	jwtUnicodeFirst := `\u0065` + jwtBearer[1:]
+
+	// 1. Valid JSON message with multiple encodings + nested JSON-slash escapes
+	// (when marshaled into outer JSON, iamJSONSlash becomes double-escaped +\\/=\"qa
+	// and jwtUnicodeFirst becomes \\u0065...).
+	jsonMsgOpaque, err := json.Marshal(map[string]string{
+		"message": fmt.Sprintf(
+			`Authorization: Bearer %s CLOUDRU_SECRET=%s values %s | %s | %s | %s | %s | %s | %s | %s | %s | %s`,
+			opaqueBearer, iamSecret,
+			iamSecret, iamQueryLower, iamPath, iamJSONSlash,
+			opaqueBearer, opaqueQuery, opaquePath, opaqueJSONSlash,
+			s3Secret, s3JSONSlash,
+		),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jsonMsgJWT, err := json.Marshal(map[string]string{
+		"message": fmt.Sprintf(
+			`Authorization: Bearer %s CLOUDRU_SECRET=%s values %s | %s | %s | %s | %s | %s | %s`,
+			jwtBearer, iamSecret,
+			iamSecret, url.QueryEscape(iamSecret), iamJSONSlash,
+			jwtBearer, jwtURLDot, jwtURLFirst, jwtUnicodeFirst,
+		),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Truncated JSON carrying raw + double-escaped forms + detail[].input.
+	truncatedJSON := fmt.Sprintf(
+		`{"detail":[{"loc":["body","name"],"type":"value_error","msg":"Authorization: Bearer %s CLOUDRU_SECRET=%s %s %s %s","input":"%s`,
+		opaqueBearer,
+		strings.ReplaceAll(iamSecret, `"`, `\"`),
+		strings.ReplaceAll(iamJSONSlash, `\`, `\\`),
+		strings.ReplaceAll(opaqueJSONSlash, `\`, `\\`),
+		`\`+jwtUnicodeFirst,
+		strings.ReplaceAll(iamSecret, `"`, `\"`),
+	)
+
+	// 3. Raw S3 XML with XML/HTML entities + embedded JSON escapes + unregistered Bearer.
+	rawS3XML := fmt.Sprintf(
+		`<Error><Code>ServiceUnavailable</Code><Message>Authorization: Bearer %s CLOUDRU_SECRET=%s values %s | %s | %s | %s | %s | %s | %s | %s | %s</Message></Error>`,
+		opaqueBearer, iamHTMLQuot,
+		iamHTMLQuot, iamHTMLNum, iamHTMLHex,
+		strings.ReplaceAll(iamJSONSlash, `"`, "&quot;"),
+		opaqueBearer, opaqueQuery, opaqueJSONSlash,
+		s3Query, s3JSONSlash,
+	)
+
+	// 4. Decoded S3 XML Message text (as minio.ErrorResponse.Message delivers it).
+	decodedS3Msg := fmt.Sprintf(
+		`Authorization: Bearer %s CLOUDRU_SECRET=%s values %s | %s | %s | %s | %s | %s | %s | %s | %s`,
+		opaqueBearer, iamSecret,
+		iamSecret, url.QueryEscape(iamSecret), iamJSONSlash,
+		opaqueBearer, opaqueQuery, opaqueJSONSlash,
+		s3Secret, s3Query, s3JSONSlash,
+	)
+
+	markers := []string{iamMarker, bearerMarker, s3Marker, jwtMarker}
+
+	for _, tc := range []struct {
+		name      string
+		in        string
+		validJSON bool
+		wantSub   []string
+	}{
+		{name: "json message opaque", in: string(jsonMsgOpaque), validJSON: true, wantSub: []string{"Authorization: Bearer [REDACTED]", "CLOUDRU_SECRET=[REDACTED]"}},
+		{name: "json message jwt", in: string(jsonMsgJWT), validJSON: true, wantSub: []string{"Authorization: Bearer [REDACTED]", "CLOUDRU_SECRET=[REDACTED]"}},
+		{name: "truncated json", in: truncatedJSON, wantSub: []string{`"type":"value_error"`, `"input":"[REDACTED]"`}},
+		{name: "raw s3 xml", in: rawS3XML, wantSub: []string{"<Code>ServiceUnavailable</Code>", "Authorization: Bearer [REDACTED]", "CLOUDRU_SECRET=[REDACTED]"}},
+		{name: "decoded s3 message", in: decodedS3Msg, wantSub: []string{"Authorization: Bearer [REDACTED]", "CLOUDRU_SECRET=[REDACTED]"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeCloudBody(tc.in)
+			for _, m := range markers {
+				if strings.Contains(got, m) {
+					t.Errorf("leaked marker %q in:\n%s", m, got)
+				}
+			}
+			// Ensure no leftover tail fragments like `"qa` or `+\\/=\\\"qa` remain.
+			for _, frag := range []string{`[REDACTED]"qa`, `[REDACTED]\"qa`, `+\/=`, `+\\/=`, `\u0065`} {
+				if strings.Contains(got, frag) {
+					t.Errorf("leftover fragment %q in:\n%s", frag, got)
+				}
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(got, sub) {
+					t.Errorf("missing expected %q in:\n%s", sub, got)
+				}
+			}
+			if tc.validJSON {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+					t.Errorf("sanitized JSON is invalid: %v (%q)", err, got)
+				}
+			}
+			if again := SanitizeCloudBody(got); again != got {
+				t.Errorf("not idempotent:\nfirst:  %q\nsecond: %q", got, again)
+			}
+		})
+	}
+
+	// Non-secret XML and JSON controls must remain verbatim.
+	for _, ctrl := range []string{
+		`{"message":"quota exceeded for vm"}`,
+		`<Error><Code>ServiceUnavailable</Code><Message>quota exceeded for vm</Message></Error>`,
+	} {
+		if got := SanitizeCloudBody(ctrl); got != ctrl {
+			t.Errorf("control modified:\n got: %q\nwant: %q", got, ctrl)
+		}
+	}
 }

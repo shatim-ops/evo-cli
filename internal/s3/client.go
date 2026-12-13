@@ -297,22 +297,41 @@ func (c *Client) RemoveBucket(ctx context.Context, bucket string) error {
 	return nil
 }
 
+type s3StatusError struct {
+	cloud error
+	resp  minio.ErrorResponse
+}
+
+func (e *s3StatusError) Error() string { return e.cloud.Error() }
+
+func (e *s3StatusError) Unwrap() []error { return []error{e.cloud, e.resp} }
+
 // sanitizeErr masks reflected secrets in S3 error responses while preserving
-// minio.ErrorResponse fields (Code, StatusCode) for callers using errors.As.
+// both the numeric HTTP status (via clierrors.Cloud) and minio.ErrorResponse
+// fields (Code, StatusCode) for callers using errors.As.
 func sanitizeErr(err error) error {
 	if err == nil {
 		return nil
 	}
 	var resp minio.ErrorResponse
 	if errors.As(err, &resp) {
-		cleanMsg := clierrors.SanitizeCloudBody(resp.Message)
-		cleanCode := clierrors.SanitizeCloudBody(resp.Code)
-		if cleanMsg != resp.Message || cleanCode != resp.Code {
-			resp.Message = cleanMsg
-			resp.Code = cleanCode
-			return resp
+		resp.Message = clierrors.SanitizeCloudBody(resp.Message)
+		resp.Code = clierrors.SanitizeCloudBody(resp.Code)
+		resp.Resource = clierrors.SanitizeCloudBody(resp.Resource)
+		resp.Key = clierrors.SanitizeCloudBody(resp.Key)
+		resp.BucketName = clierrors.SanitizeCloudBody(resp.BucketName)
+		resp.Server = clierrors.SanitizeCloudBody(resp.Server)
+		if resp.StatusCode > 0 {
+			msg := resp.Message
+			if msg == "" {
+				msg = resp.Code
+			}
+			return &s3StatusError{
+				cloud: clierrors.Cloud("s3", resp.StatusCode, msg),
+				resp:  resp,
+			}
 		}
-		return err
+		return resp
 	}
 	msg := err.Error()
 	if clean := clierrors.SanitizeCloudBody(msg); clean != msg {

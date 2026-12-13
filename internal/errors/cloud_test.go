@@ -205,3 +205,39 @@ func TestCloudNote_PreservesMessageAndExposesStatus(t *testing.T) {
 		t.Errorf("CloudError = %+v, want audit 403", ce)
 	}
 }
+
+func TestCloud_HTTP408ReturnsUnknownOutcomeHint(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	for _, tc := range []struct {
+		lang        string
+		wantHintSub string
+	}{
+		{lang: i18n.EN, wantHintSub: "outcome is unknown"},
+		{lang: i18n.RU, wantHintSub: "исход операции неизвестен"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			err := Cloud("vpc", 408, "request timed out")
+
+			var cliErr *CLIError
+			if !stderrors.As(err, &cliErr) {
+				t.Fatalf("expected *CLIError for 408, got %T (%v)", err, err)
+			}
+			if cliErr.Code != CodeAPIError {
+				t.Errorf("Code = %q, want %q", cliErr.Code, CodeAPIError)
+			}
+			if got := ExitCode(err); got != ExitAPI {
+				t.Errorf("ExitCode = %d, want %d", got, ExitAPI)
+			}
+			if !strings.Contains(cliErr.Hint, tc.wantHintSub) {
+				t.Errorf("Hint = %q, want substring %q", cliErr.Hint, tc.wantHintSub)
+			}
+			var ce *CloudError
+			if !stderrors.As(err, &ce) || ce.Service != "vpc" || ce.Status != 408 {
+				t.Errorf("CloudError = %+v, want vpc 408", ce)
+			}
+		})
+	}
+}

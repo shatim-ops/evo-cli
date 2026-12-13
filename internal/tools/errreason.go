@@ -128,6 +128,8 @@ func uncodedHint(err error, reason string) string {
 				return clierrors.S3AccessHint()
 			}
 			return clierrors.NoRoleHint()
+		case http.StatusRequestTimeout:
+			return clierrors.RequestTimeoutHint()
 		}
 	}
 	return ""
