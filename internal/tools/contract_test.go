@@ -239,17 +239,13 @@ func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Re
 // no record of the calls before it.
 var contractRecords string
 
-// forgetContractRecords removes the records of contractRecords and leaves
+// forgetContractRecordsIn removes the records in dir and leaves
 // the directory and the files being written: a sweep that calls its tools
 // from several goroutines (walkLang) has a call writing its record there
 // at the same moment. There the record of a call still going may be removed
 // by the call of another goroutine: the answers do not change, and such a
 // sweep does not tell what became of a record — the tests of the records
 // (TestIntent_*, TestStateDir_*) do.
-func forgetContractRecords() {
-	forgetContractRecordsIn(contractRecords)
-}
-
 func forgetContractRecordsIn(dir string) {
 	if dir == "" {
 		return
