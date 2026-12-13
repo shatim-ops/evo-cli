@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -295,5 +296,121 @@ func TestWindowsRestrictDirRootToOwner_TargetsOpenedHandleNotPath(t *testing.T) 
 	}
 	if controlB&windows.SE_DACL_PROTECTED != 0 {
 		t.Errorf("dirB unexpectedly gained SE_DACL_PROTECTED: %s", sdB)
+	}
+}
+
+func TestWindowsMkdirPrivateInRootProtectsDACLInPermissiveDir(t *testing.T) {
+	dir := t.TempDir()
+	sd, err := windows.SecurityDescriptorFromString("D:(A;OICI;FA;;;WD)(A;OICI;FA;;;BU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(ForeignAccess(dir, true)) == 0 {
+		t.Fatalf("expected permissive DACL on %s", dir)
+	}
+
+	if err := MkdirPrivateInRoot(nil, "sub"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("MkdirPrivateInRoot(nil) err = %v, want os.ErrInvalid", err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	if err := MkdirPrivateInRoot(root, "intents"); err != nil {
+		t.Fatalf("MkdirPrivateInRoot: %v", err)
+	}
+	subPath := filepath.Join(dir, "intents")
+	checkPrivateDACL(t, subPath)
+	if who := ForeignAccess(subPath, true); len(who) != 0 {
+		t.Errorf("ForeignAccess(%s) = %v, want empty", subPath, who)
+	}
+	if warn := PrivateDirWarning(subPath); warn != "" {
+		t.Errorf("PrivateDirWarning(%s) = %q, want empty", subPath, warn)
+	}
+
+	if err := MkdirPrivateInRoot(root, "intents"); !errors.Is(err, os.ErrExist) {
+		t.Errorf("duplicate MkdirPrivateInRoot err = %v, want os.ErrExist", err)
+	}
+	for _, bad := range []string{"", ".", "..", `..\escape`, `sub\dir`, "a/b", "dir:ads"} {
+		if err := MkdirPrivateInRoot(root, bad); !errors.Is(err, os.ErrInvalid) {
+			t.Errorf("MkdirPrivateInRoot(%q) err = %v, want os.ErrInvalid", bad, err)
+		}
+	}
+}
+
+func TestWindowsRestrictDirRootToOwner_ConcurrentNestedRepair(t *testing.T) {
+	const rounds, workers = 8, 6
+	for round := range rounds {
+		parent := filepath.Join(t.TempDir(), ".evo")
+		child := filepath.Join(parent, "intents")
+		if err := os.MkdirAll(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sd, err := windows.SecurityDescriptorFromString("D:(A;OICI;FA;;;WD)(A;OICI;FA;;;BU)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dacl, _, err := sd.DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []string{parent, child} {
+			if err := windows.SetNamedSecurityInfo(d, windows.SE_FILE_OBJECT,
+				windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		parentRoot, err := os.OpenRoot(parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		childRoot, err := os.OpenRoot(child)
+		if err != nil {
+			_ = parentRoot.Close()
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		errs := make(chan error, workers*2)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := RestrictDirRootToOwner(parentRoot, parent); err != nil {
+					errs <- err
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := RestrictDirRootToOwner(childRoot, child); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		_ = childRoot.Close()
+		_ = parentRoot.Close()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d: RestrictDirRootToOwner failed: %v", round, err)
+		}
+		checkPrivateDACL(t, parent)
+		checkPrivateDACL(t, child)
 	}
 }

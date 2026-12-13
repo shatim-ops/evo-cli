@@ -13,7 +13,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -185,6 +187,71 @@ func CreatePrivateFileInRoot(root *os.Root, name string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), name), nil
 }
 
+// MkdirPrivateInRoot creates a new directory named name directly inside root
+// with a protected owner-only DACL at creation time, anchored to root's
+// directory handle and without following symlinks or reparse points.
+func MkdirPrivateInRoot(root *os.Root, name string) error {
+	if root == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:?`) || !filepath.IsLocal(name) {
+		return &os.PathError{Op: "mkdir", Path: name, Err: os.ErrInvalid}
+	}
+	sd, err := privateSecurityDescriptor(true)
+	if err != nil {
+		return &os.PathError{Op: "mkdir", Path: name, Err: err}
+	}
+	ntName, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return &os.PathError{Op: "mkdir", Path: name, Err: err}
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	raw, err := dirFile.SyscallConn()
+	if err != nil {
+		return err
+	}
+	handle := windows.InvalidHandle
+	var createErr error
+	if err := raw.Control(func(fd uintptr) {
+		attrs := windows.OBJECT_ATTRIBUTES{
+			RootDirectory:      windows.Handle(fd),
+			ObjectName:         ntName,
+			Attributes:         windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+			SecurityDescriptor: sd,
+		}
+		attrs.Length = uint32(unsafe.Sizeof(attrs))
+		createErr = windows.NtCreateFile(
+			&handle,
+			windows.FILE_GENERIC_READ,
+			&attrs,
+			&windows.IO_STATUS_BLOCK{},
+			nil,
+			windows.FILE_ATTRIBUTE_NORMAL,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			windows.FILE_CREATE,
+			windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+			0,
+			0,
+		)
+		runtime.KeepAlive(sd)
+		runtime.KeepAlive(ntName)
+	}); err != nil {
+		if createErr == nil && handle != 0 && handle != windows.InvalidHandle {
+			_ = windows.CloseHandle(handle)
+		}
+		return err
+	}
+	if createErr != nil {
+		if status, ok := createErr.(windows.NTStatus); ok {
+			createErr = status.Errno()
+		}
+		return &os.PathError{Op: "mkdir", Path: name, Err: createErr}
+	}
+	_ = windows.CloseHandle(handle)
+	return nil
+}
+
 // MkdirPrivate is os.MkdirAll(dir, 0o700): every directory it creates gets
 // the private DACL. An existing directory is left as it is.
 func MkdirPrivate(dir string) error {
@@ -269,22 +336,19 @@ func RestrictToOwner(path string, dir bool) error {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
+// restrictDirMu serializes in-process SetSecurityInfo repairs on directories so
+// a parent directory's inheritance propagation cannot race with a child
+// directory's protected DACL update and verification.
+var restrictDirMu sync.Mutex
+
 // RestrictDirRootToOwner enforces owner-only protection strictly on the
 // already-opened directory handle of root (never by re-resolving fullPath),
 // reopening the handle with WRITE_DAC|READ_CONTROL without following reparse
-// points, applying the protected owner-only DACL via SetSecurityInfo, and
-// verifying the effective DACL on the same handle via GetSecurityInfo.
+// points, verifying the effective DACL via GetSecurityInfo, and applying the
+// protected owner-only DACL via SetSecurityInfo when needed.
 func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 	if root == nil {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
-	}
-	sd, err := privateSecurityDescriptor(true)
-	if err != nil {
-		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
-	}
-	dacl, _, err := sd.DACL()
-	if err != nil {
-		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
 	}
 	dirFile, err := root.Open(".")
 	if err != nil {
@@ -347,25 +411,61 @@ func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
 	}
 
-	setErr := windows.SetSecurityInfo(
-		handle,
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil, nil, dacl, nil,
-	)
-	runtime.KeepAlive(sd)
-	if setErr != nil {
-		return &os.PathError{Op: "chmod", Path: fullPath, Err: setErr}
-	}
-
 	gotSD, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
 	}
-	if err := verifyProtectedDirDACL(gotSD); err != nil {
+	if verifyProtectedDirDACL(gotSD) == nil {
+		return nil
+	}
+
+	sd, err := privateSecurityDescriptor(true)
+	if err != nil {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
 	}
-	return nil
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+
+	restrictDirMu.Lock()
+	defer restrictDirMu.Unlock()
+
+	gotSD, err = windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	if verifyProtectedDirDACL(gotSD) == nil {
+		return nil
+	}
+
+	const maxAttempts = 3
+	var verifyErr error
+	for attempt := range maxAttempts {
+		setErr := windows.SetSecurityInfo(
+			handle,
+			windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+			nil, nil, dacl, nil,
+		)
+		runtime.KeepAlive(sd)
+		if setErr != nil {
+			return &os.PathError{Op: "chmod", Path: fullPath, Err: setErr}
+		}
+
+		gotSD, err = windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+		}
+		verifyErr = verifyProtectedDirDACL(gotSD)
+		if verifyErr == nil {
+			return nil
+		}
+		if attempt < maxAttempts-1 {
+			time.Sleep(time.Duration(attempt+1) * 5 * time.Millisecond)
+		}
+	}
+	return &os.PathError{Op: "chmod", Path: fullPath, Err: verifyErr}
 }
 
 func verifyProtectedDirDACL(sd *windows.SECURITY_DESCRIPTOR) error {

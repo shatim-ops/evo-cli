@@ -22,7 +22,7 @@ func openPrivateSubdir(parent *os.Root, fullPath, name string) (*os.Root, error)
 	}
 	info, err := parent.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := parent.Mkdir(name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+		if mkErr := config.MkdirPrivateInRoot(parent, name); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 			return nil, mkErr
 		}
 		info, err = parent.Lstat(name)

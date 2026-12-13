@@ -66,20 +66,3 @@ func RestrictDirFileToOwner(dirFile *os.File, fullPath string) error {
 	}
 	return nil
 }
-
-// RestrictDirRootToOwner verifies through the open directory descriptor of root
-// (avoiding path TOCTOU) that the directory is owned by the current effective
-// user and has no group/other permission bits, narrowing wider permissions to
-// 0700 via fchmod. Returns a diagnostic error if the owner differs or if
-// permissions cannot be narrowed.
-func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
-	if root == nil {
-		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
-	}
-	dirFile, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dirFile.Close()
-	return RestrictDirFileToOwner(dirFile, fullPath)
-}
