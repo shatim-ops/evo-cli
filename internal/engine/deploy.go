@@ -1788,7 +1788,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			report(i18n.T("Still waiting for the network interface (%s)", "Всё ещё ждём сетевой интерфейс (%s)"), elapsed())
 		}
 		vmDetail, err := cloud.GetVMDetail(ctx, vmID)
-		if err != nil {
+		if err != nil || vmDetail == nil || (vmDetail.ID != "" && vmDetail.ID != vmID) {
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
@@ -1867,15 +1867,10 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 	fipID := fip.ID
 	for attempt := 0; attempt < 12; attempt++ {
 		if strict {
-			if fip.OnNATGateway() {
+			if !fipOwnerRefsConsistentWithVM(fip, vmID) {
 				return fip.IPAddress, fipID, heldFIPUnconfirmedErr(fipID, vmID,
-					fmt.Sprintf("floating IP %q is attached to a NAT gateway, not to VM %q", fipID, vmID),
-					fmt.Sprintf("floating IP %q привязан к NAT-шлюзу, а не к ВМ %q", fipID, vmID), nil)
-			}
-			if fVM := rawRefID(fip.VM); fVM != "" && fVM != vmID {
-				return fip.IPAddress, fipID, heldFIPUnconfirmedErr(fipID, vmID,
-					fmt.Sprintf("floating IP %q is attached to another VM, not to VM %q", fipID, vmID),
-					fmt.Sprintf("floating IP %q привязан к другой ВМ, а не к ВМ %q", fipID, vmID), nil)
+					fmt.Sprintf("floating IP %q has conflicting or foreign owner references, not VM %q", fipID, vmID),
+					fmt.Sprintf("у floating IP %q обнаружены противоречивые или чужие ссылки владельца, а не ВМ %q", fipID, vmID), nil)
 			}
 			if fIf := rawRefID(fip.Interface); fIf != "" && fIf != ifaceID {
 				return fip.IPAddress, fipID, heldFIPUnconfirmedErr(fipID, vmID,
@@ -1884,7 +1879,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			}
 		}
 		if fip.State == "in_use" || fip.State == "active" {
-			if !strict || rawRefID(fip.VM) == vmID || rawRefID(fip.Interface) == ifaceID {
+			if !strict || fipConfirmedAttached(fip, vmID, ifaceID) {
 				if strict && fip.IPAddress == "" {
 					return "", fipID, heldFIPUnconfirmedErr(fipID, vmID,
 						fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
@@ -1905,7 +1900,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		case <-time.After(t.FIPPollInterval):
 		}
 		updated, err := cloud.GetFloatingIP(ctx, fipID)
-		if err != nil {
+		if err != nil || updated == nil {
 			continue
 		}
 		fip = updated
@@ -2183,15 +2178,73 @@ func rawRefID(raw json.RawMessage) string {
 	return ""
 }
 
+// fipOwnerRefsConsistentWithVM reports whether every structural owner reference
+// on a floating IP card (nat_gateway, vm, interface.vm_id, interface.vm,
+// interface.nat_gateway) is consistent with vmID and free of foreign or
+// conflicting owners.
+func fipOwnerRefsConsistentWithVM(f *provision.FloatingIP, vmID string) bool {
+	if f == nil || vmID == "" {
+		return false
+	}
+	if f.OnNATGateway() {
+		return false
+	}
+	if !isEmptyRawMsg(f.VM) && rawRefID(f.VM) != vmID {
+		return false
+	}
+	if !ifaceRefsConsistentWithVM(f.Interface, vmID) {
+		return false
+	}
+	return true
+}
+
+// fipConfirmedAttached reports whether f is in a confirmed attached state
+// ("in_use" or "active"), has consistent structural owner references for vmID,
+// and positively names vmID or expectedIfaceID as its owner.
+func fipConfirmedAttached(f *provision.FloatingIP, vmID, expectedIfaceID string) bool {
+	if !fipOwnerRefsConsistentWithVM(f, vmID) {
+		return false
+	}
+	if !isConfirmedFIPState(f.State) || f.State == "down" {
+		return false
+	}
+	if rawRefID(f.VM) == vmID {
+		return true
+	}
+	if expectedIfaceID != "" && rawRefID(f.Interface) == expectedIfaceID {
+		return true
+	}
+	return false
+}
+
+// ifaceFIPConsistent reports whether a VM interface's embedded floating_ip
+// object is in a confirmed attached state and agrees with f's ID and IP address
+// when both sides supply them.
+func ifaceFIPConsistent(ifaceFIP *provision.IfaceFloatingIP, f *provision.FloatingIP) bool {
+	if ifaceFIP == nil {
+		return true
+	}
+	if !isConfirmedFIPState(ifaceFIP.State) {
+		return false
+	}
+	if f != nil && f.ID != "" && ifaceFIP.ID != "" && ifaceFIP.ID != f.ID {
+		return false
+	}
+	if f != nil && f.IPAddress != "" && ifaceFIP.IPAddress != "" && ifaceFIP.IPAddress != f.IPAddress {
+		return false
+	}
+	return true
+}
+
 func (e *Engine) fipOwnedByVM(ctx context.Context, f *provision.FloatingIP, vmID string, strict bool) (owned bool, foreign bool, detailErr error) {
 	if f == nil || vmID == "" {
 		return false, false, nil
 	}
-	if f.OnNATGateway() || !ifaceRefsConsistentWithVM(f.Interface, vmID) {
+	if !fipOwnerRefsConsistentWithVM(f, vmID) {
 		return false, true, nil
 	}
 	if fVMID := rawRefID(f.VM); fVMID != "" {
-		return fVMID == vmID, fVMID != vmID, nil
+		return true, false, nil
 	}
 	fIfaceID := rawRefID(f.Interface)
 	if fIfaceID == "" && !strict {
@@ -2205,16 +2258,22 @@ func (e *Engine) fipOwnedByVM(ctx context.Context, f *provision.FloatingIP, vmID
 		return false, false, err
 	}
 	if detail != nil {
+		if detail.ID != "" && detail.ID != vmID {
+			return false, true, nil
+		}
 		if fIfaceID != "" {
 			for _, iface := range detail.Interfaces {
 				if iface.ID == fIfaceID {
+					if iface.FloatingIP != nil && !ifaceFIPConsistent(iface.FloatingIP, f) {
+						return false, false, nil
+					}
 					return true, false, nil
 				}
 			}
 			return false, true, nil
 		}
 		for _, iface := range detail.Interfaces {
-			if iface.FloatingIP != nil && iface.FloatingIP.ID == f.ID && isConfirmedFIPState(iface.FloatingIP.State) {
+			if iface.FloatingIP != nil && iface.FloatingIP.ID != "" && iface.FloatingIP.ID == f.ID && ifaceFIPConsistent(iface.FloatingIP, f) {
 				return true, false, nil
 			}
 		}
@@ -2421,8 +2480,10 @@ func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) (strin
 func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (string, string, error) {
 	strict, _ := ctx.Value(strictHeldFIPKey{}).(bool)
 	expectedIP := ""
+	wantFIPID := ""
 	if fip != nil {
 		expectedIP = fip.IPAddress
+		wantFIPID = fip.ID
 	}
 	t := e.timings()
 	last := ""
@@ -2436,6 +2497,11 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 			observed = nil
 			observedOwned = false
 		} else if f != nil {
+			if strict && wantFIPID != "" && f.ID != "" && f.ID != wantFIPID {
+				return fip.IPAddress, wantFIPID, heldFIPUnconfirmedErr(wantFIPID, vmID,
+					fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", wantFIPID, vmID),
+					fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", wantFIPID, vmID), nil)
+			}
 			lastGetErr = nil
 			observed = f
 			observedOwned = false
@@ -2534,6 +2600,15 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 		}
 		return fip.IPAddress, fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: %w", "привязка floating IP %s: %w"), fip.IPAddress, err)
 	}
+	if detail == nil || (detail.ID != "" && detail.ID != vmID) {
+		if strict {
+			return fip.IPAddress, fip.ID, heldFIPUnconfirmedErr(fip.ID, vmID,
+				fmt.Sprintf("could not verify interfaces of VM %q to attach floating IP %q", vmID, fip.ID),
+				fmt.Sprintf("не удалось проверить интерфейсы ВМ %q для привязки floating IP %q", vmID, fip.ID), nil)
+		}
+		return fip.IPAddress, fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: unexpected VM detail for %s",
+			"привязка floating IP %s: неожиданная карточка ВМ %s"), fip.IPAddress, vmID)
+	}
 	for _, iface := range detail.Interfaces {
 		if iface.Primary {
 			// The API rejects an empty name (minLength 1): keep the FIP's own.
@@ -2553,21 +2628,21 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 			ip := fip.IPAddress
 			id := fip.ID
 			if attached != nil {
+				if attached.ID != "" && id != "" && attached.ID != id {
+					return ip, id, heldFIPUnconfirmedErr(id, vmID,
+						fmt.Sprintf("floating IP %q attach returned unexpected floating IP %q for VM %q", id, attached.ID, vmID),
+						fmt.Sprintf("привязка floating IP %q вернула неожиданный floating IP %q для ВМ %q", id, attached.ID, vmID), nil)
+				}
 				if attached.IPAddress != "" {
 					ip = attached.IPAddress
 				}
 				if attached.ID != "" {
 					id = attached.ID
 				}
-				if attached.OnNATGateway() {
+				if !fipOwnerRefsConsistentWithVM(attached, vmID) {
 					return ip, id, heldFIPUnconfirmedErr(id, vmID,
-						fmt.Sprintf("floating IP %q is attached to a NAT gateway, not to VM %q", id, vmID),
-						fmt.Sprintf("floating IP %q привязан к NAT-шлюзу, а не к ВМ %q", id, vmID), nil)
-				}
-				if fVM := rawRefID(attached.VM); fVM != "" && fVM != vmID {
-					return ip, id, heldFIPUnconfirmedErr(id, vmID,
-						fmt.Sprintf("floating IP %q is attached to another VM, not to VM %q", id, vmID),
-						fmt.Sprintf("floating IP %q привязан к другой ВМ, а не к ВМ %q", id, vmID), nil)
+						fmt.Sprintf("floating IP %q has conflicting or foreign owner references, not VM %q", id, vmID),
+						fmt.Sprintf("у floating IP %q обнаружены противоречивые или чужие ссылки владельца, а не ВМ %q", id, vmID), nil)
 				}
 				if fIf := rawRefID(attached.Interface); fIf != "" && fIf != iface.ID {
 					return ip, id, heldFIPUnconfirmedErr(id, vmID,
@@ -2582,9 +2657,7 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 						fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q ещё не подтверждена", id, attached.State, vmID), nil)
 				}
 			}
-			stateConfirmed := attached != nil && (attached.State == "in_use" || attached.State == "active")
-			ownerConfirmed := attached != nil && (rawRefID(attached.VM) == vmID || rawRefID(attached.Interface) == iface.ID)
-			if strict && (!stateConfirmed || !ownerConfirmed) {
+			if strict && !fipConfirmedAttached(attached, vmID, iface.ID) {
 				confirmed, gerr := e.Cloud.GetFloatingIP(ctx, id)
 				if gerr != nil {
 					return ip, id, heldFIPUnconfirmedErr(id, vmID,
@@ -2596,28 +2669,26 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 						fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed", id, vmID),
 						fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена", id, vmID), nil)
 				}
+				if confirmed.ID != "" && id != "" && confirmed.ID != id {
+					return ip, id, heldFIPUnconfirmedErr(id, vmID,
+						fmt.Sprintf("floating IP %q confirmation returned unexpected floating IP %q for VM %q", id, confirmed.ID, vmID),
+						fmt.Sprintf("подтверждение floating IP %q вернуло неожиданный floating IP %q для ВМ %q", id, confirmed.ID, vmID), nil)
+				}
 				if confirmed.IPAddress != "" {
 					ip = confirmed.IPAddress
 				}
 				if confirmed.ID != "" {
 					id = confirmed.ID
 				}
-				if confirmed.OnNATGateway() {
+				if !fipOwnerRefsConsistentWithVM(confirmed, vmID) {
 					return ip, id, heldFIPUnconfirmedErr(id, vmID,
-						fmt.Sprintf("floating IP %q is attached to a NAT gateway, not to VM %q", id, vmID),
-						fmt.Sprintf("floating IP %q привязан к NAT-шлюзу, а не к ВМ %q", id, vmID), nil)
+						fmt.Sprintf("floating IP %q has conflicting or foreign owner references, not VM %q", id, vmID),
+						fmt.Sprintf("у floating IP %q обнаружены противоречивые или чужие ссылки владельца, а не ВМ %q", id, vmID), nil)
 				}
-				if fVM := rawRefID(confirmed.VM); fVM != "" && fVM != vmID {
+				if !isConfirmedFIPState(confirmed.State) || confirmed.State == "down" {
 					return ip, id, heldFIPUnconfirmedErr(id, vmID,
-						fmt.Sprintf("floating IP %q is attached to another VM, not to VM %q", id, vmID),
-						fmt.Sprintf("floating IP %q привязан к другой ВМ, а не к ВМ %q", id, vmID), nil)
-				}
-				if strings.HasPrefix(confirmed.State, "error") || confirmed.State == "deleting" ||
-					confirmed.State == "attaching" || confirmed.State == "creating" ||
-					confirmed.State == "updating" || confirmed.State == "detaching" {
-					return ip, id, heldFIPUnconfirmedErr(id, vmID,
-						fmt.Sprintf("floating IP %q (state %q) is not yet confirmed attached to VM %q", id, confirmed.State, vmID),
-						fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q ещё не подтверждена", id, confirmed.State, vmID), nil)
+						fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", id, confirmed.State, vmID),
+						fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", id, confirmed.State, vmID), nil)
 				}
 				if fIf := rawRefID(confirmed.Interface); fIf != "" && fIf != iface.ID {
 					owned, foreign, derr := e.fipOwnedByVM(ctx, confirmed, vmID, true)
@@ -2631,27 +2702,18 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 							fmt.Sprintf("floating IP %q is attached to another interface, not to VM %q", id, vmID),
 							fmt.Sprintf("floating IP %q привязан к другому интерфейсу, а не к ВМ %q", id, vmID), nil)
 					}
-				}
-				owned := rawRefID(confirmed.VM) == vmID || rawRefID(confirmed.Interface) == iface.ID
-				if !owned {
-					var foreign bool
-					var derr error
-					owned, foreign, derr = e.fipOwnedByVM(ctx, confirmed, vmID, true)
+				} else if !fipConfirmedAttached(confirmed, vmID, iface.ID) {
+					owned, foreign, derr := e.fipOwnedByVM(ctx, confirmed, vmID, true)
 					if derr != nil {
 						return ip, id, heldFIPUnconfirmedErr(id, vmID,
 							fmt.Sprintf("could not confirm floating IP %q attachment to VM %q", id, vmID),
 							fmt.Sprintf("не удалось подтвердить привязку floating IP %q к ВМ %q", id, vmID), derr)
 					}
-					if foreign {
+					if foreign || !owned {
 						return ip, id, heldFIPUnconfirmedErr(id, vmID,
 							fmt.Sprintf("floating IP %q is attached to another resource, not to VM %q", id, vmID),
 							fmt.Sprintf("floating IP %q привязан к другому ресурсу, а не к ВМ %q", id, vmID), nil)
 					}
-				}
-				if !(owned && (confirmed.State == "in_use" || confirmed.State == "active")) {
-					return ip, id, heldFIPUnconfirmedErr(id, vmID,
-						fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", id, confirmed.State, vmID),
-						fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", id, confirmed.State, vmID), nil)
 				}
 			}
 			if strict && ip == "" {

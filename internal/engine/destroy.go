@@ -945,13 +945,7 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, vmID string) bool {
 	if f.State == "available" {
 		return !f.Bound()
 	}
-	if vmID == "" || !f.BoundTo(vmID) {
-		return false
-	}
-	if !isEmptyRawMsg(f.VM) && rawRefID(f.VM) != vmID {
-		return false
-	}
-	if !ifaceRefsConsistentWithVM(f.Interface, vmID) {
+	if vmID == "" || !f.BoundTo(vmID) || !fipOwnerRefsConsistentWithVM(f, vmID) {
 		return false
 	}
 	return f.State == "in_use" || f.State == "active" || f.State == "down" || f.State == "detaching"
