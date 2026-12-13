@@ -239,15 +239,49 @@ def variants(s):
 
 _VALID_SCHEMA_TYPES = frozenset({"null", "boolean", "object", "array", "number", "string", "integer"})
 _COMBINATOR_KEYWORDS = ("allOf", "oneOf", "anyOf")
-_UNSUPPORTED_SCHEMA_KEYWORDS = ("not", "if", "then", "else", "dependentSchemas")
+_PATTERNS_KEY = object()
+_SUPPORTED_SCHEMA_KEYWORDS = frozenset({
+    "type", "nullable", "x-nullable", "format",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+    "minLength", "maxLength", "pattern",
+    "minProperties", "maxProperties", "properties", "required", "additionalProperties",
+    "items", "enum", "const",
+    "allOf", "oneOf", "anyOf",
+    # Non-restrictive OpenAPI / JSON Schema annotations
+    "title", "description", "default", "example", "examples",
+    "deprecated", "readOnly", "writeOnly", "xml", "externalDocs", "discriminator",
+    "$schema", "$id", "$comment", "$defs", "definitions",
+})
 _MAX_EXPANDED_BRANCHES = 256
+_MAX_MULT_PERIOD = 1024
+_MAX_WITNESS_CANDIDATES = 50000
+_INT_FORMAT_BOUNDS = {
+    "int32": (-2147483648, 2147483647),
+    "int64": (-9223372036854775808, 9223372036854775807),
+}
 _HANDLED_INTERSECT_KEYS = frozenset({
-    "type", "nullable", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
-    "multipleOf", "minLength", "maxLength", "pattern", "_patterns",
+    "type", "nullable", "x-nullable", "format",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "multipleOf", "minLength", "maxLength", "pattern", _PATTERNS_KEY,
     "minProperties", "maxProperties", "enum", "const",
     "properties", "required", "additionalProperties", "items",
     "allOf", "oneOf", "anyOf",
 })
+
+
+def _has_unsupported_keywords(s):
+    """Fail-closed check: reject any schema keyword outside the supported set
+    (e.g. not, if/then/else, dependentSchemas, patternProperties, propertyNames,
+    unevaluatedProperties, x-recursive, or unknown keywords)."""
+    if not isinstance(s, dict):
+        return True
+    for k in s:
+        if k is _PATTERNS_KEY or k in _SUPPORTED_SCHEMA_KEYWORDS:
+            continue
+        if isinstance(k, str) and k.startswith("x-") and k != "x-recursive":
+            continue
+        return True
+    return False
 
 
 def _is_finite_number(v):
@@ -311,10 +345,11 @@ def _lcm_fraction(a, b):
 def _extract_type_info(s):
     """Return (non_null_types_or_None, is_nullable), or None if malformed."""
     nullable = False
-    if "nullable" in s:
-        if not isinstance(s["nullable"], bool):
-            return None
-        nullable = s["nullable"]
+    for nk in ("nullable", "x-nullable"):
+        if nk in s:
+            if not isinstance(s[nk], bool):
+                return None
+            nullable = nullable or s[nk]
     if "type" not in s:
         return None, nullable
     t = s["type"]
@@ -375,6 +410,20 @@ def _extract_numeric_bounds(s):
             mult = Fraction(str(m))
         else:
             return None
+    if "format" in s:
+        fmt = s["format"]
+        if not isinstance(fmt, str):
+            return None
+        t = s.get("type")
+        int_applicable = (
+            t is None
+            or t in ("integer", "number")
+            or (isinstance(t, list) and any(x in ("integer", "number") for x in t))
+        )
+        if int_applicable and fmt in _INT_FORMAT_BOUNDS:
+            f_lo, f_hi = _INT_FORMAT_BOUNDS[fmt]
+            low = _tighten_lower(low, f_lo, False)
+            high = _tighten_upper(high, f_hi, False)
     return low, high, mult
 
 
@@ -405,8 +454,8 @@ def _extract_string_bounds(s):
             return None
         max_len = v
     patterns = []
-    if "_patterns" in s:
-        for p in s["_patterns"]:
+    if _PATTERNS_KEY in s:
+        for p in s[_PATTERNS_KEY]:
             if not isinstance(p, str):
                 return None
             if p not in patterns:
@@ -513,7 +562,7 @@ def _intersect_schemas(a, b):
     empty, malformed, or compatibility cannot be proven (fail-closed)."""
     if not isinstance(a, dict) or not isinstance(b, dict):
         return None
-    if any(k in a or k in b for k in _UNSUPPORTED_SCHEMA_KEYWORDS):
+    if _has_unsupported_keywords(a) or _has_unsupported_keywords(b):
         return None
 
     ti_a = _extract_type_info(a)
@@ -619,6 +668,10 @@ def _intersect_schemas(a, b):
     for k, v in b.items():
         if k not in _HANDLED_INTERSECT_KEYS:
             merged[k] = v
+    for src in (a, b):
+        fmt = src.get("format")
+        if isinstance(fmt, str) and fmt not in _INT_FORMAT_BOUNDS:
+            merged["format"] = fmt
 
     if types is not None:
         if not types:
@@ -641,7 +694,7 @@ def _intersect_schemas(a, b):
         merged["maxLength"] = max_len
     if patterns:
         merged["pattern"] = patterns[0]
-        merged["_patterns"] = patterns
+        merged[_PATTERNS_KEY] = patterns
     if min_props is not None:
         merged["minProperties"] = min_props
     if max_props is not None:
@@ -655,43 +708,76 @@ def _intersect_schemas(a, b):
         return None
     if b_props is not None and not isinstance(b_props, dict):
         return None
-    if a_props or b_props:
-        a_props = a_props or {}
-        b_props = b_props or {}
-        merged_props = {}
-        for k in sorted(set(a_props) | set(b_props)):
-            if k in a_props and k in b_props:
-                merged_props[k] = {"allOf": [a_props[k], b_props[k]]}
-            elif k in a_props:
-                merged_props[k] = a_props[k]
-            else:
-                merged_props[k] = b_props[k]
-        merged["properties"] = merged_props
-
+    a_addl = a.get("additionalProperties")
+    b_addl = b.get("additionalProperties")
+    if a_addl is not None and not isinstance(a_addl, (bool, dict)):
+        return None
+    if b_addl is not None and not isinstance(b_addl, (bool, dict)):
+        return None
     a_req = a.get("required")
     b_req = b.get("required")
     if a_req is not None and not isinstance(a_req, list):
         return None
     if b_req is not None and not isinstance(b_req, list):
         return None
-    if a_req or b_req:
-        merged["required"] = sorted(set(a_req or []) | set(b_req or []))
+    req_set = set(a_req or []) | set(b_req or [])
+    if req_set and any(not isinstance(r, str) for r in req_set):
+        return None
+
+    a_props_d = a_props or {}
+    b_props_d = b_props or {}
+    for r in req_set:
+        if r not in a_props_d and a_addl is False:
+            return None
+        if r not in b_props_d and b_addl is False:
+            return None
+
+    all_keys = sorted(set(a_props_d) | set(b_props_d))
+    if all_keys:
+        merged_props = {}
+        for k in all_keys:
+            in_a = k in a_props_d
+            in_b = k in b_props_d
+            if in_a and in_b:
+                if not isinstance(a_props_d[k], dict) or not isinstance(b_props_d[k], dict):
+                    return None
+                merged_props[k] = {"allOf": [a_props_d[k], b_props_d[k]]}
+            elif in_a:
+                if not isinstance(a_props_d[k], dict):
+                    return None
+                if b_addl is False:
+                    continue
+                if isinstance(b_addl, dict):
+                    merged_props[k] = {"allOf": [a_props_d[k], b_addl]}
+                else:
+                    merged_props[k] = a_props_d[k]
+            else:
+                if not isinstance(b_props_d[k], dict):
+                    return None
+                if a_addl is False:
+                    continue
+                if isinstance(a_addl, dict):
+                    merged_props[k] = {"allOf": [b_props_d[k], a_addl]}
+                else:
+                    merged_props[k] = b_props_d[k]
+        if merged_props:
+            merged["properties"] = merged_props
+
+    if req_set:
+        merged["required"] = sorted(req_set)
         if max_props is not None and len(merged["required"]) > max_props:
             return None
 
-    a_addl = a.get("additionalProperties")
-    b_addl = b.get("additionalProperties")
     if a_addl is False or b_addl is False:
         merged["additionalProperties"] = False
-    elif a_addl is not None and b_addl is not None:
-        if isinstance(a_addl, dict) and isinstance(b_addl, dict):
-            merged["additionalProperties"] = {"allOf": [a_addl, b_addl]}
-        else:
-            merged["additionalProperties"] = b_addl if a_addl is True else a_addl
-    elif a_addl is not None:
+    elif isinstance(a_addl, dict) and isinstance(b_addl, dict):
+        merged["additionalProperties"] = {"allOf": [a_addl, b_addl]}
+    elif isinstance(a_addl, dict):
         merged["additionalProperties"] = a_addl
-    elif b_addl is not None:
+    elif isinstance(b_addl, dict):
         merged["additionalProperties"] = b_addl
+    elif a_addl is True or b_addl is True:
+        merged["additionalProperties"] = True
 
     if "items" in a and "items" in b:
         if not isinstance(a["items"], dict) or not isinstance(b["items"], dict):
@@ -721,9 +807,9 @@ def _intersect_branch_lists(left, right):
 def _expand_variants(s, depth=0):
     """Expand oneOf/anyOf/allOf of schema s into concrete schema branches,
     preserving outer constraints and intersecting every combined branch."""
-    if not isinstance(s, dict) or depth > 12 or s.get("x-recursive"):
+    if not isinstance(s, dict) or depth > 12:
         return []
-    if any(k in s for k in _UNSUPPORTED_SCHEMA_KEYWORDS):
+    if _has_unsupported_keywords(s):
         return []
 
     base_raw = {k: v for k, v in s.items() if k not in _COMBINATOR_KEYWORDS}
@@ -764,10 +850,519 @@ def _expand_variants(s, depth=0):
     return branches
 
 
+def _has_nontrivial_oneof(s, depth=0):
+    if not isinstance(s, dict) or depth > 12:
+        return False
+    if "oneOf" in s:
+        alts = s["oneOf"]
+        if isinstance(alts, list) and len(alts) >= 2:
+            return True
+    for comb in _COMBINATOR_KEYWORDS:
+        if comb in s and isinstance(s[comb], list):
+            if any(_has_nontrivial_oneof(sub, depth + 1) for sub in s[comb]):
+                return True
+    return False
+
+
+def _effective_prop_schema(br, key):
+    props = br.get("properties")
+    if isinstance(props, dict) and key in props:
+        return props[key]
+    addl = br.get("additionalProperties")
+    if isinstance(addl, dict):
+        return addl
+    return {}
+
+
+def _prop_forbidden(br, key):
+    props = br.get("properties")
+    if isinstance(props, dict) and key in props:
+        return False
+    return br.get("additionalProperties") is False
+
+
+def _schemas_disjoint_on_path(a, b, segs=(), depth=0):
+    """Return True only when provably no JSON value carrying path `segs`
+    can satisfy both schemas a and b (fail-closed on uncertainty)."""
+    if depth > 12:
+        return False
+    ba_list = _expand_variants(a)
+    bb_list = _expand_variants(b)
+    if not ba_list or not bb_list:
+        return False
+    for ba in ba_list:
+        for bb in bb_list:
+            if not _provably_disjoint_branches(ba, bb, segs, depth + 1):
+                return False
+    return True
+
+
+def _provably_disjoint_branches(ba, bb, segs=(), depth=0):
+    """Return True only when it is mathematically proven that no JSON value
+    carrying path `segs` can satisfy both concrete schema branches ba and bb."""
+    if depth > 12 or _has_unsupported_keywords(ba) or _has_unsupported_keywords(bb):
+        return False
+
+    ti_a = _extract_type_info(ba)
+    ti_b = _extract_type_info(bb)
+    nb_a = _extract_numeric_bounds(ba)
+    nb_b = _extract_numeric_bounds(bb)
+    sb_a = _extract_string_bounds(ba)
+    sb_b = _extract_string_bounds(bb)
+    ob_a = _extract_obj_bounds(ba)
+    ob_b = _extract_obj_bounds(bb)
+    ea = _extract_enum(ba)
+    eb = _extract_enum(bb)
+    if None in (ti_a, ti_b, nb_a, nb_b, sb_a, sb_b, ob_a, ob_b, ea, eb):
+        return False
+
+    ta, na = ti_a
+    tb, nb = ti_b
+    both_nullable = na and nb
+    if ta is None:
+        inter_types = tb
+    elif tb is None:
+        inter_types = ta
+    else:
+        inter = set(ta & tb)
+        if ("integer" in ta and "number" in tb) or ("number" in ta and "integer" in tb):
+            inter.add("integer")
+        inter_types = frozenset(inter)
+        if not inter_types and not both_nullable:
+            return True
+
+    has_a, vals_a = ea
+    has_b, vals_b = eb
+    if has_a and has_b:
+        if not any(_json_equal(x, y) for x in vals_a for y in vals_b):
+            return True
+    if has_a:
+        try:
+            pats_b = [re.compile(p) for p in sb_b[2]]
+        except re.error:
+            return False
+        if not any(
+            _value_satisfies(v, tb, nb, nb_b[0], nb_b[1], nb_b[2], sb_b[0], sb_b[1], pats_b, ob_b[0], ob_b[1])
+            and (not has_b or any(_json_equal(v, y) for y in vals_b))
+            for v in vals_a
+        ):
+            return True
+    if has_b:
+        try:
+            pats_a = [re.compile(p) for p in sb_a[2]]
+        except re.error:
+            return False
+        if not any(
+            _value_satisfies(v, ta, na, nb_a[0], nb_a[1], nb_a[2], sb_a[0], sb_a[1], pats_a, ob_a[0], ob_a[1])
+            and (not has_a or any(_json_equal(v, x) for x in vals_a))
+            for v in vals_b
+        ):
+            return True
+
+    if inter_types is not None and not both_nullable and inter_types <= frozenset({"integer", "number"}):
+        low = _tighten_lower(nb_a[0], *nb_b[0]) if nb_b[0] is not None else nb_a[0]
+        high = _tighten_upper(nb_a[1], *nb_b[1]) if nb_b[1] is not None else nb_a[1]
+        if nb_a[2] is not None and nb_b[2] is not None:
+            mult = _lcm_fraction(nb_a[2], nb_b[2])
+        else:
+            mult = nb_a[2] if nb_a[2] is not None else nb_b[2]
+        if low is not None and high is not None:
+            if low[0] > high[0] or (low[0] == high[0] and (low[1] or high[1])):
+                return True
+        if inter_types == frozenset({"integer"}):
+            int_min, int_max = _integer_bounds(low, high, mult)
+            if int_min is not None and int_max is not None and int_min > int_max:
+                return True
+        elif inter_types == frozenset({"number"}) and mult is not None and low is not None and high is not None:
+            q_low = Fraction(str(low[0])) / mult
+            q_high = Fraction(str(high[0])) / mult
+            k_min = (math.floor(q_low) + 1) if low[1] else math.ceil(q_low)
+            k_max = (math.ceil(q_high) - 1) if high[1] else math.floor(q_high)
+            if k_min > k_max:
+                return True
+
+    if inter_types == frozenset({"string"}) and not both_nullable:
+        min_lens = [x for x in (sb_a[0], sb_b[0]) if x is not None]
+        max_lens = [x for x in (sb_a[1], sb_b[1]) if x is not None]
+        if min_lens and max_lens and max(min_lens) > min(max_lens):
+            return True
+
+    obj_only = (inter_types == frozenset({"object"}) and not both_nullable) or bool(segs)
+    if obj_only and not both_nullable:
+        min_ps = [x for x in (ob_a[0], ob_b[0]) if x is not None]
+        max_ps = [x for x in (ob_a[1], ob_b[1]) if x is not None]
+        min_p = max(min_ps) if min_ps else None
+        max_p = min(max_ps) if max_ps else None
+        if min_p is not None and max_p is not None and min_p > max_p:
+            return True
+        req_a = ba.get("required") or []
+        req_b = bb.get("required") or []
+        if not isinstance(req_a, list) or not isinstance(req_b, list):
+            return False
+        req_union = set(req_a) | set(req_b)
+        if max_p is not None and len(req_union) > max_p:
+            return True
+
+        next_key = None
+        next_is_list = False
+        if segs:
+            seg0 = segs[0]
+            next_is_list = seg0.endswith("[]")
+            next_key = seg0[:-2] if next_is_list else seg0
+
+        guaranteed_keys = set(req_union)
+        if next_key:
+            guaranteed_keys.add(next_key)
+        for k in sorted(guaranteed_keys):
+            if _prop_forbidden(ba, k) or _prop_forbidden(bb, k):
+                return True
+            eff_a = _effective_prop_schema(ba, k)
+            eff_b = _effective_prop_schema(bb, k)
+            rem_segs = segs[1:] if (k == next_key and not next_is_list) else ()
+            if _schemas_disjoint_on_path(eff_a, eff_b, rem_segs, depth + 1):
+                return True
+
+    return False
+
+
+def _expand_object_branches(s, segs, depth=0, outer_branches=None):
+    """Expand combinators of an object schema along receipt path `segs`,
+    enforcing pairwise disjointness on every oneOf with >= 2 branches."""
+    if not isinstance(s, dict) or depth > 12 or _has_unsupported_keywords(s):
+        return []
+
+    base_raw = {k: v for k, v in s.items() if k not in _COMBINATOR_KEYWORDS}
+    base = _intersect_schemas(base_raw, {})
+    if base is None:
+        return []
+    if outer_branches is not None:
+        branches = _intersect_branch_lists(outer_branches, [base])
+        if not branches:
+            return []
+    else:
+        branches = [base]
+
+    if "allOf" in s:
+        parts = s["allOf"]
+        if not isinstance(parts, list) or not parts:
+            return []
+        no_oneof = [p for p in parts if not _has_nontrivial_oneof(p)]
+        with_oneof = [p for p in parts if _has_nontrivial_oneof(p)]
+        for part in no_oneof:
+            part_variants = _expand_object_branches(part, segs, depth + 1)
+            if not part_variants:
+                return []
+            branches = _intersect_branch_lists(branches, part_variants)
+            if not branches:
+                return []
+        for part in with_oneof:
+            branches = _expand_object_branches(part, segs, depth + 1, outer_branches=branches)
+            if not branches:
+                return []
+
+    if "anyOf" in s:
+        alts = s["anyOf"]
+        if not isinstance(alts, list) or not alts:
+            return []
+        next_branches = []
+        for a in alts:
+            sub = _expand_object_branches(a, segs, depth + 1, outer_branches=branches)
+            if not sub:
+                return []
+            next_branches.extend(sub)
+            if len(next_branches) > _MAX_EXPANDED_BRANCHES:
+                return []
+        branches = next_branches
+
+    if "oneOf" in s:
+        alts = s["oneOf"]
+        if not isinstance(alts, list) or not alts:
+            return []
+        next_branches = []
+        for b in branches:
+            groups = []
+            for a in alts:
+                sub = _expand_object_branches(a, segs, depth + 1, outer_branches=[b])
+                if not sub:
+                    return []
+                groups.append(sub)
+            if len(groups) >= 2:
+                for i in range(len(groups)):
+                    for j in range(i + 1, len(groups)):
+                        for x in groups[i]:
+                            for y in groups[j]:
+                                if not _provably_disjoint_branches(x, y, segs, 0):
+                                    return []
+            for g in groups:
+                next_branches.extend(g)
+                if len(next_branches) > _MAX_EXPANDED_BRANCHES:
+                    return []
+        branches = next_branches
+
+    return branches
+
+
+def _eval_scalar_schema(val, s, depth=0):
+    """Evaluate whether concrete scalar value `val` satisfies schema `s`
+    including exact oneOf/anyOf/allOf semantics. Returns None on error."""
+    if not isinstance(s, dict) or depth > 12 or _has_unsupported_keywords(s):
+        return None
+    ti = _extract_type_info(s)
+    nb = _extract_numeric_bounds(s)
+    sb = _extract_string_bounds(s)
+    ob = _extract_obj_bounds(s)
+    ev = _extract_enum(s)
+    if None in (ti, nb, sb, ob, ev):
+        return None
+    compiled_patterns = []
+    if sb[2] and isinstance(val, str):
+        try:
+            compiled_patterns = [re.compile(p) for p in sb[2]]
+        except re.error:
+            return None
+    if not _value_satisfies(val, ti[0], ti[1], nb[0], nb[1], nb[2], sb[0], sb[1], compiled_patterns, ob[0], ob[1]):
+        return False
+    if ev[0] and not any(_json_equal(val, e) for e in ev[1]):
+        return False
+    if "allOf" in s:
+        parts = s["allOf"]
+        if not isinstance(parts, list) or not parts:
+            return None
+        for part in parts:
+            r = _eval_scalar_schema(val, part, depth + 1)
+            if r is None:
+                return None
+            if not r:
+                return False
+    if "anyOf" in s:
+        alts = s["anyOf"]
+        if not isinstance(alts, list) or not alts:
+            return None
+        matched = False
+        for alt in alts:
+            r = _eval_scalar_schema(val, alt, depth + 1)
+            if r is None:
+                return None
+            if r:
+                matched = True
+        if not matched:
+            return False
+    if "oneOf" in s:
+        alts = s["oneOf"]
+        if not isinstance(alts, list) or not alts:
+            return None
+        count = 0
+        for alt in alts:
+            r = _eval_scalar_schema(val, alt, depth + 1)
+            if r is None:
+                return None
+            if r:
+                count += 1
+        if count != 1:
+            return False
+    return True
+
+
+def _fresh_nonblank_str(length, forbidden):
+    """Return a non-blank string of exact `length` (>= 1) not in `forbidden`."""
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        cand = ch * length
+        if cand not in forbidden:
+            return cand
+    prefix = "a" * (length - 1)
+    cp = 0x21
+    while True:
+        ch = chr(cp)
+        if not ch.isspace():
+            cand = prefix + ch
+            if cand not in forbidden:
+                return cand
+        cp += 1
+
+
+def _verify_scalar_oneof_exclusivity(schema, branches, want_type):
+    """Verify exact oneOf exclusivity for a scalar receipt schema:
+    - at least one usable value (positive int / non-blank str) satisfies schema;
+    - no alive branch collapses exclusively to unusable values (e.g. only 0 or '');
+    - fail-closed if exclusivity cannot be decided (e.g. unbounded pattern or huge period)."""
+    if want_type == "integer":
+        critical = {0, 1}
+        period = 1
+        period_too_large = False
+
+        def collect_int(node, depth=0):
+            nonlocal period, period_too_large
+            if not isinstance(node, dict) or depth > 12 or _has_unsupported_keywords(node):
+                return False
+            nb = _extract_numeric_bounds(node)
+            ev = _extract_enum(node)
+            if nb is None or ev is None:
+                return False
+            low, high, mult = nb
+            int_min, int_max = _integer_bounds(low, high, None)
+            if int_min is not None:
+                critical.add(int_min)
+            if int_max is not None:
+                critical.add(int_max)
+            if mult is not None:
+                step = mult.numerator
+                if step > _MAX_MULT_PERIOD:
+                    period_too_large = True
+                else:
+                    period = (period // math.gcd(period, step)) * step
+                    if period > _MAX_MULT_PERIOD:
+                        period_too_large = True
+            if ev[0]:
+                for v in ev[1]:
+                    if isinstance(v, int) and not isinstance(v, bool):
+                        critical.add(v)
+                    elif isinstance(v, float) and math.isfinite(v) and v.is_integer():
+                        critical.add(int(v))
+            for comb in _COMBINATOR_KEYWORDS:
+                if comb in node:
+                    items = node[comb]
+                    if not isinstance(items, list) or not items:
+                        return False
+                    for sub in items:
+                        if not collect_int(sub, depth + 1):
+                            return False
+            return True
+
+        if not collect_int(schema):
+            return False
+
+        if period_too_large:
+            if not all("enum" in br for br in branches):
+                return False
+            candidates = sorted({
+                int(v) for br in branches for v in br["enum"]
+                if not isinstance(v, bool) and _is_finite_number(v) and (isinstance(v, int) or v.is_integer())
+            })
+        else:
+            pts = sorted(critical)
+            if len(pts) * period > _MAX_WITNESS_CANDIDATES:
+                return False
+            cand_set = set()
+            for x in range(pts[0] - period, pts[0]):
+                cand_set.add(x)
+            for p in pts:
+                cand_set.add(p)
+            for a, b in zip(pts, pts[1:]):
+                hi = min(b - 1, a + period)
+                for x in range(a + 1, hi + 1):
+                    cand_set.add(x)
+            for x in range(pts[-1] + 1, pts[-1] + period + 1):
+                cand_set.add(x)
+            candidates = sorted(cand_set)
+
+        valid = []
+        for c in candidates:
+            r = _eval_scalar_schema(c, schema)
+            if r is None:
+                return False
+            if r:
+                valid.append(c)
+        if not any(c >= 1 for c in valid):
+            return False
+        for br in branches:
+            br_valid = []
+            for c in valid:
+                r = _eval_scalar_schema(c, br)
+                if r is None:
+                    return False
+                if r:
+                    br_valid.append(c)
+            if br_valid and not any(c >= 1 for c in br_valid):
+                return False
+        return True
+
+    if want_type == "string":
+        critical_lens = {0, 1}
+        enum_strs = []
+        has_pattern = False
+
+        def collect_str(node, depth=0):
+            nonlocal has_pattern
+            if not isinstance(node, dict) or depth > 12 or _has_unsupported_keywords(node):
+                return False
+            sb = _extract_string_bounds(node)
+            ev = _extract_enum(node)
+            if sb is None or ev is None:
+                return False
+            min_len, max_len, pats = sb
+            if pats:
+                has_pattern = True
+            if min_len is not None:
+                critical_lens.add(min_len)
+            if max_len is not None:
+                critical_lens.add(max_len)
+            if ev[0]:
+                for v in ev[1]:
+                    if isinstance(v, str):
+                        enum_strs.append(v)
+                        critical_lens.add(len(v))
+            for comb in _COMBINATOR_KEYWORDS:
+                if comb in node:
+                    items = node[comb]
+                    if not isinstance(items, list) or not items:
+                        return False
+                    for sub in items:
+                        if not collect_str(sub, depth + 1):
+                            return False
+            return True
+
+        if not collect_str(schema):
+            return False
+
+        if has_pattern:
+            if not all("enum" in br for br in branches):
+                return False
+            candidates = _dedup_json([v for br in branches for v in br["enum"] if isinstance(v, str)])
+        else:
+            enum_set = set(enum_strs)
+            cand_lens = set()
+            for length in critical_lens:
+                if length > 0:
+                    cand_lens.add(length - 1)
+                cand_lens.add(length)
+                cand_lens.add(length + 1)
+            if len(cand_lens) > _MAX_WITNESS_CANDIDATES:
+                return False
+            candidates = _dedup_json(enum_strs)
+            if "" not in enum_set:
+                candidates.append("")
+            for length in sorted(cand_lens):
+                if length >= 1:
+                    candidates.append(_fresh_nonblank_str(length, enum_set))
+
+        valid = []
+        for c in candidates:
+            r = _eval_scalar_schema(c, schema)
+            if r is None:
+                return False
+            if r:
+                valid.append(c)
+        if not any(bool(c.strip()) for c in valid):
+            return False
+        for br in branches:
+            br_valid = []
+            for c in valid:
+                r = _eval_scalar_schema(c, br)
+                if r is None:
+                    return False
+                if r:
+                    br_valid.append(c)
+            if br_valid and not any(bool(c.strip()) for c in br_valid):
+                return False
+        return True
+
+    return False
+
+
 def _is_nullable(schema):
     if not isinstance(schema, dict):
         return True
-    if schema.get("nullable") is True:
+    if schema.get("nullable") is True or schema.get("x-nullable") is True:
         return True
     t = schema.get("type")
     if isinstance(t, list) and "null" in t:
@@ -791,7 +1386,8 @@ def _is_object_branch(br):
 
 def typed_id_schema(schema, want_type):
     """Whether every concrete branch of schema is a non-null scalar of want_type
-    ('integer' for receipt.Number, 'string' for string ids such as secret.id)."""
+    ('integer' for receipt.Number, 'string' for string ids such as secret.id)
+    and any oneOf satisfies exact exclusivity with a usable receipt value."""
     branches = _expand_variants(schema)
     if not branches:
         return False
@@ -828,7 +1424,12 @@ def typed_id_schema(schema, want_type):
             sb = _extract_string_bounds(br)
             if sb is None:
                 return False
-            min_len, max_len, _ = sb
+            min_len, max_len, pats = sb
+            for p in pats:
+                try:
+                    re.compile(p)
+                except re.error:
+                    return False
             if max_len is not None and max_len == 0:
                 return False
             if min_len is not None and max_len is not None and min_len > max_len:
@@ -843,6 +1444,11 @@ def typed_id_schema(schema, want_type):
                     not isinstance(v, str) or not v.strip() for v in vals
                 ):
                     return False
+        else:
+            return False
+    if _has_nontrivial_oneof(schema):
+        if not _verify_scalar_oneof_exclusivity(schema, branches, want_type):
+            return False
     return True
 
 
@@ -854,29 +1460,31 @@ def integer_id_schema(schema):
 
 def walk_all(schema, dotted):
     """Follow `a.b.c` through every oneOf/anyOf/allOf branch of an object schema.
-    Returns all concrete leaf schemas if every branch starts at a non-null JSON
-    object (never a root array) and reaches a non-null leaf, or None if any
-    branch is nullable, non-object where an object is required, or misses a segment."""
+    Returns all leaf schemas if every branch starts at a non-null JSON object
+    (never a root array), satisfies object-level oneOf exclusivity, and reaches
+    a non-null leaf; or None otherwise."""
     if not isinstance(schema, dict):
         return None
-    segs = dotted.split(".")
+    segs = tuple(dotted.split("."))
 
     def step(cur, idx, depth=0):
-        if depth > 12:
+        if depth > 12 or not isinstance(cur, dict):
             return None
-        branches = _expand_variants(cur)
+        if idx == len(segs):
+            leaf_branches = _expand_variants(cur)
+            if not leaf_branches or any(_is_nullable(b) for b in leaf_branches):
+                return None
+            return [cur]
+        branches = _expand_object_branches(cur, segs[idx:])
         if not branches:
             return None
         leaves = []
+        seg = segs[idx]
+        is_list = seg.endswith("[]")
+        name = seg[:-2] if is_list else seg
         for br in branches:
             if _is_nullable(br):
                 return None
-            if idx == len(segs):
-                leaves.append(br)
-                continue
-            seg = segs[idx]
-            is_list = seg.endswith("[]")
-            name = seg[:-2] if is_list else seg
             sub = br
             if name:
                 if not _is_object_branch(br):

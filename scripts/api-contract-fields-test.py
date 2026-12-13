@@ -443,6 +443,10 @@ class CreateAnswer(unittest.TestCase):
         br_bool = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: boolean}}}}}"
         br_str = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: string}}}}}"
         br_no_ver = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}}}"
+        br_int_low = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer, minimum: 1, maximum: 5}}}}}"
+        br_int_high = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer, minimum: 10, maximum: 20}}}}}"
+        br_int_v1 = '{type: object, required: [kind], properties: {kind: {type: string, const: "v1"}, secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}'
+        br_int_v2 = '{type: object, required: [kind], properties: {kind: {type: string, const: "v2"}, secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}'
         cases = [
             ("root_oneOf_int_then_bool", f"{{oneOf: [{br_int}, {br_bool}]}}", 1),
             ("root_oneOf_bool_then_int", f"{{oneOf: [{br_bool}, {br_int}]}}", 1),
@@ -450,7 +454,10 @@ class CreateAnswer(unittest.TestCase):
             ("root_oneOf_str_then_int", f"{{oneOf: [{br_str}, {br_int}]}}", 1),
             ("root_oneOf_missing_version", f"{{oneOf: [{br_int}, {br_no_ver}]}}", 1),
             ("root_anyOf_int_then_bool", f"{{anyOf: [{br_int}, {br_bool}]}}", 1),
-            ("root_oneOf_all_int", f"{{oneOf: [{br_int}, {br_int}]}}", 0),
+            ("root_anyOf_all_int", f"{{anyOf: [{br_int}, {br_int}]}}", 0),
+            ("root_oneOf_duplicate_unsatisfiable", f"{{oneOf: [{br_int}, {br_int}]}}", 1),
+            ("root_oneOf_disjoint_ranges_all_int", f"{{oneOf: [{br_int_low}, {br_int_high}]}}", 0),
+            ("root_oneOf_disjoint_discriminator_all_int", f"{{oneOf: [{br_int_v1}, {br_int_v2}]}}", 0),
             ("nested_version_oneOf_int_then_bool", "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: integer}}}, {type: object, properties: {id: {type: boolean}}}]}}}", 1),
             ("nested_version_oneOf_bool_then_int", "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {oneOf: [{type: object, properties: {id: {type: boolean}}}, {type: object, properties: {id: {type: integer}}}]}}}", 1),
             ("nullable_version_object", "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, nullable: true, properties: {id: {type: integer}}}}}", 1),
@@ -693,6 +700,279 @@ class CreateAnswer(unittest.TestCase):
                     "      responses:\n"
                     f'        "200": {{content: {{application/json: {{schema: {{type: object, properties: {{secret: {{type: object, properties: {{id: {id_schema}}}}}}}}}}}}}}}\n'
                 )
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+    def test_oneof_exclusivity_enforced(self):
+        # oneOf requires matching exactly one branch: overlapping ranges whose
+        # exclusive set contains no usable receipt value must fail in both branch
+        # orders, while disjoint positive/non-empty ranges must pass.
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        int_cases = [
+            # Overlap leaves only 0 (1..5 match both branches) — both orders
+            ("int_oneOf_0_5_overlap_fwd", "{type: integer, minimum: 0, maximum: 5, oneOf: [{minimum: 0}, {minimum: 1}]}", 1),
+            ("int_oneOf_0_5_overlap_rev", "{type: integer, minimum: 0, maximum: 5, oneOf: [{minimum: 1}, {minimum: 0}]}", 1),
+            # Same counterexample via allOf + oneOf
+            ("int_allOf_oneOf_overlap", "{allOf: [{type: integer, minimum: 0, maximum: 5}, {oneOf: [{minimum: 0}, {minimum: 1}]}]}", 1),
+            ("int_allOf_max5_oneOf_max5_10", "{allOf: [{type: integer, maximum: 5}, {oneOf: [{maximum: 5}, {maximum: 10}]}]}", 1),
+            # Partial overlap collapses first branch exclusively to {0}
+            ("int_oneOf_branch_collapses_to_zero", "{type: integer, oneOf: [{minimum: 0, maximum: 5}, {minimum: 1, maximum: 10}]}", 1),
+            # Duplicate identical branches are unsatisfiable
+            ("int_oneOf_duplicate_int32", "{oneOf: [{type: integer, format: int32}, {type: integer, format: int32}]}", 1),
+            # Disjoint positive ranges (positive controls) — both orders
+            ("int_oneOf_disjoint_pos_fwd", "{type: integer, oneOf: [{minimum: 1, maximum: 5}, {minimum: 10, maximum: 20}]}", 0),
+            ("int_oneOf_disjoint_pos_rev", "{type: integer, oneOf: [{minimum: 10, maximum: 20}, {minimum: 1, maximum: 5}]}", 0),
+            # multipleOf + oneOf: even values 2, 4 match both branches, leaving only 0
+            ("int_oneOf_mult2_only_zero", "{type: integer, minimum: 0, maximum: 5, multipleOf: 2, oneOf: [{minimum: 0}, {minimum: 2}]}", 1),
+            # Huge multipleOf period inside oneOf fails closed
+            ("int_oneOf_huge_mult_fail_closed", "{type: integer, oneOf: [{multipleOf: 1000000007}, {multipleOf: 1000000009}]}", 1),
+        ]
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
+        for label, id_schema, want_rc in int_cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace("id: {type: integer}", "id: " + id_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+        # Object-level oneOf with overlapping version.id ranges must fail closed;
+        # disjoint positive ranges on version.id must pass.
+        base_ver = "version: {type: object, properties: {id: {type: integer}}}"
+        obj_oneof_cases = [
+            (
+                "ver_oneOf_overlap_0_5_fwd",
+                "version: {type: object, properties: {id: {type: integer, minimum: 0, maximum: 5}}, oneOf: [{properties: {id: {minimum: 0}}}, {properties: {id: {minimum: 1}}}]}",
+                1,
+            ),
+            (
+                "ver_oneOf_overlap_0_5_rev",
+                "version: {type: object, properties: {id: {type: integer, minimum: 0, maximum: 5}}, oneOf: [{properties: {id: {minimum: 1}}}, {properties: {id: {minimum: 0}}}]}",
+                1,
+            ),
+            (
+                "ver_oneOf_disjoint_pos",
+                "version: {type: object, properties: {id: {type: integer, minimum: 1}}, oneOf: [{properties: {id: {maximum: 5}}}, {properties: {id: {minimum: 10, maximum: 20}}}]}",
+                0,
+            ),
+        ]
+        for label, ver_schema, want_rc in obj_oneof_cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace(base_ver, ver_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+        # String receipt (/v2/secret -> secret.id) oneOf exclusivity.
+        str_oneof_cases = [
+            ("str_oneOf_len_overlap_fwd", "{type: string, minLength: 0, maxLength: 5, oneOf: [{minLength: 0}, {minLength: 1}]}", 1),
+            ("str_oneOf_len_overlap_rev", "{type: string, minLength: 0, maxLength: 5, oneOf: [{minLength: 1}, {minLength: 0}]}", 1),
+            ("str_oneOf_disjoint_len", "{type: string, oneOf: [{minLength: 1, maxLength: 5}, {minLength: 10, maxLength: 20}]}", 0),
+            ("str_oneOf_unbounded_pattern_fail_closed", '{type: string, oneOf: [{pattern: "^[a-z]+$"}, {pattern: "^[0-9]+$"}]}', 1),
+        ]
+        self.requests = [{"method": "POST", "path": "/v2/secret", "creates": ["secret_create"], "body": ["name"], "reads": ["secret.id"]}]
+        for label, id_schema, want_rc in str_oneof_cases:
+            with self.subTest(label=label):
+                spec = (
+                    "openapi: 3.0.0\n"
+                    "paths:\n"
+                    "  /v2/secret:\n"
+                    "    post:\n"
+                    "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                    "      responses:\n"
+                    f'        "200": {{content: {{application/json: {{schema: {{type: object, properties: {{secret: {{type: object, properties: {{id: {id_schema}}}}}}}}}}}}}}}\n'
+                )
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+    def test_allof_additional_properties_and_unsupported_keywords_fail_closed(self):
+        # allOf must apply each branch's additionalProperties (schema or false)
+        # to properties declared only in sibling branches; unsupported constraining
+        # keywords must fail closed.
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        base_ver = "version: {type: object, properties: {id: {type: integer}}}"
+        ver_cases = [
+            # additionalProperties restricting id to 0..0 — both permutations, with & without required
+            (
+                "allOf_addl_zero_req_fwd",
+                "version: {allOf: [{type: object, required: [id], properties: {id: {type: integer}}}, {type: object, additionalProperties: {type: integer, minimum: 0, maximum: 0}}]}",
+                1,
+            ),
+            (
+                "allOf_addl_zero_req_rev",
+                "version: {allOf: [{type: object, additionalProperties: {type: integer, minimum: 0, maximum: 0}}, {type: object, required: [id], properties: {id: {type: integer}}}]}",
+                1,
+            ),
+            (
+                "allOf_addl_zero_opt_fwd",
+                "version: {allOf: [{type: object, properties: {id: {type: integer}}}, {type: object, additionalProperties: {type: integer, minimum: 0, maximum: 0}}]}",
+                1,
+            ),
+            (
+                "allOf_addl_zero_opt_rev",
+                "version: {allOf: [{type: object, additionalProperties: {type: integer, minimum: 0, maximum: 0}}, {type: object, properties: {id: {type: integer}}}]}",
+                1,
+            ),
+            # additionalProperties: false in sibling allOf branch — both permutations, with & without required
+            (
+                "allOf_addl_false_req_fwd",
+                "version: {allOf: [{type: object, required: [id], properties: {id: {type: integer}}}, {type: object, additionalProperties: false}]}",
+                1,
+            ),
+            (
+                "allOf_addl_false_req_rev",
+                "version: {allOf: [{type: object, additionalProperties: false}, {type: object, required: [id], properties: {id: {type: integer}}}]}",
+                1,
+            ),
+            (
+                "allOf_addl_false_opt_fwd",
+                "version: {allOf: [{type: object, properties: {id: {type: integer}}}, {type: object, additionalProperties: false}]}",
+                1,
+            ),
+            (
+                "allOf_addl_false_opt_rev",
+                "version: {allOf: [{type: object, additionalProperties: false}, {type: object, properties: {id: {type: integer}}}]}",
+                1,
+            ),
+            # Positive controls: additionalProperties allows 1..1 in both orders; single object with additionalProperties: false
+            (
+                "allOf_addl_pos_1_1_fwd",
+                "version: {allOf: [{type: object, required: [id], properties: {id: {type: integer}}}, {type: object, additionalProperties: {type: integer, minimum: 1, maximum: 1}}]}",
+                0,
+            ),
+            (
+                "allOf_addl_pos_1_1_rev",
+                "version: {allOf: [{type: object, additionalProperties: {type: integer, minimum: 1, maximum: 1}}, {type: object, required: [id], properties: {id: {type: integer}}}]}",
+                0,
+            ),
+            (
+                "single_obj_addl_false_declares_id",
+                "version: {type: object, properties: {id: {type: integer}}, additionalProperties: false}",
+                0,
+            ),
+            # Combined additionalProperties + oneOf overlap in sibling branch
+            (
+                "allOf_addl_with_oneOf_overlap",
+                "version: {allOf: [{type: object, properties: {id: {type: integer}}}, {type: object, additionalProperties: {type: integer, minimum: 0, maximum: 5, oneOf: [{minimum: 0}, {minimum: 1}]}}]}",
+                1,
+            ),
+            # Unsupported constraining keywords on object fail closed
+            (
+                "obj_patternProperties_fail_closed",
+                'version: {type: object, properties: {id: {type: integer}}, patternProperties: {"^id$": {type: integer, maximum: 0}}}',
+                1,
+            ),
+            (
+                "obj_propertyNames_fail_closed",
+                "version: {type: object, properties: {id: {type: integer}}, propertyNames: {maxLength: 1}}",
+                1,
+            ),
+            (
+                "obj_unevaluatedProperties_fail_closed",
+                "version: {type: object, properties: {id: {type: integer}}, unevaluatedProperties: false}",
+                1,
+            ),
+            (
+                "obj_dependentSchemas_fail_closed",
+                "version: {type: object, properties: {id: {type: integer}}, dependentSchemas: {id: {properties: {id: {maximum: 0}}}}}",
+                1,
+            ),
+            (
+                "obj_not_fail_closed",
+                "version: {type: object, properties: {id: {type: integer}}, not: {required: [id]}}",
+                1,
+            ),
+            (
+                "obj_if_then_fail_closed",
+                "version: {type: object, properties: {id: {type: integer}}, if: {required: [id]}, then: {properties: {id: {maximum: 0}}}}",
+                1,
+            ),
+            (
+                "obj_unknown_keyword_fail_closed",
+                "version: {type: object, properties: {id: {type: integer}}, customRestriction: true}",
+                1,
+            ),
+        ]
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
+        for label, ver_schema, want_rc in ver_cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace(base_ver, ver_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+        # Root-level allOf + additionalProperties restricting or forbidding version.
+        base_root = "{type: object, properties: {secret: {type: object, properties: {id: {type: string}}}, version: {type: object, properties: {id: {type: integer}}}}}"
+        root_cases = [
+            (
+                "root_allOf_addl_false_forbids_version",
+                f"{{allOf: [{base_root}, {{type: object, properties: {{secret: {{type: object, properties: {{id: {{type: string}}}}}}}}, additionalProperties: false}}]}}",
+                1,
+            ),
+            (
+                "root_allOf_addl_schema_zeros_version_id",
+                f"{{allOf: [{base_root}, {{type: object, properties: {{secret: {{type: object, properties: {{id: {{type: string}}}}}}}}, additionalProperties: {{type: object, properties: {{id: {{type: integer, maximum: 0}}}}}}}}]}}",
+                1,
+            ),
+        ]
+        for label, root_schema, want_rc in root_cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace(base_root, root_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                self.assertEqual(len(lines), 1, (label, lines))
+                self.assertIn("create-answer-no-id", lines[0])
+
+        # Leaf-level fail-closed keywords and multipleOf edge cases.
+        leaf_cases = [
+            ("leaf_not_fail_closed", "{type: integer, not: {minimum: 1}}", 1),
+            ("leaf_x_nullable_true", "{type: integer, x-nullable: true}", 1),
+            ("leaf_unknown_keyword_fail_closed", "{type: integer, unknownConstraint: 1}", 1),
+            ("leaf_mult10_max5_no_pos", "{type: integer, multipleOf: 10, maximum: 5}", 1),
+            ("leaf_mult1_5_1_2_no_pos", "{type: integer, multipleOf: 1.5, minimum: 1, maximum: 2}", 1),
+            ("leaf_mult2_1_4_pos", "{type: integer, multipleOf: 2, minimum: 1, maximum: 4}", 0),
+        ]
+        for label, id_schema, want_rc in leaf_cases:
+            with self.subTest(label=label):
+                spec = CREATE_SPEC.replace("id: {type: integer}", "id: " + id_schema)
+                self.assertNotEqual(spec, CREATE_SPEC, label)
                 with open(spec_path, "w") as f:
                     f.write(spec)
                 rc, lines = self.run_check()
