@@ -7,12 +7,17 @@ package mk8s
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Все ID выдуманы; формы ответов — как у живого API (api-probe #5).
@@ -270,5 +275,47 @@ func TestListClusterAddons_ByCluster(t *testing.T) {
 	q := rec.last().URL.Query()
 	if q.Get("clusterId") != fakeCluster || q.Get("projectId") != fakeProject {
 		t.Errorf("query %s", rec.last().URL.RawQuery)
+	}
+}
+
+func TestListAddons_ContextErrorsLocalized(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	cli, _ := newAddonAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected HTTP request %s %s with expired context", r.Method, r.URL.Path)
+	})
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Time{})
+			defer cancelExpired()
+			_, err := cli.ListAddons(expiredCtx)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("deadline: err=%v, want context.DeadlineExceeded", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeAPIUnreachable {
+				t.Fatalf("deadline: reason=%q, want %q (err=%v)", got, clierrors.CodeAPIUnreachable, err)
+			}
+			wantSub := i18n.T("timed out calling mk8s /v3/addons", "истекло время ожидания ответа mk8s /v3/addons")
+			if !strings.Contains(err.Error(), wantSub) {
+				t.Errorf("deadline: err=%q, want substring %q", err.Error(), wantSub)
+			}
+			if lang == i18n.RU && strings.Contains(err.Error(), "context deadline exceeded") {
+				t.Errorf("deadline: raw English leaked in ru error: %q", err.Error())
+			}
+
+			canceledCtx, cancelNow := context.WithCancel(context.Background())
+			cancelNow()
+			_, err = cli.ListAddons(canceledCtx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled: err=%v, want context.Canceled", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.ReasonInterrupted {
+				t.Fatalf("canceled: reason=%q, want %q (err=%v)", got, clierrors.ReasonInterrupted, err)
+			}
+		})
 	}
 }

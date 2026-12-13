@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -102,6 +103,14 @@ func (c *Client) doWith(ctx context.Context, cl *http.Client, method, path strin
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				return nil, 0, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out calling mk8s %s", "истекло время ожидания ответа mk8s %s", path),
+					i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), err)
+			}
+			return nil, 0, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("mk8s request cancelled", "запрос к mk8s отменён"),
+				i18n.T("Re-run the command when ready.", "Повторите команду, когда будете готовы."), err)
+		}
 		return nil, 0, fmt.Errorf(i18n.T("mk8s request failed: %w", "запрос к mk8s не удался: %w"), err)
 	}
 	defer resp.Body.Close()
