@@ -223,9 +223,6 @@ func TestOpenPrivateSubdir_RejectsReparseAndIdentityMismatchBeforeDACLChangeOnWi
 
 		linkPath := filepath.Join(parentDir, "visibility")
 		if err := os.Symlink("target", linkPath); err != nil {
-			if errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
-				t.Skipf("symlink privilege unavailable: %v", err)
-			}
 			t.Fatalf("os.Symlink: %v", err)
 		}
 
@@ -319,15 +316,6 @@ func TestOpenPrivateSubdir_RejectsReparseAndIdentityMismatchBeforeDACLChangeOnWi
 			}
 			setPermissiveUnprotectedDACL(t, d)
 		}
-		// Probe symlink creation capability before running the hook.
-		probe := filepath.Join(parentDir, "probe-link")
-		if err := os.Symlink("target", probe); err != nil {
-			if errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
-				t.Skipf("symlink privilege unavailable: %v", err)
-			}
-			t.Fatalf("probe os.Symlink: %v", err)
-		}
-		_ = os.Remove(probe)
 
 		parentRoot, err := os.OpenRoot(parentDir)
 		if err != nil {
