@@ -230,9 +230,12 @@ type previewTokenEntry struct {
 	lastUsed       time.Time
 }
 
-func previewTokenFor(sig string) string {
-	sum := sha256.Sum256([]byte(sig))
-	return "pt-" + hex.EncodeToString(sum[:12])
+func previewTokenFor(key, sig string) string {
+	h := sha256.New()
+	h.Write([]byte(key))
+	h.Write([]byte{0})
+	h.Write([]byte(sig))
+	return "pt-" + hex.EncodeToString(h.Sum(nil)[:12])
 }
 
 func previewTokenMapKey(key, token string) string {
@@ -344,7 +347,7 @@ func (r *Registry) storePreviewSig(ctx context.Context, key, sig string, resetSt
 	now := clock.Now()
 	ttl := r.previewSigTTL()
 	limit := r.previewSigMax()
-	token := previewTokenFor(sig)
+	token := previewTokenFor(key, sig)
 	tokKey := previewTokenMapKey(key, token)
 	exp := now.Add(ttl)
 	r.previewMu.Lock()

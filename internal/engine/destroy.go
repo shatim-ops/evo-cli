@@ -1002,21 +1002,14 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	t := e.timings()
 	var lastErr error
 	for attempt := 0; attempt < fipReleaseAttempts; attempt++ {
-		// Always verify exact ID, current VM attachment, and NAT gateway
-		// before sending DELETE (even on the first attempt of a running VM).
+		// Always verify exact ID, current state, VM attachment, and NAT gateway
+		// before sending DELETE (for every attempt and record status).
 		fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
 		if floatingip.ServiceNotFound(err) {
 			e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
 			return nil
 		}
-		if err == nil && fip != nil {
-			if fip.ID != fipID || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
-				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
-			}
-			if (rec.Status == "destroying" || attempt > 0) && fip.State == "deleting" {
-				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
-			}
-		} else if rec.Status == "destroying" || attempt > 0 {
+		if err != nil || fip == nil || fip.ID != fipID || strings.EqualFold(fip.State, "deleting") || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
 			return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 		}
 		err = e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)

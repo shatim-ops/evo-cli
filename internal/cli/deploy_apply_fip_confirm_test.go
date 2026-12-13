@@ -7,12 +7,16 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -26,6 +30,7 @@ type occupiedFIPApplyTestCloud struct {
 	mu            *sync.Mutex
 	occupiedNames *[]string
 	occupiedName  string
+	onListFIPs    func()
 	vmPosts       *atomic.Int32
 	fipPosts      *atomic.Int32
 	createdFIPs   *[]string
@@ -33,6 +38,9 @@ type occupiedFIPApplyTestCloud struct {
 }
 
 func (c occupiedFIPApplyTestCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	if c.onListFIPs != nil {
+		c.onListFIPs()
+	}
 	var names []string
 	if c.mu != nil && c.occupiedNames != nil {
 		c.mu.Lock()
@@ -498,4 +506,527 @@ func TestDeployApplyCLIAndMCP_OccupiedFIP_ConfirmNewNameAndRedrift(t *testing.T)
 			t.Fatalf("MCP createdFIPs = %v, want [qa-mcp-fip-r1]", gotFIPs)
 		}
 	})
+}
+
+// R2-F2: preview_token must be bound to canonical project, plan_id, material
+// plan parameters (e.g. disk size), and exact FIP choice. Two prepared plans
+// with identical FIP selection and different disk sizes or projects must get
+// distinct tokens, cross-plan/cross-project reuse must fail with exit 3 /
+// confirmation_required and 0 writes, and each plan's own token must succeed
+// in both CLI and MCP.
+func TestDeployApplyCLIAndMCP_PreviewTokenScopedByPlanAndProject(t *testing.T) {
+	world := withParityWorld(t)
+
+	ownerKey, err := deployplan.ParseOwnerPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	savePlan := func(planID, projectID, vmName string, diskGB int) *deployplan.Plan {
+		p := &deployplan.Plan{
+			PlanID:    planID,
+			CreatedAt: time.Now().Add(-time.Minute),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: projectID,
+			VM: deployplan.VMSpec{
+				Name:   vmName,
+				Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-1-1", VCPUs: 1, RAMGB: 1},
+				Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu-24.04"},
+				Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
+				Disk:   deployplan.DiskSpec{SizeGB: diskGB, Type: "SSD"},
+			},
+			Network: deployplan.NetworkSpec{
+				SubnetID:        "00000000-0000-4000-8000-000000000051",
+				SecurityGroupID: "00000000-0000-4000-8000-000000000052",
+				FloatingIP:      true,
+			},
+			SSH:                deployplan.SSHSpec{Login: "user1"},
+			PublicKey:          ownerKey,
+			CallerSSHKey:       true,
+			MetaSchemaVerified: true,
+			SSHKeyFields:       []string{"public_key"},
+			SSHKeyFingerprint:  deployplan.KeyFingerprint(ownerKey),
+			MetaStatic:         map[string]string{"public_key": ownerKey},
+		}
+		if err := deployplan.Save(world.dir, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	var mu sync.Mutex
+	occupied := []string{"qa-vm-fip"}
+	var createdFIPs []string
+	var vmPosts, fipPosts atomic.Int32
+
+	prevEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prevEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		e.Cloud = occupiedFIPApplyTestCloud{
+			CloudAPI:      e.Cloud,
+			mu:            &mu,
+			occupiedNames: &occupied,
+			vmPosts:       &vmPosts,
+			fipPosts:      &fipPosts,
+			createdFIPs:   &createdFIPs,
+			completeCloud: true,
+		}
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prevEngine })
+
+	extractToken := func(t *testing.T, errOut string) string {
+		t.Helper()
+		lines := strings.Split(strings.TrimSpace(errOut), "\n")
+		var env struct {
+			Error struct {
+				Code    int            `json:"code"`
+				Reason  string         `json:"reason"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+			t.Fatalf("unmarshal stderr JSON: %v\n%s", err, errOut)
+		}
+		tok, _ := env.Error.Details["preview_token"].(string)
+		if tok == "" {
+			t.Fatalf("missing preview_token in details:\n%s", errOut)
+		}
+		return tok
+	}
+
+	const otherProject = "00000000-0000-4000-8000-000000009999"
+
+	t.Run("cli_two_prepared_plans_different_disk_and_projects", func(t *testing.T) {
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		vmPosts.Store(0)
+		fipPosts.Store(0)
+		mu.Lock()
+		occupied = []string{"qa-vm-fip"}
+		createdFIPs = nil
+		mu.Unlock()
+
+		planA := savePlan("plan-a1a1a1a1a1a1", pvProject, "qa-vm", 10)
+		planB := savePlan("plan-b2b2b2b2b2b2", pvProject, "qa-vm", 50)
+		planC := savePlan("plan-c3c3c3c3c3c3", otherProject, "qa-vm", 10)
+
+		// Obtain and persist updated previews for all three plans.
+		newProcess()
+		code, _, errOut := runCLI(t, "", "--json", "deploy", "apply", planA.PlanID, "--yes")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("plan A preview exit = %d, want %d\n%s", code, clerrors.ExitConfirmationRequired, errOut)
+		}
+		tokA := extractToken(t, errOut)
+
+		newProcess()
+		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", planB.PlanID, "--yes")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("plan B preview exit = %d, want %d\n%s", code, clerrors.ExitConfirmationRequired, errOut)
+		}
+		tokB := extractToken(t, errOut)
+
+		newProcess()
+		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", planC.PlanID, "--yes")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("plan C preview exit = %d, want %d\n%s", code, clerrors.ExitConfirmationRequired, errOut)
+		}
+		tokC := extractToken(t, errOut)
+
+		if tokA == tokB || tokA == tokC || tokB == tokC {
+			t.Fatalf("expected distinct preview_tokens across plans/projects, got A=%q B=%q C=%q", tokA, tokB, tokC)
+		}
+		for _, chk := range []struct {
+			plan *deployplan.Plan
+			tok  string
+		}{
+			{planA, tokA},
+			{planB, tokB},
+			{planC, tokC},
+		} {
+			saved, ok := deployplan.LoadFIPPreview(world.dir, chk.plan.PlanID, chk.plan.ProjectID)
+			if !ok || saved.Token != chk.tok || saved.PlanDigest != chk.plan.MaterialDigest() {
+				t.Fatalf("saved FIP preview for %s = (%+v, ok=%v), want token=%q digest=%q", chk.plan.PlanID, saved, ok, chk.tok, chk.plan.MaterialDigest())
+			}
+		}
+
+		// Plan A's token MUST fail on prepared Plan B (same project, disk 10 vs 50) with exit 3 and 0 POSTs.
+		newProcess()
+		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", planB.PlanID, "--confirm-preview", tokA, "--yes")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("A token on B exit = %d, want %d\n%s", code, clerrors.ExitConfirmationRequired, errOut)
+		}
+		if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+			t.Fatalf("A token on B sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+		}
+
+		// Plan A's token MUST fail on prepared Plan C (different project) with exit 3 and 0 POSTs.
+		newProcess()
+		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", planC.PlanID, "--confirm-preview", tokA, "--yes")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("A token on C exit = %d, want %d\n%s", code, clerrors.ExitConfirmationRequired, errOut)
+		}
+		if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+			t.Fatalf("A token on C sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+		}
+
+		// Plan B's own token succeeds (1 VM, 1 FIP).
+		newProcess()
+		code, out, errOut := runCLI(t, "", "--json", "deploy", "apply", planB.PlanID, "--confirm-preview", tokB, "--yes")
+		if code != 0 {
+			t.Fatalf("B own token exit = %d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
+		}
+		if vmPosts.Load() != 1 || fipPosts.Load() != 1 {
+			t.Fatalf("after B apply writes = (vm=%d, fip=%d), want (1, 1)", vmPosts.Load(), fipPosts.Load())
+		}
+
+		// Plan C's own token succeeds in its project (total 2 VMs, 2 FIPs).
+		newProcess()
+		code, out, errOut = runCLI(t, "", "--json", "deploy", "apply", planC.PlanID, "--confirm-preview", tokC, "--yes")
+		if code != 0 {
+			t.Fatalf("C own token exit = %d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
+		}
+		if vmPosts.Load() != 2 || fipPosts.Load() != 2 {
+			t.Fatalf("after C apply writes = (vm=%d, fip=%d), want (2, 2)", vmPosts.Load(), fipPosts.Load())
+		}
+	})
+
+	t.Run("mcp_two_prepared_plans_different_disk_and_projects", func(t *testing.T) {
+		vmPosts.Store(0)
+		fipPosts.Store(0)
+		mu.Lock()
+		occupied = []string{"qa-mcp-fip"}
+		createdFIPs = nil
+		mu.Unlock()
+
+		planA := savePlan("plan-d4d4d4d4d4d4", pvProject, "qa-mcp", 10)
+		planB := savePlan("plan-e5e5e5e5e5e5", pvProject, "qa-mcp", 50)
+		planC := savePlan("plan-f6f6f6f6f6f6", otherProject, "qa-mcp", 10)
+		servers := parityServers(t)
+
+		getMCPToken := func(planID string) string {
+			t.Helper()
+			ans := stdioDetails(t, servers.stdio, "deploy_apply", map[string]any{
+				"plan_id":   planID,
+				"confirmed": true,
+			})
+			if ans["status"] != "confirmation_required" {
+				t.Fatalf("MCP preview for %s = %+v, want confirmation_required", planID, ans)
+			}
+			tok, _ := ans["preview_token"].(string)
+			if tok == "" {
+				t.Fatalf("MCP preview for %s missing preview_token: %+v", planID, ans)
+			}
+			return tok
+		}
+
+		tokA := getMCPToken(planA.PlanID)
+		tokB := getMCPToken(planB.PlanID)
+		tokC := getMCPToken(planC.PlanID)
+
+		if tokA == tokB || tokA == tokC || tokB == tokC {
+			t.Fatalf("expected distinct MCP preview_tokens across plans/projects, got A=%q B=%q C=%q", tokA, tokB, tokC)
+		}
+		if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+			t.Fatalf("MCP previews sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+		}
+
+		// Cross-plan token (A on B) must refuse with 0 POSTs.
+		crossB := stdioDetails(t, servers.stdio, "deploy_apply", map[string]any{
+			"plan_id":       planB.PlanID,
+			"confirmed":     true,
+			"preview_token": tokA,
+		})
+		if crossB["status"] != "confirmation_required" {
+			t.Fatalf("MCP cross-plan A->B = %+v, want confirmation_required", crossB)
+		}
+		if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+			t.Fatalf("MCP cross-plan A->B sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+		}
+
+		// Cross-project token (A on C) must refuse with 0 POSTs.
+		crossC := stdioDetails(t, servers.stdio, "deploy_apply", map[string]any{
+			"plan_id":       planC.PlanID,
+			"confirmed":     true,
+			"preview_token": tokA,
+		})
+		if crossC["status"] != "confirmation_required" {
+			t.Fatalf("MCP cross-project A->C = %+v, want confirmation_required", crossC)
+		}
+		if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+			t.Fatalf("MCP cross-project A->C sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+		}
+
+		// Own token B succeeds (1 VM, 1 FIP).
+		okB := stdioDetails(t, servers.stdio, "deploy_apply", map[string]any{
+			"plan_id":       planB.PlanID,
+			"confirmed":     true,
+			"preview_token": tokB,
+		})
+		if okB["status"] == "confirmation_required" || okB["status"] == "error" {
+			t.Fatalf("MCP own token B failed: %+v", okB)
+		}
+		if vmPosts.Load() != 1 || fipPosts.Load() != 1 {
+			t.Fatalf("MCP after B writes = (vm=%d, fip=%d), want (1, 1)", vmPosts.Load(), fipPosts.Load())
+		}
+
+		// Own token C succeeds in the second project (total 2 VMs, 2 FIPs).
+		okC := stdioDetails(t, servers.stdio, "deploy_apply", map[string]any{
+			"plan_id":       planC.PlanID,
+			"confirmed":     true,
+			"preview_token": tokC,
+		})
+		if okC["status"] == "confirmation_required" || okC["status"] == "error" {
+			t.Fatalf("MCP own token C failed: %+v", okC)
+		}
+		if vmPosts.Load() != 2 || fipPosts.Load() != 2 {
+			t.Fatalf("MCP after C writes = (vm=%d, fip=%d), want (2, 2)", vmPosts.Load(), fipPosts.Load())
+		}
+	})
+}
+
+// R2-F3: when persisting the updated FIP preview into the plan file fails,
+// deploy_apply must return a localized error without an unusable preview_token
+// or --confirm-preview command, send 0 paid POSTs, preserve the plan, and allow
+// a fresh preview + confirmation once write access is restored.
+func TestDeployApplyCLI_SaveFIPPreviewError_NoUnusableConfirmCommand(t *testing.T) {
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run("lang_"+lang, func(t *testing.T) {
+			world := withParityWorld(t)
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+
+			ownerKey, err := deployplan.ParseOwnerPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := &deployplan.Plan{
+				PlanID:    "plan-778899aabbcc",
+				CreatedAt: time.Now().Add(-time.Minute),
+				ExpiresAt: time.Now().Add(time.Hour),
+				ProjectID: pvProject,
+				VM: deployplan.VMSpec{
+					Name:   "qa-save-err",
+					Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-1-1", VCPUs: 1, RAMGB: 1},
+					Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu-24.04"},
+					Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
+					Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+				},
+				Network: deployplan.NetworkSpec{
+					SubnetID:        "00000000-0000-4000-8000-000000000051",
+					SecurityGroupID: "00000000-0000-4000-8000-000000000052",
+					FloatingIP:      true,
+				},
+				SSH:                deployplan.SSHSpec{Login: "user1"},
+				PublicKey:          ownerKey,
+				CallerSSHKey:       true,
+				MetaSchemaVerified: true,
+				SSHKeyFields:       []string{"public_key"},
+				SSHKeyFingerprint:  deployplan.KeyFingerprint(ownerKey),
+				MetaStatic:         map[string]string{"public_key": ownerKey},
+			}
+			if err := deployplan.Save(world.dir, plan); err != nil {
+				t.Fatal(err)
+			}
+
+			plansDir := filepath.Join(config.DataDir(world.dir), "plans")
+			planPath := filepath.Join(plansDir, plan.PlanID+".json")
+			var faultMu sync.Mutex
+			var blockWrites bool
+			var savedPlanBytes []byte
+			var faultSetupErr error
+			usedDirBlocker := false
+
+			restoreWritable := func(t *testing.T) {
+				t.Helper()
+				faultMu.Lock()
+				defer faultMu.Unlock()
+				if usedDirBlocker {
+					if err := os.RemoveAll(planPath); err != nil {
+						t.Fatalf("restore remove dir blocker: %v", err)
+					}
+					if err := os.WriteFile(planPath, savedPlanBytes, 0o600); err != nil {
+						t.Fatalf("restore plan file: %v", err)
+					}
+					usedDirBlocker = false
+					return
+				}
+				if err := os.Chmod(plansDir, 0o700); err != nil {
+					t.Fatalf("restore plans dir mode: %v", err)
+				}
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(plansDir, 0o700)
+			})
+
+			var mu sync.Mutex
+			occupied := []string{"qa-save-err-fip"}
+			var createdFIPs []string
+			var vmPosts, fipPosts atomic.Int32
+
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = occupiedFIPApplyTestCloud{
+					CloudAPI:      e.Cloud,
+					mu:            &mu,
+					occupiedNames: &occupied,
+					onListFIPs: func() {
+						faultMu.Lock()
+						defer faultMu.Unlock()
+						if !blockWrites {
+							return
+						}
+						if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+							if err := os.Chmod(plansDir, 0o500); err != nil {
+								faultSetupErr = err
+							}
+							return
+						}
+						// Cross-platform fallback when chmod cannot block writes (Windows or root):
+						// replace the plan file with a non-empty directory after snapshotting it.
+						raw, err := os.ReadFile(planPath)
+						if err != nil {
+							faultSetupErr = err
+							return
+						}
+						savedPlanBytes = raw
+						if err := os.Remove(planPath); err != nil {
+							faultSetupErr = err
+							return
+						}
+						if err := os.MkdirAll(filepath.Join(planPath, "block"), 0o700); err != nil {
+							faultSetupErr = err
+							return
+						}
+						usedDirBlocker = true
+					},
+					vmPosts:       &vmPosts,
+					fipPosts:      &fipPosts,
+					createdFIPs:   &createdFIPs,
+					completeCloud: true,
+				}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			// Step 1a: text mode — plans dir becomes unwritable during FIP occupancy check.
+			blockWrites = true
+			newProcess()
+			code, out, errOut := runCLI(t, "", "deploy", "apply", plan.PlanID, "--yes")
+			blockWrites = false
+			if faultSetupErr != nil {
+				t.Fatalf("failed to inject write fault: %v", faultSetupErr)
+			}
+			if code == 0 {
+				t.Fatalf("expected non-zero exit when SaveFIPPreview fails, got 0\nstdout=%s\nstderr=%s", out, errOut)
+			}
+			if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+				t.Fatalf("writes during SaveFIPPreview failure = (vm=%d, fip=%d), want (0, 0)", vmPosts.Load(), fipPosts.Load())
+			}
+			combined := out + "\n" + errOut
+			if strings.Contains(combined, "--confirm-preview") || strings.Contains(combined, "preview_token") || strings.Contains(combined, "pt-") {
+				t.Fatalf("text output leaked unusable --confirm-preview or token on save error:\n%s", combined)
+			}
+			if lang == i18n.RU {
+				if !strings.Contains(errOut, "не удалось сохранить") {
+					t.Fatalf("RU error message missing localized save failure text:\n%s", errOut)
+				}
+			} else {
+				if !strings.Contains(errOut, "could not be saved") {
+					t.Fatalf("EN error message missing localized save failure text:\n%s", errOut)
+				}
+			}
+			restoreWritable(t)
+
+			// Step 1b: JSON mode — error envelope must have no preview_token and no --confirm-preview.
+			blockWrites = true
+			newProcess()
+			code, out, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--yes")
+			blockWrites = false
+			if faultSetupErr != nil {
+				t.Fatalf("failed to inject write fault (json): %v", faultSetupErr)
+			}
+			if code == 0 {
+				t.Fatalf("expected non-zero JSON exit when SaveFIPPreview fails, got 0\nstdout=%s\nstderr=%s", out, errOut)
+			}
+			if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+				t.Fatalf("writes during JSON SaveFIPPreview failure = (vm=%d, fip=%d), want (0, 0)", vmPosts.Load(), fipPosts.Load())
+			}
+			errLines := strings.Split(strings.TrimSpace(errOut), "\n")
+			lastErrLine := errLines[len(errLines)-1]
+			var errEnv struct {
+				Error struct {
+					Code    int            `json:"code"`
+					Reason  string         `json:"reason"`
+					Message string         `json:"message"`
+					Hint    string         `json:"hint"`
+					Details map[string]any `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(lastErrLine), &errEnv); err != nil {
+				t.Fatalf("unmarshal save-error JSON envelope: %v\n%s", err, errOut)
+			}
+			if errEnv.Error.Reason != clerrors.CodeConfigInvalid {
+				t.Fatalf("error reason = %q, want %q\n%s", errEnv.Error.Reason, clerrors.CodeConfigInvalid, lastErrLine)
+			}
+			if _, hasTok := errEnv.Error.Details["preview_token"]; hasTok {
+				t.Fatalf("save-error JSON details leaked preview_token: %s", lastErrLine)
+			}
+			if strings.Contains(lastErrLine, "--confirm-preview") || strings.Contains(lastErrLine, "preview_token") {
+				t.Fatalf("save-error JSON leaked unusable --confirm-preview or preview_token: %s", lastErrLine)
+			}
+
+			// Step 2: restore write permissions -> plan must still exist and have no stale preview.
+			restoreWritable(t)
+			if _, ok := deployplan.LoadFIPPreview(world.dir, plan.PlanID, plan.ProjectID); ok {
+				t.Fatal("unexpected FIPPreview present after failed save")
+			}
+
+			// Step 3: fresh preview succeeds (exit 3, 0 writes) and persists a usable token.
+			newProcess()
+			code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--yes")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("fresh preview after restore exit = %d, want %d\n%s", code, clerrors.ExitConfirmationRequired, errOut)
+			}
+			if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+				t.Fatalf("fresh preview sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+			}
+			lines := strings.Split(strings.TrimSpace(errOut), "\n")
+			var env struct {
+				Error struct {
+					Details map[string]any `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+				t.Fatalf("unmarshal fresh preview stderr JSON: %v\n%s", err, errOut)
+			}
+			tok, _ := env.Error.Details["preview_token"].(string)
+			if tok == "" {
+				t.Fatalf("fresh preview missing preview_token:\n%s", errOut)
+			}
+
+			// Step 4: explicit confirmation completes the plan with 1 VM and 1 FIP.
+			newProcess()
+			code, out, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--confirm-preview", tok, "--yes")
+			if code != 0 {
+				t.Fatalf("confirm after restore exit = %d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
+			}
+			if vmPosts.Load() != 1 || fipPosts.Load() != 1 {
+				t.Fatalf("writes after confirm = (vm=%d, fip=%d), want (1, 1)", vmPosts.Load(), fipPosts.Load())
+			}
+			mu.Lock()
+			gotFIPs := append([]string(nil), createdFIPs...)
+			mu.Unlock()
+			if len(gotFIPs) != 1 || gotFIPs[0] != "qa-save-err-fip-r1" {
+				t.Fatalf("createdFIPs = %v, want [qa-save-err-fip-r1]", gotFIPs)
+			}
+		})
+	}
 }

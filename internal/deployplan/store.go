@@ -316,19 +316,82 @@ func Delete(stateDir, planID string) {
 	_ = os.Remove(filepath.Join(dir, planID+".json"))
 }
 
+// MaterialDigest returns a deterministic SHA-256 hex digest of the plan's
+// material execution parameters (canonical project, plan ID, VM, flavor,
+// image, zone, disk, network, ports, SSH/metadata, compose, and cost),
+// excluding ephemeral runtime state and embedded FIPPreview.
+func (p *Plan) MaterialDigest() string {
+	if p == nil {
+		return ""
+	}
+	payload := struct {
+		PlanID             string            `json:"plan_id"`
+		ProjectID          string            `json:"project_id"`
+		Product            string            `json:"product"`
+		Mode               string            `json:"mode"`
+		VM                 VMSpec            `json:"vm"`
+		Network            NetworkSpec       `json:"network"`
+		Ports              []int             `json:"ports,omitempty"`
+		PortsSource        string            `json:"ports_source,omitempty"`
+		SSH                SSHSpec           `json:"ssh"`
+		Cost               pricing.Estimate  `json:"cost"`
+		ComposeRequired    bool              `json:"compose_required"`
+		ComposeFile        string            `json:"compose_file,omitempty"`
+		MetaFields         []string          `json:"meta_fields,omitempty"`
+		MetaStatic         map[string]string `json:"meta_static,omitempty"`
+		PublicKey          string            `json:"public_key,omitempty"`
+		CallerSSHKey       bool              `json:"caller_ssh_key,omitempty"`
+		SSHKeyFingerprint  string            `json:"ssh_key_fingerprint,omitempty"`
+		SSHKeyFields       []string          `json:"ssh_key_fields,omitempty"`
+		MetaSchemaVerified bool              `json:"meta_schema_verified,omitempty"`
+		CallerMetaKey      bool              `json:"caller_meta_key,omitempty"`
+		CallerMetaPassword bool              `json:"caller_meta_password,omitempty"`
+		SensitiveFields    []string          `json:"sensitive_fields,omitempty"`
+		UserKeysHash       string            `json:"user_keys_hash,omitempty"`
+	}{
+		PlanID:             p.PlanID,
+		ProjectID:          projectscope.Canonical(p.ProjectID),
+		Product:            p.Product,
+		Mode:               p.Mode,
+		VM:                 p.VM,
+		Network:            p.Network,
+		Ports:              p.Ports,
+		PortsSource:        p.PortsSource,
+		SSH:                p.SSH,
+		Cost:               p.Cost,
+		ComposeRequired:    p.ComposeRequired,
+		ComposeFile:        p.ComposeFile,
+		MetaFields:         p.MetaFields,
+		MetaStatic:         p.MetaStatic,
+		PublicKey:          p.PublicKey,
+		CallerSSHKey:       p.CallerSSHKey,
+		SSHKeyFingerprint:  p.SSHKeyFingerprint,
+		SSHKeyFields:       p.SSHKeyFields,
+		MetaSchemaVerified: p.MetaSchemaVerified,
+		CallerMetaKey:      p.CallerMetaKey,
+		CallerMetaPassword: p.CallerMetaPassword,
+		SensitiveFields:    p.SensitiveFields,
+		UserKeysHash:       p.UserKeysHash,
+	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
 // FIPPreview persists the last observed floating IP choice for a plan so a
 // subsequent CLI process can explicitly confirm the updated selection
-// (bound to project, plan, and chosen FIP) and re-check cloud occupancy right
-// before POST /vms.
+// (bound to project, plan, material plan digest, and chosen FIP) and re-check
+// cloud occupancy right before POST /vms.
 type FIPPreview struct {
-	PlanID    string    `json:"plan_id"`
-	ProjectID string    `json:"project_id"`
-	Sig       string    `json:"sig"`
-	Name      string    `json:"name,omitempty"`
-	ID        string    `json:"id,omitempty"`
-	Reused    bool      `json:"reused,omitempty"`
-	Token     string    `json:"token"`
-	ExpiresAt time.Time `json:"expires_at"`
+	PlanID     string    `json:"plan_id"`
+	ProjectID  string    `json:"project_id"`
+	PlanDigest string    `json:"plan_digest,omitempty"`
+	Sig        string    `json:"sig"`
+	Name       string    `json:"name,omitempty"`
+	ID         string    `json:"id,omitempty"`
+	Reused     bool      `json:"reused,omitempty"`
+	Token      string    `json:"token"`
+	ExpiresAt  time.Time `json:"expires_at"`
 }
 
 // SaveFIPPreview records the scoped floating IP preview inside the saved plan
@@ -336,7 +399,7 @@ type FIPPreview struct {
 // removes the preview along with the plan file.
 func SaveFIPPreview(stateDir string, p FIPPreview) error {
 	if !validPlanID(p.PlanID) || p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() {
-		return nil
+		return fmt.Errorf(i18n.T("invalid floating IP preview for plan %q", "некорректное превью floating IP для плана %q"), p.PlanID)
 	}
 	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), p.PlanID+".json"))
 	if err != nil {
@@ -348,15 +411,21 @@ func SaveFIPPreview(stateDir string, p FIPPreview) error {
 	}
 	p.ProjectID = projectscope.Canonical(p.ProjectID)
 	if plan.PlanID != p.PlanID || projectscope.Canonical(plan.ProjectID) != p.ProjectID {
-		return nil
+		return fmt.Errorf(i18n.T("floating IP preview does not match plan %q", "превью floating IP не соответствует плану %q"), p.PlanID)
 	}
+	digest := plan.MaterialDigest()
+	if p.PlanDigest != "" && p.PlanDigest != digest {
+		return fmt.Errorf(i18n.T("plan %q changed before saving floating IP preview", "план %q изменился до сохранения превью floating IP"), p.PlanID)
+	}
+	p.PlanDigest = digest
 	cp := p
 	plan.FIPPreview = &cp
 	return Save(stateDir, &plan)
 }
 
 // LoadFIPPreview loads the scoped floating IP preview record embedded in
-// planID for projectID when it exists and has not expired.
+// planID for projectID when it exists, matches the plan's material parameters,
+// and has not expired.
 func LoadFIPPreview(stateDir, planID, projectID string) (FIPPreview, bool) {
 	if !validPlanID(planID) {
 		return FIPPreview{}, false
@@ -365,20 +434,19 @@ func LoadFIPPreview(stateDir, planID, projectID string) (FIPPreview, bool) {
 	if err != nil {
 		return FIPPreview{}, false
 	}
-	var env struct {
-		PlanID     string      `json:"plan_id"`
-		ProjectID  string      `json:"project_id"`
-		FIPPreview *FIPPreview `json:"fip_preview"`
-	}
-	if json.Unmarshal(data, &env) != nil || env.FIPPreview == nil {
+	var plan Plan
+	if json.Unmarshal(data, &plan) != nil || plan.FIPPreview == nil {
 		return FIPPreview{}, false
 	}
 	wantProject := projectscope.Canonical(projectID)
-	if env.PlanID != planID || projectscope.Canonical(env.ProjectID) != wantProject {
+	if plan.PlanID != planID || projectscope.Canonical(plan.ProjectID) != wantProject {
 		return FIPPreview{}, false
 	}
-	p := *env.FIPPreview
+	p := *plan.FIPPreview
 	if p.PlanID != planID || projectscope.Canonical(p.ProjectID) != wantProject {
+		return FIPPreview{}, false
+	}
+	if p.PlanDigest == "" || p.PlanDigest != plan.MaterialDigest() {
 		return FIPPreview{}, false
 	}
 	if p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() || !clock.Now().Before(p.ExpiresAt) {

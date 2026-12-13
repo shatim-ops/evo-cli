@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1595,5 +1596,167 @@ func TestPreviewSig_StaleAllDoesNotBlockFreshStatelessConfirm(t *testing.T) {
 	rRestart := New(nil)
 	if _, st := rRestart.checkPreviewSigWithToken(freshCtx2, "fresh-key", tok); st != previewSigStale {
 		t.Fatalf("pre-restart token on fresh Registry = %v, want previewSigStale", st)
+	}
+}
+
+func TestPreviewTokenFor_ScopedByKeyAndSig(t *testing.T) {
+	sig := `action=create|id=""|fip="qa-vm-fip-r1"`
+	tokA := previewTokenFor("deploy_apply|/dir|proj-1|plan-111111111111|digest-a", sig)
+	tokB := previewTokenFor("deploy_apply|/dir|proj-1|plan-222222222222|digest-b", sig)
+	tokProj := previewTokenFor("deploy_apply|/dir|proj-2|plan-111111111111|digest-a", sig)
+	tokDisk := previewTokenFor("deploy_apply|/dir|proj-1|plan-111111111111|digest-50gb", sig)
+	if tokA == tokB || tokA == tokProj || tokA == tokDisk || tokB == tokProj || tokB == tokDisk || tokProj == tokDisk {
+		t.Fatalf("expected distinct tokens for distinct keys, got A=%q B=%q proj=%q disk=%q", tokA, tokB, tokProj, tokDisk)
+	}
+}
+
+type disappearingReuseSaveFailCloud struct {
+	*faultCloud
+	fipID       string
+	gets        atomic.Int32
+	onDisappear func()
+}
+
+func (c *disappearingReuseSaveFailCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if id == c.fipID {
+		// Calls 1 (preview), 2 (confirmed preview), and 3 (applyWithPlanLock preflight)
+		// see the FIP; call 4 (ensureFloatingIP inside applyDeployPlan) gets 404.
+		n := c.gets.Add(1)
+		if n <= 3 {
+			return &provision.FloatingIP{ID: c.fipID, Name: "vanish-save-fip", IPAddress: "203.0.113.97", State: "available"}, nil
+		}
+		if n == 4 && c.onDisappear != nil {
+			c.onDisappear()
+		}
+		return nil, clierrors.New(clierrors.CodeNotFound, "not found", "")
+	}
+	return c.faultCloud.GetFloatingIP(ctx, id)
+}
+
+// R2-F3 (second caller in applyDeployPlan): when a running VM's reusable FIP
+// disappears and persisting the updated preview into the plan file fails,
+// deploy_apply must return an error without preview_token or --confirm-preview,
+// perform 0 CreateFloatingIP calls, and keep the plan.
+func TestDeployApply_FIPActionChangedAfterVMRunning_SavePreviewError(t *testing.T) {
+	vmID := faultID(0xe4)
+	goneFIPID := faultID(0xf4)
+	base := &faultCloud{
+		vms: []faultVM{{ID: vmID, Name: "vanish-save", Status: "running", CreatedAt: time.Now()}},
+	}
+	cloud := &disappearingReuseSaveFailCloud{faultCloud: base, fipID: goneFIPID}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	plan := &deployplan.Plan{
+		PlanID:    "plan-e4e4e4e4e4e4",
+		CreatedAt: time.Now().Add(-time.Minute),
+		ExpiresAt: time.Now().Add(time.Hour),
+		ProjectID: faultProject,
+		VM: deployplan.VMSpec{
+			Name:   "vanish-save",
+			Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+			Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+			Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+		},
+		Network: deployplan.NetworkSpec{
+			SubnetID:        faultSubnet,
+			SecurityGroupID: faultSG,
+			FloatingIP:      true,
+		},
+		SSH:        deployplan.SSHSpec{Login: "user1"},
+		PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+		MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+	}
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID: vmID, VMID: vmID, VMName: "vanish-save", PlanID: plan.PlanID,
+		ProjectID: faultProject, Region: faultZone, FloatingIPID: goneFIPID, FloatingIPOwned: true,
+		Status: "running", Source: state.SourceDeployApply, CreatedAt: time.Now(),
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	plansDir := filepath.Join(config.DataDir(dir), "plans")
+	planPath := filepath.Join(plansDir, plan.PlanID+".json")
+	var savedPlan []byte
+	var setupErr error
+	usedDirBlocker := false
+	cloud.onDisappear = func() {
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			if err := os.Chmod(plansDir, 0o500); err != nil {
+				setupErr = err
+			}
+			return
+		}
+		raw, err := os.ReadFile(planPath)
+		if err != nil {
+			setupErr = err
+			return
+		}
+		savedPlan = raw
+		if err := os.Remove(planPath); err != nil {
+			setupErr = err
+			return
+		}
+		if err := os.MkdirAll(filepath.Join(planPath, "block"), 0o700); err != nil {
+			setupErr = err
+			return
+		}
+		usedDirBlocker = true
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(plansDir, 0o700)
+	})
+
+	cliCtx := WithCaller(context.Background(), &Caller{Yes: true})
+	// Call 1 (preview): sees goneFIPID as reusable.
+	prevText, _ := r.handlers["deploy_apply"](cliCtx, map[string]any{"plan_id": plan.PlanID})
+	if st, _, _ := previewFloatingIPName(t, prevText); st != "confirmation_required" {
+		t.Fatalf("preview status = %q, want confirmation_required: %s", st, prevText)
+	}
+
+	// Call 2 (confirmed): preflight sees goneFIPID, ensureFloatingIP gets 404
+	// and flips FIPActionChanged, then SaveFIPPreview fails.
+	ansText, isErr := r.handlers["deploy_apply"](cliCtx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+	if usedDirBlocker {
+		if err := os.RemoveAll(planPath); err != nil {
+			t.Fatalf("cleanup remove dir blocker: %v", err)
+		}
+		if err := os.WriteFile(planPath, savedPlan, 0o600); err != nil {
+			t.Fatalf("cleanup restore plan: %v", err)
+		}
+	} else if err := os.Chmod(plansDir, 0o700); err != nil {
+		t.Fatalf("cleanup chmod plans dir: %v", err)
+	}
+	if setupErr != nil {
+		t.Fatalf("failed to inject write fault: %v", setupErr)
+	}
+	if !isErr {
+		t.Fatalf("expected error on SaveFIPPreview failure, got non-error: %s", ansText)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(ansText), &m); err != nil {
+		t.Fatalf("unmarshal error answer: %v\n%s", err, ansText)
+	}
+	if m["status"] != "error" {
+		t.Fatalf("status = %v, want error: %s", m["status"], ansText)
+	}
+	if m["vm_id"] != vmID {
+		t.Fatalf("vm_id = %v, want %q: %s", m["vm_id"], vmID, ansText)
+	}
+	if _, hasTok := m["preview_token"]; hasTok || strings.Contains(ansText, "--confirm-preview") {
+		t.Fatalf("error answer leaked unusable preview_token or --confirm-preview: %s", ansText)
+	}
+	for _, call := range base.callLog() {
+		if call == "CreateFloatingIP" {
+			t.Fatalf("unexpected CreateFloatingIP on SaveFIPPreview failure: %v", base.callLog())
+		}
+	}
+	if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+		t.Fatalf("plan was not preserved after SaveFIPPreview failure: %v", err)
 	}
 }
