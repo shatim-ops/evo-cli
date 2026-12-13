@@ -264,12 +264,16 @@ func subnetUUIDShaped(name string) bool {
 	return len(shape) >= 31 && len(shape) <= 37 && len(strings.Trim(shape, "0-")) <= 1
 }
 
+func subnetRefNotBoth() error {
+	return usageErr("pass only one of subnet_id or name", "укажите только subnet_id или name")
+}
+
 // subnetDeleteArgs resolves the name before checking project ownership or
 // recording intent. Only the displayed UUID can authorize a write. A
 // missing name stays in the arguments so its answer is journaled as usual.
 func (s *Registry) subnetDeleteArgs(ctx context.Context, args map[string]any, confirmed bool) (map[string]any, error) {
 	if stringArg(args, "subnet_id") != "" {
-		return nil, usageErr("pass only one of subnet_id or name", "укажите только subnet_id или name")
+		return nil, subnetRefNotBoth()
 	}
 	name := stringArg(args, "name")
 	if subnetUUIDShaped(name) {

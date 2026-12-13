@@ -39,6 +39,9 @@ type completion struct {
 	// byName: the argument takes a name as well as an id (vm_get, D:
 	// ownerKind.byName), so names are offered too.
 	byName bool
+	// foldName: secondary names match case-insensitively (strings.EqualFold)
+	// when filtering ambiguous candidates (e.g. subnets and images).
+	foldName bool
 }
 
 // valueRefs complete an argument by its name, in every tool that has it,
@@ -50,12 +53,12 @@ var valueRefs = map[string]completion{
 	"availability_zone_id": {list: "list_zones", field: "id"},
 	"flavor":               {list: "list_flavors", field: "name"},
 	"image":                {list: "image_list", field: "name"},
-	"image_id":             {list: "image_list", field: "id"},
+	"image_id":             {list: "image_list", field: "id", foldName: true},
 	"bucket":               {list: "s3_buckets", field: "name"},
 	"path":                 {list: "secret_list", field: "path"},
 	"project_id":           {list: "org_projects", field: "id"},
 	"vm_id":                {list: "vm_list", field: "id", byName: true},
-	"subnet_id":            {list: "list_subnets", field: "id"},
+	"subnet_id":            {list: "list_subnets", field: "id", foldName: true},
 	"vpc_id":               {list: "vpc_list", field: "id"},
 	"disk_id":              {list: "disk_list", field: "id"},
 	"security_group_id":    {list: "list_security_groups", field: "id"},
@@ -205,7 +208,7 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 	}
 	primaryVals := make(map[string]bool, len(items))
 	var nameCounts map[string]int
-	foldName := completionNameFold(tool, arg)
+	foldName := completionNameFold(tool, arg, c)
 	nameKey := func(name string) string {
 		if foldName {
 			return strings.ToLower(name)
@@ -251,7 +254,9 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 		if c.field == "name" {
 			note = ""
 		}
-		add(v, note)
+		if !r.primaryCandidateRefused(tool, arg, v) {
+			add(v, note)
+		}
 		if c.byName && c.field != "name" {
 			name := it["name"]
 			// Omit secondary name candidates that collide with any item's
@@ -267,16 +272,27 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 	return out
 }
 
+// primaryCandidateRefused reports whether a primary Tab candidate would be
+// refused by CheckArgs for (tool, arg)'s schema format (or UUID format for
+// the root --project-id flag), so Tab never offers a malformed ID from a list.
+func (r *Registry) primaryCandidateRefused(tool, arg, v string) bool {
+	if tool == "" && arg == "project_id" {
+		return CheckUUIDArg(arg, v) != nil
+	}
+	return r.argRefused(tool, arg, v)
+}
+
 // completionNameFold reports whether (tool, arg) resolves secondary names
 // case-insensitively: Decl.RefArgs (refByName), Decl.Completes entries with
-// byName (such as subnet_delete and list_interfaces filters) and list_filters
-// filterRef (listed) use strings.EqualFold, whereas VM name lookups from
+// byName (such as list_interfaces filters), list_filters filterRef (listed),
+// and subnet/image lookups completed via CompleteAny (such as subnet_delete
+// and image_get) use strings.EqualFold, whereas VM name lookups from
 // valueRefs / kindVM (resolveVM / listedVM) use exact case-sensitive equality.
-func completionNameFold(tool, arg string) bool {
-	if takesName(tool, arg) {
+func completionNameFold(tool, arg string, c completion) bool {
+	if c.foldName || takesName(tool, arg) {
 		return true
 	}
-	if c, ok := decls[tool].Completes[arg]; ok && c.byName {
+	if decl, ok := decls[tool].Completes[arg]; ok && decl.byName {
 		return true
 	}
 	if spec, ok := listSpecs[tool]; ok {

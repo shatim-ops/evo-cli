@@ -331,3 +331,67 @@ func TestComplete_VMNameCaseSensitiveAmbiguity(t *testing.T) {
 		t.Fatalf("Complete(list_interfaces, vm, \"web\") = %+v, want empty for case-insensitive filter collision", filterGot)
 	}
 }
+
+// subnet_delete resolves subnet names case-insensitively (strings.EqualFold):
+// CompleteAny must exclude case-folded duplicate names ("Prod" and "prod")
+// while still offering all subnet UUIDs and unambiguous names ("Staging").
+func TestCompleteAny_SubnetDeleteCaseInsensitiveAmbiguity(t *testing.T) {
+	const (
+		prodUpperID = "00000000-0000-4000-8000-0000000000b1"
+		prodLowerID = "00000000-0000-4000-8000-0000000000b2"
+		stagingID   = "00000000-0000-4000-8000-0000000000b3"
+	)
+	cloud := &otherZoneCloud{
+		cancelCloud: cancelCloud{cancel: func() {}},
+		subnets: []*provision.Subnet{
+			{ID: prodUpperID, Name: "Prod", AvailabilityZoneID: "z"},
+			{ID: prodLowerID, Name: "prod", AvailabilityZoneID: "z"},
+			{ID: stagingID, Name: "Staging", AvailabilityZoneID: "z"},
+		},
+	}
+	r := completionRegistry(t, cloud, completionCfg)
+
+	got := r.CompleteAny(context.Background(), "subnet_delete", []string{"subnet_id", "name"}, "")
+	want := []Candidate{
+		{Value: prodUpperID, Note: "Prod"},
+		{Value: prodLowerID, Note: "prod"},
+		{Value: stagingID, Note: "Staging"},
+		{Value: "Staging", Note: stagingID},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("CompleteAny(subnet_delete) = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("CompleteAny(subnet_delete)[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	if ambig := r.CompleteAny(context.Background(), "subnet_delete", []string{"subnet_id", "name"}, "prod"); len(ambig) != 0 {
+		t.Errorf("CompleteAny(subnet_delete, prefix \"prod\") = %+v, want none (ambiguous names omitted)", ambig)
+	}
+}
+
+// Primary ID candidates from list tools must satisfy the argument's schema
+// format so Tab never offers a malformed ID that CheckArgs would reject.
+func TestComplete_MalformedPrimaryIDFiltered(t *testing.T) {
+	const validVMID = "00000000-0000-4000-8000-0000000000f1"
+	cloud := &vmCaseCloud{
+		cancelCloud: cancelCloud{cancel: func() {}},
+		vms: []*provision.VM{
+			{ID: validVMID, Name: "web", Status: "running"},
+			{ID: "malformed", Name: "broken", Status: "running"},
+		},
+	}
+	r := completionRegistry(t, cloud, completionCfg)
+
+	got := r.Complete(context.Background(), "tg_create", "vm_id", "")
+	if len(got) != 1 || got[0] != (Candidate{Value: validVMID, Note: "web"}) {
+		t.Fatalf("Complete(tg_create, vm_id) = %+v, want only valid UUID %s", got, validVMID)
+	}
+	tl, _ := r.Lookup("tg_create")
+	for _, cand := range got {
+		if err := CheckArgs(tl, map[string]any{"vm_id": cand.Value}); err != nil {
+			t.Errorf("tg_create.vm_id candidate %+v rejected by CheckArgs: %v", cand, err)
+		}
+	}
+}

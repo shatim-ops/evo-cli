@@ -387,3 +387,124 @@ func TestArgs_BlankIDRefusedWithoutHTTP(t *testing.T) {
 		}
 	}
 }
+
+// Mutually exclusive arguments (including a blank ID paired with an alternative
+// argument) and disagreeing alias pairs must be refused USAGE inside CheckArgs
+// before reference resolution, project-ownership probes (--allow-project), or
+// handler execution, with zero HTTP calls in both unrestricted and bound modes.
+func TestOneOf_ConflictingAndBlankIDRefusedWithoutHTTP(t *testing.T) {
+	const (
+		id1 = "00000000-0000-4000-8000-000000000001"
+		id2 = "00000000-0000-4000-8000-000000000002"
+	)
+	cases := []struct {
+		name    string
+		tool    string
+		args    map[string]any
+		wantErr string
+	}{
+		{
+			name:    "provision image + blank image_id + subnet name",
+			tool:    "provision",
+			args:    map[string]any{"name": "web", "image": "ubuntu", "image_id": " ", "subnet_id": "prod-subnet"},
+			wantErr: "not both",
+		},
+		{
+			name:    "vpc_route_create two next hops",
+			tool:    "vpc_route_create",
+			args:    map[string]any{"vpc_id": id1, "subnet": "10.1.0.0/24", "next_hop_vip_id": id1, "next_hop_magic_router_id": id2},
+			wantErr: "pass one next hop",
+		},
+		{
+			name:    "vpc_route_create blank next_hop_vm_id + next_hop_vip_id",
+			tool:    "vpc_route_create",
+			args:    map[string]any{"vpc_id": id1, "subnet": "10.1.0.0/24", "next_hop_vm_id": " ", "next_hop_vip_id": id2},
+			wantErr: "pass one next hop",
+		},
+		{
+			name:    "backup_create blank vm_id + disk_id",
+			tool:    "backup_create",
+			args:    map[string]any{"name": "bk", "vm_id": " ", "disk_id": id1},
+			wantErr: "not both",
+		},
+		{
+			name:    "backup_create valid vm_id + disk_id",
+			tool:    "backup_create",
+			args:    map[string]any{"name": "bk", "vm_id": id1, "disk_id": id2},
+			wantErr: "not both",
+		},
+		{
+			name:    "vm_start blank vm_id + name",
+			tool:    "vm_start",
+			args:    map[string]any{"vm_id": " ", "name": "web"},
+			wantErr: "not both",
+		},
+		{
+			name:    "vm_start valid vm_id + name",
+			tool:    "vm_start",
+			args:    map[string]any{"vm_id": id1, "name": "web"},
+			wantErr: "not both",
+		},
+		{
+			name:    "subnet_delete blank subnet_id + name",
+			tool:    "subnet_delete",
+			args:    map[string]any{"subnet_id": " ", "name": "prod"},
+			wantErr: "only one of subnet_id or name",
+		},
+		{
+			name:    "pg_get blank id + cluster_id keeps REL-10",
+			tool:    "pg_get",
+			args:    map[string]any{"id": " ", "cluster_id": id1},
+			wantErr: "empty value of id",
+		},
+		{
+			name:    "pg_get disagreeing aliases",
+			tool:    "pg_get",
+			args:    map[string]any{"id": id1, "cluster_id": id2},
+			wantErr: "disagree",
+		},
+		{
+			name:    "tg_create blank vm_id + targets keeps REL-11",
+			tool:    "tg_create",
+			args:    map[string]any{"name": "tg", "vm_id": " ", "targets": []any{map[string]any{"id": id1}}},
+			wantErr: "empty value of vm_id",
+		},
+		{
+			name:    "tg_create valid vm_id + targets",
+			tool:    "tg_create",
+			args:    map[string]any{"name": "tg", "vm_id": id1, "targets": []any{map[string]any{"id": id2}}},
+			wantErr: "not both",
+		},
+		{
+			name:    "dns_record_create value + values",
+			tool:    "dns_record_create",
+			args:    map[string]any{"zone_id": id1, "name": "www", "record_type": "a", "value": "192.0.2.1", "values": []any{"192.0.2.2"}},
+			wantErr: "not both",
+		},
+	}
+
+	for _, bound := range []bool{false, true} {
+		mode := "unrestricted"
+		if bound {
+			mode = "allow-project"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				f := &apiFake{}
+				r := apiFakeRegistry(t, f)
+				if bound {
+					r.SetProjectBound()
+				}
+				m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+				errMsg, _ := m["error"].(string)
+				if !isErr || m["reason"] != clierrors.CodeUsage || !strings.Contains(errMsg, tc.wantErr) {
+					t.Errorf("%s %s %v: isErr=%v reason=%v error=%q want USAGE containing %q (%s)",
+						mode, tc.tool, tc.args, isErr, m["reason"], errMsg, tc.wantErr, text)
+				}
+				if n := f.count(); n != 0 {
+					t.Errorf("%s %s %v: made %d HTTP calls, want 0", mode, tc.tool, tc.args, n)
+				}
+			})
+		}
+	}
+}

@@ -50,6 +50,12 @@ func CheckArgs(t Tool, args map[string]any) error {
 	return checkArgs(t.Name, t.InputSchema, args)
 }
 
+// CheckUUIDArg validates an explicitly given UUID argument (such as the CLI's
+// global --project-id flag) using the same schema rule CheckArgs enforces.
+func CheckUUIDArg(name, value string) error {
+	return ruleArg(name, uuidProp(""), value)
+}
+
 // legacyArgAliases maps tool -> legacy argument name -> canonical schema argument name.
 // Legacy names stay outside InputSchema.properties (keeping CLI flags collision-free)
 // and are admitted via patternProperties with the canonical scalar rules so both
@@ -124,29 +130,69 @@ func isAliasGroup(aliases [][]string, group []string) bool {
 	return false
 }
 
-// deferredBlankToOneOf reports whether k is a whitespace-only string in a
-// mutually exclusive group of tool's declaration where another string
-// argument in the same group is also given as a non-empty string, so the
-// handler's "not both" refusal wins.
-func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
-	s, ok := v.(string)
-	if !ok || s == "" || strings.TrimSpace(s) != "" {
-		return false
-	}
+// checkExclusiveStringArgs refuses calls that pass two or more non-empty
+// strings in a mutually exclusive argument group of tool before ruleArg,
+// ref resolution, and project-ownership probes (D132, R4-11).
+func checkExclusiveStringArgs(tool string, args map[string]any) error {
 	for _, group := range exclusiveGroups(tool) {
-		if !slices.Contains(group, k) {
-			continue
-		}
-		for _, other := range group {
-			if other == k {
-				continue
+		given := 0
+		for _, k := range group {
+			if s, ok := args[k].(string); ok && s != "" {
+				given++
 			}
-			if os, ok := args[other].(string); ok && os != "" {
-				return true
+		}
+		if given >= 2 {
+			return exclusiveConflictErr(tool, group)
+		}
+	}
+	return nil
+}
+
+// exclusiveConflictErr returns the tool's R4-11 USAGE refusal for a mutually
+// exclusive string argument group.
+func exclusiveConflictErr(tool string, group []string) error {
+	switch {
+	case slices.Equal(group, []string{"image", "image_id"}):
+		return imageRefNotBoth()
+	case slices.Equal(group, []string{"vm_id", "name"}):
+		return vmRefNotBoth()
+	case slices.Equal(group, []string{"subnet_id", "name"}):
+		return subnetRefNotBoth()
+	case slices.Equal(group, []string{"vm_id", "disk_id"}):
+		return backupSourceNotBoth()
+	case slices.Equal(group, []string{"id", "ip_address"}):
+		return fipRefNotBoth()
+	case tool == "vpc_route_create":
+		return routeNextHopNotBoth()
+	default:
+		return usageErr("pass only one of "+strings.Join(group, ", "),
+			"укажите только один из: "+strings.Join(group, ", "))
+	}
+}
+
+// checkPostRuleConflicts checks alias disagreements and mixed string/array
+// exclusive arguments after ruleArg so blank IDs still report "empty value of
+// <arg>" first (REL-10, REL-11), while conflicts still fail before ref
+// resolution and project-ownership probes (0 HTTP).
+func checkPostRuleConflicts(tool string, args map[string]any) error {
+	for _, pair := range decls[tool].ArgAliases {
+		if len(pair) == 2 {
+			if _, err := aliasArg(args, pair[0], pair[1]); err != nil {
+				return err
 			}
 		}
 	}
-	return false
+	switch tool {
+	case "tg_create":
+		if raw, _ := args["targets"].([]any); len(raw) > 0 && stringArg(args, "vm_id") != "" {
+			return tgTargetNotBoth()
+		}
+	case "dns_record_create":
+		if err := recordValueArgs(args); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // LegacyArgTarget returns the canonical schema argument name for a compatibility
@@ -210,11 +256,11 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 					"Передайте %s как JSON %s (см. inputSchema инструмента).", k, typ))
 		}
 	}
+	if err := checkExclusiveStringArgs(name, args); err != nil {
+		return err
+	}
 	for k, v := range args {
 		p, _ := propOf(k)
-		if _, hasMin := p["minLength"]; !hasMin && deferredBlankToOneOf(name, args, k, v) {
-			continue
-		}
 		if err := ruleArg(k, p, v); err != nil {
 			return err
 		}
@@ -240,6 +286,9 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 				args[k] = canon
 			}
 		}
+	}
+	if err := checkPostRuleConflicts(name, args); err != nil {
+		return err
 	}
 	var enabled string
 	for _, flag := range decls[name].ExclusiveFlags {

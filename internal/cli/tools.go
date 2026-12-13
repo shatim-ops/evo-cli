@@ -1347,3 +1347,15 @@ func applyScopeFlags(overrides map[string]any) {
 		overrides["Region"] = flagRegion
 	}
 }
+
+// checkGlobalProjectID validates an explicitly passed global --project-id flag
+// against the UUID schema rule before an engine is built or any HTTP call runs.
+func checkGlobalProjectID(h toolHints) error {
+	if flagProjectID == "" {
+		return nil
+	}
+	if err := tools.CheckUUIDArg("project_id", flagProjectID); err != nil {
+		return toolError(tools.ErrResult(err), h)
+	}
+	return nil
+}

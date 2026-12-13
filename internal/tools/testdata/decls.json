@@ -1441,7 +1441,7 @@
       "description"
     ],
     "no_completion": {
-      "next_hop_interface_id": "no tool lists this resource",
+      "next_hop_interface_id": "an interface of the selected next-hop VM (next_hop_vm_id), not any interface of the project",
       "next_hop_magic_router_id": "no tool lists this resource",
       "next_hop_vip_id": "no tool lists this resource"
     }
