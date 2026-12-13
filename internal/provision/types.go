@@ -872,6 +872,7 @@ type FloatingIP struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	IPAddress   string          `json:"ip_address"`
+	ProjectID   string          `json:"project_id,omitempty"`
 	State       string          `json:"state"`
 	Status      string          `json:"status,omitempty"`
 	Interface   json.RawMessage `json:"interface,omitempty"`

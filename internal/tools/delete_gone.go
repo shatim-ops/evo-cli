@@ -218,16 +218,6 @@ func (r *Registry) deleteUncertainAnswer(ctx context.Context, tool string, args 
 	read := i18n.T(readEN, readRU)
 	st := answerHTTPStatus(text)
 	switch {
-	case context.Cause(ctx) == errDeleteDeadline || errors.Is(ctx.Err(), context.DeadlineExceeded) || isDeleteLocalTimeout(msg):
-		m["reason"] = clierrors.CodeAPIUnreachable
-		if msg == "" || strings.Contains(msg, "request cancelled") || strings.Contains(msg, "запрос отменён") || strings.Contains(msg, "context canceled") {
-			m["error"] = i18n.T("delete request timed out locally before a response arrived", "истекло локальное время ожидания ответа на запрос удаления")
-		}
-		m["hint"] = i18n.Tf(
-			"Local timeout after the delete request was sent: it may have already removed the resource. Check its state with %s before retrying.",
-			"Истекло локальное время ожидания после отправки запроса удаления: ресурс уже мог быть удалён. Проверьте его состояние через %s перед повтором.",
-			read,
-		)
 	case st == http.StatusBadGateway || st == http.StatusServiceUnavailable || st == http.StatusGatewayTimeout || st == http.StatusRequestTimeout:
 		if stringArg(m, "resource_status") != "" {
 			return text
@@ -236,6 +226,18 @@ func (r *Registry) deleteUncertainAnswer(ctx context.Context, tool string, args 
 			"The delete request was sent and got HTTP %d; it may have already removed the resource. Check its state with %s before retrying.",
 			"Запрос удаления был отправлен и получил HTTP %d; ресурс уже мог быть удалён. Проверьте его состояние через %s перед повтором.",
 			st, read,
+		)
+	case st != 0:
+		return text
+	case context.Cause(ctx) == errDeleteDeadline || errors.Is(ctx.Err(), context.DeadlineExceeded) || answerLocalTimeout(text):
+		m["reason"] = clierrors.CodeAPIUnreachable
+		if msg == "" || strings.Contains(msg, "request cancelled") || strings.Contains(msg, "запрос отменён") || strings.Contains(msg, "context canceled") {
+			m["error"] = i18n.T("delete request timed out locally before a response arrived", "истекло локальное время ожидания ответа на запрос удаления")
+		}
+		m["hint"] = i18n.Tf(
+			"Local timeout after the delete request was sent: it may have already removed the resource. Check its state with %s before retrying.",
+			"Истекло локальное время ожидания после отправки запроса удаления: ресурс уже мог быть удалён. Проверьте его состояние через %s перед повтором.",
+			read,
 		)
 	case stringArg(m, "reason") == clierrors.CodeAPIUnreachable:
 		m["hint"] = i18n.Tf(
@@ -247,15 +249,6 @@ func (r *Registry) deleteUncertainAnswer(ctx context.Context, tool string, args 
 		return text
 	}
 	return toJSON(m)
-}
-
-func isDeleteLocalTimeout(msg string) bool {
-	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "client.timeout") ||
-		strings.Contains(lower, "deadline exceeded") ||
-		strings.Contains(lower, "i/o timeout") ||
-		strings.Contains(lower, "timed out") ||
-		strings.Contains(lower, "время ожидания")
 }
 
 func (r *Registry) deleteReadHint(ctx context.Context, tool string) (en, ru string) {

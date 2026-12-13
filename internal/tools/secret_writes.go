@@ -71,7 +71,7 @@ var (
 // list («Риск», conclusion 266).
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
-	"access_denied": true, "http_status": true, apiStatusField: true,
+	"access_denied": true, "http_status": true, apiStatusField: true, apiLocalTimeoutField: true,
 }
 
 // untrustedError reports an error answer whose text is a service's: its

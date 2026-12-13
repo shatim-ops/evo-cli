@@ -5118,6 +5118,8 @@ func errAnswer(err error, fields map[string]any) string {
 	// takes it out, so 409 and 422 answer alike (CMP-7).
 	if st >= 400 && st < 600 {
 		res[apiStatusField] = st
+	} else if st == 0 && isTypedLocalTimeout(err) {
+		res[apiLocalTimeoutField] = true
 	}
 	if _, ok := res["hint"]; !ok {
 		if h := uncodedHint(err, reason); h != "" {

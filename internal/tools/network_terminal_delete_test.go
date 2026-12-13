@@ -932,7 +932,15 @@ func TestDeleteStandaloneVpcRouteReceiptRetirement(t *testing.T) {
 				case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
 					deletes++
 					if deletes == 2 {
-						sawCleanDirBeforeSecondDelete = len(deleteReceiptEntries(t, root)) == 0
+						entries := deleteReceiptEntries(t, root)
+						if len(entries) == 1 {
+							if raw, err := os.ReadFile(filepath.Join(deleteReceiptDir(root), entries[0])); err == nil {
+								var inFlight madeCall
+								if json.Unmarshal(raw, &inFlight) == nil {
+									sawCleanDirBeforeSecondDelete = inFlight.DeleteOperation == "" && inFlight.DeleteSender != "" && inFlight.DeleteStartedAt != 0
+								}
+							}
+						}
 					}
 					op := resOther
 					if deletes > 1 {

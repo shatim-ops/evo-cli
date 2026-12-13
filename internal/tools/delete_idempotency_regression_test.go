@@ -9,12 +9,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -745,4 +749,711 @@ func TestDeleteUncertainOutcome_502_503_504_EOF_AndLocalTimeout(t *testing.T) {
 			t.Fatalf("drop->404 hint changed unexpectedly: %q", hint)
 		}
 	})
+}
+
+func TestReleaseFloatingIPByIP_UUIDMismatchStopsRepeatAndPreservesReceipt(t *testing.T) {
+	const (
+		fipA  = "22222222-2222-4222-8222-222222222221"
+		fipB  = "22222222-2222-4222-8222-222222222222"
+		fipIP = "203.0.113.77"
+	)
+
+	t.Run("reassigned_uuid_stops_repeat_and_allows_explicit_id", func(t *testing.T) {
+		var mu sync.Mutex
+		currentID := fipA
+		deletesA, deletesB := 0, 0
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			cur := currentID
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"items": []any{map[string]any{
+						"id":         cur,
+						"ip_address": fipIP,
+						"state":      "free",
+						"project_id": dbaasProject,
+					}},
+					"total": 1,
+				}), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+				return jsonResponse(http.StatusOK, map[string]any{
+					"id":         fipB,
+					"ip_address": fipIP,
+					"state":      "free",
+					"project_id": dbaasProject,
+				}), nil
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+				mu.Lock()
+				deletesA++
+				currentID = fipB
+				mu.Unlock()
+				return jsonResponse(http.StatusServiceUnavailable, `{"message":"gateway unavailable"}`), nil
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+				mu.Lock()
+				deletesB++
+				mu.Unlock()
+				return jsonResponse(http.StatusNoContent, ""), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":"floating_ip_not_found","message":"floating ip not found"}`), nil
+			}
+		})
+
+		dir := t.TempDir()
+		r := newDeleteRegressionRegistry(t, rt, dir)
+
+		// 1. Confirmed call by ip_address targets UUID A and gets 503.
+		first, firstText, firstErr := callNamed(t, r, "release_floating_ip", map[string]any{
+			"ip_address": fipIP,
+			"confirmed":  true,
+		})
+		if !firstErr || first["reason"] != clerrors.CodeAPIError || deletesA != 1 || deletesB != 0 {
+			t.Fatalf("first call: err=%v delA=%d delB=%d text=%s", firstErr, deletesA, deletesB, firstText)
+		}
+		pending := intent.Pending(intent.Dir(dir))
+		if len(pending) != 1 || pending[0].Target != "id="+fipA || pending[0].Name != fipIP || !pending[0].Sent {
+			t.Fatalf("expected 1 sent receipt for A, got %+v", pending)
+		}
+
+		// 2. Confirmed repeat by ip_address now sees UUID B -> must refuse with 0 DELETE for B and preserve receipt A.
+		repeat, repeatText, repeatErr := callNamed(t, r, "release_floating_ip", map[string]any{
+			"ip_address": fipIP,
+			"confirmed":  true,
+		})
+		if !repeatErr || repeat["reason"] != clerrors.CodeUsage || repeat["status"] != "refused" || deletesB != 0 {
+			t.Fatalf("repeat by ip_address must stop on UUID mismatch with 0 DELETE for B: err=%v delB=%d text=%s", repeatErr, deletesB, repeatText)
+		}
+		if repeat["id"] != fipB || repeat["previous_id"] != fipA {
+			t.Fatalf("mismatch refusal must name both current and previous IDs: %s", repeatText)
+		}
+		if got := intent.Pending(intent.Dir(dir)); len(got) != 1 || got[0].Target != "id="+fipA {
+			t.Fatalf("receipt for A must be preserved, got %+v", got)
+		}
+
+		// 3. Explicit confirmed call by UUID B works independently without disturbing receipt A.
+		explicit, explicitText, explicitErr := callNamed(t, r, "release_floating_ip", map[string]any{
+			"id":        fipB,
+			"confirmed": true,
+		})
+		if explicitErr || explicit["status"] != "ok" || deletesB != 1 {
+			t.Fatalf("explicit release by UUID B failed: err=%v delB=%d text=%s", explicitErr, deletesB, explicitText)
+		}
+		if got := intent.Pending(intent.Dir(dir)); len(got) != 1 || got[0].Target != "id="+fipA {
+			t.Fatalf("explicit release of B must still preserve receipt A, got %+v", got)
+		}
+	})
+
+	t.Run("conflicting_project_id_in_list_row_refused", func(t *testing.T) {
+		deletes := 0
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+				return jsonResponse(http.StatusOK, map[string]any{
+					"items": []any{map[string]any{
+						"id":         fipB,
+						"ip_address": fipIP,
+						"state":      "free",
+						"project_id": "99999999-9999-4999-8999-999999999999",
+					}},
+					"total": 1,
+				}), nil
+			}
+			if r.Method == http.MethodDelete {
+				deletes++
+				return jsonResponse(http.StatusNoContent, ""), nil
+			}
+			return jsonResponse(http.StatusNotFound, `{}`), nil
+		})
+		r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+		m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{
+			"ip_address": fipIP,
+			"confirmed":  true,
+		})
+		if !isErr || m["reason"] != clerrors.CodeAPIError || deletes != 0 {
+			t.Fatalf("conflicting project_id must refuse with API_ERROR and 0 DELETE: err=%v deletes=%d text=%s", isErr, deletes, text)
+		}
+	})
+}
+
+func TestDeleteRepeat_GET403PreservesReceiptAndFinalCallSettles(t *testing.T) {
+	const (
+		resID = "33333333-3333-4333-8333-333333333333"
+		fipIP = "203.0.113.88"
+	)
+
+	cases := []struct {
+		name    string
+		tool    string
+		args    map[string]any
+		getPath string
+		delPath string
+		liveRT  func() *http.Response
+		goneRT  func() *http.Response
+	}{
+		{
+			name:    "fip_by_ip",
+			tool:    "release_floating_ip",
+			args:    map[string]any{"ip_address": fipIP, "confirmed": true},
+			getPath: "/api/v1/floating-ips",
+			delPath: "/api/v1/floating-ips/" + resID,
+			liveRT: func() *http.Response {
+				return jsonResponse(http.StatusOK, map[string]any{
+					"items": []any{map[string]any{"id": resID, "ip_address": fipIP, "state": "free", "project_id": dbaasProject}},
+					"total": 1,
+				})
+			},
+			goneRT: func() *http.Response {
+				return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0})
+			},
+		},
+		{
+			name:    "fip_by_uuid",
+			tool:    "release_floating_ip",
+			args:    map[string]any{"id": resID, "confirmed": true},
+			getPath: "/api/v1/floating-ips/" + resID,
+			delPath: "/api/v1/floating-ips/" + resID,
+			liveRT: func() *http.Response {
+				return jsonResponse(http.StatusOK, map[string]any{"id": resID, "ip_address": fipIP, "state": "free", "project_id": dbaasProject})
+			},
+			goneRT: func() *http.Response {
+				return jsonResponse(http.StatusNotFound, `{"code":"floating_ip_not_found","message":"floating ip not found"}`)
+			},
+		},
+		{
+			name:    "disk_by_uuid",
+			tool:    "disk_delete",
+			args:    map[string]any{"disk_id": resID, "confirmed": true},
+			getPath: "/api/v1/disks/" + resID,
+			delPath: "/api/v1/disks/" + resID,
+			liveRT: func() *http.Response {
+				return jsonResponse(http.StatusOK, map[string]any{"id": resID, "name": "data", "state": "available", "vms": []any{}})
+			},
+			goneRT: func() *http.Response {
+				return jsonResponse(http.StatusNotFound, `{"code":"disk_not_found","message":"disk not found"}`)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			phase := "live"
+			deletes := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				cur := phase
+				mu.Unlock()
+				if r.Method == http.MethodGet && r.URL.Path == tc.getPath {
+					switch cur {
+					case "live":
+						return tc.liveRT(), nil
+					case "forbidden":
+						return jsonResponse(http.StatusForbidden, `{"message":"forbidden"}`), nil
+					default:
+						return tc.goneRT(), nil
+					}
+				}
+				if r.Method == http.MethodDelete && r.URL.Path == tc.delPath {
+					mu.Lock()
+					deletes++
+					phase = "forbidden"
+					mu.Unlock()
+					return jsonResponse(http.StatusServiceUnavailable, `{"message":"gateway unavailable"}`), nil
+				}
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			})
+
+			dir := t.TempDir()
+			r := newDeleteRegressionRegistry(t, rt, dir)
+
+			// 1. Confirmed DELETE returns 503 -> 1 sent receipt.
+			first, firstText, firstErr := callNamed(t, r, tc.tool, tc.args)
+			if !firstErr || first["reason"] != clerrors.CodeAPIError || deletes != 1 {
+				t.Fatalf("step 1 (503): err=%v deletes=%d text=%s", firstErr, deletes, firstText)
+			}
+			if got := intent.Pending(intent.Dir(dir)); len(got) != 1 {
+				t.Fatalf("step 1 pending = %d, want 1", len(got))
+			}
+
+			// 2. Confirmed repeat hits GET 403 -> AUTH_FAILED, receipt stays 1 -> 1, 0 extra DELETEs.
+			second, secondText, secondErr := callNamed(t, r, tc.tool, tc.args)
+			if !secondErr || second["reason"] != clerrors.CodeAuthFailed || deletes != 1 {
+				t.Fatalf("step 2 (403): err=%v deletes=%d text=%s", secondErr, deletes, secondText)
+			}
+			if got := intent.Pending(intent.Dir(dir)); len(got) != 1 {
+				t.Fatalf("step 2 (403) destroyed prior delete receipt: got %d, want 1", len(got))
+			}
+
+			// 3. Confirmed repeat observes absence -> settles receipt with previous_delete, 0 extra DELETEs.
+			mu.Lock()
+			phase = "gone"
+			mu.Unlock()
+			third, thirdText, thirdErr := callNamed(t, r, tc.tool, tc.args)
+			if thirdErr || third["status"] != "already_deleted" || deletes != 1 {
+				t.Fatalf("step 3 (gone): err=%v deletes=%d text=%s", thirdErr, deletes, thirdText)
+			}
+			prev, _ := third["previous_delete"].(map[string]any)
+			if prev == nil || prev["sent"] != true || prev["settled"] != true {
+				t.Fatalf("step 3 missing settled previous_delete: %s", thirdText)
+			}
+			if got := intent.Pending(intent.Dir(dir)); len(got) != 0 {
+				t.Fatalf("step 3 left receipts open: %+v", got)
+			}
+		})
+	}
+}
+
+func TestVpcRouteDelete_ConcurrentStandaloneCallsSendSingleDelete(t *testing.T) {
+	const (
+		vpcID   = "44444444-4444-4444-8444-444444444441"
+		routeID = "44444444-4444-4444-8444-444444444442"
+		op1     = "44444444-4444-4444-8444-444444444443"
+		op2     = "44444444-4444-4444-8444-444444444444"
+	)
+
+	for _, callers := range []int{2, 10} {
+		t.Run(fmt.Sprintf("concurrent_%d", callers), func(t *testing.T) {
+			var (
+				deletes     atomic.Int32
+				firstDelHit = make(chan struct{})
+				releaseDel  = make(chan struct{})
+				delOnce     sync.Once
+			)
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID:
+					return jsonResponse(http.StatusOK, map[string]any{"id": vpcID, "name": "v1", "projectId": dbaasProject}), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static":
+					return jsonResponse(http.StatusOK, map[string]any{
+						"routes": []any{map[string]any{"id": routeID, "subnet": "192.0.2.0/24", "status": "ROUTE_STATUS_CREATED", "vpcId": vpcID}},
+						"total":  1,
+					}), nil
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static/"+routeID:
+					n := deletes.Add(1)
+					if n == 1 {
+						delOnce.Do(func() { close(firstDelHit) })
+						<-releaseDel
+					}
+					return jsonResponse(http.StatusOK, map[string]any{"id": op1, "done": false, "resourceId": routeID}), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/operations/"+op1:
+					return jsonResponse(http.StatusOK, map[string]any{"id": op1, "done": false, "resourceId": routeID}), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+				}
+			})
+
+			dir := t.TempDir()
+			r := newDeleteRegressionRegistry(t, rt, dir)
+			tl, ok := r.Lookup("vpc_route_delete")
+			if !ok {
+				t.Fatal("missing vpc_route_delete")
+			}
+
+			type callRes struct {
+				text  string
+				isErr bool
+				data  map[string]any
+			}
+			results := make([]callRes, callers)
+			start := make(chan struct{})
+			othersDone := make(chan int, callers)
+			var wg sync.WaitGroup
+			for i := 0; i < callers; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					text, isErr := tl.Handler(context.Background(), map[string]any{
+						"vpc_id":    vpcID,
+						"route_id":  routeID,
+						"confirmed": true,
+					})
+					var m map[string]any
+					_ = json.Unmarshal([]byte(text), &m)
+					results[idx] = callRes{text: text, isErr: isErr, data: m}
+					othersDone <- idx
+				}(i)
+			}
+
+			close(start)
+			// Wait for the single winning DELETE to hit the network barrier.
+			<-firstDelHit
+			// Wait for all remaining n-1 callers to finish while the winning DELETE is still blocked.
+			for i := 0; i < callers-1; i++ {
+				select {
+				case <-othersDone:
+				case <-time.After(10 * time.Second):
+					close(releaseDel)
+					t.Fatalf("timed out waiting for non-winning concurrent caller %d/%d", i+1, callers-1)
+				}
+			}
+			close(releaseDel)
+			wg.Wait()
+
+			if got := deletes.Load(); got != 1 {
+				t.Fatalf("expected strictly 1 DELETE for %d concurrent callers, got %d", callers, got)
+			}
+			winners, inProgressOrStopped := 0, 0
+			for i, res := range results {
+				if !res.isErr && res.data["status"] == "deleting" && res.data["operation_id"] == op1 && res.data["next_tool"] == "vpc_operation" {
+					winners++
+				} else if (!res.isErr && res.data["status"] == "deleting" && res.data["already_deleting"] == true) ||
+					(res.isErr && res.data["reason"] == clerrors.CodeConfirmationRequired) {
+					inProgressOrStopped++
+				} else {
+					t.Errorf("caller %d unexpected result: isErr=%v text=%s", i, res.isErr, res.text)
+				}
+			}
+			if winners != 1 || inProgressOrStopped != callers-1 {
+				t.Fatalf("winners=%d inProgressOrStopped=%d, want 1 and %d", winners, inProgressOrStopped, callers-1)
+			}
+			entries, err := os.ReadDir(deleteReceiptDir(dir))
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("expected 1 standalone receipt, got %v (%v)", entries, err)
+			}
+			raw, err := os.ReadFile(filepath.Join(deleteReceiptDir(dir), entries[0].Name()))
+			if err != nil {
+				t.Fatalf("read receipt: %v", err)
+			}
+			var saved madeCall
+			if err := json.Unmarshal(raw, &saved); err != nil || saved.DeleteOperation != op1 {
+				t.Fatalf("saved receipt = %s (%v), want operation %s", raw, err, op1)
+			}
+		})
+	}
+
+	t.Run("late_response_does_not_overwrite_newer_receipt", func(t *testing.T) {
+		firstDelHit := make(chan struct{})
+		releaseDel := make(chan struct{})
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID:
+				return jsonResponse(http.StatusOK, map[string]any{"id": vpcID, "name": "v1", "projectId": dbaasProject}), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static":
+				return jsonResponse(http.StatusOK, map[string]any{
+					"routes": []any{map[string]any{"id": routeID, "subnet": "192.0.2.0/24", "status": "ROUTE_STATUS_CREATED", "vpcId": vpcID}},
+					"total":  1,
+				}), nil
+			case r.Method == http.MethodDelete && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static/"+routeID:
+				close(firstDelHit)
+				<-releaseDel
+				return jsonResponse(http.StatusOK, map[string]any{"id": op1, "done": false, "resourceId": routeID}), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+			}
+		})
+
+		dir := t.TempDir()
+		r := newDeleteRegressionRegistry(t, rt, dir)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatalf("newEngine: %v", err)
+		}
+		tl, _ := r.Lookup("vpc_route_delete")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = tl.Handler(context.Background(), map[string]any{
+				"vpc_id":    vpcID,
+				"route_id":  routeID,
+				"confirmed": true,
+			})
+		}()
+
+		<-firstDelHit
+		entries, err := os.ReadDir(deleteReceiptDir(dir))
+		if err != nil || len(entries) != 1 {
+			close(releaseDel)
+			t.Fatalf("expected pre-send standalone receipt on disk before DELETE completes, got %v (%v)", entries, err)
+		}
+		receiptFile := filepath.Join(deleteReceiptDir(dir), entries[0].Name())
+		raw, err := os.ReadFile(receiptFile)
+		if err != nil {
+			close(releaseDel)
+			t.Fatalf("read pre-send receipt: %v", err)
+		}
+		var newer madeCall
+		if err := json.Unmarshal(raw, &newer); err != nil {
+			close(releaseDel)
+			t.Fatalf("unmarshal pre-send receipt: %v", err)
+		}
+		newer.DeleteOperation = op2
+		newer.DeleteSender = ""
+		newer.DeleteStartedAt++
+		newer.DeleteMAC = newer.deleteMAC(eng)
+		newerBytes, err := json.Marshal(newer)
+		if err != nil {
+			close(releaseDel)
+			t.Fatalf("marshal newer receipt: %v", err)
+		}
+		if err := os.WriteFile(receiptFile, newerBytes, 0o600); err != nil {
+			close(releaseDel)
+			t.Fatalf("write newer receipt: %v", err)
+		}
+
+		close(releaseDel)
+		<-done
+
+		after, err := os.ReadFile(receiptFile)
+		if err != nil {
+			t.Fatalf("read receipt after late response: %v", err)
+		}
+		if !bytes.Equal(after, newerBytes) {
+			t.Fatalf("late DELETE response overwrote newer receipt: got %s, want %s", after, newerBytes)
+		}
+	})
+}
+
+func TestDeleteRepeat_Service410GoneVsAmbiguous410(t *testing.T) {
+	const (
+		resID = "55555555-5555-4555-8555-555555555555"
+		fipIP = "203.0.113.99"
+	)
+
+	cases := []struct {
+		name           string
+		tool           string
+		args           map[string]any
+		getPath        string
+		delPath        string
+		liveRT         func() *http.Response
+		service410Body string
+	}{
+		{
+			name:    "disk_delete",
+			tool:    "disk_delete",
+			args:    map[string]any{"disk_id": resID, "confirmed": true},
+			getPath: "/api/v1/disks/" + resID,
+			delPath: "/api/v1/disks/" + resID,
+			liveRT: func() *http.Response {
+				return jsonResponse(http.StatusOK, map[string]any{"id": resID, "name": "d1", "state": "available", "vms": []any{}})
+			},
+			service410Body: `{"code":"disk_gone","message":"disk gone"}`,
+		},
+		{
+			name:    "release_floating_ip",
+			tool:    "release_floating_ip",
+			args:    map[string]any{"id": resID, "confirmed": true},
+			getPath: "/api/v1/floating-ips/" + resID,
+			delPath: "/api/v1/floating-ips/" + resID,
+			liveRT: func() *http.Response {
+				return jsonResponse(http.StatusOK, map[string]any{"id": resID, "ip_address": fipIP, "state": "free", "project_id": dbaasProject})
+			},
+			service410Body: `{"code":"floating_ip_gone","message":"floating ip gone"}`,
+		},
+	}
+
+	ambiguous410s := []struct {
+		name string
+		body string
+	}{
+		{"gateway_html", "<html>410 Gone</html>"},
+		{"empty_body", ""},
+		{"bare_gone", `{"message":"gone"}`},
+		{"route_not_found", `{"code":"route_not_found","message":"route not found"}`},
+		{"parent_missing", `{"code":"project_not_found","message":"project not found"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			mode := "live"
+			ambigBody := ""
+			deletes := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				curMode := mode
+				curBody := ambigBody
+				mu.Unlock()
+				if r.Method == http.MethodGet && r.URL.Path == tc.getPath {
+					switch curMode {
+					case "live":
+						return tc.liveRT(), nil
+					case "ambiguous_410":
+						return jsonResponse(http.StatusGone, curBody), nil
+					case "service_410":
+						return jsonResponse(http.StatusGone, tc.service410Body), nil
+					}
+				}
+				if r.Method == http.MethodDelete && r.URL.Path == tc.delPath {
+					mu.Lock()
+					deletes++
+					mode = "ambiguous_410"
+					mu.Unlock()
+					return jsonResponse(http.StatusServiceUnavailable, `{"message":"gateway unavailable"}`), nil
+				}
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			})
+
+			dir := t.TempDir()
+			r := newDeleteRegressionRegistry(t, rt, dir)
+
+			// 1. Confirmed DELETE returns 503 -> 1 receipt.
+			first, firstText, firstErr := callNamed(t, r, tc.tool, tc.args)
+			if !firstErr || first["reason"] != clerrors.CodeAPIError || deletes != 1 {
+				t.Fatalf("step 1 (503): err=%v deletes=%d text=%s", firstErr, deletes, firstText)
+			}
+			if got := intent.Pending(intent.Dir(dir)); len(got) != 1 {
+				t.Fatalf("step 1 pending = %d, want 1", len(got))
+			}
+
+			// 2. Ambiguous 410s must return API_ERROR, send 0 DELETEs, and preserve the receipt.
+			for _, amb := range ambiguous410s {
+				mu.Lock()
+				mode = "ambiguous_410"
+				ambigBody = amb.body
+				mu.Unlock()
+				m, text, isErr := callNamed(t, r, tc.tool, tc.args)
+				if !isErr || m["reason"] != clerrors.CodeAPIError || deletes != 1 {
+					t.Fatalf("ambiguous 410 (%s): want API_ERROR and deletes=1, got err=%v deletes=%d text=%s", amb.name, isErr, deletes, text)
+				}
+				if got := intent.Pending(intent.Dir(dir)); len(got) != 1 {
+					t.Fatalf("ambiguous 410 (%s) must preserve receipt, got %d", amb.name, len(got))
+				}
+			}
+
+			// 3. Service-confirmed 410 settles the receipt cleanly with previous_delete and 0 new DELETEs.
+			mu.Lock()
+			mode = "service_410"
+			mu.Unlock()
+			final, finalText, finalErr := callNamed(t, r, tc.tool, tc.args)
+			if finalErr || final["status"] != "already_deleted" || final["existed"] != false || deletes != 1 {
+				t.Fatalf("service 410: err=%v deletes=%d text=%s", finalErr, deletes, finalText)
+			}
+			prev, _ := final["previous_delete"].(map[string]any)
+			if prev == nil || prev["sent"] != true || prev["settled"] != true {
+				t.Fatalf("service 410 missing previous_delete.sent=true: %s", finalText)
+			}
+			if got := intent.Pending(intent.Dir(dir)); len(got) != 0 {
+				t.Fatalf("service 410 left receipt open: %+v", got)
+			}
+		})
+	}
+
+	t.Run("list_410_stays_api_error_and_preserves_receipt", func(t *testing.T) {
+		var mu sync.Mutex
+		phase := "live"
+		deletes := 0
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			cur := phase
+			mu.Unlock()
+			if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+				if cur == "live" {
+					return jsonResponse(http.StatusOK, map[string]any{
+						"items": []any{map[string]any{"id": resID, "ip_address": fipIP, "state": "free", "project_id": dbaasProject}},
+						"total": 1,
+					}), nil
+				}
+				return jsonResponse(http.StatusGone, `{"code":"floating_ip_gone","message":"floating ip gone"}`), nil
+			}
+			if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+resID {
+				mu.Lock()
+				deletes++
+				phase = "list_410"
+				mu.Unlock()
+				return jsonResponse(http.StatusServiceUnavailable, `{"message":"gateway unavailable"}`), nil
+			}
+			return jsonResponse(http.StatusNotFound, `{}`), nil
+		})
+		dir := t.TempDir()
+		r := newDeleteRegressionRegistry(t, rt, dir)
+		_, _, firstErr := callNamed(t, r, "release_floating_ip", map[string]any{"ip_address": fipIP, "confirmed": true})
+		if !firstErr || deletes != 1 {
+			t.Fatalf("first call failed unexpectedly: err=%v deletes=%d", firstErr, deletes)
+		}
+		m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"ip_address": fipIP, "confirmed": true})
+		if !isErr || m["reason"] != clerrors.CodeAPIError || deletes != 1 {
+			t.Fatalf("list 410 must stay API_ERROR: err=%v deletes=%d text=%s", isErr, deletes, text)
+		}
+		if got := intent.Pending(intent.Dir(dir)); len(got) != 1 {
+			t.Fatalf("list 410 must preserve receipt, got %d", len(got))
+		}
+	})
+}
+
+type fakeTimeoutNetErr struct{}
+
+func (fakeTimeoutNetErr) Error() string   { return "i/o timeout" }
+func (fakeTimeoutNetErr) Timeout() bool   { return true }
+func (fakeTimeoutNetErr) Temporary() bool { return true }
+
+func TestDeleteUncertain_HTTP5xxWithTimeoutBodyNotClassifiedAsLocalTimeout(t *testing.T) {
+	const diskID = "66666666-6666-4666-8666-666666666666"
+
+	bodies := []struct {
+		name string
+		body string
+	}{
+		{"timed_out", `{"message":"upstream request timed out"}`},
+		{"deadline_exceeded", `{"message":"upstream deadline exceeded"}`},
+		{"client_timeout_text", `{"message":"Client.Timeout exceeded while waiting"}`},
+		{"ru_timeout", `{"message":"превышено время ожидания ответа от шлюза"}`},
+		{"ru_expired", `{"message":"истекло время ожидания"}`},
+	}
+
+	for _, status := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		for _, b := range bodies {
+			t.Run(fmt.Sprintf("http_%d/%s", status, b.name), func(t *testing.T) {
+				rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/v1/disks/"+diskID {
+						if r.Method == http.MethodGet {
+							return jsonResponse(http.StatusOK, map[string]any{"id": diskID, "name": "d1", "state": "available", "vms": []any{}}), nil
+						}
+						if r.Method == http.MethodDelete {
+							return jsonResponse(status, b.body), nil
+						}
+					}
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				})
+				r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+				m, text, isErr := callNamed(t, r, "disk_delete", map[string]any{"disk_id": diskID, "confirmed": true})
+				if !isErr || m["reason"] != clerrors.CodeAPIError {
+					t.Fatalf("HTTP %d (%s): want API_ERROR, got err=%v text=%s", status, b.name, isErr, text)
+				}
+				if strings.Contains(text, apiLocalTimeoutField) {
+					t.Fatalf("internal marker leaked into answer: %s", text)
+				}
+				hint, _ := m["hint"].(string)
+				wantHTTP := fmt.Sprintf("HTTP %d", status)
+				if !strings.Contains(hint, wantHTTP) || strings.Contains(hint, "Local timeout") || strings.Contains(hint, "локальное время ожидания") {
+					t.Fatalf("HTTP %d (%s) hint must report %s, not local timeout: %q", status, b.name, wantHTTP, hint)
+				}
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"context_deadline_exceeded", context.DeadlineExceeded},
+		{"net_error_timeout", fakeTimeoutNetErr{}},
+	} {
+		t.Run("real_local_timeout/"+tc.name, func(t *testing.T) {
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/v1/disks/"+diskID {
+					if r.Method == http.MethodGet {
+						return jsonResponse(http.StatusOK, map[string]any{"id": diskID, "name": "d1", "state": "available", "vms": []any{}}), nil
+					}
+					if r.Method == http.MethodDelete {
+						return nil, tc.err
+					}
+				}
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			})
+			r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+			m, text, isErr := callNamed(t, r, "disk_delete", map[string]any{"disk_id": diskID, "confirmed": true})
+			if !isErr || m["reason"] != clerrors.CodeAPIUnreachable {
+				t.Fatalf("real local timeout (%s): want API_UNREACHABLE, got err=%v text=%s", tc.name, isErr, text)
+			}
+			if strings.Contains(text, apiLocalTimeoutField) {
+				t.Fatalf("internal marker leaked into answer: %s", text)
+			}
+			if hint, _ := m["hint"].(string); !strings.Contains(hint, "Local timeout") {
+				t.Fatalf("real local timeout (%s) hint must say Local timeout: %q", tc.name, hint)
+			}
+		})
+	}
 }

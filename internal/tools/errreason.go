@@ -185,6 +185,19 @@ func apiStatus(err error) int {
 	return 0
 }
 
+// isTypedLocalTimeout reports whether err represents a local transport or
+// deadline timeout with no HTTP response from the server.
+func isTypedLocalTimeout(err error) bool {
+	if err == nil || apiStatus(err) != 0 {
+		return false
+	}
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return stderrors.As(err, &netErr) && netErr.Timeout()
+}
+
 // unreachable reports an error without an answer from the API: the
 // connection, DNS, TLS or a deadline. A URL that does not parse is the
 // caller's, not the network's.

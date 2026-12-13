@@ -197,6 +197,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if networkCreate(name) {
 			return answer // Earlier sends are closed only by observed evidence or a redeemed decision.
 		}
+		if !answerSettlesEarlier(name, answer, out) {
+			return answer
+		}
 		settled, _ := intent.SettleRecords(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
 		return enrichSettledDelete(name, answer, settled)
 	}, nil
@@ -234,6 +237,85 @@ func recordResolvedTarget(ctx context.Context, arg, id string) {
 			own.open.Target = target
 		}
 	}
+}
+
+// answerSettlesEarlier reports whether this call's answer confirms enough about
+// the resource to retire earlier pending receipts of the same call. A failed
+// pre-check read (such as 403/401/429) or a refusal closes only the current
+// call's own intent; an earlier sent delete receipt stays open until a later
+// call observes the resource's actual state.
+func answerSettlesEarlier(tool, answer string, out history.Outcome) bool {
+	if out.CleanupPending {
+		return false
+	}
+	reason := answerReason(answer)
+	if _, isDelete := deleteOf(tool); isDelete {
+		if reason != "" {
+			return false
+		}
+		switch answerStatus(answer) {
+		case "confirmation_required", "refused", "error", "partial":
+			return false
+		}
+		return true
+	}
+	return !refusedTheCall[reason]
+}
+
+// priorDeleteTargetMismatch reports whether an unresolved sent delete receipt
+// for the same tool, key, project, and mutable selector targeted a different
+// resolved resource ID than resolvedID.
+func (r *Registry) priorDeleteTargetMismatch(ctx context.Context, eng *engine.Engine, tool, projectID, selector, targetArg, resolvedID string) (string, bool) {
+	if tool == "" || selector == "" || targetArg == "" || resolvedID == "" {
+		return "", false
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return "", false
+	}
+	sameProject := r.sameRecordProject(projectID)
+	records := intent.PendingFor(intent.Dir(root), sameProject)
+	if len(records) == 0 {
+		return "", false
+	}
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	cur := pinnedMaker(ctx, eng)
+	fp := makerFingerprint(eng)
+	wantProject := projectscope.Canonical(projectID)
+	var (
+		matched   intent.Intent
+		matchedID string
+		found     bool
+	)
+	for _, in := range records {
+		if own != nil && own.hasOpen && in.ID == own.open.ID {
+			continue
+		}
+		if in.Tool != tool || in.Name != selector {
+			continue
+		}
+		if !(in.Sent || !in.Counts) {
+			continue
+		}
+		if sameProject == nil && projectscope.Canonical(in.ProjectID) != wantProject {
+			continue
+		}
+		if sameProject != nil {
+			if !in.SameMaker(cur, fp) {
+				continue
+			}
+		} else if in.DifferentMaker(cur, fp) {
+			continue
+		}
+		arg, priorID, ok := strings.Cut(in.Target, "=")
+		if !ok || arg != targetArg || priorID == "" || priorID == resolvedID {
+			continue
+		}
+		if !found || in.StartedAt.After(matched.StartedAt) {
+			matched, matchedID, found = in, priorID, true
+		}
+	}
+	return matchedID, found
 }
 
 // settleConfirmedDelete settles earlier open delete intents when a CLI caller
@@ -1279,6 +1361,18 @@ const apiStatusField = "_api_status"
 
 const apiRefusedField = "_api_refused"
 
+const apiLocalTimeoutField = "_api_local_timeout"
+
+func answerLocalTimeout(answer string) bool {
+	if !strings.Contains(answer, `"`+apiLocalTimeoutField+`"`) {
+		return false
+	}
+	var a struct {
+		LocalTimeout bool `json:"_api_local_timeout"`
+	}
+	return json.Unmarshal([]byte(answer), &a) == nil && a.LocalTimeout
+}
+
 func answerOutcomeUnknown(answer string) bool {
 	if strings.Contains(answer, `"`+apiRefusedField+`"`) {
 		var result struct {
@@ -1308,7 +1402,9 @@ func answerHTTPStatus(answer string) int {
 // record's, not the caller's — the answer stays the same whichever 4xx
 // the platform gave (CMP-7).
 func withoutAPIStatus(answer string) string {
-	if !strings.Contains(answer, `"`+apiStatusField+`"`) && !strings.Contains(answer, `"`+apiRefusedField+`"`) {
+	if !strings.Contains(answer, `"`+apiStatusField+`"`) &&
+		!strings.Contains(answer, `"`+apiRefusedField+`"`) &&
+		!strings.Contains(answer, `"`+apiLocalTimeoutField+`"`) {
 		return answer
 	}
 	var m map[string]any
@@ -1317,6 +1413,7 @@ func withoutAPIStatus(answer string) string {
 	}
 	delete(m, apiStatusField)
 	delete(m, apiRefusedField)
+	delete(m, apiLocalTimeoutField)
 	return toJSON(m)
 }
 

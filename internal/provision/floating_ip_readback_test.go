@@ -44,6 +44,18 @@ func TestGetFloatingIP_RequiresCompleteCardOrServiceAbsence(t *testing.T) {
 		{name: "conflicting messages", status: 404, body: `[{"message":"route not found","message":"gone"}]`, wantReason: clierrors.CodeAPIError},
 		{name: "mixed gateway and resource", status: 404, body: `{"error_msg":"Route not found","message":"gone"}`, wantReason: clierrors.CodeAPIError},
 		{name: "gateway route not found", status: 404, body: `{"code":5,"message":"route not found"}`, wantReason: clierrors.CodeAPIError},
+		{name: "service 410 floating ip gone", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone"}`, wantReason: clierrors.CodeNotFound},
+		{name: "service 410 floating ip deleted", status: 410, body: `[{"message":"floating IP deleted"}]`, wantReason: clierrors.CodeNotFound},
+		{name: "service 410 code 5 resource gone", status: 410, body: `{"code":5,"message":"resource gone"}`, wantReason: clierrors.CodeNotFound},
+		{name: "ambiguous 410 empty", status: 410, body: "", wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 gateway html", status: 410, body: "<html>410 Gone</html>", wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 bare gone without code", status: 410, body: `{"message":"gone"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 route not found", status: 410, body: `{"code":"route_not_found","message":"route not found"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 parent project not found", status: 410, body: `{"code":"project_not_found","message":"project not found"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 wrong resource code", status: 410, body: `{"code":"disk_gone","message":"disk gone"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 gateway error_msg", status: 410, body: `{"error_msg":"Route not found","message":"floating ip gone"}`, wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 partial content range", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone"}`, contentRange: "bytes 0-10/100", wantReason: clierrors.CodeAPIError},
+		{name: "ambiguous 410 truncated", status: 410, body: `{"code":"floating_ip_gone","message":"floating ip gone"}`, truncated: true, wantReason: clierrors.CodeAPIError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {

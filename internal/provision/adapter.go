@@ -389,15 +389,69 @@ func (a *CloudRuAdapter) GetFloatingIP(ctx context.Context, id string) (*Floatin
 
 func verifyFloatingIPMissing(req *http.Request, resp *http.Response) error {
 	defer resp.Body.Close()
+	if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
+		if resp.StatusCode == http.StatusGone {
+			return clierrors.Wrap(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."), hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+		}
+		return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
+	}
 	body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
 	if err != nil {
 		return err
 	}
+	if resp.StatusCode == http.StatusGone {
+		if !floatingIPGoneReply(body) {
+			return clierrors.Wrap(clierrors.CodeAPIError,
+				i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."),
+				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: hideConsole(body)})
+		}
+		return nil
+	}
 	strict, _ := req.Context().Value(cleanupIPReadKey{}).(bool)
-	if resp.Header.Get("Content-Range") != "" || strict && !floatingIPMissingReply(body) {
+	if strict && !floatingIPMissingReply(body) {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
 	}
 	return nil
+}
+
+// floatingIPGoneReply requires a service-confirmed 410 Gone specifically for
+// the requested floating IP. Routing/gateway errors, missing-parent errors,
+// wrong resource codes, and generic bare "Gone" bodies are rejected.
+func floatingIPGoneReply(body []byte) bool {
+	code, message, ok := computeRefusal(body)
+	if !ok {
+		return false
+	}
+	if string(code) == "5" {
+		switch message {
+		case "resource not found", "resource gone", "resource is gone", "floating ip gone", "floating ip is gone", "floating ip deleted":
+			return true
+		}
+		return false
+	}
+	hasSpecificCode := false
+	if code != nil {
+		var value string
+		if json.Unmarshal(code, &value) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "floating_ip_not_found", "floating_ip_gone", "floating_ip_deleted", "resource_gone":
+			hasSpecificCode = true
+		default:
+			return false
+		}
+	}
+	switch message {
+	case "floating ip not found", "floating ip with this id is not found", "floatingip with this id is not found",
+		"floating ip gone", "floating ip is gone", "floating ip with this id is gone",
+		"floating ip deleted", "floating ip is deleted", "floating ip already deleted", "floating ip has been deleted", "floating ip was deleted",
+		"resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		return true
+	case "gone":
+		return hasSpecificCode
+	}
+	return false
 }
 
 // A complete 404 on GET of the recorded address must describe a missing
@@ -620,6 +674,13 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		}
 		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден: %s %s", method, path),
 			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), evidence)
+
+	case resp.StatusCode == http.StatusGone && method == http.MethodGet && verifyMissing != nil:
+		if err := verifyMissing(req, resp); err != nil {
+			return nil, err
+		}
+		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource is gone (410): %s %s", "ресурс удалён (410): %s %s", method, path),
+			i18n.T("The resource is no longer present.", "Ресурс больше не существует."), &StatusError{Status: http.StatusGone})
 
 	case resp.StatusCode >= 500 && resp.StatusCode < 600 && method == http.MethodGet && resp.Header.Get(httpretry.Replaced) == "":
 		// A read the transport repeated (computeRetry) and still failed.

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -57,14 +58,68 @@ func (a *CloudRuAdapter) GetDisk(ctx context.Context, diskID string) (map[string
 	return m, nil
 }
 
-// A partial or redirected 404 does not establish that the recorded disk is gone.
+// A partial or redirected 404/410 does not establish that the recorded disk is gone.
 func verifyDiskMissing(req *http.Request, resp *http.Response) error {
 	defer resp.Body.Close()
 	if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
+		if resp.StatusCode == http.StatusGone {
+			return clierrors.Wrap(clierrors.CodeAPIError,
+				i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
+				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+		}
 		return invalidDiskReply()
 	}
-	_, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
-	return err
+	body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusGone && !diskGoneReply(body) {
+		return clierrors.Wrap(clierrors.CodeAPIError,
+			i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
+			hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: hideConsole(body)})
+	}
+	return nil
+}
+
+// diskGoneReply requires a service-confirmed 410 Gone specifically for the
+// requested disk. Routing/gateway errors, missing-parent errors, wrong
+// resource codes, and generic bare "Gone" bodies are rejected.
+func diskGoneReply(body []byte) bool {
+	code, message, ok := computeRefusal(body)
+	if !ok {
+		return false
+	}
+	if string(code) == "5" {
+		switch message {
+		case "resource not found", "resource gone", "resource is gone", "disk gone", "disk is gone", "disk deleted":
+			return true
+		}
+		return false
+	}
+	hasSpecificCode := false
+	if code != nil {
+		var value string
+		if json.Unmarshal(code, &value) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "disk_not_found", "disk_gone", "disk_deleted", "volume_not_found", "volume_gone", "volume_deleted", "resource_gone":
+			hasSpecificCode = true
+		default:
+			return false
+		}
+	}
+	switch message {
+	case "disk not found", "disk with this id is not found",
+		"disk gone", "disk is gone", "disk with this id is gone",
+		"disk deleted", "disk is deleted", "disk already deleted", "disk has been deleted", "disk was deleted",
+		"volume gone", "volume is gone", "volume deleted", "volume is deleted",
+		"resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		return true
+	case "gone":
+		return hasSpecificCode
+	}
+	return false
 }
 
 func invalidDiskReply() error {

@@ -30,6 +30,17 @@ func TestGetDiskRequiresACompleteReply(t *testing.T) {
 		{"gateway HTML", "<html>route not found</html>", 404, false, false, clierrors.CodeAPIError},
 		{"truncated absence", `{"message":"disk not found"}`, 404, false, true, clierrors.CodeAPIError},
 		{"partial absence", `{"message":"disk not found"}`, 404, true, false, clierrors.CodeAPIError},
+		{"service 410 disk gone", `{"code":"disk_gone","message":"disk gone"}`, 410, false, false, clierrors.CodeNotFound},
+		{"service 410 disk deleted", `{"message":"disk has been deleted"}`, 410, false, false, clierrors.CodeNotFound},
+		{"service 410 code 5 resource gone", `{"code":5,"message":"resource gone"}`, 410, false, false, clierrors.CodeNotFound},
+		{"ambiguous 410 empty", "", 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 gateway html", "<html>410 Gone</html>", 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 bare gone", `{"message":"gone"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 route not found", `{"code":"route_not_found","message":"route not found"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 parent missing", `{"code":"project_not_found","message":"project not found"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 wrong resource", `{"code":"floating_ip_gone","message":"floating ip gone"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 truncated", `{"code":"disk_gone","message":"disk gone"}`, 410, false, true, clierrors.CodeAPIError},
+		{"ambiguous 410 partial", `{"code":"disk_gone","message":"disk gone"}`, 410, true, false, clierrors.CodeAPIError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {

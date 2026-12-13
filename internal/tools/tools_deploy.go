@@ -1653,6 +1653,13 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 		if e != nil {
 			return answered(s.deleteFailed("release_floating_ip", id, fmt.Errorf(i18n.T("floating IP %q: %w", "адрес floating IP %q: %w"), id, e))), nil
 		}
+		if p := strings.TrimSpace(f.ProjectID); p != "" && stringArg(args, "project_id") != "" && projectscope.Canonical(p) != projectscope.Canonical(projectID) {
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("floating IP %q belongs to project %s, not %s; nothing was released",
+					"адрес floating IP %q принадлежит проекту %s, а не %s; ничего не освобождено", id, quoteCloud(p), projectID),
+				i18n.T("Check the active project and list_floating_ips before retrying.",
+					"Проверьте активный проект и list_floating_ips перед повтором."))
+		}
 		fipID, fipIP, state, onNAT = id, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 	} else {
 		fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
@@ -1660,10 +1667,31 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 			return nil, e
 		}
 		for _, f := range fips {
-			if f.IPAddress == ip {
-				fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
-				break
+			if f.IPAddress != ip {
+				continue
 			}
+			if p := strings.TrimSpace(f.ProjectID); p != "" && projectID != "" && projectscope.Canonical(p) != projectscope.Canonical(projectID) {
+				return nil, clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("floating IP %q in the list belongs to project %s, not %s; nothing was released",
+						"адрес floating IP %q в списке принадлежит проекту %s, а не %s; ничего не освобождено", ip, quoteCloud(p), projectID),
+					i18n.T("Check the active project and list_floating_ips before retrying.",
+						"Проверьте активный проект и list_floating_ips перед повтором."))
+			}
+			if f.ID == "" {
+				return nil, clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("floating IP %q in the list has no ID; nothing was released",
+						"у floating IP %q в списке отсутствует ID; ничего не освобождено", ip),
+					i18n.T("Check list_floating_ips before retrying.",
+						"Проверьте list_floating_ips перед повтором."))
+			}
+			if fipID != "" && fipID != f.ID {
+				return nil, clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("multiple floating IPs share address %q; pass id explicitly",
+						"несколько floating IP имеют адрес %q; укажите id явно", ip),
+					i18n.T("Check list_floating_ips and select the target floating IP by its id.",
+						"Проверьте list_floating_ips и выберите нужный floating IP по его id."))
+			}
+			fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 		}
 		if fipID == "" {
 			return answered(s.deleteFailedAs("release_floating_ip", "ip_address", ip, clierrors.New(clierrors.CodeNotFound,
@@ -1672,6 +1700,36 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	}
 
 	recordResolvedTarget(ctx, "id", fipID)
+
+	if ip != "" {
+		if priorID, ok := s.priorDeleteTargetMismatch(ctx, eng, "release_floating_ip", projectID, ip, "id", fipID); ok {
+			readCmd := "list_floating_ips"
+			releaseCmd := "release_floating_ip"
+			if callerOf(ctx) != nil {
+				readCmd = cliCommand("list_floating_ips")
+				releaseCmd = cliCommand("release_floating_ip")
+			}
+			msg := i18n.Tf(
+				"floating IP %s now resolves to a different ID (%s) than the earlier pending release (%s); automatic repeat stopped, nothing was released",
+				"floating IP %s теперь соответствует другому ID (%s), чем в предыдущем незавершённом освобождении (%s); автоматический повтор остановлен, ничего не освобождено",
+				quoteCloud(fipIP), quoteCloud(fipID), quoteCloud(priorID),
+			)
+			hint := i18n.Tf(
+				"Check %s to verify the current floating IP owner. To release the new resource explicitly, run %s with its explicit ID after asking the person.",
+				"Проверьте %s, чтобы убедиться в текущем владельце адреса. Чтобы освободить новый ресурс явно, выполните %s с явным ID после подтверждения человека.",
+				readCmd, releaseCmd,
+			)
+			fields := map[string]any{
+				"status":      "refused",
+				"message":     msg,
+				"id":          fipID,
+				"previous_id": priorID,
+				"ip_address":  fipIP,
+			}
+			cloudText(fields, "id", "previous_id", "ip_address")
+			return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg, hint), fields), true), nil
+		}
+	}
 
 	state = strings.TrimSpace(state)
 	if statusGone(state) {
