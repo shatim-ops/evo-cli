@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -137,6 +138,7 @@ var vmPath = regexp.MustCompile(`^/api/v1(\.1)?/vms(/|$)`)
 type consoleWorld struct {
 	base         http.RoundTripper
 	fields       []string
+	bodies       map[string][]byte
 	mu           sync.Mutex
 	refuse       int
 	refuseWrites bool
@@ -230,6 +232,9 @@ func (c *consoleWorld) body() []byte {
 	c.mu.Unlock()
 	if form == "" {
 		form = "json"
+	}
+	if b, ok := c.bodies[form]; ok {
+		return b
 	}
 	return refusalForms[form](c)
 }
@@ -370,38 +375,231 @@ func (c consoleCloud) ListVMsInProject(ctx context.Context, project string) ([]*
 	return c.parityCloud.previewCloud.CloudAPI.ListVMsInProject(ctx, project)
 }
 
-// consoleLeaks names the marks in text.
-func consoleLeaks(text string, fields []string) []string {
+type consoleFieldForms struct {
+	field string
+	forms []string
+}
+
+func compileConsoleForms(fields []string) []consoleFieldForms {
+	out := make([]consoleFieldForms, len(fields))
+	for i, f := range fields {
+		raw := secretForms(consoleMark(f))
+		uniq := make([]string, 0, len(raw))
+		for _, form := range raw {
+			if !slices.Contains(uniq, form) {
+				uniq = append(uniq, form)
+			}
+		}
+		out[i] = consoleFieldForms{field: f, forms: uniq}
+	}
+	return out
+}
+
+func consoleLeaksCompiled(text string, compiled []consoleFieldForms) []string {
 	var out []string
-	for _, f := range fields {
-		if leaks(text, consoleMark(f)) != "" {
-			out = append(out, f)
+	for _, cf := range compiled {
+		for _, form := range cf.forms {
+			if strings.Contains(text, form) {
+				out = append(out, cf.field)
+				break
+			}
 		}
 	}
 	return out
 }
 
+// consoleLeaks names the marks in text.
+func consoleLeaks(text string, fields []string) []string {
+	return consoleLeaksCompiled(text, compileConsoleForms(fields))
+}
+
+type consoleFileState struct {
+	size    int64
+	modTime time.Time
+}
+
+type consoleDirState struct {
+	modTime time.Time
+	files   int
+}
+
 // consoleScan walks every file under root and reports each that holds a
-// mark. The record of the answers and the journal only grow, and the walk
-// follows every call of the test (some 2000): of those it reads what came
-// since its last walk, with a margin longer than any form of a mark, not
-// the whole file again — read whole each time, the two files of hundreds
-// of KB made the walks the most of the test's two minutes and pushed
-// internal/cli past its limit on macOS (17.11, push run 6283). Any other
-// file — rewritten, not grown — is read whole every time.
-type consoleScan struct{ read map[string]int64 }
+// mark. Append-only logs (answers.jsonl, journal.jsonl, history/*.jsonl)
+// are read by seeking to the newly appended tail with a consoleMargin
+// overlap instead of re-reading from byte 0 on every call. Write-once
+// plan and stack-job directories are skipped while their directory mtime
+// is unchanged, and write-once files are read whole when created or
+// modified. Every other file is read whole on every walk.
+type consoleScan struct {
+	read     map[string]int64
+	seen     map[string]consoleFileState
+	dirs     map[string]consoleDirState
+	fields   []string
+	compiled []consoleFieldForms
+}
 
 // consoleAppendOnly are the files that only grow, by name.
 var consoleAppendOnly = map[string]bool{"answers.jsonl": true, "journal.jsonl": true}
+
+func isConsoleAppendOnly(path, name string) bool {
+	if consoleAppendOnly[name] {
+		return true
+	}
+	return strings.HasSuffix(name, ".jsonl") && filepath.Base(filepath.Dir(path)) == "history"
+}
+
+func isConsoleWriteOnceDir(path, name string) bool {
+	return (name == "plans" || name == "stack-jobs") && filepath.Base(filepath.Dir(path)) == ".evo"
+}
+
+func isConsoleWriteOnce(path, name string) bool {
+	dir := filepath.Base(filepath.Dir(path))
+	switch {
+	case dir == "plans" && strings.HasPrefix(name, "plan-") && strings.HasSuffix(name, ".json"):
+		return true
+	case dir == "stack-jobs" && strings.HasPrefix(name, "stk-") && strings.HasSuffix(name, ".json"):
+		return true
+	case dir == ".evo" && (name == "id_ed25519" || name == "id_ed25519.pub" || name == ".gitignore"):
+		return true
+	case dir == "history" && name == "pruned":
+		return true
+	}
+	return false
+}
+
+func readFrom(path string, offset int64) ([]byte, error) {
+	if offset <= 0 {
+		return os.ReadFile(path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(f)
+}
 
 // consoleMargin is read again before what a file grew by: a mark cut at
 // the end of the last walk is read whole.
 const consoleMargin = 4096
 
+func (c *consoleScan) formsFor(fields []string) []consoleFieldForms {
+	if !slices.Equal(c.fields, fields) {
+		c.fields = slices.Clone(fields)
+		c.compiled = compileConsoleForms(fields)
+	}
+	return c.compiled
+}
+
 func (c *consoleScan) in(root string, fields []string) (bad []string, files int) {
 	if c.read == nil {
 		c.read = map[string]int64{}
 	}
+	if c.seen == nil {
+		c.seen = map[string]consoleFileState{}
+	}
+	if c.dirs == nil {
+		c.dirs = map[string]consoleDirState{}
+	}
+	compiled := c.formsFor(fields)
+	scannedDirCounts := map[string]int{}
+	scannedDirMtimes := map[string]time.Time{}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != root && isConsoleWriteOnceDir(p, d.Name()) {
+				info, ierr := d.Info()
+				if ierr == nil {
+					if prev, ok := c.dirs[p]; ok && info.ModTime().Equal(prev.modTime) {
+						files += prev.files
+						return filepath.SkipDir
+					}
+					scannedDirMtimes[p] = info.ModTime()
+					scannedDirCounts[p] = 0
+				}
+			}
+			return nil
+		}
+		files++
+		parent := filepath.Dir(p)
+		if _, tracked := scannedDirCounts[parent]; tracked {
+			scannedDirCounts[parent]++
+		}
+		name := d.Name()
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		size := info.Size()
+		if size == 0 {
+			// An empty file cannot hold a console mark.
+			c.read[p] = 0
+			c.seen[p] = consoleFileState{size: 0, modTime: info.ModTime()}
+			return nil
+		}
+		if isConsoleAppendOnly(p, name) {
+			mtime := info.ModTime()
+			prev := c.seen[p]
+			last, had := c.read[p]
+			if had && size == last && mtime.Equal(prev.modTime) {
+				return nil
+			}
+			from := int64(0)
+			if had && size >= last {
+				from = max(0, last-consoleMargin)
+			}
+			b, err := readFrom(p, from)
+			if err != nil {
+				return err
+			}
+			c.read[p] = from + int64(len(b))
+			c.seen[p] = consoleFileState{size: size, modTime: mtime}
+			if l := consoleLeaksCompiled(string(b), compiled); len(l) > 0 {
+				rel, _ := filepath.Rel(root, p)
+				bad = append(bad, fmt.Sprintf("file %s holds %v", rel, l))
+			}
+			return nil
+		}
+		if isConsoleWriteOnce(p, name) {
+			cur := consoleFileState{size: size, modTime: info.ModTime()}
+			if prev, ok := c.seen[p]; ok && cur.size == prev.size && cur.modTime.Equal(prev.modTime) {
+				return nil
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			c.seen[p] = cur
+			if l := consoleLeaksCompiled(string(b), compiled); len(l) > 0 {
+				rel, _ := filepath.Rel(root, p)
+				bad = append(bad, fmt.Sprintf("file %s holds %v", rel, l))
+			}
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if l := consoleLeaksCompiled(string(b), compiled); len(l) > 0 {
+			rel, _ := filepath.Rel(root, p)
+			bad = append(bad, fmt.Sprintf("file %s holds %v", rel, l))
+		}
+		return nil
+	})
+	for dir, mtime := range scannedDirMtimes {
+		c.dirs[dir] = consoleDirState{modTime: mtime, files: scannedDirCounts[dir]}
+	}
+	return bad, files
+}
+
+// full walks every file under root and scans every byte from offset 0.
+func (c *consoleScan) full(root string, fields []string) (bad []string, files int) {
+	compiled := c.formsFor(fields)
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -411,12 +609,7 @@ func (c *consoleScan) in(root string, fields []string) (bad []string, files int)
 		if err != nil {
 			return err
 		}
-		from := int64(0)
-		if last, ok := c.read[p]; ok && consoleAppendOnly[d.Name()] && int64(len(b)) >= last {
-			from = max(0, last-consoleMargin)
-		}
-		c.read[p] = int64(len(b))
-		if l := consoleLeaks(string(b[from:]), fields); len(l) > 0 {
+		if l := consoleLeaksCompiled(string(b), compiled); len(l) > 0 {
 			rel, _ := filepath.Rel(root, p)
 			bad = append(bad, fmt.Sprintf("file %s holds %v", rel, l))
 		}
@@ -427,19 +620,23 @@ func (c *consoleScan) in(root string, fields []string) (bad []string, files int)
 
 func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 	fields := consoleFieldsOfProvision(t)
+	compiled := compileConsoleForms(fields)
 	w, fake := withJSONWorld(t)
+	pinStateDir(t)
 	answers := filepath.Join(w.dir, "answers.jsonl")
 	t.Setenv(httpretry.EnvRecordAnswers, answers)
 	if code, out, errOut := runCLI(t, "", "diag", "on"); code != 0 {
 		t.Fatalf("diag on: exit %d: %s%s", code, out, errOut)
 	}
 
-	world := &consoleWorld{base: w.rt, fields: fields}
+	world := &consoleWorld{base: w.rt, fields: fields, bodies: map[string][]byte{}}
 	// A form that lost its marks would pass without testing anything.
 	for _, form := range formNames() {
-		if got := consoleLeaks(string(refusalForms[form](world)), fields); len(got) != len(fields) {
+		body := refusalForms[form](world)
+		if got := consoleLeaksCompiled(string(body), compiled); len(got) != len(fields) {
 			t.Fatalf("refusal form %q carries the marks of %v, not of every field %v", form, got, fields)
 		}
+		world.bodies[form] = body
 	}
 	oldBase := httpretry.DefaultBase
 	httpretry.DefaultBase = world
@@ -455,9 +652,13 @@ func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 		// answers (EVO_RECORD_ANSWERS) and goes through the world.
 		a := provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(nil)}, "")
 		a.SetToken("fake-token")
-		a.Backoff = time.Millisecond
+		a.Backoff = time.Microsecond
 		jc.parityCloud.previewCloud.CloudAPI = a
 		e.Cloud = consoleCloud{jc}
+		// Shorten the 422 delete-retry poll window: destroy still hits and
+		// retries 422 DELETE card and surfaces the refused body, without
+		// spinning 50 ms on every 422 refusal form.
+		e.Timings.DeletableWaitTimeout = 2 * time.Millisecond
 		return e, nil
 	}
 	t.Cleanup(func() { toolEngine = prev })
@@ -473,7 +674,7 @@ func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 		}
 		name += ", " + mode
 		check := func(what, text string) {
-			if l := consoleLeaks(text, fields); len(l) > 0 {
+			if l := consoleLeaksCompiled(text, compiled); len(l) > 0 {
 				bad = append(bad, fmt.Sprintf("%s: %s holds the console fields %v: %s", name, what, l, clipLine(text)))
 			}
 		}
@@ -587,11 +788,11 @@ func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 		}
 	}
 
-	// The journal and its copy.
+	// The journal and its copy, plus a full from-zero pass over every file.
 	if code, out, errOut := runCLI(t, "", "diag", "export", "--out", "journal-copy.jsonl"); code != 0 {
 		t.Errorf("diag export: exit %d: %s%s", code, out, errOut)
 	}
-	b, n := scan.in(w.dir, fields)
+	b, n := scan.full(w.dir, fields)
 	bad = append(bad, b...)
 
 	// The walk saw what it walks.
@@ -694,5 +895,26 @@ func TestConsoleScan_FindsWhatCameSinceTheLastWalk(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("a mark in a rewritten file is not found: %v", bad)
+	}
+	// History JSONL under history/: seek-based incremental read catches a cut mark.
+	histDir := filepath.Join(dir, ".evo", "history")
+	if err := os.MkdirAll(histDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hist := filepath.Join(histDir, "2026-01-01.jsonl")
+	write(hist, strings.Repeat("y", 3*consoleMargin), false)
+	if bad, _ := scan.in(histDir, fields); len(bad) != 0 {
+		t.Fatalf("clean history file: %v", bad)
+	}
+	write(hist, mark[:len(mark)/2], true)
+	if bad, _ := scan.in(histDir, fields); len(bad) != 0 {
+		t.Fatalf("half a mark in history: %v", bad)
+	}
+	write(hist, mark[len(mark)/2:]+"\n", true)
+	if bad, _ := scan.in(histDir, fields); len(bad) != 1 {
+		t.Errorf("a mark cut by the last walk in history is not found: %v", bad)
+	}
+	if bad, _ := scan.full(histDir, fields); len(bad) != 1 {
+		t.Errorf("full scan did not find mark in history: %v", bad)
 	}
 }

@@ -444,45 +444,79 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 	}
 }
 
+var (
+	toolTemplatesOnce sync.Once
+	toolTemplates     []Tool
+	toolTemplateIndex map[string]int
+)
+
+func staticToolTemplates() ([]Tool, map[string]int) {
+	toolTemplatesOnce.Do(func() {
+		tools := defineTools()
+		idx := make(map[string]int, len(tools))
+		for i := range tools {
+			t := &tools[i]
+			t.Decl = decls[t.Name]
+			t.Group = groupOf(t.Name)
+			t.Mutating = isMutating(*t)
+			t.InputSchema["additionalProperties"] = false
+			if !takesConsent(*t) {
+				// checkArgs accepts and ignores confirmed on these tools. Keep
+				// it outside properties, which declares actual consent gates.
+				t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
+			}
+			if networkCreate(t.Name) {
+				declareRetryConfirmation(*t)
+			}
+			if t.Decl.Irreversible {
+				declarePreviewID(*t)
+			}
+			if takesConsent(*t) && t.Decl.PartialConsent == nil {
+				t.Description += " " + consentText(t.Name)
+			}
+			if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
+				t.Description += " " + untrustedOutputNote
+			}
+			t.CLI = t.Decl.CLI
+			ru := t.Decl.RU
+			t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
+			t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
+			spec := listSpecs[t.Name]
+			spec.declare(t)
+			noEmptyValue(t, scopeArgs...)
+			noEmptyValue(t, t.Decl.Place...)
+			noEmptyValue(t, t.Decl.Source...)
+			noEmptyValue(t, spec.own...)
+			declareLegacyAliases(t)
+			idx[t.Name] = i
+		}
+		toolTemplates = tools
+		toolTemplateIndex = idx
+	})
+	return toolTemplates, toolTemplateIndex
+}
+
 // New builds the registry. factory is called by handlers that need an
 // engine (credentials, project, region).
 func New(factory EngineFactory) *Registry {
-	r := &Registry{newEngine: factory}
-	r.registerTools()
+	templates, _ := staticToolTemplates()
+	r := &Registry{
+		newEngine: factory,
+		tools:     slices.Clone(templates),
+		unchecked: make(map[string]Handler, len(templates)),
+	}
+	r.registerHandlers()
 	for i := range r.tools {
 		t := &r.tools[i]
 		t.Decl = decls[t.Name]
-		t.Group = groupOf(t.Name)
-		t.Mutating = isMutating(*t)
-		t.InputSchema["additionalProperties"] = false
-		if !takesConsent(*t) {
-			// checkArgs accepts and ignores confirmed on these tools. Keep
-			// it outside properties, which declares actual consent gates.
-			t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
+		// Tools whose InputSchema["properties"] SetProjectBound mutates in
+		// place get their own shallow copy of the schema and properties map,
+		// so callers that already copied Tool (such as mcp.Server) still see
+		// SetProjectBound updates while other Registry instances stay isolated.
+		if t.Name == "stack_plan" || (everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0) {
+			cloneToolSchemaProps(t)
 		}
-		if networkCreate(t.Name) {
-			declareRetryConfirmation(*t)
-		}
-		if t.Decl.Irreversible {
-			declarePreviewID(*t)
-		}
-		if takesConsent(*t) && t.Decl.PartialConsent == nil {
-			t.Description += " " + consentText(t.Name)
-		}
-		if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
-			t.Description += " " + untrustedOutputNote
-		}
-		t.CLI = t.Decl.CLI
-		ru := t.Decl.RU
-		t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
-		t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
 		spec, isList := listSpecs[t.Name]
-		spec.declare(t)
-		noEmptyValue(t, scopeArgs...)
-		noEmptyValue(t, t.Decl.Place...)
-		noEmptyValue(t, t.Decl.Source...)
-		noEmptyValue(t, spec.own...)
-		declareLegacyAliases(t)
 		if h := r.handlers[t.Name]; h != nil {
 			// Innermost: every policy of the call stands over the list
 			// the selection is made from.
@@ -499,41 +533,50 @@ func New(factory EngineFactory) *Registry {
 	return r
 }
 
+func (r *Registry) decorateTool(t Tool, h Handler) Handler {
+	if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
+		h = r.namedProject(t, h)
+	}
+	if echoed := t.Decl.EchoedArgs; echoed != nil {
+		h = namedArgs(echoed, h)
+	}
+	if u := t.Decl.Untrusted; u.marked() {
+		h = markUntrusted(u, h)
+	}
+	return r.commitPreviewBinding(h)
+}
+
+func (r *Registry) projectAndRefsTool(t Tool, h Handler) Handler {
+	if refs := t.Decl.RefArgs; refs != nil {
+		h = r.resolveRefs(refs, h)
+	}
+	if t.Decl.Project {
+		h = r.requireProject(h)
+	}
+	return h
+}
+
 // unrestricted and bound calls share the same handler. Bound calls must
 // establish admission before opening a record or inspecting a repeat.
 func (r *Registry) uncheckedTool(t Tool, h Handler) {
-	h = withCallerDeadlineMessage(h)
-	decorate := func(h Handler) Handler {
-		if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
-			h = r.namedProject(t, h)
-		}
-		if echoed := t.Decl.EchoedArgs; echoed != nil {
-			h = namedArgs(echoed, h)
-		}
-		if u := t.Decl.Untrusted; u.marked() {
-			h = markUntrusted(u, h)
-		}
-		return r.commitPreviewBinding(h)
-	}
-	projectAndRefs := func(h Handler) Handler {
-		if refs := t.Decl.RefArgs; refs != nil {
-			h = r.resolveRefs(refs, h)
-		}
-		if t.Decl.Project {
-			h = r.requireProject(h)
-		}
-		return h
-	}
-	plain := r.intended(t, decorate(projectAndRefs(h)))
-	bound := r.admitCall(t, projectAndRefs(r.boundToProjects(t, r.intended(t, decorate(h)))))
+	var (
+		plainOnce, boundOnce sync.Once
+		plain, bound         Handler
+	)
 	if r.unchecked == nil {
 		r.unchecked = map[string]Handler{}
 	}
 	next := func(ctx context.Context, args map[string]any) (string, bool) {
 		ctx = withCallAuthPin(ctx)
 		if r.projectBound {
+			boundOnce.Do(func() {
+				bound = r.admitCall(t, r.projectAndRefsTool(t, r.boundToProjects(t, r.intended(t, r.decorateTool(t, withCallerDeadlineMessage(h))))))
+			})
 			return bound(ctx, args)
 		}
+		plainOnce.Do(func() {
+			plain = r.intended(t, r.decorateTool(t, r.projectAndRefsTool(t, withCallerDeadlineMessage(h))))
+		})
 		return plain(ctx, args)
 	}
 	if fn := t.Decl.ValidateArgs; fn != nil {
@@ -572,6 +615,11 @@ func (r *Registry) Tools() []Tool {
 
 // Lookup returns the tool with the given name.
 func (r *Registry) Lookup(name string) (Tool, bool) {
+	if _, idx := staticToolTemplates(); idx != nil {
+		if i, ok := idx[name]; ok && i < len(r.tools) && r.tools[i].Name == name {
+			return r.tools[i], true
+		}
+	}
 	for _, t := range r.tools {
 		if t.Name == name {
 			return t, true
@@ -632,6 +680,14 @@ func (r *Registry) SetReadOnly() { r.readOnly = true }
 // projects. Without it the CLI and MCP read as documented: the agreement,
 // the organization, a resource by id with no check. Call it before the
 // registry serves calls.
+func cloneToolSchemaProps(t *Tool) map[string]any {
+	schema := maps.Clone(t.InputSchema)
+	props := maps.Clone(schema["properties"].(map[string]any))
+	schema["properties"] = props
+	t.InputSchema = schema
+	return props
+}
+
 func (r *Registry) SetProjectBound() {
 	r.projectBound = true
 	for i := range r.tools {

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"regexp"
 	"sort"
@@ -420,8 +421,20 @@ func sameVolatile(s string) string {
 	return latency.ReplaceAllString(s, "reachable (<latency>)")
 }
 
+func pinStateDir(t *testing.T) {
+	t.Helper()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := stateDir
+	stateDir = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() { stateDir = old })
+}
+
 func TestParity_JSONEqualsTool(t *testing.T) {
 	w, fake := withJSONWorld(t)
+	pinStateDir(t)
 	cases, withCommand, bad := jsonCases(t)
 	compat := 0
 	seen, logged, needed := map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -534,6 +547,7 @@ func copyArgs(m map[string]any) map[string]any {
 // (status without a deployment, deploy list) succeeds on both.
 func TestParity_ErrorReasonEqualsTool(t *testing.T) {
 	w, fake := withJSONWorld(t)
+	pinStateDir(t)
 	cases, _, bad := jsonCases(t)
 	faults := []struct {
 		name string

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -291,9 +292,22 @@ func (c treeCmd) flagName(arg string) string {
 	return strings.ReplaceAll(arg, "_", "-")
 }
 
+var (
+	flagArgsCacheMu sync.RWMutex
+	flagArgsCache   = map[string][]param{}
+)
+
 // flagArgs are the tool arguments that become flags: everything in the
 // schema that is not positional and not served by the root.
 func (c treeCmd) flagArgs(t tools.Tool) []param {
+	if c.Tool != "" && c.Tool == t.Name {
+		flagArgsCacheMu.RLock()
+		cached, ok := flagArgsCache[c.Tool]
+		flagArgsCacheMu.RUnlock()
+		if ok {
+			return cached
+		}
+	}
 	pos := map[string]bool{}
 	for _, p := range parsePositionals(c.Args) {
 		for _, n := range p.names {
@@ -306,6 +320,11 @@ func (c treeCmd) flagArgs(t tools.Tool) []param {
 			continue
 		}
 		out = append(out, p)
+	}
+	if c.Tool != "" && c.Tool == t.Name {
+		flagArgsCacheMu.Lock()
+		flagArgsCache[c.Tool] = out
+		flagArgsCacheMu.Unlock()
 	}
 	return out
 }

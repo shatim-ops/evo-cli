@@ -537,7 +537,7 @@ func withJSONWorld(t *testing.T) (parityWorld, *jsonFake) {
 		}
 		pc := e.Cloud.(parityCloud)
 		if a, ok := pc.CloudAPI.(*provision.CloudRuAdapter); ok {
-			a.Backoff = time.Millisecond // the retries of a failing cloud (TestParity_ErrorReasonEqualsTool)
+			a.Backoff = time.Microsecond // the retries of a failing cloud (TestParity_ErrorReasonEqualsTool)
 		}
 		e.Cloud = jsonCloud{parityCloud: pc, fake: fake}
 		return e, nil

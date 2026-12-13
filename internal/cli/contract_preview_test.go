@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -442,14 +444,30 @@ type treeCommand struct {
 	cmd   treeCmd
 }
 
+var (
+	commandsByToolMu    sync.Mutex
+	commandsByToolCache = map[string]map[string]treeCommand{}
+)
+
 // commandsByTool are the commands of the trees by tool name.
 func commandsByTool() map[string]treeCommand {
+	lang := i18n.Lang()
+	commandsByToolMu.Lock()
+	if cached, ok := commandsByToolCache[lang]; ok {
+		commandsByToolMu.Unlock()
+		return cached
+	}
+	commandsByToolMu.Unlock()
+
 	out := map[string]treeCommand{}
 	for _, g := range allTreeGroups() {
 		for _, c := range g.Cmds {
 			out[c.Tool] = treeCommand{group: g, cmd: c}
 		}
 	}
+	commandsByToolMu.Lock()
+	commandsByToolCache[lang] = out
+	commandsByToolMu.Unlock()
 	return out
 }
 
