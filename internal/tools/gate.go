@@ -78,16 +78,27 @@ type stepExecKey struct{}
 
 // stepExecTracker lets stack advance tell a failure inside a tool's read-only
 // planner apart from a failure after Execute was entered, and records whether
-// post-write name reconciliation observed multiple live candidates.
+// post-write name reconciliation observed multiple live candidates or opened a
+// network intent receipt.
 type stepExecTracker struct {
 	usedGate  bool
 	executed  bool
 	ambiguous bool
+	intentID  string
 }
 
 func noteStepAmbiguous(ctx context.Context) {
 	if tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker); tr != nil {
 		tr.ambiguous = true
+	}
+}
+
+func noteStepIntent(ctx context.Context, id string) {
+	if id == "" {
+		return
+	}
+	if tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker); tr != nil {
+		tr.intentID = id
 	}
 }
 

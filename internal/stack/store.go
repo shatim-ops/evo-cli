@@ -207,6 +207,10 @@ type Step struct {
 	// stack_destroy; only an authoritative binding (known ResourceID or
 	// VMRequest) can identify the step's own resource.
 	AmbiguousOutcome bool `json:"ambiguous_outcome,omitempty"`
+	// IntentID binds a network create step to the local intent receipt opened
+	// when its write was sent, so stack_destroy can reliably match doctor or
+	// direct delete outcomes back to this step across restarts.
+	IntentID string `json:"intent_id,omitempty"`
 	// Missing counts the cranks that did not find the step's resource by
 	// its id while the step waits, since MissingSince, the first of them; a
 	// read that finds it resets both. A read right after a create may lag,

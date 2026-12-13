@@ -100,6 +100,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		return nil, r.intentWriteError(name, err)
 	}
+	noteStepIntent(ctx, rec.ID)
 	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		own.ids = append(own.ids, rec.ID)
 		own.open, own.hasOpen = rec, true

@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
@@ -128,45 +129,282 @@ func ambiguousStepDetail() string {
 	)
 }
 
-// hasPendingNetworkIntent reports whether an open local intent record matches
-// network step st in job's project, so stack_destroy never marks a job
-// destroyed while a billable network create's outcome is still pending.
-func (s *Registry) hasPendingNetworkIntent(ctx context.Context, job *stack.Job, st *stack.Step) bool {
-	if !networkCreate(st.Tool) || s.newEngine == nil {
-		return false
-	}
-	root, ok := s.stateDir()
-	if !ok {
-		return false
-	}
+func (s *Registry) stackStepProject(ctx context.Context, job *stack.Job, st *stack.Step) string {
 	project := projectscope.Canonical(job.ProjectID)
 	if project == "" {
 		if eng, err := s.engineOfProjectCall(ctx, st.Args); err == nil && eng != nil {
 			project = projectscope.Canonical(eng.Config.ProjectID)
 		}
 	}
+	return project
+}
+
+// pendingNetworkIntents returns open local intent records matching network step
+// st in job's project. blocked is true when the resource or intent directory
+// cannot be inspected reliably (fail closed).
+func (s *Registry) pendingNetworkIntents(ctx context.Context, job *stack.Job, st *stack.Step) (matched []intent.Intent, blocked bool) {
+	if !networkCreate(st.Tool) || s.newEngine == nil {
+		return nil, false
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return nil, false
+	}
+	project := s.stackStepProject(ctx, job, st)
 	name, target, err := s.resourceOf(ctx, st.Tool, st.Args)
 	if err != nil {
-		return true
+		return nil, true
 	}
 	for _, dir := range intent.Dirs(root) {
 		records, err := intent.ReadRecords(dir, func(p string) bool {
 			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
 		})
 		if err != nil {
-			return true
+			return nil, true
 		}
 		for _, in := range records {
-			if in.Tool != st.Tool || !networkTargetsOverlap(st.Tool, name, target, in.Name, in.Target) {
+			if in.Tool != st.Tool {
 				continue
 			}
 			if in.Counts && !in.Sent && !in.Held && !in.InFlight() && !in.Ended {
 				continue
 			}
-			return true
+			if st.IntentID != "" {
+				if in.ID != st.IntentID {
+					continue
+				}
+			} else if !networkTargetsOverlap(st.Tool, name, target, in.Name, in.Target) {
+				continue
+			}
+			matched = append(matched, in)
 		}
 	}
-	return false
+	return matched, false
+}
+
+func (s *Registry) historyMakerMatches(l history.Line, eng *engine.Engine) bool {
+	if eng == nil {
+		return l.Key == nil && !s.projectBound
+	}
+	if l.Key == nil {
+		return !s.projectBound
+	}
+	if l.Key.Other(eng.Maker()) {
+		return false
+	}
+	fp := makerFingerprint(eng)
+	if l.KeyFingerprint != "" && fp != "" && l.KeyFingerprint != fp {
+		return false
+	}
+	if s.projectBound {
+		cur := eng.Maker()
+		if cur == nil {
+			return false
+		}
+		if l.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
+			return strings.EqualFold(strings.TrimSpace(l.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
+		}
+		return fp != "" && l.KeyFingerprint == fp
+	}
+	return true
+}
+
+// reconcileNetworkStepOutcome returns an authoritatively reconciled resource ID
+// for a network create step whose open intent has already been settled by doctor
+// or a confirmed delete. An empty list or a disappeared intent without a
+// recorded ResourceID never resolves the step.
+func (s *Registry) reconcileNetworkStepOutcome(ctx context.Context, job *stack.Job, st *stack.Step) string {
+	if !networkCreate(st.Tool) || s.newEngine == nil || st.AmbiguousOutcome {
+		return ""
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return ""
+	}
+	if pending, blocked := s.pendingNetworkIntents(ctx, job, st); blocked || len(pending) > 0 {
+		return ""
+	}
+	project := s.stackStepProject(ctx, job, st)
+	eng, _ := s.engineOfProjectCall(ctx, st.Args)
+	name, target, err := s.resourceOf(ctx, st.Tool, st.Args)
+	if err != nil || name == "" || target == "" {
+		return ""
+	}
+	target = canonicalNetworkTarget(target)
+
+	var lines []history.Line
+	for _, dir := range intent.Dirs(root) {
+		j, err := history.ReadSelected(history.DirOf(dir), s.historyCheck, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return ""
+		}
+		lines = append(lines, j.Lines...)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+
+	if st.IntentID != "" {
+		matchedID := ""
+		for _, l := range lines {
+			if l.Format != history.Format || l.IntentID != st.IntentID || l.Tool != st.Tool {
+				continue
+			}
+			if projectscope.Canonical(l.ProjectID) != project && !(l.ProjectID == "" && !s.projectBound) {
+				continue
+			}
+			if !s.historyMakerMatches(l, eng) {
+				continue
+			}
+			if l.Outcome != history.Found && l.Outcome != history.Created && l.Outcome != history.Deleted {
+				continue
+			}
+			id := strings.TrimSpace(l.ResourceID)
+			if id == "" {
+				continue
+			}
+			if matchedID != "" && matchedID != id {
+				return ""
+			}
+			matchedID = id
+		}
+		return matchedID
+	}
+
+	type intentGroup struct {
+		sawUnknown bool
+		ambiguous  bool
+		foundID    string
+		earliest   time.Time
+	}
+	groups := map[string]*intentGroup{}
+	for _, l := range lines {
+		if l.Format != history.Format || l.IntentID == "" || l.Tool != st.Tool {
+			continue
+		}
+		if projectscope.Canonical(l.ProjectID) != project && !(l.ProjectID == "" && !s.projectBound) {
+			continue
+		}
+		if l.Name != name || canonicalNetworkTarget(l.Target) != target {
+			continue
+		}
+		if !s.historyMakerMatches(l, eng) {
+			continue
+		}
+		g := groups[l.IntentID]
+		if g == nil {
+			g = &intentGroup{}
+			groups[l.IntentID] = g
+		}
+		if t, err := time.Parse(time.RFC3339, l.Time); err == nil && (g.earliest.IsZero() || t.Before(g.earliest)) {
+			g.earliest = t
+		}
+		if l.Outcome == history.Unknown {
+			g.sawUnknown = true
+		}
+		if l.Outcome == history.Found || l.Outcome == history.Created || l.Outcome == history.Deleted {
+			if id := strings.TrimSpace(l.ResourceID); id != "" {
+				if g.foundID != "" && g.foundID != id {
+					g.ambiguous = true
+				}
+				g.foundID = id
+			}
+		}
+	}
+	var floor time.Time
+	if !st.StartedAt.IsZero() {
+		floor = st.StartedAt.UTC().Truncate(time.Second).Add(-2 * time.Second)
+	}
+	matchedID := ""
+	matchedIntentID := ""
+	for intentID, g := range groups {
+		if g.ambiguous || !g.sawUnknown || g.foundID == "" {
+			continue
+		}
+		if !floor.IsZero() && (g.earliest.IsZero() || g.earliest.Before(floor)) {
+			continue
+		}
+		if matchedID != "" && matchedID != g.foundID {
+			return ""
+		}
+		matchedID = g.foundID
+		matchedIntentID = intentID
+	}
+	if matchedID != "" && matchedIntentID != "" {
+		st.IntentID = matchedIntentID
+	}
+	return matchedID
+}
+
+// settleNetworkStepIntent closes the open local create intent associated with
+// network step st after stack_destroy has confirmed removal of resourceID and
+// persisted the job. Unrelated open intents are left untouched.
+func (s *Registry) settleNetworkStepIntent(ctx context.Context, job *stack.Job, st *stack.Step, resourceID string) {
+	if !networkCreate(st.Tool) || resourceID == "" || s.newEngine == nil {
+		return
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return
+	}
+	project := s.stackStepProject(ctx, job, st)
+	eng, _ := s.engineOfProjectCall(ctx, st.Args)
+	name, target, resErr := s.resourceOf(ctx, st.Tool, st.Args)
+	if st.IntentID == "" && (resErr != nil || name == "" || target == "") {
+		return
+	}
+	if resErr == nil {
+		target = canonicalNetworkTarget(target)
+	}
+	var matched []intent.Intent
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return
+		}
+		for _, in := range records {
+			if in.Tool != st.Tool || in.InFlight() || in.Held {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Ended {
+				continue
+			}
+			if eng != nil && in.Key != nil {
+				if in.Key.Other(eng.Maker()) {
+					continue
+				}
+				if (s.projectBound || in.KeyFingerprint != "") && !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+					continue
+				}
+			} else if s.projectBound {
+				continue
+			}
+			if in.AcceptedID != "" && in.AcceptedID != resourceID {
+				continue
+			}
+			if st.IntentID != "" {
+				if in.ID != st.IntentID {
+					continue
+				}
+			} else if in.Name != name || canonicalNetworkTarget(in.Target) != target {
+				continue
+			}
+			matched = append(matched, in)
+		}
+	}
+	if st.IntentID == "" && len(matched) > 1 {
+		return
+	}
+	for _, in := range matched {
+		out := settledOutcome(in, resourceID)
+		out.Result = history.Deleted
+		intent.Close(in, out)
+		forgetPending(ctx)
+	}
 }
 
 // findStepID finds only a listed resource with a usable ID.
@@ -936,6 +1174,9 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					stepCtx = context.WithValue(stepCtx, stackAccessKey{}, &source)
 				}
 				res, err := s.callTool(stepCtx, st.Tool, args)
+				if tracker.intentID != "" && networkCreate(st.Tool) {
+					st.IntentID = tracker.intentID
+				}
 				writes, _ := httpretry.Writes(stepCtx)
 				preWriteFail := tracker.usedGate && !tracker.executed && writes == 0
 				noVM := source.bound && !source.unknown && createdID(st.Tool, res) == ""
@@ -2336,6 +2577,11 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					st.ResourceID = id
 					st.UnknownOutcome = false
 					st.AmbiguousOutcome = false
+				} else if id := s.reconcileNetworkStepOutcome(ctx, job, st); id != "" {
+					job.Outputs[st.Key] = id
+					st.ResourceID = id
+					st.UnknownOutcome = false
+					st.AmbiguousOutcome = false
 				} else if st.VMRequest != "" && st.Interrupted {
 					err := clierrors.New(clierrors.CodeAPIError, i18n.T("cannot verify the VM of the interrupted request", "не удалось установить ВМ прерванного запроса"), i18n.T("Check the VM in the project and repeat stack_destroy.", "Проверьте ВМ в проекте и повторите удаление стека."))
 					return stackAccessError(err, s.compactJob(ctx, job)), true
@@ -2344,9 +2590,15 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					st.Detail = ambiguousStepDetail()
 					unresolved = append(unresolved, st.Key)
 					unresolvedAmbiguous[st.Key] = true
-				} else if st.UnknownOutcome || (networkCreate(st.Tool) && s.hasPendingNetworkIntent(ctx, job, st)) {
-					st.UnknownOutcome = true
-					unresolved = append(unresolved, st.Key)
+				} else {
+					pending, pendingBlocked := s.pendingNetworkIntents(ctx, job, st)
+					if st.UnknownOutcome || pendingBlocked || len(pending) > 0 {
+						st.UnknownOutcome = true
+						if st.IntentID == "" && !pendingBlocked && len(pending) == 1 {
+							st.IntentID = pending[0].ID
+						}
+						unresolved = append(unresolved, st.Key)
+					}
 				}
 			}
 		}
@@ -2361,8 +2613,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// (status "deleting" with an operation): Postgres takes ~5 min, so the
 		// answer must not read as if it were gone already (release audit, L-37).
 		var deleted, deleting, failed []string
+		confirmedDeleted := map[string]string{}
 		var vmDeletionUnverified bool
-		del := func(label, tool string, dargs map[string]any) {
+		del := func(label, tool string, dargs map[string]any, ref string) {
 			dargs["confirmed"] = true
 			res, e := s.callTool(ctx, tool, dargs)
 			status, _ := res["status"].(string)
@@ -2392,10 +2645,12 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					return
 				}
 				deleted = append(deleted, label+" (already gone)")
+				confirmedDeleted[label] = ref
 			case "deleting":
 				deleting = append(deleting, label)
 			default:
 				deleted = append(deleted, label)
+				confirmedDeleted[label] = ref
 			}
 		}
 		for _, tool := range stackTeardown {
@@ -2423,7 +2678,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				if dt.parent != "" {
 					dargs[dt.parent] = st.Args[dt.parent]
 				}
-				del(st.Key, c.delete, dargs)
+				del(st.Key, c.delete, dargs, ref)
 			}
 		}
 		for _, key := range unresolved {
@@ -2448,6 +2703,12 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		}
 		if e := stackStorageError(job.Save(), s.projectBound); e != nil {
 			failed = append(failed, "persist job: "+e.Error())
+		} else {
+			for _, st := range job.Steps {
+				if ref := confirmedDeleted[st.Key]; ref != "" && networkCreate(st.Tool) {
+					s.settleNetworkStepIntent(ctx, job, st, ref)
+				}
+			}
 		}
 		out := map[string]any{"status": job.Status, "deleted": deleted, "failed": failed}
 		if len(unresolved) > 0 {

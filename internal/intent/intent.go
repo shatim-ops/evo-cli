@@ -867,7 +867,7 @@ func journal(in Intent, out history.Outcome) {
 		ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target,
 		CreateReceipt: out.CreateReceipt, Kind: out.Kind, Parent: out.Parent, ResourceID: out.ResourceID, Outcome: out.Result, Reason: out.Reason, OperationID: out.OperationID,
 		IntentID: in.ID, JobID: out.JobID, StateDir: stateDirOf(in.Dir), Key: in.Key}
-	if out.Kind == "disk" {
+	if out.Kind == "disk" || in.Tool == "snat_create" || in.Tool == "dns_record_create" || in.Tool == "vpc_route_create" {
 		l.KeyFingerprint = in.KeyFingerprint
 	}
 	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
