@@ -993,6 +993,10 @@
         "ip_address"
       ]
     ],
+    "trim_selectors": [
+      "id",
+      "ip_address"
+    ],
     "destructive": true,
     "delete": "{arg:id parent: what:floating IP whRU:floating IP statePrefix: creatingUnseen: failedUnseen:}",
     "id_args": [

@@ -565,6 +565,23 @@ func projectOfCall(eng *engine.Engine, in intent.Intent, args map[string]any) st
 // it does: two calls that differ in them are the same call.
 var waitArgs = map[string]bool{"wait": true, "wait_seconds": true}
 
+// normalizeDeleteSelector applies the whitespace trimming declared on
+// Decl.TrimSelectors so intent names, canonical arguments, and repeat checks
+// agree with the planner.
+func normalizeDeleteSelector(tool, arg, value string) string {
+	if slices.Contains(decls[tool].TrimSelectors, arg) {
+		return strings.TrimSpace(value)
+	}
+	return value
+}
+
+func sameIntentName(tool, a, b string) bool {
+	if len(decls[tool].TrimSelectors) > 0 {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return a == b
+}
+
 // canonArgs is the canonical form of the arguments that make a call of
 // tool name what it is, for the print of its record (intent.Intent.Print):
 // its arguments as JSON with sorted keys, without the consent and the wait
@@ -572,22 +589,6 @@ var waitArgs = map[string]bool{"wait": true, "wait_seconds": true}
 // (CLISpec.SecretFiles) — a secret does not enter the print at all, so two
 // calls that differ only in it are one call, as they were before the
 // print («Риск», conclusion 177, У4).
-// normalizeDeleteSelector applies the same whitespace trimming as the planner
-// (oneOfArgs) so intent names, canonical arguments, and repeat checks agree.
-func normalizeDeleteSelector(tool, arg, value string) string {
-	if tool == "release_floating_ip" && (arg == "ip_address" || arg == "id") {
-		return strings.TrimSpace(value)
-	}
-	return value
-}
-
-func sameIntentName(tool, a, b string) bool {
-	if tool == "release_floating_ip" {
-		return strings.TrimSpace(a) == strings.TrimSpace(b)
-	}
-	return a == b
-}
-
 func (r *Registry) canonArgs(name string, args map[string]any) []byte {
 	t, _ := r.Lookup(name)
 	sig := make(map[string]any, len(args))
