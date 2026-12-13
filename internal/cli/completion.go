@@ -30,6 +30,9 @@ import (
 // that held a registry would keep it for good.
 func completeValues(tool string, args ...string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, _ []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		if completionProjectIDInvalid(cmd) {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
 		ctx := cmd.Context()
 		if ctx == nil {
 			ctx = context.Background()
@@ -48,6 +51,29 @@ func completeValues(tool string, args ...string) cobra.CompletionFunc {
 		}
 		return out, cobra.ShellCompDirectiveNoFileComp
 	}
+}
+
+// completionProjectIDInvalid reports whether cmd has an explicitly passed
+// --project-id flag whose value is empty or not a valid UUID. Cobra executes
+// __complete/__completeNoDesc with DisableFlagParsing=true before parsing the
+// target command's flags, so completeValues validates the parsed flag before
+// creating an engine, reading cache, or making HTTP requests. When completing
+// --project-id itself, Cobra strips the flag prior to ParseFlags so Changed
+// remains false.
+func completionProjectIDInvalid(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	check := func(f *pflag.Flag) bool {
+		return f != nil && f.Changed && tools.CheckUUIDArg("project_id", f.Value.String()) != nil
+	}
+	if check(cmd.Flags().Lookup("project-id")) || check(cmd.InheritedFlags().Lookup("project-id")) {
+		return true
+	}
+	if root := cmd.Root(); root != nil {
+		return check(root.PersistentFlags().Lookup("project-id"))
+	}
+	return false
 }
 
 // registerFlagCompletions completes each flag of cmd whose argument of

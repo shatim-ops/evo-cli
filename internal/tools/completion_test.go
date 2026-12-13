@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -368,6 +369,51 @@ func TestCompleteAny_SubnetDeleteCaseInsensitiveAmbiguity(t *testing.T) {
 	}
 	if ambig := r.CompleteAny(context.Background(), "subnet_delete", []string{"subnet_id", "name"}, "prod"); len(ambig) != 0 {
 		t.Errorf("CompleteAny(subnet_delete, prefix \"prod\") = %+v, want none (ambiguous names omitted)", ambig)
+	}
+}
+
+// Secondary name collision detection must agree with strings.EqualFold across
+// Unicode simple case folding (e.g. Greek Σ and ς, where strings.ToLower
+// produces distinct runes σ and ς): both ambiguous names are omitted while
+// all UUIDs and unambiguous names remain selectable.
+func TestCompleteAny_SubnetDeleteUnicodeEqualFoldAmbiguity(t *testing.T) {
+	const (
+		sigmaUpperID = "00000000-0000-4000-8000-0000000000c1"
+		sigmaFinalID = "00000000-0000-4000-8000-0000000000c2"
+		alphaID      = "00000000-0000-4000-8000-0000000000c3"
+	)
+	if !strings.EqualFold("Σ", "ς") {
+		t.Fatal("precondition failed: strings.EqualFold(\"Σ\", \"ς\") must be true")
+	}
+	cloud := &otherZoneCloud{
+		cancelCloud: cancelCloud{cancel: func() {}},
+		subnets: []*provision.Subnet{
+			{ID: sigmaUpperID, Name: "Σ", AvailabilityZoneID: "z"},
+			{ID: sigmaFinalID, Name: "ς", AvailabilityZoneID: "z"},
+			{ID: alphaID, Name: "alpha", AvailabilityZoneID: "z"},
+		},
+	}
+	r := completionRegistry(t, cloud, completionCfg)
+
+	got := r.CompleteAny(context.Background(), "subnet_delete", []string{"subnet_id", "name"}, "")
+	want := []Candidate{
+		{Value: sigmaUpperID, Note: "Σ"},
+		{Value: sigmaFinalID, Note: "ς"},
+		{Value: alphaID, Note: "alpha"},
+		{Value: "alpha", Note: alphaID},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("CompleteAny(subnet_delete, Σ/ς) = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("CompleteAny(subnet_delete, Σ/ς)[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	for _, prefix := range []string{"Σ", "ς", "σ"} {
+		if ambig := r.CompleteAny(context.Background(), "subnet_delete", []string{"subnet_id", "name"}, prefix); len(ambig) != 0 {
+			t.Errorf("CompleteAny(subnet_delete, prefix %q) = %+v, want none (ambiguous names omitted)", prefix, ambig)
+		}
 	}
 }
 

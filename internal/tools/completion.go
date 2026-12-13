@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -211,7 +212,7 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 	foldName := completionNameFold(tool, arg, c)
 	nameKey := func(name string) string {
 		if foldName {
-			return strings.ToLower(name)
+			return equalFoldKey(name)
 		}
 		return name
 	}
@@ -220,9 +221,9 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 	}
 	for _, it := range items {
 		if v := it[c.field]; v != "" {
-			primaryVals[strings.ToLower(v)] = true
+			primaryVals[equalFoldKey(v)] = true
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
-				primaryVals[strings.ToLower(trimmed)] = true
+				primaryVals[equalFoldKey(trimmed)] = true
 			}
 		}
 		if nameCounts != nil {
@@ -232,7 +233,7 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 		}
 	}
 	var out []Candidate
-	low := strings.ToLower(prefix)
+	low := equalFoldKey(prefix)
 	add := func(v, note string) {
 		// Never mutate Candidate.Value: rewriting control/tab/separator
 		// characters or letting Cobra trim leading/trailing whitespace
@@ -244,7 +245,7 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 			return
 		}
 		note = strings.TrimSpace(output.SanitizeCell(note))
-		if strings.HasPrefix(strings.ToLower(v), low) {
+		if strings.HasPrefix(equalFoldKey(v), low) {
 			out = append(out, Candidate{Value: v, Note: note})
 		}
 	}
@@ -263,13 +264,31 @@ func (r *Registry) completeWith(ctx context.Context, tool, arg string, c complet
 			// primary value (where ID matching wins) or are shared by
 			// multiple items; each item stays unambiguously selectable by
 			// its primary value.
-			if name != "" && !primaryVals[strings.ToLower(name)] && nameCounts[nameKey(name)] == 1 {
+			if name != "" && !primaryVals[equalFoldKey(name)] && nameCounts[nameKey(name)] == 1 {
 				add(name, v)
 			}
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Value < out[j].Value })
 	return out
+}
+
+// equalFoldKey canonicalizes s to a key that agrees with strings.EqualFold:
+// each rune is replaced by the smallest rune in its unicode.SimpleFold orbit,
+// so two strings produce identical keys iff strings.EqualFold(a, b) is true.
+func equalFoldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		minR := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < minR {
+				minR = f
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
 }
 
 // primaryCandidateRefused reports whether a primary Tab candidate would be
