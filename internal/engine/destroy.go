@@ -758,6 +758,10 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	}
 	requireProvenance := rec.Source == state.SourceDeployApply || rec.VMName != ""
 	card, gerr := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
+	if refusedToken(gerr) && ctx.Err() == nil {
+		e.refreshTokenForRetry(ctx)
+		card, gerr = e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
+	}
 	if gerr != nil {
 		if floatingip.ServiceNotFound(gerr) {
 			return true, "", nil
@@ -1004,7 +1008,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	for attempt := 0; attempt < fipReleaseAttempts; attempt++ {
 		// Always verify exact ID, current state, VM attachment, and NAT gateway
 		// before sending DELETE (for every attempt and record status).
-		fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
+		fip, err := e.readFloatingIPForCleanup(ctx, fipID)
 		if floatingip.ServiceNotFound(err) {
 			e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
 			return nil
@@ -1036,10 +1040,34 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 
 var errFloatingIPReleaseUnconfirmed = stderrors.New("floating IP release not confirmed")
 
+func (e *Engine) refreshTokenForRetry(ctx context.Context) {
+	if e.Auth == nil {
+		return
+	}
+	if tok, err := e.Auth.Token(ctx); err == nil {
+		if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
+			ts.SetToken(tok.Value)
+		}
+	}
+}
+
+func (e *Engine) readFloatingIPForCleanup(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, id)
+	if refusedToken(err) && ctx.Err() == nil {
+		e.refreshTokenForRetry(ctx)
+		fip, err = provision.ReadFloatingIPForCleanup(ctx, e.Cloud, id)
+	}
+	return fip, err
+}
+
 // An accepted DELETE can leave the address billed. A definite GET 404 on
 // its recorded ID confirms release. An uncertain read keeps it for retry.
 func (e *Engine) confirmFloatingIPReleased(ctx context.Context, id, ip string, alreadyGone bool) error {
-	gone, _ := floatingip.Gone(ctx, e.Cloud, id)
+	gone, err := floatingip.Gone(ctx, e.Cloud, id)
+	if !gone && refusedToken(err) && ctx.Err() == nil {
+		e.refreshTokenForRetry(ctx)
+		gone, _ = floatingip.Gone(ctx, e.Cloud, id)
+	}
 	if gone {
 		if alreadyGone {
 			e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))

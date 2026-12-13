@@ -96,4 +96,23 @@ func TestPlanMaterialDigest_AndFIPPreviewIntegrity(t *testing.T) {
 	if got, ok := LoadFIPPreview(dir, planA.PlanID, planA.ProjectID); ok {
 		t.Fatalf("LoadFIPPreview accepted preview after material plan change: %+v", got)
 	}
+
+	// MaterialDigest must be invariant to slice ordering (Ports, MetaFields,
+	// SSHKeyFields, SensitiveFields) so reversed cloud/schema lists never
+	// produce a different digest or preview_token.
+	p1 := base("plan-333333333333", "00000000-0000-4000-8000-000000000001", 20)
+	p1.Ports = []int{443, 80, 22}
+	p1.MetaFields = []string{"win_password", "linux_password"}
+	p1.SSHKeyFields = []string{"ssh_key", "public_key"}
+	p1.SensitiveFields = []string{"b_secret", "a_secret"}
+
+	p2 := base("plan-333333333333", "00000000-0000-4000-8000-000000000001", 20)
+	p2.Ports = []int{22, 80, 443}
+	p2.MetaFields = []string{"linux_password", "win_password"}
+	p2.SSHKeyFields = []string{"public_key", "ssh_key"}
+	p2.SensitiveFields = []string{"a_secret", "b_secret"}
+
+	if p1.MaterialDigest() != p2.MaterialDigest() {
+		t.Fatalf("MaterialDigest depended on slice order: %q vs %q", p1.MaterialDigest(), p2.MaterialDigest())
+	}
 }

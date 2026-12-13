@@ -968,3 +968,97 @@ func TestDestroy_ReleaseFloatingIP_RequiresVerifiedCardAllStatusesAndAttempts(t 
 		})
 	}
 }
+
+func TestDestroy_ReleaseFloatingIP_RefusedTokenRetryPreservesR2F1(t *testing.T) {
+	t.Run("one_refused_token_retries_and_releases", func(t *testing.T) {
+		rec := runningRecord()
+		rec.FloatingIPOwned = true
+		eng, cloud, out := destroyFixture(t, rec)
+		eng.Printer = output.NewWithWriters(out, io.Discard, output.ModeJSON, false)
+		var getCalls int
+		cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+			getCalls++
+			if getCalls == 1 {
+				return nil, clerrors.New(clerrors.CodeAuthExpired, "token expired", "")
+			}
+			if len(cloud.deletedFIPs) > 0 {
+				return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+			}
+			return &provision.FloatingIP{ID: id, IPAddress: rec.VMIP, State: "available"}, nil
+		}
+		var result DestroyResult
+		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &result}); err != nil {
+			t.Fatalf("Destroy error: %v", err)
+		}
+		if len(cloud.deletedFIPs) != 1 || cloud.deletedFIPs[0] != rec.FloatingIPID {
+			t.Fatalf("deletedFIPs = %v, want [%s]", cloud.deletedFIPs, rec.FloatingIPID)
+		}
+		if result.Status != "destroyed" || result.CleanupPending {
+			t.Fatalf("result = %+v, want destroyed/false", result)
+		}
+		if active := readActive(t, eng.StateDir); active != nil {
+			t.Fatalf("expected receipt retired, got %+v", active)
+		}
+	})
+
+	t.Run("persistent_refused_token_blocks_delete", func(t *testing.T) {
+		rec := runningRecord()
+		rec.FloatingIPOwned = true
+		eng, cloud, out := destroyFixture(t, rec)
+		eng.Printer = output.NewWithWriters(out, io.Discard, output.ModeJSON, false)
+		var getCalls int
+		cloud.getFloatingIPFn = func(_ context.Context, _ string) (*provision.FloatingIP, error) {
+			getCalls++
+			return nil, clerrors.New(clerrors.CodeAuthExpired, "token expired", "")
+		}
+		var result DestroyResult
+		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &result}); err != nil {
+			t.Fatalf("Destroy error: %v", err)
+		}
+		if getCalls != 2 {
+			t.Fatalf("getCalls = %d, want 2 (initial + 1 token refresh retry)", getCalls)
+		}
+		if len(cloud.deletedFIPs) != 0 {
+			t.Fatalf("deletedFIPs = %v, want 0 when GET keeps failing", cloud.deletedFIPs)
+		}
+		if result.Status != "partial" || !result.CleanupPending {
+			t.Fatalf("result = %+v, want partial/true", result)
+		}
+		if active := readActive(t, eng.StateDir); active == nil || active.FloatingIPID != rec.FloatingIPID {
+			t.Fatalf("state receipt lost: %+v", active)
+		}
+	})
+
+	t.Run("one_refused_token_then_other_vm_blocks_delete", func(t *testing.T) {
+		rec := runningRecord()
+		rec.FloatingIPOwned = true
+		eng, cloud, out := destroyFixture(t, rec)
+		eng.Printer = output.NewWithWriters(out, io.Discard, output.ModeJSON, false)
+		var getCalls int
+		cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+			getCalls++
+			if getCalls == 1 {
+				return nil, clerrors.New(clerrors.CodeAuthExpired, "token expired", "")
+			}
+			return &provision.FloatingIP{
+				ID:        id,
+				IPAddress: rec.VMIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"vm-other"}`),
+			}, nil
+		}
+		var result DestroyResult
+		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &result}); err != nil {
+			t.Fatalf("Destroy error: %v", err)
+		}
+		if len(cloud.deletedFIPs) != 0 {
+			t.Fatalf("deletedFIPs = %v, want 0 for FIP bound to another VM", cloud.deletedFIPs)
+		}
+		if result.Status != "partial" || !result.CleanupPending {
+			t.Fatalf("result = %+v, want partial/true", result)
+		}
+		if active := readActive(t, eng.StateDir); active == nil || active.FloatingIPID != rec.FloatingIPID {
+			t.Fatalf("state receipt lost: %+v", active)
+		}
+	})
+}

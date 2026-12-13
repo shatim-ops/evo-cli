@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -324,6 +325,22 @@ func (p *Plan) MaterialDigest() string {
 	if p == nil {
 		return ""
 	}
+	sortedInts := func(in []int) []int {
+		if len(in) == 0 {
+			return nil
+		}
+		out := slices.Clone(in)
+		slices.Sort(out)
+		return out
+	}
+	sortedStrings := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := slices.Clone(in)
+		slices.Sort(out)
+		return out
+	}
 	payload := struct {
 		PlanID             string            `json:"plan_id"`
 		ProjectID          string            `json:"project_id"`
@@ -355,22 +372,22 @@ func (p *Plan) MaterialDigest() string {
 		Mode:               p.Mode,
 		VM:                 p.VM,
 		Network:            p.Network,
-		Ports:              p.Ports,
+		Ports:              sortedInts(p.Ports),
 		PortsSource:        p.PortsSource,
 		SSH:                p.SSH,
 		Cost:               p.Cost,
 		ComposeRequired:    p.ComposeRequired,
 		ComposeFile:        p.ComposeFile,
-		MetaFields:         p.MetaFields,
+		MetaFields:         sortedStrings(p.MetaFields),
 		MetaStatic:         p.MetaStatic,
 		PublicKey:          p.PublicKey,
 		CallerSSHKey:       p.CallerSSHKey,
 		SSHKeyFingerprint:  p.SSHKeyFingerprint,
-		SSHKeyFields:       p.SSHKeyFields,
+		SSHKeyFields:       sortedStrings(p.SSHKeyFields),
 		MetaSchemaVerified: p.MetaSchemaVerified,
 		CallerMetaKey:      p.CallerMetaKey,
 		CallerMetaPassword: p.CallerMetaPassword,
-		SensitiveFields:    p.SensitiveFields,
+		SensitiveFields:    sortedStrings(p.SensitiveFields),
 		UserKeysHash:       p.UserKeysHash,
 	}
 	b, _ := json.Marshal(payload)

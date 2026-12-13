@@ -382,12 +382,14 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 // literally. The TTL of the token is not masked: the world's clock is stopped
 // (stoppedClock).
 var (
-	planID        = regexp.MustCompile(`plan-[0-9a-f]{12,}`)
-	previewIDJSON = regexp.MustCompile(`("preview_id":\s*")([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(")`)
-	previewIDText = regexp.MustCompile(`(preview_id:\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
-	stamp         = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
-	planName      = regexp.MustCompile(`-\d{8}-\d{4}\b`)
-	latency       = regexp.MustCompile(`reachable \(\d+(\.\d)?m?s\)`)
+	planID           = regexp.MustCompile(`plan-[0-9a-f]{12,}`)
+	previewIDJSON    = regexp.MustCompile(`("preview_id":\s*")([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(")`)
+	previewIDText    = regexp.MustCompile(`(preview_id:\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
+	previewTokenJSON = regexp.MustCompile(`("preview_token":\s*")pt-[0-9a-f]{24}(")`)
+	previewTokenText = regexp.MustCompile(`((?:preview[_ ]token|токен превью):\s+)pt-[0-9a-f]{24}\b`)
+	stamp            = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
+	planName         = regexp.MustCompile(`-\d{8}-\d{4}\b`)
+	latency          = regexp.MustCompile(`reachable \(\d+(\.\d)?m?s\)`)
 	// failedReads: the reads of a wait that ended at its limit — how many
 	// fit in it depends on the clock of the call (waitReads).
 	failedReads = regexp.MustCompile(`"failed_reads": \d+`)
@@ -401,6 +403,8 @@ func sameVolatile(s string) string {
 	s = planID.ReplaceAllString(sameJobID(s), "plan-<id>")
 	s = previewIDJSON.ReplaceAllString(s, `${1}<preview-id>${3}`)
 	s = previewIDText.ReplaceAllString(s, `${1}<preview-id>`)
+	s = previewTokenJSON.ReplaceAllString(s, `${1}<preview-token>${2}`)
+	s = previewTokenText.ReplaceAllString(s, `${1}<preview-token>`)
 	s = stamp.ReplaceAllString(s, "<time>")
 	s = planName.ReplaceAllString(s, "-<minute>")
 	s = deployKey.ReplaceAllString(s, "SHA256:<deploy key>$1")
@@ -416,6 +420,18 @@ func TestParity_SameVolatileKeepsDeterministicFIPNamesLiteral(t *testing.T) {
 	}
 	if base == fallback {
 		t.Fatalf("base and occupied-name fallback compared equal after normalization: %s", base)
+	}
+	if got := sameVolatile(`{"preview_token":"pt-0123456789abcdef01234567"}`); got != `{"preview_token":"<preview-token>"}` {
+		t.Fatalf("preview_token JSON normalization = %s", got)
+	}
+	if got := sameVolatile("  preview token: pt-0123456789abcdef01234567\n"); got != "  preview token: <preview-token>\n" {
+		t.Fatalf("preview token EN text normalization = %s", got)
+	}
+	if got := sameVolatile("  токен превью: pt-0123456789abcdef01234567\n"); got != "  токен превью: <preview-token>\n" {
+		t.Fatalf("preview token RU text normalization = %s", got)
+	}
+	if got := sameVolatile("  plan: plan-0123456789ab\n"); strings.Contains(got, "<preview-token>") {
+		t.Fatalf("human preview without preview token must not match <preview-token>: %s", got)
 	}
 }
 
