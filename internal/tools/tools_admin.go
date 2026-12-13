@@ -64,11 +64,6 @@ const (
 	maxAdminErrorBody = 64 << 10
 )
 
-func tokenGETRaw(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]byte, int, error) {
-	data, status, _, err := tokenGETRawWithAuth(ctx, tp, rawurl)
-	return data, status, err
-}
-
 func tokenGETRawWithAuth(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]byte, int, []string, error) {
 	tok, err := tp.Token(ctx)
 	if err != nil {
@@ -95,10 +90,6 @@ func tokenGETRawWithAuth(ctx context.Context, tp auth.TokenProvider, rawurl stri
 	}
 	data, status, err := httpretry.ReadAPIResponse(req, resp, limit)
 	return data, status, authVals, err
-}
-
-func adminStatusError(status int, data []byte) error {
-	return adminStatusErrorWithAuth(status, data)
 }
 
 func adminStatusErrorFor(authVals []string) func(int, []byte) error {

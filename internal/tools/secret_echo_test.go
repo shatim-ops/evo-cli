@@ -180,6 +180,15 @@ type adminRTFunc func(*http.Request) (*http.Response, error)
 
 func (f adminRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func tokenGETRaw(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]byte, int, error) {
+	data, status, _, err := tokenGETRawWithAuth(ctx, tp, rawurl)
+	return data, status, err
+}
+
+func adminStatusError(status int, data []byte) error {
+	return adminStatusErrorWithAuth(status, data)
+}
+
 func TestTokenGETRaw_AdminErrorBodyBoundedAndFailClosed(t *testing.T) {
 	oldLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(oldLang) })
