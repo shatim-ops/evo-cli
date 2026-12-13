@@ -366,7 +366,7 @@
 | `evo tg get` | `tg_get` | id | — | — | — | — |
 | `evo tg list` | `tg_list` | — | — | — | — | — |
 | `evo vm console` | `vm_console` | vm_id\|name | — | — | — | — |
-| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | — | confirmed, project_id, region | pairs:image_metadata, render |
+| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | retry_confirmation | confirmed, project_id, region | pairs:image_metadata, render |
 | `evo vm delete` | `destroy` | vm_id\|name | — | — | confirmed | — |
 | `evo vm flavors` | `list_flavors` | — | — | — | — | — |
 | `evo vm get` | `vm_get` | vm_id\|name | — | — | — | render |

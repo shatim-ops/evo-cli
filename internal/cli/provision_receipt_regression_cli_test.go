@@ -1,0 +1,523 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
+)
+
+// End-to-end CLI and MCP stdio regression test: after a transport drop on
+// POST /api/v1.1/vms leaves an open sent provision receipt while GET /api/v1/vms
+// is temporarily empty, repeating with the prior --yes or confirmed=true must
+// stop without sending a second POST (total POST /api/v1.1/vms == 1).
+func TestProvisionLostCreate_NoDuplicatePOST_CLIAndMCP(t *testing.T) {
+	setupLostCreateWorld := func(t *testing.T) (parityWorld, func() int, func(bool)) {
+		t.Helper()
+		w, _ := withJSONWorld(t)
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			if jc, ok := e.Cloud.(jsonCloud); ok {
+				e.Cloud = cutProvisionCloud{jsonCloud: jc}
+			}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		var mu sync.Mutex
+		postCount := 0
+		dropPost := true
+		inner := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" {
+				p := r.URL.Path
+				switch {
+				case r.Method == http.MethodPost && (p == "/api/v1.1/vms" || p == "/api/v1/vms"):
+					mu.Lock()
+					postCount++
+					n := postCount
+					drop := dropPost
+					mu.Unlock()
+					if drop {
+						return nil, errors.New("connection reset by peer")
+					}
+					id := fmt.Sprintf("dddddddd-dddd-4ddd-8ddd-%012d", n)
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(rec, `{"id":%q,"name":"qa-lost","state":"creating"}`, id)
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
+					id := p[strings.LastIndex(p, "/")+1:]
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(rec, `{"id":%q,"name":"qa-lost","state":"creating"}`, id)
+					return rec.Result(), nil
+				case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+					// Temporarily empty list while accepted VM is not yet listed.
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(rec, `{"items":[]}`)
+					return rec.Result(), nil
+				}
+			}
+			return inner(r)
+		}
+		getPosts := func() int {
+			mu.Lock()
+			defer mu.Unlock()
+			return postCount
+		}
+		setDrop := func(v bool) {
+			mu.Lock()
+			dropPost = v
+			mu.Unlock()
+		}
+		return w, getPosts, setDrop
+	}
+
+	t.Run("CLI --yes repeat while list is empty keeps POST==1", func(t *testing.T) {
+		w, posts, setDrop := setupLostCreateWorld(t)
+		dir := intent.Dir(w.dir)
+		oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+		t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+		confirm.StdinIsTTY = func() bool { return false }
+
+		newProcess()
+		code, _, _ := runCLI(t, "", "--json", "--yes", "vm", "create", "qa-lost",
+			"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+		if code == 0 || posts() != 1 {
+			t.Fatalf("first lost vm create: code=%d posts=%d, want non-zero and posts=1", code, posts())
+		}
+		if left := intent.Pending(dir); len(left) != 1 || !left[0].Sent {
+			t.Fatalf("expected 1 open sent receipt, got %+v", left)
+		}
+		setDrop(false)
+
+		// Repeat with original --yes while list is still empty: must exit 3 and keep POST == 1.
+		for attempt := 1; attempt <= 2; attempt++ {
+			newProcess()
+			code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "create", "qa-lost",
+				"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+			if code != 3 || posts() != 1 {
+				t.Fatalf("CLI repeat #%d with --yes: code=%d posts=%d, want code=3 posts=1\nstdout: %s\nstderr: %s",
+					attempt, code, posts(), out, errOut)
+			}
+			if len(intent.Pending(dir)) != 1 {
+				t.Fatalf("CLI repeat #%d must keep open receipt: %+v", attempt, intent.Pending(dir))
+			}
+		}
+
+		// Interactive person saying 'n' sends nothing and keeps the open receipt.
+		confirm.StdinIsTTY = func() bool { return true }
+		confirm.Stdin = strings.NewReader("n\n")
+		newProcess()
+		code, _, _ = runCLI(t, "", "vm", "create", "qa-lost",
+			"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+		if code != 3 || posts() != 1 || len(intent.Pending(dir)) != 1 {
+			t.Fatalf("interactive decline: code=%d posts=%d pending=%+v", code, posts(), intent.Pending(dir))
+		}
+
+		// Interactive person explicitly approving 'y' authorizes one new POST.
+		confirm.Stdin = strings.NewReader("y\n")
+		newProcess()
+		code, out, errOut := runCLI(t, "", "vm", "create", "qa-lost",
+			"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+		if code != 0 || posts() != 2 {
+			t.Fatalf("interactive approval: code=%d posts=%d, want code=0 posts=2\nstdout: %s\nstderr: %s", code, posts(), out, errOut)
+		}
+	})
+
+	t.Run("MCP confirmed=true repeat while list is empty keeps POST==1", func(t *testing.T) {
+		w, posts, setDrop := setupLostCreateWorld(t)
+		dir := intent.Dir(w.dir)
+		newProcess()
+		agent := mcp.New(toolEngine, "fixture")
+		declareStateDir(agent)
+
+		args := map[string]any{
+			"name":           "qa-lost",
+			"no_public_ip":   true,
+			"wait":           false,
+			"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
+			"confirmed":      true,
+		}
+		r1, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": args})
+		if !r1.isErr || posts() != 1 {
+			t.Fatalf("initial MCP lost create: %+v posts=%d", r1, posts())
+		}
+		if left := intent.Pending(dir); len(left) != 1 || !left[0].Sent {
+			t.Fatalf("expected 1 open sent receipt, got %+v", left)
+		}
+		setDrop(false)
+
+		// Blind retry with confirmed=true must stop and keep POST == 1.
+		r2, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": args})
+		if !r2.isErr || posts() != 1 {
+			t.Fatalf("MCP repeat #1: expected error and posts=1, got %+v posts=%d", r2, posts())
+		}
+		var m2 map[string]any
+		_ = json.Unmarshal([]byte(r2.text), &m2)
+		interrupted, _ := m2["interrupted"].(map[string]any)
+		token, _ := interrupted["retry_confirmation"].(string)
+		if m2["status"] != "confirmation_required" || token == "" {
+			t.Fatalf("MCP repeat #1 missing confirmation_required + retry_confirmation: %s", r2.text)
+		}
+
+		// Second blind retry without token still keeps POST == 1.
+		r3, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": args})
+		if !r3.isErr || posts() != 1 {
+			t.Fatalf("MCP repeat #2 without token must keep posts=1: %+v posts=%d", r3, posts())
+		}
+
+		// Explicit retry_confirmation authorizes one new POST.
+		approvedArgs := copyArgs(args)
+		approvedArgs["retry_confirmation"] = token
+		r4, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{"name": "provision", "arguments": approvedArgs})
+		if r4.isErr || posts() != 2 {
+			t.Fatalf("MCP retry with explicit token failed: %+v posts=%d", r4, posts())
+		}
+	})
+}
+
+// End-to-end CLI and MCP regression test: confirmed deletion of a private VM
+// with --release-ip=false / release_ip=false settles its own pending provision
+// receipt (both with accepted_id and with a unique ID-less cut receipt) while
+// leaving an identically named VM's receipt in another project untouched.
+func TestPrivateVMDelete_ReleaseIPFalseSettlesOwnReceiptOnly_CLIAndMCP(t *testing.T) {
+	const (
+		projA = pvProject
+		projB = "22222222-2222-4222-8222-222222222222"
+		vmA   = "dddddddd-dddd-4ddd-8ddd-ddddddddd501"
+		vmB   = "dddddddd-dddd-4ddd-8ddd-ddddddddd502"
+	)
+
+	for _, tc := range []struct {
+		name           string
+		withAcceptedID bool
+		viaMCP         bool
+	}{
+		{"CLI unique name without accepted_id", false, false},
+		{"CLI with accepted_id", true, false},
+		{"MCP unique name without accepted_id", false, true},
+		{"MCP with accepted_id", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				if jc, ok := e.Cloud.(jsonCloud); ok {
+					e.Cloud = cutProvisionCloud{jsonCloud: jc}
+				}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			var mu sync.Mutex
+			vms := map[string]map[string]string{
+				projA: {vmA: "qa-same"},
+				projB: {vmB: "qa-same"},
+			}
+			inner := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					p := r.URL.Path
+					proj := r.URL.Query().Get("project_id")
+					switch {
+					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+						mu.Lock()
+						items := []map[string]any{}
+						for id, name := range vms[proj] {
+							items = append(items, map[string]any{
+								"id": id, "name": name, "state": "running",
+								"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+								"flavor":            map[string]any{"id": pvFlavor, "name": "gen-2-4"},
+								"interfaces": []any{map[string]any{
+									"id": parityNIC, "name": "eth0", "type": "regular",
+									"ip_address": "192.0.2.5", "primary": true, "state": "created",
+								}},
+							})
+						}
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
+						id := p[strings.LastIndex(p, "/")+1:]
+						mu.Lock()
+						name := ""
+						for _, m := range vms {
+							if n, ok := m[id]; ok {
+								name = n
+								break
+							}
+						}
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if name == "" {
+							rec.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(rec, `{"detail":"vm not found"}`)
+							return rec.Result(), nil
+						}
+						_, _ = fmt.Fprintf(rec, `{"id":%q,"name":%q,"state":"running"}`, id, name)
+						return rec.Result(), nil
+					case r.Method == http.MethodDelete && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
+						id := p[strings.LastIndex(p, "/")+1:]
+						mu.Lock()
+						found := false
+						if proj != "" {
+							if _, ok := vms[proj][id]; ok {
+								delete(vms[proj], id)
+								found = true
+							}
+						} else {
+							for _, m := range vms {
+								if _, ok := m[id]; ok {
+									delete(m, id)
+									found = true
+									break
+								}
+							}
+						}
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						if !found {
+							rec.WriteHeader(http.StatusNotFound)
+							return rec.Result(), nil
+						}
+						rec.WriteHeader(http.StatusNoContent)
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(rec, `{"items":[]}`)
+						return rec.Result(), nil
+					}
+				}
+				return inner(r)
+			}
+
+			dir := intent.Dir(w.dir)
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fp := intent.KeyFingerprint(eng.Config.KeyID)
+			t0 := clock.Now().Add(-2 * time.Minute)
+			recAIn := intent.Intent{
+				Tool: "provision", Name: "qa-same", ProjectID: projA,
+				Key: eng.Maker(), KeyFingerprint: fp,
+				PID: 999999, StartedAt: t0, Sent: true, Ended: true,
+			}
+			recBIn := intent.Intent{
+				Tool: "provision", Name: "qa-same", ProjectID: projB,
+				Key: eng.Maker(), KeyFingerprint: fp,
+				PID: 999999, StartedAt: t0, Sent: true, Ended: true,
+			}
+			if tc.withAcceptedID {
+				recAIn.AcceptedID = vmA
+				recBIn.AcceptedID = vmB
+			}
+			recA, err := intent.Open(dir, recAIn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recB, err := intent.Open(dir, recBIn)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.viaMCP {
+				t.Setenv("CLOUDRU_PROJECT_ID", projB)
+				newProcess()
+				agent := mcp.New(toolEngine, "fixture")
+				declareStateDir(agent)
+				reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					"name": "destroy",
+					"arguments": map[string]any{
+						"vm_id":      vmB,
+						"release_ip": false,
+						"confirmed":  true,
+					},
+				})
+				if reply.isErr || reply.rpcErr != "" || !strings.Contains(reply.text, `"ok"`) {
+					t.Fatalf("MCP destroy(release_ip=false) failed: %+v", reply)
+				}
+			} else {
+				newProcess()
+				code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "delete", vmB,
+					"--project-id", projB, "--release-ip=false")
+				if code != 0 || !strings.Contains(out, `"ok"`) {
+					t.Fatalf("CLI vm delete --release-ip=false failed (code=%d): %s %s", code, out, errOut)
+				}
+			}
+
+			assertReceiptFilesAbsent(t, dir, recB.ID)
+			assertReceiptPresent(t, dir, recA.ID)
+			left := intent.Pending(dir)
+			if len(left) != 1 || left[0].ID != recA.ID {
+				t.Fatalf("expected only project A receipt %s left, got %+v", recA.ID, left)
+			}
+		})
+	}
+}
+
+// End-to-end CLI regression test: after POST /api/v1.1/vms returns a VM UUID,
+// repeated GET /api/v1/vms/<id> failures until poll timeout exit with
+// VM_PROVISION_FAILED while preserving the open receipt with the exact same
+// accepted_id and sent=true until explicit reconciliation or VM deletion.
+func TestProvisionPollGETDropTimeout_KeepsAcceptedIDReceipt_CLI(t *testing.T) {
+	const vmUUID = "dddddddd-dddd-4ddd-8ddd-ddddddddd601"
+	w, _ := withJSONWorld(t)
+	prevEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prevEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		if jc, ok := e.Cloud.(jsonCloud); ok {
+			e.Cloud = cutProvisionCloud{jsonCloud: jc}
+		}
+		e.Timings.VMPollTimeout = 80 * time.Millisecond
+		e.Timings.VMPollInterval = 10 * time.Millisecond
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prevEngine })
+
+	var mu sync.Mutex
+	dropGet := true
+	vmPresent := false
+	inner := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "compute.api.cloud.ru" {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodPost && (p == "/api/v1.1/vms" || p == "/api/v1/vms"):
+				mu.Lock()
+				vmPresent = true
+				mu.Unlock()
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(rec, `{"id":%q,"name":"qa-poll","state":"creating"}`, vmUUID)
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
+				mu.Lock()
+				drop := dropGet
+				present := vmPresent
+				mu.Unlock()
+				if drop {
+					return nil, errors.New("connection reset by peer")
+				}
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				if !present {
+					rec.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(rec, `{"detail":"vm not found"}`)
+					return rec.Result(), nil
+				}
+				_, _ = fmt.Fprintf(rec, `{"id":%q,"name":"qa-poll","state":"creating"}`, vmUUID)
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+				mu.Lock()
+				present := vmPresent && !dropGet
+				mu.Unlock()
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				if !present {
+					_, _ = io.WriteString(rec, `{"items":[]}`)
+					return rec.Result(), nil
+				}
+				_ = json.NewEncoder(rec).Encode(map[string]any{"items": []map[string]any{{
+					"id": vmUUID, "name": "qa-poll", "state": "creating",
+					"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+					"flavor":            map[string]any{"id": pvFlavor, "name": "gen-2-4"},
+					"interfaces": []any{map[string]any{
+						"id": parityNIC, "name": "eth0", "type": "regular",
+						"ip_address": "192.0.2.5", "primary": true, "state": "created",
+					}},
+				}}})
+				return rec.Result(), nil
+			case r.Method == http.MethodDelete && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
+				mu.Lock()
+				vmPresent = false
+				mu.Unlock()
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusNoContent)
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{"items":[]}`)
+				return rec.Result(), nil
+			}
+		}
+		return inner(r)
+	}
+
+	newProcess()
+	code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "create", "qa-poll",
+		"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=true")
+	if code != 1 || !strings.Contains(out+errOut, "VM_PROVISION_FAILED") {
+		t.Fatalf("expected exit 1 VM_PROVISION_FAILED, got code=%d\nstdout: %s\nstderr: %s", code, out, errOut)
+	}
+
+	dir := intent.Dir(w.dir)
+	pending := intent.Pending(dir)
+	if len(pending) != 1 || pending[0].AcceptedID != vmUUID || !pending[0].Sent || !pending[0].Ended {
+		t.Fatalf("expected preserved receipt with accepted_id=%s and sent=true, got %+v", vmUUID, pending)
+	}
+	recID := pending[0].ID
+
+	// Next read warns with the same UUID.
+	newProcess()
+	listCode, _, listErr := runCLI(t, "", "--json", "vm", "list")
+	if listCode != 0 || !strings.Contains(listErr, vmUUID) {
+		t.Fatalf("expected vm list stderr warning naming %s (code=%d): %s", vmUUID, listCode, listErr)
+	}
+
+	// History records the same resource_id with outcome=unknown.
+	lines := journalLines(t, w.dir)
+	if !slices.ContainsFunc(lines, func(l history.Line) bool {
+		return l.IntentID == recID && l.Outcome == history.Unknown && l.ResourceID == vmUUID
+	}) {
+		t.Fatalf("history missing unknown line for %s (vm %s): %+v", recID, vmUUID, lines)
+	}
+
+	// Confirmed VM delete (including --release-ip=false) closes the preserved receipt.
+	mu.Lock()
+	dropGet = false
+	mu.Unlock()
+	newProcess()
+	delCode, delOut, delErr := runCLI(t, "", "--json", "--yes", "vm", "delete", vmUUID, "--release-ip=false")
+	if delCode != 0 || !strings.Contains(delOut, `"ok"`) {
+		t.Fatalf("vm delete failed (code=%d): %s %s", delCode, delOut, delErr)
+	}
+	assertReceiptFilesAbsent(t, dir, recID)
+}

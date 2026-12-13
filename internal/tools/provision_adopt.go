@@ -131,7 +131,7 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 const continuedVMArg = "vm_id"
 
 // continuedVMDesc is the description of continuedVMArg in a schema.
-const continuedVMDesc = "next_args: its VM"
+const continuedVMDesc = "next_args VM"
 
 // continuedVM checks the VM a next step goes on with (D102; R-85, «Риск»,
 // conclusion 125). The step of provision and deploy_apply carries the

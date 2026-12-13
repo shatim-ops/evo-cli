@@ -261,9 +261,9 @@ func TestSettleCreatedByDelete_ProvisionRecordedVMID(t *testing.T) {
 }
 
 // Verify every safety condition for closing cut creates on delete:
-// already_deleted, partial/pending cleanup, release_ip=false, deleting,
+// already_deleted, partial/pending cleanup, deleting,
 // different key or project, later start, in-flight, held, missing target ID,
-// and project-bound isolation.
+// and project-bound isolation, plus confirmed delete with release_ip=false.
 func TestSettleCreatedByDelete_SafetyConditions(t *testing.T) {
 	const vmMine = "00000000-0000-4000-8000-000000000401"
 	t0 := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
@@ -304,10 +304,10 @@ func TestSettleCreatedByDelete_SafetyConditions(t *testing.T) {
 			wantClosed: false,
 		},
 		{
-			name:       "release_ip false keeps open create",
+			name:       "release_ip false closes matching create when cleanup_pending is false",
 			deleteArgs: map[string]any{"vm_id": vmMine, "release_ip": false, "confirmed": true},
 			deleteOut:  `{"status":"ok","deleted_vm":"` + vmMine + `","cleanup_pending":false}`,
-			wantClosed: false,
+			wantClosed: true,
 		},
 		{
 			name:       "deleting in progress keeps open create",
@@ -2127,9 +2127,10 @@ func TestSettleCreatedByDelete_AmbiguousDuplicateNamesKeepReceiptsOpen(t *testin
 }
 
 // Regression tests for settling a held provision receipt (wait=false,
-// status=creating, target=vm_id=<uuid>) on confirmed full VM deletion, while
-// preserving all negative controls (other UUID, already_deleted,
-// release_ip=false, cleanup_pending, other project, other key).
+// status=creating, target=vm_id=<uuid>) on confirmed full VM deletion (with
+// default or release_ip=false when no cleanup remains), while preserving all
+// negative controls (other UUID, already_deleted, cleanup_pending, other
+// project, other key).
 func TestSettleCreatedByDelete_HeldProvisionWithVMID(t *testing.T) {
 	const (
 		projA   = "11111111-1111-4111-8111-111111111111"
@@ -2243,12 +2244,6 @@ func TestSettleCreatedByDelete_HeldProvisionWithVMID(t *testing.T) {
 				deleteProj: projA,
 				deleteArgs: map[string]any{"vm_id": vmMine, "confirmed": true},
 				deleteOut:  `{"status":"already_deleted","deleted_vm":"` + vmMine + `"}`,
-			},
-			{
-				name:       "release_ip false",
-				deleteProj: projA,
-				deleteArgs: map[string]any{"vm_id": vmMine, "release_ip": false, "confirmed": true},
-				deleteOut:  `{"status":"ok","deleted_vm":"` + vmMine + `","cleanup_pending":false}`,
 			},
 			{
 				name:       "cleanup_pending true",

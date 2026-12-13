@@ -32,6 +32,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -283,6 +284,9 @@ type callRecords struct {
 	// open is the record the call opened (beginIntent), with hasOpen.
 	open    intent.Intent
 	hasOpen bool
+	// retireOnSend holds superseded open receipts approved by an explicit
+	// retry_confirmation decision; they close once the new write is marked sent.
+	retireOnSend []intent.Intent
 
 	// deletedProject, deletedNames, and deletedParent carry the cloud-verified
 	// canonical project ID, name(s), and optional parent ("arg=id") read by a
@@ -403,6 +407,10 @@ func markSent(ctx context.Context, parties func() []string) (marked bool, err er
 		return false, err
 	}
 	c.open.Sent = true
+	for _, old := range c.retireOnSend {
+		intent.Close(old, history.Outcome{Result: history.Unknown})
+	}
+	c.retireOnSend = nil
 	return true, nil
 }
 
@@ -463,7 +471,7 @@ func New(factory EngineFactory) *Registry {
 			// it outside properties, which declares actual consent gates.
 			t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
 		}
-		if networkCreate(t.Name) {
+		if networkCreate(t.Name) || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
 			declareRetryConfirmation(*t)
 		}
 		if t.Decl.Irreversible {

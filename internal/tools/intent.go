@@ -172,7 +172,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				rec.Zone = parsed.Region
 			}
 		}
-		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) {
+		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) || (rec.AcceptedID != "" && answerAcceptedPollTimeout(answer)) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
 			// call changed nothing, whatever cut it («Риск», conclusion
@@ -377,15 +377,11 @@ func isUnchangedDeploy(answer string) bool {
 // settleCreatedByDelete closes earlier cut create intents of the same target
 // once its declared delete (Decl.Created.delete) finishes deleting the resource.
 // An already_deleted answer, a partial/pending cleanup, a delete marker in a
-// versioned S3 bucket, or a delete that skips releasing resources the create
-// may have made (release_ip=false or retained FIP) leaves open create records
-// intact so no billed remainder is hidden.
+// versioned S3 bucket, or a retained non-evo floating IP leaves open create
+// records intact so no unconfirmed remainder is hidden.
 func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done intent.Intent, args map[string]any, out history.Outcome, eng *engine.Engine) {
 	d, isDelete := deleteOf(done.Tool)
 	if !isDelete || out.Result != history.Deleted || out.CleanupPending || out.ResourceID == "" {
-		return
-	}
-	if release, given := args["release_ip"].(bool); given && !release {
 		return
 	}
 	isS3 := groupOf(done.Tool) == "s3"
@@ -1634,7 +1630,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			held = append(held, in)
 		}
 	}
-	if len(held) == 0 || answerOutcomeUnknown(answer) || answerStatus(answer) == "confirmation_required" ||
+	if len(held) == 0 || answerOutcomeUnknown(answer) || answerAcceptedPollTimeout(answer) || answerStatus(answer) == "confirmation_required" ||
 		refusedTheCall[answerReason(answer)] || (isErr && answerReason(answer) == "") {
 		return
 	}
@@ -1927,6 +1923,24 @@ func answerOutcomeUnknown(answer string) bool {
 		}
 	}
 	return intent.OutcomeUnknown(answerReason(answer), answerHTTPStatus(answer))
+}
+
+// answerAcceptedPollTimeout reports a VM provisioning poll timeout after the
+// cloud already accepted the create and returned a VM UUID. Keeping the open
+// receipt preserves the accepted UUID until explicit reconciliation or VM
+// deletion, matching SIGKILL in the same polling phase.
+func answerAcceptedPollTimeout(answer string) bool {
+	if answerReason(answer) != clierrors.CodeVMProvisionFailed {
+		return false
+	}
+	var a struct {
+		Status   string `json:"status"`
+		VMStatus string `json:"vm_status"`
+	}
+	if json.Unmarshal([]byte(answer), &a) != nil {
+		return false
+	}
+	return a.Status == "timeout" || a.VMStatus == "timeout"
 }
 
 // answerHTTPStatus is the status of the API's answer a tool's error answer
@@ -2239,6 +2253,10 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 		if isNamelessCreateByID(in.Tool) {
 			return head + i18n.Tf(" — check %s for %s; run evo doctor to check the list and close the record if it was created",
 				" — проверьте %s по %s; запустите evo doctor — он проверит список и закроет запись, если ресурс создан", listTool, name)
+		}
+		if decls[in.Tool].RetryReview != nil {
+			return head + i18n.Tf(" — check %s for %s; run evo doctor to close the record if it was created (if it is not there, repeating %s requires a fresh confirmation while the outcome is unknown)",
+				" — проверьте %s по %s; запустите evo doctor, чтобы закрыть запись, если ресурс создан (если его нет, повтор %s потребует отдельного подтверждения, пока исход неизвестен)", listTool, name, tool)
 		}
 		return head + i18n.Tf(" — check %s for %s; run evo doctor to close the record if it was created (if it is not there, repeating %s with the same arguments settles it)",
 			" — проверьте %s по %s; запустите evo doctor, чтобы закрыть запись, если ресурс создан (если его нет, повтор %s с теми же аргументами закроет запись)", listTool, name, tool)

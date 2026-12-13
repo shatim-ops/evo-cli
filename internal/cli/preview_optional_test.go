@@ -51,6 +51,7 @@ var optionalLeftOut = map[string]string{
 	"dns_record_create retry_confirmation":          "issued only after an interrupted record creation",
 	"vpc_route_create retry_confirmation":           "issued only after an interrupted route creation",
 	"snat_create retry_confirmation":                "issued only after an interrupted gateway creation",
+	"provision retry_confirmation":                  "issued only after an interrupted VM creation",
 	"deploy image":                                  "an alternative of image_id",
 	"backup_create disk_id":                         "an alternative of vm_id: one backup is of one resource",
 	"sg_rule_create remote_group":                   "an alternative of cidr",

@@ -327,8 +327,8 @@ func TestIntent_CutDiskCreateClosedByDiskDeleteByUUID_CLIAndMCP(t *testing.T) {
 // End-to-end regression test (CLI + MCP + evo doctor + .evo/intents files):
 // an interrupted provision (evo vm create) without AcceptedID is closed by a
 // confirmed vm delete / MCP destroy by UUID (without cleanup_pending), while
-// negative cases (other VM UUID, release_ip=false, retained non-evo FIP,
-// already_deleted 404, different key) leave the receipt open.
+// negative cases (other VM UUID, retained non-evo FIP,
+// already_deleted 404, different key, different project) leave the receipt open.
 func TestIntent_CutProvisionClosedByVMDeleteByUUID_CLIAndMCP(t *testing.T) {
 	const (
 		vmMine     = "dddddddd-dddd-4ddd-8ddd-ddddddddd009"
@@ -539,7 +539,6 @@ func TestIntent_CutProvisionClosedByVMDeleteByUUID_CLIAndMCP(t *testing.T) {
 			wantStatus     string
 		}{
 			{"other VM UUID", vmOther, nil, false, false, "ok"},
-			{"release_ip false", vmMine, []string{"--release-ip=false"}, false, false, "ok"},
 			{"retained non-evo FIP keeps cleanup_pending", vmMine, nil, true, false, "ok"},
 			{"already_deleted 404", vmGone, nil, false, false, "already_deleted"},
 			{"different CLOUDRU_KEY_ID", vmMine, nil, false, true, "ok"},
@@ -1071,11 +1070,11 @@ func TestIntent_DuplicateDiskNameAmbiguity_CLIAndMCP(t *testing.T) {
 // End-to-end CLI and MCP regression test for accepted VM create with
 // --wait=false (status=creating, held receipt with target=vm_id=<uuid>):
 //   - confirmed full VM deletion (DELETE 204 -> GET 404, no cleanup_pending,
-//     no release_ip=false) via CLI or MCP closes the held provision receipt
-//     (1 -> 0), even when the VM was renamed before deletion, and leaves
-//     doctor and MCP pending_operations clean;
+//     with default or --release-ip=false) via CLI or MCP closes the held
+//     provision receipt (1 -> 0), even when the VM was renamed before deletion,
+//     and leaves doctor and MCP pending_operations clean;
 //   - negative controls (other VM UUID, already_deleted 404,
-//     --release-ip=false, retained FIP / cleanup_pending, different
+//     retained FIP / cleanup_pending, different
 //     --project-id, different CLOUDRU_KEY_ID) keep the held receipt open.
 func TestIntent_AcceptedProvisionWaitFalseClosedByVMDelete_CLIAndMCP(t *testing.T) {
 	const (
@@ -1289,7 +1288,6 @@ func TestIntent_AcceptedProvisionWaitFalseClosedByVMDelete_CLIAndMCP(t *testing.
 		}{
 			{"other VM UUID", vmOther, nil, false, false, 0, "ok"},
 			{"already_deleted 404", vmGone, nil, false, false, 0, "already_deleted"},
-			{"release_ip false", vmMine, []string{"--release-ip=false"}, false, false, 0, "ok"},
 			{"retained non-evo FIP keeps cleanup_pending", vmMine, nil, true, false, 0, "ok"},
 			{"different --project-id", vmMine, []string{"--project-id", otherProj}, false, false, 2, ""},
 			{"different CLOUDRU_KEY_ID", vmMine, nil, false, true, 2, ""},
