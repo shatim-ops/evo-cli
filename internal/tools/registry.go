@@ -554,6 +554,7 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 		}
 		return plain(ctx, args)
 	}
+	next = withCallerDeadlineMessage(next)
 	if fn := t.Decl.ValidateArgs; fn != nil {
 		inner := next
 		next = func(ctx context.Context, args map[string]any) (string, bool) {

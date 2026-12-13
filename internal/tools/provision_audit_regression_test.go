@@ -19,6 +19,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -614,5 +615,69 @@ func TestDoctor_AcceptedIDNotClosedBySameNameOtherUUID(t *testing.T) {
 				t.Fatalf("%s: receipt A (%s) must remain open, got %+v", tc.tool, idA, left)
 			}
 		})
+	}
+}
+
+// Regression test: when provisionReserve waits on the target lock and hits
+// context.DeadlineExceeded or context.Canceled, the returned error must carry
+// localized CLI-language context in both ru and en and send zero POSTs.
+func TestProvisionReceipt_LockWaitDeadlineAndCancelLocalized(t *testing.T) {
+	const projA = "11111111-1111-4111-8111-111111111111"
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		for _, mode := range []string{"deadline", "cancel"} {
+			t.Run(lang+"/"+mode, func(t *testing.T) {
+				i18n.SetLang(lang)
+				t.Setenv(config.EnvConfigDir, t.TempDir())
+				root := t.TempDir()
+				cloud := newFlipListProvisionCloud()
+				r := provisionAuditRegistryOnDir(t, cloud, root, projA, engine.Timings{
+					VMPollTimeout:  100 * time.Millisecond,
+					VMPollInterval: 10 * time.Millisecond,
+				})
+				scope := provisionLockScope(projA, "", "")
+				held, err := intent.LockCreate(context.Background(), intent.Dir(root), scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer held.Close()
+
+				var ctx context.Context
+				var cancel context.CancelFunc
+				wantReason := clierrors.CodeAPIUnreachable
+				if mode == "deadline" {
+					ctx, cancel = context.WithTimeout(context.Background(), 25*time.Millisecond)
+				} else {
+					ctx, cancel = context.WithCancel(context.Background())
+					cancel()
+					wantReason = clierrors.ReasonInterrupted
+				}
+				defer cancel()
+
+				args := map[string]any{"confirmed": true}
+				text, isErr := r.handlers["provision"](ctx, args)
+				if !isErr {
+					t.Fatalf("expected error while target lock is held, got ok: %s", text)
+				}
+				if cloud.posts() != 0 {
+					t.Fatalf("posts=%d, want 0", cloud.posts())
+				}
+				var m map[string]any
+				if err := json.Unmarshal([]byte(text), &m); err != nil {
+					t.Fatalf("invalid JSON answer %q: %v", text, err)
+				}
+				reason, _ := m["reason"].(string)
+				if reason != wantReason {
+					t.Fatalf("reason=%q, want %q: %s", reason, wantReason, text)
+				}
+				for field, val := range answerLanguageFields(m) {
+					if issue := answerLanguageIssue(lang, reason, field, val, args); issue != "" {
+						t.Errorf("%s/%s %s=%q failed language check: %s", lang, mode, field, val, issue)
+					}
+				}
+			})
+		}
 	}
 }

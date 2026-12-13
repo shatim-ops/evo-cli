@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -172,8 +173,16 @@ func provisionReserve(ctx context.Context, r *Registry, _ Tool, args map[string]
 	scope := provisionLockScope(project, stringArg(args, "name"), stringArg(args, continuedVMArg))
 	lock, err := intent.LockCreate(ctx, intent.Dir(root), scope)
 	if err != nil {
-		if stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, context.Canceled) {
-			return ctx, nil, err
+		if stderrors.Is(err, context.DeadlineExceeded) {
+			return ctx, nil, clierrors.Wrap(clierrors.CodeAPIUnreachable,
+				i18n.T("Timed out waiting for the state directory lock for this VM creation.",
+					"Истекло время ожидания блокировки каталога состояния для создания ВМ."),
+				i18n.T("Another provision call for this target may still be running; check vm_list before retrying.",
+					"Возможно, параллельный вызов provision для этой цели ещё выполняется; проверьте vm_list перед повтором."), err)
+		}
+		if stderrors.Is(err, context.Canceled) {
+			return ctx, nil, fmt.Errorf(i18n.T("canceled while waiting for the state directory lock: %w",
+				"вызов прерван во время ожидания блокировки каталога состояния: %w"), err)
 		}
 		return ctx, nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
 			i18n.T("Could not lock the state directory for this VM creation.", "Не удалось заблокировать каталог состояния для создания ВМ."),
