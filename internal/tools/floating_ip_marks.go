@@ -24,22 +24,6 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
-// withAddressMarks runs reserve with the marks of lost floating IPs the
-// folder's state holds (floatingip) and writes back, under the lock, what
-// it changed of them: a call that reserves an address for a VM reads them
-// first and leaves one when its own create gets no answer (D107; «Риск»,
-// conclusion 180, У3). A state that cannot be written is reported with
-// the error of reserve: the mark is what destroy and doctor name.
-func withAddressMarks(statePath string, reserve func(sf *state.File) error) (rerr, werr error) {
-	sf, err := state.Read(statePath)
-	if err != nil {
-		sf = &state.File{}
-	}
-	before := slices.Clone(sf.LostFloatingIPs)
-	rerr = reserve(sf)
-	return rerr, saveAddressMarks(statePath, before, sf.LostFloatingIPs)
-}
-
 func saveAddressMarks(path string, before, after []state.LostFloatingIP) error {
 	if len(before) == 0 && len(after) == 0 {
 		return nil
@@ -76,12 +60,6 @@ func withAddressMarksFlush(statePath string, reserve func(sf *state.File, flush 
 		firstWerr = err
 	}
 	return rerr, firstWerr
-}
-
-func withProvisionAddressMarks(ctx context.Context, path string, reserve func(*state.File) error) (error, error) {
-	return withProvisionAddressMarksFlush(ctx, path, func(sf *state.File, _ func() error) error {
-		return reserve(sf)
-	})
 }
 
 func withProvisionAddressMarksFlush(ctx context.Context, path string, reserve func(sf *state.File, flush func() error) error) (error, error) {
