@@ -44,6 +44,9 @@ type contractRT struct {
 	mu   sync.Mutex
 	reqs []string
 	kind string
+	// s3Host is the host:port of the contract S3 server registered by
+	// contractRegCfg, so kind "404" answers S3 requests with S3 XML.
+	s3Host string
 	// body replaces the answer of kind "200" when set; writeBody replaces
 	// it for a write (not GET or HEAD), when set.
 	body, writeBody string
@@ -55,7 +58,7 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	c.mu.Lock()
 	c.reqs = append(c.reqs, r.Method+" "+r.URL.Host+r.URL.Path)
-	kind, override := c.kind, c.body
+	kind, override, s3Host := c.kind, c.body, c.s3Host
 	if c.writeBody != "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
 		override = c.writeBody
 	}
@@ -86,6 +89,20 @@ func (c *contractRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		body = "<html><body>gateway</body></html>"
 	case "empty":
 		body = ""
+	case "404":
+		code = http.StatusNotFound
+		host := r.URL.Host
+		if host == "" {
+			host = r.Host
+		}
+		if s3Host != "" && host == s3Host {
+			hdr.Set("Content-Type", "application/xml")
+			if r.Method == http.MethodHead {
+				body = ""
+			} else {
+				body = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>`
+			}
+		}
 	case "404html":
 		// A 404 the product did not write: a gateway's page, a route that
 		// is not there (E1, FB13-3).
@@ -182,6 +199,9 @@ func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Re
 		_, _ = io.Copy(w, resp.Body)
 	}))
 	t.Cleanup(s3.Close)
+	rt.mu.Lock()
+	rt.s3Host = s3.Listener.Addr().String()
+	rt.mu.Unlock()
 	dir := t.TempDir()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
 	cloud.Backoff = time.Millisecond
