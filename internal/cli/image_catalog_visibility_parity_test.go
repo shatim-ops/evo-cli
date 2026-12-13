@@ -60,8 +60,8 @@ func visibilityFaultSpecs() []visibilityFaultSpec {
 			readErr:    context.DeadlineExceeded,
 			wantReason: clerrors.CodeAPIUnreachable,
 			wantExit:   clerrors.ExitGeneral,
-			humanEN:    "cannot reach",
-			humanRU:    "недоступен",
+			humanEN:    "timed out reading /api/v1/images",
+			humanRU:    "истекло время ожидания ответа /api/v1/images",
 		},
 		{
 			name:       "http_403",
