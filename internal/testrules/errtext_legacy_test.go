@@ -174,6 +174,5 @@ var inheritedErrorText = map[string]int{
 	"internal/tools/tools_disk.go\tdiskCreated\tmessage\t%s: %w":                           1,
 	"internal/tools/tools_image.go\tRegistry.planImageCreate\tmessage\timage_metadata: %w": 1,
 	"internal/tools/tools_k8s.go\tRegistry.handleK8sKubeconfig\tmessage\tembed_token: %w":  1,
-	"internal/tools/tools_stack.go\tRegistry.handleStackPlan\tmessage\tmanifest.redis: %w": 1,
 	"internal/tools/tools_stack.go\tRegistry.normalizeStackVM\tmessage\tvm.image %q: %w":   1,
 }

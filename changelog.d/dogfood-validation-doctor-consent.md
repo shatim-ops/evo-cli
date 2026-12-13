@@ -12,8 +12,8 @@
 
 - **Отказы `USAGE` обработчиков по числовым аргументам больше не повторяют введённое число.**
   При некорректных числовых значениях в `ca_deploy` (`port`, `min_instances`, `max_instances`), `deploy_plan` (`disk_gb`), `disk_create` и `disk_resize` (`size_gb`, включая равенство текущему размеру диска), `k8s_plan`, `k8s_create` и `k8s_add_nodepool` (`cpu`, `ram_gb`, `master_count`), `kafka_create` (`brokers`, `cpu`, `ram`, `storage_gib`), `logs` (`tail`), `pg_create` (`instances`, `cpu`, `ram`, `storage_gb`), `redis_create` (`cpu`, `ram`, `replicas`, `shards`, `storage_gb`) и `stack_plan` (`manifest.kafka.brokers`, включая ошибки декодирования дробных и переполненных чисел в манифесте) сообщение называет аргумент и правило или ожидаемый тип без повтора переданного значения.
-- **Метка `_untrusted` в JSON-ошибках CLI указывает фактическое имя поля `message`.**
-  При выводе JSON-ошибки (`{"error": {"message": ..., "details": {"_untrusted": [...]}}}`) поле `message` включается в `_untrusted` наряду с `error` для совместимости с клиентами CLI и MCP.
+- **Метка `_untrusted` в JSON-ошибках CLI указывает фактическое имя поля `message` в `error._untrusted`.**
+  При выводе JSON-ошибки (`{"error": {"message": ..., "_untrusted": ["message"], "details": {...}}}`) метки полей `message` и `hint` помещаются в `error._untrusted`, а в `details._untrusted` остаются только фактически присутствующие в `details` недоверенные ключи без дублирования `error`.
 
 ### Исправлено
 

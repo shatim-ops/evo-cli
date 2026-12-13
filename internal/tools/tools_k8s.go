@@ -1292,6 +1292,9 @@ func nodePoolName(args map[string]any) string {
 // no API, before the confirmation gate. master_count=2 used to become 1
 // with only a warning (release audit, L-27).
 func k8sArgsError(args map[string]any) error {
+	if err := checkPositiveIntArgs(args, "cpu", "ram_gb"); err != nil {
+		return err
+	}
 	if _, ok := args["master_count"]; ok {
 		switch n := intArg(args, "master_count", 0); n {
 		case 1, 3, 5:

@@ -931,6 +931,7 @@
   },
   "redis_create": {
     "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateRedisCreateArgs",
     "created": "{id:cluster_id lost: arg: none: list:redis_list field:clusters listArgs:[] read: delete:redis_delete}",
     "create_name": "{args:[name] rule: what:Redis cluster whRU:кластер Redis}",
     "id_args": [

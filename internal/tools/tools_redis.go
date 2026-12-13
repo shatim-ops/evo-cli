@@ -114,6 +114,18 @@ func (s *Registry) handleRedisSpecs(ctx context.Context, args map[string]any) (s
 	return toJSON(res), false
 }
 
+// validateRedisCreateArgs checks static Redis shape and positive numeric
+// arguments before Decl.RefArgs resolves subnet names over the network.
+func validateRedisCreateArgs(args map[string]any) error {
+	if err := checkPositiveIntArgs(args, "cpu", "ram", "shards", "storage_gb"); err != nil {
+		return err
+	}
+	if _, _, _, err := redisShape(args); err != nil {
+		return clierrors.New(clierrors.CodeUsage, err.Error(), "")
+	}
+	return nil
+}
+
 func (s *Registry) planRedisCreate(ctx context.Context, args map[string]any) (*Plan, error) {
 	name := stringArg(args, "name")
 	if name == "" {

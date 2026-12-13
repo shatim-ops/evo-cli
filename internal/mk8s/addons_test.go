@@ -319,3 +319,62 @@ func TestListAddons_ContextErrorsLocalized(t *testing.T) {
 		})
 	}
 }
+
+func TestListAddons_ClientTimeoutAndInFlightCancelLocalized(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			// http.Client.Timeout fires while caller ctx is still live.
+			cli := New("tok", "proj", srv.URL)
+			cli.http.Timeout = 30 * time.Millisecond
+			_, err := cli.ListAddons(context.Background())
+			if err == nil {
+				t.Fatal("client timeout: expected error, got nil")
+			}
+			var ne interface{ Timeout() bool }
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				t.Errorf("client timeout: expected net timeout cause preserved, got %v", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeAPIUnreachable {
+				t.Fatalf("client timeout: reason=%q, want %q (err=%v)", got, clierrors.CodeAPIUnreachable, err)
+			}
+			wantTimeout := i18n.T("timed out calling mk8s /v3/addons", "истекло время ожидания ответа mk8s /v3/addons")
+			if !strings.Contains(err.Error(), wantTimeout) {
+				t.Errorf("client timeout: err=%q, want substring %q", err.Error(), wantTimeout)
+			}
+			for _, bad := range []string{srv.URL, "Client.Timeout", "awaiting headers", "context deadline exceeded"} {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("client timeout: leaked %q in %q", bad, err.Error())
+				}
+			}
+
+			// Explicit context cancellation while HTTP request is in flight.
+			cliCancel := New("tok", "proj", srv.URL)
+			cCtx, cCancel := context.WithCancel(context.Background())
+			time.AfterFunc(25*time.Millisecond, cCancel)
+			_, err = cliCancel.ListAddons(cCtx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("in-flight cancel: err=%v, want context.Canceled", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.ReasonInterrupted {
+				t.Fatalf("in-flight cancel: reason=%q, want %q (err=%v)", got, clierrors.ReasonInterrupted, err)
+			}
+			wantCancel := i18n.T("mk8s request cancelled", "запрос к mk8s отменён")
+			if !strings.Contains(err.Error(), wantCancel) {
+				t.Errorf("in-flight cancel: err=%q, want substring %q", err.Error(), wantCancel)
+			}
+			if strings.Contains(err.Error(), srv.URL) {
+				t.Errorf("in-flight cancel: leaked URL %q in %q", srv.URL, err.Error())
+			}
+		})
+	}
+}

@@ -56,15 +56,27 @@ func takenName(items []map[string]any, name string) (id, status string, ok bool)
 	return "", "", false
 }
 
+// rowStatus reads a list row's lifecycle status from either status or state.
+func rowStatus(row map[string]any) string {
+	return firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+}
+
 // uniqueLiveName checks a collection already scoped to the parent and kind.
 // A row without an ID or a second live match cannot identify a resource.
 func uniqueLiveName(items []map[string]any, name string) (map[string]any, error) {
+	return uniqueLiveMatch(items, name, true)
+}
+
+// uniqueLiveMatch finds the single non-gone resource named name in items.
+// When requireID is true (server-assigned identities), any matching row
+// without a non-empty id or a second live match fails reconciliation.
+func uniqueLiveMatch(items []map[string]any, name string, requireID bool) (map[string]any, error) {
 	var match map[string]any
 	for _, row := range items {
-		if stringArg(row, "name") != name || statusGone(madeState(row)) {
+		if stringArg(row, "name") != name || statusGone(rowStatus(row)) {
 			continue
 		}
-		if strings.TrimSpace(stringArg(row, "id")) == "" || match != nil {
+		if (requireID && strings.TrimSpace(stringArg(row, "id")) == "") || match != nil {
 			return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
 		}
 		match = row
@@ -184,12 +196,16 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	var id, status string
 	var ok bool
 	if err == nil {
-		if network {
-			var match map[string]any
-			match, err = uniqueLiveName(items, name)
-			id, status, ok = stringArg(match, "id"), madeState(match), match != nil
-		} else {
-			id, status, ok = takenName(items, name)
+		var match map[string]any
+		match, err = uniqueLiveMatch(items, name, c.arg == "")
+		if err == nil && match != nil {
+			id = stringArg(match, "id")
+			if network {
+				status = madeState(match)
+			} else {
+				status = rowStatus(match)
+			}
+			ok = true
 		}
 	}
 	if tool == "dns_record_create" && (err != nil || !ok) {

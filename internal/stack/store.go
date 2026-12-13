@@ -192,6 +192,10 @@ type Step struct {
 	// ReadAttempts counts retries of pre-write read failures before any write
 	// left the client, kept separate from Attempts so MayHaveCreated stays false.
 	ReadAttempts int `json:"read_attempts,omitempty"`
+	// RefusedAttempts counts writes the API definitely refused (e.g. 403/429/4xx
+	// other than 408) without creating a resource, kept separate from Attempts so
+	// MayHaveCreated stays false.
+	RefusedAttempts int `json:"refused_attempts,omitempty"`
 	// WriteSent marks that at least one write request left the client for this step.
 	WriteSent bool `json:"write_sent,omitempty"`
 	// UnknownOutcome marks a sent write whose outcome is unknown (e.g. 408, 5xx,
@@ -360,6 +364,8 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 		for _, st := range j.Steps {
 			if st.ResourceID != "" {
 				res = append(res, st.Key+"="+st.ResourceID)
+			} else if st.UnknownOutcome {
+				res = append(res, st.Key+"=unknown")
 			}
 		}
 		if len(res) > 0 {
@@ -370,9 +376,12 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 }
 
 // MayHaveCreated reports whether the step may have made its resource: it
-// started a write, was interrupted mid-create, or used a write attempt.
+// holds an id or op, was interrupted mid-create, left an unknown write outcome,
+// or used a non-refused write attempt. A write the cloud definitely refused
+// (403/429/4xx other than 408) records WriteSent/RefusedAttempts without
+// making MayHaveCreated true.
 func (st *Step) MayHaveCreated() bool {
-	if st.Interrupted || st.WriteSent || st.UnknownOutcome || st.Attempts > 0 || st.OpID != "" {
+	if st.ResourceID != "" || st.Interrupted || st.UnknownOutcome || st.Attempts > 0 || st.OpID != "" {
 		return true
 	}
 	switch st.Status {

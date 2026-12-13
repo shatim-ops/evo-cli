@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -281,4 +283,184 @@ func TestDoctor_BackupListRealResourceObjectClosesIntent(t *testing.T) {
 	if len(j.Lines) != 1 || j.Lines[0].IntentID != in.ID || j.Lines[0].Outcome != history.Found || j.Lines[0].ResourceID != backupID {
 		t.Errorf("journal = %+v, want Found %s", j.Lines, backupID)
 	}
+}
+
+// R4: All 7 non-positive / invalid-shape scenarios across stack_plan, k8s_create
+// and redis_create (with a subnet name) must refuse with USAGE before any HTTP
+// call, preview or persisted job, while omitted fields keep defaults and
+// STANDALONE with replicas=0 remains valid.
+func TestR4_NonPositiveAndShapeValidationBeforeNetworkAndConsent(t *testing.T) {
+	t.Run("stack_plan refuses non-positive params with 0 HTTP and 0 saved jobs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			manifest map[string]any
+			wantArg  string
+			forbid   []string
+		}{
+			{
+				name:     "postgres.cpu=-7",
+				manifest: map[string]any{"name": "app", "postgres": map[string]any{"name": "db", "cpu": float64(-7)}},
+				wantArg:  "manifest.postgres.cpu",
+				forbid:   []string{"-7"},
+			},
+			{
+				name:     "redis.ram=0",
+				manifest: map[string]any{"name": "app", "redis": map[string]any{"name": "rd", "ram": float64(0)}},
+				wantArg:  "manifest.redis.ram",
+			},
+			{
+				name:     "kafka.brokers=0",
+				manifest: map[string]any{"name": "app", "kafka": map[string]any{"name": "kf", "brokers": float64(0)}},
+				wantArg:  "manifest.kafka.brokers",
+			},
+			{
+				name:     "redis.replicas=0 default type",
+				manifest: map[string]any{"name": "app", "redis": map[string]any{"name": "rd", "replicas": float64(0)}},
+				wantArg:  "manifest.redis",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				home := stackHome(t)
+				var httpCalls atomic.Int32
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					httpCalls.Add(1)
+					return false
+				}})
+				m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": tc.manifest})
+				if !isErr {
+					t.Fatalf("expected USAGE error, got: %s", text)
+				}
+				wantReason(t, tc.name, m, text, clierrors.CodeUsage)
+				if !strings.Contains(text, tc.wantArg) {
+					t.Errorf("error must name %q: %s", tc.wantArg, text)
+				}
+				for _, tok := range tc.forbid {
+					if strings.Contains(text, tok) {
+						t.Errorf("error leaked %q: %s", tok, text)
+					}
+				}
+				if m["job_id"] != nil {
+					t.Errorf("refused stack_plan returned job_id=%v", m["job_id"])
+				}
+				if n := httpCalls.Load(); n != 0 {
+					t.Errorf("refused stack_plan sent %d HTTP requests, want 0", n)
+				}
+				if entries, err := os.ReadDir(filepath.Join(home, ".evo", "stack-jobs")); err == nil && len(entries) != 0 {
+					t.Errorf("refused stack_plan saved %d job file(s), want 0", len(entries))
+				}
+			})
+		}
+	})
+
+	t.Run("stack_plan positive controls: omitted defaults and STANDALONE replicas=0", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			manifest map[string]any
+		}{
+			{
+				name: "omitted optional numeric fields",
+				manifest: map[string]any{
+					"name":     "app",
+					"postgres": map[string]any{"name": "db"},
+					"kafka":    map[string]any{"name": "kf"},
+					"redis":    map[string]any{"name": "rd"},
+					"k8s":      map[string]any{"name": "k8s-app"},
+				},
+			},
+			{
+				name: "STANDALONE redis with replicas=0",
+				manifest: map[string]any{
+					"name":  "app",
+					"redis": map[string]any{"name": "rd", "type": "STANDALONE", "replicas": float64(0)},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stackHome(t)
+				r := apiFakeRegistry(t, &apiFake{})
+				m, text, isErr := callNamed(t, r, "stack_plan", map[string]any{"manifest": tc.manifest})
+				if isErr || m["status"] != "planned" || m["job_id"] == nil {
+					t.Fatalf("%s: want planned job, got isErr=%v: %s", tc.name, isErr, text)
+				}
+			})
+		}
+	})
+
+	t.Run("k8s_create refuses cpu=-7 and ram_gb=0 with 0 HTTP and 0 preview", func(t *testing.T) {
+		var engineCalls atomic.Int32
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			engineCalls.Add(1)
+			return nil, errors.New("unexpected engine creation")
+		})
+		r.SetStateDir(t.TempDir())
+		for _, tc := range []struct {
+			label   string
+			args    map[string]any
+			wantArg string
+			forbid  []string
+		}{
+			{"cpu=-7", map[string]any{"name": "k8s-test", "cpu": float64(-7)}, "cpu", []string{"-7"}},
+			{"ram_gb=0", map[string]any{"name": "k8s-test", "ram_gb": float64(0)}, "ram_gb", nil},
+		} {
+			m, text, isErr := callNamed(t, r, "k8s_create", tc.args)
+			if !isErr {
+				t.Fatalf("%s: expected USAGE error, got: %s", tc.label, text)
+			}
+			if m["status"] == "confirmation_required" {
+				t.Fatalf("%s: built preview instead of refusing: %s", tc.label, text)
+			}
+			wantReason(t, tc.label, m, text, clierrors.CodeUsage)
+			if !strings.Contains(text, tc.wantArg) {
+				t.Errorf("%s: refusal must name %q: %s", tc.label, tc.wantArg, text)
+			}
+			for _, tok := range tc.forbid {
+				if strings.Contains(text, tok) {
+					t.Errorf("%s: refusal echoed %q: %s", tc.label, tok, text)
+				}
+			}
+		}
+		if n := engineCalls.Load(); n != 0 {
+			t.Errorf("k8s_create built engine %d times for invalid numeric args, want 0", n)
+		}
+	})
+
+	t.Run("redis_create replicas=0 with subnet name refuses before subnet resolution (0 HTTP)", func(t *testing.T) {
+		var engineCalls atomic.Int32
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			engineCalls.Add(1)
+			return nil, errors.New("unexpected engine creation / subnet lookup")
+		})
+		r.SetStateDir(t.TempDir())
+		m, text, isErr := callNamed(t, r, "redis_create", map[string]any{
+			"name":      "rd",
+			"replicas":  float64(0),
+			"subnet_id": "main",
+		})
+		if !isErr {
+			t.Fatalf("expected USAGE error, got: %s", text)
+		}
+		if m["status"] == "confirmation_required" {
+			t.Fatalf("built preview instead of refusing: %s", text)
+		}
+		wantReason(t, "redis_create replicas=0 with subnet name", m, text, clierrors.CodeUsage)
+		if !strings.Contains(text, "replicas") {
+			t.Errorf("refusal must name replicas: %s", text)
+		}
+		if n := engineCalls.Load(); n != 0 {
+			t.Errorf("redis_create built engine %d times before redisShape refusal, want 0", n)
+		}
+
+		// Positive control: STANDALONE with replicas=0 and subnet name passes static validation and builds preview.
+		f := &fakeDbaas{}
+		rOK := dbaasRegistry(t, f, "")
+		mOK, textOK, _ := callNamed(t, rOK, "redis_create", map[string]any{
+			"name":      "rd-sa",
+			"type":      "STANDALONE",
+			"replicas":  float64(0),
+			"subnet_id": "sn-1",
+		})
+		if mOK["status"] != "confirmation_required" {
+			t.Fatalf("STANDALONE redis_create with replicas=0 and subnet name must reach preview, got: %s", textOK)
+		}
+	})
 }

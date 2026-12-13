@@ -412,3 +412,371 @@ func TestStackPlan_NestedChoiceFieldsValidation(t *testing.T) {
 		}
 	}
 }
+
+// R1a: After HTTP 408 on pg_create, if the list contains two live clusters with
+// the same name, neither lostCreate nor stack recovery may assign either ID,
+// and a subsequent confirmed stack_destroy must send 0 DELETEs.
+func TestR1_PGCreate408_AmbiguousDuplicateNamesAssignNoIDAndDeleteNothing(t *testing.T) {
+	stackHome(t)
+	var posts, deletes, listCalls atomic.Int32
+	const foreignA = "55555555-1111-4333-8444-5555555555a1"
+	const foreignB = "55555555-1111-4333-8444-5555555555a2"
+
+	r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		if !strings.Contains(req.URL.Host, "postgresql") {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+			// First two reads (stack takenByName + planPgCreate) see empty list;
+			// after POST 408 two clusters with the same name appear.
+			if listCalls.Add(1) <= 2 {
+				_, _ = w.Write([]byte(`{"clusters":[]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"clusters":[{"id":"` + foreignA + `","name":"db","status":"READY"},{"id":"` + foreignB + `","name":"db","status":"READY"}]}`))
+			}
+			return true
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/versions"):
+			_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
+			return true
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
+			_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+			return true
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+			posts.Add(1)
+			http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+			return true
+		case req.Method == http.MethodDelete:
+			deletes.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+			return true
+		}
+		return false
+	}})
+
+	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+	got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+	if got["status"] == "done" {
+		t.Fatalf("ambiguous 408 must not complete as done: %v", got)
+	}
+	if n := posts.Load(); n != 1 {
+		t.Fatalf("POST count = %d, want 1", n)
+	}
+	saved, err := stack.LoadJob(j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Steps[0].ResourceID != "" || saved.Outputs["postgres"] != "" {
+		t.Fatalf("ambiguous 408 assigned an ID: ResourceID=%q output=%q", saved.Steps[0].ResourceID, saved.Outputs["postgres"])
+	}
+	if !saved.Steps[0].UnknownOutcome {
+		t.Fatalf("ambiguous 408 must keep UnknownOutcome=true: %+v", saved.Steps[0])
+	}
+
+	// Confirmed stack_destroy must send 0 DELETEs and must not falsely report destroyed.
+	destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+	destroyRes := decode(t, destroyText)
+	if n := deletes.Load(); n != 0 {
+		t.Fatalf("stack_destroy sent %d DELETEs on ambiguous 408, want 0", n)
+	}
+	if !isErr || destroyRes["status"] == "destroyed" {
+		t.Fatalf("ambiguous unresolved destroy must not mark destroyed: isErr=%v res=%v", isErr, destroyRes)
+	}
+}
+
+// R1b: After definite refusals (403 Forbidden and 429 Too Many Requests), a
+// subsequently appearing foreign cluster with the same name must NOT be adopted
+// or deleted by stack_destroy.
+func TestR1_PGCreate403And429_ForeignClusterNeverAdoptedOrDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"403 forbidden", http.StatusForbidden},
+		{"429 rate limited", http.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stackHome(t)
+			var posts, deletes atomic.Int32
+			var foreignVisible atomic.Bool
+			const foreignID = "55555555-3333-4333-8444-5555555555f9"
+
+			r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				if !strings.Contains(req.URL.Host, "postgresql") {
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+					if foreignVisible.Load() {
+						_, _ = w.Write([]byte(`{"clusters":[{"id":"` + foreignID + `","name":"db","status":"READY"}]}`))
+					} else {
+						_, _ = w.Write([]byte(`{"clusters":[]}`))
+					}
+					return true
+				case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/versions"):
+					_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
+					return true
+				case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
+					_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+					return true
+				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+					posts.Add(1)
+					http.Error(w, `{"message":"refused"}`, tc.status)
+					return true
+				case req.Method == http.MethodDelete:
+					deletes.Add(1)
+					_, _ = w.Write([]byte(`{}`))
+					return true
+				}
+				return false
+			}})
+
+			j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+			_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+			if posts.Load() == 0 {
+				t.Fatalf("expected at least 1 POST for %s", tc.name)
+			}
+
+			saved, err := stack.LoadJob(j.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := saved.Steps[0]
+			if st.ResourceID != "" || saved.Outputs["postgres"] != "" {
+				t.Fatalf("%s assigned ResourceID=%q output=%q", tc.name, st.ResourceID, saved.Outputs["postgres"])
+			}
+			if st.MayHaveCreated() {
+				t.Fatalf("%s must keep MayHaveCreated()=false: %+v", tc.name, st)
+			}
+
+			// A foreign cluster with the same name appears after the refusal.
+			foreignVisible.Store(true)
+
+			previewText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID})
+			if !isErr {
+				t.Fatalf("%s: expected confirmation_required preview, got: %s", tc.name, previewText)
+			}
+			preview := decode(t, previewText)
+			if res, _ := preview["resources"].([]any); len(res) != 0 {
+				t.Fatalf("%s: stack_destroy preview targeted foreign cluster: %v", tc.name, res)
+			}
+
+			destroyText, destroyErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+			if destroyErr {
+				t.Fatalf("%s: confirmed stack_destroy failed unexpectedly: %s", tc.name, destroyText)
+			}
+			if n := deletes.Load(); n != 0 {
+				t.Fatalf("%s: stack_destroy sent %d DELETEs for foreign cluster, want 0", tc.name, n)
+			}
+		})
+	}
+}
+
+// R1c + R2: After HTTP 408 with visibility lag, repeated stack_apply previews
+// separate UnknownOutcome into will_reconcile (excluded from will_create and
+// steps_cost), send 0 second POSTs, stack_destroy refuses to mark the job
+// destroyed while unresolved, and once the own unique resource appears
+// stack_destroy deletes it with a confirmed DELETE.
+func TestR2_PGCreate408_VisibilityLagPreviewAndDelayedDestroy(t *testing.T) {
+	stackHome(t)
+	var posts, deletes atomic.Int32
+	var visible atomic.Bool
+	var deletedID string
+	const ownID = "55555555-4444-4333-8444-5555555555d1"
+
+	r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		if !strings.Contains(req.URL.Host, "postgresql") {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+			if visible.Load() {
+				_, _ = w.Write([]byte(`{"clusters":[{"id":"` + ownID + `","name":"db","status":"READY"}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"clusters":[]}`))
+			}
+			return true
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/clusters/"+ownID):
+			if visible.Load() {
+				_, _ = w.Write([]byte(`{"id":"` + ownID + `","name":"db","status":"READY"}`))
+			} else {
+				http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return true
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/versions"):
+			_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
+			return true
+		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
+			_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+			return true
+		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
+			posts.Add(1)
+			http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+			return true
+		case req.Method == http.MethodDelete && strings.HasSuffix(req.URL.Path, "/v1/clusters/"+ownID):
+			deletes.Add(1)
+			deletedID = ownID
+			visible.Store(false)
+			_, _ = w.Write([]byte(`{"id":"op-del-1","done":true}`))
+			return true
+		}
+		return false
+	}})
+
+	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+	got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+	if got["status"] != "running" || posts.Load() != 1 {
+		t.Fatalf("after 408 want status=running posts=1, got status=%v posts=%d", got["status"], posts.Load())
+	}
+
+	// Re-preview of stack_apply must list the step in will_reconcile, NOT will_create,
+	// and must not include it in steps_cost.
+	previewText, _ := r.handlers["stack_apply"](context.Background(), map[string]any{"job_id": j.ID})
+	if rows := continuationRows(t, previewText, "will_create"); len(rows) != 0 {
+		t.Errorf("unknown-outcome step must not appear in will_create: %v", rows)
+	}
+	reconcileRows := continuationRows(t, previewText, "will_reconcile")
+	if len(reconcileRows) != 1 || reconcileRows[0]["step"] != "postgres" {
+		t.Errorf("unknown-outcome step must appear in will_reconcile, got %v\npreview: %s", reconcileRows, previewText)
+	}
+	if strings.Contains(previewText, `"component": "postgres"`) {
+		t.Errorf("unknown-outcome step must be excluded from steps_cost:\n%s", previewText)
+	}
+
+	// Second confirmed stack_apply while lagging sends 0 additional POSTs.
+	_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+	if n := posts.Load(); n != 1 {
+		t.Fatalf("re-apply sent extra POST: posts=%d, want 1", n)
+	}
+
+	// Confirmed stack_destroy while list is still empty MUST NOT return status=destroyed.
+	destroyText, isErr := r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+	destroyRes := decode(t, destroyText)
+	if !isErr || destroyRes["status"] == "destroyed" {
+		t.Fatalf("stack_destroy prematurely marked destroyed while UnknownOutcome unresolved: isErr=%v res=%v", isErr, destroyRes)
+	}
+	if deletes.Load() != 0 {
+		t.Fatalf("expected 0 DELETEs while list is empty, got %d", deletes.Load())
+	}
+	saved, err := stack.LoadJob(j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Destroyed() || !saved.Steps[0].UnknownOutcome {
+		t.Fatalf("unresolved job must remain non-destroyed with UnknownOutcome=true: status=%q step=%+v", saved.Status, saved.Steps[0])
+	}
+
+	// Own cluster becomes visible: next stack_destroy finds it and deletes it cleanly.
+	visible.Store(true)
+	destroyText, isErr = r.gated("stack_destroy", r.planStackDestroy)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
+	destroyRes = decode(t, destroyText)
+	if isErr {
+		t.Fatalf("stack_destroy after resource appeared failed: %s", destroyText)
+	}
+	if deletes.Load() != 1 || deletedID != ownID {
+		t.Fatalf("expected 1 DELETE targeting %s, got count=%d id=%q", ownID, deletes.Load(), deletedID)
+	}
+	if posts.Load() != 1 {
+		t.Fatalf("total POSTs = %d, want 1", posts.Load())
+	}
+	if destroyRes["status"] != "destroyed" && destroyRes["status"] != "deleting" {
+		t.Fatalf("expected confirmed teardown status destroyed/deleting, got: %v", destroyRes)
+	}
+}
+
+// R3: All recovered Artifact Registry steps (both immediate recovery and after
+// visibility lag via finalizeStep) must verify readiness via ar_get by ID, send
+// 1 POST total, and require strictly ACTIVE: CREATING waits, FAILED and DELETING
+// fail, unknown/empty status never reports done, and ACTIVE finishes as done.
+func TestR3_ARCreate408_StrictActiveReadinessViaGetByID(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		lagList     bool     // true: list is empty on first 3 reads, appears on poll 4 (exercises finalizeStep)
+		listStatus  string   // status reported by ar_list once visible
+		getStatuses []string // statuses returned by ar_get on successive calls
+		wantStatus  string   // "done", "error", or "running"
+		wantOutput  bool
+	}{
+		{"lagged list CREATING then ACTIVE", true, "CREATING", []string{"CREATING", "ACTIVE"}, "done", true},
+		{"lagged list ACTIVE verifies via GET", true, "ACTIVE", []string{"ACTIVE"}, "done", true},
+		{"immediate recovery DELETING fails", false, "ACTIVE", []string{"DELETING"}, "error", false},
+		{"lagged recovery DELETING fails", true, "DELETING", []string{"DELETING"}, "error", false},
+		{"immediate recovery FAILED fails", false, "CREATING", []string{"FAILED"}, "error", false},
+		{"unknown status never reports done", false, "ACTIVE", []string{"QUARANTINED"}, "running", false},
+		{"empty status never reports done", false, "ACTIVE", []string{""}, "running", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stackHome(t)
+			prevInterval := stackCrankInterval
+			stackCrankInterval = time.Millisecond
+			t.Cleanup(func() { stackCrankInterval = prevInterval })
+			const registryID = "55555555-5555-4333-8444-5555555555e1"
+			var posts, listCalls, getCalls atomic.Int32
+
+			r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				if !strings.Contains(req.URL.Host, "ar.api.cloud.ru") {
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/registries":
+					n := listCalls.Add(1)
+					// Calls 1-2: takenByName + planArCreate.
+					// If lagList: calls 3-4 (lostCreate + immediate findStepResource) stay empty;
+					// call 5 (next stack_status crank) returns the registry.
+					threshold := int32(2)
+					if tc.lagList {
+						threshold = 4
+					}
+					if n <= threshold {
+						_, _ = w.Write([]byte(`{"registries":[]}`))
+					} else {
+						_, _ = fmt.Fprintf(w, `{"registries":[{"id":%q,"name":"myreg","status":%q}]}`, registryID, tc.listStatus)
+					}
+					return true
+				case req.Method == http.MethodPost && req.URL.Path == "/v1/registries":
+					posts.Add(1)
+					http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+					return true
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/registries/"+registryID:
+					idx := int(getCalls.Add(1)) - 1
+					if idx >= len(tc.getStatuses) {
+						idx = len(tc.getStatuses) - 1
+					}
+					_, _ = fmt.Fprintf(w, `{"id":%q,"name":"myreg","status":%q}`, registryID, tc.getStatuses[idx])
+					return true
+				}
+				return false
+			}})
+
+			j := planJob(t, `{"name":"app","registry":{"name":"myreg"}}`)
+			got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
+			for range 2 {
+				if got["status"] == "done" || got["status"] == "error" {
+					break
+				}
+				got, _ = stackCall(t, r, "stack_status", map[string]any{"job_id": j.ID, "wait_seconds": 1})
+			}
+			if got["status"] != tc.wantStatus {
+				t.Fatalf("status = %v, want %q (full=%v)", got["status"], tc.wantStatus, got)
+			}
+			if n := posts.Load(); n != 1 {
+				t.Errorf("POST count = %d, want 1", n)
+			}
+			if n := getCalls.Load(); n < 1 {
+				t.Errorf("ar_get by ID count = %d, want >= 1", n)
+			}
+			outputs, _ := got["outputs"].(map[string]any)
+			if tc.wantOutput {
+				if outputs["registry"] != registryID {
+					t.Errorf("outputs.registry = %v, want %s", outputs["registry"], registryID)
+				}
+			} else if outputs["registry"] != nil {
+				t.Errorf("outputs.registry = %v, want nil when not ACTIVE", outputs["registry"])
+			}
+		})
+	}
+}
