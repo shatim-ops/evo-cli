@@ -285,6 +285,68 @@ func (r *Registry) settleConfirmedDelete(ctx context.Context, name string, args 
 	return enrichSettledDelete(name, answer, settled)
 }
 
+// enrichSettledDelete carries facts from a settled earlier sent DELETE receipt
+// into a confirmed repeat's already_deleted or deleting answer, so the caller
+// sees that a prior DELETE was sent rather than a generic wrong-ID caveat.
+func enrichSettledDelete(tool, answer string, settled []intent.Intent) string {
+	t, ok := deleteOf(tool)
+	if !ok || len(settled) == 0 {
+		return answer
+	}
+	var last intent.Intent
+	hasSent := false
+	for _, in := range settled {
+		if in.Sent || !in.Counts {
+			if !hasSent || in.StartedAt.After(last.StartedAt) {
+				last = in
+				hasSent = true
+			}
+		}
+	}
+	if !hasSent {
+		return answer
+	}
+	st := answerStatus(answer)
+	if st != "already_deleted" && st != "deleting" {
+		return answer
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(answer), &m) != nil || m == nil {
+		return answer
+	}
+	prev := map[string]any{
+		"tool":       last.Tool,
+		"started_at": last.StartedAt.UTC().Format(time.RFC3339),
+		"sent":       true,
+		"settled":    true,
+	}
+	if last.Target != "" {
+		prev["target"] = last.Target
+	}
+	if last.Name != "" {
+		prev["name"] = last.Name
+	}
+	m["previous_delete"] = prev
+	cloudText(m, "previous_delete")
+	if st == "already_deleted" {
+		what := i18n.T(t.what, t.whRU)
+		if stringArg(m, "resource_status") != "" {
+			m["note"] = i18n.Tf(
+				"after an earlier %s was sent (see previous_delete), this %s is in a terminal deleted state (see resource_status); nothing was sent",
+				"после ранее отправленного %s (см. previous_delete) этот %s находится в терминальном состоянии (см. resource_status); ничего не отправлено",
+				tool, what,
+			)
+		} else {
+			m["note"] = i18n.Tf(
+				"after an earlier %s was sent (see previous_delete), this %s is no longer visible; its absence is observed now, though this read does not prove what removed it",
+				"после ранее отправленного %s (см. previous_delete) этот %s больше не виден; сейчас фиксируется отсутствие, хотя само чтение не доказывает причину исчезновения",
+				tool, what,
+			)
+		}
+	}
+	return toJSON(m)
+}
+
 // Record the accepted create against the original call before reporting progress.
 // Keep its input target (such as the image ID) intact for repeat matching.
 func recordAcceptedVM(ctx context.Context, vmID string) error {
