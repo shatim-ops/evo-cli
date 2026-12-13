@@ -84,11 +84,12 @@ func TestVMTasksHTTP408PreservesTimeoutHint(t *testing.T) {
 	const secret = "private-408-task-identity"
 	for _, tc := range []struct {
 		lang        string
+		wantMsgSub  []string
 		wantHintSub string
 		forbid      []string
 	}{
-		{lang: i18n.EN, wantHintSub: "outcome is unknown", forbid: []string{"refused", "rejected", "отклонил запрос", "Отказ"}},
-		{lang: i18n.RU, wantHintSub: "исход операции неизвестен", forbid: []string{"отклонил запрос", "Отказ", "refused", "rejected"}},
+		{lang: i18n.EN, wantMsgSub: []string{"timed out", "408"}, wantHintSub: "outcome is unknown", forbid: []string{"refused", "rejected", "отклонил запрос", "Отказ"}},
+		{lang: i18n.RU, wantMsgSub: []string{"таймаут", "408"}, wantHintSub: "исход операции неизвестен", forbid: []string{"отклонил запрос", "Отказ", "refused", "rejected"}},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {
 			i18n.SetLang(tc.lang)
@@ -108,6 +109,11 @@ func TestVMTasksHTTP408PreservesTimeoutHint(t *testing.T) {
 			}
 			if HTTPStatus(err) != http.StatusRequestTimeout {
 				t.Errorf("HTTPStatus = %d, want 408", HTTPStatus(err))
+			}
+			for _, sub := range tc.wantMsgSub {
+				if !strings.Contains(strings.ToLower(ce.Message), strings.ToLower(sub)) {
+					t.Errorf("Message = %q, want substring %q", ce.Message, sub)
+				}
 			}
 			if ce.Hint != clierrors.RequestTimeoutHint() || !strings.Contains(ce.Hint, tc.wantHintSub) {
 				t.Errorf("Hint = %q, want %q", ce.Hint, clierrors.RequestTimeoutHint())

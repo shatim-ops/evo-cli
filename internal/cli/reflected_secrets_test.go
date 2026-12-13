@@ -698,7 +698,7 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 	const (
 		enHintSub  = "outcome is unknown"
 		ruHintSub  = "исход операции неизвестен"
-		timeoutMsg = `{"message":"request timed out"}`
+		timeoutMsg = `{"message":"gateway slow"}`
 	)
 	enForbids := []string{"Cloud.ru rejected the request", "refused", "отклонил запрос", "Отказ"}
 	ruForbids := []string{"Cloud.ru отклонил запрос", "отклонил запрос", "Отказ", "refused"}
@@ -719,6 +719,15 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 
 			srv := parityServers(t)
 
+			findLineWithPrefix := func(text, prefix string) string {
+				for _, line := range strings.Split(text, "\n") {
+					if strings.HasPrefix(line, prefix) {
+						return line
+					}
+				}
+				return ""
+			}
+
 			// 1. CLI EN
 			forgetRun(w)
 			t.Setenv("EVO_LANG", i18n.EN)
@@ -726,6 +735,10 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			codeEN, outEN, errEN := runCLI(t, "", tc.cliArgs...)
 			if codeEN != clerrors.ExitAPI {
 				t.Errorf("CLI EN exit = %d, want %d (stdout=%q stderr=%q)", codeEN, clerrors.ExitAPI, outEN, errEN)
+			}
+			errLineEN := findLineWithPrefix(errEN, "Error: ")
+			if errLineEN == "" || !strings.Contains(strings.ToLower(errLineEN), "timed out") || !strings.Contains(errLineEN, "408") {
+				t.Errorf("CLI EN error line must mention timed out and 408: %q (full stderr=%q)", errLineEN, errEN)
 			}
 			if !strings.Contains(outEN+errEN, enHintSub) {
 				t.Errorf("CLI EN missing 408 unknown-outcome hint %q in:\n%s", enHintSub, outEN+errEN)
@@ -743,6 +756,10 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			codeRU, outRU, errRU := runCLI(t, "", tc.cliArgs...)
 			if codeRU != clerrors.ExitAPI {
 				t.Errorf("CLI RU exit = %d, want %d (stdout=%q stderr=%q)", codeRU, clerrors.ExitAPI, outRU, errRU)
+			}
+			errLineRU := findLineWithPrefix(errRU, "Ошибка: ")
+			if errLineRU == "" || !strings.Contains(strings.ToLower(errLineRU), "таймаут") || !strings.Contains(errLineRU, "408") {
+				t.Errorf("CLI RU error line must mention таймаут and 408: %q (full stderr=%q)", errLineRU, errRU)
 			}
 			if !strings.Contains(outRU+errRU, ruHintSub) {
 				t.Errorf("CLI RU missing 408 unknown-outcome hint %q in:\n%s", ruHintSub, outRU+errRU)
@@ -774,6 +791,9 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			errObj, _ := cliJSON["error"].(map[string]any)
 			msgJSON, _ := errObj["message"].(string)
 			hintJSON, _ := errObj["hint"].(string)
+			if !strings.Contains(strings.ToLower(msgJSON), "timed out") || !strings.Contains(msgJSON, "408") {
+				t.Errorf("CLI --json error.message must mention timed out and 408: %q", msgJSON)
+			}
 			if !strings.Contains(hintJSON, enHintSub) {
 				t.Errorf("CLI --json error.hint = %q, want substring %q (%q)", hintJSON, enHintSub, errJSON)
 			}
@@ -808,6 +828,9 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			}
 			mcpErr, _ := mcpPayload["error"].(string)
 			mcpHint, _ := mcpPayload["hint"].(string)
+			if !strings.Contains(strings.ToLower(mcpErr), "timed out") || !strings.Contains(mcpErr, "408") {
+				t.Errorf("MCP error must mention timed out and 408: %q", mcpErr)
+			}
 			if !strings.Contains(mcpHint, enHintSub) {
 				t.Errorf("MCP hint = %q, want substring %q (%q)", mcpHint, enHintSub, mcpEnv.Result.Content[0].Text)
 			}
@@ -832,6 +855,8 @@ func TestDuplicateJSONKeyAndNestedDetailInput_InertMarkerAcrossSurfaces(t *testi
 	const (
 		dupMarker    = "INERT-SURFACE-DUP-774411"
 		nestedMarker = "INERT-SURFACE-NESTED-885522"
+		wantAmbigEN  = "[response body omitted: ambiguous JSON]"
+		wantAmbigRU  = "[тело ответа опущено: неоднозначный JSON]"
 	)
 
 	nestedInner := fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body","field"],"msg":"bad nested","input":%q}]}`, nestedMarker)
@@ -840,17 +865,42 @@ func TestDuplicateJSONKeyAndNestedDetailInput_InertMarkerAcrossSurfaces(t *testi
 	cases := []struct {
 		name      string
 		body      string
-		forbidden string
+		forbidden []string
+		wantEN    string
+		wantRU    string
+		wantCode  int
 	}{
 		{
-			name:      "duplicate JSON key",
+			name:      "duplicate JSON key marker first",
 			body:      fmt.Sprintf(`{"message":%q,"message":"ok"}`, dupMarker),
-			forbidden: dupMarker,
+			forbidden: []string{dupMarker, "vpc API 422: ok"},
+			wantEN:    wantAmbigEN,
+			wantRU:    wantAmbigRU,
+			wantCode:  clerrors.ExitAPI,
+		},
+		{
+			name:      "duplicate JSON key marker second",
+			body:      fmt.Sprintf(`{"message":"ok","message":%q}`, dupMarker),
+			forbidden: []string{dupMarker, "vpc API 422: ok"},
+			wantEN:    wantAmbigEN,
+			wantRU:    wantAmbigRU,
+			wantCode:  clerrors.ExitAPI,
 		},
 		{
 			name:      "nested JSON detail.input",
 			body:      string(nestedOuter),
-			forbidden: nestedMarker,
+			forbidden: []string{nestedMarker},
+			wantEN:    "[REDACTED]",
+			wantRU:    "[REDACTED]",
+			wantCode:  clerrors.ExitAPI,
+		},
+		{
+			name:      "unambiguous control",
+			body:      `{"message":"subnet not found"}`,
+			forbidden: []string{wantAmbigEN, wantAmbigRU},
+			wantEN:    "subnet not found",
+			wantRU:    "subnet not found",
+			wantCode:  clerrors.ExitNotFound,
 		},
 	}
 
@@ -873,45 +923,145 @@ func TestDuplicateJSONKeyAndNestedDetailInput_InertMarkerAcrossSurfaces(t *testi
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
 			codeEN, outEN, errEN := runCLI(t, "", "vpc", "list")
-			if codeEN != clerrors.ExitAPI {
-				t.Errorf("CLI EN exit = %d, want %d", codeEN, clerrors.ExitAPI)
+			if codeEN != tc.wantCode {
+				t.Errorf("CLI EN exit = %d, want %d", codeEN, tc.wantCode)
 			}
-			if strings.Contains(outEN+errEN, tc.forbidden) {
-				t.Fatalf("CLI EN leaked inert marker %q in:\n%s", tc.forbidden, outEN+errEN)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(outEN+errEN, bad) {
+					t.Fatalf("CLI EN leaked forbidden %q in:\n%s", bad, outEN+errEN)
+				}
+			}
+			if !strings.Contains(outEN+errEN, tc.wantEN) {
+				t.Errorf("CLI EN missing %q in:\n%s", tc.wantEN, outEN+errEN)
 			}
 
 			// 2. CLI RU
 			t.Setenv("EVO_LANG", i18n.RU)
 			i18n.SetLang(i18n.RU)
 			codeRU, outRU, errRU := runCLI(t, "", "vpc", "list")
-			if codeRU != clerrors.ExitAPI {
-				t.Errorf("CLI RU exit = %d, want %d", codeRU, clerrors.ExitAPI)
+			if codeRU != tc.wantCode {
+				t.Errorf("CLI RU exit = %d, want %d", codeRU, tc.wantCode)
 			}
-			if strings.Contains(outRU+errRU, tc.forbidden) {
-				t.Fatalf("CLI RU leaked inert marker %q in:\n%s", tc.forbidden, outRU+errRU)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(outRU+errRU, bad) {
+					t.Fatalf("CLI RU leaked forbidden %q in:\n%s", bad, outRU+errRU)
+				}
+			}
+			if !strings.Contains(outRU+errRU, tc.wantRU) {
+				t.Errorf("CLI RU missing %q in:\n%s", tc.wantRU, outRU+errRU)
 			}
 
 			// 3. CLI --json
 			t.Setenv("EVO_LANG", i18n.RU)
 			i18n.SetLang(i18n.RU)
 			codeJSON, outJSON, errJSON := runCLI(t, "", "vpc", "list", "--json")
-			if codeJSON != clerrors.ExitAPI {
-				t.Errorf("CLI --json exit = %d, want %d", codeJSON, clerrors.ExitAPI)
+			if codeJSON != tc.wantCode {
+				t.Errorf("CLI --json exit = %d, want %d", codeJSON, tc.wantCode)
 			}
-			if strings.Contains(outJSON+errJSON, tc.forbidden) {
-				t.Fatalf("CLI --json leaked inert marker %q in:\n%s", tc.forbidden, outJSON+errJSON)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(outJSON+errJSON, bad) {
+					t.Fatalf("CLI --json leaked forbidden %q in:\n%s", bad, outJSON+errJSON)
+				}
+			}
+			if !strings.Contains(outJSON+errJSON, tc.wantEN) {
+				t.Errorf("CLI --json missing %q in:\n%s", tc.wantEN, outJSON+errJSON)
 			}
 
 			// 4. MCP stdio
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
 			mcpRaw := string(stdioRaw(t, srv.stdio, "vpc_list", map[string]any{}))
-			if strings.Contains(mcpRaw, tc.forbidden) {
-				t.Fatalf("MCP leaked inert marker %q in:\n%s", tc.forbidden, mcpRaw)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(mcpRaw, bad) {
+					t.Fatalf("MCP leaked forbidden %q in:\n%s", bad, mcpRaw)
+				}
+			}
+			if !strings.Contains(mcpRaw, tc.wantEN) {
+				t.Errorf("MCP missing %q in:\n%s", tc.wantEN, mcpRaw)
 			}
 
 			if hits < 4 {
 				t.Fatalf("fault handler hit %d times, want >= 4", hits)
+			}
+		})
+	}
+}
+
+type cfgRTFunc func(*http.Request) (*http.Response, error)
+
+func (f cfgRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestConfigureListProjects_AmbiguousJSONAndActiveTokenSurvival(t *testing.T) {
+	oldLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(oldLang) })
+	i18n.SetLang(i18n.EN)
+
+	const (
+		inertMarker = "INERT-CFG-DUP-MARKER-7744"
+		wantAmbig   = "[response body omitted: ambiguous JSON]"
+	)
+
+	cases := []struct {
+		name      string
+		body      string
+		token     string
+		wantSub   string
+		forbidSub []string
+	}{
+		{
+			name:      "duplicate_key_marker_first",
+			body:      fmt.Sprintf(`{"message":%q,"message":"ok"}`, inertMarker),
+			token:     "cfg-test-cred-123456",
+			wantSub:   wantAmbig,
+			forbidSub: []string{inertMarker, "status 422: ok"},
+		},
+		{
+			name:      "duplicate_key_marker_second",
+			body:      fmt.Sprintf(`{"message":"ok","message":%q}`, inertMarker),
+			token:     "cfg-test-cred-123456",
+			wantSub:   wantAmbig,
+			forbidSub: []string{inertMarker, "status 422: ok"},
+		},
+		{
+			name:      "unambiguous_control",
+			body:      `{"message":"subnet not found"}`,
+			token:     "cfg-test-cred-123456",
+			wantSub:   "subnet not found",
+			forbidSub: []string{wantAmbig},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldURL := orgProjectsURL
+			oldClient := orgClient
+			t.Cleanup(func() {
+				orgProjectsURL = oldURL
+				orgClient = oldClient
+			})
+
+			orgProjectsURL = "https://org.example.invalid/v3/projects"
+			orgClient = &http.Client{
+				Transport: cfgRTFunc(func(r *http.Request) (*http.Response, error) {
+					return httpFault(http.StatusUnprocessableEntity, tc.body)(r)
+				}),
+			}
+
+			_, _, err := listProjectsPage(t.Context(), tc.token, "")
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			got := err.Error()
+			if !strings.Contains(got, "422") {
+				t.Errorf("lost HTTP status 422 in %q", got)
+			}
+			if !strings.Contains(got, tc.wantSub) {
+				t.Errorf("got %q, want substring %q", got, tc.wantSub)
+			}
+			for _, bad := range tc.forbidSub {
+				if strings.Contains(got, bad) {
+					t.Errorf("got %q, must not contain %q", got, bad)
+				}
 			}
 		})
 	}

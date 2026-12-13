@@ -396,11 +396,16 @@ func listProjectsPage(ctx context.Context, token, pageToken string) ([]orgProjec
 			code = clerrors.CodeAuthFailed
 		}
 		msg := i18n.Tf("listing projects failed with status %d", "не удалось получить список проектов: статус %d", resp.StatusCode)
-		var apiErr struct {
-			Message string `json:"message"`
-		}
-		if json.Unmarshal(body, &apiErr) == nil && apiErr.Message != "" {
-			msg += ": " + clerrors.SanitizeCloudBody(apiErr.Message)
+		clean := clerrors.SanitizeCloudBodyWithExtra(string(body), token)
+		if clerrors.IsOmittedBody(clean) {
+			msg += ": " + clean
+		} else {
+			var apiErr struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal([]byte(clean), &apiErr) == nil && apiErr.Message != "" {
+				msg += ": " + clerrors.SanitizeCloudBodyWithExtra(apiErr.Message, token)
+			}
 		}
 		// Observed 2026-10-14: for a service account the API answers
 		// 400 "(user_id) is invalid argument: user not found".

@@ -96,6 +96,22 @@ func NewIAMProvider(creds Credentials, client *http.Client, cache TokenCache) *I
 	return p
 }
 
+// ActiveSecrets returns the provider's long-lived secret and cached token (if
+// any) so callers can pass them directly to error sanitization regardless of
+// global registry capacity.
+func (p *IAMProvider) ActiveSecrets() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, 0, 2)
+	if p.creds.Secret != "" {
+		out = append(out, p.creds.Secret)
+	}
+	if p.cached != nil && p.cached.Value != "" {
+		out = append(out, p.cached.Value)
+	}
+	return out
+}
+
 // live holds every provider of the process, weakly: a token a Cloud.ru
 // service answered 401 to is dropped by the provider that holds it,
 // wherever that provider was made (tokenProvider of the CLI and evo mcp,

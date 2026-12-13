@@ -97,7 +97,7 @@ func fetchOIDCTokenOnce(ctx context.Context, tokenURL, keyID, secret string) (to
 		return "", false, err
 	}
 	if resp.StatusCode != 200 {
-		clean := clierrors.SanitizeCloudBody(string(data))
+		clean := clierrors.SanitizeCloudBodyWithExtra(string(data), secret)
 		return "", resp.StatusCode >= 500, fmt.Errorf("OIDC token HTTP %d: %s", resp.StatusCode, clean[:min(len(clean), 200)])
 	}
 	var r struct {

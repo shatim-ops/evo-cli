@@ -63,7 +63,7 @@ func NewCloudRuAdapter(client *http.Client, baseURL string) *CloudRuAdapter {
 
 // SetToken updates the bearer token used for API calls.
 func (a *CloudRuAdapter) SetToken(token string) {
-	clierrors.RegisterProcessSecret(token)
+	clierrors.PinProcessSecret(token)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.token = token
@@ -81,16 +81,28 @@ func (a *CloudRuAdapter) SetTokenSource(src func(context.Context) (string, error
 }
 
 func (a *CloudRuAdapter) getToken(ctx context.Context) string {
+	tok, _ := a.getTokenAndSecrets(ctx)
+	return tok
+}
+
+func (a *CloudRuAdapter) getTokenAndSecrets(ctx context.Context) (string, []string) {
 	a.mu.RLock()
-	src, tok := a.tokenSrc, a.token
+	src, fallback := a.tokenSrc, a.token
 	a.mu.RUnlock()
 	if src != nil {
 		if t, err := src(ctx); err == nil && t != "" {
 			clierrors.RegisterProcessSecret(t)
-			return t
+			if fallback != "" && fallback != t {
+				return t, []string{t, fallback}
+			}
+			return t, []string{t}
 		}
 	}
-	return tok
+	if fallback != "" {
+		clierrors.PinProcessSecret(fallback)
+		return fallback, []string{fallback}
+	}
+	return "", nil
 }
 
 // CreateVM creates a new virtual machine via POST /api/v1.1/vms.
@@ -130,7 +142,8 @@ func (a *CloudRuAdapter) CreateVM(ctx context.Context, req CreateVMRequest) (*VM
 		return &vm, nil
 	}
 
-	return nil, clierrors.New(clierrors.CodeAPIError, i18n.Tf("create VM returned unexpected response: %s", "неожиданный ответ API на создание ВМ: %s", clierrors.SanitizeCloudBody(hideConsole(respBody))), i18n.T("Check API documentation", "Сверьтесь с документацией API"))
+	_, activeSecrets := a.getTokenAndSecrets(ctx)
+	return nil, clierrors.New(clierrors.CodeAPIError, i18n.Tf("create VM returned unexpected response: %s", "неожиданный ответ API на создание ВМ: %s", clierrors.SanitizeCloudBodyWithExtra(hideConsole(respBody), activeSecrets...)), i18n.T("Check API documentation", "Сверьтесь с документацией API"))
 }
 
 // GetVM retrieves a virtual machine by ID via GET /api/v1/vms/{id}.
@@ -434,7 +447,7 @@ const maxErrorBody = 64 << 10
 // maxErrorBody, failing closed on read errors or bodies larger than the cap
 // so a reflected secret split across the 64 KiB boundary can never leak.
 // Console fields of a VM are hidden (hideConsole) before sanitization.
-func readErrorBody(resp *http.Response) string {
+func readErrorBody(resp *http.Response, extraSecrets ...string) string {
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
 	resp.Body.Close()
 	if err != nil {
@@ -446,7 +459,7 @@ func readErrorBody(resp *http.Response) string {
 	if resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength {
 		return clierrors.OmittedBodyIncomplete()
 	}
-	return clierrors.SanitizeCloudBody(hideConsole(b))
+	return clierrors.SanitizeCloudBodyWithExtra(hideConsole(b), extraSecrets...)
 }
 
 // Texts shared by several errors of the adapter, in the language of the CLI.
@@ -542,7 +555,8 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("failed to create HTTP request", "не удалось сформировать HTTP-запрос"), i18n.T("Check API configuration", "Проверьте настройки адреса API"), err)
 	}
-	req.Header.Set("Authorization", "Bearer "+a.getToken(ctx))
+	tok, activeSecrets := a.getTokenAndSecrets(ctx)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -579,7 +593,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		return nil, clierrors.Wrap(clierrors.CodeAPIRateLimited, msgRateLimited(), hintRateLimited(), &StatusError{Status: resp.StatusCode})
 
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		respBody := readErrorBody(resp)
+		respBody := readErrorBody(resp, activeSecrets...)
 		cause := &StatusError{Status: resp.StatusCode, Body: respBody}
 		if resp.StatusCode == http.StatusUnauthorized {
 			return nil, clierrors.Wrap(clierrors.CodeAuthExpired, i18n.T("Cloud.ru API rejected the token (401)", "API Cloud.ru отклонил токен (401)"),
@@ -606,16 +620,21 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 
 	case resp.StatusCode >= 500 && resp.StatusCode < 600 && method == http.MethodGet && resp.Header.Get(httpretry.Replaced) == "":
 		// A read the transport repeated (computeRetry) and still failed.
-		respBody := readErrorBody(resp)
+		respBody := readErrorBody(resp, activeSecrets...)
 		msg := i18n.Tf("API returned status %d after %d retries: %s", "API вернул статус %d после %d повторов: %s", resp.StatusCode, httpretry.MaxRetries, respBody)
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, msg, hintStatusPage(), &StatusError{Status: resp.StatusCode, Body: respBody})
 
 	default:
-		respBody := readErrorBody(resp)
+		respBody := readErrorBody(resp, activeSecrets...)
 		msg := i18n.Tf("API returned status %d: %s", "API вернул статус %d: %s", resp.StatusCode, respBody)
 		hint := hintStatusPage()
 		switch {
 		case resp.StatusCode == http.StatusRequestTimeout:
+			if strings.TrimSpace(respBody) == "" {
+				msg = i18n.Tf("API request timed out (HTTP %d)", "Истёк таймаут запроса к API (HTTP %d)", resp.StatusCode)
+			} else {
+				msg = i18n.Tf("API request timed out (HTTP %d): %s", "Истёк таймаут запроса к API (HTTP %d): %s", resp.StatusCode, respBody)
+			}
 			hint = clierrors.RequestTimeoutHint()
 		case resp.StatusCode < 500:
 			// 400/409/422: this request is refused; waiting will not help.

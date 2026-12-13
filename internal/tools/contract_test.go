@@ -190,8 +190,8 @@ func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Re
 		var buf bytes.Buffer
 		cfg := config.Config{
 			ProjectID: contractID, Region: contractID, ImageID: contractID,
-			KeyID: "k", Secret: "s",
-			S3: config.S3Config{Endpoint: s3.URL, AccessKey: "a", SecretKey: "b"},
+			KeyID: "k", Secret: "fixture-contract-secret",
+			S3: config.S3Config{Endpoint: s3.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"},
 		}
 		if edit != nil {
 			edit(&cfg)

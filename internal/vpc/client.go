@@ -43,6 +43,7 @@ func New(token, projectID, baseURL string) *Client {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
+	clierrors.RegisterProcessSecret(token)
 	return &Client{http: httpretry.NewClient(60 * time.Second), base: baseURL, token: token, projectID: projectID}
 }
 
@@ -96,16 +97,18 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	ce := clierrors.Cloud("vpc", status, msg)
+	ce := clierrors.CloudWithExtra("vpc", status, msg, c.token)
 	if status == http.StatusNotFound {
 		// A VPC, route or operation that does not exist: NOT_FOUND (exit 4),
 		// not API_ERROR (release audit, L-15).
@@ -121,7 +124,7 @@ func (c *Client) doOperation(ctx context.Context, method, path string, body any)
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -158,7 +161,7 @@ func (c *Client) listPages(ctx context.Context, path string, query url.Values, f
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPage[map[string]any](data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
@@ -184,7 +187,7 @@ func (c *Client) GetVPC(ctx context.Context, id string) (map[string]any, error) 
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -210,7 +213,7 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {

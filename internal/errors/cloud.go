@@ -28,14 +28,14 @@ func (e *CloudError) Error() string {
 	if e.Status == http.StatusRequestTimeout {
 		if strings.TrimSpace(body) == "" {
 			return i18n.Tf(
-				"%s API %d: %s",
-				"Время ожидания ответа Cloud.ru истекло (%s API %d).%s",
-				e.Service, e.Status, i18n.T(body, ""),
+				"%s API %d: request timed out",
+				"Истёк таймаут запроса (%s API %d).",
+				e.Service, e.Status,
 			)
 		}
 		return i18n.Tf(
-			"%s API %d: %s",
-			"Время ожидания ответа Cloud.ru истекло (%s API %d). Ответ облака: «%s»",
+			"%s API %d (request timed out): %s",
+			"Истёк таймаут запроса (%s API %d). Ответ облака: «%s»",
 			e.Service, e.Status, body,
 		)
 	}
@@ -58,7 +58,14 @@ func (e *CloudError) Error() string {
 // mapped code and hint wrapping the *CloudError; otherwise it returns the
 // *CloudError itself.
 func Cloud(service string, status int, body string) error {
-	clean := SanitizeCloudBody(body)
+	return CloudWithExtra(service, status, body)
+}
+
+// CloudWithExtra is like Cloud, additionally masking any caller-supplied
+// active secrets (such as the client's current bearer token or secret key)
+// regardless of global registry eviction.
+func CloudWithExtra(service string, status int, body string, extraSecrets ...string) error {
+	clean := SanitizeCloudBodyWithExtra(body, extraSecrets...)
 	ce := &CloudError{Service: service, Status: status, Body: clean}
 	if code, hint, ok := matchCloudKnown(service, status, clean); ok {
 		return Wrap(code, ce.Error(), hint, ce)

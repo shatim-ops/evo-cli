@@ -232,11 +232,13 @@ func readPermission(row map[string]any, grant bool) (Permission, error) {
 
 // page reads one protobuf page using both spellings used by the IAM gateway.
 func (c *Client) page(ctx context.Context, path string, q url.Values, key string) ([]map[string]any, string, error) {
-	data, status, err := c.request(ctx, http.MethodGet, path, q, nil)
+	data, status, secrets, err := c.request(ctx, http.MethodGet, path, q, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := pager.PageStatus(status, data, q.Get("pageToken") != "", apiError); err != nil {
+	if err := pager.PageStatus(status, data, q.Get("pageToken") != "", func(st int, b []byte) error {
+		return apiErrorWithSecrets(st, b, secrets...)
+	}); err != nil {
 		return nil, "", err
 	}
 	return pager.ObjectPage[map[string]any](data, key, "nextPageToken", pager.PageFields{Items: snake(key), Token: "next_page_token"})
@@ -252,12 +254,12 @@ func (c *Client) do(ctx context.Context, path string, q url.Values, out any) err
 // is an error of the API (StatusOf names its status) that never carries the
 // token.
 func (c *Client) send(ctx context.Context, method, path string, q url.Values, body, out any) error {
-	data, status, err := c.request(ctx, method, path, q, body)
+	data, status, secrets, err := c.request(ctx, method, path, q, body)
 	if err != nil {
 		return err
 	}
 	if status < 200 || status >= 300 {
-		return apiError(status, data)
+		return apiErrorWithSecrets(status, data, secrets...)
 	}
 	if out == nil || len(bytes.TrimSpace(data)) == 0 {
 		return nil
@@ -269,10 +271,14 @@ func (c *Client) send(ctx context.Context, method, path string, q url.Values, bo
 	return nil
 }
 
-func (c *Client) request(ctx context.Context, method, path string, q url.Values, body any) ([]byte, int, error) {
+func (c *Client) request(ctx context.Context, method, path string, q url.Values, body any) ([]byte, int, []string, error) {
 	tok, err := c.token.Token(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
+	}
+	secrets := []string{tok.Value}
+	if sp, ok := c.token.(interface{ ActiveSecrets() []string }); ok {
+		secrets = append(secrets, sp.ActiveSecrets()...)
 	}
 	u := c.base + path
 	if len(q) > 0 {
@@ -285,13 +291,13 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, secrets, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, rd)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, secrets, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok.Value)
 	req.Header.Set("Accept", "application/json")
@@ -300,10 +306,11 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, fmt.Errorf(i18n.T("iam request failed: %w", "запрос к iam не удался: %w"), err)
+		return nil, 0, secrets, fmt.Errorf(i18n.T("iam request failed: %w", "запрос к iam не удался: %w"), err)
 	}
 	defer resp.Body.Close()
-	return httpretry.ReadAPIResponse(req, resp, 4<<20)
+	data, status, err := httpretry.ReadAPIResponse(req, resp, 4<<20)
+	return data, status, secrets, err
 }
 
 // StatusError is a non-2xx answer of the API: its status and message. A
@@ -326,16 +333,23 @@ func StatusOf(err error) int {
 	return 0
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func apiErrorWithSecrets(status int, body []byte, secrets ...string) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), secrets...)
+	var msg string
+	if clierrors.IsOmittedBody(clean) {
+		msg = clean
+	} else {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	se := &StatusError{Status: status, Msg: clierrors.SanitizeCloudBody(msg)}
+	se := &StatusError{Status: status, Msg: clierrors.SanitizeCloudBodyWithExtra(msg, secrets...)}
 	if status == http.StatusTooManyRequests {
 		return clierrors.Wrap(clierrors.CodeAPIRateLimited, se.Error(),
 			i18n.T("Retry in a minute.", "Повторите через минуту."), se)

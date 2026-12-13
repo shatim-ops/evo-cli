@@ -195,6 +195,15 @@ func PinProcessSecret(secret string) {
 
 func addBoundedFIFO(list *[]string, set map[string]struct{}, val string, limit int) {
 	if _, exists := set[val]; exists {
+		for i, item := range *list {
+			if item == val {
+				if i < len(*list)-1 {
+					copy((*list)[i:], (*list)[i+1:])
+					(*list)[len(*list)-1] = val
+				}
+				break
+			}
+		}
 		return
 	}
 	if len(*list) >= limit {
@@ -308,7 +317,10 @@ func sanitizeCloudBody(body string, extraSecrets []string) string {
 	case jsonParseBudgetExceeded:
 		return bodyOmittedOther()
 	case jsonParseOK:
-		ephemeral := collectJSONBodySecrets(val, 0)
+		ephemeral, overflow := collectJSONBodySecrets(val, 0)
+		if overflow {
+			return bodyOmittedOther()
+		}
 		secrets := mergeSecrets(baseSecrets, ephemeral)
 		if sanitizeJSONNode(val, secrets, 0) {
 			if out, err := marshalCompactJSON(val); err == nil {
@@ -324,7 +336,10 @@ func sanitizeCloudBody(body string, extraSecrets []string) string {
 	if failClosed != "" {
 		return failClosed
 	}
-	ephemeral := extractTextSecrets(s, false)
+	ephemeral, overflow := extractTextSecrets(s, false)
+	if overflow {
+		return bodyOmittedOther()
+	}
 	secrets := mergeSecrets(baseSecrets, ephemeral)
 	return sanitizeText(s, secrets, false)
 }
@@ -336,17 +351,7 @@ func containsAnyShortSecret(s string, shortSecrets []string) bool {
 			if len(sec) == 0 || len(sec) > len(v.decoded) {
 				continue
 			}
-			if len(sec) >= 4 {
-				if strings.Contains(v.decoded, sec) {
-					return true
-				}
-				continue
-			}
-			// For 1..3 byte active secrets, require non-identifier boundaries so
-			// single letters inside ordinary words ("state", "Message") do not
-			// wipe out unrelated error text, while reflected values ("secret":"s",
-			// "key=t", "Bearer x", "<Message>s</Message>") fail closed.
-			if containsDelimitedToken(v.decoded, sec) {
+			if strings.Contains(v.decoded, sec) {
 				return true
 			}
 		}
@@ -354,98 +359,62 @@ func containsAnyShortSecret(s string, shortSecrets []string) bool {
 	return false
 }
 
-func containsDelimitedToken(haystack, needle string) bool {
-	off := 0
-	for off <= len(haystack)-len(needle) {
-		idx := strings.Index(haystack[off:], needle)
-		if idx < 0 {
-			return false
-		}
-		a := off + idx
-		b := a + len(needle)
-		leftOK := a == 0 || !isIdentASCII(haystack[a-1])
-		// Do not treat English possessives/contractions ("service's", "don't",
-		// or XML/HTML-escaped "service&#39;s") as a standalone 1-byte secret
-		// while still matching quoted values like "key='s'" or "'s'".
-		if leftOK && len(needle) == 1 {
-			if a >= 2 && haystack[a-1] == '\'' && isIdentASCII(haystack[a-2]) {
-				leftOK = false
-			} else if isXMLApostropheAfterIdent(haystack, a) {
-				leftOK = false
-			}
-		}
-		rightOK := b == len(haystack) || !isIdentASCII(haystack[b])
-		if leftOK && rightOK {
-			return true
-		}
-		off = a + 1
-	}
-	return false
-}
-
-func isXMLApostropheAfterIdent(s string, pos int) bool {
-	for _, ent := range []string{"&#39;", "&#x27;", "&#X27;", "&apos;"} {
-		if pos > len(ent) && s[pos-len(ent):pos] == ent && isIdentASCII(s[pos-len(ent)-1]) {
-			return true
-		}
-	}
-	return false
-}
-
-func isIdentASCII(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-func collectJSONBodySecrets(v any, nestedDepth int) []string {
+func collectJSONBodySecrets(v any, nestedDepth int) ([]string, bool) {
 	seen := map[string]struct{}{}
+	overflow := false
 	add := func(cand string) {
-		addExtractedSecret(seen, cand)
+		addExtractedSecret(seen, cand, &overflow)
 	}
 	var walk func(node any, depth int)
 	walk = func(node any, depth int) {
-		if len(seen) >= maxExtractedSecrets {
+		if overflow {
 			return
 		}
 		switch x := node.(type) {
 		case map[string]any:
 			for k, val := range x {
-				if len(seen) >= maxExtractedSecrets {
+				if overflow {
 					return
 				}
 				low := strings.ToLower(k)
-				if str, ok := val.(string); ok {
+				switch tv := val.(type) {
+				case string:
 					if low == "authorization" || low == "proxy-authorization" {
-						trim := strings.TrimSpace(str)
+						trim := strings.TrimSpace(tv)
 						if len(trim) > len("bearer ") && strings.EqualFold(trim[:7], "bearer ") {
 							add(strings.TrimSpace(trim[7:]))
 						} else {
 							add(trim)
 						}
 					} else if secretJSONKeySet[low] {
-						add(str)
+						add(tv)
 					}
-					extractTextSecretsInto(str, true, seen, add)
-					if depth < maxNestedJSONDepth {
-						if trimmed := strings.TrimSpace(str); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+					extractTextSecretsInto(tv, true, seen, &overflow, add)
+					if !overflow && depth < maxNestedJSONDepth {
+						if trimmed := strings.TrimSpace(tv); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
 							if nv, st := decodeSingleJSONStrict(trimmed); st == jsonParseOK {
 								walk(nv, depth+1)
 							}
 						}
 					}
-				} else {
+				case json.Number:
+					if low == "authorization" || low == "proxy-authorization" || secretJSONKeySet[low] {
+						add(tv.String())
+					}
+				default:
 					walk(val, depth)
 				}
 			}
 		case []any:
 			for _, elem := range x {
-				if len(seen) >= maxExtractedSecrets {
+				if overflow {
 					return
 				}
 				walk(elem, depth)
 			}
 		case string:
-			extractTextSecretsInto(x, true, seen, add)
-			if depth < maxNestedJSONDepth {
+			extractTextSecretsInto(x, true, seen, &overflow, add)
+			if !overflow && depth < maxNestedJSONDepth {
 				if trimmed := strings.TrimSpace(x); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
 					if nv, st := decodeSingleJSONStrict(trimmed); st == jsonParseOK {
 						walk(nv, depth+1)
@@ -455,7 +424,7 @@ func collectJSONBodySecrets(v any, nestedDepth int) []string {
 		}
 	}
 	walk(v, nestedDepth)
-	return sortedSecrets(seen)
+	return sortedSecrets(seen), overflow
 }
 
 func sanitizeJSONNode(v any, secrets []string, nestedDepth int) bool {
@@ -499,6 +468,12 @@ func sanitizeJSONNode(v any, secrets []string, nestedDepth int) bool {
 					valChanged = true
 					changed = true
 				}
+			case json.Number:
+				if low == "authorization" || low == "proxy-authorization" || secretJSONKeySet[low] || matchesSecretNumber(x, secrets) {
+					newVal = redactedPlaceholder
+					valChanged = true
+					changed = true
+				}
 			default:
 				if sanitizeJSONNode(val, secrets, nestedDepth) {
 					changed = true
@@ -525,6 +500,11 @@ func sanitizeJSONNode(v any, secrets []string, nestedDepth int) bool {
 					node[i] = clean
 					changed = true
 				}
+			case json.Number:
+				if matchesSecretNumber(x, secrets) {
+					node[i] = redactedPlaceholder
+					changed = true
+				}
 			default:
 				if sanitizeJSONNode(elem, secrets, nestedDepth) {
 					changed = true
@@ -533,6 +513,14 @@ func sanitizeJSONNode(v any, secrets []string, nestedDepth int) bool {
 		}
 	}
 	return changed
+}
+
+func matchesSecretNumber(num json.Number, secrets []string) bool {
+	s := num.String()
+	if s == "" {
+		return false
+	}
+	return maskSecretSpans(s, secrets) != s
 }
 
 func sanitizeJSONFieldString(lowKey, val string, secrets []string, nestedDepth int) string {
@@ -1136,16 +1124,17 @@ func replaceSubmatchIndexes(s string, re *regexp.Regexp, fn func(in string, loc 
 // body (such as Bearer tokens or secret pairs that appear in an S3 response
 // even when the command never called IAM) so bare and encoded copies of the
 // same token elsewhere in that response are also redacted.
-func extractTextSecrets(s string, decodedJSON bool) []string {
+func extractTextSecrets(s string, decodedJSON bool) ([]string, bool) {
 	seen := map[string]struct{}{}
-	extractTextSecretsInto(s, decodedJSON, seen, func(cand string) {
-		addExtractedSecret(seen, cand)
+	overflow := false
+	extractTextSecretsInto(s, decodedJSON, seen, &overflow, func(cand string) {
+		addExtractedSecret(seen, cand, &overflow)
 	})
-	return sortedSecrets(seen)
+	return sortedSecrets(seen), overflow
 }
 
-func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}, add func(string)) {
-	if s == "" || len(seen) >= maxExtractedSecrets {
+func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}, overflow *bool, add func(string)) {
+	if s == "" || *overflow {
 		return
 	}
 	authRe := authHeaderRawRe
@@ -1158,11 +1147,11 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 	}
 
 	scan := func(text string, aRe, bRe, pRe *regexp.Regexp) {
-		if len(seen) >= maxExtractedSecrets {
+		if *overflow {
 			return
 		}
-		for _, m := range authJSONRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
-			if len(seen) >= maxExtractedSecrets {
+		for _, m := range authJSONRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
 				return
 			}
 			if len(m) == 4 {
@@ -1174,8 +1163,8 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 				}
 			}
 		}
-		for _, m := range aRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
-			if len(seen) >= maxExtractedSecrets {
+		for _, m := range aRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
 				return
 			}
 			if len(m) == 6 {
@@ -1186,8 +1175,8 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 				}
 			}
 		}
-		for _, m := range bRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
-			if len(seen) >= maxExtractedSecrets {
+		for _, m := range bRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
 				return
 			}
 			if len(m) == 2 {
@@ -1197,22 +1186,22 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 				}
 			}
 		}
-		for _, m := range jwtLikeRe.FindAllString(text, maxExtractedSecrets) {
-			if len(seen) >= maxExtractedSecrets {
+		for _, m := range jwtLikeRe.FindAllString(text, -1) {
+			if *overflow {
 				return
 			}
 			add(m)
 		}
-		for _, m := range secretJSONRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
-			if len(seen) >= maxExtractedSecrets {
+		for _, m := range secretJSONRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
 				return
 			}
 			if len(m) == 4 {
 				add(m[2])
 			}
 		}
-		for _, m := range pRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
-			if len(seen) >= maxExtractedSecrets {
+		for _, m := range pRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
 				return
 			}
 			if len(m) == 6 {
@@ -1229,20 +1218,20 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 
 	// Also scan HTML/XML-decoded and JSON-unescaped views so secrets extracted
 	// from raw XML (&quot;) or raw JSON (\/, \", \uXXXX) are normalized to raw form.
-	if len(seen) < maxExtractedSecrets && strings.IndexByte(s, '&') >= 0 {
+	if !*overflow && strings.IndexByte(s, '&') >= 0 {
 		if unesc := html.UnescapeString(s); unesc != s {
 			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe)
 		}
 	}
-	if len(seen) < maxExtractedSecrets && strings.IndexByte(s, '\\') >= 0 {
+	if !*overflow && strings.IndexByte(s, '\\') >= 0 {
 		if v := decodeJSONEscapeView(s); v.decoded != s {
 			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe)
 		}
 	}
 }
 
-func addExtractedSecret(seen map[string]struct{}, cand string) {
-	if len(seen) >= maxExtractedSecrets {
+func addExtractedSecret(seen map[string]struct{}, cand string, overflow *bool) {
+	if *overflow {
 		return
 	}
 	c := strings.TrimSpace(cand)
@@ -1256,12 +1245,17 @@ func addExtractedSecret(seen map[string]struct{}, cand string) {
 		return
 	}
 	insert := func(v string) {
-		if len(seen) >= maxExtractedSecrets {
+		if *overflow || len(v) < minExactSecretLen || v == redactedPlaceholder || IsOmittedBody(v) {
 			return
 		}
-		if len(v) >= minExactSecretLen && v != redactedPlaceholder && !IsOmittedBody(v) {
-			seen[v] = struct{}{}
+		if _, exists := seen[v]; exists {
+			return
 		}
+		if len(seen) >= maxExtractedSecrets {
+			*overflow = true
+			return
+		}
+		seen[v] = struct{}{}
 	}
 	insert(c)
 	// Normalize common escaped forms back to canonical secret form so matching

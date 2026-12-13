@@ -70,7 +70,7 @@ func TestConsoleFieldsLeaveNoErrorText(t *testing.T) {
 			}))
 			defer srv.Close()
 			a := NewCloudRuAdapter(srv.Client(), srv.URL)
-			a.SetToken("t")
+			a.SetToken("test-console-token")
 			a.Backoff = 1
 			err := c.call(a)
 			if err == nil {

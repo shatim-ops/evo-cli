@@ -155,18 +155,19 @@ func TestComputeRequest_HTTP408MutatingReturnsUnknownOutcomeHint(t *testing.T) {
 
 	for _, lang := range []struct {
 		code       string
+		wantMsgSub []string
 		wantSub    string
 		forbidHint string
 	}{
-		{code: i18n.EN, wantSub: "outcome is unknown", forbidHint: "Cloud.ru rejected the request"},
-		{code: i18n.RU, wantSub: "исход операции неизвестен", forbidHint: "Cloud.ru отклонил запрос"},
+		{code: i18n.EN, wantMsgSub: []string{"timed out", "408"}, wantSub: "outcome is unknown", forbidHint: "Cloud.ru rejected the request"},
+		{code: i18n.RU, wantMsgSub: []string{"таймаут", "408"}, wantSub: "исход операции неизвестен", forbidHint: "Cloud.ru отклонил запрос"},
 	} {
 		t.Run(lang.code, func(t *testing.T) {
 			i18n.SetLang(lang.code)
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusRequestTimeout)
-				_, _ = w.Write([]byte(`{"message":"request timed out"}`))
+				_, _ = w.Write([]byte(`{"message":"upstream slow"}`))
 			})
 			defer srv.Close()
 
@@ -189,6 +190,11 @@ func TestComputeRequest_HTTP408MutatingReturnsUnknownOutcomeHint(t *testing.T) {
 				}
 				if got := HTTPStatus(item.err); got != http.StatusRequestTimeout {
 					t.Errorf("%s: HTTPStatus = %d, want 408", item.op, got)
+				}
+				for _, sub := range lang.wantMsgSub {
+					if !strings.Contains(strings.ToLower(ce.Message), strings.ToLower(sub)) {
+						t.Errorf("%s: Message = %q, want substring %q", item.op, ce.Message, sub)
+					}
 				}
 				if !strings.Contains(ce.Hint, lang.wantSub) {
 					t.Errorf("%s: Hint = %q, want substring %q", item.op, ce.Hint, lang.wantSub)
@@ -293,4 +299,38 @@ func TestReadErrorBody_FailClosedOnOversizedBoundaryAndReadError(t *testing.T) {
 			t.Errorf("expected omitted-incomplete placeholder in: %s", all)
 		}
 	})
+}
+
+func TestComputeAdapter_SetTokenSurvivesBothFIFOOverflows(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	const fallbackToken = "compute-settoken-fallback-998877"
+	srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		fmt.Fprintf(w, `{"message":"echo %s in compute error"}`, fallbackToken)
+	})
+	defer srv.Close()
+
+	adapter.SetToken(fallbackToken)
+	// Overflow BOTH ephemeral (>1024) and pinned (>256) global registries after SetToken.
+	for i := 0; i < 1200; i++ {
+		clierrors.RegisterProcessSecret(fmt.Sprintf("compute-ephemeral-overflow-%05d", i))
+	}
+	for i := 0; i < 320; i++ {
+		clierrors.PinProcessSecret(fmt.Sprintf("compute-pinned-overflow-%05d", i))
+	}
+
+	_, err := adapter.GetVM(context.Background(), "00000000-0000-4000-8000-000000000001")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if strings.Contains(err.Error(), fallbackToken) {
+		t.Fatalf("Compute SetToken leaked after overflowing both global registries: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Errorf("expected [REDACTED] in %q", err.Error())
+	}
 }

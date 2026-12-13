@@ -41,7 +41,7 @@ func TestGetObject_Limit(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
-	c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"})
+	c, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "test-get-object-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,14 +174,14 @@ func TestS3Client_ShortSecretsPinnedSurvivalAndOversizedReadErrors(t *testing.T)
 	t.Cleanup(func() { i18n.SetLang(old) })
 	i18n.SetLang(i18n.EN)
 
-	// 1. Short S3 SecretKey lengths 4, 5 (fail-closed) and 6, 7, 8 (exact mask).
-	for _, sec := range []string{"q4!z", "q5!zw", "q6!zw1", "q7!zw12", "q8!zw123"} {
+	// 1. Short S3 SecretKey lengths 1..5 (fail-closed) and 6..8 (exact mask).
+	for _, sec := range []string{"Q", "Q2", "Q3!", "q4!z", "q5!zw", "q6!zw1", "q7!zw12", "q8!zw123"} {
 		t.Run(fmt.Sprintf("secret_len_%d", len(sec)), func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/xml")
 				w.Header().Set(httpretry.RequestIDHeader, r.Header.Get(httpretry.RequestIDHeader))
 				w.WriteHeader(http.StatusForbidden)
-				fmt.Fprintf(w, `<Error><Code>AccessDenied</Code><Message>bad key %s</Message></Error>`, sec)
+				fmt.Fprintf(w, `<Error><Code>AccessDenied</Code><Message>badkey%send</Message></Error>`, sec)
 			}))
 			defer srv.Close()
 
@@ -206,8 +206,8 @@ func TestS3Client_ShortSecretsPinnedSurvivalAndOversizedReadErrors(t *testing.T)
 		})
 	}
 
-	// 2. Active S3 client secret survives > 1024 ephemeral token registrations.
-	t.Run("active_client_survives_1024_token_rotations", func(t *testing.T) {
+	// 2. Active S3 client secret survives > 1024 ephemeral AND > 256 pinned registrations.
+	t.Run("active_client_survives_both_fifo_overflows", func(t *testing.T) {
 		const activeSecret = "active-s3-pinned-secret-998877"
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/xml")
@@ -223,12 +223,15 @@ func TestS3Client_ShortSecretsPinnedSurvivalAndOversizedReadErrors(t *testing.T)
 		for i := 0; i < 1200; i++ {
 			clierrors.RegisterProcessSecret(fmt.Sprintf("s3-rotated-ephemeral-tok-%05d", i))
 		}
+		for i := 0; i < 320; i++ {
+			clierrors.PinProcessSecret(fmt.Sprintf("s3-rotated-pinned-sec-%05d", i))
+		}
 		_, err = c.ListBuckets(context.Background())
 		if err == nil {
 			t.Fatal("expected error, got nil")
 		}
 		if strings.Contains(err.Error(), activeSecret) {
-			t.Fatalf("active S3 client secret leaked after 1200 rotations: %q", err.Error())
+			t.Fatalf("active S3 client secret leaked after both FIFO overflows: %q", err.Error())
 		}
 	})
 
@@ -287,6 +290,105 @@ func TestS3Client_ShortSecretsPinnedSurvivalAndOversizedReadErrors(t *testing.T)
 		}
 		if !strings.Contains(string(body), clierrors.OmittedBodyIncomplete()) {
 			t.Errorf("expected omitted incomplete notice, got %q", string(body))
+		}
+	})
+
+	// 5. Upstream sending httpretry.Replaced cannot bypass pre-SDK sanitization
+	// on >1024-byte non-XML/XML bodies or >64 KiB bodies; controls behave identically.
+	t.Run("upstream_replaced_header_cannot_bypass_pre_sdk_sanitization", func(t *testing.T) {
+		const (
+			secret    = "S3-SPOOFED-HDR-SECRET-554433"
+			firstHalf = "S3-SPOOFED-HDR-SEC"
+		)
+		pad1024 := strings.Repeat("p", 1024-len(firstHalf))
+		cases := []struct {
+			name        string
+			contentType string
+			body        string
+			withHeader  bool
+			forbid      []string
+			wantSub     string
+		}{
+			{
+				name:        "non_xml_over_1024_with_spoofed_header",
+				contentType: "text/plain",
+				body:        pad1024 + secret + " trailing",
+				withHeader:  true,
+				forbid:      []string{firstHalf, secret},
+			},
+			{
+				name:        "xml_over_1024_with_spoofed_header",
+				contentType: "application/xml",
+				body:        `<Error><Code>InvalidRequest</Code><Message>` + pad1024 + secret + `</Message></Error>`,
+				withHeader:  true,
+				forbid:      []string{firstHalf, secret},
+			},
+			{
+				name:        "oversized_64k_with_spoofed_header",
+				contentType: "text/plain",
+				body:        strings.Repeat("x", maxS3ErrorBody-len(firstHalf)) + secret + "tail",
+				withHeader:  true,
+				forbid:      []string{firstHalf, secret},
+				wantSub:     clierrors.OmittedBodyTooLarge(),
+			},
+			{
+				name:        "non_secret_control_without_header",
+				contentType: "application/xml",
+				body:        `<Error><Code>ServiceUnavailable</Code><Message>bucket quota reached</Message></Error>`,
+				withHeader:  false,
+				wantSub:     "bucket quota reached",
+			},
+			{
+				name:        "non_secret_control_with_spoofed_header",
+				contentType: "application/xml",
+				body:        `<Error><Code>ServiceUnavailable</Code><Message>bucket quota reached</Message></Error>`,
+				withHeader:  true,
+				wantSub:     "bucket quota reached",
+			},
+		}
+
+		var ctrlWithout, ctrlWith string
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tc.withHeader {
+						w.Header().Set(httpretry.Replaced, "1")
+					}
+					w.Header().Set("Content-Type", tc.contentType)
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				c, err := New(Config{Endpoint: srv.URL, AccessKey: "tenant:key", SecretKey: secret})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = c.ListBuckets(context.Background())
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				got := err.Error()
+				for _, bad := range tc.forbid {
+					if strings.Contains(got, bad) {
+						t.Fatalf("leaked %q despite spoofed header: %q", bad, got)
+					}
+				}
+				if tc.wantSub != "" && !strings.Contains(got, tc.wantSub) {
+					t.Errorf("got %q, want substring %q", got, tc.wantSub)
+				}
+				if !strings.Contains(got, "400") {
+					t.Errorf("lost HTTP status 400 in %q", got)
+				}
+				if tc.name == "non_secret_control_without_header" {
+					ctrlWithout = got
+				} else if tc.name == "non_secret_control_with_spoofed_header" {
+					ctrlWith = got
+				}
+			})
+		}
+		if ctrlWithout != ctrlWith {
+			t.Errorf("non-secret control differed with vs without header:\nwithout: %q\nwith:    %q", ctrlWithout, ctrlWith)
 		}
 	})
 }
@@ -353,8 +455,9 @@ func TestSanitizeErr_ErrorResponseMetaAndTransportUnwrap(t *testing.T) {
 		}
 	}
 
-	// 3. Transport error preserves errors.Is / errors.As (net.Error, context.DeadlineExceeded, context.Canceled)
-	// while sanitizing Error().
+	// 3. Transport error preserves errors.Is / errors.As (net.Error, *net.OpError,
+	// context.DeadlineExceeded, context.Canceled) while sanitizing BOTH Error()
+	// AND NetworkHint(err) through Unwrap().
 	netCause := &s3TimeoutNetErr{
 		msg:   fmt.Sprintf("dial tcp: Authorization: Bearer %s secret=%s: i/o timeout", bearerTok, secret),
 		cause: context.DeadlineExceeded,
@@ -369,6 +472,49 @@ func TestSanitizeErr_ErrorResponseMetaAndTransportUnwrap(t *testing.T) {
 	var ne net.Error
 	if !errors.As(gotNet, &ne) || !ne.Timeout() {
 		t.Errorf("errors.As(gotNet, &net.Error) failed or Timeout()=false: %v", ne)
+	}
+	if ne != nil && (strings.Contains(ne.Error(), secret) || strings.Contains(ne.Error(), bearerTok)) {
+		t.Errorf("unwrapped net.Error leaked secret: %q", ne.Error())
+	}
+	if hint := clierrors.NetworkHint(gotNet, "check network"); strings.Contains(hint, secret) || strings.Contains(hint, bearerTok) {
+		t.Errorf("NetworkHint(gotNet) leaked secret: %q", hint)
+	}
+
+	// Proxy OpError wrapping a net.Error with a client-only secret (not registered globally).
+	const clientOnlySecret = "S3-CLIENT-ONLY-UNREG-991188"
+	proxyNetCause := &url.Error{
+		Op:  "Get",
+		URL: "https://s3.cloud.ru/?sig=" + clientOnlySecret,
+		Err: &net.OpError{
+			Op:  "proxyconnect",
+			Net: "tcp",
+			Err: &s3TimeoutNetErr{
+				msg:   "proxy denied " + clientOnlySecret + ": i/o timeout",
+				cause: context.DeadlineExceeded,
+			},
+		},
+	}
+	gotProxy := sanitizeErrWithSecret(proxyNetCause, clientOnlySecret)
+	if strings.Contains(gotProxy.Error(), clientOnlySecret) {
+		t.Fatalf("sanitized proxy error leaked secret: %q", gotProxy.Error())
+	}
+	proxyHint := clierrors.NetworkHint(gotProxy, "check network")
+	if strings.Contains(proxyHint, clientOnlySecret) {
+		t.Fatalf("NetworkHint(gotProxy) leaked secret via Unwrap: %q", proxyHint)
+	}
+	if !strings.Contains(proxyHint, "NO_PROXY") {
+		t.Errorf("NetworkHint(gotProxy) lost proxy guidance: %q", proxyHint)
+	}
+	var opErr *net.OpError
+	if !errors.As(gotProxy, &opErr) || opErr.Op != "proxyconnect" {
+		t.Errorf("errors.As(*net.OpError) lost proxyconnect classification: %v", opErr)
+	}
+	var timeoutErr net.Error
+	if !errors.As(gotProxy, &timeoutErr) || !timeoutErr.Timeout() {
+		t.Errorf("errors.As(net.Error) lost Timeout() classification: %v", timeoutErr)
+	}
+	if !errors.Is(gotProxy, context.DeadlineExceeded) {
+		t.Errorf("errors.Is(gotProxy, context.DeadlineExceeded) = false")
 	}
 
 	cancelCause := fmt.Errorf("request failed with %s: %w", secret, context.Canceled)

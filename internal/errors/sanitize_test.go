@@ -702,3 +702,196 @@ func TestSanitizeCloudBody_SizeAndCPUBudgets(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeCloudBody_ShortSecrets1To8AndJSONNumber(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	// Lengths 1, 2, 3, 4, 5 fail closed even inside a continuous free-text token.
+	for _, sec := range []string{"Q", "Q2", "Q3!", "q4!z", "q5!zw"} {
+		t.Run(fmt.Sprintf("short_len_%d_continuous_fail_closed", len(sec)), func(t *testing.T) {
+			isolateProcessSecrets(t)
+			PinProcessSecret(sec)
+
+			payloads := []string{
+				"prefix" + sec + "suffix",
+				fmt.Sprintf(`{"message":"continuous%stext"}`, sec),
+				"encoded" + url.QueryEscape(sec) + "tail",
+			}
+			for _, p := range payloads {
+				got := SanitizeCloudBody(p)
+				if strings.Contains(got, sec) {
+					t.Errorf("leaked %d-byte secret %q in %q", len(sec), sec, got)
+				}
+				if got != bodyRedactedEN {
+					t.Errorf("got %q, want %q for %q", got, bodyRedactedEN, p)
+				}
+			}
+
+			// Non-secret control without the active short secret stays readable.
+			ctrl := `{"message":"subnet not found"}`
+			if got := SanitizeCloudBody(ctrl); got != ctrl {
+				t.Errorf("non-secret control modified for %q: got %q, want %q", sec, got, ctrl)
+			}
+		})
+	}
+
+	// Lengths 6, 7, 8 mask exact values (including inside continuous free text).
+	for _, sec := range []string{"z6!k9a", "z7!k9ab", "z8!k9abc"} {
+		t.Run(fmt.Sprintf("exact_len_%d_continuous", len(sec)), func(t *testing.T) {
+			isolateProcessSecrets(t)
+			RegisterProcessSecret(sec)
+
+			in := "prefix" + sec + "suffix"
+			got := SanitizeCloudBody(in)
+			if strings.Contains(got, sec) {
+				t.Errorf("leaked %d-byte secret %q in %q", len(sec), sec, got)
+			}
+			if got != "prefix[REDACTED]suffix" {
+				t.Errorf("got %q, want %q", got, "prefix[REDACTED]suffix")
+			}
+		})
+	}
+
+	// Numeric JSON scalar (json.Number): both >=6 digit and short 1..5 digit secrets.
+	t.Run("json_number_scalar_exact_and_short", func(t *testing.T) {
+		isolateProcessSecrets(t)
+		const numSecret = "987654321"
+		RegisterProcessSecret(numSecret)
+
+		body := `{"detail":[{"input":987654321,"msg":"invalid"}],"echo":987654321,"arr":[987654321,42],"secret_key":555666777,"ok":42}`
+		got := SanitizeCloudBody(body)
+		for _, bad := range []string{numSecret, "555666777"} {
+			if strings.Contains(got, bad) {
+				t.Errorf("leaked numeric JSON scalar %q in %q", bad, got)
+			}
+		}
+		if !strings.Contains(got, `"ok":42`) {
+			t.Errorf("unrelated numeric field lost in %q", got)
+		}
+		if !json.Valid([]byte(got)) {
+			t.Errorf("sanitized JSON is not valid: %q", got)
+		}
+	})
+
+	t.Run("json_number_short_scalar_fails_closed", func(t *testing.T) {
+		isolateProcessSecrets(t)
+		PinProcessSecret("739")
+		body := `{"detail":[{"msg":"invalid","other":739}]}`
+		got := SanitizeCloudBody(body)
+		if strings.Contains(got, "739") || got != bodyRedactedEN {
+			t.Errorf("short numeric JSON scalar = %q, want %q", got, bodyRedactedEN)
+		}
+		ctrl := `{"detail":[{"msg":"invalid","other":42}]}`
+		if got := SanitizeCloudBody(ctrl); got != ctrl {
+			t.Errorf("unrelated numeric control modified: got %q, want %q", got, ctrl)
+		}
+	})
+
+	// Extra secrets survive complete saturation of BOTH ephemeral (>1024) and pinned (>256) registries.
+	t.Run("extra_secret_survives_both_fifo_overflows", func(t *testing.T) {
+		isolateProcessSecrets(t)
+		const activeSecret = "active-client-extra-secret-4242"
+		PinProcessSecret(activeSecret)
+		for i := 0; i < maxRegisteredSecrets+200; i++ {
+			RegisterProcessSecret(fmt.Sprintf("overflow-ephemeral-tok-%05d", i))
+		}
+		for i := 0; i < maxPinnedSecrets+100; i++ {
+			PinProcessSecret(fmt.Sprintf("overflow-pinned-secret-%05d", i))
+		}
+		got := SanitizeCloudBodyWithExtra(`{"message":"echo `+activeSecret+`"}`, activeSecret)
+		if strings.Contains(got, activeSecret) {
+			t.Fatalf("active extra secret leaked after both FIFO overflows: %q", got)
+		}
+		if !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("expected [REDACTED] in %q", got)
+		}
+	})
+}
+
+func TestSanitizeCloudBody_ExtractedCandidateOverflowFailClosed(t *testing.T) {
+	isolateProcessSecrets(t)
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	buildSensitiveJSON := func(n int) (string, string) {
+		items := make([]map[string]string, 0, n)
+		var lastVal string
+		for i := 1; i <= n; i++ {
+			val := fmt.Sprintf("CAND-VAL-%04d-SECRET", i)
+			lastVal = val
+			items = append(items, map[string]string{"access_token": val})
+		}
+		payload := map[string]any{
+			"items":   items,
+			"message": "repeated in prose: " + lastVal,
+		}
+		b, _ := json.Marshal(payload)
+		return string(b), lastVal
+	}
+
+	// 1. Exactly 64 distinct candidates: processed in place and 64th value masked in prose.
+	t.Run("boundary_64_candidates_masked_in_place", func(t *testing.T) {
+		body, last := buildSensitiveJSON(maxExtractedSecrets)
+		got := SanitizeCloudBody(body)
+		if strings.Contains(got, last) {
+			t.Fatalf("64th candidate %q leaked in %q", last, got)
+		}
+		if IsOmittedBody(got) {
+			t.Fatalf("64 candidates should not fail closed, got %q", got)
+		}
+		if !strings.Contains(got, "repeated in prose: [REDACTED]") {
+			t.Errorf("64th candidate not redacted in prose: %q", got)
+		}
+	})
+
+	// 2. 65 distinct candidates: fail-closed so 65th value cannot leak in free text.
+	t.Run("overflow_65_candidates_fails_closed", func(t *testing.T) {
+		body, last := buildSensitiveJSON(maxExtractedSecrets + 1)
+		got := SanitizeCloudBody(body)
+		if strings.Contains(got, last) {
+			t.Fatalf("65th candidate %q leaked in %q", last, got)
+		}
+		if got != bodyOmittedGenEN {
+			t.Errorf("65 candidates = %q, want %q", got, bodyOmittedGenEN)
+		}
+	})
+
+	// 3. Plain-text path with 65 distinct Bearer tokens also fails closed.
+	t.Run("plain_text_65_candidates_fails_closed", func(t *testing.T) {
+		var b strings.Builder
+		var last string
+		for i := 1; i <= maxExtractedSecrets+1; i++ {
+			tok := fmt.Sprintf("PLAIN-TOK-%04d-XYZ", i)
+			last = tok
+			fmt.Fprintf(&b, "Bearer %s; ", tok)
+		}
+		b.WriteString("bare=" + last)
+		got := SanitizeCloudBody(b.String())
+		if strings.Contains(got, last) {
+			t.Fatalf("65th plain-text candidate %q leaked in %q", last, got)
+		}
+		if got != bodyOmittedGenEN {
+			t.Errorf("65 plain-text candidates = %q, want %q", got, bodyOmittedGenEN)
+		}
+	})
+
+	// 4. Non-secret control JSON with >65 ordinary fields is preserved intact.
+	t.Run("control_over_65_ordinary_fields_preserved", func(t *testing.T) {
+		obj := make(map[string]string, 80)
+		for i := 1; i <= 80; i++ {
+			obj[fmt.Sprintf("field_%03d", i)] = fmt.Sprintf("ordinary_value_%03d", i)
+		}
+		b, _ := json.Marshal(obj)
+		body := string(b)
+		got := SanitizeCloudBody(body)
+		if IsOmittedBody(got) {
+			t.Fatalf("ordinary 80-field JSON was falsely omitted: %q", got)
+		}
+		if got != body {
+			t.Errorf("ordinary 80-field JSON unexpectedly modified")
+		}
+	})
+}

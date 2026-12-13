@@ -7,8 +7,12 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -184,4 +188,62 @@ func TestTokenGETRaw_AdminErrorBodyBoundedAndFailClosed(t *testing.T) {
 			t.Errorf("lost HTTP status 403 in %q", apiErr.Error())
 		}
 	})
+}
+
+type synthTimeoutNetErr struct {
+	msg   string
+	cause error
+}
+
+func (e *synthTimeoutNetErr) Error() string   { return e.msg }
+func (e *synthTimeoutNetErr) Timeout() bool   { return true }
+func (e *synthTimeoutNetErr) Temporary() bool { return true }
+func (e *synthTimeoutNetErr) Unwrap() error   { return e.cause }
+
+func TestErrAnswer_TransportNetworkHintNeverLeaksSecret(t *testing.T) {
+	oldLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(oldLang) })
+	i18n.SetLang(i18n.EN)
+
+	const secret = "TOOLS-NETHINT-SECRET-445566"
+	clierrors.RegisterProcessSecret(secret)
+
+	netErr := &url.Error{
+		Op:  "Get",
+		URL: "https://s3.cloud.ru/",
+		Err: &net.OpError{
+			Op:  "proxyconnect",
+			Net: "tcp",
+			Err: &synthTimeoutNetErr{
+				msg:   "proxy connect failed with secret " + secret + ": i/o timeout",
+				cause: context.DeadlineExceeded,
+			},
+		},
+	}
+	wrapped := fmt.Errorf("list buckets: %w", netErr)
+
+	// Verify classification still works.
+	if !errors.Is(wrapped, context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(DeadlineExceeded) = false")
+	}
+	var ne net.Error
+	if !errors.As(wrapped, &ne) || !ne.Timeout() {
+		t.Fatalf("errors.As(net.Error) failed")
+	}
+
+	raw := errAnswer(wrapped, nil)
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("errAnswer not JSON: %v (%s)", err, raw)
+	}
+	hint, _ := out["hint"].(string)
+	if hint == "" {
+		t.Fatalf("expected non-empty hint in %s", raw)
+	}
+	if strings.Contains(hint, secret) {
+		t.Fatalf("errAnswer hint leaked secret %q: %s", secret, raw)
+	}
+	if !strings.Contains(hint, "NO_PROXY") {
+		t.Errorf("errAnswer hint lost proxy guidance: %q", hint)
+	}
 }

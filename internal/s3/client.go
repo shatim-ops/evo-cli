@@ -12,13 +12,18 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -109,7 +114,7 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	resp = httpretry.S3RouteNotFoundAsBadGateway(req, resp)
-	if resp.StatusCode >= 400 && req.Method != http.MethodHead && resp.Body != nil && resp.Header.Get(httpretry.Replaced) == "" {
+	if resp.StatusCode >= 400 && req.Method != http.MethodHead && resp.Body != nil {
 		b, rerr := io.ReadAll(io.LimitReader(resp.Body, maxS3ErrorBody+1))
 		resp.Body.Close()
 		var replacement string
@@ -121,7 +126,7 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		default:
 			clean := clierrors.SanitizeCloudBodyWithExtra(string(b), t.secretKey)
 			if clierrors.IsOmittedBody(clean) {
-				replacement = s3OmittedXML(clean)
+				replacement = s3OmittedXMLWithCode(extractSafeS3Code(b, t.secretKey), clean)
 			} else {
 				resp.Body = io.NopCloser(strings.NewReader(clean))
 				resp.ContentLength = int64(len(clean))
@@ -137,9 +142,34 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func s3OmittedXML(msg string) string {
-	var buf bytes.Buffer
-	_ = xml.EscapeText(&buf, []byte(msg))
-	return `<?xml version="1.0" encoding="UTF-8"?><Error><Code>Error</Code><Message>` + buf.String() + `</Message></Error>`
+	return s3OmittedXMLWithCode("Error", msg)
+}
+
+func s3OmittedXMLWithCode(code, msg string) string {
+	if code == "" {
+		code = "Error"
+	}
+	var codeBuf, msgBuf bytes.Buffer
+	_ = xml.EscapeText(&codeBuf, []byte(code))
+	_ = xml.EscapeText(&msgBuf, []byte(msg))
+	return `<?xml version="1.0" encoding="UTF-8"?><Error><Code>` + codeBuf.String() + `</Code><Message>` + msgBuf.String() + `</Message></Error>`
+}
+
+func extractSafeS3Code(raw []byte, secretKey string) string {
+	var e struct {
+		XMLName xml.Name
+		Code    string `xml:"Code"`
+	}
+	if xml.Unmarshal(bytes.TrimSpace(raw), &e) != nil || e.XMLName.Local != "Error" || e.Code == "" {
+		return "Error"
+	}
+	if !safeS3MetaRe.MatchString(e.Code) {
+		return "Error"
+	}
+	if clierrors.SanitizeCloudBodyWithExtra(e.Code, secretKey) != e.Code {
+		return "Error"
+	}
+	return e.Code
 }
 
 // Bucket describes a bucket.
@@ -357,6 +387,136 @@ func (e *sanitizedTransportError) Error() string { return e.msg }
 
 func (e *sanitizedTransportError) Unwrap() error { return e.cause }
 
+type sanitizedMultiError struct {
+	msg    string
+	causes []error
+}
+
+func (e *sanitizedMultiError) Error() string   { return e.msg }
+func (e *sanitizedMultiError) Unwrap() []error { return e.causes }
+
+type sanitizedNetError struct {
+	msg       string
+	timeout   bool
+	temporary bool
+	cause     error
+}
+
+func (e *sanitizedNetError) Error() string   { return e.msg }
+func (e *sanitizedNetError) Timeout() bool   { return e.timeout }
+func (e *sanitizedNetError) Temporary() bool { return e.temporary }
+func (e *sanitizedNetError) Unwrap() error   { return e.cause }
+
+func sanitizeTransportCause(err error, secretKey string, depth int) (error, bool) {
+	if err == nil || err == context.Canceled || err == context.DeadlineExceeded {
+		return err, false
+	}
+	if _, ok := err.(syscall.Errno); ok {
+		return err, false
+	}
+	if depth > 32 {
+		msg := err.Error()
+		if clean := clierrors.SanitizeCloudBodyWithExtra(msg, secretKey); clean != msg {
+			return errors.New(clean), true
+		}
+		return err, false
+	}
+	switch e := err.(type) {
+	case *url.Error:
+		cleanURL := clierrors.SanitizeCloudBodyWithExtra(e.URL, secretKey)
+		inner, innerChanged := sanitizeTransportCause(e.Err, secretKey, depth+1)
+		if cleanURL == e.URL && !innerChanged {
+			return err, false
+		}
+		return &url.Error{Op: e.Op, URL: cleanURL, Err: inner}, true
+	case *net.OpError:
+		inner, innerChanged := sanitizeTransportCause(e.Err, secretKey, depth+1)
+		if !innerChanged {
+			return err, false
+		}
+		cp := *e
+		cp.Err = inner
+		return &cp, true
+	case *net.DNSError:
+		cleanErr := clierrors.SanitizeCloudBodyWithExtra(e.Err, secretKey)
+		cleanName := clierrors.SanitizeCloudBodyWithExtra(e.Name, secretKey)
+		cleanServer := clierrors.SanitizeCloudBodyWithExtra(e.Server, secretKey)
+		if cleanErr == e.Err && cleanName == e.Name && cleanServer == e.Server {
+			return err, false
+		}
+		cp := *e
+		cp.Err = cleanErr
+		cp.Name = cleanName
+		cp.Server = cleanServer
+		return &cp, true
+	case *tls.CertificateVerificationError:
+		inner, innerChanged := sanitizeTransportCause(e.Err, secretKey, depth+1)
+		if !innerChanged {
+			return err, false
+		}
+		cp := *e
+		cp.Err = inner
+		return &cp, true
+	case x509.SystemRootsError:
+		inner, innerChanged := sanitizeTransportCause(e.Err, secretKey, depth+1)
+		if !innerChanged {
+			return err, false
+		}
+		return x509.SystemRootsError{Err: inner}, true
+	case net.Error:
+		msg := e.Error()
+		clean := clierrors.SanitizeCloudBodyWithExtra(msg, secretKey)
+		var inner error
+		var innerChanged bool
+		if u := errors.Unwrap(err); u != nil {
+			inner, innerChanged = sanitizeTransportCause(u, secretKey, depth+1)
+		}
+		if clean == msg && !innerChanged {
+			return err, false
+		}
+		isTemp := false
+		if tmp, ok := err.(interface{ Temporary() bool }); ok {
+			isTemp = tmp.Temporary()
+		}
+		return &sanitizedNetError{
+			msg:       clean,
+			timeout:   e.Timeout(),
+			temporary: isTemp,
+			cause:     inner,
+		}, true
+	default:
+		msg := err.Error()
+		clean := clierrors.SanitizeCloudBodyWithExtra(msg, secretKey)
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			orig := multi.Unwrap()
+			sanitized := make([]error, len(orig))
+			anyChanged := false
+			for i, ch := range orig {
+				sc, changed := sanitizeTransportCause(ch, secretKey, depth+1)
+				sanitized[i] = sc
+				if changed {
+					anyChanged = true
+				}
+			}
+			if clean == msg && !anyChanged {
+				return err, false
+			}
+			return &sanitizedMultiError{msg: clean, causes: sanitized}, true
+		}
+		if u := errors.Unwrap(err); u != nil {
+			inner, innerChanged := sanitizeTransportCause(u, secretKey, depth+1)
+			if clean == msg && !innerChanged {
+				return err, false
+			}
+			return &sanitizedTransportError{msg: clean, cause: inner}, true
+		}
+		if clean != msg {
+			return errors.New(clean), true
+		}
+		return err, false
+	}
+}
+
 func sanitizeS3Meta(v, secretKey string) string {
 	if v == "" {
 		return ""
@@ -397,15 +557,14 @@ func sanitizeErrWithSecret(err error, secretKey string) error {
 				msg = resp.Code
 			}
 			return &s3StatusError{
-				cloud: clierrors.Cloud("s3", resp.StatusCode, msg),
+				cloud: clierrors.CloudWithExtra("s3", resp.StatusCode, msg, secretKey),
 				resp:  resp,
 			}
 		}
 		return resp
 	}
-	msg := err.Error()
-	if clean := clierrors.SanitizeCloudBodyWithExtra(msg, secretKey); clean != msg {
-		return &sanitizedTransportError{msg: clean, cause: err}
+	if sanitized, changed := sanitizeTransportCause(err, secretKey, 0); changed {
+		return sanitized
 	}
 	return err
 }

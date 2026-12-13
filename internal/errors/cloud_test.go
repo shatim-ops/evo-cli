@@ -215,39 +215,44 @@ func TestCloud_HTTP408ReturnsUnknownOutcomeHint(t *testing.T) {
 		lang        string
 		body        string
 		wantMsg     string
-		wantHintSub string
+		wantMsgSub  []string
+		wantHintSub []string
 		forbid      []string
 	}{
 		{
 			name:        "en non-empty body",
 			lang:        i18n.EN,
-			body:        "request timed out",
-			wantMsg:     "vpc API 408: request timed out",
-			wantHintSub: "outcome is unknown",
+			body:        "gateway timeout",
+			wantMsg:     "vpc API 408 (request timed out): gateway timeout",
+			wantMsgSub:  []string{"408", "timed out"},
+			wantHintSub: []string{"outcome is unknown", "before retrying"},
 			forbid:      []string{"refused", "rejected", "отклонил запрос", "Отказ"},
 		},
 		{
 			name:        "en empty body",
 			lang:        i18n.EN,
 			body:        "",
-			wantMsg:     "vpc API 408: ",
-			wantHintSub: "outcome is unknown",
+			wantMsg:     "vpc API 408: request timed out",
+			wantMsgSub:  []string{"408", "timed out"},
+			wantHintSub: []string{"outcome is unknown", "before retrying"},
 			forbid:      []string{"refused", "rejected", "отклонил запрос", "Отказ"},
 		},
 		{
 			name:        "ru non-empty body",
 			lang:        i18n.RU,
-			body:        "request timed out",
-			wantMsg:     "Время ожидания ответа Cloud.ru истекло (vpc API 408). Ответ облака: «request timed out»",
-			wantHintSub: "исход операции неизвестен",
+			body:        "gateway timeout",
+			wantMsg:     "Истёк таймаут запроса (vpc API 408). Ответ облака: «gateway timeout»",
+			wantMsgSub:  []string{"408", "таймаут"},
+			wantHintSub: []string{"исход операции неизвестен", "перед повтором"},
 			forbid:      []string{"отклонил запрос", "Отказ", "refused", "rejected"},
 		},
 		{
 			name:        "ru empty body",
 			lang:        i18n.RU,
 			body:        "",
-			wantMsg:     "Время ожидания ответа Cloud.ru истекло (vpc API 408).",
-			wantHintSub: "исход операции неизвестен",
+			wantMsg:     "Истёк таймаут запроса (vpc API 408).",
+			wantMsgSub:  []string{"408", "таймаут"},
+			wantHintSub: []string{"исход операции неизвестен", "перед повтором"},
 			forbid:      []string{"отклонил запрос", "Отказ", "refused", "rejected"},
 		},
 	} {
@@ -268,8 +273,15 @@ func TestCloud_HTTP408ReturnsUnknownOutcomeHint(t *testing.T) {
 			if cliErr.Message != tc.wantMsg {
 				t.Errorf("Message = %q, want %q", cliErr.Message, tc.wantMsg)
 			}
-			if !strings.Contains(cliErr.Hint, tc.wantHintSub) {
-				t.Errorf("Hint = %q, want substring %q", cliErr.Hint, tc.wantHintSub)
+			for _, sub := range tc.wantMsgSub {
+				if !strings.Contains(strings.ToLower(cliErr.Message), strings.ToLower(sub)) {
+					t.Errorf("Message = %q, want substring %q", cliErr.Message, sub)
+				}
+			}
+			for _, sub := range tc.wantHintSub {
+				if !strings.Contains(cliErr.Hint, sub) {
+					t.Errorf("Hint = %q, want substring %q", cliErr.Hint, sub)
+				}
 			}
 			full := cliErr.Message + "\n" + cliErr.Hint + "\n" + err.Error()
 			for _, bad := range tc.forbid {

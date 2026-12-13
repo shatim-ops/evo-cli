@@ -28,7 +28,7 @@ func TestPorts_GroupNameOfTheCloudMarked(t *testing.T) {
 		"direction": "ingress", "ether_type": "IPv4", "ip_protocol": "tcp", "port_range": "443:443", "remote_ip_prefix": "0.0.0.0/0"}
 	api := &oddAPI{status: http.StatusOK, body: hostileBody(map[string]any{"items": []any{item}})}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	cloud.Backoff = 1
 	r := raRegistry(t, api, cloud, nil)
 	r.SetCallBudget(containerBudget)

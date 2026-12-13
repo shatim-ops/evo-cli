@@ -26,7 +26,7 @@ func TestResourceIDsAreOnePathSegment(t *testing.T) {
 	}))
 	defer srv.Close()
 	a := NewCloudRuAdapter(srv.Client(), srv.URL)
-	a.SetToken("t")
+	a.SetToken("test-sec-path-token")
 	ctx := context.Background()
 
 	_ = a.DeleteDisk(ctx, "d1/../d2?force=true", "p&x=1")
