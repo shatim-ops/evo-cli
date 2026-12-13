@@ -2028,6 +2028,74 @@ func TestLogs_PreFirstSSHVerifiesFIPOwnershipBeforeConnect(t *testing.T) {
 	}
 }
 
+// Local SSH key validation errors (CONFIG_INVALID) must be reported by Logs
+// before pre-first-SSH floating IP verification, matching Deploy's ordering,
+// while never opening an SSH connection.
+func TestLogs_InvalidSSHKeyFailsBeforePreFirstSSHFIPCheck(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-00000000a106"
+	const fipID = "00000000-0000-4000-8000-00000000f106"
+
+	for _, tc := range []struct {
+		name  string
+		vmID  string
+		fipID string
+	}{
+		{name: "legacy_record_without_vm_id_or_fip_id"},
+		{name: "record_with_vm_id_and_fip_id", vmID: vmID, fipID: fipID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fipReads, detailReads atomic.Int32
+			cloud := &mockCloudAPI{
+				getVMFn: func(context.Context, string) (*provision.VM, error) {
+					return &provision.VM{ID: tc.vmID, Name: "evo-app", Status: "running", PublicIP: "203.0.113.213"}, nil
+				},
+				getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+					fipReads.Add(1)
+					return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
+				},
+				getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+					detailReads.Add(1)
+					return &provision.VMDetail{ID: tc.vmID, Name: "evo-app", State: "running"}, nil
+				},
+			}
+			dep, connects, _ := newCountingMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			eng.SSHKeyPEM, eng.SSHPubKey = nil, ""
+			eng.SSHKeyLoader = func() ([]byte, string, error) {
+				return nil, "", clerrors.New(clerrors.CodeConfigInvalid, "unprotected private key", "fix key permissions")
+			}
+			now := time.Now().Add(-time.Minute)
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:           "test-vm",
+				VMID:         tc.vmID,
+				VMName:       "evo-app",
+				VMIP:         "203.0.113.213",
+				FloatingIPID: tc.fipID,
+				ProjectID:    eng.Config.ProjectID,
+				SSHUser:      "ubuntu",
+				Status:       "running",
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			err := eng.Logs(context.Background(), LogsOptions{Tail: 10})
+			if err == nil || clerrors.Reason(err) != clerrors.CodeConfigInvalid {
+				t.Fatalf("Logs err = %v, want CONFIG_INVALID", err)
+			}
+			if fipReads.Load() != 0 || detailReads.Load() != 0 {
+				t.Fatalf("unexpected pre-SSH FIP verification calls before SSH key check: fip=%d detail=%d", fipReads.Load(), detailReads.Load())
+			}
+			if connects.Load() != 0 {
+				t.Fatalf("Logs connected %d times with invalid SSH key", connects.Load())
+			}
+		})
+	}
+}
+
 // MEDIUM: when FloatingIPUnconfirmed is true on a first destroy (status !=
 // "destroying", attempt == 0), releaseFloatingIP must verify ownership before
 // sending DELETE; on foreign/opaque/unreadable cards it must send 0 FIP DELETEs

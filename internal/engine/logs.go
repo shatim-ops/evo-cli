@@ -62,6 +62,10 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 		return err
 	}
 
+	if err := e.EnsureSSHKey(); err != nil {
+		return err
+	}
+
 	// Never start a first SSH connection without a stored host-key fingerprint
 	// until current structural floating IP ownership is confirmed for this VM.
 	if active.SSHHostKeyFingerprint == "" || active.FloatingIPUnconfirmed {
@@ -74,10 +78,6 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 				return err
 			}
 		}
-	}
-
-	if err := e.EnsureSSHKey(); err != nil {
-		return err
 	}
 
 	// Connect via SSH.
