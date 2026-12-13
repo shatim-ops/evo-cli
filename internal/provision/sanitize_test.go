@@ -9,11 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -196,4 +199,98 @@ func TestComputeRequest_HTTP408MutatingReturnsUnknownOutcomeHint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadErrorBody_FailClosedOnOversizedBoundaryAndReadError(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	const secret = "BOUNDARY-SECRET-HALF1-HALF2-9988"
+	const firstHalf = "BOUNDARY-SECRET-HALF1"
+	clierrors.PinProcessSecret(secret)
+
+	// 1. Body > 64 KiB with the secret split across the 64 KiB boundary.
+	t.Run("secret straddling 64 KiB boundary fails closed", func(t *testing.T) {
+		ctx := httpretry.TraceRequests(httpretry.Operation(context.Background()))
+		var sentReqID string
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sentReqID = req.Header.Get(httpretry.RequestIDHeader)
+			pad := maxErrorBody - len(firstHalf)
+			body := strings.Repeat("x", pad) + secret + "tail"
+			return &http.Response{
+				StatusCode: http.StatusUnprocessableEntity,
+				Header:     http.Header{"Content-Type": {"text/plain"}, httpretry.RequestIDHeader: {sentReqID}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    req,
+			}, nil
+		})
+		adapter := NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(rt)}, "https://compute.example.invalid")
+		adapter.SetToken("test-token-boundary")
+
+		_, err := adapter.GetVM(ctx, "00000000-0000-4000-8000-000000000001")
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if got := HTTPStatus(err); got != http.StatusUnprocessableEntity {
+			t.Errorf("HTTPStatus = %d, want 422", got)
+		}
+		if f, ok := httpretry.FailedRequest(ctx, http.StatusUnprocessableEntity); !ok || f.Sent == "" || f.Sent != sentReqID {
+			t.Errorf("X-Request-Id lost: got (%+v, %v), want %q", f, ok, sentReqID)
+		}
+		var se *StatusError
+		if !errors.As(err, &se) {
+			t.Fatalf("expected *StatusError, got %v", err)
+		}
+		all := err.Error() + "\n" + se.Body
+		if strings.Contains(all, firstHalf) || strings.Contains(all, secret) {
+			t.Fatalf("leaked split boundary secret in: %s", all)
+		}
+		if !strings.Contains(all, clierrors.OmittedBodyTooLarge()) {
+			t.Errorf("expected omitted-too-large placeholder in: %s", all)
+		}
+	})
+
+	// 2. Reader fails after emitting partial bytes containing a secret.
+	t.Run("read error after partial secret bytes fails closed", func(t *testing.T) {
+		ctx := httpretry.TraceRequests(httpretry.Operation(context.Background()))
+		var sentReqID string
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sentReqID = req.Header.Get(httpretry.RequestIDHeader)
+			partial := io.MultiReader(
+				strings.NewReader("partial failure: "+firstHalf),
+				iotest.ErrReader(io.ErrUnexpectedEOF),
+			)
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     http.Header{"Content-Type": {"text/plain"}, httpretry.RequestIDHeader: {sentReqID}},
+				Body:       io.NopCloser(partial),
+				Request:    req,
+			}, nil
+		})
+		adapter := NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(rt)}, "https://compute.example.invalid")
+		adapter.SetToken("test-token-readerr")
+
+		_, err := adapter.GetVM(ctx, "00000000-0000-4000-8000-000000000001")
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if got := HTTPStatus(err); got != http.StatusForbidden {
+			t.Errorf("HTTPStatus = %d, want 403", got)
+		}
+		if f, ok := httpretry.FailedRequest(ctx, http.StatusForbidden); !ok || f.Sent == "" || f.Sent != sentReqID {
+			t.Errorf("X-Request-Id lost: got (%+v, %v), want %q", f, ok, sentReqID)
+		}
+		var se *StatusError
+		if !errors.As(err, &se) {
+			t.Fatalf("expected *StatusError, got %v", err)
+		}
+		all := err.Error() + "\n" + se.Body
+		if strings.Contains(all, firstHalf) || strings.Contains(all, secret) {
+			t.Fatalf("leaked partial secret on read error in: %s", all)
+		}
+		if !strings.Contains(all, clierrors.OmittedBodyIncomplete()) {
+			t.Errorf("expected omitted-incomplete placeholder in: %s", all)
+		}
+	})
 }

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
 // consoleCard is a card of a VM whose console fields carry markers: plain,
@@ -35,22 +37,26 @@ func consoleCard(marker string) string {
 func TestConsoleFieldsLeaveNoErrorText(t *testing.T) {
 	const marker = "CONSOLEMARK"
 	card := consoleCard(marker)
-	// A card cut inside the value of a console field at the bound.
+	// A card cut inside the value of a console field at the bound (exact 64 KiB
+	// truncated value, and > 64 KiB oversized body withheld fail-closed).
 	pre := `{"state":"running","vnc_url":"https://c/`
-	cut := pre + strings.Repeat("z", maxErrorBody-len(pre)-len(marker)-100) + marker + strings.Repeat("A", 4096) + `"}`
+	cutOver := pre + strings.Repeat("z", maxErrorBody-len(pre)-len(marker)-100) + marker + strings.Repeat("A", 4096) + `"}`
+	cutExact := cutOver[:maxErrorBody]
 	cases := []struct {
-		name   string
-		status int
-		body   string
-		call   func(a *CloudRuAdapter) error
+		name        string
+		status      int
+		body        string
+		wantOmitted bool
+		call        func(a *CloudRuAdapter) error
 	}{
-		{"422 GET /vms/{id}", 422, card, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
-		{"403 GET /vms/{id}", 403, card, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
-		{"422 PUT /vms/{id}", 422, card, func(a *CloudRuAdapter) error { return a.SetVMFlavor(context.Background(), "vm-1", "f-1") }},
-		{"403 PUT /vms/{id}", 403, card, func(a *CloudRuAdapter) error { return a.SetVMFlavor(context.Background(), "vm-1", "f-1") }},
-		{"500 GET /vms/{id}", 500, card, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
-		{"422 GET /vms/{id}, cut at the bound", 422, cut, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
-		{"201 POST /vms of an unknown shape", 201, `{"vm":` + card + `}`, func(a *CloudRuAdapter) error {
+		{"422 GET /vms/{id}", 422, card, false, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
+		{"403 GET /vms/{id}", 403, card, false, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
+		{"422 PUT /vms/{id}", 422, card, false, func(a *CloudRuAdapter) error { return a.SetVMFlavor(context.Background(), "vm-1", "f-1") }},
+		{"403 PUT /vms/{id}", 403, card, false, func(a *CloudRuAdapter) error { return a.SetVMFlavor(context.Background(), "vm-1", "f-1") }},
+		{"500 GET /vms/{id}", 500, card, false, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
+		{"422 GET /vms/{id}, cut at exact 64 KiB", 422, cutExact, false, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
+		{"422 GET /vms/{id}, over 64 KiB omitted fail-closed", 422, cutOver, true, func(a *CloudRuAdapter) error { _, err := a.GetVMDetail(context.Background(), "vm-1"); return err }},
+		{"201 POST /vms of an unknown shape", 201, `{"vm":` + card + `}`, false, func(a *CloudRuAdapter) error {
 			_, err := a.CreateVM(context.Background(), CreateVMRequest{Name: "web"})
 			return err
 		}},
@@ -77,7 +83,11 @@ func TestConsoleFieldsLeaveNoErrorText(t *testing.T) {
 			if errors.As(err, &se) && strings.Contains(se.Body, marker) {
 				t.Errorf("StatusError.Body holds a console field: %s", se.Body)
 			}
-			if !strings.Contains(err.Error(), "running") {
+			if c.wantOmitted {
+				if !strings.Contains(err.Error(), clierrors.OmittedBodyTooLarge()) {
+					t.Errorf("oversized body should be omitted fail-closed: %s", err)
+				}
+			} else if !strings.Contains(err.Error(), "running") {
 				t.Errorf("the rest of the body is lost: %s", err)
 			}
 		})

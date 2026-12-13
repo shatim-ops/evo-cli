@@ -90,7 +90,7 @@ func NewIAMProvider(creds Credentials, client *http.Client, cache TokenCache) *I
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second, Transport: httpretry.UserAgent(nil)}
 	}
-	clerrors.RegisterProcessSecret(creds.Secret)
+	clerrors.PinProcessSecret(creds.Secret)
 	p := &IAMProvider{creds: creds, client: client, cache: cache, sleep: sleepCtx}
 	register(p)
 	return p
@@ -252,7 +252,7 @@ func (p *IAMProvider) Token(ctx context.Context) (Token, error) {
 	if p.creds.KeyID == "" || p.creds.Secret == "" {
 		return Token{}, ErrNoCredentials()
 	}
-	clerrors.RegisterProcessSecret(p.creds.Secret)
+	clerrors.PinProcessSecret(p.creds.Secret)
 
 	if p.cached != nil && p.cached.IsValid(refreshTTL) {
 		clerrors.RegisterProcessSecret(p.cached.Value)

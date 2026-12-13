@@ -6,6 +6,7 @@ package errors
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -24,6 +25,20 @@ type CloudError struct {
 // Error renders the cloud response in the active CLI language.
 func (e *CloudError) Error() string {
 	body := SanitizeCloudBody(e.Body)
+	if e.Status == http.StatusRequestTimeout {
+		if strings.TrimSpace(body) == "" {
+			return i18n.Tf(
+				"%s API %d: %s",
+				"Время ожидания ответа Cloud.ru истекло (%s API %d).%s",
+				e.Service, e.Status, i18n.T(body, ""),
+			)
+		}
+		return i18n.Tf(
+			"%s API %d: %s",
+			"Время ожидания ответа Cloud.ru истекло (%s API %d). Ответ облака: «%s»",
+			e.Service, e.Status, body,
+		)
+	}
 	if strings.TrimSpace(body) == "" {
 		return i18n.Tf(
 			"%s API %d: %s",

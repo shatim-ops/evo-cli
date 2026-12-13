@@ -698,10 +698,10 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 	const (
 		enHintSub  = "outcome is unknown"
 		ruHintSub  = "исход операции неизвестен"
-		enForbid   = "Cloud.ru rejected the request"
-		ruForbid   = "Cloud.ru отклонил запрос; причина"
 		timeoutMsg = `{"message":"request timed out"}`
 	)
+	enForbids := []string{"Cloud.ru rejected the request", "refused", "отклонил запрос", "Отказ"}
+	ruForbids := []string{"Cloud.ru отклонил запрос", "отклонил запрос", "Отказ", "refused"}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -730,8 +730,10 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			if !strings.Contains(outEN+errEN, enHintSub) {
 				t.Errorf("CLI EN missing 408 unknown-outcome hint %q in:\n%s", enHintSub, outEN+errEN)
 			}
-			if strings.Contains(outEN+errEN, enForbid) {
-				t.Errorf("CLI EN must not claim rejection on 408:\n%s", outEN+errEN)
+			for _, bad := range enForbids {
+				if strings.Contains(outEN+errEN, bad) {
+					t.Errorf("CLI EN must not contain %q on HTTP 408:\n%s", bad, outEN+errEN)
+				}
 			}
 
 			// 2. CLI RU
@@ -745,8 +747,10 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			if !strings.Contains(outRU+errRU, ruHintSub) {
 				t.Errorf("CLI RU missing 408 unknown-outcome hint %q in:\n%s", ruHintSub, outRU+errRU)
 			}
-			if strings.Contains(outRU+errRU, ruForbid) {
-				t.Errorf("CLI RU must not claim rejection on 408:\n%s", outRU+errRU)
+			for _, bad := range ruForbids {
+				if strings.Contains(outRU+errRU, bad) {
+					t.Errorf("CLI RU must not contain %q on HTTP 408:\n%s", bad, outRU+errRU)
+				}
 			}
 
 			// 3. CLI --json (mutating --yes emits a confirmed NDJSON line before the error line)
@@ -768,12 +772,15 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 				t.Fatalf("CLI --json stderr not JSON: %v (stdout=%q stderr=%q)", err, outJSON, errJSON)
 			}
 			errObj, _ := cliJSON["error"].(map[string]any)
+			msgJSON, _ := errObj["message"].(string)
 			hintJSON, _ := errObj["hint"].(string)
 			if !strings.Contains(hintJSON, enHintSub) {
 				t.Errorf("CLI --json error.hint = %q, want substring %q (%q)", hintJSON, enHintSub, errJSON)
 			}
-			if strings.Contains(hintJSON, enForbid) {
-				t.Errorf("CLI --json error.hint must not claim rejection: %q", hintJSON)
+			for _, bad := range enForbids {
+				if strings.Contains(msgJSON+"\n"+hintJSON, bad) {
+					t.Errorf("CLI --json must not contain %q on HTTP 408: msg=%q hint=%q", bad, msgJSON, hintJSON)
+				}
 			}
 
 			// 4. MCP stdio
@@ -799,16 +806,112 @@ func TestMutatingHTTP408_UnknownOutcomeHintAcrossFourSurfaces(t *testing.T) {
 			if err := json.Unmarshal([]byte(mcpEnv.Result.Content[0].Text), &mcpPayload); err != nil {
 				t.Fatalf("MCP content not JSON: %v (%q)", err, mcpEnv.Result.Content[0].Text)
 			}
+			mcpErr, _ := mcpPayload["error"].(string)
 			mcpHint, _ := mcpPayload["hint"].(string)
 			if !strings.Contains(mcpHint, enHintSub) {
 				t.Errorf("MCP hint = %q, want substring %q (%q)", mcpHint, enHintSub, mcpEnv.Result.Content[0].Text)
 			}
-			if strings.Contains(mcpHint, enForbid) {
-				t.Errorf("MCP hint must not claim rejection: %q", mcpHint)
+			for _, bad := range enForbids {
+				if strings.Contains(mcpErr+"\n"+mcpHint, bad) {
+					t.Errorf("MCP must not contain %q on HTTP 408: err=%q hint=%q", bad, mcpErr, mcpHint)
+				}
 			}
 
 			if hits < 4 {
 				t.Fatalf("408 fault handler hit %d times, want >= 4", hits)
+			}
+		})
+	}
+}
+
+// TestDuplicateJSONKeyAndNestedDetailInput_InertMarkerAcrossSurfaces verifies
+// end-to-end that an inert marker (never registered in the secret registry)
+// placed inside a duplicate JSON key or nested JSON detail[].input is absent
+// across CLI EN, CLI RU, CLI --json, and MCP stdio.
+func TestDuplicateJSONKeyAndNestedDetailInput_InertMarkerAcrossSurfaces(t *testing.T) {
+	const (
+		dupMarker    = "INERT-SURFACE-DUP-774411"
+		nestedMarker = "INERT-SURFACE-NESTED-885522"
+	)
+
+	nestedInner := fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body","field"],"msg":"bad nested","input":%q}]}`, nestedMarker)
+	nestedOuter, _ := json.Marshal(map[string]string{"message": nestedInner})
+
+	cases := []struct {
+		name      string
+		body      string
+		forbidden string
+	}{
+		{
+			name:      "duplicate JSON key",
+			body:      fmt.Sprintf(`{"message":%q,"message":"ok"}`, dupMarker),
+			forbidden: dupMarker,
+		},
+		{
+			name:      "nested JSON detail.input",
+			body:      string(nestedOuter),
+			forbidden: nestedMarker,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			origExtra := w.rt.extra
+			hits := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/vpcs" {
+					hits++
+					return httpFault(http.StatusUnprocessableEntity, tc.body)(r)
+				}
+				return origExtra(r)
+			}
+
+			srv := parityServers(t)
+
+			// 1. CLI EN
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			codeEN, outEN, errEN := runCLI(t, "", "vpc", "list")
+			if codeEN != clerrors.ExitAPI {
+				t.Errorf("CLI EN exit = %d, want %d", codeEN, clerrors.ExitAPI)
+			}
+			if strings.Contains(outEN+errEN, tc.forbidden) {
+				t.Fatalf("CLI EN leaked inert marker %q in:\n%s", tc.forbidden, outEN+errEN)
+			}
+
+			// 2. CLI RU
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			codeRU, outRU, errRU := runCLI(t, "", "vpc", "list")
+			if codeRU != clerrors.ExitAPI {
+				t.Errorf("CLI RU exit = %d, want %d", codeRU, clerrors.ExitAPI)
+			}
+			if strings.Contains(outRU+errRU, tc.forbidden) {
+				t.Fatalf("CLI RU leaked inert marker %q in:\n%s", tc.forbidden, outRU+errRU)
+			}
+
+			// 3. CLI --json
+			t.Setenv("EVO_LANG", i18n.RU)
+			i18n.SetLang(i18n.RU)
+			codeJSON, outJSON, errJSON := runCLI(t, "", "vpc", "list", "--json")
+			if codeJSON != clerrors.ExitAPI {
+				t.Errorf("CLI --json exit = %d, want %d", codeJSON, clerrors.ExitAPI)
+			}
+			if strings.Contains(outJSON+errJSON, tc.forbidden) {
+				t.Fatalf("CLI --json leaked inert marker %q in:\n%s", tc.forbidden, outJSON+errJSON)
+			}
+
+			// 4. MCP stdio
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			mcpRaw := string(stdioRaw(t, srv.stdio, "vpc_list", map[string]any{}))
+			if strings.Contains(mcpRaw, tc.forbidden) {
+				t.Fatalf("MCP leaked inert marker %q in:\n%s", tc.forbidden, mcpRaw)
+			}
+
+			if hits < 4 {
+				t.Fatalf("fault handler hit %d times, want >= 4", hits)
 			}
 		})
 	}

@@ -39,7 +39,7 @@ func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastR
 // kube-apiserver bearer token. Prefers id_token, falls back to access_token
 // (they carry identical claims: iss=id.cloud.ru/auth/system, sub=serviceAccount).
 func FetchOIDCToken(ctx context.Context, tokenURL, keyID, secret string) (string, error) {
-	clierrors.RegisterProcessSecret(secret)
+	clierrors.PinProcessSecret(secret)
 	// The URL comes from the cluster's kubeconfig, i.e. from an API
 	// response, and the request carries the service account's secret: send
 	// it only to Cloud.ru IAM over https.

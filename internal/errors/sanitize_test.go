@@ -90,7 +90,52 @@ func TestSanitizeCloudBody_BearerAuthJWTAndPairs(t *testing.T) {
 	}
 }
 
+func isolateProcessSecrets(t *testing.T) {
+	t.Helper()
+	processSecretsMu.Lock()
+	savedProc := append([]string(nil), processSecrets...)
+	savedPinned := append([]string(nil), pinnedSecrets...)
+	savedShort := append([]string(nil), shortProcessSecrets...)
+	savedPinnedShort := append([]string(nil), pinnedShortSecrets...)
+	processSecrets = nil
+	processSecretsSet = map[string]struct{}{}
+	pinnedSecrets = nil
+	pinnedSecretsSet = map[string]struct{}{}
+	shortProcessSecrets = nil
+	shortProcessSecretsSet = map[string]struct{}{}
+	pinnedShortSecrets = nil
+	pinnedShortSecretsSet = map[string]struct{}{}
+	processSecretsMu.Unlock()
+
+	t.Cleanup(func() {
+		processSecretsMu.Lock()
+		processSecrets = savedProc
+		processSecretsSet = make(map[string]struct{}, len(savedProc))
+		for _, s := range savedProc {
+			processSecretsSet[s] = struct{}{}
+		}
+		pinnedSecrets = savedPinned
+		pinnedSecretsSet = make(map[string]struct{}, len(savedPinned))
+		for _, s := range savedPinned {
+			pinnedSecretsSet[s] = struct{}{}
+		}
+		shortProcessSecrets = savedShort
+		shortProcessSecretsSet = make(map[string]struct{}, len(savedShort))
+		for _, s := range savedShort {
+			shortProcessSecretsSet[s] = struct{}{}
+		}
+		pinnedShortSecrets = savedPinnedShort
+		pinnedShortSecretsSet = make(map[string]struct{}, len(savedPinnedShort))
+		for _, s := range savedPinnedShort {
+			pinnedShortSecretsSet[s] = struct{}{}
+		}
+		processSecretsMu.Unlock()
+	})
+}
+
 func TestSanitizeCloudBody_RegisteredAndEnvSecrets(t *testing.T) {
+	isolateProcessSecrets(t)
+
 	const (
 		bareSecret  = "bare-registered-secret-a+b/c=1&2"
 		bareToken   = "bare-iam-token-marker-99887766"
@@ -100,9 +145,6 @@ func TestSanitizeCloudBody_RegisteredAndEnvSecrets(t *testing.T) {
 
 	RegisterProcessSecret(bareSecret)
 	RegisterProcessSecret(bareToken)
-	// Short values (< 8) must NOT be registered so common words stay intact.
-	RegisterProcessSecret("error")
-	RegisterProcessSecret("denied")
 
 	t.Setenv("CLOUDRU_SECRET", envSecret)
 	t.Setenv("CLOUDRU_S3_SECRET_KEY", envS3Secret)
@@ -119,7 +161,7 @@ func TestSanitizeCloudBody_RegisteredAndEnvSecrets(t *testing.T) {
 		}
 	}
 	if !strings.Contains(got, "upstream error denied:") {
-		t.Errorf("short non-secret words were unexpectedly masked: %q", got)
+		t.Errorf("non-secret prose was unexpectedly masked: %q", got)
 	}
 }
 
@@ -407,5 +449,256 @@ func TestSanitizeCloudBody_ComplexSpecialCharsAllEncodings(t *testing.T) {
 		if got := SanitizeCloudBody(ctrl); got != ctrl {
 			t.Errorf("control modified:\n got: %q\nwant: %q", got, ctrl)
 		}
+	}
+}
+
+func TestSanitizeCloudBody_DuplicateKeysAndNestedDetailInput(t *testing.T) {
+	isolateProcessSecrets(t)
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	// Inert markers are intentionally NOT registered anywhere and do not match
+	// Bearer/JWT/secret-pair patterns.
+	const (
+		dupMsgMarker    = "INERT-DUP-MSG-918273"
+		dupDetailMarker = "INERT-DUP-DETAIL-645342"
+		dupInputMarker  = "INERT-DUP-INPUT-554433"
+		nestedMarker    = "INERT-NESTED-INPUT-776655"
+		doubleNested    = "INERT-DOUBLE-NESTED-887766"
+		embedNested     = "INERT-EMBED-NESTED-998877"
+		deepMarker      = "INERT-DEEP-NESTED-112233"
+		nestedDupMarker = "INERT-NESTED-DUP-445566"
+	)
+
+	// Build a > maxNestedJSONDepth (5-level) nested JSON string with detail[].input.
+	deep := fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body"],"msg":"bad","input":%q}]}`, deepMarker)
+	for i := 0; i < maxNestedJSONDepth+2; i++ {
+		b, _ := json.Marshal(deep)
+		deep = fmt.Sprintf(`{"wrapped":%s}`, string(b))
+	}
+
+	nestedInner := fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body","token"],"msg":"invalid field","input":%q}]}`, nestedMarker)
+	nestedOuter, _ := json.Marshal(map[string]string{"message": nestedInner})
+
+	doubleInner := fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body","secret"],"msg":"invalid","input":%q}]}`, doubleNested)
+	doubleMid, _ := json.Marshal(map[string]string{"inner": doubleInner})
+	doubleOuter, _ := json.Marshal(map[string]string{"outer": string(doubleMid)})
+
+	embedOuter, _ := json.Marshal(map[string]string{
+		"message": fmt.Sprintf(`upstream 422: {"detail":[{"type":"value_error","loc":["body","x"],"msg":"bad","input":%q}]}`, embedNested),
+	})
+
+	nestedDupOuter, _ := json.Marshal(map[string]string{
+		"message": fmt.Sprintf(`{"a":%q,"a":"ok"}`, nestedDupMarker),
+	})
+
+	cases := []struct {
+		name      string
+		body      string
+		forbidden string
+		wantSub   []string
+	}{
+		{
+			name:      "duplicate message key fails closed",
+			body:      fmt.Sprintf(`{"message":%q,"message":"ok"}`, dupMsgMarker),
+			forbidden: dupMsgMarker,
+			wantSub:   []string{bodyOmittedAmbigEN},
+		},
+		{
+			name:      "duplicate detail key fails closed",
+			body:      fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body"],"msg":"bad","input":%q}],"detail":[]}`, dupDetailMarker),
+			forbidden: dupDetailMarker,
+			wantSub:   []string{bodyOmittedAmbigEN},
+		},
+		{
+			name:      "duplicate input key inside detail fails closed",
+			body:      fmt.Sprintf(`{"detail":[{"type":"value_error","loc":["body"],"msg":"bad","input":%q,"input":"ok"}]}`, dupInputMarker),
+			forbidden: dupInputMarker,
+			wantSub:   []string{bodyOmittedAmbigEN},
+		},
+		{
+			name:      "nested JSON string detail.input stripped",
+			body:      string(nestedOuter),
+			forbidden: nestedMarker,
+			wantSub:   []string{"value_error", "invalid field", "[REDACTED]"},
+		},
+		{
+			name:      "double nested JSON string detail.input stripped",
+			body:      string(doubleOuter),
+			forbidden: doubleNested,
+			wantSub:   []string{"value_error", "[REDACTED]"},
+		},
+		{
+			name:      "embedded JSON detail.input inside JSON string stripped",
+			body:      string(embedOuter),
+			forbidden: embedNested,
+			wantSub:   []string{"value_error", "[REDACTED]"},
+		},
+		{
+			name:      "over-depth nested JSON fails closed",
+			body:      deep,
+			forbidden: deepMarker,
+			wantSub:   []string{bodyOmittedGenEN},
+		},
+		{
+			name:      "duplicate key inside nested JSON string fails closed",
+			body:      string(nestedDupOuter),
+			forbidden: nestedDupMarker,
+			wantSub:   []string{bodyOmittedAmbigEN},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeCloudBody(tc.body)
+			if strings.Contains(got, tc.forbidden) {
+				t.Fatalf("leaked inert marker %q in %q", tc.forbidden, got)
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(got, sub) {
+					t.Errorf("missing expected %q in %q", sub, got)
+				}
+			}
+			// Cloud() must also sanitize CloudError.Body and Error().
+			err := Cloud("vpc", 422, tc.body)
+			var ce *CloudError
+			if !stderrors.As(err, &ce) {
+				t.Fatalf("expected *CloudError, got %T", err)
+			}
+			if strings.Contains(ce.Body, tc.forbidden) || strings.Contains(err.Error(), tc.forbidden) {
+				t.Fatalf("CloudError leaked inert marker %q: body=%q err=%q", tc.forbidden, ce.Body, err.Error())
+			}
+			// Idempotence.
+			if again := SanitizeCloudBody(got); again != got {
+				t.Errorf("not idempotent:\nfirst:  %q\nsecond: %q", got, again)
+			}
+		})
+	}
+}
+
+func TestSanitizeCloudBody_ShortSecretsAndPinnedSurvival(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	// Lengths 4 and 5 fail closed to [response body redacted] across encodings.
+	for _, sec := range []string{"q4!z", "q5!zw"} {
+		t.Run(fmt.Sprintf("len_%d_fail_closed", len(sec)), func(t *testing.T) {
+			isolateProcessSecrets(t)
+			PinProcessSecret(sec)
+
+			payloads := []string{
+				"raw body with " + sec + " inside",
+				"url body with " + url.QueryEscape(sec) + " inside",
+				fmt.Sprintf(`{"message":"json \u%04x%s"}`, sec[0], sec[1:]),
+				"<Error><Message>xml " + html.EscapeString(sec) + "</Message></Error>",
+			}
+			for _, p := range payloads {
+				got := SanitizeCloudBody(p)
+				if strings.Contains(got, sec) {
+					t.Errorf("leaked %d-byte secret %q in %q", len(sec), sec, got)
+				}
+				if got != bodyRedactedEN {
+					t.Errorf("got %q, want %q for payload %q", got, bodyRedactedEN, p)
+				}
+			}
+
+			// Unrelated body without the short secret remains intact.
+			ctrl := `{"message":"quota exceeded for vm"}`
+			if got := SanitizeCloudBody(ctrl); got != ctrl {
+				t.Errorf("unrelated body modified: got %q, want %q", got, ctrl)
+			}
+		})
+	}
+
+	// Lengths 6, 7, 8 use exact substitution across RegisterProcessSecret and env.
+	for _, sec := range []string{"s6!x9a", "s7!x9ab", "s8!x9abc"} {
+		t.Run(fmt.Sprintf("len_%d_exact_mask", len(sec)), func(t *testing.T) {
+			isolateProcessSecrets(t)
+			RegisterProcessSecret(sec)
+
+			raw := fmt.Sprintf("failed for %s and %s ok", sec, url.QueryEscape(sec))
+			got := SanitizeCloudBody(raw)
+			if strings.Contains(got, sec) || strings.Contains(got, url.QueryEscape(sec)) {
+				t.Errorf("leaked %d-byte secret %q in %q", len(sec), sec, got)
+			}
+			if !strings.Contains(got, "failed for [REDACTED] and [REDACTED] ok") {
+				t.Errorf("unexpected masked output: %q", got)
+			}
+		})
+	}
+
+	// Pinned client/config secret must survive > 1024 ephemeral token rotations.
+	t.Run("pinned_survives_fifo_eviction", func(t *testing.T) {
+		isolateProcessSecrets(t)
+		const pinned = "pinned-active-client-secret-42"
+		PinProcessSecret(pinned)
+		for i := 0; i < maxRegisteredSecrets+200; i++ {
+			RegisterProcessSecret(fmt.Sprintf("ephemeral-rotated-token-%05d", i))
+		}
+		got := SanitizeCloudBody("gateway echoed " + pinned + " in error")
+		if strings.Contains(got, pinned) {
+			t.Fatalf("pinned secret was evicted after >1024 rotations: %q", got)
+		}
+		if got != "gateway echoed [REDACTED] in error" {
+			t.Errorf("unexpected output: %q", got)
+		}
+	})
+}
+
+func TestSanitizeCloudBody_SizeAndCPUBudgets(t *testing.T) {
+	isolateProcessSecrets(t)
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	// Fill the process registry to capacity to stress matching.
+	for i := 0; i < maxRegisteredSecrets; i++ {
+		RegisterProcessSecret(fmt.Sprintf("budget-reg-secret-%05d-xyz", i))
+	}
+
+	// 1 MiB body must fail closed immediately.
+	oneMiB := strings.Repeat("A", 1<<20)
+	if got := SanitizeCloudBody(oneMiB); got != bodyOmittedLargeEN {
+		t.Fatalf("1 MiB body: got %q, want %q", got, bodyOmittedLargeEN)
+	}
+
+	// 64 KiB + 1 byte must also fail closed immediately.
+	over64K := strings.Repeat("B", maxSanitizeBodyBytes+1)
+	if got := SanitizeCloudBody(over64K); got != bodyOmittedLargeEN {
+		t.Fatalf("64KiB+1 body: got %q, want %q", got, bodyOmittedLargeEN)
+	}
+
+	// Adversarial 64 KiB bodies: many '{', quotes, nested objects, many Bearer tokens.
+	adversarial := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "64KiB open braces with detail input",
+			body: `"detail""input"` + strings.Repeat("{", maxSanitizeBodyBytes-15),
+		},
+		{
+			name: "64KiB quotes and escapes",
+			body: strings.Repeat(`\"%2F&quot;`, maxSanitizeBodyBytes/10),
+		},
+		{
+			name: "64KiB many bearer tokens",
+			body: strings.Repeat("Bearer tok-secret-12345678 ", maxSanitizeBodyBytes/27),
+		},
+		{
+			name: "64KiB valid nested objects with detail input",
+			body: `prefix ` + strings.Repeat(`{"a":1}`, 200) + ` {"detail":[{"input":"MARK"}]}`,
+		},
+	}
+
+	for _, tc := range adversarial {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeCloudBody(tc.body)
+			if strings.Contains(got, "tok-secret-12345678") || strings.Contains(got, "MARK") {
+				t.Errorf("adversarial body leaked secret/marker")
+			}
+		})
 	}
 }

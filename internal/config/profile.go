@@ -443,9 +443,9 @@ func LoadProfile(name string) (Profile, Credentials, bool, error) {
 	}
 	p, ok1 := s.Profiles[name]
 	cr, ok2 := c.Profiles[name]
-	clerrors.RegisterProcessSecret(cr.Secret)
+	clerrors.PinProcessSecret(cr.Secret)
 	if cr.S3 != nil {
-		clerrors.RegisterProcessSecret(cr.S3.SecretKey)
+		clerrors.PinProcessSecret(cr.S3.SecretKey)
 	}
 	return p, cr, ok1 || ok2, nil
 }

@@ -1301,7 +1301,7 @@ func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID s
 
 // checkKey exchanges the new key for a token as every later command will.
 func (s *session) checkKey(ctx context.Context, key iamadmin.NewKey) error {
-	clierrors.RegisterProcessSecret(key.Secret)
+	clierrors.PinProcessSecret(key.Secret)
 	body, _ := json.Marshal(map[string]string{"keyId": key.KeyID, "secret": key.Secret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.KeyToken, strings.NewReader(string(body)))
 	if err != nil {

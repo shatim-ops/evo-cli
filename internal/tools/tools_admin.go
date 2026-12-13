@@ -58,6 +58,11 @@ func tokenGET(ctx context.Context, tp auth.TokenProvider, rawurl string) (map[st
 	return m, nil
 }
 
+const (
+	maxAdminBody      = 4 << 20
+	maxAdminErrorBody = 64 << 10
+)
+
 func tokenGETRaw(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]byte, int, error) {
 	tok, err := tp.Token(ctx)
 	if err != nil {
@@ -74,13 +79,23 @@ func tokenGETRaw(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]b
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	return httpretry.ReadAPIResponse(req, resp, 0)
+	limit := int64(maxAdminBody)
+	if resp.StatusCode >= 400 {
+		limit = maxAdminErrorBody
+	}
+	return httpretry.ReadAPIResponse(req, resp, limit)
 }
 
 func adminStatusError(status int, data []byte) error {
+	if data == nil {
+		return &adminHTTPError{Status: status, Msg: clierrors.OmittedBodyIncomplete()}
+	}
+	clean := clierrors.SanitizeCloudBody(string(data))
+	if clierrors.IsOmittedBody(clean) {
+		return &adminHTTPError{Status: status, Msg: clean}
+	}
 	var msg struct{ Message string }
-	if err := json.Unmarshal(data, &msg); err != nil {
-		clean := clierrors.SanitizeCloudBody(string(data))
+	if err := json.Unmarshal([]byte(clean), &msg); err != nil {
 		return &adminHTTPError{Status: status, Msg: clean[:min(len(clean), 300)]}
 	}
 	return &adminHTTPError{Status: status, Msg: clierrors.SanitizeCloudBody(msg.Message)}

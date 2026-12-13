@@ -290,8 +290,8 @@ func resolve(opts Options) (Config, map[string]string, error) {
 	if err := pickImage(&cfg, origins); err != nil {
 		return Config{}, nil, err
 	}
-	clerrors.RegisterProcessSecret(cfg.Secret)
-	clerrors.RegisterProcessSecret(cfg.S3.SecretKey)
+	clerrors.PinProcessSecret(cfg.Secret)
+	clerrors.PinProcessSecret(cfg.S3.SecretKey)
 
 	return cfg, origins, nil
 }
@@ -489,7 +489,7 @@ func applyProfile(cfg *Config, name string, explicit bool, origins map[string]st
 	set("Timeout", p.Timeout != 0)
 
 	if c.KeyID != "" || c.Secret != "" {
-		clerrors.RegisterProcessSecret(c.Secret)
+		clerrors.PinProcessSecret(c.Secret)
 		cfg.KeyID, cfg.Secret = c.KeyID, c.Secret
 		origins["KeyID"], origins["Secret"] = OriginProfile, OriginProfile
 		cfg.KeyExpiresAt, cfg.ServiceAccountID, cfg.ServiceAccountName = "", "", ""
@@ -502,7 +502,7 @@ func applyProfile(cfg *Config, name string, explicit bool, origins map[string]st
 		}
 	}
 	if c.S3 != nil {
-		clerrors.RegisterProcessSecret(c.S3.SecretKey)
+		clerrors.PinProcessSecret(c.S3.SecretKey)
 		mergeS3(&cfg.S3, *c.S3, origins, OriginProfile)
 	}
 	return nil

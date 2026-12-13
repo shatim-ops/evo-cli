@@ -431,11 +431,21 @@ func floatingIPMissingReply(body []byte) bool {
 const maxErrorBody = 64 << 10
 
 // readErrorBody reads and closes the body of a refused call: at most
-// maxErrorBody, with the values of the console fields of a VM hidden
-// (hideConsole) — the one way a refusal reaches the text of an error.
+// maxErrorBody, failing closed on read errors or bodies larger than the cap
+// so a reflected secret split across the 64 KiB boundary can never leak.
+// Console fields of a VM are hidden (hideConsole) before sanitization.
 func readErrorBody(resp *http.Response) string {
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
 	resp.Body.Close()
+	if err != nil {
+		return clierrors.OmittedBodyIncomplete()
+	}
+	if len(b) > maxErrorBody {
+		return clierrors.OmittedBodyTooLarge()
+	}
+	if resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength {
+		return clierrors.OmittedBodyIncomplete()
+	}
 	return clierrors.SanitizeCloudBody(hideConsole(b))
 }
 

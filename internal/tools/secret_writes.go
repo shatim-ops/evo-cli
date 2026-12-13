@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -121,7 +122,10 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	}
 	msg := i18n.Tf("%s refused (%s): the service's text is not shown, the call carried a secret",
 		"Отказ %s (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
-	if status != 0 {
+	if status == http.StatusRequestTimeout {
+		msg = i18n.Tf("%s timed out (%s, HTTP %d): the service's text is not shown, the call carried a secret",
+			"Таймаут %s (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
+	} else if status != 0 {
 		msg = i18n.Tf("%s refused (%s, HTTP %d): the service's text is not shown, the call carried a secret",
 			"Отказ %s (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
 	}

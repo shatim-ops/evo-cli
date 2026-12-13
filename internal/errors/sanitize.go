@@ -17,6 +17,8 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 const (
@@ -24,23 +26,67 @@ const (
 	// in Cloud.ru API error responses.
 	redactedPlaceholder = "[REDACTED]"
 
-	// minRegisteredSecretLen guards against masking short common words when
-	// callers register active credentials or tokens.
-	minRegisteredSecretLen = 8
+	// Fail-closed response body placeholders (EN/RU) returned when a body cannot
+	// be safely sanitized in place (short active secret present, ambiguous JSON
+	// with duplicate keys, oversized/incomplete body, or parser budget hit).
+	bodyRedactedEN      = "[response body redacted]"
+	bodyRedactedRU      = "[тело ответа скрыто]"
+	bodyOmittedLargeEN  = "[response body omitted: too large]"
+	bodyOmittedLargeRU  = "[тело ответа опущено: превышен лимит размера]"
+	bodyOmittedIncompEN = "[response body omitted: incomplete read]"
+	bodyOmittedIncompRU = "[тело ответа опущено: неполное чтение]"
+	bodyOmittedAmbigEN  = "[response body omitted: ambiguous JSON]"
+	bodyOmittedAmbigRU  = "[тело ответа опущено: неоднозначный JSON]"
+	bodyOmittedGenEN    = "[response body omitted]"
+	bodyOmittedGenRU    = "[тело ответа опущено]"
 
-	// minEnvSecretLen is the minimum length for secret environment variables
-	// automatically scanned during error body sanitization.
-	minEnvSecretLen = 6
+	// minExactSecretLen is the unified minimum length for exact substring
+	// masking of active secrets (both env variables and registered/pinned
+	// credentials). Shorter active secrets (1..5 bytes) trigger fail-closed
+	// body redaction if reflected in raw/URL/JSON/XML views.
+	minExactSecretLen = 6
 
-	// maxRegisteredSecrets bounds memory in long-running processes that rotate
-	// short-lived tokens.
+	// maxRegisteredSecrets bounds memory for ephemeral tokens rotated in
+	// long-running processes.
 	maxRegisteredSecrets = 1024
+
+	// maxPinnedSecrets bounds memory for long-lived client/profile/config
+	// secrets kept separately from ephemeral token rotation.
+	maxPinnedSecrets = 256
+
+	// maxShortSecrets bounds memory for very short (1..5 byte) active secrets.
+	maxShortSecrets = 64
+
+	// maxSanitizeBodyBytes caps response body size processed by SanitizeCloudBody.
+	// Larger bodies are omitted fail-closed so truncated or adversarial inputs
+	// cannot cause unbounded CPU/memory usage or leak partial secrets.
+	maxSanitizeBodyBytes = 64 << 10
+
+	// Parser and extraction budgets guard against adversarial nesting, token
+	// floods, and quadratic rescans.
+	maxJSONParseDepth    = 64
+	maxJSONTokens        = 16384
+	maxNestedJSONDepth   = 4
+	maxExtractedSecrets  = 64
+	maxEmbeddedJSONSteps = 128
 )
 
 var (
-	processSecretsMu  sync.RWMutex
+	processSecretsMu sync.RWMutex
+
+	// Ephemeral tokens (FIFO up to maxRegisteredSecrets).
 	processSecrets    []string
 	processSecretsSet = map[string]struct{}{}
+
+	// Long-lived client/profile/config secrets (never evicted by ephemeral rotation).
+	pinnedSecrets    []string
+	pinnedSecretsSet = map[string]struct{}{}
+
+	// Very short (1..5 byte) ephemeral and pinned active secrets.
+	shortProcessSecrets    []string
+	shortProcessSecretsSet = map[string]struct{}{}
+	pinnedShortSecrets     []string
+	pinnedShortSecretsSet  = map[string]struct{}{}
 )
 
 // secretEnvVarSet lists environment variables whose values are masked if they
@@ -86,27 +132,79 @@ var secretJSONKeySet = map[string]bool{
 	"x_api_key":                            true,
 }
 
-// RegisterProcessSecret adds secret to the process-wide list of active secrets
-// masked by SanitizeCloudBody. Short values (< 8 bytes) and the redaction
-// placeholder itself are ignored so ordinary error words are never masked.
+// OmittedBodyTooLarge returns the localized fail-closed placeholder used when
+// an error response body exceeds the safe read limit.
+func OmittedBodyTooLarge() string { return i18n.T(bodyOmittedLargeEN, bodyOmittedLargeRU) }
+
+// OmittedBodyIncomplete returns the localized fail-closed placeholder used when
+// reading an error response body fails or ends prematurely.
+func OmittedBodyIncomplete() string { return i18n.T(bodyOmittedIncompEN, bodyOmittedIncompRU) }
+
+func bodyRedacted() string         { return i18n.T(bodyRedactedEN, bodyRedactedRU) }
+func bodyOmittedAmbiguous() string { return i18n.T(bodyOmittedAmbigEN, bodyOmittedAmbigRU) }
+func bodyOmittedOther() string     { return i18n.T(bodyOmittedGenEN, bodyOmittedGenRU) }
+
+// IsOmittedBody reports whether s is one of the fail-closed response body
+// placeholders produced by the error sanitizer (in either CLI language).
+func IsOmittedBody(s string) bool {
+	switch s {
+	case bodyRedactedEN, bodyRedactedRU,
+		bodyOmittedLargeEN, bodyOmittedLargeRU,
+		bodyOmittedIncompEN, bodyOmittedIncompRU,
+		bodyOmittedAmbigEN, bodyOmittedAmbigRU,
+		bodyOmittedGenEN, bodyOmittedGenRU:
+		return true
+	}
+	return false
+}
+
+// RegisterProcessSecret adds an ephemeral token or credential to the
+// process-wide registry masked by SanitizeCloudBody. Values >= 6 bytes are
+// masked by exact substitution across encodings; shorter values (1..5 bytes)
+// trigger fail-closed body redaction if reflected in an error response.
 func RegisterProcessSecret(secret string) {
 	s := strings.TrimSpace(secret)
-	if len(s) < minRegisteredSecretLen || s == redactedPlaceholder {
+	if s == "" || s == redactedPlaceholder || IsOmittedBody(s) {
 		return
 	}
 	processSecretsMu.Lock()
 	defer processSecretsMu.Unlock()
-	if _, exists := processSecretsSet[s]; exists {
+	if len(s) < minExactSecretLen {
+		addBoundedFIFO(&shortProcessSecrets, shortProcessSecretsSet, s, maxShortSecrets)
 		return
 	}
-	if len(processSecrets) >= maxRegisteredSecrets {
-		evict := processSecrets[0]
-		copy(processSecrets, processSecrets[1:])
-		processSecrets = processSecrets[:len(processSecrets)-1]
-		delete(processSecretsSet, evict)
+	addBoundedFIFO(&processSecrets, processSecretsSet, s, maxRegisteredSecrets)
+}
+
+// PinProcessSecret records a long-lived active credential (profile/config/IAM/
+// S3 secret) in a pinned set that is never evicted by ephemeral token rotation
+// via RegisterProcessSecret.
+func PinProcessSecret(secret string) {
+	s := strings.TrimSpace(secret)
+	if s == "" || s == redactedPlaceholder || IsOmittedBody(s) {
+		return
 	}
-	processSecrets = append(processSecrets, s)
-	processSecretsSet[s] = struct{}{}
+	processSecretsMu.Lock()
+	defer processSecretsMu.Unlock()
+	if len(s) < minExactSecretLen {
+		addBoundedFIFO(&pinnedShortSecrets, pinnedShortSecretsSet, s, maxShortSecrets)
+		return
+	}
+	addBoundedFIFO(&pinnedSecrets, pinnedSecretsSet, s, maxPinnedSecrets)
+}
+
+func addBoundedFIFO(list *[]string, set map[string]struct{}, val string, limit int) {
+	if _, exists := set[val]; exists {
+		return
+	}
+	if len(*list) >= limit {
+		evict := (*list)[0]
+		copy(*list, (*list)[1:])
+		*list = (*list)[:len(*list)-1]
+		delete(set, evict)
+	}
+	*list = append(*list, val)
+	set[val] = struct{}{}
 }
 
 const secretPairKeys = `CLOUDRU_SECRET|CLOUDRU_KEY_SECRET|CLOUDRU_API_KEY|CLOUDRU_ACCESS_TOKEN|CLOUDRU_S3_SECRET_KEY|EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET|MCP_BEARER_TOKEN|` +
@@ -146,6 +244,7 @@ var (
 // prose ("invalid Bearer token", "Bearer authentication required") and are not
 // reflected token values.
 var bearerProseWords = map[string]bool{
+	"bearer":         true,
 	"token":          true,
 	"tokens":         true,
 	"auth":           true,
@@ -162,47 +261,157 @@ var bearerProseWords = map[string]bool{
 	"not":            true,
 }
 
+type jsonParseStatus int
+
+const (
+	jsonParseInvalid jsonParseStatus = iota
+	jsonParseOK
+	jsonParseAmbiguous
+	jsonParseBudgetExceeded
+)
+
 // SanitizeCloudBody removes reflected credentials, tokens and validation input
 // payloads from a Cloud.ru HTTP error response body while preserving error
 // structure, status context, and ordinary non-secret messages.
 func SanitizeCloudBody(body string) string {
-	if body == "" {
+	return sanitizeCloudBody(body, nil)
+}
+
+// SanitizeCloudBodyWithExtra sanitizes body using both the process secret
+// registry and caller-supplied active secrets (for example, an S3 client's own
+// SecretKey so active clients are never affected by global registry limits).
+func SanitizeCloudBodyWithExtra(body string, extraSecrets ...string) string {
+	return sanitizeCloudBody(body, extraSecrets)
+}
+
+func sanitizeCloudBody(body string, extraSecrets []string) string {
+	if body == "" || IsOmittedBody(body) {
 		return body
 	}
-	baseSecrets := collectBaseSecrets()
+	if len(body) > maxSanitizeBodyBytes {
+		return OmittedBodyTooLarge()
+	}
 
-	// Structured JSON path: decode once so JSON escapes (\", \/, \\, \uXXXX)
-	// are normalized, sanitize every decoded string value and detail[].input,
-	// and re-encode only when something was actually redacted.
+	baseSecrets, shortSecrets := collectBaseSecrets(extraSecrets)
+	if len(shortSecrets) > 0 && containsAnyShortSecret(body, shortSecrets) {
+		return bodyRedacted()
+	}
+
+	// Structured JSON path: stream-decode with duplicate-key detection and
+	// token/depth budgets so JSON escapes are normalized and ambiguous objects
+	// fail closed instead of returning raw bytes.
 	trimmed := strings.TrimSpace(body)
-	if val, ok := decodeSingleJSON(trimmed); ok {
-		ephemeral := collectJSONBodySecrets(val)
+	val, status := decodeSingleJSONStrict(trimmed)
+	switch status {
+	case jsonParseAmbiguous:
+		return bodyOmittedAmbiguous()
+	case jsonParseBudgetExceeded:
+		return bodyOmittedOther()
+	case jsonParseOK:
+		ephemeral := collectJSONBodySecrets(val, 0)
 		secrets := mergeSecrets(baseSecrets, ephemeral)
-		if sanitizeJSONNode(val, secrets) {
+		if sanitizeJSONNode(val, secrets, 0) {
 			if out, err := marshalCompactJSON(val); err == nil {
 				return out
 			}
+			return bodyOmittedOther()
 		}
 		return body
 	}
 
 	// Non-JSON / embedded JSON / truncated JSON / XML / plain text path.
-	s := redactDetailInput(body)
+	s, failClosed := redactDetailInput(body, 0)
+	if failClosed != "" {
+		return failClosed
+	}
 	ephemeral := extractTextSecrets(s, false)
 	secrets := mergeSecrets(baseSecrets, ephemeral)
 	return sanitizeText(s, secrets, false)
 }
 
-func collectJSONBodySecrets(v any) []string {
+func containsAnyShortSecret(s string, shortSecrets []string) bool {
+	views := buildTextViews(s)
+	for _, v := range views {
+		for _, sec := range shortSecrets {
+			if len(sec) == 0 || len(sec) > len(v.decoded) {
+				continue
+			}
+			if len(sec) >= 4 {
+				if strings.Contains(v.decoded, sec) {
+					return true
+				}
+				continue
+			}
+			// For 1..3 byte active secrets, require non-identifier boundaries so
+			// single letters inside ordinary words ("state", "Message") do not
+			// wipe out unrelated error text, while reflected values ("secret":"s",
+			// "key=t", "Bearer x", "<Message>s</Message>") fail closed.
+			if containsDelimitedToken(v.decoded, sec) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsDelimitedToken(haystack, needle string) bool {
+	off := 0
+	for off <= len(haystack)-len(needle) {
+		idx := strings.Index(haystack[off:], needle)
+		if idx < 0 {
+			return false
+		}
+		a := off + idx
+		b := a + len(needle)
+		leftOK := a == 0 || !isIdentASCII(haystack[a-1])
+		// Do not treat English possessives/contractions ("service's", "don't",
+		// or XML/HTML-escaped "service&#39;s") as a standalone 1-byte secret
+		// while still matching quoted values like "key='s'" or "'s'".
+		if leftOK && len(needle) == 1 {
+			if a >= 2 && haystack[a-1] == '\'' && isIdentASCII(haystack[a-2]) {
+				leftOK = false
+			} else if isXMLApostropheAfterIdent(haystack, a) {
+				leftOK = false
+			}
+		}
+		rightOK := b == len(haystack) || !isIdentASCII(haystack[b])
+		if leftOK && rightOK {
+			return true
+		}
+		off = a + 1
+	}
+	return false
+}
+
+func isXMLApostropheAfterIdent(s string, pos int) bool {
+	for _, ent := range []string{"&#39;", "&#x27;", "&#X27;", "&apos;"} {
+		if pos > len(ent) && s[pos-len(ent):pos] == ent && isIdentASCII(s[pos-len(ent)-1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isIdentASCII(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func collectJSONBodySecrets(v any, nestedDepth int) []string {
 	seen := map[string]struct{}{}
 	add := func(cand string) {
 		addExtractedSecret(seen, cand)
 	}
-	var walk func(node any)
-	walk = func(node any) {
+	var walk func(node any, depth int)
+	walk = func(node any, depth int) {
+		if len(seen) >= maxExtractedSecrets {
+			return
+		}
 		switch x := node.(type) {
 		case map[string]any:
 			for k, val := range x {
+				if len(seen) >= maxExtractedSecrets {
+					return
+				}
 				low := strings.ToLower(k)
 				if str, ok := val.(string); ok {
 					if low == "authorization" || low == "proxy-authorization" {
@@ -215,24 +424,41 @@ func collectJSONBodySecrets(v any) []string {
 					} else if secretJSONKeySet[low] {
 						add(str)
 					}
-					extractTextSecretsInto(str, true, add)
+					extractTextSecretsInto(str, true, seen, add)
+					if depth < maxNestedJSONDepth {
+						if trimmed := strings.TrimSpace(str); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+							if nv, st := decodeSingleJSONStrict(trimmed); st == jsonParseOK {
+								walk(nv, depth+1)
+							}
+						}
+					}
 				} else {
-					walk(val)
+					walk(val, depth)
 				}
 			}
 		case []any:
 			for _, elem := range x {
-				walk(elem)
+				if len(seen) >= maxExtractedSecrets {
+					return
+				}
+				walk(elem, depth)
 			}
 		case string:
-			extractTextSecretsInto(x, true, add)
+			extractTextSecretsInto(x, true, seen, add)
+			if depth < maxNestedJSONDepth {
+				if trimmed := strings.TrimSpace(x); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+					if nv, st := decodeSingleJSONStrict(trimmed); st == jsonParseOK {
+						walk(nv, depth+1)
+					}
+				}
+			}
 		}
 	}
-	walk(v)
+	walk(v, nestedDepth)
 	return sortedSecrets(seen)
 }
 
-func sanitizeJSONNode(v any, secrets []string) bool {
+func sanitizeJSONNode(v any, secrets []string, nestedDepth int) bool {
 	changed := false
 	switch node := v.(type) {
 	case map[string]any:
@@ -267,14 +493,14 @@ func sanitizeJSONNode(v any, secrets []string) bool {
 			valChanged := false
 			switch x := val.(type) {
 			case string:
-				clean := sanitizeJSONFieldString(low, x, secrets)
+				clean := sanitizeJSONFieldString(low, x, secrets, nestedDepth)
 				if clean != x {
 					newVal = clean
 					valChanged = true
 					changed = true
 				}
 			default:
-				if sanitizeJSONNode(val, secrets) {
+				if sanitizeJSONNode(val, secrets, nestedDepth) {
 					changed = true
 				}
 			}
@@ -294,13 +520,13 @@ func sanitizeJSONNode(v any, secrets []string) bool {
 		for i, elem := range node {
 			switch x := elem.(type) {
 			case string:
-				clean := sanitizeText(x, secrets, true)
+				clean := sanitizeJSONStringValue(x, secrets, nestedDepth)
 				if clean != x {
 					node[i] = clean
 					changed = true
 				}
 			default:
-				if sanitizeJSONNode(elem, secrets) {
+				if sanitizeJSONNode(elem, secrets, nestedDepth) {
 					changed = true
 				}
 			}
@@ -309,7 +535,7 @@ func sanitizeJSONNode(v any, secrets []string) bool {
 	return changed
 }
 
-func sanitizeJSONFieldString(lowKey, val string, secrets []string) string {
+func sanitizeJSONFieldString(lowKey, val string, secrets []string, nestedDepth int) string {
 	if lowKey == "authorization" || lowKey == "proxy-authorization" {
 		trim := strings.TrimSpace(val)
 		if trim == "" || trim == redactedPlaceholder || strings.EqualFold(trim, "Bearer "+redactedPlaceholder) {
@@ -326,11 +552,60 @@ func sanitizeJSONFieldString(lowKey, val string, secrets []string) string {
 		}
 		return redactedPlaceholder
 	}
+	return sanitizeJSONStringValue(val, secrets, nestedDepth)
+}
+
+func sanitizeJSONStringValue(val string, secrets []string, nestedDepth int) string {
+	if val == "" || IsOmittedBody(val) {
+		return val
+	}
+	trimmed := strings.TrimSpace(val)
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		if nestedDepth >= maxNestedJSONDepth {
+			low := strings.ToLower(trimmed)
+			if strings.Contains(low, "detail") && strings.Contains(low, "input") {
+				return bodyOmittedOther()
+			}
+			if _, st := decodeSingleJSONStrict(trimmed); st != jsonParseInvalid {
+				return bodyOmittedOther()
+			}
+			return sanitizeText(val, secrets, true)
+		}
+		nv, st := decodeSingleJSONStrict(trimmed)
+		switch st {
+		case jsonParseAmbiguous:
+			return bodyOmittedAmbiguous()
+		case jsonParseBudgetExceeded:
+			return bodyOmittedOther()
+		case jsonParseOK:
+			if sanitizeJSONNode(nv, secrets, nestedDepth+1) {
+				if out, err := marshalCompactJSON(nv); err == nil {
+					return out
+				}
+				return bodyOmittedOther()
+			}
+			return sanitizeText(val, secrets, true)
+		}
+	}
+
+	// Non-root or truncated nested JSON inside a JSON string (e.g. prefixed
+	// upstream error carrying detail[].input).
+	low := strings.ToLower(val)
+	if strings.Contains(low, "detail") && strings.Contains(low, "input") {
+		if nestedDepth >= maxNestedJSONDepth {
+			return bodyOmittedOther()
+		}
+		s, failClosed := redactDetailInput(val, nestedDepth+1)
+		if failClosed != "" {
+			return failClosed
+		}
+		val = s
+	}
 	return sanitizeText(val, secrets, true)
 }
 
 func sanitizeText(s string, secrets []string, decodedJSON bool) string {
-	if s == "" {
+	if s == "" || IsOmittedBody(s) {
 		return s
 	}
 	// First replace exact/encoded occurrences of known + extracted secrets and
@@ -345,56 +620,147 @@ func sanitizeText(s string, secrets []string, decodedJSON bool) string {
 // redactDetailInput replaces detail[].input values in FastAPI/Pydantic-style
 // validation error JSON with "[REDACTED]", keeping loc, type and msg intact.
 // Non-matching JSON and plain text are returned untouched to preserve original
-// formatting.
-func redactDetailInput(body string) string {
+// formatting. If an ambiguous JSON object (duplicate keys) or parser budget
+// exhaustion is encountered, failClosed is returned non-empty.
+func redactDetailInput(body string, nestedDepth int) (string, string) {
 	low := strings.ToLower(body)
 	if !strings.Contains(low, "detail") || !strings.Contains(low, "input") {
-		return body
+		return body, ""
+	}
+	if nestedDepth > maxNestedJSONDepth {
+		return "", bodyOmittedOther()
 	}
 
 	// Fast path: whole body is valid JSON.
 	trimmed := strings.TrimSpace(body)
-	if val, ok := decodeSingleJSON(trimmed); ok {
-		if redactDetailInputValue(val) {
-			if out, err := marshalCompactJSON(val); err == nil {
-				return out
-			}
+	val, status := decodeSingleJSONStrict(trimmed)
+	switch status {
+	case jsonParseAmbiguous:
+		return "", bodyOmittedAmbiguous()
+	case jsonParseBudgetExceeded:
+		return "", bodyOmittedOther()
+	case jsonParseOK:
+		changed, failClosed := redactDetailInputValue(val, nestedDepth)
+		if failClosed != "" {
+			return "", failClosed
 		}
-		return body
+		if changed {
+			if out, err := marshalCompactJSON(val); err == nil {
+				return out, ""
+			}
+			return "", bodyOmittedOther()
+		}
+		return body, ""
 	}
 
 	// Embedded JSON object(s) inside text (e.g. prefixed gateway error).
-	if replaced, ok := redactEmbeddedDetailJSON(body); ok {
-		return replaced
+	if replaced, failClosed, ok := redactEmbeddedDetailJSON(body, nestedDepth); failClosed != "" {
+		return "", failClosed
+	} else if ok {
+		return replaced, ""
 	}
 
 	// Truncated JSON fallback: if the body contains `"detail": [` and `"input":`,
 	// replace every `"input"` value after `"detail": [` up to its end or EOF.
 	if loc := detailArrayStartRe.FindStringIndex(body); loc != nil {
-		return redactTruncatedDetailInputs(body, loc[1])
+		return redactTruncatedDetailInputs(body, loc[1]), ""
 	}
-	return body
+	return body, ""
 }
 
-func decodeSingleJSON(s string) (any, bool) {
+func decodeSingleJSONStrict(s string) (any, jsonParseStatus) {
 	if s == "" || (s[0] != '{' && s[0] != '[') {
-		return nil, false
+		return nil, jsonParseInvalid
 	}
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, false
+	tokens := 0
+	v, st := decodeJSONValueStrict(dec, 0, &tokens)
+	if st != jsonParseOK {
+		return nil, st
 	}
 	// Ensure no trailing non-whitespace tokens remain.
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, false
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, jsonParseInvalid
 	}
-	return v, true
+	return v, jsonParseOK
 }
 
-func redactDetailInputValue(v any) bool {
+func decodeJSONValueStrict(dec *json.Decoder, depth int, tokens *int) (any, jsonParseStatus) {
+	if depth > maxJSONParseDepth {
+		return nil, jsonParseBudgetExceeded
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, jsonParseInvalid
+	}
+	*tokens++
+	if *tokens > maxJSONTokens {
+		return nil, jsonParseBudgetExceeded
+	}
+	switch d := tok.(type) {
+	case json.Delim:
+		switch d {
+		case '{':
+			obj := make(map[string]any)
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return nil, jsonParseInvalid
+				}
+				*tokens++
+				if *tokens > maxJSONTokens {
+					return nil, jsonParseBudgetExceeded
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return nil, jsonParseInvalid
+				}
+				if _, dup := obj[key]; dup {
+					return nil, jsonParseAmbiguous
+				}
+				val, st := decodeJSONValueStrict(dec, depth+1, tokens)
+				if st != jsonParseOK {
+					return nil, st
+				}
+				obj[key] = val
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim('}') {
+				return nil, jsonParseInvalid
+			}
+			*tokens++
+			if *tokens > maxJSONTokens {
+				return nil, jsonParseBudgetExceeded
+			}
+			return obj, jsonParseOK
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				val, st := decodeJSONValueStrict(dec, depth+1, tokens)
+				if st != jsonParseOK {
+					return nil, st
+				}
+				arr = append(arr, val)
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim(']') {
+				return nil, jsonParseInvalid
+			}
+			*tokens++
+			if *tokens > maxJSONTokens {
+				return nil, jsonParseBudgetExceeded
+			}
+			return arr, jsonParseOK
+		default:
+			return nil, jsonParseInvalid
+		}
+	default:
+		return tok, jsonParseOK
+	}
+}
+
+func redactDetailInputValue(v any, nestedDepth int) (bool, string) {
 	changed := false
 	switch node := v.(type) {
 	case map[string]any:
@@ -415,53 +781,118 @@ func redactDetailInputValue(v any) bool {
 					}
 				}
 			}
-			if redactDetailInputValue(val) {
+			if str, ok := val.(string); ok {
+				low := strings.ToLower(str)
+				if strings.Contains(low, "detail") && strings.Contains(low, "input") {
+					if nestedDepth >= maxNestedJSONDepth {
+						node[k] = bodyOmittedOther()
+						changed = true
+						continue
+					}
+					clean, failClosed := redactDetailInput(str, nestedDepth+1)
+					if failClosed != "" {
+						node[k] = failClosed
+						changed = true
+					} else if clean != str {
+						node[k] = clean
+						changed = true
+					}
+				}
+				continue
+			}
+			ch, failClosed := redactDetailInputValue(val, nestedDepth)
+			if failClosed != "" {
+				return false, failClosed
+			}
+			if ch {
 				changed = true
 			}
 		}
 	case []any:
-		for _, elem := range node {
-			if redactDetailInputValue(elem) {
+		for i, elem := range node {
+			if str, ok := elem.(string); ok {
+				low := strings.ToLower(str)
+				if strings.Contains(low, "detail") && strings.Contains(low, "input") {
+					if nestedDepth >= maxNestedJSONDepth {
+						node[i] = bodyOmittedOther()
+						changed = true
+						continue
+					}
+					clean, failClosed := redactDetailInput(str, nestedDepth+1)
+					if failClosed != "" {
+						node[i] = failClosed
+						changed = true
+					} else if clean != str {
+						node[i] = clean
+						changed = true
+					}
+				}
+				continue
+			}
+			ch, failClosed := redactDetailInputValue(elem, nestedDepth)
+			if failClosed != "" {
+				return false, failClosed
+			}
+			if ch {
 				changed = true
 			}
 		}
 	}
-	return changed
+	return changed, ""
 }
 
-func redactEmbeddedDetailJSON(body string) (string, bool) {
+func redactEmbeddedDetailJSON(body string, nestedDepth int) (string, string, bool) {
 	var b strings.Builder
 	last := 0
 	modified := false
+	steps := 0
+	tokens := 0
 	for i := 0; i < len(body); i++ {
 		if body[i] != '{' {
 			continue
 		}
+		steps++
+		if steps > maxEmbeddedJSONSteps || tokens > maxJSONTokens {
+			return "", bodyOmittedOther(), false
+		}
 		dec := json.NewDecoder(strings.NewReader(body[i:]))
 		dec.UseNumber()
-		var v any
-		if err := dec.Decode(&v); err != nil {
+		v, st := decodeJSONValueStrict(dec, 0, &tokens)
+		switch st {
+		case jsonParseAmbiguous:
+			return "", bodyOmittedAmbiguous(), false
+		case jsonParseBudgetExceeded:
+			return "", bodyOmittedOther(), false
+		case jsonParseInvalid:
 			continue
 		}
 		end := i + int(dec.InputOffset())
 		if end <= i || end > len(body) {
 			continue
 		}
-		if redactDetailInputValue(v) {
+		ch, failClosed := redactDetailInputValue(v, nestedDepth)
+		if failClosed != "" {
+			return "", failClosed, false
+		}
+		if ch {
 			if out, err := marshalCompactJSON(v); err == nil {
 				b.WriteString(body[last:i])
 				b.WriteString(out)
 				last = end
 				modified = true
-				i = end - 1
+			} else {
+				return "", bodyOmittedOther(), false
 			}
 		}
+		// Always advance strictly past the decoded object so overlapping
+		// suffixes are never re-parsed quadratically.
+		i = end - 1
 	}
 	if !modified {
-		return body, false
+		return body, "", false
 	}
 	b.WriteString(body[last:])
-	return b.String(), true
+	return b.String(), "", true
 }
 
 func redactTruncatedDetailInputs(body string, from int) string {
@@ -707,14 +1138,14 @@ func replaceSubmatchIndexes(s string, re *regexp.Regexp, fn func(in string, loc 
 // same token elsewhere in that response are also redacted.
 func extractTextSecrets(s string, decodedJSON bool) []string {
 	seen := map[string]struct{}{}
-	extractTextSecretsInto(s, decodedJSON, func(cand string) {
+	extractTextSecretsInto(s, decodedJSON, seen, func(cand string) {
 		addExtractedSecret(seen, cand)
 	})
 	return sortedSecrets(seen)
 }
 
-func extractTextSecretsInto(s string, decodedJSON bool, add func(string)) {
-	if s == "" {
+func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}, add func(string)) {
+	if s == "" || len(seen) >= maxExtractedSecrets {
 		return
 	}
 	authRe := authHeaderRawRe
@@ -727,7 +1158,13 @@ func extractTextSecretsInto(s string, decodedJSON bool, add func(string)) {
 	}
 
 	scan := func(text string, aRe, bRe, pRe *regexp.Regexp) {
-		for _, m := range authJSONRe.FindAllStringSubmatch(text, -1) {
+		if len(seen) >= maxExtractedSecrets {
+			return
+		}
+		for _, m := range authJSONRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
+			if len(seen) >= maxExtractedSecrets {
+				return
+			}
 			if len(m) == 4 {
 				val := strings.TrimSpace(m[2])
 				if len(val) > len("bearer ") && strings.EqualFold(val[:7], "bearer ") {
@@ -737,7 +1174,10 @@ func extractTextSecretsInto(s string, decodedJSON bool, add func(string)) {
 				}
 			}
 		}
-		for _, m := range aRe.FindAllStringSubmatch(text, -1) {
+		for _, m := range aRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
+			if len(seen) >= maxExtractedSecrets {
+				return
+			}
 			if len(m) == 6 {
 				if m[4] != "" {
 					add(m[4])
@@ -746,7 +1186,10 @@ func extractTextSecretsInto(s string, decodedJSON bool, add func(string)) {
 				}
 			}
 		}
-		for _, m := range bRe.FindAllStringSubmatch(text, -1) {
+		for _, m := range bRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
+			if len(seen) >= maxExtractedSecrets {
+				return
+			}
 			if len(m) == 2 {
 				tok := m[1]
 				if !bearerProseWords[strings.TrimRight(strings.ToLower(tok), ":.,;!?")] {
@@ -754,15 +1197,24 @@ func extractTextSecretsInto(s string, decodedJSON bool, add func(string)) {
 				}
 			}
 		}
-		for _, m := range jwtLikeRe.FindAllString(text, -1) {
+		for _, m := range jwtLikeRe.FindAllString(text, maxExtractedSecrets) {
+			if len(seen) >= maxExtractedSecrets {
+				return
+			}
 			add(m)
 		}
-		for _, m := range secretJSONRe.FindAllStringSubmatch(text, -1) {
+		for _, m := range secretJSONRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
+			if len(seen) >= maxExtractedSecrets {
+				return
+			}
 			if len(m) == 4 {
 				add(m[2])
 			}
 		}
-		for _, m := range pRe.FindAllStringSubmatch(text, -1) {
+		for _, m := range pRe.FindAllStringSubmatch(text, maxExtractedSecrets) {
+			if len(seen) >= maxExtractedSecrets {
+				return
+			}
 			if len(m) == 6 {
 				for _, idx := range []int{3, 4, 5} {
 					if m[idx] != "" {
@@ -777,12 +1229,12 @@ func extractTextSecretsInto(s string, decodedJSON bool, add func(string)) {
 
 	// Also scan HTML/XML-decoded and JSON-unescaped views so secrets extracted
 	// from raw XML (&quot;) or raw JSON (\/, \", \uXXXX) are normalized to raw form.
-	if strings.IndexByte(s, '&') >= 0 {
+	if len(seen) < maxExtractedSecrets && strings.IndexByte(s, '&') >= 0 {
 		if unesc := html.UnescapeString(s); unesc != s {
 			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe)
 		}
 	}
-	if strings.IndexByte(s, '\\') >= 0 {
+	if len(seen) < maxExtractedSecrets && strings.IndexByte(s, '\\') >= 0 {
 		if v := decodeJSONEscapeView(s); v.decoded != s {
 			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe)
 		}
@@ -790,8 +1242,11 @@ func extractTextSecretsInto(s string, decodedJSON bool, add func(string)) {
 }
 
 func addExtractedSecret(seen map[string]struct{}, cand string) {
+	if len(seen) >= maxExtractedSecrets {
+		return
+	}
 	c := strings.TrimSpace(cand)
-	if len(c) < minRegisteredSecretLen || c == redactedPlaceholder {
+	if len(c) < minExactSecretLen || c == redactedPlaceholder || IsOmittedBody(c) {
 		return
 	}
 	if strings.Contains(c, redactedPlaceholder) {
@@ -800,46 +1255,72 @@ func addExtractedSecret(seen map[string]struct{}, cand string) {
 	if bearerProseWords[strings.TrimRight(strings.ToLower(c), ":.,;!?")] {
 		return
 	}
-	seen[c] = struct{}{}
+	insert := func(v string) {
+		if len(seen) >= maxExtractedSecrets {
+			return
+		}
+		if len(v) >= minExactSecretLen && v != redactedPlaceholder && !IsOmittedBody(v) {
+			seen[v] = struct{}{}
+		}
+	}
+	insert(c)
 	// Normalize common escaped forms back to canonical secret form so matching
 	// views can locate every other representation of the same secret.
 	if strings.IndexByte(c, '\\') >= 0 {
-		if u := decodeJSONEscapeView(c).decoded; len(u) >= minRegisteredSecretLen && u != redactedPlaceholder {
-			seen[u] = struct{}{}
+		if u := decodeJSONEscapeView(c).decoded; u != c {
+			insert(u)
 			if strings.IndexByte(u, '\\') >= 0 {
-				if u2 := decodeJSONEscapeView(u).decoded; len(u2) >= minRegisteredSecretLen && u2 != redactedPlaceholder {
-					seen[u2] = struct{}{}
+				if u2 := decodeJSONEscapeView(u).decoded; u2 != u {
+					insert(u2)
 				}
 			}
 		}
 	}
 	if strings.IndexByte(c, '&') >= 0 {
-		if u := html.UnescapeString(c); len(u) >= minRegisteredSecretLen && u != redactedPlaceholder {
-			seen[u] = struct{}{}
+		if u := html.UnescapeString(c); u != c {
+			insert(u)
 		}
 	}
 	if strings.IndexByte(c, '%') >= 0 {
-		if u := decodeURLView(c, false).decoded; len(u) >= minRegisteredSecretLen && u != redactedPlaceholder {
-			seen[u] = struct{}{}
+		if u := decodeURLView(c, false).decoded; u != c {
+			insert(u)
 		}
 	}
 }
 
-func collectBaseSecrets() []string {
-	seen := map[string]struct{}{}
-	add := func(secret string, minLen int) {
+func collectBaseSecrets(extraSecrets []string) (exact []string, short []string) {
+	exactSeen := map[string]struct{}{}
+	shortSeen := map[string]struct{}{}
+	add := func(secret string) {
 		secret = strings.TrimSpace(secret)
-		if len(secret) < minLen || secret == redactedPlaceholder {
+		if secret == "" || secret == redactedPlaceholder || IsOmittedBody(secret) {
 			return
 		}
-		seen[secret] = struct{}{}
+		if len(secret) < minExactSecretLen {
+			shortSeen[secret] = struct{}{}
+			return
+		}
+		exactSeen[secret] = struct{}{}
 	}
 
 	processSecretsMu.RLock()
+	for _, sec := range pinnedSecrets {
+		add(sec)
+	}
 	for _, sec := range processSecrets {
-		add(sec, minRegisteredSecretLen)
+		add(sec)
+	}
+	for _, sec := range pinnedShortSecrets {
+		add(sec)
+	}
+	for _, sec := range shortProcessSecrets {
+		add(sec)
 	}
 	processSecretsMu.RUnlock()
+
+	for _, sec := range extraSecrets {
+		add(sec)
+	}
 
 	for _, entry := range os.Environ() {
 		name, val, ok := strings.Cut(entry, "=")
@@ -847,19 +1328,19 @@ func collectBaseSecrets() []string {
 			continue
 		}
 		if secretEnvVarSet[name] {
-			add(val, minEnvSecretLen)
+			add(val)
 			continue
 		}
 		if name == "CLOUDRU_API_KEY" {
 			apiKey := strings.TrimSpace(val)
-			add(apiKey, minEnvSecretLen)
+			add(apiKey)
 			if _, sec, ok := strings.Cut(apiKey, ":"); ok {
-				add(sec, minEnvSecretLen)
+				add(sec)
 			}
 		}
 	}
 
-	return sortedSecrets(seen)
+	return sortedSecrets(exactSeen), sortedSecrets(shortSeen)
 }
 
 func mergeSecrets(a, b []string) []string {
