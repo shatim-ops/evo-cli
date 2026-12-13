@@ -67,8 +67,8 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
-				"Returns access_file for the owner, state_dir (key, state).",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP; " +
+				"access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
@@ -80,10 +80,10 @@ func (s *Registry) registerTools() {
 					"description": "Meta"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "Ports"},
-				"cidr":         cidrProp("Default 0.0.0.0/0 (internet)"),
+				"cidr":         cidrProp("Default 0.0.0.0/0"),
 				"disk_size":    atLeast(0, intProp("GB")),
 				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("Private VM"),
+				"no_public_ip": boolProp("Private"),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -4798,7 +4798,7 @@ const deleteWaitDesc = "false: answer deleting at once. Default: wait up to ~45 
 // waitDesc is the wait argument of a tool that waits for what it creates
 // (D69): over MCP the call answers within MCPCallBudget, in the CLI it
 // waits until the work ends.
-const waitDesc = "false: no wait; true: wait; ~45s."
+const waitDesc = "false: no wait; true: ~45s"
 
 const confirmedDesc = "Omit for the preview; true only after the person approved it."
 
