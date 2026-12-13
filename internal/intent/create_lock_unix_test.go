@@ -7,6 +7,7 @@
 package intent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -134,5 +135,83 @@ func TestOpenPrivateSubdir_NarrowsExistingPermissiveDirOnUnix(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != 0o700 {
 		t.Fatalf("%s mode after repeat = %04o, want 0700", visDir, got)
+	}
+}
+
+func TestOpenPrivateSubdir_RejectsRelativeSymlinkInsideParentWithoutChmod(t *testing.T) {
+	parentDir := t.TempDir()
+	targetDir := filepath.Join(parentDir, "target")
+	if err := os.Mkdir(targetDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o775 {
+		t.Fatalf("target mode before = %04o, want 0775", got)
+	}
+
+	linkPath := filepath.Join(parentDir, "visibility")
+	if err := os.Symlink("target", linkPath); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parentRoot.Close()
+
+	sub, err := OpenPrivateSubdir(parentRoot, linkPath, "visibility")
+	if sub != nil {
+		_ = sub.Close()
+	}
+	if err == nil {
+		t.Fatalf("OpenPrivateSubdir followed relative symlink inside parent; want error")
+	}
+
+	afterTarget, err := os.Lstat(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := afterTarget.Mode().Perm(); got != 0o775 {
+		t.Fatalf("symlink target mode changed to %04o, want untouched 0775", got)
+	}
+
+	// Normal child directory inside the same parent still narrows 0775 -> 0700.
+	plainDir := filepath.Join(parentDir, "plain")
+	if err := os.Mkdir(plainDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(plainDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	plainRoot, err := OpenPrivateSubdir(parentRoot, plainDir, "plain")
+	if err != nil {
+		t.Fatalf("OpenPrivateSubdir(plain 0775): %v", err)
+	}
+	_ = plainRoot.Close()
+
+	afterPlain, err := os.Lstat(plainDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := afterPlain.Mode().Perm(); got != 0o700 {
+		t.Fatalf("plain dir mode after OpenPrivateSubdir = %04o, want 0700", got)
+	}
+
+	// Invalid multi-component or dot names are rejected without modifying target.
+	for _, bad := range []string{"", ".", "..", "a/b"} {
+		badRoot, err := OpenPrivateSubdir(parentRoot, filepath.Join(parentDir, bad), bad)
+		if badRoot != nil {
+			_ = badRoot.Close()
+		}
+		if !errors.Is(err, os.ErrInvalid) {
+			t.Fatalf("OpenPrivateSubdir(%q) err = %v, want os.ErrInvalid", bad, err)
+		}
 	}
 }

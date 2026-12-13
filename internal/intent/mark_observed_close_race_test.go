@@ -672,14 +672,14 @@ func TestOpenIntentsRoot_PropagatesRestrictToOwnerError(t *testing.T) {
 				failPath = filepath.Clean(visDir)
 			}
 
-			origRestrict := restrictDirToOwner
-			restrictDirToOwner = func(path string, dir bool) error {
-				if filepath.Clean(path) == failPath && dir {
+			origRestrict := restrictDirOnOpen
+			restrictDirOnOpen = func(path string, restrict func() error) error {
+				if filepath.Clean(path) == failPath {
 					return wantErr
 				}
-				return origRestrict(path, dir)
+				return origRestrict(path, restrict)
 			}
-			t.Cleanup(func() { restrictDirToOwner = origRestrict })
+			t.Cleanup(func() { restrictDirOnOpen = origRestrict })
 
 			openTarget := func() error {
 				if target == "visibility" {
@@ -701,7 +701,7 @@ func TestOpenIntentsRoot_PropagatesRestrictToOwnerError(t *testing.T) {
 				return err
 			}
 
-			// Two consecutive calls under persistent RestrictToOwner failure must both fail.
+			// Two consecutive calls under persistent owner-restriction failure must both fail.
 			for attempt := range 2 {
 				if err := openTarget(); !errors.Is(err, wantErr) {
 					t.Fatalf("attempt %d: open %s = %v, want %v", attempt+1, target, err, wantErr)
@@ -709,7 +709,7 @@ func TestOpenIntentsRoot_PropagatesRestrictToOwnerError(t *testing.T) {
 			}
 
 			// After recovery, opening succeeds and the directory has actual owner-only protection.
-			restrictDirToOwner = origRestrict
+			restrictDirOnOpen = origRestrict
 			if err := openTarget(); err != nil {
 				t.Fatalf("open %s after recovery failed: %v", target, err)
 			}

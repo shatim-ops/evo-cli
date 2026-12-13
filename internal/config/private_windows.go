@@ -269,13 +269,155 @@ func RestrictToOwner(path string, dir bool) error {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
 }
 
-// RestrictDirRootToOwner enforces owner-only protection on the already-opened
-// directory root.
+// RestrictDirRootToOwner enforces owner-only protection strictly on the
+// already-opened directory handle of root (never by re-resolving fullPath),
+// reopening the handle with WRITE_DAC|READ_CONTROL without following reparse
+// points, applying the protected owner-only DACL via SetSecurityInfo, and
+// verifying the effective DACL on the same handle via GetSecurityInfo.
 func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 	if root == nil {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
 	}
-	return RestrictToOwner(fullPath, true)
+	sd, err := privateSecurityDescriptor(true)
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	raw, err := dirFile.SyscallConn()
+	if err != nil {
+		return err
+	}
+	ntName, err := windows.NewNTUnicodeString("")
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	handle := windows.InvalidHandle
+	var openErr error
+	if err := raw.Control(func(fd uintptr) {
+		attrs := windows.OBJECT_ATTRIBUTES{
+			RootDirectory: windows.Handle(fd),
+			ObjectName:    ntName,
+			Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+		}
+		attrs.Length = uint32(unsafe.Sizeof(attrs))
+		openErr = windows.NtCreateFile(
+			&handle,
+			windows.WRITE_DAC|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			&attrs,
+			&windows.IO_STATUS_BLOCK{},
+			nil,
+			0,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			windows.FILE_OPEN,
+			windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+			0,
+			0,
+		)
+		runtime.KeepAlive(ntName)
+	}); err != nil {
+		if openErr == nil && handle != 0 && handle != windows.InvalidHandle {
+			_ = windows.CloseHandle(handle)
+		}
+		return err
+	}
+	if openErr != nil {
+		if status, ok := openErr.(windows.NTStatus); ok {
+			openErr = status.Errno()
+		}
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: openErr}
+	}
+	defer windows.CloseHandle(handle)
+
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &fi); err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: syscall.ENOTDIR}
+	}
+	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
+	}
+
+	setErr := windows.SetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, dacl, nil,
+	)
+	runtime.KeepAlive(sd)
+	if setErr != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: setErr}
+	}
+
+	gotSD, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	if err := verifyProtectedDirDACL(gotSD); err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	return nil
+}
+
+func verifyProtectedDirDACL(sd *windows.SECURITY_DESCRIPTOR) error {
+	if sd == nil {
+		return fmt.Errorf(i18n.T("missing security descriptor: %w", "отсутствует дескриптор безопасности: %w"), os.ErrPermission)
+	}
+	defer runtime.KeepAlive(sd)
+	control, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	if control&windows.SE_DACL_PROTECTED == 0 {
+		return fmt.Errorf(i18n.T("directory DACL is not protected against inheritance: %w", "DACL каталога не защищён от наследования: %w"), os.ErrPermission)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if dacl == nil {
+		return fmt.Errorf(i18n.T("directory has nil DACL: %w", "у каталога отсутствует DACL: %w"), os.ErrPermission)
+	}
+	user, err := currentUserSID()
+	if err != nil {
+		return err
+	}
+	sawUser := false
+	for i := range uint32(dacl.AceCount) {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return err
+		}
+		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
+			return fmt.Errorf(i18n.T("directory DACL retains inherited ACE: %w", "в DACL каталога осталась унаследованная запись: %w"), os.ErrPermission)
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			continue
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		switch {
+		case sid.String() == user:
+			if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 {
+				sawUser = true
+			}
+		case sid.IsWellKnown(windows.WinLocalSystemSid), sid.IsWellKnown(windows.WinBuiltinAdministratorsSid):
+		default:
+			return fmt.Errorf(i18n.T("directory DACL grants access to %s: %w", "DACL каталога выдаёт доступ %s: %w"), accountName(sid), os.ErrPermission)
+		}
+	}
+	if !sawUser {
+		return fmt.Errorf(i18n.T("directory DACL is missing current user entry: %w", "в DACL каталога отсутствует запись текущего пользователя: %w"), os.ErrPermission)
+	}
+	return nil
 }
 
 // ForeignAccess lists who besides the current user, SYSTEM and

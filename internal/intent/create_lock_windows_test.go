@@ -98,14 +98,14 @@ func TestOpenPrivateSubdir_RepairsPermissiveExistingDACLOnWindows(t *testing.T) 
 	}
 
 	wantErr := errors.New("restrict ACL failed")
-	origRestrict := restrictDirToOwner
-	restrictDirToOwner = func(path string, dir bool) error {
-		if filepath.Clean(path) == filepath.Clean(visDir) && dir {
+	origRestrict := restrictDirOnOpen
+	restrictDirOnOpen = func(path string, restrict func() error) error {
+		if filepath.Clean(path) == filepath.Clean(visDir) {
 			return wantErr
 		}
-		return origRestrict(path, dir)
+		return origRestrict(path, restrict)
 	}
-	t.Cleanup(func() { restrictDirToOwner = origRestrict })
+	t.Cleanup(func() { restrictDirOnOpen = origRestrict })
 
 	intentsRoot, err := OpenIntentsRoot(intentsDir)
 	if err != nil {
@@ -122,7 +122,7 @@ func TestOpenPrivateSubdir_RepairsPermissiveExistingDACLOnWindows(t *testing.T) 
 		}
 	}
 
-	restrictDirToOwner = origRestrict
+	restrictDirOnOpen = origRestrict
 	sub, err := OpenPrivateSubdir(intentsRoot, visDir, "visibility")
 	if err != nil {
 		t.Fatalf("OpenPrivateSubdir after recovery: %v", err)

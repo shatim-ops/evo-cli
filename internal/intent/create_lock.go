@@ -17,41 +17,18 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 )
 
-// restrictDirToOwner applies owner-only permissions on newly created state
-// directories (notably protected DACLs on Windows); tests override it to verify
-// that errors are never silently ignored.
-var restrictDirToOwner = config.RestrictToOwner
+// restrictDirOnOpen invokes handle-based owner-only permission enforcement on a
+// subdirectory opened by OpenPrivateSubdir; tests override it to verify that
+// permission-hardening errors are never silently ignored.
+var restrictDirOnOpen = func(_ string, restrict func() error) error {
+	return restrict()
+}
 
 // OpenPrivateSubdir opens or creates child directory name strictly inside
 // parent without following symlinks or reparse points, enforcing owner-only
 // permissions on every open before returning the directory handle.
 func OpenPrivateSubdir(parent *os.Root, fullPath, name string) (*os.Root, error) {
-	info, err := parent.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		if mkErr := parent.Mkdir(name, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-			return nil, mkErr
-		}
-		info, err = parent.Lstat(name)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode().Type() != fs.ModeDir {
-		return nil, &os.PathError{Op: "open", Path: fullPath, Err: os.ErrInvalid}
-	}
-	sub, err := parent.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	if err := restrictDirToOwner(fullPath, true); err != nil {
-		_ = sub.Close()
-		return nil, err
-	}
-	if err := config.RestrictDirRootToOwner(sub, fullPath); err != nil {
-		_ = sub.Close()
-		return nil, err
-	}
-	return sub, nil
+	return openPrivateSubdir(parent, fullPath, name)
 }
 
 func openExistingSubdir(parent *os.Root, fullPath, name string) (*os.Root, error) {

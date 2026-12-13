@@ -235,3 +235,65 @@ func TestWindowsCreatePrivateFileInRootProtectsDACLInPermissiveDir(t *testing.T)
 		}
 	}
 }
+
+func TestWindowsRestrictDirRootToOwner_TargetsOpenedHandleNotPath(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "dirA")
+	dirB := filepath.Join(base, "dirB")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sd, err := windows.SecurityDescriptorFromString("D:(A;OICI;FA;;;WD)(A;OICI;FA;;;BU)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dacl, _, err := sd.DACL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := windows.SetNamedSecurityInfo(d, windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(ForeignAccess(d, true)) < 2 {
+			t.Fatalf("expected permissive DACL on %s before RestrictDirRootToOwner: %v", d, ForeignAccess(d, true))
+		}
+	}
+
+	if err := RestrictDirRootToOwner(nil, dirB); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("RestrictDirRootToOwner(nil) = %v, want os.ErrInvalid", err)
+	}
+
+	rootA, err := os.OpenRoot(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootA.Close()
+
+	// Pass dirB as the diagnostic path while rootA points at dirA: only dirA's
+	// handle must receive the protected owner-only DACL, leaving dirB untouched.
+	if err := RestrictDirRootToOwner(rootA, dirB); err != nil {
+		t.Fatalf("RestrictDirRootToOwner(rootA, dirB): %v", err)
+	}
+
+	checkPrivateDACL(t, dirA)
+	if who := ForeignAccess(dirA, true); len(who) != 0 {
+		t.Errorf("ForeignAccess(dirA) = %v, want empty", who)
+	}
+
+	if who := ForeignAccess(dirB, true); len(who) < 2 {
+		t.Errorf("dirB DACL was unexpectedly modified: ForeignAccess(dirB) = %v", who)
+	}
+	sdB, err := windows.GetNamedSecurityInfo(dirB, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo(dirB): %v", err)
+	}
+	controlB, _, err := sdB.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if controlB&windows.SE_DACL_PROTECTED != 0 {
+		t.Errorf("dirB unexpectedly gained SE_DACL_PROTECTED: %s", sdB)
+	}
+}
