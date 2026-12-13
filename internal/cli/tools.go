@@ -775,13 +775,13 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // tool in the words of deploy; 'evo tools call' shows the answer as is.
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
-	if flagPreviewToken != "" && args["preview_token"] == nil {
+	if flagConfirmPreview != "" && args["preview_token"] == nil {
 		if !hasPreviewTokenPattern(t) {
 			return "", clerrors.New(clerrors.CodeUsage,
-				i18n.Tf("%s: --preview-token is not supported by this command", "%s: флаг --preview-token не поддерживается этой командой", cmd.CommandPath()),
+				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
 		}
-		args["preview_token"] = flagPreviewToken
+		args["preview_token"] = flagConfirmPreview
 	}
 	var binding string
 	if human {

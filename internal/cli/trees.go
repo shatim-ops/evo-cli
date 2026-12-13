@@ -724,13 +724,13 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		out[p.Name] = v
 	}
-	if flagPreviewToken != "" {
+	if flagConfirmPreview != "" {
 		if !hasPreviewTokenPattern(t) {
 			return nil, clerrors.New(clerrors.CodeUsage,
-				i18n.Tf("%s: --preview-token is not supported by this command", "%s: флаг --preview-token не поддерживается этой командой", cmd.CommandPath()),
+				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
 				helpHint(cmd))
 		}
-		out["preview_token"] = flagPreviewToken
+		out["preview_token"] = flagConfirmPreview
 	}
 	var missing []string
 	for _, p := range schemaParams(t) {

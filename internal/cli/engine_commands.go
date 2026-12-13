@@ -341,6 +341,9 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 			values := map[string]any{"compose-file": composeFile, "flavor": flavor, "region": region, "project-id": projectID,
 				"image-id": imageID, "image": image, "disk-size": float64(diskSize), "force": force, "cidr": cidr, "compose-hash": composeHash}
 			callArgs := engineArgs(cmd, "evo deploy", values)
+			if flagConfirmPreview != "" {
+				callArgs["preview_token"] = flagConfirmPreview
+			}
 			c := &tools.Caller{Printer: cmdPrinter(cmd), Gate: engineGate(cmd, "deploy", flagYes, nonInteractive), Yes: flagYes,
 				DryRun: flagDryRun, NonInteractive: nonInteractive}
 			_, err := callEngineTool(cmd, "deploy", callArgs, c)
@@ -366,6 +369,9 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 		"Хеш compose-файла, для которого дано --yes (next_args незаконченного deploy); другой файл — не развёртывать, спросить снова"))
 	cmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, i18n.T("Never prompt; creating a VM, and updating the VM of an existing deployment, then requires --yes",
 		"Никогда не спрашивать; тогда и для создания ВМ, и для обновления ВМ развёртывания нужен --yes"))
+	cmd.PersistentFlags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Confirmation code for an updated floating IP selection from an earlier preview",
+		"Код подтверждения обновлённого выбора floating IP из прошлого предпросмотра"))
+	_ = cmd.PersistentFlags().MarkHidden("confirm-preview")
 
 	// evo deploy is an action and the group of the deploy wizard (plan,
 	// apply, list: the trees add them) at once (spec.md R7): an argument

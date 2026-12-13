@@ -96,9 +96,17 @@ type PersistError struct {
 
 func (e *PersistError) Error() string {
 	if e.Stage == PersistAfterCreate && e.FIP != nil && e.FIP.ID != "" {
-		return "floating IP " + strconv.Quote(e.Name) + " (" + e.FIP.ID + "): created, but local recovery state could not be saved: " + e.Err.Error()
+		return i18n.Tf(
+			"floating IP %q (%q): created, but local recovery state could not be saved: %v",
+			"floating IP %q (%q): создан, но не удалось сохранить локальное состояние восстановления: %v",
+			e.Name, e.FIP.ID, e.Err,
+		)
 	}
-	return "floating IP " + strconv.Quote(e.Name) + ": could not save local recovery state before create: " + e.Err.Error()
+	return i18n.Tf(
+		"floating IP %q: could not save local recovery state before create: %v",
+		"floating IP %q: не удалось сохранить локальное состояние восстановления до создания: %v",
+		e.Name, e.Err,
+	)
 }
 
 func (e *PersistError) Unwrap() error { return e.Err }

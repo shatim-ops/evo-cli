@@ -244,7 +244,7 @@ func TestDeployApplyCLI_OccupiedFIP_Exit3ConfirmationRequired(t *testing.T) {
 //   - Initial refusal keeps exit 3 with 0 writes and issues preview_token.
 //   - Blind --yes or invalid/cross-plan preview_token stays exit 3 with 0 writes.
 //   - Further cloud drift (-r1 -> -r2) requires fresh confirmation with 0 writes.
-//   - Explicit confirmation (--preview-token --yes, interactive y -> y across two
+//   - Explicit confirmation (--confirm-preview --yes, interactive y -> y across two
 //     CLI processes, and MCP confirmation) completes the plan with 1 VM and 1 FIP.
 func TestDeployApplyCLIAndMCP_OccupiedFIP_ConfirmNewNameAndRedrift(t *testing.T) {
 	world := withParityWorld(t)
@@ -353,7 +353,7 @@ func TestDeployApplyCLIAndMCP_OccupiedFIP_ConfirmNewNameAndRedrift(t *testing.T)
 
 		// Step 2: token from plan must NOT confirm a different plan.
 		newProcess()
-		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", otherPlan.PlanID, "--preview-token", tok1, "--yes")
+		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", otherPlan.PlanID, "--confirm-preview", tok1, "--yes")
 		if code != clerrors.ExitConfirmationRequired {
 			t.Fatalf("cross-plan token exit = %d, want %d\nstderr=%s", code, clerrors.ExitConfirmationRequired, errOut)
 		}
@@ -367,7 +367,7 @@ func TestDeployApplyCLIAndMCP_OccupiedFIP_ConfirmNewNameAndRedrift(t *testing.T)
 		occupied = []string{"qa-vm-fip", "qa-vm-fip-r1"}
 		mu.Unlock()
 		newProcess()
-		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--preview-token", tok1, "--yes")
+		code, _, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--confirm-preview", tok1, "--yes")
 		if code != clerrors.ExitConfirmationRequired {
 			t.Fatalf("re-drift exit = %d, want %d\nstderr=%s", code, clerrors.ExitConfirmationRequired, errOut)
 		}
@@ -384,7 +384,7 @@ func TestDeployApplyCLIAndMCP_OccupiedFIP_ConfirmNewNameAndRedrift(t *testing.T)
 
 		// Step 4: confirming tok2 completes the plan with 1 VM and 1 FIP (qa-vm-fip-r2).
 		newProcess()
-		code, out, errOut := runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--preview-token", tok2, "--yes")
+		code, out, errOut := runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--confirm-preview", tok2, "--yes")
 		if code != 0 {
 			t.Fatalf("confirm tok2 exit = %d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
 		}

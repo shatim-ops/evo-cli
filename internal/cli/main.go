@@ -102,13 +102,13 @@ var (
 
 // Global flags.
 var (
-	flagJSON         bool
-	flagVerbose      bool
-	flagNoColor      bool
-	flagProfile      string
-	flagYes          bool
-	flagDryRun       bool
-	flagPreviewToken string
+	flagJSON           bool
+	flagVerbose        bool
+	flagNoColor        bool
+	flagProfile        string
+	flagYes            bool
+	flagDryRun         bool
+	flagConfirmPreview string
 )
 
 // httpClient is shared by the IAM and compute clients: one connection pool
@@ -203,7 +203,7 @@ func run(args []string) int {
 	// --project-id or --region.
 	defer func() {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
-		flagProfile, flagProjectID, flagRegion, flagPreviewToken = "", "", "", ""
+		flagProfile, flagProjectID, flagRegion, flagConfirmPreview = "", "", "", ""
 	}()
 	// Migrate before commands read their profiles. Skip migration for
 	// `evo intent close` so unsupported platforms, flag/non-interactive
@@ -529,9 +529,6 @@ func newRootCmd() *cobra.Command {
 		"Согласие человека, данное заранее, на операции, которые создают платные ресурсы или удаляют данные: без вопроса. Агент сам его не ставит"))
 	cmd.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Show what would be created or deleted (with a cost estimate) and exit",
 		"Показать, что будет создано или удалено (с оценкой цены), и выйти"))
-	cmd.PersistentFlags().StringVar(&flagPreviewToken, "preview-token", "", i18n.T("Preview token confirming an updated floating IP selection from an earlier preview",
-		"Токен превью для подтверждения обновлённого выбора floating IP из прошлого предпросмотра"))
-	_ = cmd.PersistentFlags().MarkHidden("preview-token")
 	addScopeFlags(cmd)
 
 	cmd.AddCommand(

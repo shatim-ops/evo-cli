@@ -164,8 +164,9 @@ type Plan struct {
 	// UserKeysHash is the hash of the keys of .evo/user_authorized_keys the
 	// plan showed (user_ssh_keys): deploy_apply appends the keys it reads
 	// then only when they are these (R-68, as compose_hash for deploy).
-	UserKeysHash string `json:"user_keys_hash,omitempty"`
-	SourceParams Params `json:"source_params,omitempty"` // the request that produced this plan (for patch/re-plan)
+	UserKeysHash string      `json:"user_keys_hash,omitempty"`
+	SourceParams Params      `json:"source_params,omitempty"` // the request that produced this plan (for patch/re-plan)
+	FIPPreview   *FIPPreview `json:"fip_preview,omitempty"`   // last observed floating IP preview for CLI re-confirmation
 }
 
 // newPlanID returns a short random plan identifier.
@@ -313,7 +314,6 @@ func Delete(stateDir, planID string) {
 		return
 	}
 	_ = os.Remove(filepath.Join(dir, planID+".json"))
-	_ = os.Remove(filepath.Join(dir, planID+".fip-preview.json"))
 }
 
 // FIPPreview persists the last observed floating IP choice for a plan so a
@@ -331,38 +331,54 @@ type FIPPreview struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// SaveFIPPreview writes the scoped floating IP preview record beside the plan.
+// SaveFIPPreview records the scoped floating IP preview inside the saved plan
+// file (refusing symlinks on read and replacing atomically on write) so Delete
+// removes the preview along with the plan file.
 func SaveFIPPreview(stateDir string, p FIPPreview) error {
 	if !validPlanID(p.PlanID) || p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() {
 		return nil
 	}
-	dir, err := plansDir(stateDir)
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), p.PlanID+".json"))
 	if err != nil {
+		return err
+	}
+	var plan Plan
+	if err := json.Unmarshal(data, &plan); err != nil {
 		return err
 	}
 	p.ProjectID = projectscope.Canonical(p.ProjectID)
-	data, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return err
+	if plan.PlanID != p.PlanID || projectscope.Canonical(plan.ProjectID) != p.ProjectID {
+		return nil
 	}
-	return config.WriteFileAtomic(filepath.Join(dir, p.PlanID+".fip-preview.json"), data, 0o600)
+	cp := p
+	plan.FIPPreview = &cp
+	return Save(stateDir, &plan)
 }
 
-// LoadFIPPreview loads the scoped floating IP preview record for planID in
-// projectID when it exists and has not expired.
+// LoadFIPPreview loads the scoped floating IP preview record embedded in
+// planID for projectID when it exists and has not expired.
 func LoadFIPPreview(stateDir, planID, projectID string) (FIPPreview, bool) {
 	if !validPlanID(planID) {
 		return FIPPreview{}, false
 	}
-	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), planID+".fip-preview.json"))
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), planID+".json"))
 	if err != nil {
 		return FIPPreview{}, false
 	}
-	var p FIPPreview
-	if json.Unmarshal(data, &p) != nil {
+	var env struct {
+		PlanID     string      `json:"plan_id"`
+		ProjectID  string      `json:"project_id"`
+		FIPPreview *FIPPreview `json:"fip_preview"`
+	}
+	if json.Unmarshal(data, &env) != nil || env.FIPPreview == nil {
 		return FIPPreview{}, false
 	}
-	if p.PlanID != planID || projectscope.Canonical(p.ProjectID) != projectscope.Canonical(projectID) {
+	wantProject := projectscope.Canonical(projectID)
+	if env.PlanID != planID || projectscope.Canonical(env.ProjectID) != wantProject {
+		return FIPPreview{}, false
+	}
+	p := *env.FIPPreview
+	if p.PlanID != planID || projectscope.Canonical(p.ProjectID) != wantProject {
 		return FIPPreview{}, false
 	}
 	if p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() || !clock.Now().Before(p.ExpiresAt) {

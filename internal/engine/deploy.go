@@ -1858,30 +1858,30 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 func (e *Engine) persistAddressError(persist *floatingip.PersistError, vmID string) error {
 	cause := e.deployStateError(persist.Err)
 	if persist.Stage == floatingip.PersistAfterCreate && persist.FIP != nil && persist.FIP.ID != "" {
-		addr := persist.FIP.ID
+		addr := strconv.Quote(persist.FIP.ID)
 		if persist.FIP.IPAddress != "" {
-			addr = persist.FIP.IPAddress + " (" + persist.FIP.ID + ")"
+			addr = strconv.Quote(persist.FIP.IPAddress) + " (" + strconv.Quote(persist.FIP.ID) + ")"
 		}
 		if vmID != "" {
 			return clerrors.Wrap(clerrors.CodeConfigInvalid,
-				i18n.Tf("floating IP %s (%s) was created for VM %s and is billed, but its recovery state could not be saved (%v)",
-					"floating IP %s (%s) создан для ВМ %s и оплачивается, но не удалось сохранить его состояние для восстановления (%v)",
+				i18n.Tf("floating IP %q (%s) was created for VM %q and is billed, but its recovery state could not be saved (%v)",
+					"floating IP %q (%s) создан для ВМ %q и оплачивается, но не удалось сохранить его состояние для восстановления (%v)",
 					persist.Name, addr, vmID, cause),
 				i18n.T("Restore write access to local state and retry; check the address before creating or releasing another.",
 					"Восстановите права записи в локальное состояние и повторите; проверьте адрес перед созданием или освобождением другого."),
 				persist)
 		}
 		return clerrors.Wrap(clerrors.CodeConfigInvalid,
-			i18n.Tf("floating IP %s (%s) was created and is billed, but its recovery state could not be saved (%v); no VM was created",
-				"floating IP %s (%s) создан и оплачивается, но не удалось сохранить его состояние для восстановления (%v); ВМ не создана",
+			i18n.Tf("floating IP %q (%s) was created and is billed, but its recovery state could not be saved (%v); no VM was created",
+				"floating IP %q (%s) создан и оплачивается, но не удалось сохранить его состояние для восстановления (%v); ВМ не создана",
 				persist.Name, addr, cause),
 			i18n.T("Restore write access to local state and retry; check the address before creating or releasing another.",
 				"Восстановите права записи в локальное состояние и повторите; проверьте адрес перед созданием или освобождением другого."),
 			persist)
 	}
 	return clerrors.Wrap(clerrors.CodeConfigInvalid,
-		i18n.Tf("could not save floating IP recovery state before reserving %s (%v); nothing was created",
-			"не удалось сохранить состояние восстановления до резервирования floating IP %s (%v); ничего не создано",
+		i18n.Tf("could not save floating IP recovery state before reserving %q (%v); nothing was created",
+			"не удалось сохранить состояние восстановления до резервирования floating IP %q (%v); ничего не создано",
 			persist.Name, cause),
 		i18n.T("Restore write access to local state and retry.",
 			"Восстановите права записи в локальное состояние и повторите."),

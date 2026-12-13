@@ -829,14 +829,14 @@ func (s *Registry) persistDeployApplyFIPPreview(ctx context.Context, eng *engine
 func fipSelectionChangeCLIHint(planID, nextName, tok string) string {
 	if nextName != "" {
 		return i18n.Tf(
-			"To confirm the updated floating IP %s, run: evo deploy apply %s --preview-token %s --yes (or run 'evo deploy apply %s' interactively).",
-			"Чтобы подтвердить обновлённый floating IP %s, выполните: evo deploy apply %s --preview-token %s --yes (или запустите 'evo deploy apply %s' интерактивно).",
+			"To confirm the updated floating IP %s, run: evo deploy apply %s --confirm-preview %s --yes (or run 'evo deploy apply %s' interactively).",
+			"Чтобы подтвердить обновлённый floating IP %s, выполните: evo deploy apply %s --confirm-preview %s --yes (или запустите 'evo deploy apply %s' интерактивно).",
 			quoteCloud(nextName), planID, tok, planID,
 		)
 	}
 	return i18n.Tf(
-		"To confirm the updated floating IP selection, run: evo deploy apply %s --preview-token %s --yes (or run 'evo deploy apply %s' interactively).",
-		"Чтобы подтвердить обновлённый выбор floating IP, выполните: evo deploy apply %s --preview-token %s --yes (или запустите 'evo deploy apply %s' интерактивно).",
+		"To confirm the updated floating IP selection, run: evo deploy apply %s --confirm-preview %s --yes (or run 'evo deploy apply %s' interactively).",
+		"Чтобы подтвердить обновлённый выбор floating IP, выполните: evo deploy apply %s --confirm-preview %s --yes (или запустите 'evo deploy apply %s' интерактивно).",
 		planID, tok, planID,
 	)
 }
