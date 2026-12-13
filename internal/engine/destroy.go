@@ -951,7 +951,7 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, vmID string) bool {
 	if !isEmptyRawMsg(f.VM) && rawRefID(f.VM) != vmID {
 		return false
 	}
-	if ifaceVM := ifaceVMRefID(f.Interface); ifaceVM != "" && ifaceVM != vmID {
+	if !ifaceRefsConsistentWithVM(f.Interface, vmID) {
 		return false
 	}
 	return f.State == "in_use" || f.State == "active" || f.State == "down" || f.State == "detaching"
@@ -962,21 +962,36 @@ func isEmptyRawMsg(raw json.RawMessage) bool {
 	return s == "" || s == "null" || s == `""` || s == "{}" || s == "[]"
 }
 
-func ifaceVMRefID(raw json.RawMessage) string {
+// ifaceRefsConsistentWithVM reports whether every owner reference carried
+// inside a floating IP's interface field is consistent with vmID (no foreign
+// or conflicting vm_id / vm reference, no unparseable non-empty vm reference,
+// and no NAT gateway reference).
+func ifaceRefsConsistentWithVM(raw json.RawMessage, vmID string) bool {
 	if isEmptyRawMsg(raw) {
-		return ""
+		return true
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return true
 	}
 	var obj struct {
-		VMID string          `json:"vm_id"`
-		VM   json.RawMessage `json:"vm"`
+		VMID       string          `json:"vm_id"`
+		VM         json.RawMessage `json:"vm"`
+		NATGateway json.RawMessage `json:"nat_gateway"`
 	}
 	if json.Unmarshal(raw, &obj) != nil {
-		return ""
+		return false
 	}
-	if id := strings.TrimSpace(obj.VMID); id != "" {
-		return id
+	if !isEmptyRawMsg(obj.NATGateway) {
+		return false
 	}
-	return rawRefID(obj.VM)
+	if id := strings.TrimSpace(obj.VMID); id != "" && id != vmID {
+		return false
+	}
+	if !isEmptyRawMsg(obj.VM) && rawRefID(obj.VM) != vmID {
+		return false
+	}
+	return true
 }
 
 // An accepted DELETE can leave the address billed. A definite GET 404 on

@@ -399,7 +399,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		// Records from before v1.0.1 have no names: they are looked up
 		// once and saved with the record.
 		rec = e.withNames(ctx, *existing, nil, true)
-		rec.ComposeHash = project.Hash
+		// Preserve the last deployed identity on legacy "running" records
+		// without DeployedHash until SSH succeeds and status moves to
+		// "deploying": otherwise a pre-SSH failure (such as FIP verification)
+		// persists the new un-uploaded ComposeHash on a "running" record and
+		// causes the next Deploy without --force to report UpToDate.
+		if rec.Status != "running" || rec.DeployedHash != "" {
+			rec.ComposeHash = project.Hash
+		}
 		rec.ComposePath = composePath(opts.ComposeFile)
 		rec.ExposedPorts = project.Ports
 		rec.UpdatedAt = time.Now()
@@ -560,6 +567,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	if rec.SSHHostKeyFingerprint == "" {
 		rec.SSHHostKeyFingerprint = e.Deployer.HostKeyFingerprint()
 	}
+	rec.ComposeHash = project.Hash
 	rec.FloatingIPUnconfirmed = false
 	rec.Status = "deploying"
 	rec.UpdatedAt = time.Now()
@@ -662,7 +670,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	e.Printer.StepDone(i18n.T("Application deployed", "Приложение развёрнуто"))
 
 	// Update state to running: compose up finished with this file.
-	rec.Status, rec.DeployedHash = "running", project.Hash
+	rec.Status, rec.ComposeHash, rec.DeployedHash = "running", project.Hash, project.Hash
 	rec.UpdatedAt = time.Now()
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {
@@ -2179,7 +2187,7 @@ func (e *Engine) fipOwnedByVM(ctx context.Context, f *provision.FloatingIP, vmID
 	if f == nil || vmID == "" {
 		return false, false, nil
 	}
-	if f.OnNATGateway() {
+	if f.OnNATGateway() || !ifaceRefsConsistentWithVM(f.Interface, vmID) {
 		return false, true, nil
 	}
 	if fVMID := rawRefID(f.VM); fVMID != "" {
@@ -2206,7 +2214,7 @@ func (e *Engine) fipOwnedByVM(ctx context.Context, f *provision.FloatingIP, vmID
 			return false, true, nil
 		}
 		for _, iface := range detail.Interfaces {
-			if iface.FloatingIP != nil && iface.FloatingIP.ID == f.ID {
+			if iface.FloatingIP != nil && iface.FloatingIP.ID == f.ID && isConfirmedFIPState(iface.FloatingIP.State) {
 				return true, false, nil
 			}
 		}
@@ -2238,6 +2246,18 @@ func heldFIPUnconfirmedErr(fipID, vmID, msgEN, msgRU string, cause error) error 
 	return &heldFIPUnconfirmedError{err: clerrors.New(clerrors.CodeVMProvisionFailed, i18n.T(msgEN, msgRU), hint)}
 }
 
+// isConfirmedFIPState reports whether state is an established attached floating
+// IP state, rejecting transitional states (such as detaching, attaching,
+// creating, updating), available, deleting, error*, and empty/unknown states.
+func isConfirmedFIPState(state string) bool {
+	switch state {
+	case "in_use", "active", "down":
+		return true
+	default:
+		return false
+	}
+}
+
 // confirmFIPAddressOnVM independently confirms the destination IP address for
 // fipID on vmID by inspecting vmID's current network interfaces. When
 // requireExpected is true (read-only verification of a fixed target address),
@@ -2264,8 +2284,7 @@ func (e *Engine) confirmFIPAddressOnVM(ctx context.Context, vmID, fipID, expecte
 		if iface.FloatingIP == nil || iface.FloatingIP.IPAddress == "" {
 			continue
 		}
-		st := iface.FloatingIP.State
-		if strings.HasPrefix(st, "error") || st == "deleting" || st == "available" {
+		if !isConfirmedFIPState(iface.FloatingIP.State) {
 			continue
 		}
 		if fipID != "" && iface.FloatingIP.ID != "" && iface.FloatingIP.ID != fipID {
@@ -2345,7 +2364,7 @@ func (e *Engine) verifyHeldFIPReadOnly(ctx context.Context, fipID, vmID, expecte
 			fmt.Sprintf("floating IP %q is not confirmed attached to VM %q", f.ID, vmID),
 			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена", f.ID, vmID), nil)
 	}
-	if f.State != "in_use" && f.State != "active" && f.State != "down" {
+	if !isConfirmedFIPState(f.State) {
 		return heldFIPUnconfirmedErr(f.ID, vmID,
 			fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", f.ID, f.State, vmID),
 			fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", f.ID, f.State, vmID), nil)
@@ -2376,15 +2395,14 @@ func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) (strin
 	if detail != nil && (detail.ID == "" || detail.ID == vmID) {
 		for _, iface := range detail.Interfaces {
 			if iface.FloatingIP != nil && iface.FloatingIP.IPAddress == ip {
+				if !isConfirmedFIPState(iface.FloatingIP.State) {
+					continue
+				}
 				if iface.FloatingIP.ID != "" {
 					if err := e.verifyHeldFIPReadOnly(ctx, iface.FloatingIP.ID, vmID, ip); err != nil {
 						return "", err
 					}
 					return iface.FloatingIP.ID, nil
-				}
-				st := iface.FloatingIP.State
-				if strings.HasPrefix(st, "error") || st == "deleting" || st == "available" {
-					continue
 				}
 				return "", nil
 			}

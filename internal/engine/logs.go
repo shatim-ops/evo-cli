@@ -46,6 +46,11 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 		return err
 	}
 
+	// Validate the local SSH key before any auth token exchange or cloud reads.
+	if err := e.EnsureSSHKey(); err != nil {
+		return err
+	}
+
 	// Auth.
 	tok, err := e.Auth.Token(ctx)
 	if err != nil {
@@ -59,10 +64,6 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 	// its way up is tried, and a failure names its state (inTransit).
 	transit, err := e.vmStopped(ctx, active, clerrors.CodeSSHTimeout)
 	if err != nil {
-		return err
-	}
-
-	if err := e.EnsureSSHKey(); err != nil {
 		return err
 	}
 
