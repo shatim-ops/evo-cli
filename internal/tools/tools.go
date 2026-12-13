@@ -67,8 +67,8 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'); " +
-				"access_file for the owner, state_dir (key, state).",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
+				"Returns access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
@@ -82,8 +82,8 @@ func (s *Registry) registerTools() {
 					"description": "Ports"},
 				"cidr":         cidrProp("Default 0.0.0.0/0 (internet)"),
 				"disk_size":    atLeast(0, intProp("GB")),
-				"subnet_id":    strProp("UUID/name"),
-				"no_public_ip": boolProp("Private"),
+				"subnet_id":    strProp("UUID or name"),
+				"no_public_ip": boolProp("Private VM"),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
