@@ -346,15 +346,32 @@ func (c *Client) GetObject(ctx context.Context, bucket, key string, limit int64)
 	if limit > 0 {
 		// The size from the answer's headers, before any body is read.
 		st, serr := obj.Stat()
-		var ce *clierrors.CLIError
 		if serr != nil {
-			if e := notFound(c.sanitizeErr(serr), bucket, key); errors.As(e, &ce) {
-				return nil, e
+			var mr minio.ErrorResponse
+			if errors.As(serr, &mr) && mr.StatusCode == http.StatusNotFound {
+				// HEAD 404 has no body and cannot distinguish a gateway/route
+				// 404 from genuine S3 NoSuchBucket/NoSuchKey XML; fall through
+				// to a bounded GET so S3RouteNotFoundAsBadGateway classifies
+				// the response body before minio synthesizes NOT_FOUND.
+				obj.Close()
+				obj2, gerr := c.mc.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+				if gerr != nil {
+					return nil, notFound(fmt.Errorf(i18n.T("get object: %w", "чтение объекта: %w"), c.sanitizeErr(gerr)), bucket, key)
+				}
+				defer obj2.Close()
+				r = io.LimitReader(obj2, limit+1)
+			} else {
+				var ce *clierrors.CLIError
+				if e := notFound(c.sanitizeErr(serr), bucket, key); errors.As(e, &ce) {
+					return nil, e
+				}
+				r = io.LimitReader(obj, limit+1)
 			}
 		} else if st.Size > limit {
 			return nil, &TooLargeError{Size: st.Size, Limit: limit}
+		} else {
+			r = io.LimitReader(obj, limit+1)
 		}
-		r = io.LimitReader(obj, limit+1)
 	}
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -398,7 +415,7 @@ func notFound(err error, bucket, key string) error {
 	case resp.Code == "NoSuchBucket":
 		return clierrors.Wrap(clierrors.CodeNotFound, i18n.Tf("bucket %q not found", "бакет %q не найден", bucket),
 			i18n.T("s3_buckets lists the buckets of these keys.", "Бакеты этих ключей — в выводе s3_buckets."), err)
-	case resp.Code == "NoSuchKey" || (resp.StatusCode == http.StatusNotFound && resp.Code != "BadGateway" && !clierrors.IsOmittedBody(resp.Message)):
+	case resp.Code == "NoSuchKey":
 		return clierrors.Wrap(clierrors.CodeNotFound, i18n.Tf("object %s/%s not found", "объект %s/%s не найден", bucket, key),
 			i18n.T("s3_ls lists the objects of the bucket.", "Объекты бакета — в выводе s3_ls."), err)
 	}
@@ -671,7 +688,7 @@ func sanitizeErrWithSecret(err error, secretKey string) error {
 			cloud := clierrors.CloudWithExtra("s3", resp.StatusCode, msg, secretKey)
 			if httpretry.RouteNotFound(cloud) {
 				cloud = clierrors.Wrap(clierrors.CodeAPIError, cloud.Error(), clierrors.RouteNotFoundHint(), cloud)
-			} else if resp.StatusCode == http.StatusNotFound && resp.Code != "NoSuchBucket" && resp.Code != "NoSuchKey" && clierrors.IsOmittedBody(resp.Message) {
+			} else if resp.StatusCode == http.StatusNotFound && resp.Code != "NoSuchBucket" && resp.Code != "NoSuchKey" {
 				cloud = clierrors.Wrap(clierrors.CodeAPIError, cloud.Error(), "", cloud)
 			}
 			return &s3StatusError{

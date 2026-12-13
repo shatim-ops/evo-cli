@@ -345,7 +345,7 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 		return Token{}, false, err
 	}
 	// A token changes nothing in the cloud: not a write of the call.
-	req, err := http.NewRequestWithContext(httpretry.NotAChange(ctx), http.MethodPost, IAMEndpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(httpretry.NotAChange(httpretry.WithActiveSecrets(ctx, p.creds.Secret)), http.MethodPost, IAMEndpoint, bytes.NewReader(payload))
 	if err != nil {
 		return Token{}, false, clerrors.Wrap(
 			clerrors.CodeAPIUnreachable,

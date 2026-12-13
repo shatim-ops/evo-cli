@@ -331,6 +331,10 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 	checkSecret := func(sec string, allowPrefix bool) bool {
 		lowSec := strings.ToLower(sec)
 		secIsUUID := headerUUIDRe.MatchString(lowSec)
+		prefixAnchor := secretPrefixAnchorLen(len(lowSec))
+		if !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
+			prefixAnchor = minHeaderSecretPrefix
+		}
 		for _, v := range views {
 			lowView := strings.ToLower(v.decoded)
 			if lowView == "" {
@@ -342,7 +346,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			if allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
 				return true
 			}
-			if allowPrefix && !isUUID && !secIsUUID && len(lowSec) >= minHeaderSecretPrefix && strings.Contains(lowView, lowSec[:minHeaderSecretPrefix]) {
+			if allowPrefix && !isUUID && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
 				return true
 			}
 		}
@@ -373,6 +377,7 @@ func sanitizeCloudBody(body string, extraSecrets []string) string {
 	if len(shortSecrets) > 0 && containsAnyShortSecret(body, shortSecrets) {
 		return bodyRedacted()
 	}
+	baseSecrets.anchorGroups = buildPrefixAnchorGroups(baseSecrets.withPrefix)
 
 	// Structured JSON path: stream-decode with duplicate-key detection and
 	// token/depth budgets so JSON escapes are normalized and ambiguous objects
@@ -668,6 +673,9 @@ func sanitizeText(s string, secrets secretSet, decodedJSON bool) string {
 	// JWTs across all decoded views before pattern-based masking, so secrets
 	// containing special characters (e.g. quotes or slashes) are redacted in full.
 	s = maskSecretSpans(s, secrets)
+	if IsOmittedBody(s) {
+		return s
+	}
 	s = maskAuthAndTokens(s, decodedJSON)
 	s = maskSecretPairs(s, decodedJSON)
 	return s
@@ -1350,12 +1358,82 @@ func addExtractedSecret(seen map[string]struct{}, cand string, overflow *bool) {
 	}
 }
 
+// prefixAnchorGroup groups active secrets that share the same leading prefix
+// anchor so each unique anchor is scanned once per decoded view and extended
+// to the longest matching secret in O(log len(secrets)) time.
+type prefixAnchorGroup struct {
+	anchor  string
+	secrets []string // sorted lexicographically
+}
+
 // secretSet groups secrets into active secrets eligible for truncated-prefix
 // masking and exact-only secrets (short 6..7 byte secrets, extracted response
 // tokens, or composite keyId:secret values whose leading keyId is not secret).
 type secretSet struct {
-	withPrefix []string
-	exactOnly  []string
+	withPrefix   []string
+	anchorGroups []prefixAnchorGroup
+	exactOnly    []string
+}
+
+func buildPrefixAnchorGroups(withPrefix []string) []prefixAnchorGroup {
+	if len(withPrefix) == 0 {
+		return nil
+	}
+	idxByAnchor := make(map[string]int, min(len(withPrefix), 64))
+	groups := make([]prefixAnchorGroup, 0, min(len(withPrefix), 64))
+	for _, sec := range withPrefix {
+		anchorLen := secretPrefixAnchorLen(len(sec))
+		if anchorLen <= 0 {
+			continue
+		}
+		anchor := sec[:anchorLen]
+		if idx, ok := idxByAnchor[anchor]; ok {
+			groups[idx].secrets = append(groups[idx].secrets, sec)
+		} else {
+			idxByAnchor[anchor] = len(groups)
+			groups = append(groups, prefixAnchorGroup{
+				anchor:  anchor,
+				secrets: []string{sec},
+			})
+		}
+	}
+	for i := range groups {
+		if len(groups[i].secrets) > 1 {
+			sort.Strings(groups[i].secrets)
+		}
+	}
+	return groups
+}
+
+// longestGroupPrefixMatch returns the longest common prefix length (>= anchorLen)
+// between tail and any secret in sortedSecrets (which all share tail[:anchorLen]).
+func longestGroupPrefixMatch(sortedSecrets []string, tail string, anchorLen int) int {
+	lo, hi := 0, len(sortedSecrets)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if sortedSecrets[mid] < tail {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	best := anchorLen
+	check := func(sec string) {
+		matched := anchorLen
+		for matched < len(tail) && matched < len(sec) && tail[matched] == sec[matched] {
+			matched++
+		}
+		if matched > best {
+			best = matched
+		}
+	}
+	if lo < len(sortedSecrets) {
+		check(sortedSecrets[lo])
+	}
+	if lo > 0 {
+		check(sortedSecrets[lo-1])
+	}
+	return best
 }
 
 // secretPrefixAnchorLen returns the minimum leading prefix length of an active
@@ -1451,8 +1529,9 @@ func mergeSecretSet(base secretSet, ephemeral []string) secretSet {
 		return base
 	}
 	return secretSet{
-		withPrefix: base.withPrefix,
-		exactOnly:  mergeSecrets(base.exactOnly, ephemeral),
+		withPrefix:   base.withPrefix,
+		anchorGroups: base.anchorGroups,
+		exactOnly:    mergeSecrets(base.exactOnly, ephemeral),
 	}
 }
 
@@ -1516,102 +1595,97 @@ func (v textView) span(i int) (int, int) {
 	return v.start[i], v.end[i]
 }
 
+const (
+	maxDirectSpans   = 256
+	maxMaskScanSteps = 262144
+)
+
 type byteSpan struct {
 	start int
 	end   int
 }
 
-func maskSecretSpans(s string, secrets secretSet) string {
-	views := buildTextViews(s)
-	var spans []byteSpan
+// spanCoverage records matched [start, end) ranges in s while bounding memory
+// to O(len(s)) regardless of how many secrets or views produce duplicate hits.
+type spanCoverage struct {
+	textLen int
+	spans   []byteSpan
+	maxEnd  []int32
+	hasHit  bool
+}
 
-	addExactSpans := func(v textView, sec string, off int) {
-		if len(sec) == 0 || len(sec) > len(v.decoded) {
-			return
+func (c *spanCoverage) add(start, end int) bool {
+	if end <= start || start < 0 || end > c.textLen {
+		return true
+	}
+	c.hasHit = true
+	if c.maxEnd != nil {
+		if int32(end) > c.maxEnd[start] {
+			c.maxEnd[start] = int32(end)
 		}
-		for off <= len(v.decoded)-len(sec) {
-			idx := strings.Index(v.decoded[off:], sec)
-			if idx < 0 {
-				break
-			}
-			a := off + idx
-			b := a + len(sec)
-			os, oe := v.origRange(a, b)
-			if oe > os {
-				spans = append(spans, byteSpan{start: os, end: oe})
-			}
-			off = b
+		return true
+	}
+	if len(c.spans) < maxDirectSpans {
+		c.spans = append(c.spans, byteSpan{start: start, end: end})
+		return true
+	}
+	if c.textLen > maxSanitizeBodyBytes {
+		return false
+	}
+	c.maxEnd = make([]int32, c.textLen)
+	for _, sp := range c.spans {
+		if int32(sp.end) > c.maxEnd[sp.start] {
+			c.maxEnd[sp.start] = int32(sp.end)
 		}
 	}
-
-	for _, v := range views {
-		for _, sec := range secrets.withPrefix {
-			anchorLen := secretPrefixAnchorLen(len(sec))
-			if anchorLen <= 0 || anchorLen > len(v.decoded) {
-				continue
-			}
-			anchor := sec[:anchorLen]
-			first := strings.Index(v.decoded, anchor)
-			if first < 0 {
-				continue
-			}
-			// Always check exact matches from the first anchor offset so full
-			// secrets with self-overlapping prefixes are never missed.
-			addExactSpans(v, sec, first)
-			// Match any truncated leading prefix of length [anchorLen, len(sec)]
-			// by extending rightward from the anchor in O(1) extra memory.
-			off := first
-			for off <= len(v.decoded)-anchorLen {
-				idx := strings.Index(v.decoded[off:], anchor)
-				if idx < 0 {
-					break
-				}
-				a := off + idx
-				matched := anchorLen
-				for a+matched < len(v.decoded) && matched < len(sec) && v.decoded[a+matched] == sec[matched] {
-					matched++
-				}
-				b := a + matched
-				for b > a && b < len(v.decoded) && !utf8.RuneStart(v.decoded[b]) {
-					b--
-				}
-				if b-a >= anchorLen {
-					os, oe := v.origRange(a, b)
-					if oe > os {
-						spans = append(spans, byteSpan{start: os, end: oe})
-					}
-					off = b
-				} else {
-					off = a + 1
-				}
-			}
-		}
-		for _, sec := range secrets.exactOnly {
-			addExactSpans(v, sec, 0)
-		}
-		// Detect JWT-like tokens in every decoded view as well (e.g. %2E or \u0065
-		// encoded JWTs reflected by services that never called IAM).
-		for _, loc := range jwtLikeRe.FindAllStringIndex(v.decoded, -1) {
-			os, oe := v.origRange(loc[0], loc[1])
-			if oe > os {
-				spans = append(spans, byteSpan{start: os, end: oe})
-			}
-		}
+	c.spans = nil
+	if int32(end) > c.maxEnd[start] {
+		c.maxEnd[start] = int32(end)
 	}
+	return true
+}
 
-	if len(spans) == 0 {
+func (c *spanCoverage) apply(s string) string {
+	if !c.hasHit {
 		return s
 	}
-
-	sort.Slice(spans, func(i, j int) bool {
-		if spans[i].start != spans[j].start {
-			return spans[i].start < spans[j].start
+	if c.maxEnd != nil {
+		buf := make([]byte, 0, len(s))
+		plainStart := 0
+		i := 0
+		for i < len(s) {
+			end := int(c.maxEnd[i])
+			if end <= i {
+				i++
+				continue
+			}
+			if i > plainStart {
+				buf = append(buf, s[plainStart:i]...)
+			}
+			for j := i + 1; j < end; j++ {
+				if int(c.maxEnd[j]) > end {
+					end = int(c.maxEnd[j])
+				}
+			}
+			buf = append(buf, redactedPlaceholder...)
+			i = end
+			plainStart = end
 		}
-		return spans[i].end > spans[j].end
+		if plainStart < len(s) {
+			buf = append(buf, s[plainStart:]...)
+		}
+		return string(buf)
+	}
+
+	sort.Slice(c.spans, func(i, j int) bool {
+		if c.spans[i].start != c.spans[j].start {
+			return c.spans[i].start < c.spans[j].start
+		}
+		return c.spans[i].end > c.spans[j].end
 	})
 
-	merged := make([]byteSpan, 0, len(spans))
-	for _, sp := range spans {
+	merged := c.spans[:0]
+	for _, sp := range c.spans {
 		if len(merged) == 0 {
 			merged = append(merged, sp)
 			continue
@@ -1639,6 +1713,106 @@ func maskSecretSpans(s string, secrets secretSet) string {
 		buf = append(buf, s[pos:]...)
 	}
 	return string(buf)
+}
+
+func maskSecretSpans(s string, secrets secretSet) string {
+	views := buildTextViews(s)
+	anchorGroups := secrets.anchorGroups
+	if len(anchorGroups) == 0 && len(secrets.withPrefix) > 0 {
+		anchorGroups = buildPrefixAnchorGroups(secrets.withPrefix)
+	}
+	cov := spanCoverage{textLen: len(s)}
+	steps := 0
+
+	addExactSpans := func(v textView, sec string, off int) bool {
+		if len(sec) == 0 || len(sec) > len(v.decoded) {
+			return true
+		}
+		for off <= len(v.decoded)-len(sec) {
+			idx := strings.Index(v.decoded[off:], sec)
+			if idx < 0 {
+				break
+			}
+			steps++
+			if steps > maxMaskScanSteps {
+				return false
+			}
+			a := off + idx
+			b := a + len(sec)
+			os, oe := v.origRange(a, b)
+			if !cov.add(os, oe) {
+				return false
+			}
+			off = b
+		}
+		return true
+	}
+
+	for _, v := range views {
+		for _, g := range anchorGroups {
+			anchor := g.anchor
+			anchorLen := len(anchor)
+			if anchorLen <= 0 || anchorLen > len(v.decoded) {
+				continue
+			}
+			off := strings.Index(v.decoded, anchor)
+			for off >= 0 && off <= len(v.decoded)-anchorLen {
+				steps++
+				if steps > maxMaskScanSteps {
+					return bodyRedacted()
+				}
+				a := off
+				matched := longestGroupPrefixMatch(g.secrets, v.decoded[a:], anchorLen)
+				b := a + matched
+				for b > a && b < len(v.decoded) && !utf8.RuneStart(v.decoded[b]) {
+					b--
+				}
+				if b-a >= anchorLen {
+					os, oe := v.origRange(a, b)
+					if !cov.add(os, oe) {
+						return bodyRedacted()
+					}
+				}
+				// Advance past the match, or to the earliest self-overlapping
+				// anchor starting inside (a, b) so full secrets with repeating
+				// prefixes are never missed.
+				nextSearchStart := b
+				if b-a < anchorLen {
+					nextSearchStart = a + 1
+				} else if a+1 < b {
+					overlapLimit := min(b+anchorLen-1, len(v.decoded))
+					if overlapLimit-a-1 >= anchorLen {
+						if idx := strings.Index(v.decoded[a+1:overlapLimit], anchor); idx >= 0 {
+							nextSearchStart = a + 1 + idx
+						}
+					}
+				}
+				if nextSearchStart > len(v.decoded)-anchorLen {
+					break
+				}
+				idx := strings.Index(v.decoded[nextSearchStart:], anchor)
+				if idx < 0 {
+					break
+				}
+				off = nextSearchStart + idx
+			}
+		}
+		for _, sec := range secrets.exactOnly {
+			if !addExactSpans(v, sec, 0) {
+				return bodyRedacted()
+			}
+		}
+		// Detect JWT-like tokens in every decoded view as well (e.g. %2E or \u0065
+		// encoded JWTs reflected by services that never called IAM).
+		for _, loc := range jwtLikeRe.FindAllStringIndex(v.decoded, -1) {
+			os, oe := v.origRange(loc[0], loc[1])
+			if !cov.add(os, oe) {
+				return bodyRedacted()
+			}
+		}
+	}
+
+	return cov.apply(s)
 }
 
 func buildTextViews(s string) []textView {

@@ -74,7 +74,7 @@ func tokenGETRawWithAuth(ctx context.Context, tp auth.TokenProvider, rawurl stri
 	if sp, ok := tp.(interface{ ActiveSecrets() []string }); ok {
 		authVals = append(authVals, sp.ActiveSecrets()...)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
+	req, err := http.NewRequestWithContext(httpretry.WithActiveSecrets(ctx, authVals...), http.MethodGet, rawurl, nil)
 	if err != nil {
 		return nil, 0, authVals, err
 	}

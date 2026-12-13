@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -88,6 +89,57 @@ var answeredID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 
 type traceKey struct{}
 
+type activeSecretsKey struct{}
+
+// WithActiveSecrets attaches request-scoped active credentials to ctx so
+// response X-Request-Id filtering can check them even after global secret FIFO
+// eviction. Attached values are read-only on ctx and are never persisted into
+// FailedRequest or public error metadata.
+func WithActiveSecrets(ctx context.Context, secrets ...string) context.Context {
+	if ctx == nil || len(secrets) == 0 {
+		return ctx
+	}
+	existing := ActiveSecretsFromContext(ctx)
+	seen := make(map[string]struct{}, len(existing)+len(secrets))
+	merged := make([]string, 0, len(existing)+len(secrets))
+	for _, s := range existing {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			merged = append(merged, s)
+		}
+	}
+	added := false
+	for _, s := range secrets {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			merged = append(merged, s)
+			added = true
+		}
+	}
+	if !added {
+		return ctx
+	}
+	return context.WithValue(ctx, activeSecretsKey{}, merged)
+}
+
+// ActiveSecretsFromContext returns request-scoped active credentials attached
+// via WithActiveSecrets (or nil when none were attached).
+func ActiveSecretsFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(activeSecretsKey{}).([]string)
+	return v
+}
+
 type trace struct {
 	mu     sync.Mutex
 	failed []Failed
@@ -151,7 +203,7 @@ func traced(req *http.Request, resp *http.Response, err error) {
 		f.Status = resp.StatusCode
 		if id := resp.Header.Get(RequestIDHeader); answeredID.MatchString(id) &&
 			!inRequest(req, id) && (resp.Request == nil || !inRequest(resp.Request, id)) &&
-			!clerrors.EchoesActiveSecret(id) {
+			!clerrors.EchoesActiveSecret(id, requestActiveSecrets(req, resp.Request)...) {
 			f.Answered = id
 		}
 	default:
@@ -277,6 +329,230 @@ func inJSON(b []byte, has func(string) bool) bool {
 			if has(v.String()) {
 				return true
 			}
+		}
+	}
+}
+
+var requestSecretFieldSet = map[string]bool{
+	"secret":                               true,
+	"client_secret":                        true,
+	"clientsecret":                         true,
+	"password":                             true,
+	"passwd":                               true,
+	"pass":                                 true,
+	"token":                                true,
+	"access_token":                         true,
+	"accesstoken":                          true,
+	"refresh_token":                        true,
+	"refreshtoken":                         true,
+	"id_token":                             true,
+	"idtoken":                              true,
+	"bearer_token":                         true,
+	"bearertoken":                          true,
+	"api_key":                              true,
+	"apikey":                               true,
+	"api_secret":                           true,
+	"apisecret":                            true,
+	"secret_key":                           true,
+	"secretkey":                            true,
+	"private_key":                          true,
+	"privatekey":                           true,
+	"x-api-key":                            true,
+	"x_api_key":                            true,
+	"cloudru_secret":                       true,
+	"cloudru_key_secret":                   true,
+	"cloudru_api_key":                      true,
+	"cloudru_access_token":                 true,
+	"cloudru_s3_secret_key":                true,
+	"evolution_service_account_key_secret": true,
+	"mcp_bearer_token":                     true,
+}
+
+// requestActiveSecrets gathers request-scoped credentials from ctx, credential
+// headers (Authorization, X-Api-Key, etc.), secret query parameters, and
+// replayable JSON/form secret fields for both the initial request and any
+// renewed request on resp. Values are used only transiently to filter response
+// X-Request-Id and are never persisted.
+func requestActiveSecrets(req, respReq *http.Request) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, dup := seen[s]; dup {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	collectFrom := func(r *http.Request) {
+		if r == nil {
+			return
+		}
+		for _, s := range ActiveSecretsFromContext(r.Context()) {
+			add(s)
+		}
+		for name, vs := range r.Header {
+			canon := http.CanonicalHeaderKey(name)
+			if canon == RequestIDHeader {
+				continue
+			}
+			low := strings.ToLower(canon)
+			switch {
+			case canon == "Authorization" || canon == "Proxy-Authorization":
+				for _, v := range vs {
+					extractAuthorizationSecrets(v, add)
+				}
+			case isCredentialHeaderName(low):
+				for _, v := range vs {
+					extractCredentialHeaderValue(v, add)
+				}
+			}
+		}
+		if r.URL != nil && r.URL.RawQuery != "" {
+			if q, err := url.ParseQuery(r.URL.RawQuery); err == nil {
+				for k, vs := range q {
+					if requestSecretFieldSet[strings.ToLower(k)] {
+						for _, v := range vs {
+							add(v)
+						}
+					}
+				}
+			}
+		}
+		extractBodySecrets(r, add)
+	}
+	collectFrom(req)
+	if respReq != nil && respReq != req {
+		collectFrom(respReq)
+	}
+	return out
+}
+
+func isCredentialHeaderName(low string) bool {
+	if strings.HasPrefix(low, "content-") || strings.HasPrefix(low, "accept") || low == "user-agent" || low == "host" {
+		return false
+	}
+	for _, needle := range []string{"api-key", "apikey", "token", "secret", "password", "passwd", "credential"} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAuthorizationSecrets(v string, add func(string)) {
+	trim := strings.TrimSpace(v)
+	if trim == "" {
+		return
+	}
+	scheme, rest, hasSpace := strings.Cut(trim, " ")
+	if !hasSpace {
+		add(trim)
+		return
+	}
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return
+	}
+	switch strings.ToLower(scheme) {
+	case "aws4-hmac-sha256":
+		for _, part := range strings.Split(rest, ",") {
+			k, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "Signature") {
+				add(val)
+			}
+		}
+	case "basic":
+		add(rest)
+		if dec, err := base64.StdEncoding.DecodeString(rest); err == nil {
+			if _, pass, ok := strings.Cut(string(dec), ":"); ok && pass != "" {
+				add(pass)
+			}
+		}
+	default:
+		add(rest)
+	}
+}
+
+func extractCredentialHeaderValue(v string, add func(string)) {
+	trim := strings.TrimSpace(v)
+	if trim == "" {
+		return
+	}
+	// Cloud.ru composite keyId:secret format — avoid treating the public keyId
+	// portion as a prefix secret while protecting the secret portion.
+	if _, sec, ok := strings.Cut(trim, ":"); ok && sec != "" {
+		add(sec)
+		return
+	}
+	add(trim)
+}
+
+func extractBodySecrets(req *http.Request, add func(string)) {
+	if req.GetBody == nil || req.ContentLength > maxEchoBody {
+		return
+	}
+	rc, err := req.GetBody()
+	if err != nil {
+		return
+	}
+	defer rc.Close()
+	b, _, err := peek(rc, maxEchoBody+1)
+	if err != nil || len(b) == 0 || len(b) > maxEchoBody {
+		return
+	}
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed) {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var root any
+		if dec.Decode(&root) == nil {
+			extractJSONSecretValues(root, 0, add)
+		}
+		return
+	}
+	if q, err := url.ParseQuery(string(b)); err == nil {
+		for k, vs := range q {
+			if requestSecretFieldSet[strings.ToLower(k)] {
+				for _, v := range vs {
+					add(v)
+				}
+			}
+		}
+	}
+}
+
+func extractJSONSecretValues(node any, depth int, add func(string)) {
+	if depth > 16 {
+		return
+	}
+	switch x := node.(type) {
+	case map[string]any:
+		for k, val := range x {
+			low := strings.ToLower(k)
+			isAuth := low == "authorization" || low == "proxy-authorization"
+			isSecret := requestSecretFieldSet[low]
+			switch tv := val.(type) {
+			case string:
+				if isAuth {
+					extractAuthorizationSecrets(tv, add)
+				} else if isSecret {
+					add(tv)
+				}
+			case json.Number:
+				if isSecret {
+					add(tv.String())
+				}
+			default:
+				extractJSONSecretValues(val, depth+1, add)
+			}
+		}
+	case []any:
+		for _, item := range x {
+			extractJSONSecretValues(item, depth+1, add)
 		}
 	}
 }

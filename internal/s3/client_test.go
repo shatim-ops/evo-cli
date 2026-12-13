@@ -733,3 +733,134 @@ func TestMakeBucket_PreservesSafeResponseRequestIDAndDropsSecrets(t *testing.T) 
 		}
 	})
 }
+
+func TestS3Client_NonXML404BoundariesAndGatewayJSON(t *testing.T) {
+	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })
+
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+	i18n.SetLang(i18n.EN)
+
+	const s3Secret = "qa-s3-404-boundary-secret-9988"
+
+	nonXMLCases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{name: "plain_1024", contentType: "text/plain", body: strings.Repeat("a", 1024)},
+		{name: "plain_1025", contentType: "text/plain", body: strings.Repeat("b", 1025)},
+		{name: "plain_65535", contentType: "text/plain", body: strings.Repeat("c", maxS3ErrorBody-1)},
+		{name: "plain_65536_exact", contentType: "text/plain", body: strings.Repeat("d", maxS3ErrorBody)},
+		{name: "plain_65537", contentType: "text/plain", body: strings.Repeat("e", maxS3ErrorBody+1)},
+		{name: "gateway_json_message", contentType: "application/json", body: `{"message":"not found"}`},
+		{name: "gateway_json_error", contentType: "application/json", body: `{"error":"route not found"}`},
+		{name: "gateway_html", contentType: "text/html", body: `<html><body>404 Not Found</body></html>`},
+	}
+
+	checkAPIError404 := func(t *testing.T, op string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected error, got nil", op)
+		}
+		if reason := clierrors.Reason(err); reason != clierrors.CodeAPIError {
+			t.Errorf("%s: reason = %q, want %q (err=%v)", op, reason, clierrors.CodeAPIError, err)
+		}
+		var ce *clierrors.CloudError
+		if !errors.As(err, &ce) || ce.Status != http.StatusNotFound {
+			t.Errorf("%s: expected CloudError status 404, got %+v (err=%v)", op, ce, err)
+		}
+		var mr minio.ErrorResponse
+		if !errors.As(err, &mr) || mr.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: expected minio.ErrorResponse status 404, got %+v", op, mr)
+		}
+		if strings.Contains(err.Error(), "s3 API 502") {
+			t.Errorf("%s: replaced HTTP 404 with 502: %q", op, err.Error())
+		}
+	}
+
+	for _, tc := range nonXMLCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			c, err := New(Config{Endpoint: srv.URL, AccessKey: "tenant:key", SecretKey: s3Secret})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = c.ListBuckets(context.Background())
+			checkAPIError404(t, "ListBuckets", err)
+
+			_, err = c.ListObjects(context.Background(), "audit-test-bucket", "", 10)
+			checkAPIError404(t, "ListObjects", err)
+
+			_, err = c.GetObject(context.Background(), "audit-test-bucket", "audit-key", 4096)
+			checkAPIError404(t, "GetObject(limit=4096)", err)
+
+			_, err = c.GetObject(context.Background(), "audit-test-bucket", "audit-key", 0)
+			checkAPIError404(t, "GetObject(limit=0)", err)
+		})
+	}
+
+	// Genuine S3 XML NoSuchBucket / NoSuchKey responses must still classify as NOT_FOUND.
+	t.Run("real_s3_xml_NoSuchBucket_and_NoSuchKey", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code string
+			call func(c *Client) error
+		}{
+			{
+				name: "ListObjects_NoSuchBucket",
+				code: "NoSuchBucket",
+				call: func(c *Client) error {
+					_, err := c.ListObjects(context.Background(), "missing-bucket", "", 10)
+					return err
+				},
+			},
+			{
+				name: "GetObject_NoSuchBucket",
+				code: "NoSuchBucket",
+				call: func(c *Client) error {
+					_, err := c.GetObject(context.Background(), "missing-bucket", "k", 4096)
+					return err
+				},
+			},
+			{
+				name: "GetObject_NoSuchKey",
+				code: "NoSuchKey",
+				call: func(c *Client) error {
+					_, err := c.GetObject(context.Background(), "existing-bucket", "missing-key", 4096)
+					return err
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>The specified resource does not exist.</Message></Error>`, tc.code)
+				}))
+				defer srv.Close()
+
+				c, err := New(Config{Endpoint: srv.URL, AccessKey: "tenant:key", SecretKey: s3Secret})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = tc.call(c)
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if reason := clierrors.Reason(err); reason != clierrors.CodeNotFound {
+					t.Errorf("reason = %q, want %q (err=%v)", reason, clierrors.CodeNotFound, err)
+				}
+			})
+		}
+	})
+}

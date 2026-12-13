@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -700,6 +702,98 @@ func TestSanitizeCloudBody_SizeAndCPUBudgets(t *testing.T) {
 				t.Errorf("adversarial body leaked secret/marker")
 			}
 		})
+	}
+
+	// R3-03: 1024 registered secrets sharing the same prefix ("budget-reg-secret-")
+	// against a 64 KiB body with 256 hits of that shared prefix must mask all hits
+	// without O(secrets * hits) allocation growth (~27.76 MB/op regression).
+	t.Run("shared_prefix_1024_secrets_256_hits_memory_budget", func(t *testing.T) {
+		const hit = "budget-reg-secret-shared"
+		chunk := hit + " " + strings.Repeat("p", 256-len(hit)-1)
+		body := strings.Repeat(chunk, 256)
+		if len(body) != maxSanitizeBodyBytes {
+			t.Fatalf("test body len = %d, want %d", len(body), maxSanitizeBodyBytes)
+		}
+
+		// Warmup + correctness check.
+		got := SanitizeCloudBody(body)
+		if strings.Contains(got, "budget-reg-s") {
+			t.Fatalf("shared prefix leaked after sanitization")
+		}
+		if cnt := strings.Count(got, redactedPlaceholder); cnt != 256 {
+			t.Fatalf("redacted count = %d, want 256", cnt)
+		}
+
+		// Measure allocations per op across 5 iterations.
+		const iters = 5
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		start := time.Now()
+		for i := 0; i < iters; i++ {
+			_ = SanitizeCloudBody(body)
+		}
+		elapsed := time.Since(start)
+		runtime.ReadMemStats(&after)
+
+		bytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iters
+		// Without anchor deduplication this allocated ~27.76 MB/op; with
+		// deduplicated anchor groups and bounded span coverage it stays <= ~1-2 MB/op
+		// (allow generous headroom of 4 MiB for -race/GC variance while catching O(N*M)).
+		const maxBytesPerOp = 4 << 20
+		t.Logf("shared prefix 1024x256: %d B/op, %v/op", bytesPerOp, elapsed/iters)
+		if bytesPerOp > maxBytesPerOp {
+			t.Errorf("excessive allocations for 1024 shared-prefix secrets x 256 hits: %d B/op > %d B/op", bytesPerOp, maxBytesPerOp)
+		}
+	})
+
+	// Self-overlapping prefix anchor (e.g. "AAAAAAAAAAAAAB" inside "AAAAAAAAAAAAAAB")
+	// must still mask the full secret without leaving trailing secret bytes.
+	t.Run("self_overlapping_prefix_secret_masked_in_full", func(t *testing.T) {
+		isolateProcessSecrets(t)
+		const sec = "AAAAAAAAAAAAAB"
+		RegisterProcessSecret(sec)
+		got := SanitizeCloudBody("err: AAAAAAAAAAAAAAB tail")
+		if strings.Contains(got, "AAAA") || strings.Contains(got, "AB") {
+			t.Fatalf("self-overlapping secret leaked: %q", got)
+		}
+		if got != "err: [REDACTED] tail" {
+			t.Errorf("got %q, want %q", got, "err: [REDACTED] tail")
+		}
+	})
+}
+
+func BenchmarkSanitizeCloudBody_SharedPrefix(b *testing.B) {
+	processSecretsMu.Lock()
+	origProc, origProcSet := processSecrets, processSecretsSet
+	origPin, origPinSet := pinnedSecrets, pinnedSecretsSet
+	origShort, origShortSet := shortProcessSecrets, shortProcessSecretsSet
+	origPinShort, origPinShortSet := pinnedShortSecrets, pinnedShortSecretsSet
+	processSecrets, processSecretsSet = nil, map[string]struct{}{}
+	pinnedSecrets, pinnedSecretsSet = nil, map[string]struct{}{}
+	shortProcessSecrets, shortProcessSecretsSet = nil, map[string]struct{}{}
+	pinnedShortSecrets, pinnedShortSecretsSet = nil, map[string]struct{}{}
+	processSecretsMu.Unlock()
+	b.Cleanup(func() {
+		processSecretsMu.Lock()
+		processSecrets, processSecretsSet = origProc, origProcSet
+		pinnedSecrets, pinnedSecretsSet = origPin, origPinSet
+		shortProcessSecrets, shortProcessSecretsSet = origShort, origShortSet
+		pinnedShortSecrets, pinnedShortSecretsSet = origPinShort, origPinShortSet
+		processSecretsMu.Unlock()
+	})
+
+	for i := 0; i < maxRegisteredSecrets; i++ {
+		RegisterProcessSecret(fmt.Sprintf("budget-reg-secret-%05d-xyz", i))
+	}
+	const hit = "budget-reg-secret-shared"
+	chunk := hit + " " + strings.Repeat("p", 256-len(hit)-1)
+	body := strings.Repeat(chunk, 256)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = SanitizeCloudBody(body)
 	}
 }
 

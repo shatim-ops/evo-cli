@@ -68,10 +68,19 @@ func TestS3RouteNotFoundAsBadGateway(t *testing.T) {
 		want                      int
 	}{
 		{"S3 NoSuchBucket XML", http.MethodGet, "application/xml", `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>not found</Message></Error>`, 404},
+		{"S3 NoSuchKey XML", http.MethodGet, "application/xml", `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>key missing</Message></Error>`, 404},
 		{"S3 HEAD", http.MethodHead, "", "", 404},
 		{"empty", http.MethodGet, "", "", 502},
 		{"html", http.MethodGet, "text/html", "<html>404</html>", 502},
 		{"plain text", http.MethodDelete, "text/plain", "404 page not found", 502},
+		{"plain text 1024", http.MethodGet, "text/plain", strings.Repeat("p", 1024), 502},
+		{"plain text 1025", http.MethodGet, "text/plain", strings.Repeat("p", 1025), 502},
+		{"plain text 65535", http.MethodGet, "text/plain", strings.Repeat("p", maxServiceBody-1), 502},
+		{"plain text 65536 exact", http.MethodGet, "text/plain", strings.Repeat("p", maxServiceBody), 502},
+		{"plain text 65537", http.MethodGet, "text/plain", strings.Repeat("p", maxServiceBody+1), 502},
+		{"gateway json message", http.MethodGet, "application/json", `{"message":"not found"}`, 502},
+		{"gateway json error", http.MethodGet, "application/json", `{"error":"route not found"}`, 502},
+		{"xml non-missing code", http.MethodGet, "application/xml", `<Error><Code>InvalidRequest</Code><Message>bad route</Message></Error>`, 502},
 		{"error_msg", http.MethodDelete, "application/json", `{"error_msg":"no route"}`, 502},
 		{"grpc-gateway routing", http.MethodDelete, "application/json", `{"code":5,"message":"Not Found","details":[]}`, 502},
 	} {

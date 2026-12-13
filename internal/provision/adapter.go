@@ -546,11 +546,11 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, a.baseURL+path, bodyReader)
+	tok, activeSecrets := a.getTokenAndSecrets(ctx)
+	req, err := http.NewRequestWithContext(httpretry.WithActiveSecrets(ctx, activeSecrets...), method, a.baseURL+path, bodyReader)
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("failed to create HTTP request", "не удалось сформировать HTTP-запрос"), i18n.T("Check API configuration", "Проверьте настройки адреса API"), err)
 	}
-	tok, activeSecrets := a.getTokenAndSecrets(ctx)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

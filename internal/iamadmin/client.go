@@ -295,7 +295,7 @@ func (c *Client) request(ctx context.Context, method, path string, q url.Values,
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, rd)
+	req, err := http.NewRequestWithContext(httpretry.WithActiveSecrets(ctx, secrets...), method, u, rd)
 	if err != nil {
 		return nil, 0, secrets, err
 	}
