@@ -291,13 +291,14 @@ func TestProvision_FIPQuota_CreatesNothing(t *testing.T) {
 func TestProvision_StateNotWritable_Warns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cloud := &cancelCloud{cancel: cancel}
+	cloud := &cancelCloud{}
 	r, dir := cancelRegistry(t, cloud)
-	if err := os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
+	cloud.cancel = func() {
+		// Corrupt state right after CreateVM succeeds so boot FIP persistence
+		// passes while saving the newly created VM fails.
+		_ = os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700)
+		_ = os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600)
+		cancel()
 	}
 	text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "vm-made") || !strings.Contains(text, "NOT in the state") {

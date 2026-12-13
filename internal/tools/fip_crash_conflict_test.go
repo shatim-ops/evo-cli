@@ -23,6 +23,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -302,6 +303,125 @@ func TestFIPCrashRecovery_SinglePOST_ProvisionDeployAndApply(t *testing.T) {
 		}
 		if cloud.fipDeletes != 0 {
 			t.Fatalf("unexpected deploy DeleteFloatingIP calls = %d, want 0", cloud.fipDeletes)
+		}
+	})
+
+	t.Run("deploy_with_deployment_view", func(t *testing.T) {
+		deployDir := t.TempDir()
+		composePath := filepath.Join(deployDir, "docker-compose.yml")
+		if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a foreign-project receipt to verify DeploymentView updates our
+		// project's exact FIP ID without disturbing other projects' receipts.
+		foreignMark := state.LostFloatingIP{
+			Name:      "other-project-fip",
+			Attempt:   "evo-fip-other",
+			ID:        faultID(0xfe),
+			ProjectID: "00000000-0000-4000-8000-0000000000ff",
+			VMName:    "other-vm",
+		}
+		if err := state.Write(state.DefaultPath(deployDir), &state.File{
+			Version:         state.CurrentVersion,
+			LostFloatingIPs: []state.LostFloatingIP{foreignMark},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		cloud := &crashBoundaryCloud{
+			faultCloud:       &faultCloud{},
+			stripDescription: true,
+		}
+		cloud.crashOnCreateVM.Store(true)
+
+		var persistedBeforeCreateVM string
+		cloud.onCreateVM = func() {
+			sf, err := state.Read(state.DefaultPath(deployDir))
+			if err != nil {
+				return
+			}
+			for _, m := range sf.LostFloatingIPs {
+				if projectscope.Canonical(m.ProjectID) == projectscope.Canonical(faultProject) {
+					persistedBeforeCreateVM = m.ID
+				}
+			}
+		}
+
+		newScopedDeployEngine := func() *engine.Engine {
+			sf, err := state.Read(state.DefaultPath(deployDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			view := sf.ProjectView(func(id string) bool {
+				return projectscope.Canonical(id) == projectscope.Canonical(faultProject)
+			})
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID:   faultProject,
+					ProjectName: "crash-demo",
+					Region:      faultZone,
+					ImageID:     faultImage,
+					Flavor:      "auto",
+					KeyID:       "k",
+					Secret:      "s",
+					ComposeFile: composePath,
+				},
+				Auth:           staticToken{},
+				Cloud:          cloud,
+				Printer:        output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir:       deployDir,
+				DeploymentView: view,
+				Timings: engine.Timings{
+					VMPollInterval:    time.Millisecond,
+					VMPollTimeout:     time.Minute,
+					FIPPollInterval:   time.Millisecond,
+					IfacePollInterval: time.Millisecond,
+					FIPRetryInterval:  time.Millisecond,
+					FIPLookupInterval: time.Millisecond,
+				},
+			}
+		}
+
+		runExpectingCrash(t, func() {
+			_ = newScopedDeployEngine().Deploy(context.Background(), engine.DeployOptions{
+				ComposeFile: composePath,
+				Yes:         true,
+			})
+		})
+		if persistedBeforeCreateVM == "" {
+			t.Fatal("deploy with DeploymentView did not persist exact FIP ID before CreateVM")
+		}
+		if cloud.fipCreates != 1 {
+			t.Fatalf("first scoped deploy FIP POSTs = %d, want 1", cloud.fipCreates)
+		}
+
+		// Restart with DeploymentView and stripped description: must reuse exact ID with 1 POST and 0 DELETE.
+		cloud.rejectCreateVM.Store(true)
+		err := newScopedDeployEngine().Deploy(context.Background(), engine.DeployOptions{
+			ComposeFile: composePath,
+			Yes:         true,
+		})
+		if err == nil {
+			t.Fatal("scoped deploy retry unexpectedly succeeded despite 400 VM refusal")
+		}
+		if cloud.fipCreates != 1 {
+			t.Fatalf("total scoped deploy FIP POSTs after crash + retry = %d, want 1", cloud.fipCreates)
+		}
+		if cloud.fipDeletes != 0 {
+			t.Fatalf("unexpected scoped deploy DeleteFloatingIP calls = %d, want 0", cloud.fipDeletes)
+		}
+		sfAfter, err := state.Read(state.DefaultPath(deployDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hasForeign := false
+		for _, m := range sfAfter.LostFloatingIPs {
+			if m.ID == foreignMark.ID && m.ProjectID == foreignMark.ProjectID {
+				hasForeign = true
+			}
+		}
+		if !hasForeign {
+			t.Fatalf("foreign project receipt was lost under DeploymentView: %+v", sfAfter.LostFloatingIPs)
 		}
 	})
 
@@ -588,6 +708,359 @@ func TestDeployApply_RecordedFIPConflict_Survives404(t *testing.T) {
 	if err != nil || len(sf3.Deployments) != 1 || sf3.Deployments[0].FloatingIPID != origFIPID || !sf3.Deployments[0].FloatingIPConflict {
 		t.Fatalf("step 3 state = %+v (%v), want original FloatingIPID=%q and FloatingIPConflict=true preserved", sf3, err, origFIPID)
 	}
+
+	// Step 4: origFIPID reappears bound to another VM, then user runs targeted destroy.
+	// Destroy must send 0 DELETE for the conflicting FIP, keep the receipt, and report partial/cleanup_pending.
+	cloud.mu.Lock()
+	cloud.fipState = "other_vm"
+	cloud.mu.Unlock()
+	vmID := sf3.Deployments[0].VMID
+	r4, _ := faultToolsRegistryOverDir(t, cloud, dir)
+	destroyText, destroyErr := r4.handlers["destroy"](context.Background(), map[string]any{
+		"vm_id":      vmID,
+		"release_ip": true,
+		"confirmed":  true,
+	})
+	if destroyErr {
+		t.Fatalf("step 4 destroy returned hard error: %s", destroyText)
+	}
+	if cloud.fipDeletes != 0 {
+		t.Fatalf("step 4 DeleteFloatingIP calls = %d, want 0 for conflicting FIP bound to another VM", cloud.fipDeletes)
+	}
+	var destroyAns map[string]any
+	if err := json.Unmarshal([]byte(destroyText), &destroyAns); err != nil {
+		t.Fatalf("unmarshal destroy answer: %v\n%s", err, destroyText)
+	}
+	if destroyAns["status"] != "partial" || destroyAns["cleanup_pending"] != true || destroyAns["floating_ip_id"] != origFIPID {
+		t.Fatalf("step 4 destroy answer = %s, want status=partial cleanup_pending=true floating_ip_id=%q", destroyText, origFIPID)
+	}
+	if warn, _ := destroyAns["warning"].(string); warn == "" {
+		t.Fatalf("step 4 destroy missing explicit conflict warning: %s", destroyText)
+	}
+	sf4, err := state.Read(state.DefaultPath(dir))
+	if err != nil || len(sf4.Deployments) != 1 || sf4.Deployments[0].FloatingIPID != origFIPID || !sf4.Deployments[0].FloatingIPConflict {
+		t.Fatalf("step 4 state = %+v (%v), want conflicting FIP receipt %q preserved", sf4, err, origFIPID)
+	}
+}
+
+type stateFailOnCreateFIPCloud struct {
+	*crashBoundaryCloud
+	onBeforeCreateFIPReturn func()
+}
+
+func (c *stateFailOnCreateFIPCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	fip, err := c.crashBoundaryCloud.CreateFloatingIP(ctx, req)
+	if err == nil && c.onBeforeCreateFIPReturn != nil {
+		c.onBeforeCreateFIPReturn()
+	}
+	return fip, err
+}
+
+// Pre-create state write failure must send 0 POST /floating-ips; post-create
+// OnCreated persistence failure followed by retry (even when the cloud omits
+// description) must never create a second paid FIP without explicit consent.
+func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
+	lockPathFor := func(dir string) string {
+		return filepath.Join(filepath.Dir(state.DefaultPath(dir)), "state.lock")
+	}
+	blockStateLock := func(t *testing.T, dir string) {
+		t.Helper()
+		lockPath := lockPathFor(dir)
+		_ = os.Remove(lockPath)
+		if err := os.MkdirAll(lockPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unblockStateLock := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.RemoveAll(lockPathFor(dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("provision_precreate_state_lock_failure_zero_post", func(t *testing.T) {
+		cloud := &crashBoundaryCloud{faultCloud: &faultCloud{}, stripDescription: true}
+		r, dir := faultToolsRegistryOver(t, cloud)
+		blockStateLock(t, dir)
+		defer unblockStateLock(t, dir)
+
+		text, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			"name":      "qa-vm",
+			"confirmed": true,
+		})
+		if !isErr {
+			t.Fatalf("provision succeeded despite blocked state.lock: %s", text)
+		}
+		if cloud.fipCreates != 0 {
+			t.Fatalf("CreateFloatingIP calls = %d, want 0 when pre-create state write fails", cloud.fipCreates)
+		}
+		if len(cloud.vms) != 0 {
+			t.Fatalf("CreateVM calls = %d, want 0 when pre-create state write fails", len(cloud.vms))
+		}
+	})
+
+	t.Run("provision_oncreated_state_lock_failure_retry_max_one_fip", func(t *testing.T) {
+		base := &crashBoundaryCloud{faultCloud: &faultCloud{}, stripDescription: true}
+		cloud := &stateFailOnCreateFIPCloud{crashBoundaryCloud: base}
+		r, dir := faultToolsRegistryOver(t, cloud)
+		cloud.onBeforeCreateFIPReturn = func() {
+			// Simulate state.lock becoming unwritable right after POST 201.
+			lockPath := lockPathFor(dir)
+			_ = os.Remove(lockPath)
+			_ = os.MkdirAll(lockPath, 0o700)
+		}
+
+		text1, isErr1 := r.handlers["provision"](context.Background(), map[string]any{
+			"name":      "qa-vm",
+			"confirmed": true,
+		})
+		if !isErr1 {
+			t.Fatalf("provision succeeded despite OnCreated state write failure: %s", text1)
+		}
+		if base.fipCreates != 1 {
+			t.Fatalf("first run FIP POSTs = %d, want 1", base.fipCreates)
+		}
+		if len(base.vms) != 0 {
+			t.Fatalf("first run CreateVM calls = %d, want 0 after OnCreated failure", len(base.vms))
+		}
+		var ans1 map[string]any
+		_ = json.Unmarshal([]byte(text1), &ans1)
+		if ans1["floating_ip_id"] == "" || ans1["floating_ip_id"] == nil {
+			t.Fatalf("first run error missing created floating_ip_id for recovery: %s", text1)
+		}
+
+		// Restore state writability and retry without description: must NOT create a second FIP.
+		cloud.onBeforeCreateFIPReturn = nil
+		unblockStateLock(t, dir)
+		r2, _ := faultToolsRegistryOverDir(t, cloud, dir)
+		text2, _ := r2.handlers["provision"](context.Background(), map[string]any{
+			"name":      "qa-vm",
+			"confirmed": true,
+		})
+		if base.fipCreates != 1 {
+			t.Fatalf("total FIP POSTs after OnCreated failure + retry = %d, want 1 (answer: %s)", base.fipCreates, text2)
+		}
+		var ans2 map[string]any
+		_ = json.Unmarshal([]byte(text2), &ans2)
+		if ans2["status"] != "confirmation_required" {
+			t.Fatalf("retry without description = %s, want confirmation_required asking before reserving a second FIP", text2)
+		}
+	})
+
+	t.Run("deploy_apply_precreate_state_lock_failure_zero_post", func(t *testing.T) {
+		base := &crashBoundaryCloud{faultCloud: &faultCloud{}, stripDescription: true}
+		r, dir := faultToolsRegistryOver(t, base)
+		// Block state.lock after the VM is created and recorded, right before FIP reserve.
+		base.onAfterFIPDetail = nil
+		plan := &deployplan.Plan{
+			PlanID:    "plan-887766554433",
+			CreatedAt: time.Now().Add(-time.Minute),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: faultProject,
+			VM: deployplan.VMSpec{
+				Name:   "qa-vm",
+				Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+				Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+				Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+				Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+			},
+			Network: deployplan.NetworkSpec{
+				SubnetID:        faultSubnet,
+				SecurityGroupID: faultSG,
+				FloatingIP:      true,
+			},
+			SSH:        deployplan.SSHSpec{Login: "user1"},
+			PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+			MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+		}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		// Seed the already-running VM in state and cloud so deploy_apply adopts it and goes straight to FIP reserve.
+		vm, err := base.faultCloud.CreateVM(context.Background(), provision.CreateVMRequest{
+			Name:      plan.VM.Name,
+			ProjectID: faultProject,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Write(state.DefaultPath(dir), &state.File{
+			Version: state.CurrentVersion,
+			Deployments: []state.DeploymentRecord{{
+				ID:        vm.ID,
+				VMID:      vm.ID,
+				VMName:    plan.VM.Name,
+				ProjectID: faultProject,
+				PlanID:    plan.PlanID,
+				Status:    "creating",
+				CreatedAt: time.Now(),
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		blockStateLock(t, dir)
+		defer unblockStateLock(t, dir)
+
+		text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{
+			"plan_id":   plan.PlanID,
+			"confirmed": true,
+		})
+		if !isErr {
+			t.Fatalf("deploy_apply succeeded despite blocked state.lock before FIP reserve: %s", text)
+		}
+		if base.fipCreates != 0 {
+			t.Fatalf("deploy_apply FIP POSTs = %d, want 0 when pre-create state write fails", base.fipCreates)
+		}
+	})
+
+	t.Run("deploy_apply_oncreated_state_lock_failure_retry_max_one_fip", func(t *testing.T) {
+		base := &crashBoundaryCloud{faultCloud: &faultCloud{}, stripDescription: true}
+		cloud := &stateFailOnCreateFIPCloud{crashBoundaryCloud: base}
+		r, dir := faultToolsRegistryOver(t, cloud)
+
+		plan := &deployplan.Plan{
+			PlanID:    "plan-998877665544",
+			CreatedAt: time.Now().Add(-time.Minute),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: faultProject,
+			VM: deployplan.VMSpec{
+				Name:   "qa-vm",
+				Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+				Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+				Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+				Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+			},
+			Network: deployplan.NetworkSpec{
+				SubnetID:        faultSubnet,
+				SecurityGroupID: faultSG,
+				FloatingIP:      true,
+			},
+			SSH:        deployplan.SSHSpec{Login: "user1"},
+			PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+			MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+		}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+
+		// Fail onFIPCreated right after POST /floating-ips succeeds.
+		cloud.onBeforeCreateFIPReturn = func() {
+			lockPath := lockPathFor(dir)
+			_ = os.Remove(lockPath)
+			_ = os.MkdirAll(lockPath, 0o700)
+		}
+		text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{
+			"plan_id":   plan.PlanID,
+			"confirmed": true,
+		})
+		if !isErr1 {
+			t.Fatalf("deploy_apply succeeded despite OnCreated state write failure: %s", text1)
+		}
+		if base.fipCreates != 1 {
+			t.Fatalf("deploy_apply FIP POSTs = %d, want 1", base.fipCreates)
+		}
+		var ans1 map[string]any
+		_ = json.Unmarshal([]byte(text1), &ans1)
+		if ans1["floating_ip_id"] == "" || ans1["floating_ip_id"] == nil {
+			t.Fatalf("deploy_apply error missing created floating_ip_id for recovery: %s", text1)
+		}
+
+		// Restore state writability and retry: must NOT send a second FIP POST.
+		cloud.onBeforeCreateFIPReturn = nil
+		unblockStateLock(t, dir)
+		r2, _ := faultToolsRegistryOverDir(t, cloud, dir)
+		text2, _ := r2.handlers["deploy_apply"](context.Background(), map[string]any{
+			"plan_id":   plan.PlanID,
+			"confirmed": true,
+		})
+		if base.fipCreates != 1 {
+			t.Fatalf("total deploy_apply FIP POSTs after OnCreated failure + retry = %d, want 1 (%s)", base.fipCreates, text2)
+		}
+	})
+
+	t.Run("deploy_oncreated_state_write_failure_retry_max_one_fip", func(t *testing.T) {
+		deployDir := t.TempDir()
+		composePath := filepath.Join(deployDir, "docker-compose.yml")
+		if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		base := &crashBoundaryCloud{faultCloud: &faultCloud{}, stripDescription: true}
+		cloud := &stateFailOnCreateFIPCloud{crashBoundaryCloud: base}
+		statePath := state.DefaultPath(deployDir)
+
+		newDeployEngine := func() *engine.Engine {
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID:   faultProject,
+					ProjectName: "f1-deploy",
+					Region:      faultZone,
+					ImageID:     faultImage,
+					Flavor:      "auto",
+					KeyID:       "k",
+					Secret:      "s",
+					ComposeFile: composePath,
+				},
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: deployDir,
+				Timings: engine.Timings{
+					VMPollInterval:    time.Millisecond,
+					VMPollTimeout:     time.Minute,
+					FIPPollInterval:   time.Millisecond,
+					IfacePollInterval: time.Millisecond,
+					FIPRetryInterval:  time.Millisecond,
+					FIPLookupInterval: time.Millisecond,
+				},
+			}
+		}
+
+		var savedBeforeCreate []byte
+		cloud.onBeforeCreateFIPReturn = func() {
+			// Replace state.json with a non-empty directory right after POST 201
+			// so OnCreated's atomic rename fails on all platforms while we preserve
+			// the BeforeCreate receipt snapshot for the retry below.
+			savedBeforeCreate, _ = os.ReadFile(statePath)
+			_ = os.Remove(statePath)
+			_ = os.MkdirAll(filepath.Join(statePath, "block"), 0o700)
+		}
+		err1 := newDeployEngine().Deploy(context.Background(), engine.DeployOptions{
+			ComposeFile: composePath,
+			Yes:         true,
+		})
+		_ = os.RemoveAll(statePath)
+		if len(savedBeforeCreate) == 0 {
+			t.Fatal("BeforeCreate did not persist recovery receipt before POST /floating-ips")
+		}
+		if err := os.WriteFile(statePath, savedBeforeCreate, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err1 == nil {
+			t.Fatal("deploy succeeded despite OnCreated state write failure")
+		}
+		if base.fipCreates != 1 {
+			t.Fatalf("deploy FIP POSTs = %d, want 1", base.fipCreates)
+		}
+		if len(base.vms) != 0 {
+			t.Fatalf("deploy CreateVM calls = %d, want 0 (must not fall back to post-boot FIP creation)", len(base.vms))
+		}
+		if !strings.Contains(err1.Error(), base.createdFIPs[0].ID) {
+			t.Fatalf("deploy OnCreated error does not name created FIP ID %q: %v", base.createdFIPs[0].ID, err1)
+		}
+
+		// Restore state writability and retry without description: must ask before creating a second FIP.
+		cloud.onBeforeCreateFIPReturn = nil
+		err2 := newDeployEngine().Deploy(context.Background(), engine.DeployOptions{
+			ComposeFile: composePath,
+			Yes:         true,
+		})
+		if err2 == nil {
+			t.Fatal("deploy retry succeeded without explicit consent for a second FIP")
+		}
+		if base.fipCreates != 1 {
+			t.Fatalf("total deploy FIP POSTs after OnCreated failure + retry = %d, want 1 (%v)", base.fipCreates, err2)
+		}
+	})
 }
 
 type occupiedFIPApplyCloud struct {

@@ -440,7 +440,11 @@ func (e *Engine) warnIncompleteCleanup() {
 
 // releaseLostAddresses reports released addresses and unresolved create receipts.
 func (e *Engine) releaseLostAddresses(ctx context.Context, sf *state.File, rec *state.DeploymentRecord) (released []state.LostFloatingIP, missing []string, releaseErr error) {
-	rel, miss, err := floatingip.Release(ctx, e.Cloud, sf, e.projectOf(rec), rec.VMName, rec.VMID, rec.FloatingIPID)
+	keep := rec.FloatingIPID
+	if keep == "" && rec.FloatingIPConflict {
+		keep = rec.PendingFloatingIPID
+	}
+	rel, miss, err := floatingip.Release(ctx, e.Cloud, sf, e.projectOf(rec), rec.VMName, rec.VMID, keep)
 	for _, m := range rel {
 		e.Printer.StepDone(i18n.Tf("Floating IP %s, requested with no answer, released", "Floating IP %s, запрошенный без ответа облака, освобождён", m.Name))
 	}
@@ -735,8 +739,16 @@ const fipReleaseAttempts = 5
 // state written before provenance tracking), it reads the floating IP card
 // and refuses default DELETE when provenance cannot be confirmed as evo-owned.
 func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.DeploymentRecord, explicitRelease bool, lost ...state.LostFloatingIP) (keepExternal bool, keptWhy string, err error) {
-	if rec == nil || rec.FloatingIPID == "" {
+	if rec == nil || (rec.FloatingIPID == "" && !rec.FloatingIPConflict) {
 		return false, "", nil
+	}
+	if rec.FloatingIPConflict {
+		return false, "", clerrors.Wrap(clerrors.CodeAPIError,
+			i18n.T("Conflicting evidence for the deployment's floating IP: it was previously observed bound to another VM. Automatic release is blocked and the receipt was kept.",
+				"Обнаружен конфликт для floating IP развёртывания: ранее он был привязан к другой ВМ. Автоматическое освобождение заблокировано, квитанция сохранена."),
+			i18n.T("Verify the floating IP ID and its current attachment in the Cloud.ru console before deciding whether to release it manually.",
+				"Проверьте ID floating IP и его текущую привязку в консоли Cloud.ru перед решением об освобождении вручную."),
+			errFloatingIPReleaseUnconfirmed)
 	}
 	if err := e.CheckRecordedFIPReceiptConflict(ctx, rec, lost...); err != nil {
 		return false, "", err
@@ -981,21 +993,33 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	if fipID == "" {
 		return nil
 	}
+	if rec.FloatingIPConflict {
+		return clerrors.Wrap(clerrors.CodeAPIError,
+			i18n.T("Conflicting evidence for the deployment's floating IP: automatic release is blocked and the receipt was kept.",
+				"Обнаружен конфликт для floating IP развёртывания: автоматическое освобождение заблокировано, квитанция сохранена."),
+			"", errFloatingIPReleaseUnconfirmed)
+	}
 	t := e.timings()
 	var lastErr error
 	for attempt := 0; attempt < fipReleaseAttempts; attempt++ {
-		if rec.Status == "destroying" || attempt > 0 {
-			// A previous DELETE may have landed, or the address may now belong to another VM.
-			fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
-			if floatingip.ServiceNotFound(err) {
-				e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
-				return nil
-			}
-			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
+		// Always verify exact ID, current VM attachment, and NAT gateway
+		// before sending DELETE (even on the first attempt of a running VM).
+		fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
+		if floatingip.ServiceNotFound(err) {
+			e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
+			return nil
+		}
+		if err == nil && fip != nil {
+			if fip.ID != fipID || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
 				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 			}
+			if (rec.Status == "destroying" || attempt > 0) && fip.State == "deleting" {
+				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
+			}
+		} else if rec.Status == "destroying" || attempt > 0 {
+			return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 		}
-		err := e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)
+		err = e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)
 		if err == nil || floatingip.NotFound(err) || clerrors.Reason(err) == clerrors.CodeAPIUnreachable {
 			return e.confirmFloatingIPReleased(ctx, fipID, rec.VMIP, err != nil)
 		}

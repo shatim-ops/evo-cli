@@ -72,6 +72,43 @@ func AsAsk(err error) (*AskError, bool) {
 	return e, stderrors.As(err, &e)
 }
 
+// PersistStage distinguishes a local recovery-state write failure before
+// POST /floating-ips (no address was requested) from one after POST succeeded
+// (an address exists and may be billed).
+type PersistStage int
+
+const (
+	PersistBeforeCreate PersistStage = iota + 1
+	PersistAfterCreate
+)
+
+// PersistError reports that persisting a floating IP recovery receipt failed.
+// When Stage is PersistBeforeCreate, no POST /floating-ips was sent. When
+// Stage is PersistAfterCreate, FIP carries the created resource (including ID)
+// so callers surface it for recovery instead of continuing or creating another.
+type PersistError struct {
+	Stage   PersistStage
+	Name    string
+	Attempt string
+	FIP     *provision.FloatingIP
+	Err     error
+}
+
+func (e *PersistError) Error() string {
+	if e.Stage == PersistAfterCreate && e.FIP != nil && e.FIP.ID != "" {
+		return "floating IP " + strconv.Quote(e.Name) + " (" + e.FIP.ID + "): created, but local recovery state could not be saved: " + e.Err.Error()
+	}
+	return "floating IP " + strconv.Quote(e.Name) + ": could not save local recovery state before create: " + e.Err.Error()
+}
+
+func (e *PersistError) Unwrap() error { return e.Err }
+
+// AsPersist unwraps a PersistError from err.
+func AsPersist(err error) (*PersistError, bool) {
+	var e *PersistError
+	return e, stderrors.As(err, &e)
+}
+
 // Refused reports a create the API answered with a refusal: no address
 // came of it, and another create is not a second address — a quota, or a
 // status that says the request was not carried out
@@ -126,7 +163,12 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	req.Description = CreateDescriptionPrefix + rand.Text()
 	if hooks.BeforeCreate != nil {
 		if err := hooks.BeforeCreate(req.Description); err != nil {
-			return nil, err
+			return nil, &PersistError{
+				Stage:   PersistBeforeCreate,
+				Name:    req.Name,
+				Attempt: req.Description,
+				Err:     err,
+			}
 		}
 	}
 	fip, err := cloud.CreateFloatingIP(ctx, req)
@@ -146,7 +188,15 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 			fip.Name = req.Name
 		}
 		if hooks.OnCreated != nil {
-			_ = hooks.OnCreated(fip, req.Description)
+			if perr := hooks.OnCreated(fip, req.Description); perr != nil {
+				return fip, &PersistError{
+					Stage:   PersistAfterCreate,
+					Name:    fip.Name,
+					Attempt: req.Description,
+					FIP:     fip,
+					Err:     perr,
+				}
+			}
 		}
 		return fip, nil
 	}
@@ -165,7 +215,15 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 			f.Name = req.Name
 		}
 		if hooks.OnCreated != nil {
-			_ = hooks.OnCreated(f, req.Description)
+			if perr := hooks.OnCreated(f, req.Description); perr != nil {
+				return f, &PersistError{
+					Stage:   PersistAfterCreate,
+					Name:    f.Name,
+					Attempt: req.Description,
+					FIP:     f,
+					Err:     perr,
+				}
+			}
 		}
 		return f, nil
 	}
@@ -536,6 +594,13 @@ func ConfirmedByReceipt(fips []*provision.FloatingIP, target *provision.Floating
 // state, changed its marks in memory and writes them back under the lock
 // keeps the marks another process wrote in between.
 func Apply(f *state.File, before, after []state.LostFloatingIP) {
+	_ = ApplyCommitted(f, before, after)
+}
+
+// ApplyCommitted applies the delta from before to after onto f while keeping
+// duplicate, foreign, and concurrently modified receipts intact, and returns
+// the updated baseline snapshot reflecting only changes committed to f.
+func ApplyCommitted(f *state.File, before, after []state.LostFloatingIP) []state.LostFloatingIP {
 	// Changes from an old snapshot apply only while the same receipt is
 	// still on disk. A concurrent manual resolution must not be undone, nor
 	// may an old close erase a newer legacy request with the same name.
@@ -551,24 +616,38 @@ func Apply(f *state.File, before, after []state.LostFloatingIP) {
 		was[receiptKey(m)] = m
 	}
 	now := make(map[requestKey]bool)
+	committed := make([]state.LostFloatingIP, 0, len(after))
 	for _, m := range after {
 		k := receiptKey(m)
 		now[k] = true
 		old, existed := was[k]
 		current, present := disk[k]
 		if duplicates[k] || existed && (!present || !sameMark(old, current)) {
+			if existed {
+				committed = append(committed, old)
+			}
+			continue
+		}
+		if !existed && present {
 			continue
 		}
 		if !existed && !present || existed && !sameMark(old, m) {
 			Note(f, m)
 		}
+		committed = append(committed, m)
 	}
 	for _, m := range before {
 		k := receiptKey(m)
-		if current, present := disk[k]; !now[k] && !duplicates[k] && present && sameMark(m, current) {
+		if now[k] {
+			continue
+		}
+		if current, present := disk[k]; !duplicates[k] && present && sameMark(m, current) {
 			Forget(f, m)
+		} else {
+			committed = append(committed, m)
 		}
 	}
+	return committed
 }
 
 func sameMark(a, b state.LostFloatingIP) bool {

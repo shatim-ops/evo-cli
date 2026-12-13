@@ -619,6 +619,24 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	var previewDeferCheck bool
 	if plan.Network.FloatingIP {
 		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, stringArg(args, continuedVMArg), false)
+		previewToken := stringArg(args, "preview_token")
+		if c := callerOf(ctx); c != nil {
+			if saved, ok := deployplan.LoadFIPPreview(eng.StateDir, plan.PlanID, plan.ProjectID); ok {
+				applySaved := func() {
+					fip.Name = saved.Name
+					fip.ID = saved.ID
+					fip.Reused = saved.Reused
+					fip.OmitPreviewKey = saved.Sig == fmt.Sprintf("reused|id=%q", saved.ID)
+					fip.Checked = true
+				}
+				if previewToken != "" && previewToken == saved.Token {
+					applySaved()
+					s.rememberPreviewSig(ctx, deployApplyPreviewKey(eng, plan), saved.Sig)
+				} else if previewToken == "" && !c.Yes && !fip.Checked && !fip.OmitPreviewKey && saved.Name != "" {
+					applySaved()
+				}
+			}
+		}
 		if !fip.OmitPreviewKey && fip.Name != "" {
 			preview.Add("floating_ip_name", fip.Name)
 		}
@@ -770,6 +788,10 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			}
 			if tok := s.resetPreviewSig(ctx, deployApplyPreviewKey(eng, plan), fip.sig()); tok != "" {
 				out["preview_token"] = tok
+				s.persistDeployApplyFIPPreview(ctx, eng, plan, fip, tok)
+				if callerOf(ctx) != nil {
+					out["hint"] = fipSelectionChangeCLIHint(plan.PlanID, fip.Name, tok)
+				}
 			}
 			return toJSON(out), true
 		}
@@ -782,6 +804,41 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 
 func deployApplyPreviewKey(eng *engine.Engine, plan *deployplan.Plan) string {
 	return fmt.Sprintf("deploy_apply|%s|%s|%s", eng.StateDir, projectscope.Canonical(plan.ProjectID), plan.PlanID)
+}
+
+func (s *Registry) persistDeployApplyFIPPreview(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, fip deployApplyFIPPlan, tok string) {
+	if callerOf(ctx) == nil || tok == "" || eng == nil || plan == nil {
+		return
+	}
+	exp := clock.Now().Add(s.previewSigTTL())
+	if !plan.ExpiresAt.IsZero() && plan.ExpiresAt.Before(exp) {
+		exp = plan.ExpiresAt
+	}
+	_ = deployplan.SaveFIPPreview(eng.StateDir, deployplan.FIPPreview{
+		PlanID:    plan.PlanID,
+		ProjectID: projectscope.Canonical(plan.ProjectID),
+		Sig:       fip.sig(),
+		Name:      fip.Name,
+		ID:        fip.ID,
+		Reused:    fip.Reused,
+		Token:     tok,
+		ExpiresAt: exp,
+	})
+}
+
+func fipSelectionChangeCLIHint(planID, nextName, tok string) string {
+	if nextName != "" {
+		return i18n.Tf(
+			"To confirm the updated floating IP %s, run: evo deploy apply %s --preview-token %s --yes (or run 'evo deploy apply %s' interactively).",
+			"Чтобы подтвердить обновлённый floating IP %s, выполните: evo deploy apply %s --preview-token %s --yes (или запустите 'evo deploy apply %s' интерактивно).",
+			quoteCloud(nextName), planID, tok, planID,
+		)
+	}
+	return i18n.Tf(
+		"To confirm the updated floating IP selection, run: evo deploy apply %s --preview-token %s --yes (or run 'evo deploy apply %s' interactively).",
+		"Чтобы подтвердить обновлённый выбор floating IP, выполните: evo deploy apply %s --preview-token %s --yes (или запустите 'evo deploy apply %s' интерактивно).",
+		planID, tok, planID,
+	)
 }
 
 // populatePlanState binds adoption and floating IP recovery to the same snapshot.
@@ -931,7 +988,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		return authorize(rctx, eng)
 	}
 	onFIPReserveStart := func(vmID, name, attempt string) error {
-		_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
+		return state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
 			floatingip.Note(sf, state.LostFloatingIP{
 				Name:        name,
 				Attempt:     attempt,
@@ -943,7 +1000,6 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			})
 			return nil
 		})
-		return nil
 	}
 	onFIPReserveRefused := func(vmID, name, attempt string) {
 		_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
@@ -1153,6 +1209,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	if res.VMID != "" {
 		if err := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, res.Status, access.fileID); err != nil {
 			fields := access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if res.FloatingIPID != "" {
+				fields["floating_ip_id"] = res.FloatingIPID
+			}
 			if note := strings.TrimSpace(access.note()); note != "" {
 				fields["note"] = note
 			}
@@ -1201,6 +1260,10 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			}
 			if tok := s.resetPreviewSig(ctx, deployApplyPreviewKey(eng, plan), updatedFIP.sig()); tok != "" {
 				out["preview_token"] = tok
+				s.persistDeployApplyFIPPreview(ctx, eng, plan, updatedFIP, tok)
+				if callerOf(ctx) != nil {
+					out["hint"] = fipSelectionChangeCLIHint(plan.PlanID, updatedFIP.Name, tok)
+				}
 			}
 			return toJSON(out), true
 		}

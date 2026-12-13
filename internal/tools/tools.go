@@ -3204,6 +3204,16 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if _, changed := engine.AsFIPChoiceChanged(err); changed {
 						return fipChangedAnswer()
 					}
+					if persist, ok := floatingip.AsPersist(err); ok {
+						if persist.FIP != nil && persist.FIP.ID != "" {
+							fipID = persist.FIP.ID
+							fipExternal = false
+						}
+						serr := saveState(vm.ID, "provisioned", assigned.IP)
+						fields := leftFields(s.addressFields(err, werr))
+						msg := err.Error() + notInState(vm.ID, serr)
+						return errAnswer(clierrors.New(clierrors.CodeConfigInvalid, msg, ""), fields), true
+					}
 					if _, lost := floatingip.AsLost(err); lost {
 						// No second address: the VM is recorded, the call
 						// stops with what may be billed (D107).
@@ -3948,6 +3958,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				} else if d.FloatingIPExternal && fipRec.FloatingIPID == "" {
 					fipRec.FloatingIPExternal = true
 				}
+				if d.FloatingIPConflict {
+					fipRec.FloatingIPConflict = true
+				}
+				if d.PendingFloatingIPID != "" && fipRec.PendingFloatingIPID == "" {
+					fipRec.PendingFloatingIPID = d.PendingFloatingIPID
+				}
 				fipRec.ProjectID = d.ProjectID
 				if d.VMIP != "" {
 					fipRec.VMIP = d.VMIP
@@ -4055,7 +4071,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			return nil, ambiguousCleanupTarget()
 		}
 	}
-	hasFIP := !onlyRuleReceipts && (fipRec.FloatingIPID != "" || fipRec.VMIP != "" || identifyErr != nil)
+	hasFIP := !onlyRuleReceipts && (fipRec.FloatingIPID != "" || (fipRec.PendingFloatingIPID != "" && fipRec.FloatingIPConflict) || fipRec.VMIP != "" || identifyErr != nil)
 
 	preview := destroyTargetPreview(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
 	// What this delete leaves open to the internet in the VM's groups
@@ -4232,7 +4248,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			ferr := identifyErr
 			keepExternal := false
 			var provWhy string
-			if ferr == nil && fipRec.FloatingIPID != "" {
+			if ferr == nil && (fipRec.FloatingIPID != "" || fipRec.FloatingIPConflict) {
 				keepExternal, provWhy, ferr = eng.CheckRecordedFIPProvenance(ctx, &fipRec, explicitRelease, trackedRequests...)
 			}
 			if ferr == nil && keepExternal {
@@ -4264,6 +4280,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if releaseIP {
 			scoped := fipRec
 			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
+			if scoped.FloatingIPID == "" && scoped.FloatingIPConflict {
+				scoped.FloatingIPID = scoped.PendingFloatingIPID
+			}
 			rel, miss, ids, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, trackedRequests)
 			unconfirmedIDs = ids
 			for _, m := range rel {
@@ -4351,6 +4370,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				rec.Status = "destroying"
 				rec.LegacyFloatingIPPending = legacyPending
 				rec.FloatingIPID = firstNonEmptyStr(fipRec.FloatingIPID, rec.FloatingIPID)
+				rec.PendingFloatingIPID = firstNonEmptyStr(fipRec.PendingFloatingIPID, rec.PendingFloatingIPID)
+				rec.FloatingIPConflict = rec.FloatingIPConflict || fipRec.FloatingIPConflict
 				rec.VMIP = firstNonEmptyStr(fipRec.VMIP, rec.VMIP)
 				rec.UpdatedAt = time.Now()
 				sf.UpsertDeployment(rec)
@@ -4385,18 +4406,22 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			out["hint"] = hint
 			msg += ". " + hint
 		}
-		if fipLeft && fipRec.FloatingIPID != "" {
-			out["floating_ip_id"] = fipRec.FloatingIPID
-			if stateErr == nil {
-				msg += i18n.T(". The deployment record keeps this address ID for the next cleanup attempt.",
-					". ID этого адреса сохранён в записи развёртывания для следующей попытки уборки.")
+		if fipLeft {
+			if id := firstNonEmptyStr(fipRec.FloatingIPID, fipRec.PendingFloatingIPID); id != "" {
+				out["floating_ip_id"] = id
+				if stateErr == nil {
+					msg += i18n.T(". The deployment record keeps this address ID for the next cleanup attempt.",
+						". ID этого адреса сохранён в записи развёртывания для следующей попытки уборки.")
+				}
 			}
 		}
 		if fipLeft || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
 		}
-		if alreadyGone {
+		if fipLeft && fipRec.FloatingIPConflict {
+			out["status"] = "partial"
+		} else if alreadyGone {
 			out["status"] = "already_deleted"
 		}
 		if len(lostReleased) > 0 {
@@ -4663,6 +4688,23 @@ func (s *Registry) addressFields(err, werr error) map[string]any {
 	fields := map[string]any{}
 	if lost, ok := floatingip.AsLost(err); ok {
 		fields["floating_ip_name"] = lost.Name
+		if werr != nil {
+			if s.projectBound {
+				werr = state.UnavailableError(werr)
+			}
+			fields["state_error"] = werr.Error()
+		}
+	}
+	if persist, ok := floatingip.AsPersist(err); ok {
+		if persist.Name != "" {
+			fields["floating_ip_name"] = persist.Name
+		}
+		if persist.FIP != nil && persist.FIP.ID != "" {
+			fields["floating_ip_id"] = persist.FIP.ID
+			if persist.FIP.IPAddress != "" {
+				fields["floating_ip"] = persist.FIP.IPAddress
+			}
+		}
 		if werr != nil {
 			if s.projectBound {
 				werr = state.UnavailableError(werr)

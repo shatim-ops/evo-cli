@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
@@ -312,4 +313,60 @@ func Delete(stateDir, planID string) {
 		return
 	}
 	_ = os.Remove(filepath.Join(dir, planID+".json"))
+	_ = os.Remove(filepath.Join(dir, planID+".fip-preview.json"))
+}
+
+// FIPPreview persists the last observed floating IP choice for a plan so a
+// subsequent CLI process can explicitly confirm the updated selection
+// (bound to project, plan, and chosen FIP) and re-check cloud occupancy right
+// before POST /vms.
+type FIPPreview struct {
+	PlanID    string    `json:"plan_id"`
+	ProjectID string    `json:"project_id"`
+	Sig       string    `json:"sig"`
+	Name      string    `json:"name,omitempty"`
+	ID        string    `json:"id,omitempty"`
+	Reused    bool      `json:"reused,omitempty"`
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// SaveFIPPreview writes the scoped floating IP preview record beside the plan.
+func SaveFIPPreview(stateDir string, p FIPPreview) error {
+	if !validPlanID(p.PlanID) || p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() {
+		return nil
+	}
+	dir, err := plansDir(stateDir)
+	if err != nil {
+		return err
+	}
+	p.ProjectID = projectscope.Canonical(p.ProjectID)
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(filepath.Join(dir, p.PlanID+".fip-preview.json"), data, 0o600)
+}
+
+// LoadFIPPreview loads the scoped floating IP preview record for planID in
+// projectID when it exists and has not expired.
+func LoadFIPPreview(stateDir, planID, projectID string) (FIPPreview, bool) {
+	if !validPlanID(planID) {
+		return FIPPreview{}, false
+	}
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), planID+".fip-preview.json"))
+	if err != nil {
+		return FIPPreview{}, false
+	}
+	var p FIPPreview
+	if json.Unmarshal(data, &p) != nil {
+		return FIPPreview{}, false
+	}
+	if p.PlanID != planID || projectscope.Canonical(p.ProjectID) != projectscope.Canonical(projectID) {
+		return FIPPreview{}, false
+	}
+	if p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() || !clock.Now().Before(p.ExpiresAt) {
+		return FIPPreview{}, false
+	}
+	return p, true
 }

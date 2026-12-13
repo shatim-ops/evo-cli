@@ -537,3 +537,109 @@ func TestLostError_QuotesControlChars(t *testing.T) {
 		t.Fatalf("LostError.Error() did not quote name and error: %q", got)
 	}
 }
+
+func TestReserve_PersistHookErrors(t *testing.T) {
+	t.Run("before_create_failure_sends_zero_post", func(t *testing.T) {
+		cloud := &fakeCloud{}
+		fip, err := Reserve(context.Background(), cloud, provision.CreateFloatingIPRequest{
+			Name:      "web-fip",
+			ProjectID: "p",
+		}, Free, time.Millisecond, nil, ReserveHooks{
+			BeforeCreate: func(string) error {
+				return errors.New("state lock denied")
+			},
+		})
+		if fip != nil || err == nil {
+			t.Fatalf("got (%+v, %v), want (nil, PersistError)", fip, err)
+		}
+		pe, ok := AsPersist(err)
+		if !ok || pe.Stage != PersistBeforeCreate || pe.FIP != nil {
+			t.Fatalf("AsPersist = (%+v, %v), want PersistBeforeCreate with nil FIP", pe, ok)
+		}
+		if cloud.creates != 0 {
+			t.Fatalf("CreateFloatingIP calls = %d, want 0", cloud.creates)
+		}
+	})
+
+	t.Run("after_create_failure_returns_created_id", func(t *testing.T) {
+		cloud := &fakeCloud{}
+		fip, err := Reserve(context.Background(), cloud, provision.CreateFloatingIPRequest{
+			Name:      "web-fip",
+			ProjectID: "p",
+		}, Free, time.Millisecond, nil, ReserveHooks{
+			OnCreated: func(*provision.FloatingIP, string) error {
+				return errors.New("disk full")
+			},
+		})
+		if err == nil || fip == nil || fip.ID != "fip-web-fip" {
+			t.Fatalf("got (%+v, %v), want created FIP with PersistError", fip, err)
+		}
+		pe, ok := AsPersist(err)
+		if !ok || pe.Stage != PersistAfterCreate || pe.FIP == nil || pe.FIP.ID != "fip-web-fip" {
+			t.Fatalf("AsPersist = (%+v, %v), want PersistAfterCreate with fip-web-fip", pe, ok)
+		}
+		if cloud.creates != 1 {
+			t.Fatalf("CreateFloatingIP calls = %d, want 1", cloud.creates)
+		}
+	})
+}
+
+func TestApplyCommitted_SequentialIDUpdateAndForeignProtection(t *testing.T) {
+	foreign := state.LostFloatingIP{
+		Name:      "other-fip",
+		Attempt:   "evo-fip-foreign",
+		ID:        "fip-foreign",
+		ProjectID: "p-other",
+		VMName:    "other",
+	}
+	concurrent := state.LostFloatingIP{
+		Name:      "shared-fip",
+		Attempt:   "evo-fip-concurrent",
+		ID:        "fip-concurrent",
+		ProjectID: "p",
+		VMName:    "other-vm",
+	}
+	full := &state.File{LostFloatingIPs: []state.LostFloatingIP{foreign, concurrent}}
+	var before []state.LostFloatingIP
+
+	// Step 1: persist pending receipt (no ID yet) alongside a colliding foreign key.
+	pending := state.LostFloatingIP{
+		Name:      "web-fip",
+		Attempt:   "evo-fip-att1",
+		ProjectID: "p",
+		VMName:    "web",
+	}
+	colliding := state.LostFloatingIP{
+		Name:      "shared-fip",
+		Attempt:   "evo-fip-concurrent",
+		ID:        "fip-overwrite-attempt",
+		ProjectID: "p",
+		VMName:    "other-vm",
+	}
+	before = ApplyCommitted(full, before, []state.LostFloatingIP{pending, colliding})
+	if len(Of(full, "p", "web", "")) != 1 || Of(full, "p", "web", "")[0].ID != "" {
+		t.Fatalf("after step 1: web receipts = %+v, want 1 pending receipt", Of(full, "p", "web", ""))
+	}
+
+	// Step 2: update pending receipt with created ID — must persist into full.
+	withID := pending
+	withID.ID = "fip-exact-1"
+	before = ApplyCommitted(full, before, []state.LostFloatingIP{withID, colliding})
+	got := Of(full, "p", "web", "")
+	if len(got) != 1 || got[0].ID != "fip-exact-1" {
+		t.Fatalf("after step 2: web receipts = %+v, want ID fip-exact-1", got)
+	}
+
+	// Step 3: forget our receipt — foreign and concurrent receipts must stay untouched.
+	before = ApplyCommitted(full, before, []state.LostFloatingIP{colliding})
+	if len(Of(full, "p", "web", "")) != 0 {
+		t.Fatalf("after step 3: web receipts = %+v, want 0", Of(full, "p", "web", ""))
+	}
+	if len(Of(full, "p-other", "other", "")) != 1 || Of(full, "p-other", "other", "")[0].ID != "fip-foreign" {
+		t.Fatalf("foreign receipt disturbed: %+v", full.LostFloatingIPs)
+	}
+	if len(Of(full, "p", "other-vm", "")) != 1 || Of(full, "p", "other-vm", "")[0].ID != "fip-concurrent" {
+		t.Fatalf("concurrent receipt overwritten: %+v", full.LostFloatingIPs)
+	}
+	_ = before
+}

@@ -119,12 +119,12 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 					previewChanged = true
 				}
 			case previewSigStale:
-				if !directCLIYes {
+				if !directCLIYes || previewToken != "" {
 					previewChanged = true
 					previewExpired = true
 				}
 			case previewSigConflict:
-				if !directCLIYes {
+				if !directCLIYes || previewToken != "" {
 					previewChanged = true
 				}
 			}

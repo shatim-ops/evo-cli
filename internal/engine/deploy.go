@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -331,7 +332,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				return ferr
 			}
 			if rec.FloatingIPID != "" {
-				rs, rp, cp := e.deployAddressState(stateFile, e.projectOf(&rec))
+				rs, rp, cp, _ := e.deployAddressState(stateFile, e.projectOf(&rec))
 				floatingip.ForgetByID(rs, rp, rec.FloatingIPID)
 				cp()
 			}
@@ -965,10 +966,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// boot, the VM boots offline and cloud-init can spend 10+ minutes on
 	// mirror timeouts before sshd starts. A FIP that cannot be made now is
 	// attached after boot, as before.
-	receiptState, receiptProject, checkpoint := e.deployAddressState(stateFile, projectID)
+	receiptState, receiptProject, checkpoint, flushState := e.deployAddressState(stateFile, projectID)
 	flushMarks := func() error {
-		checkpoint()
-		return state.Write(statePath, stateFile)
+		return flushState(statePath)
 	}
 	bootFIP, bootFIPCreated, err := e.createBootFIP(ctx, receiptProject, region, vmName, receiptState, flushMarks)
 	checkpoint()
@@ -1220,6 +1220,19 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 					_ = state.Write(statePath, stateFile)
 					return rec, err
 				}
+				if _, persist := floatingip.AsPersist(err); persist {
+					rec.Status = "provisioned"
+					if fipID != "" {
+						rec.FloatingIPID = fipID
+						rec.FloatingIPOwned = true
+						rec.FloatingIPExternal = false
+					}
+					rec.VMIP = publicIP
+					rec.UpdatedAt = time.Now()
+					stateFile.UpsertDeployment(rec)
+					_ = state.Write(statePath, stateFile)
+					return rec, err
+				}
 
 				// Record an evo-owned FIP ID so destroy releases it; mark an
 				// external user-owned address so destroy keeps it by default.
@@ -1340,13 +1353,12 @@ func (e *Engine) AssignFloatingIPNamedWithSave(ctx context.Context, vmID, vmName
 
 // assignFloatingIP prints its progress: the waits add up to minutes.
 func (e *Engine) assignFloatingIP(ctx context.Context, vmID, vmName, fipBase, projectID, azID string, sf *state.File, statePath string) (AssignedFIP, error) {
-	view, receiptProject, checkpoint := e.deployAddressState(sf, projectID)
+	view, receiptProject, checkpoint, flushState := e.deployAddressState(sf, projectID)
 	defer checkpoint()
 	var save func() error
 	if statePath != "" {
 		save = func() error {
-			checkpoint()
-			return state.Write(statePath, sf)
+			return flushState(statePath)
 		}
 	}
 	return e.giveFloatingIP(ctx, e.Printer.StepDone, vmID, vmName, fipBase, receiptProject, azID, view, save)
@@ -1354,13 +1366,34 @@ func (e *Engine) assignFloatingIP(ctx context.Context, vmID, vmName, fipBase, pr
 
 // deployAddressState reconciles receipts using the call's canonical project.
 // The complete locked state keeps the original identities and other projects.
-func (e *Engine) deployAddressState(full *state.File, project string) (*state.File, string, func()) {
+func (e *Engine) deployAddressState(full *state.File, project string) (*state.File, string, func(), func(string) error) {
 	view := e.DeploymentView
 	if view == nil {
-		return full, project, func() {}
+		return full, project, func() {}, func(path string) error {
+			if path == "" {
+				return nil
+			}
+			return state.Write(path, full)
+		}
 	}
 	before := view.StoredAddressMarks()
-	return view, projectscope.Canonical(project), func() { floatingip.Apply(full, before, view.StoredAddressMarks()) }
+	checkpoint := func() {
+		before = floatingip.ApplyCommitted(full, before, view.StoredAddressMarks())
+	}
+	flush := func(path string) error {
+		after := view.StoredAddressMarks()
+		prevFull := slices.Clone(full.LostFloatingIPs)
+		nextBefore := floatingip.ApplyCommitted(full, before, after)
+		if path != "" {
+			if err := state.Write(path, full); err != nil {
+				full.LostFloatingIPs = prevFull
+				return err
+			}
+		}
+		before = nextBefore
+		return nil
+	}
+	return view, projectscope.Canonical(project), checkpoint, flush
 }
 
 // giveFloatingIP is AssignFloatingIP with its progress.
@@ -1456,7 +1489,12 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 				floatingip.Note(sf, pendingMark)
 			}
 			if save != nil {
-				_ = save()
+				if err := save(); err != nil {
+					if sf != nil {
+						floatingip.Forget(sf, pendingMark)
+					}
+					return err
+				}
 			}
 			return nil
 		},
@@ -1482,6 +1520,9 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		},
 	}
 	ip, id, err := assignFloatingIP(ctx, e.Cloud, e.timings(), progress, vmID, name, projectID, azID, hooks)
+	if persist, ok := floatingip.AsPersist(err); ok {
+		return AssignedFIP{IP: ip, ID: id}, e.persistAddressError(persist, vmID)
+	}
 	if lost, ok := floatingip.AsLost(err); ok {
 		floatingip.Note(sf, state.LostFloatingIP{Name: lost.Name, Attempt: lost.Attempt, ProjectID: projectID, VMName: vmName, VMID: vmID,
 			RequestedAt: clock.Now(), CreatedBy: e.Maker()})
@@ -1593,6 +1634,12 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 	}
 	if err != nil {
 		if _, lost := floatingip.AsLost(err); lost {
+			return "", "", err
+		}
+		if persist, ok := floatingip.AsPersist(err); ok {
+			if persist.FIP != nil {
+				return persist.FIP.IPAddress, persist.FIP.ID, err
+			}
 			return "", "", err
 		}
 		return "", "", fmt.Errorf(i18n.T("create floating IP: %w", "создание floating IP: %w"), err)
@@ -1720,7 +1767,12 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 				floatingip.Note(sf, pendingMark)
 			}
 			if save != nil {
-				_ = save()
+				if err := save(); err != nil {
+					if sf != nil {
+						floatingip.Forget(sf, pendingMark)
+					}
+					return err
+				}
 			}
 			return nil
 		},
@@ -1745,6 +1797,9 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 			return nil
 		},
 	})
+	if persist, ok := floatingip.AsPersist(err); ok {
+		return nil, false, e.persistAddressError(persist, "")
+	}
 	if lost, ok := floatingip.AsLost(err); ok {
 		floatingip.Note(sf, state.LostFloatingIP{Name: lost.Name, Attempt: lost.Attempt, ProjectID: projectID, VMName: vmName,
 			RequestedAt: clock.Now(), CreatedBy: e.Maker()})
@@ -1798,6 +1853,39 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 		}
 	}
 	return settled, settled != nil, nil
+}
+
+func (e *Engine) persistAddressError(persist *floatingip.PersistError, vmID string) error {
+	cause := e.deployStateError(persist.Err)
+	if persist.Stage == floatingip.PersistAfterCreate && persist.FIP != nil && persist.FIP.ID != "" {
+		addr := persist.FIP.ID
+		if persist.FIP.IPAddress != "" {
+			addr = persist.FIP.IPAddress + " (" + persist.FIP.ID + ")"
+		}
+		if vmID != "" {
+			return clerrors.Wrap(clerrors.CodeConfigInvalid,
+				i18n.Tf("floating IP %s (%s) was created for VM %s and is billed, but its recovery state could not be saved (%v)",
+					"floating IP %s (%s) создан для ВМ %s и оплачивается, но не удалось сохранить его состояние для восстановления (%v)",
+					persist.Name, addr, vmID, cause),
+				i18n.T("Restore write access to local state and retry; check the address before creating or releasing another.",
+					"Восстановите права записи в локальное состояние и повторите; проверьте адрес перед созданием или освобождением другого."),
+				persist)
+		}
+		return clerrors.Wrap(clerrors.CodeConfigInvalid,
+			i18n.Tf("floating IP %s (%s) was created and is billed, but its recovery state could not be saved (%v); no VM was created",
+				"floating IP %s (%s) создан и оплачивается, но не удалось сохранить его состояние для восстановления (%v); ВМ не создана",
+				persist.Name, addr, cause),
+			i18n.T("Restore write access to local state and retry; check the address before creating or releasing another.",
+				"Восстановите права записи в локальное состояние и повторите; проверьте адрес перед созданием или освобождением другого."),
+			persist)
+	}
+	return clerrors.Wrap(clerrors.CodeConfigInvalid,
+		i18n.Tf("could not save floating IP recovery state before reserving %s (%v); nothing was created",
+			"не удалось сохранить состояние восстановления до резервирования floating IP %s (%v); ничего не создано",
+			persist.Name, cause),
+		i18n.T("Restore write access to local state and retry.",
+			"Восстановите права записи в локальное состояние и повторите."),
+		persist)
 }
 
 // askAddress is the refusal of a call that reached the reserve of an
@@ -2098,6 +2186,9 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	}
 	rec.VMIP = assigned.IP
 	if _, lost := floatingip.AsLost(err); lost {
+		return err
+	}
+	if _, persist := floatingip.AsPersist(err); persist {
 		return err
 	}
 	if _, ask := floatingip.AsAsk(err); ask {

@@ -775,6 +775,14 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // tool in the words of deploy; 'evo tools call' shows the answer as is.
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
+	if flagPreviewToken != "" && args["preview_token"] == nil {
+		if !hasPreviewTokenPattern(t) {
+			return "", clerrors.New(clerrors.CodeUsage,
+				i18n.Tf("%s: --preview-token is not supported by this command", "%s: флаг --preview-token не поддерживается этой командой", cmd.CommandPath()),
+				helpHint(cmd))
+		}
+		args["preview_token"] = flagPreviewToken
+	}
 	var binding string
 	if human {
 		if cfg, err := configOf(nil); err == nil && (loginStore{name: cfg.Profile}).Refuses(login.ForMe) == nil {
@@ -785,7 +793,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("cli"))
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
-	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr()})
+	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun})
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
@@ -871,6 +879,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 		if previewID, _ := resp["preview_id"].(string); previewID != "" && props["preview_id"] != nil {
 			confirmed["preview_id"] = previewID
+		}
+		if !opts.Yes {
+			if previewTok, _ := resp["preview_token"].(string); previewTok != "" && confirmed["preview_token"] == nil {
+				confirmed["preview_token"] = previewTok
+			}
 		}
 		confirmed["confirmed"] = true
 		text, isErr = t.Handler(ctx, confirmed)

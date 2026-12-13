@@ -65,22 +65,42 @@ func TestProvisionVM_InterruptedDeleteFailed_KeepsTheVM(t *testing.T) {
 	assertVMRecorded(t, e)
 }
 
+type breakStateOnCreateVMCloud struct {
+	interruptCloud
+	breakState func()
+}
+
+func (c *breakStateOnCreateVMCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	vm, err := c.interruptCloud.CreateVM(ctx, req)
+	if err == nil && c.breakState != nil {
+		c.breakState()
+	}
+	return vm, err
+}
+
 // CreateVM succeeded, the state write did not: the error must name the VM,
 // or it is billed with no trace anywhere.
 func TestProvisionVM_StateWriteFailsAfterCreate_NamesTheVM(t *testing.T) {
 	dir := t.TempDir()
-	blocker := filepath.Join(dir, "not-a-dir")
-	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+	stateDir := filepath.Join(dir, "state-dir")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	statePath := filepath.Join(stateDir, "state.json")
+	cloud := &breakStateOnCreateVMCloud{
+		breakState: func() {
+			_ = os.RemoveAll(stateDir)
+			_ = os.WriteFile(stateDir, nil, 0o644)
+		},
 	}
 	e := &Engine{
 		Config:   config.Config{ProjectID: "p", ImageID: "img"},
-		Cloud:    &interruptCloud{},
+		Cloud:    cloud,
 		Printer:  output.NewWithWriters(&bytes.Buffer{}, &bytes.Buffer{}, output.ModePlain, false),
 		StateDir: dir,
 	}
 	rec, err := e.provisionVM(context.Background(), DeployOptions{Flavor: "flavor", Yes: true}, &state.File{Version: 1},
-		filepath.Join(blocker, "state.json"), &compose.Project{Hash: "h"}, testZoneID)
+		statePath, &compose.Project{Hash: "h"}, testZoneID)
 	if err == nil {
 		t.Fatal("state write into a file path succeeded")
 	}

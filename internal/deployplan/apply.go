@@ -1428,6 +1428,22 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			return nil
 		},
 	})
+	if persist, ok := floatingip.AsPersist(e); ok {
+		if persist.Stage == floatingip.PersistAfterCreate && persist.FIP != nil && persist.FIP.ID != "" {
+			msg := i18n.Tf(
+				"floating IP %s (%s) was created and is billed, but its recovery state could not be saved — restore write access to local state before retrying deploy_apply with the same plan_id; ask the person before creating or releasing another address",
+				"floating IP %s (%s) создан и оплачивается, но не удалось сохранить его состояние для восстановления — восстановите права записи в локальное состояние перед повтором deploy_apply с тем же plan_id; перед созданием или освобождением другого адреса спросите человека",
+				quoteCloud(persist.Name), quoteCloud(persist.FIP.ID),
+			)
+			return ensureFIPResult{fipID: persist.FIP.ID, note: msg, localizedErr: msg}
+		}
+		msg := i18n.Tf(
+			"could not save floating IP recovery state before creating %s — no floating IP was created; restore write access to local state and retry deploy_apply with the same plan_id",
+			"не удалось сохранить состояние восстановления до создания floating IP %s — новый floating IP не создан; восстановите права записи в локальное состояние и повторите deploy_apply с тем же plan_id",
+			quoteCloud(persist.Name),
+		)
+		return ensureFIPResult{note: msg, localizedErr: msg}
+	}
 	if e == nil && f != nil && f.ID != "" {
 		if fipReadyForApply(f, f.ID, vmID, ifaceID) {
 			return ensureFIPResult{ip: f.IPAddress, fipID: f.ID, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}

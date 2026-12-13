@@ -724,6 +724,14 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		out[p.Name] = v
 	}
+	if flagPreviewToken != "" {
+		if !hasPreviewTokenPattern(t) {
+			return nil, clerrors.New(clerrors.CodeUsage,
+				i18n.Tf("%s: --preview-token is not supported by this command", "%s: флаг --preview-token не поддерживается этой командой", cmd.CommandPath()),
+				helpHint(cmd))
+		}
+		out["preview_token"] = flagPreviewToken
+	}
 	var missing []string
 	for _, p := range schemaParams(t) {
 		if _, ok := out[p.Name]; p.Required && !ok {
@@ -740,6 +748,13 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			helpHint(cmd))
 	}
 	return out, nil
+}
+
+// hasPreviewTokenPattern reports whether the tool schema accepts preview_token
+// via patternProperties (without exposing it in the main properties list).
+func hasPreviewTokenPattern(t tools.Tool) bool {
+	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
+	return patterns != nil && patterns["^preview_token$"] != nil
 }
 
 // pairsArg turns repeated key=value flags into an object. The value is
