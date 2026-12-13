@@ -479,6 +479,7 @@ class CreateAnswer(unittest.TestCase):
                     self.assertEqual(len(lines), 1, (label, lines))
                     self.assertIn("create-answer-no-id", lines[0])
 
+
     def test_explicit_receipt_contracts_reject_incompatible_schemas(self):
         # Explicit receipt contracts bind each create path to its Go decoder:
         # /v2/secret requires string secret.id, /v2/version requires integer version.id,
@@ -582,6 +583,7 @@ class CreateAnswer(unittest.TestCase):
                 else:
                     self.assertEqual(len(lines), 1, (label, lines))
                     self.assertIn("create-answer-no-id", lines[0])
+
 
     def test_receipt_allowlist_positive_real_schemas(self):
         # Simple real-world OpenAPI 3.0 / Swagger 2.0 schemas (plain objects,
@@ -935,6 +937,424 @@ components:
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("create-answer-no-id", lines[0])
         self.assertLess(elapsed, 1.0, f"combinatorial bomb took {elapsed:.3f}s")
+
+    def test_receipt_required_sibling_properties_allowlist(self):
+        # Every required sibling property on both root and intermediate
+        # receipt objects must satisfy the fail-closed allowlist for both
+        # POST /v2/version and POST /v2/secret.
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        sibling_cases = [
+            ("str_min_gt_max", "{type: string, minLength: 3, maxLength: 1}", 1),
+            ("not_empty", "{not: {}}", 1),
+            ("oneOf_identical", "{oneOf: [{type: string}, {type: string}]}", 1),
+            ("false_schema", "false", 1),
+            ("int_min_gt_max", "{type: integer, minimum: 5, maximum: 3}", 1),
+            ("int_excl_max_empty", "{type: integer, minimum: 1, maximum: 1, exclusiveMaximum: true}", 1),
+            ("int_excl_both_empty", "{type: integer, exclusiveMinimum: 1, exclusiveMaximum: 2}", 1),
+            ("num_excl_min_empty", "{type: number, minimum: 2, maximum: 2, exclusiveMinimum: true}", 1),
+            ("arr_min_gt_max", "{type: array, minItems: 3, maxItems: 1}", 1),
+            ("obj_min_gt_max", "{type: object, minProperties: 3, maxProperties: 1}", 1),
+            ("empty_enum", "{type: string, enum: []}", 1),
+            ("enum_contradicts_minLen", '{type: string, minLength: 5, enum: ["ab"]}', 1),
+            ("obj_patternProperties", '{type: object, patternProperties: {"^a": {type: string}}}', 1),
+            ("if_then", "{if: {type: string}, then: {minLength: 1}}", 1),
+            ("nested_req_unsatisfiable", "{type: object, required: [inner], properties: {inner: {type: string, minLength: 3, maxLength: 1}}}", 1),
+            ("req_missing_addl_false", "{type: object, required: [missing], properties: {}, additionalProperties: false}", 1),
+            ("ok_plain_string", "{type: string}", 0),
+            ("ok_enum_string", '{type: string, minLength: 1, maxLength: 10, enum: ["active", "draft"]}', 0),
+            ("ok_int_bounds", "{type: integer, minimum: 1, maximum: 10}", 0),
+            ("ok_array_bounds", "{type: array, minItems: 0, maxItems: 5, items: {type: string}}", 0),
+            ("ok_nested_obj", "{type: object, minProperties: 1, maxProperties: 3, required: [k], properties: {k: {type: string}}}", 0),
+            ("ok_string_map", "{type: object, additionalProperties: {type: string}}", 0),
+        ]
+        endpoints = [
+            ("/v2/version", "secret_add_version", "version", "{type: integer}"),
+            ("/v2/secret", "secret_create", "secret", "{type: string}"),
+        ]
+        for path, tool, obj_name, id_type in endpoints:
+            self.requests = [{"method": "POST", "path": path, "creates": [tool], "body": ["name"], "reads": [f"{obj_name}.id"]}]
+            for where in ("intermediate", "root"):
+                for label, kind_schema, want_rc in sibling_cases:
+                    with self.subTest(path=path, where=where, label=label):
+                        if where == "intermediate":
+                            resp_schema = (
+                                f"{{type: object, properties: {{{obj_name}: "
+                                f"{{type: object, required: [id, kind], properties: {{id: {id_type}, kind: {kind_schema}}}}}}}}}"
+                            )
+                        else:
+                            resp_schema = (
+                                f"{{type: object, required: [{obj_name}, kind], properties: "
+                                f"{{{obj_name}: {{type: object, properties: {{id: {id_type}}}}}, kind: {kind_schema}}}}}"
+                            )
+                        spec = (
+                            "openapi: 3.0.0\n"
+                            "paths:\n"
+                            f"  {path}:\n"
+                            "    post:\n"
+                            "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                            "      responses:\n"
+                            f'        "200": {{content: {{application/json: {{schema: {resp_schema}}}}}}}\n'
+                        )
+                        with open(spec_path, "w") as f:
+                            f.write(spec)
+                        rc, lines = self.run_check()
+                        self.assertEqual(rc, want_rc, (path, where, label, lines))
+                        if want_rc == 0:
+                            self.assertEqual(lines, [], (path, where, label))
+                        else:
+                            self.assertEqual(len(lines), 1, (path, where, label, lines))
+                            self.assertIn("create-answer-no-id", lines[0])
+
+        # Cyclic required sibling via $ref must fail closed.
+        cyclic_spec = """openapi: 3.0.0
+paths:
+  /v2/version:
+    post:
+      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: object
+                    required: [id, self]
+                    properties:
+                      id: {type: integer}
+                      self: {$ref: "#/components/schemas/Loop"}
+components:
+  schemas:
+    Loop:
+      type: object
+      required: [next]
+      properties:
+        next: {$ref: "#/components/schemas/Loop"}
+"""
+        with open(spec_path, "w") as f:
+            f.write(cyclic_spec)
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1, lines)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("create-answer-no-id", lines[0])
+
+    def test_receipt_repeated_local_ref_dag_bounded(self):
+        # Repeated local $ref DAGs of depth >= 16 (and beyond depth limit)
+        # must run in bounded O(spec size) resolve() calls, evaluate receipts on
+        # the raw schema before full Spec.resolve(), and report exact diagnostics.
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
+
+        def build_oneof_dag(depth):
+            lines = [
+                "openapi: 3.0.0",
+                "paths:",
+                "  /v2/version:",
+                "    post:",
+                "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}",
+                "      responses:",
+                '        "200": {content: {application/json: {schema: {type: object, properties: {version: {type: object, properties: {id: {$ref: "#/components/schemas/N0"}}}}}}}}',
+                "components:",
+                "  schemas:",
+            ]
+            for i in range(depth):
+                lines.append(f"    N{i}:")
+                lines.append(f'      oneOf: [{{$ref: "#/components/schemas/N{i + 1}"}}, {{$ref: "#/components/schemas/N{i + 1}"}}]')
+            lines.append(f"    N{depth}: {{type: integer}}")
+            return "\n".join(lines) + "\n"
+
+        def build_sibling_dag(depth, leaf_schema):
+            lines = [
+                "openapi: 3.0.0",
+                "paths:",
+                "  /v2/version:",
+                "    post:",
+                "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}",
+                "      responses:",
+                '        "200": {content: {application/json: {schema: {type: object, properties: {version: {type: object, required: [id, meta], properties: {id: {type: integer}, meta: {$ref: "#/components/schemas/N0"}}}}}}}}',
+                "components:",
+                "  schemas:",
+            ]
+            for i in range(depth):
+                lines.append(f"    N{i}:")
+                lines.append("      type: object")
+                lines.append("      required: [a, b]")
+                lines.append("      properties:")
+                lines.append(f'        a: {{$ref: "#/components/schemas/N{i + 1}"}}')
+                lines.append(f'        b: {{$ref: "#/components/schemas/N{i + 1}"}}')
+            lines.append(f"    N{depth}: {leaf_schema}")
+            return "\n".join(lines) + "\n"
+
+        cases = [
+            ("oneof_dag_depth_16", build_oneof_dag(16), 1),
+            ("oneof_dag_depth_24", build_oneof_dag(24), 1),
+            ("sibling_dag_depth_16_valid", build_sibling_dag(16, "{type: string}"), 0),
+            ("sibling_dag_depth_16_unsatisfiable", build_sibling_dag(16, "{type: string, minLength: 3, maxLength: 1}"), 1),
+            ("sibling_dag_depth_24_over_depth", build_sibling_dag(24, "{type: string}"), 1),
+        ]
+        orig_resolve = check.Spec.resolve
+        orig_receipt = check.receipt_matches
+        orig_unwrap = check._unwrap_receipt_schema
+        for label, spec_text, want_rc in cases:
+            with self.subTest(label=label):
+                with open(spec_path, "w") as f:
+                    f.write(spec_text)
+                resolve_calls = 0
+                unwrap_calls = 0
+                events = []
+
+                def counted_resolve(spec_self, *args, **kwargs):
+                    nonlocal resolve_calls
+                    resolve_calls += 1
+                    node = args[0] if args else kwargs.get("node")
+                    if isinstance(node, dict) and "responses" in node:
+                        events.append("resolve_op")
+                    return orig_resolve(spec_self, *args, **kwargs)
+
+                def traced_receipt(*args, **kwargs):
+                    events.append("receipt_matches")
+                    return orig_receipt(*args, **kwargs)
+
+                def counted_unwrap(*args, **kwargs):
+                    nonlocal unwrap_calls
+                    unwrap_calls += 1
+                    return orig_unwrap(*args, **kwargs)
+
+                check.Spec.resolve = counted_resolve
+                check.receipt_matches = traced_receipt
+                check._unwrap_receipt_schema = counted_unwrap
+                try:
+                    t0 = time.monotonic()
+                    rc, lines = self.run_check()
+                    elapsed = time.monotonic() - t0
+                finally:
+                    check.Spec.resolve = orig_resolve
+                    check.receipt_matches = orig_receipt
+                    check._unwrap_receipt_schema = orig_unwrap
+
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+                # Verify receipt_matches runs before Spec.resolve expands the operation.
+                self.assertIn("receipt_matches", events, label)
+                if "resolve_op" in events:
+                    self.assertLess(events.index("receipt_matches"), events.index("resolve_op"), (label, events))
+                # Depth 16..24 binary DAG without memoization would exceed 2^16 = 65536 calls;
+                # with memoization + budget it must stay tightly bounded.
+                self.assertLess(resolve_calls, 500, (label, resolve_calls))
+                self.assertLess(unwrap_calls, 200, (label, unwrap_calls))
+                self.assertLess(elapsed, 1.0, (label, elapsed))
+
+    def test_receipt_malformed_schema_types_fail_closed_without_traceback(self):
+        # Non-string format (list) and boolean subschemas in allOf (on
+        # intermediate or root object) must produce create-answer-no-id without
+        # TypeError/AttributeError and without aborting remaining requests.
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        cases = [
+            (
+                "format_as_list",
+                '        "200": {content: {application/json: {schema: {type: object, properties: {version: {type: object, properties: {id: {type: integer, format: ["int64"]}}}}}}}}',
+            ),
+            (
+                "intermediate_allof_true",
+                '        "200": {content: {application/json: {schema: {type: object, properties: {version: {allOf: [true]}}}}}}',
+            ),
+            (
+                "intermediate_allof_false",
+                '        "200": {content: {application/json: {schema: {type: object, properties: {version: {allOf: [false]}}}}}}',
+            ),
+            (
+                "root_allof_true",
+                '        "200": {content: {application/json: {schema: {allOf: [true]}}}}',
+            ),
+            (
+                "root_allof_false",
+                '        "200": {content: {application/json: {schema: {allOf: [false]}}}}',
+            ),
+        ]
+        for label, version_resp in cases:
+            with self.subTest(label=label):
+                spec = (
+                    "openapi: 3.0.0\n"
+                    "paths:\n"
+                    "  /v2/version:\n"
+                    "    post:\n"
+                    "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                    "      responses:\n"
+                    f"{version_resp}\n"
+                    "  /v1/named:\n"
+                    "    post:\n"
+                    "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                    "      responses:\n"
+                    '        "200": {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n'
+                    "  /v2/secret:\n"
+                    "    post:\n"
+                    "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                    "      responses:\n"
+                    '        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string}}}}}}}}\n'
+                )
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                self.requests = [
+                    {"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]},
+                    {"method": "POST", "path": "/v1/named", "creates": ["thing_create"], "body": ["name"]},
+                    {"method": "POST", "path": "/v2/secret", "creates": ["secret_create"], "body": ["name"], "reads": ["secret.id"]},
+                ]
+                cp = os.path.join(self.dir, "contract.json")
+                with open(cp, "w") as f:
+                    json.dump({"services": [{"name": "svc", "spec": "svc/api.yaml", "requests": self.requests}]}, f)
+                argv = ["api-contract-check.py", "--specs", os.path.join(self.dir, "specs"), "--contract", cp,
+                        "--root", self.dir, "--fields", os.path.join(self.dir, "no-fields.json"),
+                        "--states", os.path.join(self.dir, "no-states.json")]
+                out, err = io.StringIO(), io.StringIO()
+                old = sys.argv
+                sys.argv = argv
+                try:
+                    with redirect_stdout(out), redirect_stderr(err):
+                        rc = check.main()
+                finally:
+                    sys.argv = old
+                self.assertNotIn("Traceback", out.getvalue() + err.getvalue(), (label, err.getvalue()))
+                lines = [l for l in out.getvalue().splitlines() if "create-answer-no-id" in l]
+                self.assertEqual(rc, 1, (label, lines))
+                text = "\n".join(lines)
+                self.assertIn("/v2/version", text, (label, lines))
+                self.assertIn("/v1/named", text, (label, lines))
+                self.assertNotIn("/v2/secret", text, (label, lines))
+                self.assertEqual(len(lines), 2, (label, lines))
+
+        # Non-string format on POST /v2/secret must also fail closed without TypeError.
+        spec_secret_fmt = (
+            "openapi: 3.0.0\n"
+            "paths:\n"
+            "  /v2/secret:\n"
+            "    post:\n"
+            "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+            "      responses:\n"
+            '        "200": {content: {application/json: {schema: {type: object, properties: {secret: {type: object, properties: {id: {type: string, format: ["uuid"]}}}}}}}}\n'
+        )
+        with open(spec_path, "w") as f:
+            f.write(spec_secret_fmt)
+        self.requests = [{"method": "POST", "path": "/v2/secret", "creates": ["secret_create"], "body": ["name"], "reads": ["secret.id"]}]
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1, lines)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("create-answer-no-id", lines[0])
+
+    def test_receipt_write_only_rejected_on_read_path(self):
+        # writeOnly: true on any node along the mandatory receipt read
+        # path must be rejected (rc=1, create-answer-no-id), while writeOnly:
+        # false and readOnly: true remain accepted (rc=0).
+        spec_path = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        cases = [
+            (
+                "version_obj_writeOnly_true",
+                "/v2/version", "secret_add_version", ["version.id"],
+                "{type: object, properties: {version: {type: object, writeOnly: true, properties: {id: {type: integer}}}}}",
+                1,
+            ),
+            (
+                "version_id_writeOnly_true",
+                "/v2/version", "secret_add_version", ["version.id"],
+                "{type: object, properties: {version: {type: object, properties: {id: {type: integer, writeOnly: true}}}}}",
+                1,
+            ),
+            (
+                "version_root_writeOnly_true",
+                "/v2/version", "secret_add_version", ["version.id"],
+                "{type: object, writeOnly: true, properties: {version: {type: object, properties: {id: {type: integer}}}}}",
+                1,
+            ),
+            (
+                "secret_obj_writeOnly_true",
+                "/v2/secret", "secret_create", ["secret.id"],
+                "{type: object, properties: {secret: {type: object, writeOnly: true, properties: {id: {type: string}}}}}",
+                1,
+            ),
+            (
+                "secret_id_writeOnly_true",
+                "/v2/secret", "secret_create", ["secret.id"],
+                "{type: object, properties: {secret: {type: object, properties: {id: {type: string, writeOnly: true}}}}}",
+                1,
+            ),
+            (
+                "secret_root_writeOnly_true",
+                "/v2/secret", "secret_create", ["secret.id"],
+                "{type: object, writeOnly: true, properties: {secret: {type: object, properties: {id: {type: string}}}}}",
+                1,
+            ),
+            (
+                "version_writeOnly_false_readOnly_true",
+                "/v2/version", "secret_add_version", ["version.id"],
+                "{type: object, writeOnly: false, readOnly: true, properties: {version: {type: object, writeOnly: false, readOnly: true, properties: {id: {type: integer, writeOnly: false, readOnly: true}}}}}",
+                0,
+            ),
+            (
+                "secret_writeOnly_false_readOnly_true",
+                "/v2/secret", "secret_create", ["secret.id"],
+                "{type: object, writeOnly: false, readOnly: true, properties: {secret: {type: object, writeOnly: false, readOnly: true, properties: {id: {type: string, writeOnly: false, readOnly: true}}}}}",
+                0,
+            ),
+        ]
+        for label, path, tool, reads, resp_schema, want_rc in cases:
+            with self.subTest(label=label):
+                spec = (
+                    "openapi: 3.0.0\n"
+                    "paths:\n"
+                    f"  {path}:\n"
+                    "    post:\n"
+                    "      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}\n"
+                    "      responses:\n"
+                    f'        "200": {{content: {{application/json: {{schema: {resp_schema}}}}}}}\n'
+                )
+                with open(spec_path, "w") as f:
+                    f.write(spec)
+                self.requests = [{"method": "POST", "path": path, "creates": [tool], "body": ["name"], "reads": reads}]
+                rc, lines = self.run_check()
+                self.assertEqual(rc, want_rc, (label, lines))
+                if want_rc == 0:
+                    self.assertEqual(lines, [], label)
+                else:
+                    self.assertEqual(len(lines), 1, (label, lines))
+                    self.assertIn("create-answer-no-id", lines[0])
+
+        # writeOnly: true on a $ref wrapper along the read path must also fail closed.
+        ref_writeonly_spec = """openapi: 3.0.0
+paths:
+  /v2/version:
+    post:
+      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    $ref: "#/components/schemas/Version"
+                    writeOnly: true
+components:
+  schemas:
+    Version:
+      type: object
+      properties:
+        id: {type: integer}
+"""
+        with open(spec_path, "w") as f:
+            f.write(ref_writeonly_spec)
+        self.requests = [{"method": "POST", "path": "/v2/version", "creates": ["secret_add_version"], "body": ["name"], "reads": ["version.id"]}]
+        rc, lines = self.run_check()
+        self.assertEqual(rc, 1, lines)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("create-answer-no-id", lines[0])
+
 
 CONSOLE_SPEC = """
 openapi: 3.0.0

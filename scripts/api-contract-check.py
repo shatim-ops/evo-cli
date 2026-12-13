@@ -127,26 +127,91 @@ except ImportError:  # pragma: no cover
 METHODS = ("get", "post", "put", "patch", "delete")
 
 
+_MAX_RESOLVE_NODES = 10000
+_MAX_SCHEMA_FIELDS_NODES = 10000
+_MAX_RECEIPT_NODES = 1024
+_INF = float("inf")
+
+
 class Spec:
     def __init__(self, path):
         self.path = path
-        self.doc = yaml.safe_load(open(path, encoding="utf-8"))
+        self.doc = yaml.safe_load(open(path, encoding="utf-8")) or {}
         self.paths = self.doc.get("paths") or {}
+        self._ref_cache = {}
+        self._op_cache = {}
+        self._raw_op_cache = {}
 
-    def resolve(self, node, stack=()):
-        """Expand $ref recursively; recursive references stop at a stub."""
+    def resolve(self, node, stack=(), _budget=None, _depth_memo=None, _state=None):
+        """Expand $ref recursively with memoization and a strict node budget;
+        recursive or over-budget references stop at an x-recursive stub."""
+        if _budget is None:
+            _budget = [_MAX_RESOLVE_NODES]
+            _depth_memo = {}
+            _state = {"min_cycle": _INF, "depth_hit": False, "budget_hit": False}
+        if _budget[0] <= 0:
+            _state["budget_hit"] = True
+            return {"type": "object", "x-recursive": "$budget"}
+        _budget[0] -= 1
         if isinstance(node, dict):
             ref = node.get("$ref")
             if isinstance(ref, str) and ref.startswith("#/"):
-                if ref in stack or len(stack) > 20:
+                if ref in stack:
+                    idx = stack.index(ref)
+                    if idx < _state["min_cycle"]:
+                        _state["min_cycle"] = idx
                     return {"type": "object", "x-recursive": ref}
+                if len(stack) > 20:
+                    _state["depth_hit"] = True
+                    return {"type": "object", "x-recursive": ref}
+                if ref in self._ref_cache:
+                    return self._ref_cache[ref]
+                depth_key = (ref, len(stack))
+                if depth_key in _depth_memo:
+                    _state["depth_hit"] = True
+                    return _depth_memo[depth_key]
                 cur = self.doc
                 for part in ref[2:].split("/"):
-                    cur = (cur or {}).get(part.replace("~1", "/").replace("~0", "~"), {})
-                return self.resolve(cur, stack + (ref,))
-            return {k: self.resolve(v, stack) for k, v in node.items()}
+                    if not isinstance(cur, dict):
+                        cur = {}
+                        break
+                    cur = cur.get(part.replace("~1", "/").replace("~0", "~"), {})
+                sub_state = {"min_cycle": _INF, "depth_hit": False, "budget_hit": False}
+                res = self.resolve(
+                    cur,
+                    stack + (ref,),
+                    _budget=_budget,
+                    _depth_memo=_depth_memo,
+                    _state=sub_state,
+                )
+                if sub_state["budget_hit"]:
+                    _state["budget_hit"] = True
+                elif sub_state["min_cycle"] < len(stack):
+                    if sub_state["min_cycle"] < _state["min_cycle"]:
+                        _state["min_cycle"] = sub_state["min_cycle"]
+                    if sub_state["depth_hit"]:
+                        _state["depth_hit"] = True
+                elif sub_state["depth_hit"]:
+                    _depth_memo[depth_key] = res
+                    _state["depth_hit"] = True
+                else:
+                    self._ref_cache[ref] = res
+                return res
+            out = {}
+            for k, v in node.items():
+                if _budget[0] <= 0:
+                    _state["budget_hit"] = True
+                    break
+                out[k] = self.resolve(v, stack, _budget=_budget, _depth_memo=_depth_memo, _state=_state)
+            return out
         if isinstance(node, list):
-            return [self.resolve(v, stack) for v in node]
+            out = []
+            for v in node:
+                if _budget[0] <= 0:
+                    _state["budget_hit"] = True
+                    break
+                out.append(self.resolve(v, stack, _budget=_budget, _depth_memo=_depth_memo, _state=_state))
+            return out
         return node
 
     def find_path(self, path):
@@ -159,18 +224,47 @@ class Spec:
                 return p
         return None
 
-    def operation(self, method, path):
+    def raw_operation(self, method, path):
+        """Locate (spec_path, raw_path_item, raw_op) resolving only top-level
+        local $refs on the path item and operation (no recursive expansion)."""
         p = self.find_path(path)
         if p is None:
             return None, None, None
-        item = self.resolve(self.paths[p])
-        op = item.get(method.lower())
-        if op is None:
-            return p, item, None
-        params = list(item.get("parameters") or []) + list(op.get("parameters") or [])
-        op = dict(op)
-        op["_params"] = params
-        return p, item, op
+        m = method.lower()
+        key = (m, p)
+        if key in self._raw_op_cache:
+            return self._raw_op_cache[key]
+        raw_item = _resolve_ref_dict(self.paths.get(p), self.doc)
+        if not isinstance(raw_item, dict):
+            res = (p, {}, None)
+        else:
+            raw_op = _resolve_ref_dict(raw_item.get(m), self.doc)
+            res = (p, raw_item, raw_op if isinstance(raw_op, dict) else None)
+        self._raw_op_cache[key] = res
+        return res
+
+    def operation(self, method, path):
+        p, raw_item, raw_op = self.raw_operation(method, path)
+        if p is None or raw_op is None:
+            return p, raw_item, None
+        m = method.lower()
+        key = (m, p)
+        if key in self._op_cache:
+            return self._op_cache[key]
+        item_params = self.resolve(raw_item.get("parameters") or [])
+        op = self.resolve(raw_op)
+        if not isinstance(op, dict):
+            res = (p, raw_item, None)
+        else:
+            op_params = op.get("parameters")
+            params = (list(item_params) if isinstance(item_params, list) else []) + (
+                list(op_params) if isinstance(op_params, list) else []
+            )
+            op = dict(op)
+            op["_params"] = params
+            res = (p, raw_item, op)
+        self._op_cache[key] = res
+        return res
 
 
 def merge_schema(s):
@@ -178,34 +272,58 @@ def merge_schema(s):
     if not isinstance(s, dict):
         return {}, set(), None
     props, req, addl = {}, set(), s.get("additionalProperties")
-    parts = [s] + list(s.get("allOf") or [])
+    raw_allof = s.get("allOf")
+    parts = [s] + (list(raw_allof) if isinstance(raw_allof, list) else [])
     for part in parts:
-        props.update(part.get("properties") or {})
-        req.update(part.get("required") or [])
+        if not isinstance(part, dict):
+            continue
+        p = part.get("properties")
+        if isinstance(p, dict):
+            props.update(p)
+        r = part.get("required")
+        if isinstance(r, list):
+            req.update(x for x in r if isinstance(x, str))
         if part.get("additionalProperties") is False:
             addl = False
     return props, req, addl
 
 
 def body_schema(op):
+    if not isinstance(op, dict):
+        return None
     rb = op.get("requestBody")
-    if rb:
-        for ct, c in (rb.get("content") or {}).items():
-            return c.get("schema") or {}
-    for p in op["_params"]:
-        if p.get("in") == "body":
-            return p.get("schema") or {}
+    if isinstance(rb, dict):
+        content = rb.get("content")
+        if isinstance(content, dict):
+            for ct, c in content.items():
+                if isinstance(c, dict):
+                    sc = c.get("schema")
+                    return sc if isinstance(sc, dict) else {}
+    for p in op.get("_params") or []:
+        if isinstance(p, dict) and p.get("in") == "body":
+            sc = p.get("schema")
+            return sc if isinstance(sc, dict) else {}
     return None
 
 
 def success_schema(op):
-    for code, r in (op.get("responses") or {}).items():
-        if not str(code).startswith("2"):
+    if not isinstance(op, dict):
+        return None
+    responses = op.get("responses")
+    if not isinstance(responses, dict):
+        return None
+    for code, r in responses.items():
+        if not str(code).startswith("2") or not isinstance(r, dict):
             continue
-        for ct, c in (r.get("content") or {}).items():
-            return c.get("schema") or {}
+        content = r.get("content")
+        if isinstance(content, dict):
+            for ct, c in content.items():
+                if isinstance(c, dict):
+                    sc = c.get("schema")
+                    return sc if isinstance(sc, dict) else {}
         if "schema" in r:
-            return r["schema"]
+            sc = r["schema"]
+            return sc if isinstance(sc, dict) else {}
     return None
 
 
@@ -216,7 +334,24 @@ _RECEIPT_ANNOTATIONS = frozenset({
 _RECEIPT_OBJECT_KEYS = frozenset({"type", "properties", "required", "additionalProperties", "nullable", "x-nullable"})
 _RECEIPT_STRING_KEYS = frozenset({"type", "format", "minLength", "maxLength", "nullable", "x-nullable"})
 _RECEIPT_INTEGER_KEYS = frozenset({"type", "format", "minimum", "maximum", "exclusiveMaximum", "nullable", "x-nullable"})
+_SIBLING_STRING_KEYS = frozenset({"type", "format", "minLength", "maxLength", "enum", "nullable", "x-nullable"})
+_SIBLING_NUMERIC_KEYS = frozenset({
+    "type", "format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+    "enum", "nullable", "x-nullable",
+})
+_SIBLING_BOOL_KEYS = frozenset({"type", "enum", "nullable", "x-nullable"})
+_SIBLING_NULL_KEYS = frozenset({"type", "nullable", "x-nullable"})
+_SIBLING_ARRAY_KEYS = frozenset({"type", "items", "minItems", "maxItems", "nullable", "x-nullable"})
+_SIBLING_OBJECT_KEYS = frozenset({
+    "type", "properties", "required", "additionalProperties",
+    "minProperties", "maxProperties", "nullable", "x-nullable",
+})
 _INT_FORMAT_MAX = {"int32": 2147483647, "int64": 9223372036854775807}
+_INT_FORMAT_RANGE = {
+    "int32": (-2147483648, 2147483647),
+    "int64": (-9223372036854775808, 9223372036854775807),
+}
+_NUM_FORMATS = frozenset({"float", "double"})
 _MAX_RECEIPT_REF_DEPTH = 20
 
 
@@ -239,6 +374,12 @@ def _check_non_nullable(schema):
     if "nullable" in schema and schema["nullable"] is not False:
         return False
     if "x-nullable" in schema and schema["x-nullable"] is not False:
+        return False
+    return True
+
+
+def _check_not_write_only(schema):
+    if "writeOnly" in schema and schema["writeOnly"] is not False:
         return False
     return True
 
@@ -270,19 +411,31 @@ def _resolve_ref_dict(node, doc):
     return cur if isinstance(cur, dict) else None
 
 
-def _unwrap_receipt_schema(schema, doc=None):
+def _unwrap_receipt_schema(schema, doc=None, budget=None, active_refs=None,
+                           reject_nullable=True, reject_write_only=True, out_refs=None):
     """Resolve local $ref and trivial single-item allOf wrappers along a receipt
-    path with cycle protection and a strict depth bound (fail-closed)."""
+    path with cycle protection and strict depth and node budgets (fail-closed)."""
     cur = schema
-    seen_refs = set()
+    seen_refs = set(active_refs) if active_refs else set()
     sibling_types = []
     steps = 0
     while isinstance(cur, dict):
+        if budget is not None:
+            if budget[0] <= 0:
+                return None
+            budget[0] -= 1
         if steps >= _MAX_RECEIPT_REF_DEPTH:
             return None
-        if "$ref" in cur:
-            if not _check_non_nullable(cur):
+        if reject_nullable and not _check_non_nullable(cur):
+            return None
+        if reject_write_only and not _check_not_write_only(cur):
+            return None
+        if not reject_nullable:
+            if "nullable" in cur and not isinstance(cur["nullable"], bool):
                 return None
+            if "x-nullable" in cur and not isinstance(cur["x-nullable"], bool):
+                return None
+        if "$ref" in cur:
             ref = cur.get("$ref")
             if not isinstance(ref, str) or ref in seen_refs:
                 return None
@@ -299,12 +452,12 @@ def _unwrap_receipt_schema(schema, doc=None):
             if target is None:
                 return None
             seen_refs.add(ref)
+            if out_refs is not None:
+                out_refs.append(ref)
             cur = target
             steps += 1
             continue
         if "allOf" in cur:
-            if not _check_non_nullable(cur):
-                return None
             parts = cur.get("allOf")
             if not isinstance(parts, list) or len(parts) != 1:
                 return None
@@ -315,7 +468,7 @@ def _unwrap_receipt_schema(schema, doc=None):
             cur = parts[0]
             steps += 1
             continue
-        if any(cur.get("type") != st for st in sibling_types):
+        if sibling_types and any(cur.get("type") != st for st in sibling_types):
             return None
         return cur
     return None
@@ -330,7 +483,7 @@ def _has_exact_type(schema, want):
 
 def _is_strict_receipt_object(schema):
     """Fail-closed allowlist for a simple JSON object along a receipt path."""
-    if not isinstance(schema, dict) or not _check_non_nullable(schema):
+    if not isinstance(schema, dict) or not _check_non_nullable(schema) or not _check_not_write_only(schema):
         return False
     for k in schema:
         if k not in _RECEIPT_OBJECT_KEYS and not _is_receipt_annotation(k):
@@ -349,11 +502,359 @@ def _is_strict_receipt_object(schema):
     return True
 
 
-def typed_id_schema(schema, want_type, doc=None):
-    """Fail-closed allowlist check that schema is a simple non-null scalar of
-    want_type ('integer' for receipt.Number, 'string' for string receipts)."""
-    cur = _unwrap_receipt_schema(schema, doc)
-    if not isinstance(cur, dict) or not _check_non_nullable(cur):
+def _check_sibling_numeric(cur, is_int, is_nullable):
+    for k in cur:
+        if k not in _SIBLING_NUMERIC_KEYS and not _is_receipt_annotation(k):
+            return False
+    lo, lo_excl = None, False
+    hi, hi_excl = None, False
+    if "format" in cur:
+        fmt = cur["format"]
+        if not isinstance(fmt, str):
+            return False
+        if is_int:
+            if fmt not in _INT_FORMAT_RANGE:
+                return False
+            lo, hi = _INT_FORMAT_RANGE[fmt]
+        else:
+            if fmt not in _NUM_FORMATS:
+                return False
+    has_min = "minimum" in cur
+    if has_min:
+        mn = cur["minimum"]
+        if not _is_finite_number(mn):
+            return False
+        if lo is None or mn > lo:
+            lo, lo_excl = mn, False
+    if "exclusiveMinimum" in cur:
+        ex = cur["exclusiveMinimum"]
+        if isinstance(ex, bool):
+            if not has_min:
+                return False
+            if ex and (lo is None or cur["minimum"] >= lo):
+                lo, lo_excl = cur["minimum"], True
+        elif _is_finite_number(ex):
+            if lo is None or ex > lo or (ex == lo and not lo_excl):
+                lo, lo_excl = ex, True
+        else:
+            return False
+    has_max = "maximum" in cur
+    if has_max:
+        mx = cur["maximum"]
+        if not _is_finite_number(mx):
+            return False
+        if hi is None or mx < hi:
+            hi, hi_excl = mx, False
+    if "exclusiveMaximum" in cur:
+        ex = cur["exclusiveMaximum"]
+        if isinstance(ex, bool):
+            if not has_max:
+                return False
+            if ex and (hi is None or cur["maximum"] <= hi):
+                hi, hi_excl = cur["maximum"], True
+        elif _is_finite_number(ex):
+            if hi is None or ex < hi or (ex == hi and not hi_excl):
+                hi, hi_excl = ex, True
+        else:
+            return False
+    if is_int:
+        int_lo = None if lo is None else (math.floor(lo) + 1 if lo_excl else math.ceil(lo))
+        int_hi = None if hi is None else (math.ceil(hi) - 1 if hi_excl else math.floor(hi))
+        if int_lo is not None and int_hi is not None and int_lo > int_hi:
+            return False
+        if "enum" in cur:
+            enum = cur["enum"]
+            if not isinstance(enum, list) or not enum:
+                return False
+            def _ok_int(v):
+                if v is None:
+                    return is_nullable
+                if isinstance(v, bool) or not isinstance(v, int):
+                    return False
+                if int_lo is not None and v < int_lo:
+                    return False
+                if int_hi is not None and v > int_hi:
+                    return False
+                return True
+            if not any(_ok_int(v) for v in enum):
+                return False
+        return True
+    if lo is not None and hi is not None:
+        if lo > hi or (lo == hi and (lo_excl or hi_excl)):
+            return False
+    if "enum" in cur:
+        enum = cur["enum"]
+        if not isinstance(enum, list) or not enum:
+            return False
+        def _ok_num(v):
+            if v is None:
+                return is_nullable
+            if not _is_finite_number(v):
+                return False
+            if lo is not None and (v < lo or (lo_excl and v == lo)):
+                return False
+            if hi is not None and (v > hi or (hi_excl and v == hi)):
+                return False
+            return True
+        if not any(_ok_num(v) for v in enum):
+            return False
+    return True
+
+
+def _check_satisfiable_unwrapped_sibling(cur, doc, budget, active_refs, memo):
+    is_nullable = (cur.get("nullable") is True) or (cur.get("x-nullable") is True)
+    if "type" in cur:
+        raw_t = cur["type"]
+        if isinstance(raw_t, str):
+            base_type = raw_t
+        elif isinstance(raw_t, list) and raw_t and all(isinstance(x, str) for x in raw_t):
+            non_null = [x for x in raw_t if x != "null"]
+            if "null" in raw_t:
+                is_nullable = True
+            if len(non_null) == 0:
+                base_type = "null"
+            elif len(non_null) == 1:
+                base_type = non_null[0]
+            else:
+                return False
+        else:
+            return False
+    else:
+        if any(k in cur for k in ("properties", "required", "additionalProperties", "minProperties", "maxProperties")):
+            base_type = "object"
+        elif any(k in cur for k in ("items", "minItems", "maxItems")):
+            base_type = "array"
+        elif "enum" in cur:
+            for k in cur:
+                if k not in ("enum", "nullable", "x-nullable") and not _is_receipt_annotation(k):
+                    return False
+            enum = cur["enum"]
+            return isinstance(enum, list) and len(enum) > 0
+        else:
+            for k in cur:
+                if k not in ("nullable", "x-nullable") and not _is_receipt_annotation(k):
+                    return False
+            return True
+
+    if base_type == "null":
+        for k in cur:
+            if k not in _SIBLING_NULL_KEYS and not _is_receipt_annotation(k):
+                return False
+        return True
+
+    if base_type == "boolean":
+        for k in cur:
+            if k not in _SIBLING_BOOL_KEYS and not _is_receipt_annotation(k):
+                return False
+        if "enum" in cur:
+            enum = cur["enum"]
+            if not isinstance(enum, list) or not enum:
+                return False
+            if not any((v is None and is_nullable) or isinstance(v, bool) for v in enum):
+                return False
+        return True
+
+    if base_type == "string":
+        for k in cur:
+            if k not in _SIBLING_STRING_KEYS and not _is_receipt_annotation(k):
+                return False
+        if "format" in cur and (not isinstance(cur["format"], str) or not cur["format"]):
+            return False
+        min_len = cur.get("minLength")
+        max_len = cur.get("maxLength")
+        if "minLength" in cur and (isinstance(min_len, bool) or not isinstance(min_len, int) or min_len < 0):
+            return False
+        if "maxLength" in cur and (isinstance(max_len, bool) or not isinstance(max_len, int) or max_len < 0):
+            return False
+        if min_len is not None and max_len is not None and min_len > max_len:
+            return False
+        if "enum" in cur:
+            enum = cur["enum"]
+            if not isinstance(enum, list) or not enum:
+                return False
+            def _ok_str(v):
+                if v is None:
+                    return is_nullable
+                if not isinstance(v, str):
+                    return False
+                if min_len is not None and len(v) < min_len:
+                    return False
+                if max_len is not None and len(v) > max_len:
+                    return False
+                return True
+            if not any(_ok_str(v) for v in enum):
+                return False
+        return True
+
+    if base_type == "integer":
+        return _check_sibling_numeric(cur, is_int=True, is_nullable=is_nullable)
+
+    if base_type == "number":
+        return _check_sibling_numeric(cur, is_int=False, is_nullable=is_nullable)
+
+    if base_type == "array":
+        for k in cur:
+            if k not in _SIBLING_ARRAY_KEYS and not _is_receipt_annotation(k):
+                return False
+        min_items = cur.get("minItems")
+        max_items = cur.get("maxItems")
+        if "minItems" in cur and (isinstance(min_items, bool) or not isinstance(min_items, int) or min_items < 0):
+            return False
+        if "maxItems" in cur and (isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < 0):
+            return False
+        if min_items is not None and max_items is not None and min_items > max_items:
+            return False
+        if "items" in cur:
+            items = cur["items"]
+            if not _is_satisfiable_receipt_sibling(items, doc, budget=budget, active_refs=active_refs, memo=memo):
+                return False
+        return True
+
+    if base_type == "object":
+        for k in cur:
+            if k not in _SIBLING_OBJECT_KEYS and not _is_receipt_annotation(k):
+                return False
+        props = cur.get("properties")
+        if "properties" in cur and not isinstance(props, dict):
+            return False
+        props = props or {}
+        req_fields = cur.get("required")
+        if "required" in cur:
+            if not isinstance(req_fields, list) or any(not isinstance(x, str) for x in req_fields):
+                return False
+        else:
+            req_fields = []
+        min_p = cur.get("minProperties")
+        max_p = cur.get("maxProperties")
+        if "minProperties" in cur and (isinstance(min_p, bool) or not isinstance(min_p, int) or min_p < 0):
+            return False
+        if "maxProperties" in cur and (isinstance(max_p, bool) or not isinstance(max_p, int) or max_p < 0):
+            return False
+        if min_p is not None and max_p is not None and min_p > max_p:
+            return False
+        req_set = set(req_fields)
+        if max_p is not None and len(req_set) > max_p:
+            return False
+        has_addl = "additionalProperties" in cur
+        addl = cur.get("additionalProperties")
+        if has_addl:
+            if addl is False:
+                if any(r not in props for r in req_set):
+                    return False
+                if min_p is not None and min_p > len(props):
+                    return False
+            elif addl is True:
+                pass
+            elif isinstance(addl, dict):
+                if not _is_satisfiable_receipt_sibling(addl, doc, budget=budget, active_refs=active_refs, memo=memo):
+                    return False
+            else:
+                return False
+        seen_req = set()
+        for r in req_fields:
+            if r in seen_req:
+                continue
+            seen_req.add(r)
+            if r in props:
+                if not _is_satisfiable_receipt_sibling(props[r], doc, budget=budget, active_refs=active_refs, memo=memo):
+                    return False
+        if has_addl and addl is False and min_p is not None and min_p > len(req_set):
+            need = min_p - len(req_set)
+            sat = 0
+            for pname, pschema in props.items():
+                if pname in req_set:
+                    continue
+                if _is_satisfiable_receipt_sibling(pschema, doc, budget=budget, active_refs=active_refs, memo=memo):
+                    sat += 1
+                    if sat >= need:
+                        break
+            if sat < need:
+                return False
+        return True
+
+    return False
+
+
+def _is_satisfiable_receipt_sibling(schema, doc=None, budget=None, active_refs=frozenset(), memo=None):
+    """Fail-closed allowlist check that a required sibling property on a receipt
+    object is supported and has consistent simple bounds within the node budget."""
+    if budget is None:
+        budget = [_MAX_RECEIPT_NODES]
+    if memo is None:
+        memo = {}
+    if not isinstance(schema, dict):
+        return False
+    if len(active_refs) >= _MAX_RECEIPT_REF_DEPTH:
+        return False
+    # Unwrap any trivial single-item allOf wrapper before checking the $ref memo
+    # so DAGs using allOf: [{$ref: ...}] also benefit from memoization.
+    head = schema
+    allof_steps = 0
+    while isinstance(head, dict) and "allOf" in head:
+        if budget[0] <= 0 or allof_steps >= _MAX_RECEIPT_REF_DEPTH:
+            return False
+        budget[0] -= 1
+        if "nullable" in head and not isinstance(head["nullable"], bool):
+            return False
+        if "x-nullable" in head and not isinstance(head["x-nullable"], bool):
+            return False
+        parts = head.get("allOf")
+        if not isinstance(parts, list) or len(parts) != 1:
+            return False
+        for k in head:
+            if k not in ("allOf", "nullable", "x-nullable") and not _is_receipt_annotation(k):
+                return False
+        head = parts[0]
+        allof_steps += 1
+    if not isinstance(head, dict):
+        return False
+    cache_key = None
+    if "$ref" in head:
+        ref = head.get("$ref")
+        if not isinstance(ref, str) or ref in active_refs:
+            return False
+        st = head.get("type")
+        if "type" in head and (not isinstance(st, str) or not st):
+            return False
+        if "nullable" in head and not isinstance(head["nullable"], bool):
+            return False
+        if "x-nullable" in head and not isinstance(head["x-nullable"], bool):
+            return False
+        for k in head:
+            if k not in ("$ref", "nullable", "x-nullable", "type") and not _is_receipt_annotation(k):
+                return False
+        cache_key = (ref, st if "type" in head else None)
+        if cache_key in memo:
+            if budget[0] <= 0:
+                return False
+            budget[0] -= 1
+            return memo[cache_key]
+    traversed = []
+    cur = _unwrap_receipt_schema(
+        head,
+        doc,
+        budget=budget,
+        active_refs=active_refs,
+        reject_nullable=False,
+        reject_write_only=False,
+        out_refs=traversed,
+    )
+    if not isinstance(cur, dict):
+        return False
+    next_active = active_refs.union(traversed)
+    if len(next_active) > _MAX_RECEIPT_REF_DEPTH:
+        return False
+    ok = _check_satisfiable_unwrapped_sibling(cur, doc, budget, next_active, memo)
+    if ok and cache_key is not None:
+        memo[cache_key] = True
+    return ok
+
+
+def typed_id_schema(schema, want_type, doc=None, budget=None):
+    """Fail-closed allowlist check that schema is a simple non-null readable
+    scalar of want_type ('integer' for receipt.Number, 'string' for string receipts)."""
+    cur = _unwrap_receipt_schema(schema, doc, budget=budget, reject_nullable=True, reject_write_only=True)
+    if not isinstance(cur, dict) or not _check_non_nullable(cur) or not _check_not_write_only(cur):
         return False
     if not _has_exact_type(cur, want_type):
         return False
@@ -380,7 +881,7 @@ def typed_id_schema(schema, want_type, doc=None):
         int_max = None
         if "format" in cur:
             fmt = cur["format"]
-            if fmt not in _INT_FORMAT_MAX:
+            if not isinstance(fmt, str) or fmt not in _INT_FORMAT_MAX:
                 return False
             int_max = _INT_FORMAT_MAX[fmt]
         if "minimum" in cur:
@@ -415,20 +916,33 @@ def typed_id_schema(schema, want_type, doc=None):
     return False
 
 
-def _walk_receipt_leaf(schema, dotted, doc=None):
+def _walk_receipt_leaf(schema, dotted, doc=None, budget=None, sibling_memo=None):
     """Follow a plain dot-separated object property path (e.g. 'version.id')
-    through strict fail-closed object schemas; return the leaf schema or None."""
+    through strict fail-closed object schemas, checking required sibling
+    properties along the path; return the leaf schema or None."""
     segs = dotted.split(".")
     if not segs or any(not s or "[" in s or "]" in s for s in segs):
         return None
+    if budget is None:
+        budget = [_MAX_RECEIPT_NODES]
+    if sibling_memo is None:
+        sibling_memo = {}
     cur = schema
     for seg in segs:
-        cur = _unwrap_receipt_schema(cur, doc)
+        cur = _unwrap_receipt_schema(cur, doc, budget=budget, reject_nullable=True, reject_write_only=True)
         if not _is_strict_receipt_object(cur):
             return None
         props = cur["properties"]
         if seg not in props:
             return None
+        for req_name in cur.get("required") or ():
+            if req_name == seg:
+                continue
+            if req_name in props:
+                if not _is_satisfiable_receipt_sibling(
+                    props[req_name], doc, budget=budget, active_refs=frozenset(), memo=sibling_memo
+                ):
+                    return None
         cur = props[seg]
     return cur
 
@@ -462,9 +976,12 @@ def success_schemas(op, doc=None):
 
 def variants(s):
     """A schema or, for oneOf/anyOf, each alternative (allOf is merged later)."""
-    if isinstance(s, dict) and (s.get("oneOf") or s.get("anyOf")):
-        return list(s.get("oneOf") or s.get("anyOf"))
-    return [s]
+    if isinstance(s, dict):
+        for k in ("oneOf", "anyOf"):
+            alts = s.get(k)
+            if isinstance(alts, list) and alts:
+                return [a for a in alts if isinstance(a, dict)]
+    return [s] if isinstance(s, dict) else []
 
 
 # Explicit create receipt contracts matching Go decoders (receipt.Decode /
@@ -504,13 +1021,16 @@ def receipt_matches(op, req, receipt_field, receipt_type, doc=None):
     schemas = success_schemas(op, doc=doc)
     if not schemas:
         return False
+    budget = [_MAX_RECEIPT_NODES]
+    sibling_memo = {}
     for ss in schemas:
         if ss is None:
             return False
-        leaf = _walk_receipt_leaf(ss, receipt_field, doc=doc)
-        if leaf is None or not typed_id_schema(leaf, receipt_type, doc=doc):
+        leaf = _walk_receipt_leaf(ss, receipt_field, doc=doc, budget=budget, sibling_memo=sibling_memo)
+        if leaf is None or not typed_id_schema(leaf, receipt_type, doc=doc, budget=budget):
             return False
     return True
+
 
 def walk(schema, dotted):
     """Follow `a.b[].c` through a schema; return the leaf schema or None.
@@ -522,6 +1042,8 @@ def walk(schema, dotted):
     if isinstance(cur, dict) and cur.get("type") == "array" and not segs[0].startswith("[]"):
         cur = cur.get("items") or {}
     for seg in segs:
+        if not isinstance(cur, dict):
+            return None
         is_list = seg.endswith("[]")
         name = seg[:-2] if is_list else seg
         if name:
@@ -535,34 +1057,50 @@ def walk(schema, dotted):
                 return None
             cur = found
         if is_list:
-            if cur.get("type") != "array" and "items" not in cur:
+            if not isinstance(cur, dict) or (cur.get("type") != "array" and "items" not in cur):
                 return None
             cur = cur.get("items") or {}
-    return cur
+    return cur if isinstance(cur, dict) else None
 
 
-def schema_fields(schema, prefix="", depth=0):
+def schema_fields(schema, prefix="", depth=0, _budget=None):
     """Every field path of schema, as `a.b[].c`, with its flags: readOnly,
     deprecated, and mini (a field of an object with no more than id and
     name). A top-level array is entered without `[]`, as walk() does."""
     out = {}
-    if not isinstance(schema, dict) or depth > 12 or schema.get("x-recursive"):
+    if _budget is None:
+        _budget = [_MAX_SCHEMA_FIELDS_NODES]
+    if not isinstance(schema, dict) or depth > 12 or schema.get("x-recursive") or _budget[0] <= 0:
         return out
+    _budget[0] -= 1
     if depth == 0 and schema.get("type") == "array":
         schema = schema.get("items") or {}
+        if not isinstance(schema, dict):
+            return out
     for v in variants(schema):
+        if _budget[0] <= 0:
+            break
         props, _, _ = merge_schema(v)
         mini = depth > 0 and set(props) <= {"id", "name"}
         for name, sub in props.items():
+            if _budget[0] <= 0:
+                break
             if not isinstance(sub, dict):
                 continue
             path = prefix + name
             inner = sub
-            while isinstance(inner, dict) and (inner.get("type") == "array" or "items" in inner) and not inner.get("properties"):
+            arr_depth = 0
+            while (
+                isinstance(inner, dict)
+                and (inner.get("type") == "array" or "items" in inner)
+                and not inner.get("properties")
+                and arr_depth < 12
+            ):
                 path += "[]"
                 inner = inner.get("items") or {}
+                arr_depth += 1
             out.setdefault(path, {"readOnly": bool(sub.get("readOnly")), "deprecated": bool(sub.get("deprecated")), "mini": mini})
-            for k, meta in schema_fields(inner, path + ".", depth + 1).items():
+            for k, meta in schema_fields(inner, path + ".", depth + 1, _budget=_budget).items():
                 out.setdefault(k, meta)
     return out
 
@@ -570,10 +1108,21 @@ def schema_fields(schema, prefix="", depth=0):
 def request_fields(spec, req):
     """The fields of a request the baseline keeps: the answer of a GET, the
     body of any other method. None when the spec has no such operation."""
-    _, _, op = spec.operation(req["method"], req["path"])
-    if op is None:
+    _, raw_item, raw_op = spec.raw_operation(req["method"], req["path"])
+    if raw_op is None:
         return None
-    schema = success_schema(op) if req["method"] == "GET" else body_schema(op)
+    if req["method"] == "GET":
+        _, _, op = spec.operation(req["method"], req["path"])
+        schema = success_schema(op) if op is not None else None
+    else:
+        raw_rb = _resolve_ref_dict(raw_op.get("requestBody"), spec.doc) if isinstance(raw_op.get("requestBody"), dict) else None
+        if raw_rb is not None:
+            schema = body_schema({"requestBody": spec.resolve(raw_rb), "_params": []})
+        else:
+            item_p = raw_item.get("parameters")
+            op_p = raw_op.get("parameters")
+            raw_params = (list(item_p) if isinstance(item_p, list) else []) + (list(op_p) if isinstance(op_p, list) else [])
+            schema = body_schema({"_params": spec.resolve(raw_params)})
     return schema_fields(schema) if schema else {}
 
 
@@ -689,7 +1238,8 @@ def spec_enum(spec, name):
             if isinstance(node.get("enum"), list):
                 return list(node["enum"])
             # A field that wraps its enum: an array of it, or allOf of one.
-            inner = [node.get("items")] if node.get("type") == "array" else list(node.get("allOf") or [])
+            raw_allof = node.get("allOf")
+            inner = [node.get("items")] if node.get("type") == "array" else (list(raw_allof) if isinstance(raw_allof, list) else [])
             node = next((n for n in inner if isinstance(n, dict)), None)
         return None
 
@@ -750,12 +1300,28 @@ def check_request(spec, req):
         out.append([level, fid, text])
 
     method, path = req["method"], req["path"]
-    p, item, op = spec.operation(method, path)
+    p, raw_item, raw_op = spec.raw_operation(method, path)
     if p is None:
         add("error", "path-missing", f"путь {path} отсутствует в спецификации")
         return out
+    if raw_op is None:
+        have = [m.upper() for m in (raw_item or {}) if m in METHODS]
+        add("error", "method-missing", f"метод {method} не описан для {p} (есть: {', '.join(have)})")
+        return out
+
+    # Evaluate explicit create receipt contracts on the raw (unresolved) response
+    # schema BEFORE full Spec.resolve(), expanding $ref lazily within a budget.
+    receipt_contract_info = None
+    receipt_contract_ok = None
+    if req.get("creates") and method != "GET" and not re.search(r"/\{[^}]+\}/action$", path):
+        receipt_contract_info = receipt_contract(req)
+        if receipt_contract_info is not None:
+            receipt_field, receipt_type = receipt_contract_info
+            receipt_contract_ok = receipt_matches(raw_op, req, receipt_field, receipt_type, doc=spec.doc)
+
+    _, item, op = spec.operation(method, path)
     if op is None:
-        have = [m.upper() for m in item if m in METHODS]
+        have = [m.upper() for m in (item or {}) if m in METHODS]
         add("error", "method-missing", f"метод {method} не описан для {p} (есть: {', '.join(have)})")
         return out
     if p != path:
@@ -764,7 +1330,7 @@ def check_request(spec, req):
         add("warn", "deprecated", "операция помечена deprecated")
 
     # --- query ---
-    declared = {q["name"]: q for q in op["_params"] if q.get("in") == "query"}
+    declared = {q["name"]: q for q in op["_params"] if isinstance(q, dict) and q.get("in") == "query" and "name" in q}
     sent = {}
     for q in req.get("query", []):
         name, _, val = q.partition("=")
@@ -777,9 +1343,9 @@ def check_request(spec, req):
             add("warn", f"query-unknown:{name}", f"query-параметр `{name}` не описан в спецификации")
             continue
         sch = param_schema(declared[name])
-        if val.lstrip("-").isdigit() and "maximum" in sch and int(val) > sch["maximum"]:
+        if val.lstrip("-").isdigit() and "maximum" in sch and _is_finite_number(sch["maximum"]) and int(val) > sch["maximum"]:
             add("error", f"query-max:{name}", f"`{name}={val}` больше максимума {sch['maximum']}")
-        if sch.get("enum") and val and val not in [str(e) for e in sch["enum"]]:
+        if isinstance(sch.get("enum"), list) and sch["enum"] and val and val not in [str(e) for e in sch["enum"]]:
             add("error", f"query-enum:{name}", f"`{name}={val}` вне enum {sch['enum']}")
     if "limit" in declared or "pageSize" in declared or "page_size" in declared or "pageToken" in declared or "page_token" in declared:
         if not req.get("paginates"):
@@ -793,7 +1359,7 @@ def check_request(spec, req):
             add("warn", "body-undeclared", "тело запроса не описано в спецификации")
         else:
             if bs.get("type") == "array":
-                bs = bs.get("items") or {}
+                bs = bs.get("items") if isinstance(bs.get("items"), dict) else {}
             props, required, addl = merge_schema(bs)
             sent_top = {f.split(".")[0].rstrip("[]") for f in body_sent}
             for f in required:
@@ -805,7 +1371,7 @@ def check_request(spec, req):
                 if not isinstance(sub, dict):
                     continue
                 if sub.get("type") == "array":
-                    sub = sub.get("items") or {}
+                    sub = sub.get("items") if isinstance(sub.get("items"), dict) else {}
                     sent_sub = {f.split(".")[1].rstrip("[]") for f in body_sent if f.startswith(top + "[].") }
                 else:
                     sent_sub = {f.split(".")[1].rstrip("[]") for f in body_sent if f.startswith(top + ".")}
@@ -826,7 +1392,7 @@ def check_request(spec, req):
                 elif "." in f or "[]" in f:
                     if walk(bs, f) is None:
                         add("warn", f"body-unknown:{f}", f"поле тела `{f}` не описано")
-    elif bs is not None and (op.get("requestBody") or {}).get("required"):
+    elif bs is not None and isinstance(op.get("requestBody"), dict) and op["requestBody"].get("required"):
         props, required, _ = merge_schema(bs)
         if required:
             add("error", "body-missing", f"спецификация требует тело с полями {sorted(required)}")
@@ -839,16 +1405,13 @@ def check_request(spec, req):
     # second one (backup_restore, #1580). Such a request says what holds its
     # repeat: "accepted" with the test, or why a second is not made.
     if req.get("creates") and method != "GET":
-        contract = receipt_contract(req)
         if re.search(r"/\{[^}]+\}/action$", path):
             add("error", "create-answer-no-id",
                 "создание — действие над другим ресурсом: ответ называет его, а не созданное; повтор принятого запроса, "
                 "ресурс которого ещё не в списке, шлёт второй — объявите в accepted тест, который это держит")
-        elif contract is not None:
-            receipt_field, receipt_type = contract
-            raw_item = _resolve_ref_dict(spec.paths.get(p), spec.doc)
-            raw_op = _resolve_ref_dict((raw_item or {}).get(method.lower()), spec.doc)
-            if not receipt_matches(raw_op, req, receipt_field, receipt_type, doc=spec.doc):
+        elif receipt_contract_info is not None:
+            receipt_field, receipt_type = receipt_contract_info
+            if not receipt_contract_ok:
                 add("error", "create-answer-no-id",
                     f"ответ создания не несёт квитанцию `{receipt_field}` типа {receipt_type} в каждом успешном объекте: "
                     "повтор принятого запроса, ресурс которого ещё не в списке, шлёт второй — объявите в accepted тест, "
@@ -882,8 +1445,8 @@ def check_request(spec, req):
     # --- enums the code relies on ---
     for field, values in (req.get("enums") or {}).items():
         leaf = walk(rs or {}, field) if rs else None
-        enum = (leaf or {}).get("enum")
-        if not enum:
+        enum = leaf.get("enum") if isinstance(leaf, dict) else None
+        if not isinstance(enum, list) or not enum:
             add("info", f"enum-undeclared:{field}", f"для `{field}` спецификация не задаёт enum")
             continue
         missing = [v for v in values if v not in enum]
@@ -891,7 +1454,8 @@ def check_request(spec, req):
             add("warn", f"enum-unknown:{field}", f"код ждёт значения {missing} в `{field}`, в спецификации их нет (enum: {enum})")
 
     # --- statuses handled ---
-    documented = {str(c) for c in (op.get("responses") or {})}
+    responses = op.get("responses")
+    documented = {str(c) for c in responses} if isinstance(responses, dict) else set()
     for st in req.get("statuses", []):
         if str(st) not in documented:
             add("info", f"status-undocumented:{st}", f"код обрабатывает HTTP {st}, спецификация его не описывает")
