@@ -6,6 +6,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,10 @@ func checkPrivateDACL(t *testing.T, path string) {
 		}
 		if ace.Header.AceFlags&windows.INHERITED_ACE != 0 {
 			t.Errorf("%s: унаследованная запись: %s", path, sd)
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			t.Errorf("%s: неподдерживаемый тип ACE %d: %s", path, ace.Header.AceType, sd)
+			continue
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		switch {
@@ -412,5 +417,166 @@ func TestWindowsRestrictDirRootToOwner_ConcurrentNestedRepair(t *testing.T) {
 		}
 		checkPrivateDACL(t, parent)
 		checkPrivateDACL(t, child)
+	}
+}
+
+func TestWindowsRestrictDirRootToOwner_RejectsUnsupportedACETypeAndRepairs(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "callback-ace")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	user, err := currentUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Protected DACL that keeps canonical entries plus an ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+	// (XA) granting full access to Everyone.
+	sddl := fmt.Sprintf("D:P(A;OICI;FA;;;%[1]s)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(XA;OICI;FA;;;WD;(Member_of {SID(WD)}))", user)
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString(%q): %v", sddl, err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatalf("SetNamedSecurityInfo(callback ACE): %v", err)
+	}
+
+	gotSD, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	if err := verifyProtectedDirDACL(gotSD); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("verifyProtectedDirDACL(callback ACE) = %v, want os.ErrPermission", err)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	// When SetSecurityInfo is ineffective, RestrictDirRootToOwner must fail
+	// rather than accepting the callback ACE.
+	origSet := setDirProtectedDACL
+	t.Cleanup(func() { setDirProtectedDACL = origSet })
+	setDirProtectedDACL = func(windows.Handle, *windows.ACL) error { return nil }
+	if err := RestrictDirRootToOwner(root, dir); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("RestrictDirRootToOwner with no-op SetSecurityInfo = %v, want os.ErrPermission", err)
+	}
+
+	// Real SetSecurityInfo must run (bypassing fast path) and overwrite the DACL
+	// with the canonical owner-only protected DACL.
+	setCalls := 0
+	setDirProtectedDACL = func(h windows.Handle, newDACL *windows.ACL) error {
+		setCalls++
+		return origSet(h, newDACL)
+	}
+	if err := RestrictDirRootToOwner(root, dir); err != nil {
+		t.Fatalf("RestrictDirRootToOwner(callback ACE repair): %v", err)
+	}
+	if setCalls == 0 {
+		t.Fatalf("expected SetSecurityInfo to be called to strip callback ACE")
+	}
+	checkPrivateDACL(t, dir)
+
+	// Once repaired, a subsequent call takes the fast path without SetSecurityInfo.
+	setCalls = 0
+	if err := RestrictDirRootToOwner(root, dir); err != nil {
+		t.Fatalf("RestrictDirRootToOwner(repeat after repair): %v", err)
+	}
+	if setCalls != 0 {
+		t.Fatalf("repeat call invoked SetSecurityInfo %d times, want 0", setCalls)
+	}
+}
+
+func TestWindowsRestrictDirRootToOwner_RejectsUntrustedOwnerBeforeSetSecurityInfo(t *testing.T) {
+	base := t.TempDir()
+	dirPermissive := filepath.Join(base, "permissive")
+	if err := os.MkdirAll(dirPermissive, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:(A;OICI;FA;;;WD)(A;OICI;FA;;;BU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(dirPermissive, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	dirProtected := filepath.Join(base, "protected")
+	if err := MkdirPrivate(dirProtected); err != nil {
+		t.Fatal(err)
+	}
+
+	rootPermissive, err := os.OpenRoot(dirPermissive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootPermissive.Close()
+	rootProtected, err := os.OpenRoot(dirProtected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootProtected.Close()
+
+	foreignSID, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		t.Fatalf("CreateWellKnownSid: %v", err)
+	}
+
+	origOwner := dirSecurityOwner
+	origSet := setDirProtectedDACL
+	t.Cleanup(func() {
+		dirSecurityOwner = origOwner
+		setDirProtectedDACL = origSet
+	})
+
+	setCalled := false
+	setDirProtectedDACL = func(h windows.Handle, newDACL *windows.ACL) error {
+		setCalled = true
+		return origSet(h, newDACL)
+	}
+
+	// Untrusted owner must be rejected before SetSecurityInfo on both a permissive
+	// directory and an already-protected directory.
+	dirSecurityOwner = func(*windows.SECURITY_DESCRIPTOR) (*windows.SID, error) {
+		return foreignSID, nil
+	}
+	if err := RestrictDirRootToOwner(rootPermissive, dirPermissive); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("untrusted owner (permissive): err = %v, want os.ErrPermission", err)
+	}
+	if setCalled {
+		t.Fatalf("untrusted owner (permissive): SetSecurityInfo must not be called")
+	}
+	if who := ForeignAccess(dirPermissive, true); len(who) < 2 {
+		t.Fatalf("untrusted owner (permissive): DACL unexpectedly changed: %v", who)
+	}
+
+	if err := RestrictDirRootToOwner(rootProtected, dirProtected); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("untrusted owner (protected): err = %v, want os.ErrPermission", err)
+	}
+	if setCalled {
+		t.Fatalf("untrusted owner (protected): SetSecurityInfo must not be called")
+	}
+
+	// Nil owner SID must also be rejected before SetSecurityInfo.
+	dirSecurityOwner = func(*windows.SECURITY_DESCRIPTOR) (*windows.SID, error) {
+		return nil, nil
+	}
+	if err := RestrictDirRootToOwner(rootPermissive, dirPermissive); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("nil owner: err = %v, want os.ErrPermission", err)
+	}
+	if setCalled {
+		t.Fatalf("nil owner: SetSecurityInfo must not be called")
 	}
 }

@@ -341,11 +341,27 @@ func RestrictToOwner(path string, dir bool) error {
 // directory's protected DACL update and verification.
 var restrictDirMu sync.Mutex
 
+var (
+	dirSecurityOwner = func(sd *windows.SECURITY_DESCRIPTOR) (*windows.SID, error) {
+		owner, _, err := sd.Owner()
+		return owner, err
+	}
+	setDirProtectedDACL = func(handle windows.Handle, dacl *windows.ACL) error {
+		return windows.SetSecurityInfo(
+			handle,
+			windows.SE_FILE_OBJECT,
+			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+			nil, nil, dacl, nil,
+		)
+	}
+)
+
 // RestrictDirRootToOwner enforces owner-only protection strictly on the
 // already-opened directory handle of root (never by re-resolving fullPath),
 // reopening the handle with WRITE_DAC|READ_CONTROL without following reparse
-// points, verifying the effective DACL via GetSecurityInfo, and applying the
-// protected owner-only DACL via SetSecurityInfo when needed.
+// points, verifying the directory owner and effective DACL via
+// GetSecurityInfo, and applying the protected owner-only DACL via
+// SetSecurityInfo when needed.
 func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 	if root == nil {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
@@ -411,8 +427,13 @@ func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
 	}
 
-	gotSD, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	const dirSecInfo = windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
+
+	gotSD, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, dirSecInfo)
 	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	if err := verifyProtectedDirOwner(gotSD); err != nil {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
 	}
 	if verifyProtectedDirDACL(gotSD) == nil {
@@ -431,8 +452,11 @@ func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 	restrictDirMu.Lock()
 	defer restrictDirMu.Unlock()
 
-	gotSD, err = windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	gotSD, err = windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, dirSecInfo)
 	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+	}
+	if err := verifyProtectedDirOwner(gotSD); err != nil {
 		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
 	}
 	if verifyProtectedDirDACL(gotSD) == nil {
@@ -442,19 +466,17 @@ func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 	const maxAttempts = 3
 	var verifyErr error
 	for attempt := range maxAttempts {
-		setErr := windows.SetSecurityInfo(
-			handle,
-			windows.SE_FILE_OBJECT,
-			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-			nil, nil, dacl, nil,
-		)
+		setErr := setDirProtectedDACL(handle, dacl)
 		runtime.KeepAlive(sd)
 		if setErr != nil {
 			return &os.PathError{Op: "chmod", Path: fullPath, Err: setErr}
 		}
 
-		gotSD, err = windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		gotSD, err = windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, dirSecInfo)
 		if err != nil {
+			return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+		}
+		if err := verifyProtectedDirOwner(gotSD); err != nil {
 			return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
 		}
 		verifyErr = verifyProtectedDirDACL(gotSD)
@@ -466,6 +488,40 @@ func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 		}
 	}
 	return &os.PathError{Op: "chmod", Path: fullPath, Err: verifyErr}
+}
+
+func isTrustedDirPrincipal(sid *windows.SID, currentUser string) bool {
+	if sid == nil {
+		return false
+	}
+	return sid.String() == currentUser ||
+		sid.IsWellKnown(windows.WinLocalSystemSid) ||
+		sid.IsWellKnown(windows.WinBuiltinAdministratorsSid)
+}
+
+func verifyProtectedDirOwner(sd *windows.SECURITY_DESCRIPTOR) error {
+	if sd == nil {
+		return fmt.Errorf(i18n.T("missing security descriptor: %w", "отсутствует дескриптор безопасности: %w"), os.ErrPermission)
+	}
+	defer runtime.KeepAlive(sd)
+	owner, err := dirSecurityOwner(sd)
+	if err != nil {
+		return err
+	}
+	if owner == nil {
+		return fmt.Errorf(i18n.T("directory has nil owner: %w", "у каталога отсутствует владелец: %w"), os.ErrPermission)
+	}
+	user, err := currentUserSID()
+	if err != nil {
+		return err
+	}
+	if !isTrustedDirPrincipal(owner, user) {
+		return fmt.Errorf(
+			i18n.T("directory owned by untrusted principal %s: %w", "каталог принадлежит недоверенному субъекту %s: %w"),
+			accountName(owner), os.ErrPermission,
+		)
+	}
+	return nil
 }
 
 func verifyProtectedDirDACL(sd *windows.SECURITY_DESCRIPTOR) error {
@@ -501,7 +557,10 @@ func verifyProtectedDirDACL(sd *windows.SECURITY_DESCRIPTOR) error {
 			return fmt.Errorf(i18n.T("directory DACL retains inherited ACE: %w", "в DACL каталога осталась унаследованная запись: %w"), os.ErrPermission)
 		}
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
-			continue
+			return fmt.Errorf(
+				i18n.T("directory DACL contains unsupported ACE type %d: %w", "DACL каталога содержит неподдерживаемый тип ACE %d: %w"),
+				ace.Header.AceType, os.ErrPermission,
+			)
 		}
 		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		switch {
