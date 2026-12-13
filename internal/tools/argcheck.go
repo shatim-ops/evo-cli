@@ -130,9 +130,55 @@ func isAliasGroup(aliases [][]string, group []string) bool {
 	return false
 }
 
+// deferredBlankToOneOf reports whether k is a whitespace-only string in a
+// mutually exclusive group of tool's declaration where another string
+// argument in the same group is also given as a non-empty string, so
+// checkedExclusiveArgs's "not both" refusal wins over ruleArg's empty-value
+// refusal.
+func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
+	s, ok := v.(string)
+	if !ok || s == "" || strings.TrimSpace(s) != "" {
+		return false
+	}
+	for _, group := range exclusiveGroups(tool) {
+		if !slices.Contains(group, k) {
+			continue
+		}
+		for _, other := range group {
+			if other == k {
+				continue
+			}
+			if os, ok := args[other].(string); ok && os != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkedExclusiveArgs refuses mutually exclusive arguments and disagreeing
+// alias pairs before reference resolution, project-ownership probes, and
+// handler execution (D132, R4-11), while running after checkedCreateName and
+// keeping evo tools call's tool-error JSON body on stdout.
+func checkedExclusiveArgs(name string, next Handler) Handler {
+	if len(exclusiveGroups(name)) == 0 && len(decls[name].ArgAliases) == 0 &&
+		name != "tg_create" && name != "dns_record_create" {
+		return next
+	}
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if err := checkExclusiveStringArgs(name, args); err != nil {
+			return errResult(err), true
+		}
+		if err := checkPostRuleConflicts(name, args); err != nil {
+			return errResult(err), true
+		}
+		return next(ctx, args)
+	}
+}
+
 // checkExclusiveStringArgs refuses calls that pass two or more non-empty
-// strings in a mutually exclusive argument group of tool before ruleArg,
-// ref resolution, and project-ownership probes (D132, R4-11).
+// strings in a mutually exclusive argument group of tool before ref
+// resolution and project-ownership probes (D132, R4-11).
 func checkExclusiveStringArgs(tool string, args map[string]any) error {
 	for _, group := range exclusiveGroups(tool) {
 		given := 0
@@ -256,11 +302,11 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 					"Передайте %s как JSON %s (см. inputSchema инструмента).", k, typ))
 		}
 	}
-	if err := checkExclusiveStringArgs(name, args); err != nil {
-		return err
-	}
 	for k, v := range args {
 		p, _ := propOf(k)
+		if deferredBlankToOneOf(name, args, k, v) {
+			continue
+		}
 		if err := ruleArg(k, p, v); err != nil {
 			return err
 		}
@@ -286,9 +332,6 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 				args[k] = canon
 			}
 		}
-	}
-	if err := checkPostRuleConflicts(name, args); err != nil {
-		return err
 	}
 	var enabled string
 	for _, flag := range decls[name].ExclusiveFlags {

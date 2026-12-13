@@ -389,9 +389,9 @@ func TestArgs_BlankIDRefusedWithoutHTTP(t *testing.T) {
 }
 
 // Mutually exclusive arguments (including a blank ID paired with an alternative
-// argument) and disagreeing alias pairs must be refused USAGE inside CheckArgs
-// before reference resolution, project-ownership probes (--allow-project), or
-// handler execution, with zero HTTP calls in both unrestricted and bound modes.
+// argument) and disagreeing alias pairs must be refused USAGE before reference
+// resolution, project-ownership probes (--allow-project), or handler execution,
+// with zero HTTP calls in both unrestricted and bound modes.
 func TestOneOf_ConflictingAndBlankIDRefusedWithoutHTTP(t *testing.T) {
 	const (
 		id1 = "00000000-0000-4000-8000-000000000001"

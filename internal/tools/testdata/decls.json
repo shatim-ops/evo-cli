@@ -309,7 +309,7 @@
     "project": true,
     "untrusted": "{fields:[disks] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "type": "{list:list_disk_types field:name byName:false}"
+      "type": "{list:list_disk_types field:name byName:false foldName:false}"
     }
   },
   "disk_resize": {
@@ -469,7 +469,7 @@
     ],
     "untrusted": "{fields:[id name description state type ip_address vm subnet floating_ip security_groups allowed_address_pairs created_time modified_time] whole:false own:[] workload:true deep:false}",
     "completes": {
-      "interface_id": "{list:list_interfaces field:id byName:false}"
+      "interface_id": "{list:list_interfaces field:id byName:false foldName:false}"
     }
   },
   "k8s_add_addon": {
@@ -494,7 +494,7 @@
       "{arg:security_group_id kind:{en:security group ru:группа безопасности list:list_security_groups}}"
     ],
     "completes": {
-      "nodes_subnet_id": "{list:list_subnets field:id byName:false}"
+      "nodes_subnet_id": "{list:list_subnets field:id byName:false foldName:false}"
     },
     "no_completion": {
       "flavor": "a node flavor of k8s_options, not a VM flavor"
@@ -526,7 +526,7 @@
       "{arg:subnet_id kind:{en:subnet ru:подсеть list:list_subnets}}"
     ],
     "completes": {
-      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false}"
+      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false foldName:false}"
     },
     "no_completion": {
       "flavor": "a control-plane flavor of k8s_options, not a VM flavor"
@@ -646,7 +646,7 @@
     ],
     "untrusted": "{fields:[flavor] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false}"
+      "cluster_sa_id": "{list:iam_service_accounts field:id byName:false foldName:false}"
     },
     "no_completion": {
       "flavor": "a control-plane flavor of k8s_options, not a VM flavor"
@@ -684,8 +684,8 @@
       "description"
     ],
     "completes": {
-      "specification_id": "{list:kafka_specs field:id byName:false}",
-      "version_id": "{list:kafka_versions field:id byName:false}"
+      "specification_id": "{list:kafka_specs field:id byName:false foldName:false}",
+      "version_id": "{list:kafka_versions field:id byName:false foldName:false}"
     }
   },
   "kafka_delete": {
@@ -720,7 +720,7 @@
     ],
     "untrusted": "{fields:[availability_zone resolved_version_name specifications] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "version_id": "{list:kafka_versions field:id byName:false}"
+      "version_id": "{list:kafka_versions field:id byName:false foldName:false}"
     }
   },
   "kafka_versions": {
@@ -800,9 +800,9 @@
     ],
     "untrusted": "{fields:[interfaces] whole:false own:[] workload:true deep:false}",
     "completes": {
-      "security_group": "{list:list_security_groups field:id byName:true}",
-      "subnet": "{list:list_subnets field:id byName:true}",
-      "vm": "{list:vm_list field:id byName:true}"
+      "security_group": "{list:list_security_groups field:id byName:true foldName:false}",
+      "subnet": "{list:list_subnets field:id byName:true foldName:false}",
+      "vm": "{list:vm_list field:id byName:true foldName:false}"
     }
   },
   "list_security_groups": {
@@ -882,7 +882,7 @@
       "description"
     ],
     "completes": {
-      "specification_id": "{list:pg_specs field:id byName:false}"
+      "specification_id": "{list:pg_specs field:id byName:false foldName:false}"
     }
   },
   "pg_databases": {
@@ -1025,8 +1025,8 @@
       "description"
     ],
     "completes": {
-      "specification_id": "{list:redis_specs field:id byName:false}",
-      "version_id": "{list:redis_versions field:id byName:false}"
+      "specification_id": "{list:redis_specs field:id byName:false foldName:false}",
+      "version_id": "{list:redis_versions field:id byName:false foldName:false}"
     }
   },
   "redis_delete": {
@@ -1061,7 +1061,7 @@
     ],
     "untrusted": "{fields:[availability_zone resolved_version_name specifications] whole:false own:[] workload:false deep:false}",
     "completes": {
-      "version_id": "{list:redis_versions field:id byName:false}"
+      "version_id": "{list:redis_versions field:id byName:false foldName:false}"
     }
   },
   "redis_versions": {
