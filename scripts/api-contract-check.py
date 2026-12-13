@@ -1965,16 +1965,6 @@ def main():
                              f"поля `{name}` перечня consoleFields нет ни в одном ответе путей ВМ спецификации: имя разошлось — новое evo не скроет"))
                 failed += 1
 
-    if args.update_fields and not args.code_only:
-        if fields_incomplete:
-            print(f"эталон полей не обновлён: исчерпан бюджет обхода схемы ({args.fields})", file=sys.stderr)
-        else:
-            doc = {"_comment": baseline_doc.get("_comment") or FIELDS_COMMENT, "requests": dict(sorted(fresh.items()))}
-            with open(args.fields, "w", encoding="utf-8") as f:
-                json.dump(doc, f, ensure_ascii=False, indent=1)
-                f.write("\n")
-            print(f"эталон полей: {len(fresh)} запросов → {args.fields}", file=sys.stderr)
-
     if not args.code_only:
         try:
             states_doc = json.load(open(args.states, encoding="utf-8"))
@@ -1988,8 +1978,24 @@ def main():
             if level == "error":
                 failed += 1
             rows.append((key.partition(":")[0], key.partition(":")[2], os.path.basename(args.states), level, fid, text))
+
+        budget_incomplete = (
+            fields_incomplete
+            or console_incomplete
+            or states_incomplete
+            or any(r[4] == "schema-budget-exceeded" for r in rows)
+        )
+        if args.update_fields:
+            if budget_incomplete:
+                print(f"эталон полей не обновлён: исчерпан бюджет обхода схемы ({args.fields})", file=sys.stderr)
+            else:
+                doc = {"_comment": baseline_doc.get("_comment") or FIELDS_COMMENT, "requests": dict(sorted(fresh.items()))}
+                with open(args.fields, "w", encoding="utf-8") as f:
+                    json.dump(doc, f, ensure_ascii=False, indent=1)
+                    f.write("\n")
+                print(f"эталон полей: {len(fresh)} запросов → {args.fields}", file=sys.stderr)
         if args.update_states:
-            if states_incomplete:
+            if budget_incomplete:
                 print(f"состояния не обновлены: исчерпан бюджет обхода схемы ({args.states})", file=sys.stderr)
             else:
                 states_doc["states"] = current

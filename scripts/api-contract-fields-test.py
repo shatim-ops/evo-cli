@@ -1908,6 +1908,205 @@ class SchemaBudgetExhaustion(unittest.TestCase):
                 self.assertEqual(after_bytes, baseline_bytes, label)
                 self.assertIn("schema-budget-exceeded", out_upd, label)
 
+    def _run_with_states(self, spec_doc, requests, fields_bytes, states_bytes, *extra):
+        sp = os.path.join(self.dir, "specs", "svc", "api.yaml")
+        cp = os.path.join(self.dir, "contract.json")
+        fp = os.path.join(self.dir, "fields.json")
+        stp = os.path.join(self.dir, "states.json")
+        with open(sp, "w", encoding="utf-8") as f:
+            json.dump(spec_doc, f)
+        with open(cp, "w", encoding="utf-8") as f:
+            json.dump({"services": [{"name": "svc", "spec": "svc/api.yaml", "requests": requests}]}, f)
+        with open(fp, "wb") as f:
+            f.write(fields_bytes)
+        with open(stp, "wb") as f:
+            f.write(states_bytes)
+        argv = [
+            "api-contract-check.py",
+            "--specs", os.path.join(self.dir, "specs"),
+            "--contract", cp,
+            "--root", self.dir,
+            "--fields", fp,
+            "--states", stp,
+            *extra,
+        ]
+        out, err = io.StringIO(), io.StringIO()
+        old = sys.argv
+        sys.argv = argv
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = check.main()
+        finally:
+            sys.argv = old
+        with open(fp, "rb") as f:
+            after_fields = f.read()
+        with open(stp, "rb") as f:
+            after_states = f.read()
+        return rc, out.getvalue(), err.getvalue(), after_fields, after_states
+
+    def test_states_resolve_budget_exceeded_preserves_fields_baseline(self):
+        # Two normal GET operations (the second adds a new field `added`) plus a
+        # standalone Status enum with 10001 values that exhausts Spec.resolve()
+        # during check_states(): --update-fields must fail with rc=1 and
+        # schema-budget-exceeded and leave both fields.json and states.json
+        # byte-for-byte intact.
+        big_enum = [f"S_{i:05d}" for i in range(10001)]
+        spec_doc = {
+            "openapi": "3.0.0",
+            "paths": {
+                "/v1/first": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {"id": {"type": "string"}},
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "/v1/second": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                                "added": {"type": "string"},
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+            "components": {
+                "schemas": {
+                    "Status": {"type": "string", "enum": big_enum},
+                    "Mode": {"type": "string", "enum": ["OLD", "NEW"]},
+                }
+            },
+        }
+        requests = [
+            {"method": "GET", "path": "/v1/first", "reads": ["id"]},
+            {"method": "GET", "path": "/v1/second", "reads": ["id"]},
+        ]
+        fields_bytes = (json.dumps({
+            "_comment": "preserve-fields-exact-bytes",
+            "requests": {
+                "svc GET /v1/first": ["id"],
+                "svc GET /v1/second": ["id"],
+            },
+        }, indent=2) + "\n").encode("utf-8")
+        states_bytes = (json.dumps({
+            "_comment": "preserve-states-exact-bytes",
+            "states": {
+                "svc:Status": ["S_00000"],
+                "svc:Mode": ["OLD"],
+            },
+        }, indent=2) + "\n").encode("utf-8")
+
+        # Normal check reports both field-new:added and schema-budget-exceeded.
+        rc, out, _, after_fields, after_states = self._run_with_states(
+            spec_doc, requests, fields_bytes, states_bytes
+        )
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(any("/v1/second" in l and "field-new:added" in l for l in out.splitlines()), out)
+        self.assertTrue(
+            any("Status" in l and "[error" in l and "schema-budget-exceeded" in l and "resolve" in l for l in out.splitlines()),
+            out,
+        )
+        self.assertEqual(after_fields, fields_bytes)
+        self.assertEqual(after_states, states_bytes)
+
+        # --update-fields must return rc=1 + schema-budget-exceeded and keep fields.json byte-for-byte intact.
+        rc_upd, out_upd, err_upd, after_fields, after_states = self._run_with_states(
+            spec_doc, requests, fields_bytes, states_bytes, "--update-fields"
+        )
+        self.assertEqual(rc_upd, 1, out_upd)
+        self.assertIn("schema-budget-exceeded", out_upd)
+        self.assertIn("эталон полей не обновлён", err_upd)
+        self.assertEqual(after_fields, fields_bytes)
+        self.assertEqual(after_states, states_bytes)
+
+        # --update-fields --update-states must keep BOTH baselines byte-for-byte intact.
+        rc_both, out_both, err_both, after_fields, after_states = self._run_with_states(
+            spec_doc, requests, fields_bytes, states_bytes, "--update-fields", "--update-states"
+        )
+        self.assertEqual(rc_both, 1, out_both)
+        self.assertIn("schema-budget-exceeded", out_both)
+        self.assertIn("эталон полей не обновлён", err_both)
+        self.assertIn("состояния не обновлены", err_both)
+        self.assertEqual(after_fields, fields_bytes)
+        self.assertEqual(after_states, states_bytes)
+
+        # After shrinking Status back to normal size, a regular check still detects field-new:added.
+        small_spec = json.loads(json.dumps(spec_doc))
+        small_spec["components"]["schemas"]["Status"]["enum"] = ["S_00000"]
+        small_spec["components"]["schemas"]["Mode"]["enum"] = ["OLD"]
+        rc_after, out_after, _, _, _ = self._run_with_states(
+            small_spec, requests, after_fields, after_states
+        )
+        self.assertEqual(rc_after, 1, out_after)
+        self.assertNotIn("schema-budget-exceeded", out_after)
+        self.assertTrue(any("/v1/second" in l and "field-new:added" in l for l in out_after.splitlines()), out_after)
+
+    def test_operations_budget_exceeded_preserves_states_baseline(self):
+        # Conversely, when an operation exhausts resolve budget, --update-states
+        # must also refuse to rewrite states.json and return rc=1.
+        flat_names = [f"f_{i:04d}" for i in range(5100)]
+        flat_props = {name: {"type": "string"} for name in flat_names}
+        spec_doc = {
+            "openapi": "3.0.0",
+            "paths": {
+                "/v1/big-flat": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {"type": "object", "properties": flat_props}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            },
+            "components": {
+                "schemas": {
+                    "Mode": {"type": "string", "enum": ["OLD", "NEW"]},
+                }
+            },
+        }
+        requests = [{"method": "GET", "path": "/v1/big-flat", "reads": ["f_0000"]}]
+        fields_bytes = (json.dumps({
+            "requests": {"svc GET /v1/big-flat": flat_names},
+        }, indent=2) + "\n").encode("utf-8")
+        states_bytes = (json.dumps({
+            "_comment": "preserve-states-exact-bytes",
+            "states": {"svc:Mode": ["OLD"]},
+        }, indent=2) + "\n").encode("utf-8")
+
+        rc, out, err, after_fields, after_states = self._run_with_states(
+            spec_doc, requests, fields_bytes, states_bytes, "--update-states"
+        )
+        self.assertEqual(rc, 1, out)
+        self.assertIn("schema-budget-exceeded", out)
+        self.assertIn("состояния не обновлены", err)
+        self.assertEqual(after_fields, fields_bytes)
+        self.assertEqual(after_states, states_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
