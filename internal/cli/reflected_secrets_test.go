@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -1300,16 +1301,21 @@ func (c passwordImageCloud) GetImage(ctx context.Context, id string) (*provision
 // message AND full unknown-outcome + Cloud.ru VM list guidance in hint
 // independently across EN/RU CLI text, CLI --json, and MCP — both when a
 // generated password file is created (access.fileID != "") and when caller
-// supplies secret metadata.
+// supplies secret metadata. On Windows, where local VM password access files
+// are refused by design, generated_password_access_file verifies the
+// documented CONFIG_INVALID refusal before any VM create request while
+// caller_secret_password_metadata exercises the full HTTP 408 path on all OSes.
 func TestVMCreate_HTTP408_GeneratedPasswordUnknownOutcome(t *testing.T) {
 	cases := []struct {
-		name    string
-		cliArgs []string
-		mcpArgs map[string]any
+		name            string
+		needsAccessFile bool
+		cliArgs         []string
+		mcpArgs         map[string]any
 	}{
 		{
-			name:    "generated_password_access_file",
-			cliArgs: []string{"--yes", "vm", "create", "timeout-vm-gen", "--no-public-ip"},
+			name:            "generated_password_access_file",
+			needsAccessFile: true,
+			cliArgs:         []string{"--yes", "vm", "create", "timeout-vm-gen", "--no-public-ip"},
 			mcpArgs: map[string]any{
 				"name":         "timeout-vm-gen",
 				"no_public_ip": true,
@@ -1370,6 +1376,131 @@ func TestVMCreate_HTTP408_GeneratedPasswordUnknownOutcome(t *testing.T) {
 			t.Cleanup(func() { toolEngine = prevEngine })
 
 			srv := parityServers(t)
+
+			if runtime.GOOS == "windows" && tc.needsAccessFile {
+				// On Windows, config.CheckVMAccess refuses local password files
+				// with CONFIG_INVALID (exit 2) before issuing POST /api/v1.1/vms.
+				// Verify that documented refusal consistently across all surfaces.
+				// 1. CLI text EN
+				forgetRun(w)
+				t.Setenv("EVO_LANG", i18n.EN)
+				i18n.SetLang(i18n.EN)
+				codeEN, _, errEN := runCLI(t, "", tc.cliArgs...)
+				if codeEN != clerrors.ExitAuth {
+					t.Errorf("CLI EN exit = %d, want %d (stderr=%q)", codeEN, clerrors.ExitAuth, errEN)
+				}
+				errLineEN := findLineWithPrefix(errEN, "Error: ")
+				if !strings.Contains(errLineEN, "cannot securely store the VM password") {
+					t.Errorf("CLI EN error line = %q, want password storage refusal (stderr=%q)", errLineEN, errEN)
+				}
+				restEN := strings.Replace(errEN, errLineEN, "", 1)
+				for _, sub := range []string{"public SSH key", "Unix"} {
+					if !strings.Contains(restEN, sub) {
+						t.Errorf("CLI EN hint missing %q in %q", sub, restEN)
+					}
+				}
+
+				// 2. CLI text RU
+				forgetRun(w)
+				t.Setenv("EVO_LANG", i18n.RU)
+				i18n.SetLang(i18n.RU)
+				codeRU, _, errRU := runCLI(t, "", tc.cliArgs...)
+				if codeRU != clerrors.ExitAuth {
+					t.Errorf("CLI RU exit = %d, want %d (stderr=%q)", codeRU, clerrors.ExitAuth, errRU)
+				}
+				errLineRU := findLineWithPrefix(errRU, "Ошибка: ")
+				if !strings.Contains(errLineRU, "не удаётся безопасно сохранить пароль ВМ") {
+					t.Errorf("CLI RU error line = %q, want RU password storage refusal (stderr=%q)", errLineRU, errRU)
+				}
+				restRU := strings.Replace(errRU, errLineRU, "", 1)
+				for _, sub := range []string{"SSH-ключ", "Unix"} {
+					if !strings.Contains(restRU, sub) {
+						t.Errorf("CLI RU hint missing %q in %q", sub, restRU)
+					}
+				}
+
+				// 3. CLI --json (EN and RU both keep English JSON fields)
+				for _, lang := range []string{i18n.EN, i18n.RU} {
+					forgetRun(w)
+					t.Setenv("EVO_LANG", lang)
+					i18n.SetLang(lang)
+					codeJSON, _, errJSON := runCLI(t, "", append(append([]string{}, tc.cliArgs...), "--json")...)
+					if codeJSON != clerrors.ExitAuth {
+						t.Errorf("CLI --json (%s) exit = %d, want %d (stderr=%q)", lang, codeJSON, clerrors.ExitAuth, errJSON)
+					}
+					var lastLine string
+					for _, l := range strings.Split(strings.TrimSpace(errJSON), "\n") {
+						if strings.TrimSpace(l) != "" {
+							lastLine = l
+						}
+					}
+					var cliJSON map[string]any
+					if err := json.Unmarshal([]byte(lastLine), &cliJSON); err != nil {
+						t.Fatalf("CLI --json (%s) invalid JSON: %v (%q)", lang, err, errJSON)
+					}
+					errObj, _ := cliJSON["error"].(map[string]any)
+					if gotCode, _ := errObj["code"].(float64); int(gotCode) != clerrors.ExitAuth {
+						t.Errorf("CLI --json (%s) error.code = %v, want %d", lang, errObj["code"], clerrors.ExitAuth)
+					}
+					if errObj["reason"] != clerrors.CodeConfigInvalid {
+						t.Errorf("CLI --json (%s) error.reason = %v, want %s", lang, errObj["reason"], clerrors.CodeConfigInvalid)
+					}
+					msgJSON, _ := errObj["message"].(string)
+					hintJSON, _ := errObj["hint"].(string)
+					if !strings.Contains(msgJSON, "cannot securely store the VM password") {
+						t.Errorf("CLI --json (%s) message = %q, want password storage refusal", lang, msgJSON)
+					}
+					for _, sub := range []string{"public SSH key", "Unix"} {
+						if !strings.Contains(hintJSON, sub) {
+							t.Errorf("CLI --json (%s) hint missing %q: %q", lang, sub, hintJSON)
+						}
+					}
+				}
+
+				// 4. MCP stdio (English regardless of EVO_LANG)
+				for _, envLang := range []string{i18n.EN, i18n.RU} {
+					forgetRun(w)
+					t.Setenv("EVO_LANG", envLang)
+					i18n.SetLang(i18n.EN)
+					mcpRaw := string(stdioRaw(t, srv.stdio, "provision", tc.mcpArgs))
+					var mcpEnv struct {
+						Result struct {
+							IsError bool `json:"isError"`
+							Content []struct {
+								Text string `json:"text"`
+							} `json:"content"`
+						} `json:"result"`
+					}
+					if err := json.Unmarshal([]byte(mcpRaw), &mcpEnv); err != nil {
+						t.Fatalf("MCP (%s) invalid JSON: %v (%q)", envLang, err, mcpRaw)
+					}
+					if !mcpEnv.Result.IsError || len(mcpEnv.Result.Content) == 0 {
+						t.Fatalf("MCP (%s) expected error content, got %q", envLang, mcpRaw)
+					}
+					var mcpPayload map[string]any
+					if err := json.Unmarshal([]byte(mcpEnv.Result.Content[0].Text), &mcpPayload); err != nil {
+						t.Fatalf("MCP (%s) content not JSON: %v", envLang, err)
+					}
+					if mcpPayload["reason"] != clerrors.CodeConfigInvalid {
+						t.Errorf("MCP (%s) reason = %v, want %s", envLang, mcpPayload["reason"], clerrors.CodeConfigInvalid)
+					}
+					mcpErr, _ := mcpPayload["error"].(string)
+					mcpHint, _ := mcpPayload["hint"].(string)
+					if !strings.Contains(mcpErr, "cannot securely store the VM password") {
+						t.Errorf("MCP (%s) error = %q, want password storage refusal", envLang, mcpErr)
+					}
+					for _, sub := range []string{"public SSH key", "Unix"} {
+						if !strings.Contains(mcpHint, sub) {
+							t.Errorf("MCP (%s) hint missing %q: %q", envLang, sub, mcpHint)
+						}
+					}
+				}
+
+				if hits != 0 {
+					t.Fatalf("POST /api/v1.1/vms hit %d times on Windows password-file refusal, want 0", hits)
+				}
+				return
+			}
 
 			// 1. CLI text EN
 			forgetRun(w)
