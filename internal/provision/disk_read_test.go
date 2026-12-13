@@ -51,7 +51,16 @@ func TestGetDiskRequiresACompleteReply(t *testing.T) {
 		{"ambiguous 410 profile code foreign id", `{"code":"disk_gone","message":"disk gone","id":"disk-other"}`, 410, false, false, clierrors.CodeAPIError},
 		{"ambiguous 410 profile code foreign project_id", `{"code":"disk_gone","message":"disk gone","project_id":"proj-other"}`, 410, false, false, clierrors.CodeAPIError},
 		{"ambiguous 410 wrong resource id field", `{"code":"disk_gone","message":"disk gone","floating_ip_id":"disk-test"}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 nested project.id", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"id":"proj-other"}}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 nested project.project_id", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"project_id":"proj-other"}}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 nested project.projectId", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"projectId":"proj-other"}}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 nested project.uuid", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"uuid":"proj-other"}}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 nested project.projectID", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"projectID":"proj-other"}}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 nested project.ID", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"ID":"proj-other"}}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 nested project conflicting uuid", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"id":"proj-want","uuid":"proj-other"}}`, 410, false, false, clierrors.CodeAPIError},
+		{"ambiguous 410 deep details project.uuid", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","details":{"project":{"uuid":"proj-other"}}}`, 410, false, false, clierrors.CodeAPIError},
 		{"service 410 matching id and project", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project_id":"proj-want"}`, 410, false, false, clierrors.CodeNotFound},
+		{"service 410 matching id and nested project", `{"code":"disk_gone","message":"disk gone","disk_id":"disk-test","project":{"id":"proj-want","uuid":"proj-want"}}`, 410, false, false, clierrors.CodeNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {

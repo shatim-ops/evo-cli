@@ -1274,12 +1274,28 @@ func TestDeleteRepeat_Service410GoneVsAmbiguous410(t *testing.T) {
 					struct{ name, body string }{"profile_code_foreign_disk_id", `{"code":"disk_gone","message":"disk gone","disk_id":"99999999-9999-4999-8999-999999999999"}`},
 					struct{ name, body string }{"profile_code_foreign_id", `{"code":"disk_gone","message":"disk gone","id":"99999999-9999-4999-8999-999999999999"}`},
 					struct{ name, body string }{"profile_code_foreign_project", `{"code":"disk_gone","message":"disk gone","project_id":"99999999-9999-4999-8999-999999999999"}`},
+					struct{ name, body string }{"nested_project_id", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","project":{"id":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_project_id", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","project":{"project_id":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_projectId", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","project":{"projectId":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_uuid", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","project":{"uuid":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_projectID", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","project":{"projectID":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_ID", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","project":{"ID":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_conflicting_uuid", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","project":{"id":"` + dbaasProject + `","uuid":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"deep_details_project_uuid", `{"code":"disk_gone","message":"disk gone","disk_id":"` + resID + `","details":{"project":{"uuid":"99999999-9999-4999-8999-999999999999"}}}`},
 				)
 			} else {
 				extraAmbig = append(extraAmbig,
 					struct{ name, body string }{"profile_code_foreign_fip_id", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"99999999-9999-4999-8999-999999999999"}`},
 					struct{ name, body string }{"profile_code_foreign_id", `{"code":"floating_ip_gone","message":"floating ip gone","id":"99999999-9999-4999-8999-999999999999"}`},
 					struct{ name, body string }{"profile_code_foreign_project", `{"code":"floating_ip_gone","message":"floating ip gone","project_id":"99999999-9999-4999-8999-999999999999"}`},
+					struct{ name, body string }{"nested_project_id", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","project":{"id":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_project_id", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","project":{"project_id":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_projectId", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","project":{"projectId":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_uuid", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","project":{"uuid":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_projectID", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","project":{"projectID":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_ID", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","project":{"ID":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"nested_project_conflicting_uuid", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","project":{"id":"` + dbaasProject + `","uuid":"99999999-9999-4999-8999-999999999999"}}`},
+					struct{ name, body string }{"deep_details_project_uuid", `{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":"` + resID + `","details":{"project":{"uuid":"99999999-9999-4999-8999-999999999999"}}}`},
 				)
 			}
 			allAmbig := append(append([]struct{ name, body string }{}, ambiguous410s...), extraAmbig...)
@@ -1932,4 +1948,364 @@ func TestVpcRouteDelete_ConcurrentStaleGETBarrierSendsSingleDelete(t *testing.T)
 			})
 		}
 	}
+}
+
+func TestReleaseFloatingIP_ConflictingOrDuplicateProjectJSONRefused(t *testing.T) {
+	const (
+		fipID          = "88888888-8888-4888-8888-888888888891"
+		fipIP          = "203.0.113.91"
+		foreignProject = "99999999-9999-4999-8999-999999999999"
+	)
+
+	goodCard := fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q}`, fipID, fipIP, dbaasProject)
+	goodList := fmt.Sprintf(`{"items":[%s],"total":1}`, goodCard)
+
+	conflictPayloads := []struct {
+		name string
+		body string
+	}{
+		{"dup_project_id_other_then_active", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project_id":%q}`, fipID, fipIP, foreignProject, dbaasProject)},
+		{"dup_project_id_active_then_other", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project_id":%q}`, fipID, fipIP, dbaasProject, foreignProject)},
+		{"project_id_vs_projectId_other_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"projectId":%q}`, fipID, fipIP, foreignProject, dbaasProject)},
+		{"project_id_vs_projectId_active_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"projectId":%q}`, fipID, fipIP, dbaasProject, foreignProject)},
+		{"project_id_vs_projectID_other_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"projectID":%q}`, fipID, fipIP, foreignProject, dbaasProject)},
+		{"project_id_vs_projectID_active_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"projectID":%q}`, fipID, fipIP, dbaasProject, foreignProject)},
+		{"project_id_vs_nested_id_other_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project":{"id":%q},"project_id":%q}`, fipID, fipIP, foreignProject, dbaasProject)},
+		{"project_id_vs_nested_id_active_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project":{"id":%q}}`, fipID, fipIP, dbaasProject, foreignProject)},
+		{"project_id_vs_nested_uuid_other_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project":{"uuid":%q},"project_id":%q}`, fipID, fipIP, foreignProject, dbaasProject)},
+		{"project_id_vs_nested_uuid_active_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project":{"uuid":%q}}`, fipID, fipIP, dbaasProject, foreignProject)},
+		{"nested_id_vs_projectID_other_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project":{"id":%q,"projectID":%q}}`, fipID, fipIP, foreignProject, dbaasProject)},
+		{"nested_id_vs_projectID_active_first", fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project":{"id":%q,"projectID":%q}}`, fipID, fipIP, dbaasProject, foreignProject)},
+	}
+
+	for _, tc := range conflictPayloads {
+		t.Run("card_mcp_unbound/"+tc.name, func(t *testing.T) {
+			deletes := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+					return jsonResponse(http.StatusOK, tc.body), nil
+				case r.Method == http.MethodDelete:
+					deletes++
+					return jsonResponse(http.StatusNoContent, ""), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				}
+			})
+			r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"id": fipID, "confirmed": true})
+			if !isErr || m["reason"] != clerrors.CodeAPIError || deletes != 0 {
+				t.Fatalf("card unbound (%s): want API_ERROR and 0 DELETE, got err=%v deletes=%d text=%s", tc.name, isErr, deletes, text)
+			}
+		})
+
+		t.Run("card_mcp_allow_project/"+tc.name, func(t *testing.T) {
+			deletes := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					return jsonResponse(http.StatusOK, goodList), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+					return jsonResponse(http.StatusOK, tc.body), nil
+				case r.Method == http.MethodDelete:
+					deletes++
+					return jsonResponse(http.StatusNoContent, ""), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				}
+			})
+			r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+			r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"id": fipID, "confirmed": true})
+			if !isErr || m["reason"] != clerrors.CodeAPIError || deletes != 0 {
+				t.Fatalf("card allow-project (%s): want API_ERROR and 0 DELETE, got err=%v deletes=%d text=%s", tc.name, isErr, deletes, text)
+			}
+			if strings.Contains(text, foreignProject) {
+				t.Fatalf("card allow-project (%s) leaked foreign project ID: %s", tc.name, text)
+			}
+		})
+
+		t.Run("list_mcp_allow_project_by_id/"+tc.name, func(t *testing.T) {
+			cardGets, deletes := 0, 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					return jsonResponse(http.StatusOK, fmt.Sprintf(`{"items":[%s],"total":1}`, tc.body)), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+					cardGets++
+					return jsonResponse(http.StatusOK, goodCard), nil
+				case r.Method == http.MethodDelete:
+					deletes++
+					return jsonResponse(http.StatusNoContent, ""), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				}
+			})
+			r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+			r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"id": fipID, "confirmed": true})
+			if !isErr || m["reason"] != clerrors.CodeAPIError || cardGets != 0 || deletes != 0 {
+				t.Fatalf("list allow-project (%s): want API_ERROR, 0 card GET, 0 DELETE; got err=%v cardGets=%d deletes=%d text=%s",
+					tc.name, isErr, cardGets, deletes, text)
+			}
+			if strings.Contains(text, foreignProject) {
+				t.Fatalf("list allow-project (%s) leaked foreign project ID: %s", tc.name, text)
+			}
+		})
+
+		t.Run("list_mcp_by_ip/"+tc.name, func(t *testing.T) {
+			for _, bound := range []bool{false, true} {
+				deletes := 0
+				rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+						return jsonResponse(http.StatusOK, fmt.Sprintf(`{"items":[%s],"total":1}`, tc.body)), nil
+					case r.Method == http.MethodDelete:
+						deletes++
+						return jsonResponse(http.StatusNoContent, ""), nil
+					default:
+						return jsonResponse(http.StatusNotFound, `{}`), nil
+					}
+				})
+				r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+				if bound {
+					r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+				}
+				m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"ip_address": fipIP, "confirmed": true})
+				if !isErr || m["reason"] != clerrors.CodeAPIError || deletes != 0 {
+					t.Fatalf("list by ip (bound=%v %s): want API_ERROR and 0 DELETE, got err=%v deletes=%d text=%s",
+						bound, tc.name, isErr, deletes, text)
+				}
+			}
+		})
+	}
+
+	// Control: consistent project across project_id and nested project.id still allows confirmed release.
+	for _, bound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("control_consistent_nested/bound_%v", bound), func(t *testing.T) {
+			consistent := fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project":{"id":%q,"uuid":%q}}`,
+				fipID, fipIP, dbaasProject, dbaasProject, dbaasProject)
+			deletes := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					return jsonResponse(http.StatusOK, fmt.Sprintf(`{"items":[%s],"total":1}`, consistent)), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+					return jsonResponse(http.StatusOK, consistent), nil
+				case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+					deletes++
+					return jsonResponse(http.StatusNoContent, ""), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				}
+			})
+			r := newDeleteRegressionRegistry(t, rt, t.TempDir())
+			if bound {
+				r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			}
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"id": fipID, "confirmed": true})
+			if isErr || m["status"] != "ok" || deletes != 1 {
+				t.Fatalf("consistent control (bound=%v): want ok and 1 DELETE, got err=%v deletes=%d text=%s", bound, isErr, deletes, text)
+			}
+		})
+	}
+}
+
+func TestReleaseFloatingIPByIP_LegacyR2SpacedReceiptSettlesOnAbsenceAndStopsOnReassign(t *testing.T) {
+	const (
+		fipA     = "77777777-7777-4777-8777-777777777781"
+		fipB     = "77777777-7777-4777-8777-777777777782"
+		fipIP    = "203.0.113.79"
+		spacedIP = "  203.0.113.79  "
+	)
+
+	writeLegacyReceipt := func(t *testing.T, r *Registry, dir string) {
+		t.Helper()
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatalf("newEngine: %v", err)
+		}
+		legacy, err := intent.Open(intent.Dir(dir), intent.Intent{
+			Tool:           "release_floating_ip",
+			Name:           spacedIP,
+			Target:         "id=" + fipA,
+			ProjectID:      dbaasProject,
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			StartedAt:      time.Now().Add(-time.Minute),
+			Counts:         true,
+			Sent:           true,
+			Canon:          []byte(fmt.Sprintf(`{"ip_address":%q}`, spacedIP)),
+		})
+		if err != nil {
+			t.Fatalf("open legacy receipt: %v", err)
+		}
+		intent.End(legacy, history.Outcome{Result: history.Unknown})
+	}
+
+	for _, repeatIP := range []string{spacedIP, fipIP} {
+		t.Run(fmt.Sprintf("absent/repeat_%q", repeatIP), func(t *testing.T) {
+			deletes := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+				case r.Method == http.MethodDelete:
+					deletes++
+					return jsonResponse(http.StatusNoContent, ""), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				}
+			})
+			dir := t.TempDir()
+			r := newDeleteRegressionRegistry(t, rt, dir)
+			writeLegacyReceipt(t, r, dir)
+
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{
+				"ip_address": repeatIP,
+				"confirmed":  true,
+			})
+			if isErr || m["status"] != "already_deleted" || deletes != 0 {
+				t.Fatalf("absent repeat %q: want already_deleted and 0 DELETE, got err=%v deletes=%d text=%s", repeatIP, isErr, deletes, text)
+			}
+			prev, _ := m["previous_delete"].(map[string]any)
+			if prev == nil || prev["sent"] != true || prev["settled"] != true || prev["target"] != "id="+fipA {
+				t.Fatalf("absent repeat %q: missing settled previous_delete facts: %s", repeatIP, text)
+			}
+			if pending := intent.Pending(intent.Dir(dir)); len(pending) != 0 {
+				t.Fatalf("absent repeat %q: legacy receipt not closed, got %+v", repeatIP, pending)
+			}
+		})
+
+		t.Run(fmt.Sprintf("allow_project_deleting/repeat_%q", repeatIP), func(t *testing.T) {
+			deletes := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					return jsonResponse(http.StatusOK, map[string]any{
+						"items": []any{map[string]any{
+							"id":         fipA,
+							"ip_address": fipIP,
+							"state":      "deleting",
+							"project_id": dbaasProject,
+						}},
+						"total": 1,
+					}), nil
+				case r.Method == http.MethodDelete:
+					deletes++
+					return jsonResponse(http.StatusNoContent, ""), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				}
+			})
+			dir := t.TempDir()
+			r := newDeleteRegressionRegistry(t, rt, dir)
+			r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			writeLegacyReceipt(t, r, dir)
+
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{
+				"ip_address": repeatIP,
+				"confirmed":  true,
+			})
+			if isErr || m["status"] != "deleting" || m["already_deleting"] != true || deletes != 0 {
+				t.Fatalf("allow-project deleting repeat %q: want status=deleting and 0 DELETE, got err=%v deletes=%d text=%s", repeatIP, isErr, deletes, text)
+			}
+			prev, _ := m["previous_delete"].(map[string]any)
+			if prev == nil || prev["sent"] != true || prev["settled"] != true || prev["target"] != "id="+fipA {
+				t.Fatalf("allow-project deleting repeat %q: missing settled previous_delete facts: %s", repeatIP, text)
+			}
+			if pending := intent.Pending(intent.Dir(dir)); len(pending) != 0 {
+				t.Fatalf("allow-project deleting repeat %q: legacy receipt not closed, got %+v", repeatIP, pending)
+			}
+		})
+
+		t.Run(fmt.Sprintf("reassigned/repeat_%q", repeatIP), func(t *testing.T) {
+			deletesB := 0
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					return jsonResponse(http.StatusOK, map[string]any{
+						"items": []any{map[string]any{
+							"id":         fipB,
+							"ip_address": fipIP,
+							"state":      "free",
+							"project_id": dbaasProject,
+						}},
+						"total": 1,
+					}), nil
+				case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+					deletesB++
+					return jsonResponse(http.StatusNoContent, ""), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{}`), nil
+				}
+			})
+			dir := t.TempDir()
+			r := newDeleteRegressionRegistry(t, rt, dir)
+			writeLegacyReceipt(t, r, dir)
+
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{
+				"ip_address": repeatIP,
+				"confirmed":  true,
+			})
+			if !isErr || m["reason"] != clerrors.CodeUsage || m["status"] != "refused" || deletesB != 0 {
+				t.Fatalf("reassigned repeat %q: want USAGE refusal and 0 DELETE for B, got err=%v delB=%d text=%s", repeatIP, isErr, deletesB, text)
+			}
+			if pending := intent.Pending(intent.Dir(dir)); len(pending) != 1 || pending[0].Target != "id="+fipA {
+				t.Fatalf("reassigned repeat %q: legacy receipt must stay open, got %+v", repeatIP, pending)
+			}
+		})
+	}
+
+	// Legacy by-ID receipt with padded id settles cleanly on trimmed repeat.
+	spacedID := "  " + fipA + "  "
+	t.Run("legacy_spaced_id_absent", func(t *testing.T) {
+		deletes := 0
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+				return jsonResponse(http.StatusNotFound, `{"code":"floating_ip_not_found","message":"floating ip not found"}`), nil
+			case r.Method == http.MethodDelete:
+				deletes++
+				return jsonResponse(http.StatusNoContent, ""), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`), nil
+			}
+		})
+		dir := t.TempDir()
+		r := newDeleteRegressionRegistry(t, rt, dir)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatalf("newEngine: %v", err)
+		}
+		legacy, err := intent.Open(intent.Dir(dir), intent.Intent{
+			Tool:           "release_floating_ip",
+			Target:         "id=" + spacedID,
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			StartedAt:      time.Now().Add(-time.Minute),
+			Counts:         true,
+			Sent:           true,
+			Canon:          []byte(fmt.Sprintf(`{"id":%q}`, spacedID)),
+		})
+		if err != nil {
+			t.Fatalf("open legacy by-id receipt: %v", err)
+		}
+		intent.End(legacy, history.Outcome{Result: history.Unknown})
+
+		m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{
+			"id":        fipA,
+			"confirmed": true,
+		})
+		if isErr || m["status"] != "already_deleted" || deletes != 0 {
+			t.Fatalf("legacy spaced id repeat: want already_deleted and 0 DELETE, got err=%v deletes=%d text=%s", isErr, deletes, text)
+		}
+		prev, _ := m["previous_delete"].(map[string]any)
+		if prev == nil || prev["sent"] != true || prev["settled"] != true {
+			t.Fatalf("legacy spaced id repeat: missing settled previous_delete: %s", text)
+		}
+		if pending := intent.Pending(intent.Dir(dir)); len(pending) != 0 {
+			t.Fatalf("legacy spaced id repeat: legacy receipt not closed, got %+v", pending)
+		}
+	})
 }

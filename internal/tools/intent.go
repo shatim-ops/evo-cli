@@ -47,7 +47,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if !ok {
 		return nil, errNoStateDir()
 	}
-	in := intent.Intent{Tool: name, Surface: "mcp", PID: os.Getpid(), StartedAt: clock.Now(), Canon: r.canonArgs(name, args)}
+	in := intent.Intent{Tool: name, Surface: "mcp", PID: os.Getpid(), StartedAt: clock.Now(), Canon: r.canonArgs(name, args), TrimSelectors: decls[name].TrimSelectors}
 	// Its writes are counted (intended): the first marks the record
 	// before it goes out, and a record of a killed call without the mark
 	// sent nothing (intent.Intent.Counts).
@@ -346,12 +346,13 @@ func (r *Registry) settleConfirmedDelete(ctx context.Context, name string, args 
 	}
 	eng, _ := r.engineOfProjectCall(ctx, args)
 	rec := intent.Intent{
-		Tool:      name,
-		Name:      resource,
-		Target:    target,
-		StartedAt: clock.Now(),
-		Canon:     r.canonArgs(name, args),
-		Parties:   r.partiesOf(ctx, name, args),
+		Tool:          name,
+		Name:          resource,
+		Target:        target,
+		StartedAt:     clock.Now(),
+		Canon:         r.canonArgs(name, args),
+		TrimSelectors: decls[name].TrimSelectors,
+		Parties:       r.partiesOf(ctx, name, args),
 	}
 	if eng != nil {
 		rec.Key = pinnedMaker(ctx, eng)
@@ -580,6 +581,19 @@ func sameIntentName(tool, a, b string) bool {
 		return strings.TrimSpace(a) == strings.TrimSpace(b)
 	}
 	return a == b
+}
+
+func sameIntentTarget(tool, a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(decls[tool].TrimSelectors) == 0 {
+		return false
+	}
+	argA, valA, okA := strings.Cut(a, "=")
+	argB, valB, okB := strings.Cut(b, "=")
+	return okA && okB && argA == argB && slices.Contains(decls[tool].TrimSelectors, argA) &&
+		strings.TrimSpace(valA) == strings.TrimSpace(valB)
 }
 
 // canonArgs is the canonical form of the arguments that make a call of
@@ -1282,7 +1296,7 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 		if r.projectBound && (in.OpenedHere() || (own != nil && slices.Contains(own.ids, in.ID))) {
 			continue
 		}
-		if in.Tool == name && sameIntentName(name, in.Name, resource) && in.Target == target && in.Key != nil {
+		if in.Tool == name && sameIntentName(name, in.Name, resource) && sameIntentTarget(name, in.Target, target) && in.Key != nil {
 			same = append(same, in)
 		}
 	}
@@ -1571,7 +1585,7 @@ func callOn(tool string, args map[string]any) callResource {
 // names tells a record of the resource: by its name or by its target,
 // whichever tool left it — a delete after a cut create of it.
 func (c callResource) names(in intent.Intent) bool {
-	return c.name != "" && sameIntentName(in.Tool, in.Name, c.name) || c.target != "" && in.Target == c.target
+	return c.name != "" && sameIntentName(in.Tool, in.Name, c.name) || c.target != "" && sameIntentTarget(in.Tool, in.Target, c.target)
 }
 
 // foldPendingAfter is how many records of cut calls the first answer and

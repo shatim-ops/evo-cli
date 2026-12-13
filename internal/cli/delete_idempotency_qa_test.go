@@ -11,8 +11,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -986,6 +989,384 @@ func TestFipRelease_ConflictingCardProjectCLI(t *testing.T) {
 			if code != tc.wantCode || deletes != tc.wantDeletes {
 				t.Fatalf("%s: want code=%d deletes=%d, got code=%d deletes=%d out=%q err=%q",
 					tc.name, tc.wantCode, tc.wantDeletes, code, deletes, out, errOut)
+			}
+		})
+	}
+}
+
+func TestFipRelease_DuplicateOrConflictingProjectJSONCLI(t *testing.T) {
+	const (
+		fipB           = "00000000-0000-4000-8000-0000000000b5"
+		fipIP          = "203.0.113.131"
+		foreignProject = "99999999-9999-4999-8999-999999999999"
+	)
+
+	cases := []struct {
+		name        string
+		cardBody    string
+		listRowBody string
+		argv        []string
+		wantCode    int
+		wantDeletes int
+	}{
+		{
+			name:        "card_dup_other_then_active",
+			cardBody:    fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project_id":%q}`, fipB, fipIP, foreignProject, pvProject),
+			listRowBody: fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q}`, fipB, fipIP, pvProject),
+			argv:        []string{"vpc", "fip-release", fipB, "--yes", "--json"},
+			wantCode:    5,
+			wantDeletes: 0,
+		},
+		{
+			name:        "card_dup_active_then_other",
+			cardBody:    fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project_id":%q}`, fipB, fipIP, pvProject, foreignProject),
+			listRowBody: fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q}`, fipB, fipIP, pvProject),
+			argv:        []string{"vpc", "fip-release", fipB, "--yes", "--json"},
+			wantCode:    5,
+			wantDeletes: 0,
+		},
+		{
+			name:        "card_project_id_vs_nested_uuid",
+			cardBody:    fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project":{"uuid":%q},"project_id":%q}`, fipB, fipIP, foreignProject, pvProject),
+			listRowBody: fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q}`, fipB, fipIP, pvProject),
+			argv:        []string{"vpc", "fip-release", fipB, "--yes", "--json"},
+			wantCode:    5,
+			wantDeletes: 0,
+		},
+		{
+			name:        "list_by_ip_dup_other_then_active",
+			cardBody:    fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q}`, fipB, fipIP, pvProject),
+			listRowBody: fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project_id":%q}`, fipB, fipIP, foreignProject, pvProject),
+			argv:        []string{"vpc", "fip-release", "--ip-address", fipIP, "--yes", "--json"},
+			wantCode:    5,
+			wantDeletes: 0,
+		},
+		{
+			name:        "consistent_nested_project_succeeds",
+			cardBody:    fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project":{"id":%q}}`, fipB, fipIP, pvProject, pvProject),
+			listRowBody: fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q,"project":{"id":%q}}`, fipB, fipIP, pvProject, pvProject),
+			argv:        []string{"vpc", "fip-release", fipB, "--yes", "--json"},
+			wantCode:    0,
+			wantDeletes: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := withParityWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", "cli-test-key-id")
+			t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+
+			deletes := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					return contractRT{status: http.StatusOK, body: fmt.Sprintf(`{"items":[%s],"total":1}`, tc.listRowBody)}.RoundTrip(r)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+					return contractRT{status: http.StatusOK, body: tc.cardBody}.RoundTrip(r)
+				case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+					deletes++
+					return contractRT{status: http.StatusNoContent, body: ""}.RoundTrip(r)
+				}
+				return nil, nil
+			}
+			compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+			compute.SetToken("fake-token")
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = compute
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			code, out, errOut := runCLI(t, "", tc.argv...)
+			if code != tc.wantCode || deletes != tc.wantDeletes {
+				t.Fatalf("%s: want code=%d deletes=%d, got code=%d deletes=%d out=%q err=%q",
+					tc.name, tc.wantCode, tc.wantDeletes, code, deletes, out, errOut)
+			}
+		})
+	}
+}
+
+func TestDeleteRepeat_NestedForeignProject410CLI(t *testing.T) {
+	const (
+		resID          = "00000000-0000-4000-8000-0000000000b6"
+		fipIP          = "203.0.113.132"
+		foreignProject = "99999999-9999-4999-8999-999999999999"
+	)
+
+	projectKeys := []string{"id", "project_id", "projectId", "uuid", "projectID", "ID"}
+	targets := []struct {
+		name       string
+		argv       []string
+		getPath    string
+		delPath    string
+		liveBody   string
+		code410    string
+		msg410     string
+		idField    string
+		genuine410 string
+	}{
+		{
+			name:       "disk",
+			argv:       []string{"disk", "delete", resID, "--yes", "--json"},
+			getPath:    "/api/v1/disks/" + resID,
+			delPath:    "/api/v1/disks/" + resID,
+			liveBody:   fmt.Sprintf(`{"id":%q,"name":"d1","state":"available","vms":[]}`, resID),
+			code410:    "disk_gone",
+			msg410:     "disk gone",
+			idField:    "disk_id",
+			genuine410: fmt.Sprintf(`{"code":"disk_gone","message":"disk gone","disk_id":%q,"project":{"uuid":%q}}`, resID, pvProject),
+		},
+		{
+			name:       "fip",
+			argv:       []string{"vpc", "fip-release", resID, "--yes", "--json"},
+			getPath:    "/api/v1/floating-ips/" + resID,
+			delPath:    "/api/v1/floating-ips/" + resID,
+			liveBody:   fmt.Sprintf(`{"id":%q,"ip_address":%q,"state":"free","project_id":%q}`, resID, fipIP, pvProject),
+			code410:    "floating_ip_gone",
+			msg410:     "floating ip gone",
+			idField:    "floating_ip_id",
+			genuine410: fmt.Sprintf(`{"code":"floating_ip_gone","message":"floating ip gone","floating_ip_id":%q,"project":{"uuid":%q}}`, resID, pvProject),
+		},
+	}
+
+	for _, target := range targets {
+		for _, lang := range []string{i18n.RU, i18n.EN} {
+			t.Run(target.name+"/"+lang, func(t *testing.T) {
+				oldLang := i18n.Lang()
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				t.Cleanup(func() { i18n.SetLang(oldLang) })
+
+				w := withParityWorld(t)
+				t.Setenv("CLOUDRU_KEY_ID", "cli-test-key-id")
+				t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+
+				mode := "live"
+				body410 := ""
+				deletes := 0
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+						if mode == "live" {
+							return contractRT{status: http.StatusOK, body: fmt.Sprintf(`{"items":[%s],"total":1}`, target.liveBody)}.RoundTrip(r)
+						}
+						return contractRT{status: http.StatusOK, body: `{"items":[],"total":0}`}.RoundTrip(r)
+					}
+					if r.Method == http.MethodGet && r.URL.Path == target.getPath {
+						switch mode {
+						case "live":
+							return contractRT{status: http.StatusOK, body: target.liveBody}.RoundTrip(r)
+						case "410":
+							return contractRT{status: http.StatusGone, body: body410}.RoundTrip(r)
+						}
+					}
+					if r.Method == http.MethodDelete && r.URL.Path == target.delPath {
+						deletes++
+						mode = "410"
+						return contractRT{status: http.StatusServiceUnavailable, body: `{"message":"gateway unavailable"}`}.RoundTrip(r)
+					}
+					return nil, nil
+				}
+				compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+				compute.SetToken("fake-token")
+				prevEngine := toolEngine
+				toolEngine = func(o map[string]any) (*engine.Engine, error) {
+					e, err := prevEngine(o)
+					if err != nil {
+						return nil, err
+					}
+					e.Cloud = compute
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prevEngine })
+
+				// Step 1: initial DELETE hits 503 -> 1 open receipt.
+				code, out, errOut := runCLI(t, "", target.argv...)
+				if code != 5 || deletes != 1 {
+					t.Fatalf("step 1: code=%d deletes=%d out=%q err=%q", code, deletes, out, errOut)
+				}
+				if pending := intent.Pending(intent.Dir(w.dir)); len(pending) != 1 {
+					t.Fatalf("step 1 pending = %d, want 1", len(pending))
+				}
+
+				// Step 2: every nested foreign project variant in 410 returns API_ERROR (exit 5),
+				// preserves the single open receipt, and sends 0 additional DELETEs.
+				for _, pk := range projectKeys {
+					body410 = fmt.Sprintf(`{"code":%q,"message":%q,%q:%q,"project":{%q:%q}}`,
+						target.code410, target.msg410, target.idField, resID, pk, foreignProject)
+					code, out, errOut = runCLI(t, "", target.argv...)
+					if code != 5 || deletes != 1 {
+						t.Fatalf("foreign project.%s: want exit 5 and deletes=1, got code=%d deletes=%d out=%q err=%q",
+							pk, code, deletes, out, errOut)
+					}
+					if pending := intent.Pending(intent.Dir(w.dir)); len(pending) != 1 {
+						t.Fatalf("foreign project.%s closed receipt: got %d, want 1", pk, len(pending))
+					}
+				}
+
+				// Step 3: genuine 410 with matching project settles the receipt (1 -> 0) and sends 0 new DELETEs.
+				body410 = target.genuine410
+				code, out, errOut = runCLI(t, "", target.argv...)
+				if code != 0 || deletes != 1 {
+					t.Fatalf("genuine 410: want exit 0 and deletes=1, got code=%d deletes=%d out=%q err=%q",
+						code, deletes, out, errOut)
+				}
+				var m map[string]any
+				if err := json.Unmarshal([]byte(out), &m); err != nil {
+					t.Fatalf("genuine 410 invalid JSON %q: %v", out, err)
+				}
+				prev, _ := m["previous_delete"].(map[string]any)
+				if m["status"] != "already_deleted" || prev == nil || prev["sent"] != true || prev["settled"] != true {
+					t.Fatalf("genuine 410 missing previous_delete: %s", out)
+				}
+				if pending := intent.Pending(intent.Dir(w.dir)); len(pending) != 0 {
+					t.Fatalf("genuine 410 left receipts open: %+v", pending)
+				}
+			})
+		}
+	}
+}
+
+func TestFipRelease_LegacyR2SpacedReceiptCLI(t *testing.T) {
+	const (
+		fipA     = "00000000-0000-4000-8000-0000000000b7"
+		fipB     = "00000000-0000-4000-8000-0000000000b8"
+		fipIP    = "203.0.113.133"
+		spacedIP = "  203.0.113.133  "
+	)
+
+	for _, repeatIP := range []string{spacedIP, fipIP} {
+		t.Run("absent/"+strings.TrimSpace(repeatIP)+"/"+fmt.Sprintf("spaced_%v", repeatIP == spacedIP), func(t *testing.T) {
+			w := withParityWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", "cli-test-key-id")
+			t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+
+			deletes := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+					return contractRT{status: http.StatusOK, body: `{"items":[],"total":0}`}.RoundTrip(r)
+				}
+				if r.Method == http.MethodDelete {
+					deletes++
+					return contractRT{status: http.StatusNoContent, body: ""}.RoundTrip(r)
+				}
+				return nil, nil
+			}
+			compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+			compute.SetToken("fake-token")
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = compute
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatalf("toolEngine: %v", err)
+			}
+			legacy, err := intent.Open(intent.Dir(w.dir), intent.Intent{
+				Tool:           "release_floating_ip",
+				Name:           spacedIP,
+				Target:         "id=" + fipA,
+				ProjectID:      pvProject,
+				Key:            eng.Maker(),
+				KeyFingerprint: intent.KeyFingerprint(eng.Config.KeyID),
+				StartedAt:      clock.Now().Add(-time.Minute),
+				Counts:         true,
+				Sent:           true,
+				Canon:          []byte(fmt.Sprintf(`{"ip_address":%q}`, spacedIP)),
+			})
+			if err != nil {
+				t.Fatalf("open legacy receipt: %v", err)
+			}
+			intent.End(legacy, history.Outcome{Result: history.Unknown})
+
+			code, out, errOut := runCLI(t, "", "vpc", "fip-release", "--ip-address", repeatIP, "--yes", "--json")
+			if code != 0 || deletes != 0 {
+				t.Fatalf("absent repeat (%q): want exit 0 and 0 DELETE, got code=%d deletes=%d out=%q err=%q",
+					repeatIP, code, deletes, out, errOut)
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(out), &m); err != nil {
+				t.Fatalf("invalid json %q: %v", out, err)
+			}
+			prev, _ := m["previous_delete"].(map[string]any)
+			if m["status"] != "already_deleted" || prev == nil || prev["sent"] != true || prev["settled"] != true {
+				t.Fatalf("absent repeat (%q) missing settled previous_delete: %s", repeatIP, out)
+			}
+			if pending := intent.Pending(intent.Dir(w.dir)); len(pending) != 0 {
+				t.Fatalf("absent repeat (%q) left receipts open: %+v", repeatIP, pending)
+			}
+		})
+
+		t.Run("reassigned/"+fmt.Sprintf("spaced_%v", repeatIP == spacedIP), func(t *testing.T) {
+			w := withParityWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", "cli-test-key-id")
+			t.Setenv("CLOUDRU_SECRET", "cli-test-secret")
+
+			deletesB := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+					body := fmt.Sprintf(`{"items":[{"id":%q,"ip_address":%q,"state":"free","project_id":%q}],"total":1}`, fipB, fipIP, pvProject)
+					return contractRT{status: http.StatusOK, body: body}.RoundTrip(r)
+				}
+				if r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipB {
+					deletesB++
+					return contractRT{status: http.StatusNoContent, body: ""}.RoundTrip(r)
+				}
+				return nil, nil
+			}
+			compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+			compute.SetToken("fake-token")
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = compute
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatalf("toolEngine: %v", err)
+			}
+			legacy, err := intent.Open(intent.Dir(w.dir), intent.Intent{
+				Tool:           "release_floating_ip",
+				Name:           spacedIP,
+				Target:         "id=" + fipA,
+				ProjectID:      pvProject,
+				Key:            eng.Maker(),
+				KeyFingerprint: intent.KeyFingerprint(eng.Config.KeyID),
+				StartedAt:      clock.Now().Add(-time.Minute),
+				Counts:         true,
+				Sent:           true,
+				Canon:          []byte(fmt.Sprintf(`{"ip_address":%q}`, spacedIP)),
+			})
+			if err != nil {
+				t.Fatalf("open legacy receipt: %v", err)
+			}
+			intent.End(legacy, history.Outcome{Result: history.Unknown})
+
+			code, out, errOut := runCLI(t, "", "vpc", "fip-release", "--ip-address", repeatIP, "--yes", "--json")
+			if code != 1 || deletesB != 0 {
+				t.Fatalf("reassigned repeat (%q): want exit 1 and 0 DELETE for B, got code=%d delB=%d out=%q err=%q",
+					repeatIP, code, deletesB, out, errOut)
+			}
+			if pending := intent.Pending(intent.Dir(w.dir)); len(pending) != 1 || pending[0].Target != "id="+fipA {
+				t.Fatalf("reassigned repeat (%q) must preserve legacy receipt A, got %+v", repeatIP, pending)
 			}
 		})
 	}

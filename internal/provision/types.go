@@ -7,6 +7,7 @@ package provision
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -887,6 +888,32 @@ type FloatingIP struct {
 	// Zone is the zone of the address (PublicFloatingIpResponse.
 	// availability_zone); nil when the answer does not name it.
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
+}
+
+// UnmarshalJSON decodes a FloatingIP while rejecting duplicate JSON keys and
+// ambiguous or conflicting project identity fields across project_id,
+// projectId, projectID, project_uuid, and nested project.* representations.
+func (f *FloatingIP) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	fields, ok := decodeUniqueObject(trimmed)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or invalid floating IP JSON object", "неоднозначный или некорректный JSON-объект плавающего IP"))
+	}
+	projectID, ok := extractObjectProjectID(fields)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or conflicting project identity in floating IP response", "неоднозначный или противоречивый идентификатор проекта в ответе плавающего IP"))
+	}
+	type floatingIPAlias FloatingIP
+	var decoded floatingIPAlias
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return err
+	}
+	decoded.ProjectID = projectID
+	*f = FloatingIP(decoded)
+	return nil
 }
 
 // EffectiveState returns the trimmed state of the floating IP: State when

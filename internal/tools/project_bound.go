@@ -805,14 +805,14 @@ var (
 				continue
 			}
 			if p := strings.TrimSpace(f.ProjectID); p != "" && wantProject != "" && projectscope.Canonical(p) != wantProject {
-				conflicting[f.ID] = true
+				conflicting[projectscope.Canonical(f.ID)] = true
 				continue
 			}
 			candidates = append(candidates, f.ID)
 		}
 		ids := make([]string, 0, len(candidates))
 		for _, id := range candidates {
-			if !conflicting[id] {
+			if !conflicting[projectscope.Canonical(id)] {
 				ids = append(ids, id)
 			}
 		}
