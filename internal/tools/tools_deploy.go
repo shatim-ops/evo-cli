@@ -807,11 +807,6 @@ func fipSelectionChangeWarning(prevName, nextName string) string {
 	)
 }
 
-func recordedPlanFIP(sf *state.File, plan *deployplan.Plan, vmID string) (fipID, boundVMID string, owned bool, pendingID, pendingVMID string) {
-	fipID, boundVMID, owned, pendingID, pendingVMID, _ = recordedPlanFIPState(sf, plan, vmID)
-	return fipID, boundVMID, owned, pendingID, pendingVMID
-}
-
 func recordedPlanFIPState(sf *state.File, plan *deployplan.Plan, vmID string) (fipID, boundVMID string, owned bool, pendingID, pendingVMID string, conflict bool) {
 	if sf == nil || plan == nil || plan.PlanID == "" {
 		return "", "", false, "", "", false

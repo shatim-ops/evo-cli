@@ -639,6 +639,11 @@ func (c *attachTrackingCloud) CreateFloatingIP(ctx context.Context, req provisio
 	return c.faultCloud.CreateFloatingIP(ctx, req)
 }
 
+func recordedPlanFIP(sf *state.File, plan *deployplan.Plan, vmID string) (fipID, boundVMID string, owned bool, pendingID, pendingVMID string) {
+	fipID, boundVMID, owned, pendingID, pendingVMID, _ = recordedPlanFIPState(sf, plan, vmID)
+	return fipID, boundVMID, owned, pendingID, pendingVMID
+}
+
 // Two different plans for the same VM name must not inherit an active
 // deployment's FloatingIPID across plan_id boundaries or call AttachFloatingIP
 // for the old plan's address.
