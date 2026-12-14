@@ -813,13 +813,58 @@ func TestDoctor_RetainedFloatingIP_Strict404Classification(t *testing.T) {
 			wantGone: false,
 		},
 		{
+			name:     "conflicting message and capitalized Detail",
+			body:     `{"message":"floating IP not found","Detail":"other"}`,
+			wantGone: false,
+		},
+		{
 			name:     "conflicting message and detail with service code",
 			body:     `{"code":"floating_ip_not_found","message":"floating IP not found","detail":"project not found"}`,
 			wantGone: false,
 		},
 		{
+			name:     "foreign capitalized Code with floating IP message",
+			body:     `{"Code":"project_not_found","message":"floating IP not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "case-conflicting duplicate detail keys",
+			body:     `{"detail":"Floating IP ` + fipB + ` not found","Detail":"Floating IP ` + fipB + ` not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "case-conflicting duplicate code keys",
+			body:     `{"code":"floating_ip_not_found","Code":"floating_ip_not_found","message":"floating IP not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "case-conflicting duplicate message keys",
+			body:     `{"message":"floating IP not found","Message":"other"}`,
+			wantGone: false,
+		},
+		{
 			name:     "message naming a different floating IP ID",
 			body:     `{"detail":"Floating IP ` + otherFIP + ` not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "capitalized Detail naming a different floating IP ID",
+			body:     `{"Detail":"Floating IP ` + otherFIP + ` not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "capitalized ERROR_MSG mixed with floating IP message",
+			body:     `{"ERROR_MSG":"Route not found","message":"floating IP not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "code 5 resource not found with conflicting capitalized Detail",
+			body:     `{"code":5,"message":"resource not found","Detail":"other"}`,
+			wantGone: false,
+		},
+		{
+			name:     "gone with foreign capitalized Code",
+			body:     `{"Code":"project_not_found","message":"gone"}`,
 			wantGone: false,
 		},
 		{

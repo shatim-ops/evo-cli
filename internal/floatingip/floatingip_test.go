@@ -319,6 +319,9 @@ func TestRelease_IDLessRecovery_StrictCompleteInventory(t *testing.T) {
 
 	matchRow := `{"id":"` + fipID + `","name":"fip-web-1","description":"` + attempt + `","ip_address":"203.0.113.10","state":"available"}`
 	matchRow2 := `{"id":"` + fipID2 + `","name":"fip-web-1","description":"` + attempt + `","ip_address":"203.0.113.12","state":"available"}`
+	matchRowNoID := `{"name":"fip-web-1","description":"` + attempt + `","ip_address":"203.0.113.13","state":"available"}`
+	matchRowEmptyID := `{"id":"","name":"fip-web-1","description":"` + attempt + `","ip_address":"203.0.113.14","state":"available"}`
+	matchRowBlankID := `{"id":"   ","name":"fip-web-1","description":"` + attempt + `","ip_address":"203.0.113.15","state":"available"}`
 	otherRow := `{"id":"` + otherID + `","name":"other-fip","description":"other","ip_address":"203.0.113.99","state":"available"}`
 
 	cases := []struct {
@@ -370,6 +373,60 @@ func TestRelease_IDLessRecovery_StrictCompleteInventory(t *testing.T) {
 			markAttempt: attempt,
 			pages: []string{
 				`{"items":[` + matchRow + `,` + matchRow2 + `],"total":2,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "two matching candidates with second missing ID keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRow + `,` + matchRowNoID + `],"total":2,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "two matching candidates with second empty ID keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRow + `,` + matchRowEmptyID + `],"total":2,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "two matching candidates with second whitespace ID keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRow + `,` + matchRowBlankID + `],"total":2,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "sole matching candidate with missing ID keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRowNoID + `],"total":1,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "sole matching candidate with empty ID keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRowEmptyID + `],"total":1,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "sole matching candidate with whitespace ID keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRowBlankID + `],"total":1,"offset":0}`,
 			},
 			lastStatus:  http.StatusOK,
 			wantRelease: false,
@@ -488,6 +545,96 @@ func TestRelease_IDLessRecovery_StrictCompleteInventory(t *testing.T) {
 			}
 			if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].ID != "" {
 				t.Fatalf("expected ID-less receipt preserved on disk, got %+v", sf.LostFloatingIPs)
+			}
+		})
+	}
+}
+
+func TestStrictInventory_MissingOrBlankID_FailClosedAcrossFindSettleRelease(t *testing.T) {
+	const (
+		projID  = "11111111-1111-4111-8111-111111111111"
+		fipID   = "00000021-1111-4111-8111-000000000021"
+		attempt = "evo-fip-attempt-blank-id"
+	)
+	validRow := &provision.FloatingIP{ID: fipID, Name: "fip-web-1", Description: attempt, IPAddress: "203.0.113.10", State: "available"}
+	emptyRow := &provision.FloatingIP{ID: "", Name: "fip-web-1", Description: attempt, IPAddress: "203.0.113.11", State: "available"}
+	blankRow := &provision.FloatingIP{ID: "   ", Name: "fip-web-1", Description: attempt, IPAddress: "203.0.113.12", State: "available"}
+
+	cases := []struct {
+		name      string
+		fips      []*provision.FloatingIP
+		wantValid bool
+	}{
+		{name: "two candidates with second empty ID", fips: []*provision.FloatingIP{validRow, emptyRow}, wantValid: false},
+		{name: "two candidates with second whitespace ID", fips: []*provision.FloatingIP{validRow, blankRow}, wantValid: false},
+		{name: "sole candidate with empty ID", fips: []*provision.FloatingIP{emptyRow}, wantValid: false},
+		{name: "sole candidate with whitespace ID", fips: []*provision.FloatingIP{blankRow}, wantValid: false},
+		{name: "sole valid candidate control", fips: []*provision.FloatingIP{validRow}, wantValid: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &fakeCloud{fips: tc.fips}
+			own := func(f provision.FloatingIP) bool { return f.Description == attempt && Free(f) }
+
+			// 1. Find
+			found := Find(context.Background(), c, projID, "fip-web-1", own)
+			if tc.wantValid {
+				if found == nil || found.ID != fipID {
+					t.Fatalf("Find() = %+v, want %s", found, fipID)
+				}
+			} else if found != nil {
+				t.Fatalf("Find() = %+v, want nil on incomplete inventory", found)
+			}
+
+			// 2. Settle (unanswered and answered)
+			for _, answered := range []bool{false, true} {
+				sf := &state.File{}
+				Note(sf, state.LostFloatingIP{
+					Name:      "fip-web-1",
+					Attempt:   attempt,
+					ProjectID: projID,
+					VMName:    "web",
+					VMID:      "vm-1",
+					Answered:  answered,
+				})
+				got, err := Settle(context.Background(), c, sf, projID, "web", "vm-1", Free)
+				if tc.wantValid {
+					if err != nil || got == nil || got.ID != fipID || len(sf.LostFloatingIPs) != 0 {
+						t.Fatalf("Settle(answered=%v) = (%+v, %v), left=%+v; want %s settled", answered, got, err, sf.LostFloatingIPs, fipID)
+					}
+					continue
+				}
+				if got != nil || err == nil {
+					t.Fatalf("Settle(answered=%v) = (%+v, %v), want nil and error", answered, got, err)
+				}
+				if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].ID != "" {
+					t.Fatalf("Settle(answered=%v) must keep ID-less mark intact, got %+v", answered, sf.LostFloatingIPs)
+				}
+			}
+
+			// 3. Release
+			c.deleted = nil
+			sf := &state.File{}
+			Note(sf, state.LostFloatingIP{
+				Name:      "fip-web-1",
+				Attempt:   attempt,
+				ProjectID: projID,
+				VMName:    "web",
+				VMID:      "vm-1",
+			})
+			released, _, err := Release(context.Background(), c, sf, projID, "web", "vm-1", "")
+			if tc.wantValid {
+				if err != nil || len(released) != 1 || released[0].ID != fipID || !slices.Equal(c.deleted, []string{fipID}) || len(sf.LostFloatingIPs) != 0 {
+					t.Fatalf("Release() control = released=%+v deleted=%v left=%+v err=%v", released, c.deleted, sf.LostFloatingIPs, err)
+				}
+				return
+			}
+			if err == nil || len(released) != 0 || len(c.deleted) != 0 {
+				t.Fatalf("Release() = released=%+v deleted=%v err=%v; want 0 deletes, 0 released, non-nil err", released, c.deleted, err)
+			}
+			if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].ID != "" {
+				t.Fatalf("Release() must preserve ID-less receipt, got %+v", sf.LostFloatingIPs)
 			}
 		})
 	}

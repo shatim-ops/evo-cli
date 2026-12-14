@@ -421,8 +421,11 @@ func floatingIPMissingReply(body []byte, requestedID string) bool {
 	if !ok {
 		return false
 	}
-	// Code 5 with "Not Found" comes from the gateway. Only the service's
-	// resource-specific form of that numeric error can settle the address.
+	// Cloud.ru Compute gRPC-gateway returns numeric code 5 (NOT_FOUND) with
+	// "resource not found" for an absent resource, whereas an unmatched route
+	// returns code 5 with "Not Found". Only exact numeric 5 with unambiguous
+	// "resource not found" (and no conflicting detail) or explicit floating IP
+	// not-found text is accepted here.
 	if string(code) == "5" {
 		return (!fromDetail && message == "resource not found") || isFloatingIPNotFoundText(message, requestedID)
 	}
@@ -444,6 +447,8 @@ func floatingIPMissingReply(body []byte, requestedID string) bool {
 		}
 		return false
 	}
+	// Preserve legacy unambiguous {"message":"gone"} confirmation without a
+	// conflicting code or detail field.
 	if !fromDetail && message == "gone" {
 		return true
 	}

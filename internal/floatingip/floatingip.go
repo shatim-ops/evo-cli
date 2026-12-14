@@ -155,20 +155,38 @@ func Lookup(ctx context.Context, cloud provision.CloudAPI, projectID, name strin
 }
 
 // Find is the address of the project with exactly that name that own
-// takes; nil when the list does not show exactly one match, or cannot be read.
+// takes; nil when the list does not show exactly one match, contains a row
+// without a usable ID, or cannot be read.
 func Find(ctx context.Context, cloud provision.CloudAPI, projectID, name string, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+	fips, err := listCompleteFloatingIPs(ctx, cloud, projectID)
 	if err != nil {
 		return nil
 	}
 	return uniqueAddress(fips, name, own)
 }
 
-// A single create cannot own two distinct IDs. Refuse an ambiguous list.
+func listCompleteFloatingIPs(ctx context.Context, cloud provision.CloudAPI, projectID string) ([]*provision.FloatingIP, error) {
+	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fips {
+		if f == nil || strings.TrimSpace(f.ID) == "" {
+			return nil, stderrors.New(i18n.T("floating IP list contained an entry without a valid ID", "список floating IP содержит запись без корректного ID"))
+		}
+	}
+	return fips, nil
+}
+
+// A single create cannot own two distinct IDs, and an unidentifiable row
+// makes the inventory incomplete. Refuse an ambiguous or incomplete list.
 func uniqueAddress(fips []*provision.FloatingIP, name string, own func(provision.FloatingIP) bool) *provision.FloatingIP {
 	var found *provision.FloatingIP
 	for _, f := range fips {
-		if f == nil || f.ID == "" || f.Name != name || (own != nil && !own(*f)) {
+		if f == nil || strings.TrimSpace(f.ID) == "" {
+			return nil
+		}
+		if f.Name != name || (own != nil && !own(*f)) {
 			continue
 		}
 		if found != nil && f.ID != found.ID {
@@ -305,9 +323,9 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 	if len(marks) == 0 {
 		return nil, nil
 	}
-	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+	fips, err := listCompleteFloatingIPs(ctx, cloud, projectID)
 	if err != nil {
-		fips = nil // not read: a mark not found asks, as one not listed
+		fips = nil // not read or incomplete: an unanswered mark asks; answered marks fail closed
 	}
 	var ask *state.LostFloatingIP
 	for _, m := range marks {
@@ -322,19 +340,22 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 	if ask != nil {
 		return nil, &AskError{Mark: *ask}
 	}
+	if err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 
 // A cloud name can belong to someone else, including for a legacy mark.
 func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	if m.Attempt == "" && m.ID == "" {
+	if m.Attempt == "" && strings.TrimSpace(m.ID) == "" {
 		return nil
 	}
 	return uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
 		if own != nil && !own(f) {
 			return false
 		}
-		if m.ID != "" {
+		if strings.TrimSpace(m.ID) != "" {
 			return f.ID == m.ID
 		}
 		return f.Description == m.Attempt
@@ -399,12 +420,12 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	marks := Of(sf, projectID, vmName, vmID)
 	var fips []*provision.FloatingIP
 	var listErr error
-	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return m.ID == "" }) {
-		fips, listErr = cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return strings.TrimSpace(m.ID) == "" }) {
+		fips, listErr = listCompleteFloatingIPs(ctx, cloud, projectID)
 	}
 	err = listErr
 	for _, m := range marks {
-		if m.ID == "" {
+		if strings.TrimSpace(m.ID) == "" {
 			if listErr != nil {
 				continue
 			}

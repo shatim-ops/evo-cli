@@ -230,8 +230,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				if i < len(ids) {
 					id = ids[i].ID
 				}
-				if id != "" {
-					key := strings.ToLower(strings.TrimSpace(id))
+				if key := strings.ToLower(strings.TrimSpace(id)); key != "" {
 					if seen[key] {
 						continue
 					}
@@ -670,9 +669,9 @@ func ruleGroupMissingReply(resp *http.Response) bool {
 	return false
 }
 
-// parseRefusalFields decodes a single JSON error object once, rejecting
-// duplicate keys (including case-conflicting standard error keys) and
-// gateway error_msg fields.
+// parseRefusalFields decodes a single JSON error object once, normalizing keys
+// to lowercase and rejecting duplicate keys (case-insensitive) and gateway
+// error_msg fields.
 func parseRefusalFields(body []byte) (map[string]json.RawMessage, bool) {
 	object := singleRefusalObject(body)
 	if object == nil {
@@ -681,7 +680,6 @@ func parseRefusalFields(body []byte) (map[string]json.RawMessage, bool) {
 	dec := json.NewDecoder(bytes.NewReader(object))
 	_, _ = dec.Token() // singleRefusalObject already validated the object.
 	fields := map[string]json.RawMessage{}
-	seenLower := map[string]bool{}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
@@ -692,21 +690,14 @@ func parseRefusalFields(body []byte) (map[string]json.RawMessage, bool) {
 			return nil, false
 		}
 		lower := strings.ToLower(name)
-		if _, duplicate := fields[name]; duplicate || lower == "error_msg" {
+		if _, duplicate := fields[lower]; duplicate || lower == "error_msg" {
 			return nil, false
-		}
-		switch lower {
-		case "code", "message", "detail":
-			if seenLower[lower] {
-				return nil, false
-			}
-			seenLower[lower] = true
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
 			return nil, false
 		}
-		fields[name] = value
+		fields[lower] = value
 	}
 	return fields, true
 }
@@ -739,7 +730,7 @@ func singleRefusalObject(body []byte) []byte {
 		if json.Unmarshal(body, &entries) != nil || len(entries) != 1 {
 			return nil
 		}
-		body = entries[0]
+		body = bytes.TrimSpace(entries[0])
 	}
 	if len(body) == 0 || body[0] != '{' || !json.Valid(body) {
 		return nil
@@ -833,14 +824,27 @@ func (a *CloudRuAdapter) ListSecurityGroups(ctx context.Context, projectID strin
 
 // ListFloatingIPs lists floating IPs via GET /api/v1/floating-ips.
 // When WithCompleteList(ctx) is set, every page must use the paginated
-// {items, total} envelope (listCompleteEnvelope) so a bare JSON array without
-// total metadata cannot pass as a proven complete project inventory.
+// {items, total} envelope (listCompleteEnvelope) and every row must carry a
+// usable ID so an unidentifiable row cannot hide ambiguity in strict inventory.
 func (a *CloudRuAdapter) ListFloatingIPs(ctx context.Context, projectID string) ([]*FloatingIP, error) {
+	const path = "/api/v1/floating-ips"
 	shape := listCompatible
-	if completeListRequested(ctx) {
+	complete := completeListRequested(ctx)
+	if complete {
 		shape = listCompleteEnvelope
 	}
-	return listProjectPages[FloatingIP](a, ctx, "/api/v1/floating-ips", projectID, shape)
+	fips, err := listProjectPages[FloatingIP](a, ctx, path, projectID, shape)
+	if err != nil {
+		return nil, err
+	}
+	if complete {
+		for _, fip := range fips {
+			if fip == nil || strings.TrimSpace(fip.ID) == "" {
+				return nil, invalidListPage(path)
+			}
+		}
+	}
+	return fips, nil
 }
 
 // AttachFloatingIP binds an existing floating IP to a VM interface via

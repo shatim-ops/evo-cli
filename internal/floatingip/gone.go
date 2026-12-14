@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -33,6 +34,10 @@ func ServiceNotFound(err error) bool {
 // card. A successful DELETE, an incomplete response or a failed read do
 // not settle a billed resource.
 func Gone(ctx context.Context, cloud provision.CloudAPI, id string) (bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false, clerrors.New(clerrors.CodeAPIError, i18n.T("The floating IP ID is missing. Its release is unconfirmed.", "Не указан ID плавающего IP. Освобождение не подтверждено."), "")
+	}
 	fip, err := provision.ReadFloatingIPForCleanup(ctx, cloud, id)
 	if ServiceNotFound(err) {
 		return true, nil

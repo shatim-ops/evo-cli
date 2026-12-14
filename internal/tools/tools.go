@@ -85,7 +85,7 @@ func (s *Registry) registerTools() {
 				"subnet_id":    strProp("UUID or name"),
 				"no_public_ip": boolProp("Priv"),
 				"confirmed":    confirmedProp(),
-				"wait":         boolProp("false: async; true: wait"),
+				"wait":         boolProp("false: async"),
 				continuedVMArg: uuidProp(continuedVMDesc),
 			}),
 		},
