@@ -310,9 +310,10 @@ const (
 
 type completeListKey struct{}
 
-// WithCompleteList marks ctx so compute list reads (images, disks, backups)
-// require explicit total pagination metadata on every page (listComplete),
-// failing closed with API_ERROR when a pre-write inventory response omits total.
+// WithCompleteList marks ctx so compute list reads (images, disks, backups,
+// floating IPs) require explicit total pagination metadata on every page
+// (listComplete), failing closed with API_ERROR when a pre-write inventory
+// response omits total.
 func WithCompleteList(ctx context.Context) context.Context {
 	return context.WithValue(ctx, completeListKey{}, true)
 }
@@ -795,7 +796,11 @@ func (a *CloudRuAdapter) ListSecurityGroups(ctx context.Context, projectID strin
 
 // ListFloatingIPs lists floating IPs via GET /api/v1/floating-ips.
 func (a *CloudRuAdapter) ListFloatingIPs(ctx context.Context, projectID string) ([]*FloatingIP, error) {
-	return listProjectScoped[FloatingIP](a, ctx, "/api/v1/floating-ips", projectID)
+	shape := listCompatible
+	if completeListRequested(ctx) {
+		shape = listComplete
+	}
+	return listProjectPages[FloatingIP](a, ctx, "/api/v1/floating-ips", projectID, shape)
 }
 
 // AttachFloatingIP binds an existing floating IP to a VM interface via

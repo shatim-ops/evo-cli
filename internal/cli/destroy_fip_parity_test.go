@@ -85,9 +85,46 @@ func TestDestroyCleanupPendingAndMultiFIP_CLIAndMCP(t *testing.T) {
 			wantClosed:         true,
 			wantFIPDeleted:     []string{fipA},
 		},
-		// Scenario 2 & 3: A + user B on different interfaces -> only A released, B in preview & result, cleanup_pending=true, receipt open.
+		// Scenario 2: A + user B on same VM/interface -> only A released, B in preview & result, cleanup_pending=true, receipt open.
 		{
-			name:               "2_3_A_and_B_two_ifaces_evo_destroy",
+			name:               "2_A_and_user_B_same_iface_evo_destroy",
+			surface:            surfEvoDestroy,
+			hasUserB:           true,
+			twoInterfaces:      false,
+			wantStatus:         "partial",
+			wantCleanupPending: true,
+			wantClosed:         false,
+			wantFIPDeleted:     []string{fipA},
+			wantPreviewHas:     []string{fipA, fipB, ipB},
+			wantResultHas:      []string{fipB, ipB},
+		},
+		{
+			name:               "2_A_and_user_B_same_iface_evo_vm_delete",
+			surface:            surfVMDelete,
+			hasUserB:           true,
+			twoInterfaces:      false,
+			wantStatus:         "ok",
+			wantCleanupPending: true,
+			wantClosed:         false,
+			wantFIPDeleted:     []string{fipA},
+			wantPreviewHas:     []string{fipA, fipB, ipB},
+			wantResultHas:      []string{fipB, ipB},
+		},
+		{
+			name:               "2_A_and_user_B_same_iface_mcp_destroy",
+			surface:            surfMCPDestroy,
+			hasUserB:           true,
+			twoInterfaces:      false,
+			wantStatus:         "ok",
+			wantCleanupPending: true,
+			wantClosed:         false,
+			wantFIPDeleted:     []string{fipA},
+			wantPreviewHas:     []string{fipA, fipB, ipB},
+			wantResultHas:      []string{fipB, ipB},
+		},
+		// Scenario 3: A + user B on different interfaces -> only A released, B in preview & result, cleanup_pending=true, receipt open.
+		{
+			name:               "3_A_and_B_two_ifaces_evo_destroy",
 			surface:            surfEvoDestroy,
 			hasUserB:           true,
 			twoInterfaces:      true,
@@ -99,7 +136,7 @@ func TestDestroyCleanupPendingAndMultiFIP_CLIAndMCP(t *testing.T) {
 			wantResultHas:      []string{fipB, ipB},
 		},
 		{
-			name:               "2_3_A_and_B_two_ifaces_evo_vm_delete",
+			name:               "3_A_and_B_two_ifaces_evo_vm_delete",
 			surface:            surfVMDelete,
 			hasUserB:           true,
 			twoInterfaces:      true,
@@ -111,7 +148,7 @@ func TestDestroyCleanupPendingAndMultiFIP_CLIAndMCP(t *testing.T) {
 			wantResultHas:      []string{fipB, ipB},
 		},
 		{
-			name:               "2_3_A_and_B_two_ifaces_mcp_destroy",
+			name:               "3_A_and_B_two_ifaces_mcp_destroy",
 			surface:            surfMCPDestroy,
 			hasUserB:           true,
 			twoInterfaces:      true,
@@ -325,12 +362,13 @@ func TestDestroyCleanupPendingAndMultiFIP_CLIAndMCP(t *testing.T) {
 							return rec.Result(), nil
 						}
 						items := []map[string]any{
-							{"id": ifA, "name": "eth0", "vm": map[string]any{"id": vmID, "name": "app-vm"}},
+							{"id": ifA, "name": "eth0", "vm": map[string]any{"id": vmID, "name": "app-vm"}, "security_groups": []any{}},
 						}
 						if tc.twoInterfaces && tc.hasUserB {
 							items = append(items, map[string]any{
 								"id": ifB, "name": "eth1", "vm": map[string]any{"id": vmID, "name": "app-vm"},
-								"floating_ip": map[string]any{"id": fipB, "name": "user-iface-b", "ip_address": ipB, "state": "in_use"},
+								"security_groups": []any{},
+								"floating_ip":     map[string]any{"id": fipB, "name": "user-iface-b", "ip_address": ipB, "state": "in_use"},
 							})
 						}
 						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
@@ -512,8 +550,17 @@ func TestDestroyCleanupPendingAndMultiFIP_CLIAndMCP(t *testing.T) {
 					t.Fatalf("expected create receipt closed, got %+v", left)
 				}
 			} else {
-				if len(left) != 1 || left[0].ID != opened.ID {
+				hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+				if !hasCreate {
 					t.Fatalf("expected create receipt %s to stay open, got %+v", opened.ID, left)
+				}
+				if tc.wantCleanupPending {
+					hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+					if !hasDestroy || len(left) != 2 {
+						t.Fatalf("expected create receipt %s and retained-FIP destroy receipt to stay open, got %+v", opened.ID, left)
+					}
+				} else if len(left) != 1 {
+					t.Fatalf("expected only create receipt %s to stay open for deliberate keep, got %+v", opened.ID, left)
 				}
 			}
 		})
@@ -618,6 +665,334 @@ func TestS3RmPreview_CLIAndMCPParity(t *testing.T) {
 				}
 			}
 			_ = os.Setenv("EVO_LANG", tc.lang)
+		})
+	}
+}
+
+// Scenario 4 end-to-end across CLI evo destroy --json, CLI evo vm delete --json,
+// and MCP destroy: A is actually released and its verifying response is lost
+// while user FIP B remains; across process restart, preview, retry, and doctor,
+// B is preserved with 0 DELETEs of B, and doctor closes the destroy receipt
+// only after B is confirmed released (GET 404). Also verifies that GET A 404
+// with {"detail":"floating IP not found"} cleanly confirms release of A.
+func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T) {
+	const (
+		vmID = "00000019-2222-4222-8222-000000000019"
+		ifA  = "00000031-2222-4222-8222-000000000031"
+		ifB  = "00000032-2222-4222-8222-000000000032"
+		fipA = "00000021-2222-4222-8222-000000000021"
+		fipB = "00000022-2222-4222-8222-000000000022"
+		ipA  = "192.0.2.31"
+		ipB  = "192.0.2.32"
+	)
+
+	type surface string
+	const (
+		surfEvoDestroy surface = "evo_destroy"
+		surfVMDelete   surface = "evo_vm_delete"
+		surfMCPDestroy surface = "mcp_destroy"
+	)
+
+	for _, surf := range []surface{surfEvoDestroy, surfVMDelete, surfMCPDestroy} {
+		t.Run(string(surf), func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			prevClock := clock.Now
+			clock.Now = func() time.Time { return t0 }
+			t.Cleanup(func() { clock.Now = prevClock })
+
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Timings = engine.Timings{
+					DestroyPollInterval: 5 * time.Millisecond,
+					DestroyPollTimeout:  200 * time.Millisecond,
+					FIPRetryInterval:    5 * time.Millisecond,
+				}
+				if jc, ok := e.Cloud.(jsonCloud); ok {
+					e.Cloud = cutProvisionCloud{jsonCloud: jc}
+				}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			var mu sync.Mutex
+			vmAlive := true
+			fipAAlive := true
+			fipBAlive := true
+			cutAfterDeleteA := true
+			var deletedFIPs []string
+			inner := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					p := r.URL.Path
+					switch {
+					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+						mu.Lock()
+						alive := vmAlive
+						aAlive := fipAAlive
+						mu.Unlock()
+						items := []map[string]any{}
+						if alive {
+							ifaces := []map[string]any{
+								{"id": ifA, "name": "eth0", "type": "regular", "ip_address": "10.0.0.10", "primary": true, "state": "created"},
+								{"id": ifB, "name": "eth1", "type": "regular", "ip_address": "10.0.0.20", "primary": false, "state": "created",
+									"floating_ip": map[string]any{"id": fipB, "name": "user-b", "ip_address": ipB, "state": "in_use"}},
+							}
+							if aAlive {
+								ifaces[0]["floating_ip"] = map[string]any{"id": fipA, "name": "fip-app-vm-1", "ip_address": ipA, "state": "in_use"}
+							}
+							items = append(items, map[string]any{
+								"id": vmID, "name": "app-vm", "state": "active",
+								"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+								"interfaces":        ifaces,
+							})
+						}
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+						mu.Lock()
+						alive := vmAlive
+						aAlive := fipAAlive
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if !alive {
+							rec.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(rec, `{"detail":"vm not found"}`)
+							return rec.Result(), nil
+						}
+						ifaces := []map[string]any{
+							{"id": ifA, "name": "eth0", "type": "regular", "ip_address": "10.0.0.10", "primary": true, "state": "created"},
+							{"id": ifB, "name": "eth1", "type": "regular", "ip_address": "10.0.0.20", "primary": false, "state": "created",
+								"floating_ip": map[string]any{"id": fipB, "name": "user-b", "ip_address": ipB, "state": "in_use"}},
+						}
+						if aAlive {
+							ifaces[0]["floating_ip"] = map[string]any{"id": fipA, "name": "fip-app-vm-1", "ip_address": ipA, "state": "in_use"}
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{
+							"id": vmID, "name": "app-vm", "state": "active",
+							"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+							"interfaces":        ifaces,
+						})
+						return rec.Result(), nil
+					case r.Method == http.MethodDelete && p == "/api/v1/vms/"+vmID:
+						mu.Lock()
+						vmAlive = false
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.WriteHeader(http.StatusNoContent)
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+						mu.Lock()
+						aAlive := fipAAlive
+						bAlive := fipBAlive
+						alive := vmAlive
+						mu.Unlock()
+						items := []map[string]any{}
+						if aAlive {
+							items = append(items, map[string]any{
+								"id": fipA, "name": "fip-app-vm-1", "ip_address": ipA, "state": "in_use",
+								"vm": map[string]any{"id": vmID, "name": "app-vm"},
+							})
+						}
+						if bAlive {
+							entryB := map[string]any{"id": fipB, "name": "user-b", "ip_address": ipB, "state": "available"}
+							if alive {
+								entryB["state"] = "in_use"
+								entryB["interface"] = map[string]any{"id": ifB, "name": "eth1"}
+							}
+							items = append(items, entryB)
+						}
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/interfaces":
+						mu.Lock()
+						alive := vmAlive
+						mu.Unlock()
+						items := []map[string]any{}
+						if alive {
+							items = append(items,
+								map[string]any{"id": ifA, "name": "eth0", "vm": map[string]any{"id": vmID, "name": "app-vm"}, "security_groups": []any{}},
+								map[string]any{"id": ifB, "name": "eth1", "vm": map[string]any{"id": vmID, "name": "app-vm"}, "security_groups": []any{},
+									"floating_ip": map[string]any{"id": fipB, "name": "user-b", "ip_address": ipB, "state": "in_use"}},
+							)
+						}
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/floating-ips/"+fipA:
+						mu.Lock()
+						aAlive := fipAAlive
+						cut := cutAfterDeleteA
+						mu.Unlock()
+						if cut && !aAlive {
+							return nil, io.ErrUnexpectedEOF
+						}
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if !aAlive {
+							rec.WriteHeader(http.StatusNotFound)
+							// FastAPI-style service 404 body confirms release of A.
+							_, _ = io.WriteString(rec, `{"detail":"floating IP not found"}`)
+							return rec.Result(), nil
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{"id": fipA, "name": "fip-app-vm-1", "ip_address": ipA, "state": "available"})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/floating-ips/"+fipB:
+						mu.Lock()
+						bAlive := fipBAlive
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if !bAlive {
+							rec.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(rec, `{"detail":"Floating IP `+fipB+` not found"}`)
+							return rec.Result(), nil
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{"id": fipB, "name": "user-b", "ip_address": ipB, "state": "available"})
+						return rec.Result(), nil
+					case r.Method == http.MethodDelete && strings.HasPrefix(p, "/api/v1/floating-ips/"):
+						id := strings.TrimPrefix(p, "/api/v1/floating-ips/")
+						mu.Lock()
+						deletedFIPs = append(deletedFIPs, id)
+						if id == fipA {
+							fipAAlive = false
+						}
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.WriteHeader(http.StatusNoContent)
+						return rec.Result(), nil
+					}
+				}
+				return inner(r)
+			}
+
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:           vmID,
+				VMID:         vmID,
+				VMName:       "app-vm",
+				ProjectID:    pvProject,
+				VMIP:         ipA,
+				FloatingIPID: fipA,
+				Status:       "running",
+				CreatedAt:    t0.Add(-5 * time.Minute),
+				UpdatedAt:    t0.Add(-5 * time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(w.dir)
+
+			// Attempt 1: VM deleted, A actually deleted, verifying GET A fails (lost response), B remains.
+			newProcess()
+			switch surf {
+			case surfEvoDestroy:
+				code, out, errOut := runCLI(t, "", "--json", "--yes", "destroy")
+				if code != 0 || !strings.Contains(out, `"cleanup_pending": true`) {
+					t.Fatalf("attempt 1 evo destroy: code=%d out=%s err=%s", code, out, errOut)
+				}
+			case surfVMDelete:
+				code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				if code != 0 || !strings.Contains(out, `"cleanup_pending": true`) {
+					t.Fatalf("attempt 1 vm delete: code=%d out=%s err=%s", code, out, errOut)
+				}
+			case surfMCPDestroy:
+				agent := mcp.New(toolEngine, "fixture")
+				declareStateDir(agent)
+				reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					"name":      "destroy",
+					"arguments": map[string]any{"vm_id": vmID, "confirmed": true},
+				})
+				if reply.isErr || !strings.Contains(reply.text, `"cleanup_pending": true`) {
+					t.Fatalf("attempt 1 MCP destroy: %+v", reply)
+				}
+			}
+
+			// Verify durable destroy receipt records B before restart and only A was deleted.
+			mu.Lock()
+			gotDel1 := slices.Clone(deletedFIPs)
+			cutAfterDeleteA = false
+			mu.Unlock()
+			if !slices.Equal(gotDel1, []string{fipA}) {
+				t.Fatalf("attempt 1 deletedFIPs = %v, want [%s]", gotDel1, fipA)
+			}
+			pending1 := intent.Pending(dir)
+			if !slices.ContainsFunc(pending1, func(in intent.Intent) bool {
+				return in.Tool == "destroy" && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, fipB)
+			}) {
+				t.Fatalf("attempt 1 must persist destroy receipt with B (%s), got %+v", fipB, pending1)
+			}
+
+			// Process restart: Retry #2 sees VM & A gone (404), preserves B with cleanup_pending=true, sends 0 DELETEs of B.
+			newProcess()
+			var retry2Out string
+			switch surf {
+			case surfEvoDestroy:
+				code, out, errOut := runCLI(t, "", "--json", "--yes", "destroy")
+				if code != 0 || !strings.Contains(out, `"status": "partial"`) || !strings.Contains(out, `"cleanup_pending": true`) {
+					t.Fatalf("attempt 2 evo destroy: code=%d out=%s err=%s", code, out, errOut)
+				}
+				retry2Out = out
+			case surfVMDelete:
+				code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "delete", vmID)
+				if code != 0 || !strings.Contains(out, `"cleanup_pending": true`) {
+					t.Fatalf("attempt 2 vm delete: code=%d out=%s err=%s", code, out, errOut)
+				}
+				retry2Out = out
+			case surfMCPDestroy:
+				agent := mcp.New(toolEngine, "fixture")
+				declareStateDir(agent)
+				reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					"name":      "destroy",
+					"arguments": map[string]any{"vm_id": vmID, "confirmed": true},
+				})
+				if reply.isErr || !strings.Contains(reply.text, `"cleanup_pending": true`) {
+					t.Fatalf("attempt 2 MCP destroy: %+v", reply)
+				}
+				retry2Out = reply.text
+			}
+			if !strings.Contains(retry2Out, fipB) {
+				t.Fatalf("attempt 2 output lost B (%s):\n%s", fipB, retry2Out)
+			}
+			if strings.Contains(retry2Out, "release not confirmed") || strings.Contains(retry2Out, "не подтверждено") {
+				t.Fatalf("attempt 2 must confirm A release via GET 404 without unconfirmed-release warning:\n%s", retry2Out)
+			}
+			mu.Lock()
+			gotDel2 := slices.Clone(deletedFIPs)
+			mu.Unlock()
+			if !slices.Equal(gotDel2, []string{fipA}) {
+				t.Fatalf("attempt 2 deletedFIPs = %v, want [%s] only (never %s)", gotDel2, fipA, fipB)
+			}
+
+			// doctor while B still exists must keep destroy receipt open and warn about B.
+			newProcess()
+			docCode1, docOut1, docErr1 := runCLI(t, "", "--json", "doctor")
+			if docCode1 != 0 || !doctorHasPending(t, docOut1) || !strings.Contains(docOut1, fipB) {
+				t.Fatalf("doctor while B exists must keep pending warning naming %s (code=%d):\n%s\n%s", fipB, docCode1, docOut1, docErr1)
+			}
+
+			// Once B is released (GET B -> 404), doctor confirms absence and closes the receipt.
+			mu.Lock()
+			fipBAlive = false
+			mu.Unlock()
+			newProcess()
+			docCode2, docOut2, docErr2 := runCLI(t, "", "--json", "doctor")
+			if docCode2 != 0 {
+				t.Fatalf("doctor after B release failed (code=%d):\n%s\n%s", docCode2, docOut2, docErr2)
+			}
+			if left := intent.Pending(dir); len(left) != 0 {
+				t.Fatalf("doctor must close destroy receipt once B is confirmed gone, left=%+v\n%s", left, docOut2)
+			}
 		})
 	}
 }

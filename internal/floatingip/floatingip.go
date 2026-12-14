@@ -20,6 +20,7 @@ import (
 	stderrors "errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -183,18 +184,28 @@ func uniqueAddress(fips []*provision.FloatingIP, name string, own func(provision
 func Free(f provision.FloatingIP) bool { return !f.Bound() && !f.OnNATGateway() }
 
 // FreeOrOf takes an address bound to nothing or to the VM (or its
-// interface) of these ids: the one a create for that VM made.
+// interface) of these ids: the one a create for that VM made. A contradictory
+// binding (vm naming another VM or an unrecognized shape) is rejected.
 func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 	return func(f provision.FloatingIP) bool {
 		if Free(f) {
 			return true
 		}
-		for _, id := range ids {
-			if f.BoundTo(id) {
-				return true
+		if vmID, st := f.BoundVM(); st == provision.RefUnknown {
+			return false
+		} else if st == provision.RefID {
+			matched := false
+			for _, id := range ids {
+				if strings.EqualFold(strings.TrimSpace(id), vmID) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
 			}
 		}
-		return false
+		return f.BoundToAny(ids...)
 	}
 }
 

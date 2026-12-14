@@ -378,12 +378,46 @@ func MarkFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
 	return nil
 }
 
+// SetFloatingIPRetainedInfo replaces the retained floating IP ID list and
+// unknown flag on a delete intent and writes it durably.
+func SetFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
+	in.FloatingIPRetained = true
+	var cleaned []string
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if !slices.ContainsFunc(cleaned, func(existing string) bool {
+			return strings.EqualFold(existing, id)
+		}) {
+			cleaned = append(cleaned, id)
+		}
+	}
+	in.RetainedFloatingIPIDs = cleaned
+	in.RetainedFloatingIPUnknown = unknown || len(cleaned) == 0
+	if err := write(in); err != nil {
+		return notWritten(in.Dir, err)
+	}
+	return nil
+}
+
 // End marks the record in as a call that returned with its outcome not
 // known: the record stays, and a later call of the same may settle it.
 // Its line is unknown, with what out says of the answer (its code).
 func End(in Intent, out history.Outcome) {
 	defer releaseOwner(in)
 	out.Result = history.Unknown
+	journal(in, out)
+	in.Ended = true
+	_ = write(in)
+}
+
+// Keep records out in the journal while keeping the receipt open as ended for
+// follow-up cleanup (for example, a deleted VM whose retained floating IP
+// remains to be verified or released).
+func Keep(in Intent, out history.Outcome) {
+	defer releaseOwner(in)
 	journal(in, out)
 	in.Ended = true
 	_ = write(in)
@@ -633,8 +667,15 @@ func scanEntries(dir string, entries []os.DirEntry, admit func(string) bool, mat
 			continue
 		}
 		file := filepath.Join(dir, e.Name())
-		if !e.Type().IsRegular() || !validID(id) {
+		if !validID(id) {
 			foreign = append(foreign, file)
+			continue
+		}
+		if !e.Type().IsRegular() {
+			foreign = append(foreign, file)
+			if readErr == nil {
+				readErr = os.ErrInvalid
+			}
 			continue
 		}
 		openHere.RLock()

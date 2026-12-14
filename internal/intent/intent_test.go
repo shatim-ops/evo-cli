@@ -193,3 +193,25 @@ func TestReadRecords_RejectsReceiptWithoutTool(t *testing.T) {
 		})
 	}
 }
+
+func TestReadRecords_RejectsDirectoryAtReceiptPath(t *testing.T) {
+	dir := Dir(t.TempDir())
+	valid, err := Open(dir, Intent{Tool: "provision", Name: "keep-me", PID: os.Getpid(), Sent: true, Ended: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirReceipt := filepath.Join(dir, "0123456789abcdef.json")
+	if err := os.Mkdir(dirReceipt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, readErr := ReadRecords(dir, nil)
+	if readErr == nil {
+		t.Fatalf("expected ReadRecords error when a directory occupies a receipt filename, got records=%+v", got)
+	}
+	if foreign := Foreign(dir); !slices.Contains(foreign, dirReceipt) {
+		t.Errorf("expected directory receipt %s in Foreign, got %v", dirReceipt, foreign)
+	}
+	if _, statErr := os.Stat(recordPath(dir, valid.ID)); statErr != nil {
+		t.Errorf("valid sibling receipt %s was disturbed: %v", valid.ID, statErr)
+	}
+}

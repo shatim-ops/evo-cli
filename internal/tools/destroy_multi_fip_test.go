@@ -273,16 +273,20 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 					t.Fatalf("expected receipt closed, got %+v", left)
 				}
 			} else {
-				if len(left) != 1 || left[0].ID != opened.ID {
-					t.Fatalf("expected create receipt %s to stay open, got %+v", opened.ID, left)
+				hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+				hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+				if !hasCreate || !hasDestroy || len(left) != 2 {
+					t.Fatalf("expected create receipt %s and retained-FIP destroy receipt to stay open, got %+v", opened.ID, left)
 				}
 			}
 		})
 	}
 
-	// Scenario 4: A released (or VM deleting) with lost answer -> retry preserves
-	// knowledge of B even after B detaches and A is released.
-	t.Run("4_A_and_B_lost_answer_retry_preserves_B", func(t *testing.T) {
+	// Scenario 4 (true release-A + lost final answer): Attempt 1 deletes VM and
+	// actually releases A, then loses the verifying GET response while B remains;
+	// Attempt 2 sees VM and A already gone, preserves B, sends 0 DELETEs of B,
+	// sets cleanup_pending=true, and keeps both receipts open.
+	t.Run("4_A_actually_released_response_lost_retry_preserves_B", func(t *testing.T) {
 		vm := &provision.VM{
 			ID:               vmID,
 			Name:             "multi-vm",
@@ -301,12 +305,17 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 		r, cloud, root, opened := setup(t, vm, fips, nil, nil, nil)
 		dir := intent.Dir(root)
 
-		// Attempt 1: VM stays deleting and DeleteVMInProject answer is lost.
-		cloud.keepDeletingOnDelete = true
-		cloud.deleteVMErr = clierrors.New(clierrors.CodeAPIUnreachable, "connection reset by peer", "")
+		// Attempt 1: VM is deleted and A is actually deleted, but verifying GET A fails (lost response).
+		cloud.getFIPErr = clierrors.New(clierrors.CodeAPIUnreachable, "connection reset after DELETE A", "")
 		text1, err1 := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
-		if !err1 || answerReason(text1) != clierrors.CodeAPIUnreachable {
-			t.Fatalf("attempt 1 want API_UNREACHABLE, got err=%v text=%s", err1, text1)
+		if err1 || answerStatus(text1) != "ok" || !answerCleanupPending(text1) {
+			t.Fatalf("attempt 1 want ok + cleanup_pending=true, got err=%v text=%s", err1, text1)
+		}
+		cloud.mu.Lock()
+		delAfter1 := slices.Clone(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if !slices.Equal(delAfter1, []string{fipA}) {
+			t.Fatalf("attempt 1 deletedFIPs = %v, want [%s] (A actually released)", delAfter1, fipA)
 		}
 		foundBOnIntent := false
 		for _, in := range intent.Pending(dir) {
@@ -315,53 +324,54 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 			}
 		}
 		if !foundBOnIntent {
-			t.Fatalf("expected destroy intent to record retained ID %s, got %+v", fipB, intent.Pending(dir))
+			t.Fatalf("expected destroy intent to record retained ID %s after attempt 1, got %+v", fipB, intent.Pending(dir))
 		}
 
-		// Between attempts: B detaches (becomes available user FIP), VM finishes deleting, A is still present to be released on retry.
+		// Between attempts: VM and A are gone (GET A -> 404); B remains detached in project.
 		cloud.mu.Lock()
-		cloud.deleteVMErr = nil
-		cloud.getVMErr = clierrors.New(clierrors.CodeVMNotFound, "gone", "")
-		cloud.failGetAfter = 0
+		cloud.getFIPErr = nil
 		cloud.fipsByProject[projA] = []*provision.FloatingIP{
-			{ID: fipA, Name: "fip-multi-vm-1", IPAddress: ipA, State: "available"},
 			{ID: fipB, Name: "user-iface-b", IPAddress: ipB, State: "available"},
 		}
 		cloud.mu.Unlock()
 
-		// Retry preview and confirmed destroy release A, preserve B in output,
-		// set cleanup_pending=true, and keep the create receipt open.
+		// Retry preview & confirmed destroy: A is confirmed gone, B preserved, 0 extra FIP DELETEs.
 		prev2, prev2Err := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
 		if !prev2Err || answerStatus(prev2) != "confirmation_required" || !strings.Contains(prev2, fipB) {
 			t.Fatalf("retry preview must preserve B (%s): err=%v text=%s", fipB, prev2Err, prev2)
 		}
 		text2, err2 := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
-		if err2 || answerStatus(text2) != "ok" {
-			t.Fatalf("attempt 2 failed: err=%v text=%s", err2, text2)
+		if err2 || answerStatus(text2) != "already_deleted" {
+			t.Fatalf("attempt 2 want already_deleted, got err=%v text=%s", err2, text2)
 		}
 		var got2 map[string]any
 		if err := json.Unmarshal([]byte(text2), &got2); err != nil {
 			t.Fatal(err)
 		}
-		if got2["cleanup_pending"] != true || !strings.Contains(stringArg(got2, "floating_ip"), fipB) || got2["released_floating_ip"] != ipA {
-			t.Fatalf("attempt 2 must release A and report B with cleanup_pending=true: %s", text2)
+		if got2["cleanup_pending"] != true || !strings.Contains(stringArg(got2, "floating_ip"), fipB) {
+			t.Fatalf("attempt 2 must report B with cleanup_pending=true: %s", text2)
 		}
 		cloud.mu.Lock()
-		deletedFIPs := slices.Clone(cloud.deletedFIPs)
+		delAfter2 := slices.Clone(cloud.deletedFIPs)
 		cloud.mu.Unlock()
-		if !slices.Equal(deletedFIPs, []string{fipA}) {
-			t.Errorf("deletedFIPs = %v, want [%s] only", deletedFIPs, fipA)
+		if !slices.Equal(delAfter2, []string{fipA}) {
+			t.Fatalf("attempt 2 must not delete B or re-delete A: %v", delAfter2)
 		}
 		left := intent.Pending(dir)
-		if len(left) != 1 || left[0].ID != opened.ID {
-			t.Fatalf("expected only open provision receipt %s to remain, got %+v", opened.ID, left)
+		hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+		hasDestroyB := slices.ContainsFunc(left, func(in intent.Intent) bool {
+			return in.Tool == "destroy" && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, fipB)
+		})
+		if !hasCreate || !hasDestroyB || len(left) != 2 {
+			t.Fatalf("expected open provision receipt %s and retained-FIP destroy receipt for %s to remain, got %+v", opened.ID, fipB, left)
 		}
 	})
 }
 
 // Explicit release_ip=false on a confirmed FIP is deliberate (cleanup_pending
-// omitted/false), while unconfirmed/ambiguous FIP or default-retained user FIP
-// sets cleanup_pending=true consistently with Engine.Destroy.
+// omitted/false), while unconfirmed/ambiguous FIP (external IP without ID,
+// missing binding, list error) or default-retained user FIP sets
+// cleanup_pending=true consistently with Engine.Destroy.
 func TestDestroyTargeted_CleanupPendingDistinguishesDeliberateKeepFromResidual(t *testing.T) {
 	const (
 		projA = "11111111-1111-4111-8111-111111111111"
@@ -374,39 +384,65 @@ func TestDestroyTargeted_CleanupPendingDistinguishesDeliberateKeepFromResidual(t
 	cases := []struct {
 		name               string
 		args               map[string]any
+		vmFloatingIP       string
+		stateRec           *state.DeploymentRecord
 		fips               []*provision.FloatingIP
 		fipErr             error
 		wantCleanupPending bool
+		wantCreateClosed   bool
 	}{
 		{
-			name: "deliberate release_ip=false on confirmed FIP does not set cleanup_pending",
-			args: map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
-			fips: []*provision.FloatingIP{
-				{ID: fipA, Name: "fip-vm-1", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
-			},
+			name:               "deliberate release_ip=false on confirmed FIP ID does not set cleanup_pending",
+			args:               map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
+			stateRec:           &state.DeploymentRecord{ID: "dep-1", ProjectID: projA, VMID: vmID, VMName: "keep-vs-residual", VMIP: ipA, FloatingIPID: fipA, Status: "running", CreatedAt: time.Now()},
+			fips:               []*provision.FloatingIP{{ID: fipA, Name: "fip-vm-1", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)}},
 			wantCleanupPending: false,
+			wantCreateClosed:   false,
+		},
+		{
+			name:               "release_ip=false with only external state VMIP without ID sets cleanup_pending=true",
+			args:               map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
+			stateRec:           &state.DeploymentRecord{ID: "dep-legacy", ProjectID: projA, VMID: vmID, VMName: "keep-vs-residual", VMIP: ipA, Status: "running", CreatedAt: time.Now()},
+			fips:               nil,
+			wantCleanupPending: true,
+			wantCreateClosed:   false,
+		},
+		{
+			name:               "release_ip=false with missing FIP binding for VM external IP sets cleanup_pending=true",
+			args:               map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
+			vmFloatingIP:       ipA,
+			fips:               nil,
+			wantCleanupPending: true,
+			wantCreateClosed:   false,
 		},
 		{
 			name:               "release_ip=false with ListFloatingIPs failure sets cleanup_pending=true",
 			args:               map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
 			fipErr:             errors.New("floating ip list 503"),
 			wantCleanupPending: true,
+			wantCreateClosed:   false,
 		},
 		{
-			name: "release_ip=false with unconfirmed interface-only FIP sets cleanup_pending=true",
-			args: map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
-			fips: []*provision.FloatingIP{
-				{ID: fipA, Name: "user-ip", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifUnk + `"}`)},
-			},
+			name:               "release_ip=false with unconfirmed interface-only FIP sets cleanup_pending=true",
+			args:               map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
+			fips:               []*provision.FloatingIP{{ID: fipA, Name: "user-ip", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifUnk + `"}`)}},
 			wantCleanupPending: true,
+			wantCreateClosed:   false,
 		},
 		{
-			name: "default destroy retaining user-owned FIP sets cleanup_pending=true",
-			args: map[string]any{"vm_id": vmID, "confirmed": true},
-			fips: []*provision.FloatingIP{
-				{ID: fipA, Name: "user-ip", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
-			},
+			name:               "release_ip=false on purely private VM closes receipt with cleanup_pending=false",
+			args:               map[string]any{"vm_id": vmID, "release_ip": false, "confirmed": true},
+			stateRec:           &state.DeploymentRecord{ID: "dep-priv", ProjectID: projA, VMID: vmID, VMName: "keep-vs-residual", VMIP: "10.0.0.15", Status: "running", CreatedAt: time.Now()},
+			fips:               nil,
+			wantCleanupPending: false,
+			wantCreateClosed:   true,
+		},
+		{
+			name:               "default destroy retaining user-owned FIP sets cleanup_pending=true",
+			args:               map[string]any{"vm_id": vmID, "confirmed": true},
+			fips:               []*provision.FloatingIP{{ID: fipA, Name: "user-ip", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)}},
 			wantCleanupPending: true,
+			wantCreateClosed:   false,
 		},
 	}
 
@@ -417,16 +453,44 @@ func TestDestroyTargeted_CleanupPendingDistinguishesDeliberateKeepFromResidual(t
 				ID:               vmID,
 				Name:             "keep-vs-residual",
 				Status:           "active",
+				FloatingIP:       tc.vmFloatingIP,
 				AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 			}}
 			cloud.fipsByProject[projA] = tc.fips
 			cloud.listFIPsErr = tc.fipErr
 
-			r, _ := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+			r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
 				DestroyPollInterval: 5 * time.Millisecond,
 				DestroyPollTimeout:  200 * time.Millisecond,
 				FIPRetryInterval:    5 * time.Millisecond,
 			})
+			if tc.stateRec != nil {
+				sf := &state.File{Version: 1, Deployments: []state.DeploymentRecord{*tc.stateRec}}
+				if err := state.Write(state.DefaultPath(root), sf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(root)
+			opened, err := intent.Open(dir, intent.Intent{
+				Tool:           "provision",
+				Name:           "keep-vs-residual",
+				ProjectID:      projA,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            exitedPID(t),
+				StartedAt:      time.Now().Add(-2 * time.Minute),
+				AcceptedID:     vmID,
+				Sent:           true,
+				Ended:          true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
 			text, isErr := r.handlers["destroy"](context.Background(), tc.args)
 			if isErr || answerStatus(text) != "ok" {
 				t.Fatalf("destroy failed: err=%v text=%s", isErr, text)
@@ -439,6 +503,253 @@ func TestDestroyTargeted_CleanupPendingDistinguishesDeliberateKeepFromResidual(t
 			if gotPending != tc.wantCleanupPending {
 				t.Errorf("cleanup_pending = %v, want %v (%s)", gotPending, tc.wantCleanupPending, text)
 			}
+			cloud.mu.Lock()
+			deletedFIPs := slices.Clone(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if len(deletedFIPs) != 0 {
+				t.Errorf("expected 0 FIP DELETE calls, got %v", deletedFIPs)
+			}
+			left := intent.Pending(dir)
+			hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+			if hasCreate == tc.wantCreateClosed {
+				t.Errorf("create receipt open=%v, want closed=%v (pending=%+v)", hasCreate, tc.wantCreateClosed, left)
+			}
 		})
 	}
+}
+
+// doctor must never close a destroy receipt with a retained floating IP solely
+// because vm_list is empty: it checks each retained FIP ID, keeps the receipt
+// open while any ID still exists or cannot be checked (or when retained FIP is
+// unknown), and closes the receipt only once all retained IDs are confirmed
+// absent (GET 404).
+func TestDoctor_RetainedFloatingIPOnDestroyReceipt(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		vmID  = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa801"
+		fipB  = "cccccccc-cccc-4ccc-8ccc-ccccccccc802"
+		ipB   = "203.0.113.82"
+	)
+
+	for _, held := range []bool{false, true} {
+		label := "ended_destroy_receipt"
+		if held {
+			label = "held_destroy_receipt"
+		}
+		t.Run(label, func(t *testing.T) {
+			cloud := newProvisionReceiptCloud()
+			// VM is already absent; user FIP B still exists.
+			cloud.fipsByProject[projA] = []*provision.FloatingIP{{
+				ID: fipB, Name: "user-retained-b", IPAddress: ipB, State: "available",
+			}}
+			r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+				DestroyPollInterval: 5 * time.Millisecond,
+				DestroyPollTimeout:  200 * time.Millisecond,
+			})
+			eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(root)
+			rec, err := intent.Open(dir, intent.Intent{
+				Tool:                  "destroy",
+				Target:                "vm_id=" + vmID,
+				ProjectID:             projA,
+				Key:                   eng.Maker(),
+				KeyFingerprint:        makerFingerprint(eng),
+				PID:                   exitedPID(t),
+				StartedAt:             time.Now().Add(-5 * time.Minute),
+				Sent:                  true,
+				Ended:                 !held,
+				Held:                  held,
+				FloatingIPRetained:    true,
+				RetainedFloatingIPIDs: []string{fipB},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. VM absent, B still exists -> doctor keeps receipt open and names B.
+			detail, settled, _ := r.checkPending(context.Background(), rec, eng, "")
+			if settled || !strings.Contains(detail, fipB) {
+				t.Fatalf("while B exists: settled=%v detail=%q, want settled=false naming %s", settled, detail, fipB)
+			}
+
+			// 2. VM absent, GET B errors -> fail closed, keep receipt open.
+			cloud.mu.Lock()
+			cloud.getFIPErr = clierrors.New(clierrors.CodeAPIUnreachable, "timeout reading FIP", "")
+			cloud.mu.Unlock()
+			detail, settled, _ = r.checkPending(context.Background(), rec, eng, "")
+			if settled || !strings.Contains(detail, fipB) {
+				t.Fatalf("on GET B error: settled=%v detail=%q, want settled=false naming %s", settled, detail, fipB)
+			}
+
+			// 3. Unknown retained FIP -> always stays open even when FIP list/GET is empty.
+			unknownRec := rec
+			unknownRec.RetainedFloatingIPUnknown = true
+			cloud.mu.Lock()
+			cloud.getFIPErr = nil
+			cloud.fipsByProject[projA] = nil
+			cloud.mu.Unlock()
+			if _, settled, _ := r.checkPending(context.Background(), unknownRec, eng, ""); settled {
+				t.Fatalf("unknown retained FIP must never settle in doctor")
+			}
+
+			// 4. B confirmed released (GET 404) -> doctor settles and closes receipt.
+			if _, settled, _ := r.checkPending(context.Background(), rec, eng, ""); !settled {
+				t.Fatalf("once B is confirmed gone (404), doctor should settle receipt")
+			}
+		})
+	}
+}
+
+// Verify both Held and normal destroy retries preserve retained user FIP B
+// across retry #1, retry #2, subsequent previews, fresh registry restarts, and
+// doctor calls until B is confirmed released, with 0 DELETEs of B.
+func TestDestroy_HeldAndNormalRetriesPreserveRetainedBThroughDoctor(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		vmID  = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa811"
+		ifA   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb811"
+		ifB   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb812"
+		fipA  = "cccccccc-cccc-4ccc-8ccc-ccccccccc811"
+		fipB  = "cccccccc-cccc-4ccc-8ccc-ccccccccc812"
+		ipA   = "203.0.113.11"
+		ipB   = "203.0.113.12"
+	)
+
+	t.Run("Held -> DELETE -> VM absent -> B present -> retry #1 -> retry #2 -> doctor", func(t *testing.T) {
+		cloud := newProvisionReceiptCloud()
+		cloud.vmsByProject[projA] = []*provision.VM{{
+			ID: vmID, Name: "qa-vm", Status: "active", FloatingIP: ipA,
+			InterfaceIDs:         []string{ifA, ifB},
+			InterfaceFloatingIPs: []provision.IfaceFloatingIP{{ID: fipA, IPAddress: ipA}, {ID: fipB, IPAddress: ipB}},
+			AvailabilityZone:     &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+		}}
+		cloud.fipsByProject[projA] = []*provision.FloatingIP{
+			{ID: fipA, Name: "fip-qa-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+			{ID: fipB, Name: "user-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+		}
+		cloud.ifacesByProject[projA] = []*provision.Interface{
+			{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+			{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+		}
+		r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+			DestroyPollInterval: 5 * time.Millisecond,
+			DestroyPollTimeout:  200 * time.Millisecond,
+		})
+		eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := intent.Dir(root)
+		held, err := intent.Open(dir, intent.Intent{
+			Tool:           "destroy",
+			Target:         "vm_id=" + vmID,
+			ProjectID:      projA,
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			PID:            exitedPID(t),
+			StartedAt:      time.Now().Add(-5 * time.Minute),
+			Sent:           true,
+			Held:           true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: Held destroy interrupted on DELETE.
+		cloud.deleteVMErr = clierrors.New(clierrors.CodeAPIUnreachable, "cut on delete", "")
+		if _, isErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true}); !isErr {
+			t.Fatalf("expected interrupted DELETE error")
+		}
+
+		// Step 2: VM and A are gone, B remains present.
+		cloud.mu.Lock()
+		cloud.deleteVMErr = nil
+		cloud.vmsByProject[projA] = nil
+		cloud.fipsByProject[projA] = []*provision.FloatingIP{{ID: fipB, Name: "user-b", IPAddress: ipB, State: "available"}}
+		cloud.ifacesByProject[projA] = nil
+		cloud.mu.Unlock()
+
+		// Step 3: Retry #1 (already_deleted) AND Retry #2 (preview + already_deleted) must preserve B.
+		for attempt := 1; attempt <= 2; attempt++ {
+			prev, prevErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+			if !prevErr || !strings.Contains(prev, fipB) {
+				t.Fatalf("retry #%d preview lost B (%s): err=%v text=%s", attempt, fipB, prevErr, prev)
+			}
+			text, isErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			if isErr || answerStatus(text) != "already_deleted" || !answerCleanupPending(text) || !strings.Contains(text, fipB) {
+				t.Fatalf("retry #%d want already_deleted + cleanup_pending + %s, got err=%v text=%s", attempt, fipB, isErr, text)
+			}
+			left := intent.Pending(dir)
+			if len(left) != 1 || left[0].ID != held.ID || !left[0].Held || !slices.Contains(left[0].RetainedFloatingIPIDs, fipB) {
+				t.Fatalf("after retry #%d: expected Held receipt %s preserving %s, got %+v", attempt, held.ID, fipB, left)
+			}
+		}
+
+		// Step 4: doctor while B exists keeps receipt open.
+		left := intent.Pending(dir)
+		if detail, settled, _ := r.checkPending(context.Background(), left[0], eng, ""); settled || !strings.Contains(detail, fipB) {
+			t.Fatalf("doctor while B exists: settled=%v detail=%q", settled, detail)
+		}
+
+		// Step 5: Once B is released, doctor settles it.
+		cloud.mu.Lock()
+		cloud.fipsByProject[projA] = nil
+		deletedFIPs := slices.Clone(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if slices.Contains(deletedFIPs, fipB) {
+			t.Fatalf("user FIP B (%s) must never be auto-deleted: %v", fipB, deletedFIPs)
+		}
+		if _, settled, _ := r.checkPending(context.Background(), left[0], eng, ""); !settled {
+			t.Fatalf("doctor must settle receipt once B is confirmed gone")
+		}
+	})
+
+	t.Run("normal destroy without prior receipt preserves B for subsequent preview and doctor", func(t *testing.T) {
+		cloud := newProvisionReceiptCloud()
+		cloud.vmsByProject[projA] = []*provision.VM{{
+			ID: vmID, Name: "qa-vm", Status: "active", FloatingIP: ipA,
+			InterfaceIDs:         []string{ifA, ifB},
+			InterfaceFloatingIPs: []provision.IfaceFloatingIP{{ID: fipA, IPAddress: ipA}, {ID: fipB, IPAddress: ipB}},
+			AvailabilityZone:     &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+		}}
+		cloud.fipsByProject[projA] = []*provision.FloatingIP{
+			{ID: fipA, Name: "fip-qa-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+			{ID: fipB, Name: "user-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+		}
+		cloud.ifacesByProject[projA] = []*provision.Interface{
+			{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+			{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+		}
+		r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+			DestroyPollInterval: 5 * time.Millisecond,
+			DestroyPollTimeout:  200 * time.Millisecond,
+		})
+		sf := &state.File{Version: 1, Deployments: []state.DeploymentRecord{{
+			ID: "dep-1", ProjectID: projA, VMID: vmID, VMName: "qa-vm", VMIP: ipA, FloatingIPID: fipA, Status: "running", CreatedAt: time.Now(),
+		}}}
+		if err := state.Write(state.DefaultPath(root), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		// Normal confirmed destroy: A released, B kept, cleanup_pending=true.
+		text, isErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		if isErr || answerStatus(text) != "ok" || !answerCleanupPending(text) || !strings.Contains(text, fipB) {
+			t.Fatalf("normal destroy want ok + cleanup_pending + %s, got err=%v text=%s", fipB, isErr, text)
+		}
+
+		// Next preview (simulating fresh MCP restart with same state dir) STILL warns about B.
+		prev2, prevErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+		if !prevErr || answerStatus(prev2) != "confirmation_required" || !strings.Contains(prev2, fipB) {
+			t.Fatalf("next preview after normal destroy lost B (%s): err=%v text=%s", fipB, prevErr, prev2)
+		}
+		cloud.mu.Lock()
+		deletedFIPs := slices.Clone(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if !slices.Equal(deletedFIPs, []string{fipA}) {
+			t.Fatalf("deletedFIPs = %v, want [%s] only (never %s)", deletedFIPs, fipA, fipB)
+		}
+	})
 }

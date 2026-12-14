@@ -310,8 +310,9 @@ func TestSubnetCreate_ARepeatAfterTheResourceIsGoneCreatesAgain(t *testing.T) {
 	}
 }
 
-// «Риск», conclusion 268, 2: a file older than madeMaxAge is not read; it
-// goes, and the call is planned as any other.
+// Past madeMaxAge, when the direct list-by-id read confirms absence (count=0
+// past madeListGrace), the receipt is retired and the call proceeds as a new
+// create (D113).
 func TestSubnetCreate_AnOldFileOfACreateIsNotRead(t *testing.T) {
 	api := newSubnetAPI()
 	api.unlisted = true
@@ -369,9 +370,13 @@ func TestMadeEnded(t *testing.T) {
 		}
 	}
 	// A list that did not answer tells nothing of the resource: a done
-	// operation past the grace does not end the create («Риск», 405, У1).
+	// operation or NOT_FOUND operation past the grace does not end the create
+	// («Риск», 405, У1; D113).
 	if madeEnded(`{"id":"op-1","done":true}`, false, madeListGrace*2, true, false) {
 		t.Error("a done operation ends the create though the list was not read")
+	}
+	if madeEnded(`{"reason":"NOT_FOUND","error":"x"}`, true, madeListGrace*2, true, false) {
+		t.Error("a NOT_FOUND operation ends the create though the list was not read")
 	}
 	// done of a step that is no operation: no word of the resource
 	// («Риск», 405, У3).

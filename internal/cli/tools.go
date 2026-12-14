@@ -816,10 +816,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		retryToken, _ := recovery["retry_confirmation"].(string)
 		props, _ := t.InputSchema["properties"].(map[string]any)
 		blocked, _ := recovery["blocked"].(bool)
-		// A running operation, or an interruption for which the server
-		// cannot authorize a retry, cannot proceed on a terminal answer.
+		// A running operation, an expired accepted create with unknown outcome
+		// (repeat_of), or an interruption for which the server cannot authorize
+		// a retry cannot proceed on a terminal answer or --yes.
 		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || blocked || props["retry_confirmation"] != nil)
-		if resp["going_on"] != nil || blockedRetry {
+		if resp["going_on"] != nil || resp["repeat_of"] != nil || blockedRetry {
 			return text, toolError(text, hints)
 		}
 		confirmed := make(map[string]any, len(args)+1)

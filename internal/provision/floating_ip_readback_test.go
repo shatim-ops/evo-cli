@@ -38,6 +38,12 @@ func TestGetFloatingIP_RequiresCompleteCardOrServiceAbsence(t *testing.T) {
 		{name: "partial service error", status: 404, body: absent, contentRange: "bytes 0-" + strconv.Itoa(len(absent)-1) + "/100", wantReason: clierrors.CodeAPIError},
 		{name: "connection ends after valid service error", status: 404, body: absent, truncated: true, wantReason: clierrors.CodeAPIError},
 		{name: "service resource not found", status: 404, body: `{"code":5,"message":"resource not found"}`, wantReason: clierrors.CodeNotFound},
+		{name: "service detail floating ip not found", status: 404, body: `{"detail":"floating IP not found"}`, wantReason: clierrors.CodeNotFound},
+		{name: "service detail floating ip with id not found", status: 404, body: `{"detail":"Floating IP 10000000-0000-4000-8000-000000000009 not found"}`, wantReason: clierrors.CodeNotFound},
+		{name: "service code floating_ip_not_found with short message", status: 404, body: `{"code":"floating_ip_not_found","message":"Not found"}`, wantReason: clierrors.CodeNotFound},
+		{name: "service numeric 404 with floating ip message", status: 404, body: `{"code":404,"message":"Floating IP fip-1 is not found"}`, wantReason: clierrors.CodeNotFound},
+		{name: "generic detail not found without resource proof", status: 404, body: `{"detail":"not found"}`, wantReason: clierrors.CodeAPIError},
+		{name: "gateway detail route not found", status: 404, body: `{"detail":"route not found"}`, wantReason: clierrors.CodeAPIError},
 		{name: "service absence without receipt proof", status: 404, body: `{"code":5,"message":"not found"}`, wantReason: clierrors.CodeAPIError},
 		{name: "gateway not found", status: 404, body: `{"code":5,"message":"Not Found"}`, wantReason: clierrors.CodeAPIError},
 		{name: "conflicting codes", status: 404, body: `{"code":"project_not_found","code":"floating_ip_not_found","message":"floating IP not found"}`, wantReason: clierrors.CodeAPIError},
@@ -71,5 +77,25 @@ func TestGetFloatingIP_RequiresCompleteCardOrServiceAbsence(t *testing.T) {
 				t.Errorf("GetFloatingIP: card %+v, err %v", got, err)
 			}
 		})
+	}
+}
+
+func TestListFloatingIPs_WithCompleteListRequiresTotal(t *testing.T) {
+	srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/floating-ips" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"items":[{"id":"00000021-1111-4111-8111-000000000021","name":"fip-1","ip_address":"203.0.113.10","state":"in_use"}]}`)
+	})
+	defer srv.Close()
+
+	// Compatible mode remains backward-compatible for read listings.
+	if got, err := adapter.ListFloatingIPs(t.Context(), "p"); err != nil || len(got) != 1 {
+		t.Fatalf("compatible ListFloatingIPs: got=%d err=%v", len(got), err)
+	}
+	// Complete-list mode fails closed when total is omitted.
+	if _, err := adapter.ListFloatingIPs(WithCompleteList(t.Context()), "p"); err == nil || !IsIncompleteList(err) || clierrors.Reason(err) != clierrors.CodeAPIError {
+		t.Fatalf("WithCompleteList ListFloatingIPs: expected incomplete API_ERROR, got %v", err)
 	}
 }

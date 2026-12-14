@@ -55,11 +55,17 @@ type madeCall struct {
 	StartedAt       time.Time      `json:"started_at"`
 }
 
-// madeMaxAge bounds the life of a file of a create going on: older, it is
-// not read and goes, and the call is planned as any other («Риск»,
-// conclusion 268, 2). The longest wait evo takes for a create of its own is
-// 30 minutes (restoreHeldLimit): four times that. A bound of evo, not a
-// statement of the platform.
+// madeMaxAge bounds the normal waiting window of a create going on (D113).
+// Past madeMaxAge, repeatOfMade still checks the cloud before allowing a new
+// create: an operation that is still running (done=false) continues to return
+// status=waiting with repeat_of and keeps the file; an unconfirmed outcome
+// (read error, operation done/NOT_FOUND without a list confirming absence, or
+// a non-read next step) keeps the file and returns confirmation_required
+// (reason CONFIRMATION_REQUIRED, CLI exit 3) without sending a second POST;
+// only a confirmed failure or confirmed absence retires the file.
+// The longest wait evo takes for a create of its own is 30 minutes
+// (restoreHeldLimit): four times that. A bound of evo, not a statement of
+// the platform.
 const madeMaxAge = 2 * time.Hour
 
 // madeListGrace is how long a read that lists nothing for the id is taken
@@ -158,7 +164,7 @@ func receiptOperation(tool string) string {
 // otherwise tells nothing.
 func madeEnded(read string, isErr bool, age time.Duration, op, listRead bool) bool {
 	if isErr {
-		return madeNotFound(read) && (!op || age > madeListGrace)
+		return madeNotFound(read) && (!op || (listRead && age > madeListGrace))
 	}
 	var m map[string]any
 	if json.Unmarshal([]byte(read), &m) != nil {

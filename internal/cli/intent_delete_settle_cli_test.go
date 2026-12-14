@@ -444,9 +444,9 @@ func TestIntent_CutProvisionClosedByVMDeleteByUUID_CLIAndMCP(t *testing.T) {
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
 					if withForeignFIP {
-						_, _ = io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-000000000f55","name":"user-reserved-ip","ip_address":"203.0.113.55","state":"created"}]}`)
+						_, _ = io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-000000000f55","name":"user-reserved-ip","ip_address":"203.0.113.55","state":"created"}],"total":1}`)
 					} else {
-						_, _ = io.WriteString(rec, `{"items":[]}`)
+						_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 					}
 					return rec.Result(), nil
 				}
@@ -1193,9 +1193,9 @@ func TestIntent_AcceptedProvisionWaitFalseClosedByVMDelete_CLIAndMCP(t *testing.
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
 					if withForeignFIP {
-						_, _ = io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-000000000f55","name":"user-reserved-ip","ip_address":"203.0.113.55","state":"created"}]}`)
+						_, _ = io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-000000000f55","name":"user-reserved-ip","ip_address":"203.0.113.55","state":"created"}],"total":1}`)
 					} else {
-						_, _ = io.WriteString(rec, `{"items":[]}`)
+						_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 					}
 					return rec.Result(), nil
 				}

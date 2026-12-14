@@ -40,6 +40,7 @@ type provisionReceiptCloud struct {
 	ifacesByProject      map[string][]*provision.Interface
 	deletedFIPs          []string
 	listFIPsErr          error
+	getFIPErr            error
 	listIfacesErr        error
 	listFIPCalls         int
 	onListFIPs           func()
@@ -93,6 +94,9 @@ func (c *provisionReceiptCloud) ListFloatingIPs(_ context.Context, projectID str
 func (c *provisionReceiptCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.getFIPErr != nil {
+		return nil, c.getFIPErr
+	}
 	for _, list := range c.fipsByProject {
 		for _, f := range list {
 			if f.ID == id {
@@ -884,8 +888,17 @@ func TestSettleCreatedByDelete_ReleaseIPFalsePublicVMRetainsOpenReceipt(t *testi
 					t.Errorf("expected closing %s->deleted history line, got %+v", tc.tool, lines)
 				}
 			} else {
-				if len(left) != 1 || left[0].ID != opened.ID {
+				hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+				if !hasCreate {
 					t.Fatalf("expected %s receipt %s to stay open when FIP retained, got %+v", tc.tool, opened.ID, left)
+				}
+				if answerCleanupPending(text) {
+					hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+					if !hasDestroy || len(left) != 2 {
+						t.Fatalf("expected %s receipt %s and retained-FIP destroy receipt to stay open, got %+v", tc.tool, opened.ID, left)
+					}
+				} else if len(left) != 1 {
+					t.Fatalf("expected only %s receipt %s to stay open for deliberate keep, got %+v", tc.tool, opened.ID, left)
 				}
 				if len(notes) == 0 {
 					t.Errorf("expected pending warning to remain when FIP retained")
@@ -1458,8 +1471,10 @@ func TestDestroyDefaultReleaseIP_InterfaceBoundUserFIPKeptAndReceiptOpen(t *test
 			}
 
 			left := intent.Pending(dir)
-			if len(left) != 1 || left[0].ID != opened.ID {
-				t.Fatalf("expected open %s receipt %s to remain, got %+v", tc.tool, opened.ID, left)
+			hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+			hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+			if !hasCreate || !hasDestroy || len(left) != 2 {
+				t.Fatalf("expected open %s receipt %s and retained-FIP destroy receipt to remain, got %+v", tc.tool, opened.ID, left)
 			}
 			if notes := r.PendingNotes(root); len(notes) == 0 {
 				t.Errorf("expected pending warning to remain")
@@ -1630,8 +1645,10 @@ func TestDestroyInterfaceSnapshotMismatch_ConservativelyKeepsReceiptOpen(t *test
 					t.Fatalf("expected create receipt closed when interface belongs to another VM, got %+v", left)
 				}
 			} else {
-				if len(left) != 1 || left[0].ID != opened.ID {
-					t.Fatalf("expected create receipt %s kept open on interface snapshot mismatch, got %+v", opened.ID, left)
+				hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+				hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+				if !hasCreate || !hasDestroy || len(left) != 2 {
+					t.Fatalf("expected create receipt %s and retained-FIP destroy receipt kept open on interface snapshot mismatch, got %+v", opened.ID, left)
 				}
 			}
 		})
@@ -1784,8 +1801,16 @@ func TestDestroyLostAnswerAfterDeleteVM_RetainedFIPSurvivesDetachment(t *testing
 			}
 
 			left := intent.Pending(dir)
-			if len(left) != 1 || left[0].ID != opened.ID {
-				t.Fatalf("expected only open provision receipt %s to remain, got %+v", opened.ID, left)
+			hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+			if !answerCleanupPending(text2) {
+				if !hasCreate || len(left) != 1 {
+					t.Fatalf("expected only open provision receipt %s to remain for deliberate release_ip=false, got %+v", opened.ID, left)
+				}
+			} else {
+				hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+				if !hasCreate || !hasDestroy || len(left) != 2 {
+					t.Fatalf("expected open provision receipt %s and retained-FIP destroy receipt to remain, got %+v", opened.ID, left)
+				}
 			}
 			lines, _ := historyOf(t, root)
 			if slices.ContainsFunc(lines, func(l history.Line) bool {
@@ -2146,8 +2171,17 @@ func TestDestroy_PrivateStateVMIPWithLiveUserFIPAndPurePrivateControl(t *testing
 					t.Fatalf("expected open create receipt closed for purely private VM, got %+v", left)
 				}
 			} else {
-				if len(left) != 1 || left[0].ID != opened.ID {
+				hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+				if !hasCreate {
 					t.Fatalf("expected open create receipt %s kept open, got %+v", opened.ID, left)
+				}
+				if answerCleanupPending(text) {
+					hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+					if !hasDestroy || len(left) != 2 {
+						t.Fatalf("expected open create receipt %s and retained-FIP destroy receipt kept open, got %+v", opened.ID, left)
+					}
+				} else if len(left) != 1 {
+					t.Fatalf("expected only open create receipt %s kept open for deliberate keep, got %+v", opened.ID, left)
 				}
 				lines, _ := historyOf(t, root)
 				if slices.ContainsFunc(lines, func(l history.Line) bool {
@@ -2315,8 +2349,12 @@ func TestDestroyHeldContinuation_PersistsRetainedFIPBeforeDeleteAndFailsClosed(t
 			t.Fatalf("expected 0 FIP DELETE calls, got %v", deletedFIPs)
 		}
 		left := intent.Pending(dir)
-		if len(left) != 1 || left[0].ID != opened.ID {
-			t.Fatalf("expected only open provision receipt %s to remain, got %+v", opened.ID, left)
+		hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
+		hasHeldDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool {
+			return in.ID == held.ID && in.Tool == "destroy" && in.Held && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, fipID)
+		})
+		if !hasCreate || !hasHeldDestroy || len(left) != 2 {
+			t.Fatalf("expected open provision receipt %s and Held destroy receipt %s with retained FIP %s to remain, got %+v", opened.ID, held.ID, fipID, left)
 		}
 		lines, _ := historyOf(t, root)
 		if slices.ContainsFunc(lines, func(l history.Line) bool {

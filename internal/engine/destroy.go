@@ -161,6 +161,7 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 	_, pendingErr := e.retryRuleScans(ctx, sf, pending)
 	uncheckedErr = stderrors.Join(uncheckedErr, pendingErr)
 	fipPlan := e.reconcileDestroyFloatingIPs(ctx, sf, active, vm, vmGone, shown.VMName, nil, true)
+	applyDestroyFIPPlanToPreview(&shown, fipPlan)
 	return destroyPreviewWithRetained(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipPlan.retainedCheck, fipPlan.priorUnresolved), true, nil
 }
 
@@ -218,6 +219,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	completedScans, pendingErr := e.retryRuleScans(ctx, stateFile, pending)
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
 	fipPlan := e.reconcileDestroyFloatingIPs(ctx, stateFile, active, vm, vmGone, shown.VMName, opts.HasPriorRetainedFIP, true)
+	applyDestroyFIPPlanToPreview(&shown, fipPlan)
 	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithRetained(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipPlan.retainedCheck, fipPlan.priorUnresolved))
 	if err != nil {
 		return err
@@ -438,7 +440,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 	finishRuleScans(stateFile, completedScans)
 	// Clean up state. Retire moves records: active points into the slice.
-	recID, vmID, vmIP, fipID := active.ID, active.VMID, active.VMIP, fipRef(active)
+	recID, vmID, vmIP, fipID, activeFIPID := active.ID, active.VMID, active.VMIP, fipRef(active), active.FloatingIPID
 	for _, id := range append([]string{active.ID}, pending...) {
 		if (ipPending || extraErr != nil) && id == recID {
 			// The receipt and VM ID are needed to retry the address.
@@ -458,8 +460,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 
 	var releasedIDs []string
-	if fipErr == nil && active.FloatingIPID != "" {
-		releasedIDs = append(releasedIDs, active.FloatingIPID)
+	if fipErr == nil && activeFIPID != "" {
+		releasedIDs = append(releasedIDs, activeFIPID)
 	}
 	for _, m := range lostReleased {
 		if m.ID != "" && !containsFold(releasedIDs, m.ID) {
@@ -468,7 +470,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 	priorLeft := fipPlan.prior.UnresolvedExcluding(releasedIDs...)
 	finalRetained := retainedCheck.ToPrior().Merge(priorLeft)
-	if active.FloatingIPID == "" && fipErr != nil {
+	if activeFIPID == "" && fipErr != nil {
 		finalRetained = finalRetained.Merge(PriorRetainedFIP{Retained: true, Unknown: true})
 	}
 	retainedFIP := finalRetained.Retained
@@ -1176,32 +1178,31 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 
 	otherIfaceIDs := map[string]bool{}
 	var extraIfaceFIPs []provision.IfaceFloatingIP
+	var unknownIfaceFIPs []*provision.FloatingIP
 	var ifaceListErr error
-	needIfaces := false
-	initialIDs := append([]string{targetID}, vmIfaceIDs...)
-	for _, f := range live {
-		if f.BoundToOtherVM(targetID) {
-			// Still need interfaces if the FIP also names an interface we
-			// haven't seen yet (to detect contradictory bindings).
-			if _, ifSt := f.BoundInterface(); ifSt == provision.RefID && !f.BoundToAny(vmIfaceIDs...) {
-				needIfaces = true
-				break
-			}
-			continue
-		}
-		if f.BoundToAny(initialIDs...) || hasSameExternalIP(unaccountedExtIPs, f.IPAddress) {
-			continue
-		}
-		needIfaces = true
-		break
-	}
-	if needIfaces && cloud != nil && targetID != "" {
-		ifaces, ifErr := cloud.ListInterfaces(ctx, projectID)
+	if cloud != nil && targetID != "" {
+		ifaces, ifErr := cloud.ListInterfaces(provision.WithCompleteList(ctx), projectID)
 		if ifErr != nil {
 			ifaceListErr = ifErr
 		} else {
 			for _, in := range ifaces {
-				if in == nil || in.VMUnknown {
+				if in == nil {
+					continue
+				}
+				if in.VMUnknown {
+					if in.FloatingIP != nil {
+						cp := &provision.FloatingIP{
+							ID:        strings.TrimSpace(in.FloatingIP.ID),
+							Name:      strings.TrimSpace(in.FloatingIP.Name),
+							IPAddress: strings.TrimSpace(in.FloatingIP.IPAddress),
+							State:     strings.TrimSpace(in.FloatingIP.State),
+						}
+						if k := strings.ToLower(cp.ID); k == "" || !releaseIDSet[k] {
+							if cp.ID != "" || cp.IPAddress != "" {
+								unknownIfaceFIPs = append(unknownIfaceFIPs, cp)
+							}
+						}
+					}
 					continue
 				}
 				if in.VM == nil || strings.TrimSpace(in.VM.ID) == "" {
@@ -1369,6 +1370,10 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		unknown = true
 		addBound(&provision.FloatingIP{IPAddress: ip})
 	}
+	for _, u := range unknownIfaceFIPs {
+		unknown = true
+		addCandidate(u)
+	}
 	for _, raw := range vmAddrs.UnknownIPs {
 		unknown = true
 		addCandidate(&provision.FloatingIP{IPAddress: raw})
@@ -1385,7 +1390,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 	if len(candidates) > 0 {
 		res.Candidate = candidates[0]
 	}
-	if ifaceListErr != nil && (len(candidates) > 0 || unknown) {
+	if ifaceListErr != nil {
 		res.Err = ifaceListErr
 		res.Unknown = true
 	}
@@ -1400,6 +1405,18 @@ type destroyFIPPlan struct {
 	retainedCheck   RetainedFloatingIPCheck
 	prior           PriorRetainedFIP
 	priorUnresolved PriorRetainedFIP
+}
+
+func applyDestroyFIPPlanToPreview(shown *state.DeploymentRecord, plan destroyFIPPlan) {
+	if shown == nil || !plan.checked {
+		return
+	}
+	shown.FloatingIPID = plan.probe.FloatingIPID
+	if plan.probe.VMIP != "" {
+		shown.VMIP = plan.probe.VMIP
+	}
+	shown.LegacyFloatingIPPending = plan.probe.LegacyFloatingIPPending
+	shown.FloatingIPResolutions = slices.Clone(plan.probe.FloatingIPResolutions)
 }
 
 func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File, active *state.DeploymentRecord, vm *provision.VM, vmGone bool, vmName string, hasPrior func(string, string, string) PriorRetainedFIP, forPreview bool) destroyFIPPlan {
@@ -1433,7 +1450,7 @@ func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File
 	}
 	plan.checked = true
 	lost := floatingip.Of(sf, e.projectOf(active), active.VMName, active.VMID)
-	fips, listErr := e.Cloud.ListFloatingIPs(callCtx, e.projectOf(active))
+	fips, listErr := e.Cloud.ListFloatingIPs(provision.WithCompleteList(callCtx), e.projectOf(active))
 	if plan.probe.FloatingIPID == "" && (plan.probe.VMID != "" || plan.probe.VMIP != "" || plan.probe.LegacyFloatingIPPending) {
 		plan.fipErr = e.RecordLegacyFloatingIPFromList(&plan.probe, vm, fips, listErr, lost...)
 	}

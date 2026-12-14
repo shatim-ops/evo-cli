@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -258,6 +259,21 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			forgetDeletedMadeFor(root, doneForMade, args, answer, r.sameRecordProject(firstNonEmptyStr(deletedProject, callProj)), eng)
 		}
+		if _, isDelete := deleteOf(name); isDelete && !isErr && answerCleanupPending(answer) && answerFloatingIPRetained(answer) {
+			ret := answerRetainedFloatingIP(answer)
+			rec.FloatingIPRetained = true
+			rec.RetainedFloatingIPIDs = slices.Clone(ret.IDs)
+			rec.RetainedFloatingIPUnknown = ret.Unknown || len(ret.IDs) == 0
+			if rec.Target == "" {
+				if vmID := answerDeletedVM(answer); vmID != "" {
+					rec.Target = "vm_id=" + vmID
+				}
+			}
+			rec.Sent = rec.Sent || callSent(ctx)
+			intent.Keep(rec, out)
+			r.settleSupersededRetainedDestroy(ctx, dir, rec, answerReleasedFloatingIPIDs(answer), settledOf(out))
+			return
+		}
 		intent.Close(rec, out)
 		if !isErr && answerReason(answer) == "" {
 			retireApproved()
@@ -344,6 +360,67 @@ func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Inten
 		return
 	}
 	intent.Settle(dir, done, out, sameProject)
+}
+
+// settleSupersededRetainedDestroy retires earlier Ended destroy intents for the
+// same VM target whose retained floating IP evidence is completely carried
+// forward by current (or explicitly confirmed released), preventing unbounded
+// receipt accumulation across repeated retries while never dropping retained
+// floating IP warnings or Held records.
+func (r *Registry) settleSupersededRetainedDestroy(ctx context.Context, dir string, current intent.Intent, releasedIDs []string, out history.Outcome) {
+	if current.Target == "" || !current.FloatingIPRetained {
+		return
+	}
+	sameProject := r.sameRecordProject(current.ProjectID)
+	records, err := intent.ReadRecords(dir, sameProject)
+	if err != nil {
+		return
+	}
+	coveredID := func(id string) bool {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return false
+		}
+		for _, cur := range current.RetainedFloatingIPIDs {
+			if strings.EqualFold(strings.TrimSpace(cur), id) {
+				return true
+			}
+		}
+		for _, rel := range releasedIDs {
+			if strings.EqualFold(strings.TrimSpace(rel), id) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, in := range records {
+		if in.ID == current.ID || in.Tool != current.Tool || in.Target != current.Target {
+			continue
+		}
+		if in.Held || in.InFlight() || in.StartedAt.After(current.StartedAt) {
+			continue
+		}
+		if sameProject == nil && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(current.ProjectID) {
+			continue
+		}
+		if in.Key.Other(current.Key) || in.DifferentMaker(current.Key, current.KeyFingerprint) || !in.SameMaker(current.Key, current.KeyFingerprint) {
+			continue
+		}
+		if in.RetainedFloatingIPUnknown && !current.RetainedFloatingIPUnknown {
+			continue
+		}
+		allCovered := true
+		for _, id := range in.RetainedFloatingIPIDs {
+			if !coveredID(id) {
+				allCovered = false
+				break
+			}
+		}
+		if !allCovered {
+			continue
+		}
+		intent.Close(in, out)
+	}
 }
 
 // settleUnchangedDeploy settles earlier interrupted records of the same VM when
@@ -1855,6 +1932,19 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		if c, isCreate := createdOf(name); isCreate && c.id != "" && out.ResourceID != "" {
 			done.AcceptedID = out.ResourceID
 		}
+		if _, isDelete := deleteOf(name); isDelete && (in.FloatingIPRetained || answerFloatingIPRetained(answer)) {
+			priorRet := engine.PriorRetainedFIP{
+				Retained: in.FloatingIPRetained,
+				IDs:      in.RetainedFloatingIPIDs,
+				Unknown:  in.RetainedFloatingIPUnknown || (in.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0),
+			}.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
+			remainingRet := priorRet.Merge(answerRetainedFloatingIP(answer))
+			if remainingRet.Retained && (answerCleanupPending(answer) || answerStatus(answer) == "already_deleted") {
+				_ = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
+				forgetPending(ctx)
+				continue
+			}
+		}
 		intent.Close(in, out)
 		if !answerRulesOnlyDestroy(answer) {
 			createOut := out
@@ -2613,9 +2703,81 @@ func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engi
 		ctx = withCallProject(ctx, in.ProjectID)
 	}
 	if byID {
-		return r.checkByID(ctx, in, k, id, eng)
+		found, settled, listedID = r.checkByID(ctx, in, k, id, eng)
+	} else {
+		found, settled, listedID = r.checkListedResource(ctx, in, eng.Config.ProjectID, recordedVMID)
 	}
-	return r.checkListedResource(ctx, in, eng.Config.ProjectID, recordedVMID)
+	if settled && in.FloatingIPRetained {
+		if fipNote, fipSettled := r.checkRetainedFloatingIPsForDoctor(ctx, in, eng); !fipSettled {
+			return fipNote, false, ""
+		}
+	}
+	return found, settled, listedID
+}
+
+// checkRetainedFloatingIPsForDoctor verifies every retained floating IP UUID
+// recorded on a delete intent before doctor may close it. Unidentified
+// retained addresses, still-present addresses, key mismatches, or unread API
+// checks fail closed so warnings about potentially billed addresses are never
+// dropped prematurely.
+func (r *Registry) checkRetainedFloatingIPsForDoctor(ctx context.Context, in intent.Intent, eng *engine.Engine) (string, bool) {
+	if in.RetainedFloatingIPUnknown || len(in.RetainedFloatingIPIDs) == 0 {
+		return i18n.T(
+			"the VM is no longer listed, but an unconfirmed floating IP was observed before deletion; check list_floating_ips — the record remains open",
+			"ВМ больше нет в списке, но перед удалением был замечен неподтверждённый floating IP; проверьте 'evo vpc fips' — запись остаётся открытой",
+		), false
+	}
+	if eng == nil || eng.Cloud == nil {
+		return i18n.Tf(
+			"the VM is no longer listed, but retained floating IP %s could not be verified; the record remains open",
+			"ВМ больше нет в списке, но не удалось проверить удержанный floating IP %s; запись остаётся открытой",
+			quoteIDList(in.RetainedFloatingIPIDs),
+		), false
+	}
+	if in.Key != nil && (in.Key.Other(eng.Maker()) || in.DifferentMaker(eng.Maker(), makerFingerprint(eng))) {
+		return i18n.Tf(
+			"the VM is no longer listed, but retained floating IP %s was recorded by another key; the record remains open",
+			"ВМ больше нет в списке, но удержанный floating IP %s записан другим ключом; запись остаётся открытой",
+			quoteIDList(in.RetainedFloatingIPIDs),
+		), false
+	}
+	if err := authorize(ctx, eng); err != nil {
+		return i18n.Tf(
+			"the VM is no longer listed, but retained floating IP %s could not be verified; the record remains open",
+			"ВМ больше нет в списке, но не удалось проверить удержанный floating IP %s; запись остаётся открытой",
+			quoteIDList(in.RetainedFloatingIPIDs),
+		), false
+	}
+	var stillPresent, unchecked []string
+	for _, fipID := range in.RetainedFloatingIPIDs {
+		fipID = strings.TrimSpace(fipID)
+		if fipID == "" {
+			unchecked = append(unchecked, fipID)
+			continue
+		}
+		gone, err := floatingip.Gone(ctx, eng.Cloud, fipID)
+		switch {
+		case err != nil:
+			unchecked = append(unchecked, fipID)
+		case !gone:
+			stillPresent = append(stillPresent, fipID)
+		}
+	}
+	if len(stillPresent) > 0 {
+		return i18n.Tf(
+			"the VM is no longer listed, but retained floating IP %s still exists (may remain billed); the record remains open",
+			"ВМ больше нет в списке, но удержанный floating IP %s всё ещё существует (может тарифицироваться); запись остаётся открытой",
+			quoteIDList(stillPresent),
+		), false
+	}
+	if len(unchecked) > 0 {
+		return i18n.Tf(
+			"the VM is no longer listed, but retained floating IP %s could not be verified; the record remains open",
+			"ВМ больше нет в списке, но не удалось проверить удержанный floating IP %s; запись остаётся открытой",
+			quoteIDList(unchecked),
+		), false
+	}
+	return "", true
 }
 
 // checkByID checks a cut delete of the resource id by reading it by id

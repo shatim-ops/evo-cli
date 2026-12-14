@@ -439,3 +439,464 @@ func TestEngineDestroy_AllRetainedFloatingIPScenarios(t *testing.T) {
 		})
 	}
 }
+
+// Legacy deployment record with external VMIP A and empty FloatingIPID plus a
+// retained user-owned floating IP B: preview (--dry-run, DestroyPreview, and
+// interactive Gate) must list A with Action="release" and B with Action="keep",
+// matching the actual DELETE calls performed by Destroy.
+func TestEngineDestroy_LegacyPrimaryIPAndRetainedB_PreviewMatchesExecution(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-0000000000a1"
+		vmID   = "00000019-1111-4111-8111-000000000091"
+		ifA    = "00000031-1111-4111-8111-000000000091"
+		ifB    = "00000032-1111-4111-8111-000000000091"
+		fipA   = "00000021-1111-4111-8111-000000000091"
+		fipB   = "00000022-1111-4111-8111-000000000091"
+		ipA    = "203.0.113.91"
+		ipB    = "203.0.113.92"
+	)
+
+	makeEngine := func(t *testing.T) (*Engine, *mockCloudAPI) {
+		t.Helper()
+		vmDeleted := false
+		fipADeleted := false
+		vm := &provision.VM{
+			ID:           vmID,
+			Name:         "legacy-vm",
+			Status:       "active",
+			FloatingIP:   ipA,
+			InterfaceIDs: []string{ifA, ifB},
+			InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+				{ID: fipA, IPAddress: ipA},
+				{ID: fipB, IPAddress: ipB},
+			},
+		}
+		fips := []*provision.FloatingIP{
+			{ID: fipA, Name: "fip-legacy-vm-1", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			{ID: fipB, Name: "user-extra-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+		}
+		ifaces := []*provision.Interface{
+			{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+			{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+		}
+		cloud := &mockCloudAPI{
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				if vmDeleted {
+					return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+				}
+				return vm, nil
+			},
+			deleteVMFn: func(context.Context, string) error {
+				vmDeleted = true
+				return nil
+			},
+			listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+				return fips, nil
+			},
+			listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+				return ifaces, nil
+			},
+			deleteFloatingIPFn: func(_ context.Context, id, _ string) error {
+				if id == fipA {
+					fipADeleted = true
+				}
+				return nil
+			},
+			getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+				if id == fipA && fipADeleted {
+					return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+				}
+				return &provision.FloatingIP{ID: id, IPAddress: ipA}, nil
+			},
+		}
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		eng.Config.ProjectID = projID
+		var out bytes.Buffer
+		eng.Printer = output.NewWithWriter(&out, output.ModeJSON, false)
+		sf := &state.File{
+			Version: 1,
+			Deployments: []state.DeploymentRecord{{
+				ID:        "dep-legacy",
+				ProjectID: projID,
+				VMID:      vmID,
+				VMName:    "legacy-vm",
+				VMIP:      ipA,
+				// FloatingIPID intentionally omitted (legacy state record).
+				Status:    "running",
+				CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return eng, cloud
+	}
+
+	assertPreviewHasAAndB := func(t *testing.T, label string, p confirm.Preview) {
+		t.Helper()
+		details, _ := p.Details.(map[string]any)
+		rawRes, _ := details["resources"].([]destroyResource)
+		hasReleaseA := false
+		hasKeepB := false
+		for _, r := range rawRes {
+			if r.Type == "floating_ip" && r.Action == "release" && r.ID == fipA {
+				hasReleaseA = true
+			}
+			if r.Type == "floating_ip" && r.Action == "keep" && r.ID == fipB {
+				hasKeepB = true
+			}
+		}
+		if !hasReleaseA || !hasKeepB {
+			t.Errorf("%s: preview resources = %+v, want release(%s) and keep(%s)", label, rawRes, fipA, fipB)
+		}
+		joined := strings.Join(p.Lines, "\n")
+		if !strings.Contains(joined, fipA) || !strings.Contains(joined, fipB) {
+			t.Errorf("%s: preview lines missing %s or %s:\n%s", label, fipA, fipB, joined)
+		}
+	}
+
+	// 1. DestroyPreview (used by MCP/pre-gate inspection).
+	eng1, _ := makeEngine(t)
+	prev, ok, err := eng1.DestroyPreview(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("DestroyPreview: ok=%v err=%v", ok, err)
+	}
+	assertPreviewHasAAndB(t, "DestroyPreview", prev)
+
+	// 2. --dry-run path.
+	eng2, cloud2 := makeEngine(t)
+	var dryPrev confirm.Preview
+	err = eng2.Destroy(context.Background(), DestroyOptions{
+		DryRun: true,
+		Gate: func(_ context.Context, p confirm.Preview) (bool, error) {
+			dryPrev = p
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Destroy --dry-run: %v", err)
+	}
+	assertPreviewHasAAndB(t, "DryRun", dryPrev)
+	if len(cloud2.deletedFIPs) != 0 {
+		t.Fatalf("DryRun sent FIP DELETEs: %v", cloud2.deletedFIPs)
+	}
+
+	// 3. Interactive Gate + actual execution.
+	eng3, cloud3 := makeEngine(t)
+	var gatePrev confirm.Preview
+	var res DestroyResult
+	err = eng3.Destroy(context.Background(), DestroyOptions{
+		Result: &res,
+		Gate: func(_ context.Context, p confirm.Preview) (bool, error) {
+			gatePrev = p
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Destroy execute: %v", err)
+	}
+	assertPreviewHasAAndB(t, "Gate", gatePrev)
+	if !slices.Equal(cloud3.deletedFIPs, []string{fipA}) {
+		t.Fatalf("deletedFIPs = %v, want [%s] only", cloud3.deletedFIPs, fipA)
+	}
+	if !slices.Equal(res.ReleasedFloatingIPIDs, []string{fipA}) || !slices.Equal(res.RetainedFloatingIPIDs, []string{fipB}) {
+		t.Fatalf("DestroyResult released=%v retained=%v, want [%s] / [%s]", res.ReleasedFloatingIPIDs, res.RetainedFloatingIPIDs, fipA, fipB)
+	}
+}
+
+// Retire compacts stateFile.Deployments in place. ReleasedFloatingIPIDs must
+// record the active deployment's confirmed FloatingIPID (A), never a neighbor
+// record's FloatingIPID (C) or an empty string after slice compaction.
+func TestEngineDestroy_MultipleStateRecords_ReleasedIDUnaffectedByRetireSliceShift(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-0000000000a1"
+		vmA    = "00000019-1111-4111-8111-000000000095"
+		vmC    = "00000019-1111-4111-8111-000000000096"
+		fipA   = "00000021-1111-4111-8111-000000000095"
+		fipC   = "00000022-1111-4111-8111-000000000096"
+		ipA    = "203.0.113.95"
+		ipC    = "203.0.113.96"
+	)
+
+	activeRec := state.DeploymentRecord{
+		ID: "dep-active", ProjectID: projID, VMID: vmA, VMName: "app-a",
+		VMIP: ipA, FloatingIPID: fipA, Status: "running",
+		CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+	}
+	destroyedWithC := state.DeploymentRecord{
+		ID: "dep-other-c", ProjectID: projID, VMID: vmC, VMName: "app-c",
+		VMIP: ipC, FloatingIPID: fipC, Status: "destroyed",
+		CreatedAt: time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC),
+	}
+	destroyedEmpty := state.DeploymentRecord{
+		ID: "dep-other-empty", ProjectID: projID, VMID: vmC, VMName: "app-empty",
+		Status: "destroyed", CreatedAt: time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC),
+	}
+
+	orders := []struct {
+		name    string
+		records []state.DeploymentRecord
+	}{
+		{name: "active_before_destroyed_with_C", records: []state.DeploymentRecord{activeRec, destroyedWithC}},
+		{name: "active_before_destroyed_empty", records: []state.DeploymentRecord{activeRec, destroyedEmpty}},
+		{name: "destroyed_with_C_before_active", records: []state.DeploymentRecord{destroyedWithC, activeRec}},
+	}
+
+	for _, tc := range orders {
+		t.Run(tc.name, func(t *testing.T) {
+			vmDeleted := false
+			fipADeleted := false
+			cloud := &mockCloudAPI{
+				getVMFn: func(context.Context, string) (*provision.VM, error) {
+					if vmDeleted {
+						return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+					}
+					return &provision.VM{ID: vmA, Name: "app-a", Status: "active", FloatingIP: ipA}, nil
+				},
+				deleteVMFn: func(context.Context, string) error {
+					vmDeleted = true
+					return nil
+				},
+				listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+					return []*provision.FloatingIP{{ID: fipA, Name: "fip-app-a-1", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmA + `"}`)}}, nil
+				},
+				deleteFloatingIPFn: func(_ context.Context, id, _ string) error {
+					if id == fipA {
+						fipADeleted = true
+					}
+					return nil
+				},
+				getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+					if id == fipA && fipADeleted {
+						return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+					}
+					return &provision.FloatingIP{ID: id, IPAddress: ipA}, nil
+				},
+			}
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+			eng.Config.ProjectID = projID
+			var out bytes.Buffer
+			eng.Printer = output.NewWithWriter(&out, output.ModeJSON, false)
+			sf := &state.File{Version: 1, Deployments: slices.Clone(tc.records)}
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			var res DestroyResult
+			err := eng.Destroy(context.Background(), DestroyOptions{
+				Force:  true,
+				Result: &res,
+				HasPriorRetainedFIP: func(string, string, string) PriorRetainedFIP {
+					// Prior retained C must NOT be mistakenly excluded as released!
+					return PriorRetainedFIP{Retained: true, IDs: []string{fipC}}
+				},
+			})
+			if err != nil {
+				t.Fatalf("Destroy: %v", err)
+			}
+			if !slices.Equal(res.ReleasedFloatingIPIDs, []string{fipA}) {
+				t.Fatalf("ReleasedFloatingIPIDs = %v, want [%s] (never %s)", res.ReleasedFloatingIPIDs, fipA, fipC)
+			}
+			if !res.FloatingIPRetained || !slices.Equal(res.RetainedFloatingIPIDs, []string{fipC}) {
+				t.Fatalf("prior retained %s must stay unresolved: Retained=%v IDs=%v", fipC, res.FloatingIPRetained, res.RetainedFloatingIPIDs)
+			}
+		})
+	}
+}
+
+// Verify FindRetainedFloatingIPWithOptions discovers an extra FIP visible only
+// through ListInterfaces even when live FIP list is empty after excluding A,
+// fails closed on ListInterfaces error or incomplete FIP list, and stays clean
+// for an ordinary private VM.
+func TestFindRetainedFloatingIP_InterfaceOnlyAndFailClosed(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-0000000000a1"
+		vmID   = "00000019-1111-4111-8111-000000000098"
+		ifA    = "00000031-1111-4111-8111-000000000098"
+		ifB    = "00000032-1111-4111-8111-000000000098"
+		fipA   = "00000021-1111-4111-8111-000000000098"
+		fipB   = "00000022-1111-4111-8111-000000000098"
+		ipA    = "203.0.113.98"
+		ipB    = "203.0.113.99"
+	)
+
+	t.Run("A excluded leaves empty live list but B appears via ListInterfaces", func(t *testing.T) {
+		cloud := &mockCloudAPI{
+			listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+				return []*provision.Interface{
+					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+					{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}, FloatingIP: &provision.IfaceFloatingIP{ID: fipB, Name: "iface-only-b", IPAddress: ipB, State: "in_use"}},
+				}, nil
+			},
+		}
+		target := &provision.VM{ID: vmID, Name: "vm-iface", FloatingIP: ipA, InterfaceIDs: []string{ifA}}
+		res := FindRetainedFloatingIPWithOptions(context.Background(), cloud, projID, target, func() ([]*provision.FloatingIP, error) {
+			return []*provision.FloatingIP{{ID: fipA, Name: "fip-vm-iface", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)}}, nil
+		}, RetainedFloatingIPOptions{ReleaseIDs: []string{fipA}, ReleaseIPs: []string{ipA}})
+		if !res.Retained || len(res.AllBounds()) != 1 || res.AllBounds()[0].ID != fipB {
+			t.Fatalf("expected interface-only B (%s) detected, got %+v", fipB, res)
+		}
+	})
+
+	t.Run("ListInterfaces error fails closed even when live FIP list is empty", func(t *testing.T) {
+		cloud := &mockCloudAPI{
+			listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+				return nil, errors.New("interfaces 503")
+			},
+		}
+		target := &provision.VM{ID: vmID, Name: "vm-iface", FloatingIP: ipA}
+		res := FindRetainedFloatingIPWithOptions(context.Background(), cloud, projID, target, func() ([]*provision.FloatingIP, error) {
+			return []*provision.FloatingIP{{ID: fipA, Name: "fip-vm-iface", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)}}, nil
+		}, RetainedFloatingIPOptions{ReleaseIDs: []string{fipA}, ReleaseIPs: []string{ipA}})
+		if !res.Retained || !res.Unknown || res.Err == nil {
+			t.Fatalf("expected fail-closed Retained=true Unknown=true Err!=nil on ListInterfaces error, got %+v", res)
+		}
+	})
+
+	t.Run("ordinary private VM with complete empty lists is clean", func(t *testing.T) {
+		cloud := &mockCloudAPI{
+			listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+				return []*provision.Interface{{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}}}, nil
+			},
+		}
+		target := &provision.VM{ID: vmID, Name: "priv-vm", InterfaceIDs: []string{ifA}}
+		res := FindRetainedFloatingIPWithOptions(context.Background(), cloud, projID, target, func() ([]*provision.FloatingIP, error) {
+			return nil, nil
+		}, RetainedFloatingIPOptions{})
+		if res.Retained || res.Unknown || res.Err != nil {
+			t.Fatalf("expected clean result for private VM, got %+v", res)
+		}
+	})
+}
+
+// True two-attempt Scenario 4 on Engine.Destroy: attempt 1 deletes VM and
+// releases A, losing the final response while B remains; attempt 2 sees VM and
+// A already gone, preserves B from durable prior evidence, sends 0 DELETEs of
+// B, and reports partial / cleanup_pending=true.
+func TestEngineDestroy_TwoAttemptRealCutAfterAReleasedPreservesB(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-0000000000a1"
+		vmID   = "00000019-1111-4111-8111-000000000099"
+		ifA    = "00000031-1111-4111-8111-000000000099"
+		ifB    = "00000032-1111-4111-8111-000000000099"
+		fipA   = "00000021-1111-4111-8111-000000000099"
+		fipB   = "00000022-1111-4111-8111-000000000099"
+		ipA    = "203.0.113.101"
+		ipB    = "203.0.113.102"
+	)
+
+	vmDeleted := false
+	fipADeleted := false
+	cutAfterDeleteA := true
+	fips := []*provision.FloatingIP{
+		{ID: fipA, Name: "fip-app-cut-1", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+		{ID: fipB, Name: "user-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+	}
+	cloud := &mockCloudAPI{
+		getVMFn: func(context.Context, string) (*provision.VM, error) {
+			if vmDeleted {
+				return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+			}
+			return &provision.VM{
+				ID: vmID, Name: "app-cut", Status: "active", FloatingIP: ipA,
+				InterfaceIDs:         []string{ifA, ifB},
+				InterfaceFloatingIPs: []provision.IfaceFloatingIP{{ID: fipA, IPAddress: ipA}, {ID: fipB, IPAddress: ipB}},
+			}, nil
+		},
+		deleteVMFn: func(context.Context, string) error {
+			vmDeleted = true
+			return nil
+		},
+		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+			return fips, nil
+		},
+		listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+			if vmDeleted {
+				return nil, nil
+			}
+			return []*provision.Interface{
+				{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+				{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+			}, nil
+		},
+		deleteFloatingIPFn: func(_ context.Context, id, _ string) error {
+			if id == fipA {
+				fipADeleted = true
+			}
+			return nil
+		},
+		getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+			if id == fipA && cutAfterDeleteA {
+				return nil, clerrors.New(clerrors.CodeAPIUnreachable, "connection reset after DELETE A", "")
+			}
+			if id == fipA && fipADeleted {
+				return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+			}
+			return &provision.FloatingIP{ID: id, IPAddress: ipB, State: "available"}, nil
+		},
+	}
+
+	eng1, dir := newTestEngine(t, cloud, newMockDeployer())
+	eng1.Config.ProjectID = projID
+	var out1 bytes.Buffer
+	eng1.Printer = output.NewWithWriter(&out1, output.ModeJSON, false)
+	sf := &state.File{
+		Version: 1,
+		Deployments: []state.DeploymentRecord{{
+			ID: "dep-1", ProjectID: projID, VMID: vmID, VMName: "app-cut",
+			VMIP: ipA, FloatingIPID: fipA, Status: "running",
+			CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+		}},
+	}
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	var persistedPrior PriorRetainedFIP
+	var res1 DestroyResult
+	if err := eng1.Destroy(context.Background(), DestroyOptions{
+		Force:  true,
+		Result: &res1,
+		BeforeDeleteVM: func(_ context.Context, retained PriorRetainedFIP) error {
+			persistedPrior = retained
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("attempt 1: %v", err)
+	}
+	if !persistedPrior.Retained || !slices.Equal(persistedPrior.IDs, []string{fipB}) {
+		t.Fatalf("attempt 1 must persist retained B (%s) before VM DELETE, got %+v", fipB, persistedPrior)
+	}
+	if !slices.Equal(cloud.deletedFIPs, []string{fipA}) {
+		t.Fatalf("attempt 1 deletedFIPs = %v, want [%s]", cloud.deletedFIPs, fipA)
+	}
+	if res1.Status != "partial" || !res1.CleanupPending {
+		t.Fatalf("attempt 1 must leave partial/cleanup_pending=true, got %+v", res1)
+	}
+
+	// Between attempts: A is now confirmed gone (404), B remains detached in project.
+	cutAfterDeleteA = false
+	fips = []*provision.FloatingIP{
+		{ID: fipB, Name: "user-b", IPAddress: ipB, State: "available"},
+	}
+
+	var out2 bytes.Buffer
+	eng2 := *eng1
+	eng2.Printer = output.NewWithWriter(&out2, output.ModeJSON, false)
+	var res2 DestroyResult
+	if err := eng2.Destroy(context.Background(), DestroyOptions{
+		Force:  true,
+		Result: &res2,
+		HasPriorRetainedFIP: func(string, string, string) PriorRetainedFIP {
+			return persistedPrior
+		},
+	}); err != nil {
+		t.Fatalf("attempt 2: %v", err)
+	}
+	if res2.Status != "partial" || !res2.CleanupPending || !res2.FloatingIPRetained || !slices.Equal(res2.RetainedFloatingIPIDs, []string{fipB}) {
+		t.Fatalf("attempt 2 must preserve B (%s) with partial/cleanup_pending=true, got %+v", fipB, res2)
+	}
+	if !slices.Equal(cloud.deletedFIPs, []string{fipA}) {
+		t.Fatalf("attempt 2 must send 0 extra FIP DELETEs (never B), got %v", cloud.deletedFIPs)
+	}
+}

@@ -67,8 +67,8 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'); " +
-				"access_file for the owner, state_dir (key, state).",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP; " +
+				"ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("VM"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
@@ -80,12 +80,12 @@ func (s *Registry) registerTools() {
 					"description": "Meta"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "Ports"},
-				"cidr":         cidrProp("0.0.0.0/0 (Internet)"),
+				"cidr":         cidrProp("0.0.0.0/0"),
 				"disk_size":    atLeast(0, intProp("GB")),
 				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("No IP"),
+				"no_public_ip": boolProp("Private IP only"),
 				"confirmed":    confirmedProp(),
-				"wait":         boolProp("false: no wait; true: wait (~45s MCP)"),
+				"wait":         boolProp("false: async; true: wait"),
 				continuedVMArg: uuidProp(continuedVMDesc),
 			}),
 		},
@@ -3678,6 +3678,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				target, alreadyGone = &provision.VM{ID: vmID}, true
 			}
 		}
+		if target == nil && vmID != "" {
+			// An earlier delete recorded a retained floating IP for this VM:
+			// keep surfacing it on subsequent previews and retries until
+			// verified released, even after local deployment state is retired.
+			if prior := s.hasRetainedFIPDestroyIntent(ctx, projectID, vmID, name, eng); prior.Retained {
+				target, alreadyGone = &provision.VM{ID: vmID, Name: name}, true
+			}
+		}
 	}
 	if target == nil {
 		// D26: an unrestricted repeat answers already_deleted. With
@@ -3801,7 +3809,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	fipsLoaded := false
 	listFIPs := func() ([]*provision.FloatingIP, error) {
 		if !fipsLoaded {
-			cachedFIPs, cachedFIPErr = eng.Cloud.ListFloatingIPs(ctx, projectID)
+			cachedFIPs, cachedFIPErr = eng.Cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
 			fipsLoaded = true
 		}
 		return cachedFIPs, cachedFIPErr
@@ -3910,8 +3918,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if provision.IsExternalIP(fipRec.VMIP) {
 				opts.ReleaseIPs = append(opts.ReleaseIPs, fipRec.VMIP)
 			}
-		} else if !releaseIP && provision.IsExternalIP(fipRec.VMIP) {
-			opts.ExcludeIPs = append(opts.ExcludeIPs, fipRec.VMIP)
 		}
 		if keptFIP != "" {
 			opts.ExcludeIPs = append(opts.ExcludeIPs, keptFIP)
@@ -4020,11 +4026,26 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						Retained: true,
 						IDs:      []string{fipRec.FloatingIPID},
 					})
-				} else if identifyErr != nil || engine.RecordedExternalIP(fipRec.VMIP) || len(targetAddrs.ExternalIPs) > 0 || len(targetAddrs.UnknownIPs) > 0 {
-					baseRetained = baseRetained.Merge(engine.PriorRetainedFIP{
-						Retained: true,
-						Unknown:  true,
-					})
+				} else {
+					bounds := retainedCheck.AllBounds()
+					unconfirmedAddr := identifyErr != nil || len(targetAddrs.UnknownIPs) > 0
+					if !unconfirmedAddr && engine.RecordedExternalIP(fipRec.VMIP) && !boundHasExternalIP(bounds, fipRec.VMIP) {
+						unconfirmedAddr = true
+					}
+					if !unconfirmedAddr {
+						for _, ip := range targetAddrs.ExternalIPs {
+							if !boundHasExternalIP(bounds, ip) {
+								unconfirmedAddr = true
+								break
+							}
+						}
+					}
+					if unconfirmedAddr {
+						baseRetained = baseRetained.Merge(engine.PriorRetainedFIP{
+							Retained: true,
+							Unknown:  true,
+						})
+					}
 				}
 			} else if identifyErr != nil {
 				baseRetained = baseRetained.Merge(engine.PriorRetainedFIP{
@@ -4368,7 +4389,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			len(retainedCheck.AllCandidates()) == 0 &&
 			retainedCheck.Err == nil &&
 			!retainedCheck.Unknown &&
-			!priorLeft.Unknown
+			!priorLeft.Unknown &&
+			!finalRetained.Unknown
 		residualFIPPending := finalRetained.Retained && !deliberateKeepOnly
 		retryableCleanup := fipLeft || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0
 		if retryableCleanup || keptFIPUnconfirmed || residualFIPPending {
@@ -4418,6 +4440,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		out["message"] = msg
 		return toJSON(out), false
 	}}, nil
+}
+
+func boundHasExternalIP(bounds []*provision.FloatingIP, ip string) bool {
+	for _, b := range bounds {
+		if b != nil && strings.TrimSpace(b.ID) != "" && provision.SameExternalIP(b.IPAddress, ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check engine.RetainedFloatingIPCheck, priorRetained engine.PriorRetainedFIP, hasPrimaryFIP bool) {

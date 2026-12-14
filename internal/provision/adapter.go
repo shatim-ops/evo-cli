@@ -413,26 +413,85 @@ func verifyFloatingIPMissing(req *http.Request, resp *http.Response) error {
 // resource. A gateway route, a different resource code, or an ambiguous
 // body cannot settle a potentially billed address.
 func floatingIPMissingReply(body []byte) bool {
-	code, message, ok := computeRefusal(body)
+	code, message, ok := computeFloatingIPRefusal(body)
 	if !ok {
 		return false
 	}
 	// Code 5 with "Not Found" comes from the gateway. Only the service's
 	// resource-specific form of that numeric error can settle the address.
 	if string(code) == "5" {
-		return message == "resource not found"
+		return message == "resource not found" || isFloatingIPNotFoundText(message)
 	}
 	if code != nil {
-		var value string
-		if json.Unmarshal(code, &value) != nil || value != "floating_ip_not_found" {
-			return false
+		var strCode string
+		if json.Unmarshal(code, &strCode) == nil {
+			switch strings.ToLower(strings.TrimSpace(strCode)) {
+			case "floating_ip_not_found":
+				return message == "not found" || message == "resource not found" || message == "gone" || isFloatingIPNotFoundText(message)
+			case "not_found":
+				return isFloatingIPNotFoundText(message)
+			default:
+				return false
+			}
 		}
+		var numCode int
+		if json.Unmarshal(code, &numCode) == nil && numCode == http.StatusNotFound {
+			return isFloatingIPNotFoundText(message)
+		}
+		return false
 	}
 	switch message {
-	case "floating ip not found", "floating ip with this id is not found", "floatingip with this id is not found", "gone":
+	case "resource not found", "gone":
 		return true
 	}
-	return false
+	return isFloatingIPNotFoundText(message)
+}
+
+func isFloatingIPNotFoundText(message string) bool {
+	switch message {
+	case "floating ip not found", "floating ip with this id is not found", "floatingip with this id is not found",
+		"floating_ip not found", "floating_ip with this id is not found", "floatingip not found":
+		return true
+	}
+	mentionsFIP := strings.Contains(message, "floating ip") || strings.Contains(message, "floatingip") || strings.Contains(message, "floating_ip")
+	mentionsMissing := strings.Contains(message, "not found") || strings.Contains(message, "does not exist")
+	return mentionsFIP && mentionsMissing && !strings.Contains(message, "route") && !strings.Contains(message, "project")
+}
+
+// computeFloatingIPRefusal extracts a single unambiguous refusal code and
+// message (from "message" or FastAPI-style "detail") while rejecting duplicate
+// keys, gateway error_msg fields, and conflicting message/detail texts.
+func computeFloatingIPRefusal(body []byte) (code json.RawMessage, message string, ok bool) {
+	if c, m, matched := computeRefusal(body); matched {
+		return c, m, true
+	}
+	object := singleRefusalObject(body)
+	if object == nil {
+		return nil, "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(object))
+	_, _ = dec.Token()
+	fields := map[string]json.RawMessage{}
+	for dec.More() {
+		key, _ := dec.Token()
+		name := key.(string)
+		if _, duplicate := fields[name]; duplicate || name == "error_msg" {
+			return nil, "", false
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, "", false
+		}
+		fields[name] = value
+	}
+	if fields["message"] != nil {
+		return nil, "", false
+	}
+	var detail string
+	if json.Unmarshal(fields["detail"], &detail) != nil {
+		return nil, "", false
+	}
+	return fields["code"], strings.ToLower(strings.TrimSpace(detail)), true
 }
 
 // maxErrorBody bounds how much of an error response is read into a message.

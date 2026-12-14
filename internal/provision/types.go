@@ -914,15 +914,17 @@ type FloatingIP struct {
 }
 
 // BoundTo reports whether the answer names vmID — a VM, or its interface —
-// as the address's: in vm, or in the interface it is attached to. The
-// shapes (VmMiniResponse, InterfaceMiniResponse) are read loosely, so the
-// ID is looked for as a JSON string in either.
+// as the address's: in vm, or in the interface it is attached to, using the
+// parsed ID representation. An unrecognized non-empty vm shape returns false.
 func (f FloatingIP) BoundTo(vmID string) bool {
+	vmID = strings.TrimSpace(vmID)
 	if vmID == "" {
 		return false
 	}
-	q := []byte(strconv.Quote(vmID))
-	return bytes.Contains(f.VM, q) || bytes.Contains(f.Interface, q)
+	if _, st := f.BoundVM(); st == RefUnknown {
+		return false
+	}
+	return f.BoundToAny(vmID)
 }
 
 // BoundVM parses f.VM as an object {"id":...} or string ID, returning its

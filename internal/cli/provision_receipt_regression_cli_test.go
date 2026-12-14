@@ -1051,7 +1051,7 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 // directory must fail closed on both CLI (--yes) and MCP (confirmed=true),
 // sending zero VM create POST requests.
 func TestProvisionRetry_CorruptedOrUnreadableReceiptBlocksCreate_CLIAndMCP(t *testing.T) {
-	for _, mode := range []string{"truncated_json_with_valid", "unreadable_0000"} {
+	for _, mode := range []string{"truncated_json_with_valid", "unreadable_0000", "directory_at_receipt_path"} {
 		for _, surface := range []string{"cli_yes", "mcp_confirmed"} {
 			t.Run(mode+"/"+surface, func(t *testing.T) {
 				if mode == "unreadable_0000" && os.Geteuid() == 0 {
@@ -1108,11 +1108,16 @@ func TestProvisionRetry_CorruptedOrUnreadableReceiptBlocksCreate_CLIAndMCP(t *te
 					}
 				}
 				badPath := filepath.Join(dir, "0123456789abcdef.json")
-				if mode == "truncated_json_with_valid" {
+				switch mode {
+				case "truncated_json_with_valid":
 					if err := os.WriteFile(badPath, []byte(`{"id":"0123456789abcdef","tool":"provision"`), 0o600); err != nil {
 						t.Fatal(err)
 					}
-				} else {
+				case "directory_at_receipt_path":
+					if err := os.Mkdir(badPath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				default:
 					if err := os.WriteFile(badPath, []byte(`{"id":"0123456789abcdef","tool":"provision"}`), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -1127,8 +1132,8 @@ func TestProvisionRetry_CorruptedOrUnreadableReceiptBlocksCreate_CLIAndMCP(t *te
 					newProcess()
 					code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "create", "fresh-vm",
 						"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
-					if code == 0 {
-						t.Fatalf("expected non-zero exit on corrupted/unreadable receipt, got code=0:\nstdout: %s\nstderr: %s", out, errOut)
+					if code != 2 {
+						t.Fatalf("expected exit code 2 (CONFIG_INVALID) on corrupted/unreadable receipt, got code=%d:\nstdout: %s\nstderr: %s", code, out, errOut)
 					}
 					if !strings.Contains(out+errOut, "CONFIG_INVALID") {
 						t.Errorf("expected CONFIG_INVALID diagnostic, got:\nstdout: %s\nstderr: %s", out, errOut)
@@ -1225,6 +1230,7 @@ func TestDestroyPreview_ReleaseIPFalseShowsFloatingIPFromList_CLIAndMCP(t *testi
 								"state":     "in_use",
 								"interface": map[string]any{"id": parityNIC, "name": "eth0"},
 							}},
+							"total": 1,
 						})
 						return rec.Result(), nil
 					}
