@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -52,7 +53,7 @@ const statusClientClosed = 499
 func uncodedReason(err error, fields map[string]any) string {
 	answer := strings.ToLower(toJSON(fields) + " " + err.Error())
 	notFound := strings.Contains(answer, "not found") || strings.Contains(answer, "не найден")
-	if httpretry.RouteNotFound(err) {
+	if httpretry.RouteNotFound(err) || pager.IsIncomplete(err) {
 		return clierrors.CodeAPIError
 	}
 	if st := apiStatus(err); st != 0 {
