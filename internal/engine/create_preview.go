@@ -778,7 +778,7 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		case p.SecurityGroup != nil:
 			// deploy: the network it resolved, as its preview said it.
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s, security group %s", "подсеть %s, группа безопасности %s",
-				firstNonEmpty(p.SubnetName, p.SubnetID), firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID)))
+				quotePreview(firstNonEmpty(p.SubnetName, p.SubnetID)), quotePreview(firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID))))
 		case p.SubnetID != "":
 			// deploy_apply: the subnet of the plan, by name when the plan
 			// kept it (Линия CLI).

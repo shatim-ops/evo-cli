@@ -128,7 +128,7 @@ func (e *Engine) deployPreview(ctx context.Context, req provision.CreateVMReques
 		previewLabel("image", "образ") + refText(vm.Image),
 		bootDiskLine(vm.Disk.SizeGB),
 		previewLabel("network", "сеть") + i18n.Tf("subnet %s, security group %s", "подсеть %s, группа безопасности %s",
-			network.SubnetName, network.SecurityGroup),
+			quotePreview(firstNonEmpty(network.SubnetName, network.SubnetID)), quotePreview(firstNonEmpty(network.SecurityGroup, network.SecurityGroupID))),
 		publicIPLine(true),
 		previewLabel("upload", "загрузка") + SSHUpload(""),
 	}
@@ -137,7 +137,7 @@ func (e *Engine) deployPreview(ctx context.Context, req provision.CreateVMReques
 	exposed.AddPorts(ports, udpPorts, cidr)
 	exposed.PortsGroup(network.SecurityGroup)
 	if len(exposed.Params) > 0 {
-		lines = append(lines, portsLine(paramValue(exposed.Params[0].Value), sgrules.Source(cidr), network.SecurityGroup))
+		lines = append(lines, portsLine(paramValue(exposed.Params[0].Value), sgrules.Source(cidr), PreviewText(network.SecurityGroup)))
 	}
 	lines = append(lines, vmCostLines(cost, vm.Flavor.VCPUs > 0)...)
 	quota := e.quotaCheck(ctx, req.ProjectID)

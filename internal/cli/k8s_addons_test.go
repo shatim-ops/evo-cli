@@ -634,54 +634,187 @@ func TestK8sAddAddon_ConfirmationAndConfigFile(t *testing.T) {
 	}
 }
 
-func TestK8sAddAddon_StrictResolveMode(t *testing.T) {
+func TestK8sAddAddon_ResolveModeNormalization(t *testing.T) {
 	prev := i18n.Lang()
 	i18n.SetLang(i18n.EN)
 	t.Cleanup(func() { i18n.SetLang(prev) })
 	api := withAddonAPI(t)
 
-	for _, bad := range []string{"", "   ", "overwrite", "None", "OVERWRITE ", " NONE", "bogus"} {
+	for _, bad := range []string{"BAD", "bogus", "merge", "PRESERVE", "   "} {
 		_, errOut, code := execCLI(t, "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", bad)
 		if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE: resolve_mode: the value is not one of NONE, OVERWRITE") {
-			t.Errorf("--resolve-mode %q: exit %d, want 1 USAGE with exact enum error:\n%s", bad, code, errOut)
+			t.Errorf("--resolve-mode %q: exit %d, want 1 USAGE with enum error:\n%s", bad, code, errOut)
 		}
 	}
-	// Explicit empty flag form (--resolve-mode=) and tools call (--arg resolve_mode=)
-	// must also be rejected with USAGE and 0 HTTP calls in EN, RU, and JSON.
 	for _, argv := range [][]string{
-		{"k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode="},
-		{"--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode="},
-		{"tools", "call", "k8s_add_addon", "--arg", "cluster_id=" + addonClusterID, "--arg", "name=cert-manager", "--arg", "resolve_mode="},
+		{"--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", "BAD"},
+		{"tools", "call", "k8s_add_addon", "--arg", "cluster_id=" + addonClusterID, "--arg", "name=cert-manager", "--arg", "resolve_mode=BAD"},
 	} {
 		_, errOut, code := execCLI(t, argv...)
 		if code != clerrors.ExitGeneral || !strings.Contains(errOut, "USAGE") || !strings.Contains(errOut, "resolve_mode: the value is not one of NONE, OVERWRITE") {
-			t.Errorf("%v: exit %d, want 1 USAGE with exact enum error:\n%s", argv, code, errOut)
+			t.Errorf("%v: exit %d, want 1 USAGE with enum error:\n%s", argv, code, errOut)
 		}
 	}
 	i18n.SetLang(i18n.RU)
-	_, errOutRU, codeRU := execCLI(t, "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode=")
+	_, errOutRU, codeRU := execCLI(t, "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", "BAD")
 	if codeRU != clerrors.ExitGeneral || !strings.Contains(errOutRU, "USAGE") {
-		t.Errorf("RU --resolve-mode=: exit %d, want 1 USAGE:\n%s", codeRU, errOutRU)
+		t.Errorf("RU --resolve-mode BAD: exit %d, want 1 USAGE:\n%s", codeRU, errOutRU)
 	}
 	i18n.SetLang(i18n.EN)
 	if len(api.reqs) != 0 {
 		t.Fatalf("invalid --resolve-mode reached the API: %v", api.reqs)
 	}
 
-	// Omitting --resolve-mode still defaults to RESOLVE_CONFLICTS_MODE_NONE.
+	// Omitting --resolve-mode defaults to RESOLVE_CONFLICTS_MODE_NONE.
 	outDefault, errDefault, codeDefault := execCLI(t, "--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--dry-run")
 	if codeDefault != 0 || !strings.Contains(outDefault+errDefault, `"RESOLVE_CONFLICTS_MODE_NONE"`) {
 		t.Errorf("omitted --resolve-mode --dry-run: exit %d, want 0 with RESOLVE_CONFLICTS_MODE_NONE:\nout=%s\nerr=%s", codeDefault, outDefault, errDefault)
 	}
 
-	for mode, wantAPI := range map[string]string{
-		"NONE":      "RESOLVE_CONFLICTS_MODE_NONE",
-		"OVERWRITE": "RESOLVE_CONFLICTS_MODE_OVERWRITE",
+	// Compatible normalization (case folding, surrounding spaces, empty -> NONE),
+	// with exact API enum value in both preview and confirmed POST.
+	for _, tc := range []struct {
+		mode    string
+		wantAPI string
+	}{
+		{"", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{"NONE", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{"None", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{" NONE", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{"OVERWRITE", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
+		{"overwrite", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
+		{" OVERWRITE", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
+		{"OVERWRITE ", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
 	} {
-		out, errOut, code := execCLI(t, "--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", mode, "--dry-run")
-		if code != 0 || !strings.Contains(out+errOut, `"`+wantAPI+`"`) {
-			t.Errorf("--resolve-mode %q --dry-run: exit %d, want 0 with %s:\nout=%s\nerr=%s", mode, code, wantAPI, out, errOut)
+		out, errOut, code := execCLI(t, "--json", "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", tc.mode, "--dry-run")
+		if code != 0 || !strings.Contains(out+errOut, `"`+tc.wantAPI+`"`) {
+			t.Errorf("--resolve-mode %q --dry-run: exit %d, want 0 with %s:\nout=%s\nerr=%s", tc.mode, code, tc.wantAPI, out, errOut)
 		}
+		postsBefore := len(api.posts)
+		_, errOut, code = execCLI(t, "--yes", "k8s", "add-addon", addonClusterID, "cert-manager", "--resolve-mode", tc.mode)
+		if code != 0 {
+			t.Fatalf("--resolve-mode %q --yes: exit %d: %s", tc.mode, code, errOut)
+		}
+		if len(api.posts) != postsBefore+1 || !strings.Contains(api.posts[postsBefore], `"resolveMode":"`+tc.wantAPI+`"`) {
+			t.Errorf("--resolve-mode %q POST: want resolveMode=%s, got %v", tc.mode, tc.wantAPI, api.posts[postsBefore:])
+		}
+	}
+}
+
+// Catalogue appVersion containing control characters or ANSI escapes must be
+// escaped consistently across native k8s add-addon, tools call k8s_add_addon,
+// JSON details.message, and MCP message, with "message" listed in _untrusted.
+func TestK8sAddAddon_AppVersionEscapedAndUntrusted(t *testing.T) {
+	const hostileVer = "1.2.3\nSample\x1b[31m"
+	escapedVer := engine.PreviewText(hostileVer)
+
+	api := withAddonAPI(t)
+	api.releasesBy = map[string]string{
+		"cert-manager": `{"releases":[` +
+			`{"addonVersion":"1.2.3","appVersion":"1.2.3\nSample\u001b[31m","addonNamespace":"","mode":"SUPPORT_MODE_ACTIVE","requirements":{"kubeVersions":">=1.26.0-0","readyWorkers":1}}` +
+			`]}`,
+	}
+
+	assertCleanPreview := func(t *testing.T, label, text string) {
+		t.Helper()
+		if strings.Contains(text, "\x1b") {
+			t.Errorf("%s contains raw ESC:\n%q", label, text)
+		}
+		for _, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "Sample") {
+				t.Errorf("%s broke line on raw newline from appVersion: %q", label, line)
+			}
+		}
+		if !strings.Contains(text, escapedVer) {
+			t.Errorf("%s missing escaped appVersion %s:\n%s", label, escapedVer, text)
+		}
+	}
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			t.Setenv("EVO_LANG", lang)
+			prev := i18n.Lang()
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			// 1. Native k8s add-addon (--dry-run and unconfirmed).
+			out, errOut, code := execCLI(t, "k8s", "add-addon", addonClusterID, "cert-manager", "--dry-run")
+			if code != 0 {
+				t.Fatalf("k8s add-addon --dry-run exit %d: %s%s", code, out, errOut)
+			}
+			assertCleanPreview(t, "native --dry-run "+lang, out+errOut)
+
+			code, out, errOut = runCLI(t, "", "k8s", "add-addon", addonClusterID, "cert-manager")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("k8s add-addon unconfirmed exit %d, want 3: %s%s", code, out, errOut)
+			}
+			assertCleanPreview(t, "native unconfirmed "+lang, errOut)
+
+			// 2. tools call k8s_add_addon (--dry-run and unconfirmed).
+			out, errOut, code = execCLI(t, "tools", "call", "k8s_add_addon",
+				"--arg", "cluster_id="+addonClusterID, "--arg", "name=cert-manager", "--dry-run")
+			if code != 0 {
+				t.Fatalf("tools call --dry-run exit %d: %s%s", code, out, errOut)
+			}
+			assertCleanPreview(t, "tools call --dry-run "+lang, out+errOut)
+
+			code, out, errOut = runCLI(t, "", "tools", "call", "k8s_add_addon",
+				"--arg", "cluster_id="+addonClusterID, "--arg", "name=cert-manager")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("tools call unconfirmed exit %d, want 3: %s%s", code, out, errOut)
+			}
+			assertCleanPreview(t, "tools call unconfirmed "+lang, errOut)
+
+			// 3. tools call --dry-run --json: preview.details.message escaped and _untrusted has "message".
+			out, errOut, code = execCLI(t, "--json", "tools", "call", "k8s_add_addon",
+				"--arg", "cluster_id="+addonClusterID, "--arg", "name=cert-manager", "--dry-run")
+			if code != 0 {
+				t.Fatalf("tools call --dry-run --json exit %d: %s%s", code, out, errOut)
+			}
+			var dryDoc struct {
+				Preview struct {
+					Details map[string]any `json:"details"`
+				} `json:"preview"`
+			}
+			if err := json.Unmarshal([]byte(out), &dryDoc); err != nil {
+				t.Fatalf("invalid JSON: %v\n%s", err, out)
+			}
+			msg, _ := dryDoc.Preview.Details["message"].(string)
+			assertCleanPreview(t, "tools call --json details.message "+lang, msg)
+			untrusted, _ := dryDoc.Preview.Details["_untrusted"].([]any)
+			if !slices.Contains(untrusted, any("message")) {
+				t.Errorf("tools call --json details._untrusted = %v, want to include \"message\"", untrusted)
+			}
+
+			// 4. MCP stdio k8s_add_addon: message escaped and _untrusted has "message" and "preview".
+			srv := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+				if o == nil {
+					o = map[string]any{}
+				}
+				return toolEngine(o)
+			}, "test")
+			declareStateDir(srv)
+			ans, _ := roDecode(t, runStdio(t, srv, roRequest("tools/call", map[string]any{
+				"name": "k8s_add_addon",
+				"arguments": map[string]any{
+					"cluster_id": addonClusterID,
+					"name":       "cert-manager",
+				},
+			})))
+			if ans.rpcErr != "" || !ans.isErr {
+				t.Fatalf("MCP k8s_add_addon preview expected isErr=true, got rpcErr=%q isErr=%v text=%s", ans.rpcErr, ans.isErr, ans.text)
+			}
+			var mcpDoc map[string]any
+			if err := json.Unmarshal([]byte(ans.text), &mcpDoc); err != nil {
+				t.Fatalf("invalid MCP JSON: %v\n%s", err, ans.text)
+			}
+			mcpMsg, _ := mcpDoc["message"].(string)
+			assertCleanPreview(t, "MCP message "+lang, mcpMsg)
+			mcpUntrusted, _ := mcpDoc["_untrusted"].([]any)
+			if !slices.Contains(mcpUntrusted, any("message")) || !slices.Contains(mcpUntrusted, any("preview")) {
+				t.Errorf("MCP _untrusted = %v, want \"message\" and \"preview\"", mcpUntrusted)
+			}
+		})
 	}
 }
 

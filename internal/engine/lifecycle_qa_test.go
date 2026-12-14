@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,10 +88,23 @@ func TestProvisionVM_StateWriteFailsAfterCreate_NamesTheVM(t *testing.T) {
 		t.Fatal(err)
 	}
 	statePath := filepath.Join(stateDir, "state.json")
+	var (
+		mu       sync.Mutex
+		setupErr error
+		ran      bool
+	)
 	cloud := &breakStateOnCreateVMCloud{
 		breakState: func() {
-			_ = os.RemoveAll(stateDir)
-			_ = os.WriteFile(stateDir, nil, 0o644)
+			err := os.RemoveAll(stateDir)
+			if err == nil {
+				err = os.WriteFile(stateDir, nil, 0o644)
+			}
+			mu.Lock()
+			ran = true
+			if err != nil {
+				setupErr = err
+			}
+			mu.Unlock()
 		},
 	}
 	e := &Engine{
@@ -101,6 +115,16 @@ func TestProvisionVM_StateWriteFailsAfterCreate_NamesTheVM(t *testing.T) {
 	}
 	rec, err := e.provisionVM(context.Background(), DeployOptions{Flavor: "flavor", Yes: true}, &state.File{Version: 1},
 		statePath, &compose.Project{Hash: "h"}, testZoneID)
+	mu.Lock()
+	fixtureErr := setupErr
+	didRun := ran
+	mu.Unlock()
+	if !didRun {
+		t.Fatal("state-blocking hook did not run after CreateVM")
+	}
+	if fixtureErr != nil {
+		t.Fatalf("failed to replace state dir with blocking file: %v", fixtureErr)
+	}
 	if err == nil {
 		t.Fatal("state write into a file path succeeded")
 	}

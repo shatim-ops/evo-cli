@@ -74,7 +74,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP (or no_public_ip); name/UUID; " +
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public FIP (or no_public_ip); " +
 				"ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
@@ -289,9 +289,9 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "deploy_apply",
-			Description: "Creates only the VM, without the application, from a plan of deploy_plan (STEP 2 of the deploy wizard): a compose project goes through deploy. Its own VM (in this folder's state, or made by this plan) is adopted, not duplicated; another VM with the plan's name is refused with existing_id. Returns vm_id, public_ip, ssh or access_file (a path relative to the evo configuration directory for the owner when login needs a generated password); a VM not running within ~45 s (MCP) gives status creating with vm_status, access_file when applicable, and next_tool/next_args: repeat the same call to finish it.",
+			Description: "Creates only the VM from a deploy_plan plan_id (STEP 2): a compose project goes through deploy. Own VM is adopted; another with the same name is refused (existing_id). If floating IP choice changes or preview expires (15m/plan TTL), returns confirmation_required with updated preview and preview_token (+ vm_id if VM already created): get new approval and retry with preview_token. Returns vm_id, public_ip, ssh or access_file; if still creating after ~45s (MCP), repeat with next_args.",
 			InputSchema: objSchema(map[string]any{
-				"plan_id":      planIDProp("The plan_id returned by deploy_plan."),
+				"plan_id":      planIDProp("plan_id from deploy_plan."),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),

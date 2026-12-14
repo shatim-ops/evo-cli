@@ -410,16 +410,24 @@ func consoleLeaks(text string, fields []string) []string {
 type consoleFileState struct {
 	size    int64
 	modTime time.Time
+	info    os.FileInfo
 }
 
 type consoleScan struct{ read map[string]consoleFileState }
 
-// isConsoleAppendOnly reports append-only log/journal files that only grow
-// during the test: answers.jsonl, legacy journal.jsonl, and dated history
-// journal files (YYYY-MM-DD.jsonl, live.jsonl, stray.jsonl).
+// isConsoleAppendOnly reports strictly append-only log/journal files that only
+// grow during the test: answers.jsonl, legacy journal.jsonl, and dated history
+// journal files (YYYY-MM-DD.jsonl). Rewritten journals (live.jsonl, stray.jsonl)
+// are excluded because pruning replaces them atomically.
 func isConsoleAppendOnly(name string) bool {
-	return name == "answers.jsonl" || name == "journal.jsonl" || name == "live.jsonl" || name == "stray.jsonl" ||
+	return name == "answers.jsonl" || name == "journal.jsonl" ||
 		(len(name) == len("2006-01-02.jsonl") && strings.HasSuffix(name, ".jsonl") && name[4] == '-' && name[7] == '-')
+}
+
+// isConsoleRewrittenJournal reports history journals that pruning atomically
+// rewrites (live.jsonl, stray.jsonl): they must always be read in full.
+func isConsoleRewrittenJournal(name string) bool {
+	return name == "live.jsonl" || name == "stray.jsonl"
 }
 
 // consoleMargin is read again before what a file grew by: a mark cut at
@@ -432,9 +440,17 @@ func (c *consoleScan) in(root string, fields []string) (bad []string, files int)
 	}
 	now := time.Now()
 	forms := consoleMarkForms(fields)
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
+	walkErr := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			rel, relErr := filepath.Rel(root, p)
+			if relErr != nil {
+				rel = p
+			}
+			bad = append(bad, fmt.Sprintf("walk %s: %v", rel, err))
+			return nil
+		}
+		if d.IsDir() {
+			return nil
 		}
 		files++
 		info, infoErr := d.Info()
@@ -444,9 +460,10 @@ func (c *consoleScan) in(root string, fields []string) (bad []string, files int)
 		size := info.Size()
 		modTime := info.ModTime()
 		prev, seen := c.read[p]
+		sameFile := seen && prev.info != nil && os.SameFile(prev.info, info)
 		var b []byte
 		if isConsoleAppendOnly(d.Name()) {
-			if seen && size == prev.size {
+			if sameFile && size == prev.size {
 				return nil
 			}
 			f, err := os.Open(p)
@@ -454,7 +471,7 @@ func (c *consoleScan) in(root string, fields []string) (bad []string, files int)
 				return err
 			}
 			from := int64(0)
-			if seen && size > prev.size {
+			if sameFile && size > prev.size {
 				from = max(0, prev.size-consoleMargin)
 				if _, err := f.Seek(from, io.SeekStart); err != nil {
 					_ = f.Close()
@@ -466,16 +483,16 @@ func (c *consoleScan) in(root string, fields []string) (bad []string, files int)
 			if err != nil {
 				return err
 			}
-			c.read[p] = consoleFileState{size: from + int64(len(b)), modTime: modTime}
+			c.read[p] = consoleFileState{size: from + int64(len(b)), modTime: modTime, info: info}
 		} else {
-			if seen && size == prev.size && modTime.Equal(prev.modTime) && now.Sub(modTime) > 2*time.Second {
+			if !isConsoleRewrittenJournal(d.Name()) && sameFile && size == prev.size && modTime.Equal(prev.modTime) && now.Sub(modTime) > 2*time.Second {
 				return nil
 			}
 			b, err = os.ReadFile(p)
 			if err != nil {
 				return err
 			}
-			c.read[p] = consoleFileState{size: int64(len(b)), modTime: modTime}
+			c.read[p] = consoleFileState{size: int64(len(b)), modTime: modTime, info: info}
 		}
 		if l := consoleLeaksWithForms(string(b), fields, forms); len(l) > 0 {
 			rel, _ := filepath.Rel(root, p)
@@ -483,6 +500,9 @@ func (c *consoleScan) in(root string, fields []string) (bad []string, files int)
 		}
 		return nil
 	})
+	if walkErr != nil {
+		bad = append(bad, fmt.Sprintf("walk %s: %v", root, walkErr))
+	}
 	return bad, files
 }
 
@@ -762,5 +782,70 @@ func TestConsoleScan_FindsWhatCameSinceTheLastWalk(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("a mark in a rewritten file is not found: %v", bad)
+	}
+}
+
+// Rewritten journals (live.jsonl, stray.jsonl) are replaced atomically during
+// pruning: consoleScan must always re-read them in full and catch a secret
+// written at the same size and mtime, as well as report walk errors.
+func TestConsoleScan_FindsSecretAfterAtomicJournalReplace(t *testing.T) {
+	dir := t.TempDir()
+	fields := []string{"url"}
+	mark := consoleMark("url")
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+
+	atomicReplace := func(dst, content string) {
+		t.Helper()
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(tmp, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Build a clean payload and a secret-bearing payload of the exact same byte
+	// length, with a secret placed before the tail margin so an append-only
+	// scanner would miss it completely.
+	pad := strings.Repeat("x", 2*consoleMargin)
+	cleanLine := `{"k":"` + strings.Repeat("a", len(mark)) + `","p":"` + pad + `"}` + "\n"
+	leakLine := `{"k":"` + mark + `","p":"` + pad + `"}` + "\n"
+	if len(cleanLine) != len(leakLine) {
+		t.Fatalf("fixture size mismatch: clean=%d leak=%d", len(cleanLine), len(leakLine))
+	}
+
+	var scan consoleScan
+	for _, name := range []string{"live.jsonl", "stray.jsonl"} {
+		atomicReplace(filepath.Join(dir, name), cleanLine)
+	}
+	if bad, _ := scan.in(dir, fields); len(bad) != 0 {
+		t.Fatalf("clean journals reported leaks: %v", bad)
+	}
+
+	for _, name := range []string{"live.jsonl", "stray.jsonl"} {
+		atomicReplace(filepath.Join(dir, name), leakLine)
+	}
+	bad, _ := scan.in(dir, fields)
+	for _, name := range []string{"live.jsonl", "stray.jsonl"} {
+		found := false
+		for _, msg := range bad {
+			if strings.Contains(msg, name) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("secret after atomic replace of %s was not found: %v", name, bad)
+		}
+	}
+
+	// WalkDir errors (e.g. missing root directory) must be reported, not ignored.
+	missing := filepath.Join(dir, "does-not-exist")
+	if walkBad, _ := scan.in(missing, fields); len(walkBad) == 0 {
+		t.Errorf("expected WalkDir error for %s, got none", missing)
 	}
 }
