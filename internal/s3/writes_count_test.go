@@ -32,7 +32,7 @@ func TestWrites_OfS3AreCountedForTheirCall(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	cli, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s", Region: "ru-central-1"})
+	cli, err := New(Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret", Region: "ru-central-1"})
 	if err != nil {
 		t.Fatal(err)
 	}

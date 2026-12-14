@@ -128,6 +128,9 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	unknown := intent.OutcomeUnknown(reason, status)
 	var msg string
 	switch {
+	case status == http.StatusRequestTimeout:
+		msg = i18n.Tf("%s timed out, outcome is unknown (%s, HTTP %d): the service's text is not shown, the call carried a secret",
+			"Таймаут %s, исход неизвестен (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
 	case unknown && status != 0:
 		msg = i18n.Tf("%s outcome is unknown (%s, HTTP %d): the service's text is not shown, the call carried a secret",
 			"Исход %s неизвестен (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
@@ -180,9 +183,10 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 		// 408 has an unknown outcome (intent.OutcomeUnknown == true): the
 		// service may have applied the write (for example, added a secret
 		// version or created a VM). Never leave an empty hint, a
-		// "see message above" hint, or a definite-refusal quota hint; keep
-		// specific unknown-outcome hints (such as pgCreateOfExisting).
-		if hint == "" || provision.IsRejectedSeeMessageHint(hint) || isQuotaHint(hint) {
+		// "see message above" hint, a generic unredacted timeout hint, or a
+		// definite-refusal quota hint; keep specific unknown-outcome hints
+		// (such as pgCreateOfExisting or VM-list hints).
+		if hint == "" || hint == clierrors.RequestTimeoutHint() || provision.IsRejectedSeeMessageHint(hint) || isQuotaHint(hint) {
 			out["hint"] = hiddenTimeoutHint()
 		}
 	case unknown:
@@ -205,7 +209,11 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {
 		hint, _ := out["hint"].(string)
-		c.Err = clierrors.New(reason, msg, hint)
+		ce := clierrors.New(reason, msg, hint)
+		if af, ok := out["access_file"].(string); ok && af != "" {
+			ce.Details = map[string]any{"access_file": af}
+		}
+		c.Err = ce
 	}
 	return toJSON(out)
 }

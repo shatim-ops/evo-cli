@@ -361,7 +361,7 @@ func TestInterfaceRead_CloudErrorsAndHostileText(t *testing.T) {
 					Request:    req,
 				}, nil
 			})}, "https://compute.api.cloud.ru")
-			adapter.SetToken("tok")
+			adapter.SetToken("fixture-test-token")
 			adapter.Backoff = time.Millisecond
 
 			r := newIfaceTestRegistry(adapter)
@@ -559,7 +559,7 @@ func TestInterfaceRead_CorruptVMAndIncompleteListErrors(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}, "https://compute.api.cloud.ru")
-		adapter.SetToken("tok")
+		adapter.SetToken("fixture-test-token")
 		adapter.Backoff = time.Millisecond
 		return adapter
 	}
@@ -712,7 +712,7 @@ func TestInterfaceRead_CorruptVMAndIncompleteListErrors(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}, "https://compute.api.cloud.ru")
-		pagedAdapter.SetToken("tok")
+		pagedAdapter.SetToken("fixture-test-token")
 		pagedAdapter.Backoff = time.Millisecond
 		rPaged := newIfaceTestRegistry(pagedAdapter)
 
@@ -808,7 +808,7 @@ func TestInterfaceRead_StrictFieldsCompletionAndOpenLeft(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}, "https://compute.api.cloud.ru")
-		adapter.SetToken("tok")
+		adapter.SetToken("fixture-test-token")
 		adapter.Backoff = time.Millisecond
 		return adapter
 	}
@@ -1282,7 +1282,7 @@ func TestInterfaceRead_StrictFieldsCompletionAndOpenLeft(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}, "https://compute.api.cloud.ru")
-		adapter.SetToken("tok")
+		adapter.SetToken("fixture-test-token")
 		adapter.Backoff = time.Millisecond
 
 		dir := t.TempDir()
@@ -1340,7 +1340,7 @@ func TestInterfaceRead_OmittedVMUnknownNotFree(t *testing.T) {
 			Request:    req,
 		}, nil
 	})}, "https://compute.api.cloud.ru")
-	adapter.SetToken("tok")
+	adapter.SetToken("fixture-test-token")
 	adapter.Backoff = time.Millisecond
 
 	r := newIfaceTestRegistry(adapter)
@@ -1422,7 +1422,7 @@ func TestInterfaceRead_RequiredScalarFieldsSubnetCIDRAndNilGroupsParity(t *testi
 				Request:    req,
 			}, nil
 		})}, "https://compute.api.cloud.ru")
-		adapter.SetToken("tok")
+		adapter.SetToken("fixture-test-token")
 		adapter.Backoff = time.Millisecond
 		return adapter
 	}
@@ -1578,7 +1578,7 @@ func TestInterfaceRead_ContextCanceledBetweenPagesReturnsInterrupted(t *testing.
 					Request:    req,
 				}, nil
 			})}, "https://compute.api.cloud.ru")
-			adapter.SetToken("tok")
+			adapter.SetToken("fixture-test-token")
 			adapter.Backoff = time.Millisecond
 
 			r := newIfaceTestRegistry(adapter)

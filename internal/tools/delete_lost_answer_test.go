@@ -144,7 +144,7 @@ func TestDeleteLostAnswer_TheRepeatConverges(t *testing.T) {
 			var buf bytes.Buffer
 			return &engine.Engine{
 				Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
-					S3: config.S3Config{AccessKey: "a", SecretKey: "s"}},
+					S3: config.S3Config{AccessKey: "a", SecretKey: "fixture-s3-secret"}},
 				Auth:     staticToken{},
 				Cloud:    cloud,
 				Printer:  output.NewWithWriter(&buf, output.ModeText, false),

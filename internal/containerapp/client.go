@@ -77,16 +77,18 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return clierrors.Cloud("container-apps", status, msg)
+	return clierrors.CloudWithExtra("container-apps", status, msg, c.token)
 }
 
 // --- Types ---
@@ -179,7 +181,7 @@ func (c *Client) List(ctx context.Context) ([]map[string]any, error) {
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(st, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(st, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		items, next, err := pager.ObjectPage[map[string]any](data, "data", "nextPageToken")
@@ -204,7 +206,7 @@ func (c *Client) Get(ctx context.Context, name string) (map[string]any, error) {
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -227,7 +229,7 @@ func (c *Client) Create(ctx context.Context, req CreateContainerReq) (*Operation
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -242,7 +244,7 @@ func (c *Client) Delete(ctx context.Context, name string) (*Operation, error) {
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
@@ -258,7 +260,7 @@ func (c *Client) StartStop(ctx context.Context, name, action string) (*Operation
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
@@ -348,7 +350,7 @@ func (c *Client) logsPage(ctx context.Context, path string, q url.Values) (*logs
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(st, data, q.Get("pageToken") != "", apiError); err != nil {
+	if err := pager.PageStatus(st, data, q.Get("pageToken") != "", c.apiError); err != nil {
 		return nil, err
 	}
 	items, next, err := pager.ObjectPage[map[string]any](data, "data", "nextPageToken")

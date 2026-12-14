@@ -7,6 +7,7 @@ package tools
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -139,8 +140,26 @@ func unknownVMCreateError(err error) error {
 	if !intent.OutcomeUnknown(reason, 0) {
 		reason = clierrors.CodeAPIError
 	}
+	status := provision.HTTPStatus(err)
+	if status == 0 {
+		status = apiStatus(err)
+	}
+	if status == http.StatusRequestTimeout {
+		return clierrors.Wrap(
+			reason,
+			i18n.T(
+				"request timed out (HTTP 408): the VM creation outcome is unknown",
+				"истёк таймаут запроса (HTTP 408): результат создания ВМ неизвестен",
+			),
+			i18n.T(
+				"Request timed out (HTTP 408); the outcome is unknown. Check the VM list in Cloud.ru before retrying.",
+				"Истёк таймаут запроса (HTTP 408); исход операции неизвестен. Проверьте список ВМ в Cloud.ru перед повторным вызовом.",
+			),
+			&provision.StatusError{Status: status},
+		)
+	}
 	hint := i18n.T("Check the VM list before retrying.", "Проверьте список ВМ перед повторным вызовом.")
-	if status := provision.HTTPStatus(err); status != 0 {
+	if status != 0 {
 		hint += fmt.Sprintf(" (HTTP %d)", status)
 	}
 	return clierrors.New(reason, i18n.T("the VM creation outcome is unknown", "результат создания ВМ неизвестен"), hint)
@@ -153,8 +172,24 @@ func vmCreateError(err error, secret bool) error {
 		return fmt.Errorf(i18n.T("create VM: %w", "создание ВМ: %w"), err)
 	}
 	reason, _, _ := errReason(err, nil)
+	st := apiStatus(err)
+	if st == http.StatusRequestTimeout {
+		status := &provision.StatusError{Status: st}
+		return clierrors.Wrap(
+			clierrors.CodeAPIError,
+			i18n.T(
+				"request timed out (HTTP 408): the VM creation outcome is unknown",
+				"истёк таймаут запроса (HTTP 408): результат создания ВМ неизвестен",
+			),
+			i18n.T(
+				"Request timed out (HTTP 408); the outcome is unknown. Check the VM list in Cloud.ru before retrying.",
+				"Истёк таймаут запроса (HTTP 408); исход операции неизвестен. Проверьте список ВМ в Cloud.ru перед повторным вызовом.",
+			),
+			status,
+		)
+	}
 	msg := i18n.T("the VM creation request failed", "не удалось выполнить запрос на создание ВМ")
-	if st := apiStatus(err); st != 0 {
+	if st != 0 {
 		status := &provision.StatusError{Status: st, Quota: provision.QuotaCategory(err)}
 		return clierrors.Wrap(reason, fmt.Sprintf("%s (HTTP %d)", msg, st), uncodedHint(status, clierrors.CodeAPIError), status)
 	}

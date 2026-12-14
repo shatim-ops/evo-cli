@@ -84,7 +84,7 @@ func (w *backupWorld) writes() []string {
 func backupRegistry(t *testing.T, w *backupWorld) *Registry {
 	t.Helper()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	return raRegistry(t, w, cloud, nil)
 }
 

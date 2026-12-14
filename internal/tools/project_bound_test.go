@@ -341,7 +341,7 @@ func ownerRegistry(t *testing.T, f *ownerFake, bound bool, allowed ...string) *R
 				"The server runs with --allow-project; ask its operator to add the project.", ErrProjectNotAllowed)
 		}
 		var buf bytes.Buffer
-		cfg := config.Config{ProjectID: p, KeyID: "k", Secret: "s"}
+		cfg := config.Config{ProjectID: p, KeyID: "k", Secret: "fixture-bound-secret"}
 		cfg.ImageID, _ = over["ImageID"].(string)
 		cfg.Region, _ = over["Region"].(string)
 		return &engine.Engine{
@@ -894,7 +894,7 @@ func TestProjectBound_PrivateImageWithoutProjectIDStrictListAndMasked404(t *test
 			}, nil
 		}))}
 		adapter := provision.NewCloudRuAdapter(client, "https://compute.invalid")
-		adapter.SetToken("tok")
+		adapter.SetToken("fixture-test-token")
 		eng := &engine.Engine{
 			Config: config.Config{ProjectID: ownProject, ImageID: imgID},
 			Cloud:  boundImageAdapterCloud{adapter: adapter},
