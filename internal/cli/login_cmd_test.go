@@ -346,7 +346,7 @@ func TestLogin_WarnsOfAKeyInTheProfileAndTheEnvironment(t *testing.T) {
 	setupCLI(t)
 	saveProfile(t, "default", "p-1")
 	t.Setenv("CLOUDRU_KEY_ID", "k")
-	t.Setenv("CLOUDRU_SECRET", "s")
+	t.Setenv("CLOUDRU_SECRET", "fixture-login-env-secret")
 	worldNoPerson(t)
 	_, stdout, stderr := runCLI(t, "", "login", "--for", "me")
 	out := stdout + stderr

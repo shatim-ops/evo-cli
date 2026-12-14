@@ -29,7 +29,7 @@ func TestImageCreatePreview_TemplateSecretNotShown(t *testing.T) {
 	faultToolsIsolate(t)
 	api := &oddAPI{status: http.StatusOK, body: hostileBody()}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	for _, tpl := range []string{
 		"#cloud-config password: " + templateSecret + "\nusers: []\n",
@@ -81,7 +81,7 @@ func TestImageCreatePreview_NoTemplateHash(t *testing.T) {
 	faultToolsIsolate(t)
 	api := &oddAPI{status: http.StatusOK, body: hostileBody()}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	tpl := "#cloud-config\nchpasswd:\n  list: root:" + templateSecret + "\n"
 	_, text, _ := callNamed(t, r, "image_create", map[string]any{"name": "img1", "disk_id": "00000000-0000-4000-8000-0000000000f1",

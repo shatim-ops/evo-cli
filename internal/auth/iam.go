@@ -90,9 +90,26 @@ func NewIAMProvider(creds Credentials, client *http.Client, cache TokenCache) *I
 	if client == nil {
 		client = &http.Client{Timeout: 60 * time.Second, Transport: httpretry.UserAgent(nil)}
 	}
+	clerrors.PinProcessSecret(creds.Secret)
 	p := &IAMProvider{creds: creds, client: client, cache: cache, sleep: sleepCtx}
 	register(p)
 	return p
+}
+
+// ActiveSecrets returns the provider's long-lived secret and cached token (if
+// any) so callers can pass them directly to error sanitization regardless of
+// global registry capacity.
+func (p *IAMProvider) ActiveSecrets() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, 0, 2)
+	if p.creds.Secret != "" {
+		out = append(out, p.creds.Secret)
+	}
+	if p.cached != nil && p.cached.Value != "" {
+		out = append(out, p.cached.Value)
+	}
+	return out
 }
 
 // live holds every provider of the process, weakly: a token a Cloud.ru
@@ -251,8 +268,10 @@ func (p *IAMProvider) Token(ctx context.Context) (Token, error) {
 	if p.creds.KeyID == "" || p.creds.Secret == "" {
 		return Token{}, ErrNoCredentials()
 	}
+	clerrors.PinProcessSecret(p.creds.Secret)
 
 	if p.cached != nil && p.cached.IsValid(refreshTTL) {
+		clerrors.RegisterProcessSecret(p.cached.Value)
 		return *p.cached, nil
 	}
 	if p.cache != nil {
@@ -290,6 +309,7 @@ func (p *IAMProvider) Token(ctx context.Context) (Token, error) {
 // keep makes tok the provider's current token and one it issued; p.mu is
 // held.
 func (p *IAMProvider) keep(tok Token) {
+	clerrors.RegisterProcessSecret(tok.Value)
 	p.cached = &tok
 	// A few at most: one per hour of a long session, one per sleep.
 	if p.issued == nil || len(p.issued) >= 16 {
@@ -325,7 +345,7 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 		return Token{}, false, err
 	}
 	// A token changes nothing in the cloud: not a write of the call.
-	req, err := http.NewRequestWithContext(httpretry.NotAChange(ctx), http.MethodPost, IAMEndpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(httpretry.NotAChange(httpretry.WithActiveSecrets(ctx, p.creds.Secret)), http.MethodPost, IAMEndpoint, bytes.NewReader(payload))
 	if err != nil {
 		return Token{}, false, clerrors.Wrap(
 			clerrors.CodeAPIUnreachable,
@@ -431,6 +451,7 @@ func (p *IAMProvider) exchangeOnce(ctx context.Context, id string) (tok Token, r
 		)
 	}
 
+	clerrors.RegisterProcessSecret(result.AccessToken)
 	expires := time.Now().Add(time.Duration(result.ExpiresIn) * time.Second)
 	if exp, ok := jwtExpiry(result.AccessToken); ok && exp.Before(expires) {
 		expires = exp

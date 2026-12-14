@@ -27,7 +27,7 @@ func TestSetVMPower_IsAWriteOfItsCall(t *testing.T) {
 	}))
 	defer srv.Close()
 	a := NewCloudRuAdapter(nil, srv.URL) // the client evo builds: UserAgent
-	a.SetToken("t")
+	a.SetToken("test-writes-count-token")
 	told := 0
 	ctx := httpretry.CountWrites(context.Background(), func() (bool, error) { told++; return true, nil })
 	if _, err := a.GetVM(ctx, "vm-1"); err != nil {

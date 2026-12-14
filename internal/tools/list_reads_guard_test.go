@@ -352,7 +352,7 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 					return &engine.Engine{
 						Config: config.Config{
 							ProjectID: projID, KeyID: "k", Secret: "s",
-							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "fixture-s3-secret"},
 						},
 						Auth:    staticToken{},
 						Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
@@ -408,7 +408,7 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 						return &engine.Engine{
 							Config: config.Config{
 								ProjectID: projID, KeyID: "k", Secret: "s",
-								S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+								S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "fixture-s3-secret"},
 							},
 							Auth:    staticToken{},
 							Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
@@ -440,7 +440,7 @@ func TestCreateTools_IncompleteOrUnnamedListBlocksWrites(t *testing.T) {
 			return &engine.Engine{
 				Config: config.Config{
 					ProjectID: projID, KeyID: "k", Secret: "s",
-					S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+					S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "fixture-s3-secret"},
 				},
 				Auth:    staticToken{},
 				Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
@@ -768,7 +768,7 @@ func TestS3RmAndBucketDelete_RejectIncompleteOrContradictoryList(t *testing.T) {
 					return &engine.Engine{
 						Config: config.Config{
 							ProjectID: projID, KeyID: "k", Secret: "s",
-							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "fixture-s3-secret"},
 						},
 						Auth:    staticToken{},
 						Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),
@@ -819,7 +819,7 @@ func TestS3PreWrite_FullPage1000Continuation(t *testing.T) {
 			return &engine.Engine{
 				Config: config.Config{
 					ProjectID: projID, KeyID: "k", Secret: "s",
-					S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "sk"},
+					S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: "fixture-s3-secret"},
 				},
 				Auth:    staticToken{},
 				Cloud:   provision.NewCloudRuAdapter(&http.Client{}, ""),

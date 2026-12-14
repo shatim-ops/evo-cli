@@ -67,31 +67,31 @@ import (
 // TestStatusBeforeText_EveryClientListed.
 var statusClients = map[string]func(ctx context.Context, base string) error{
 	"artifact": func(ctx context.Context, base string) error {
-		_, err := artifact.New("tok", "proj", base).ListRegistries(ctx)
+		_, err := artifact.New("fixture-status-token", "proj", base).ListRegistries(ctx)
 		return err
 	},
 	"audit": func(ctx context.Context, base string) error {
-		_, err := audit.New("tok", "proj", base).List(ctx, audit.ListOptions{})
+		_, err := audit.New("fixture-status-token", "proj", base).List(ctx, audit.ListOptions{})
 		return err
 	},
 	"billing": func(ctx context.Context, base string) error {
-		_, err := billing.New("tok", "agr", base, base).Balance(ctx)
+		_, err := billing.New("fixture-status-token", "agr", base, base).Balance(ctx)
 		return err
 	},
 	"certmanager": func(ctx context.Context, base string) error {
-		_, err := certmanager.New("tok", "proj", base).List(ctx, certmanager.ListOptions{})
+		_, err := certmanager.New("fixture-status-token", "proj", base).List(ctx, certmanager.ListOptions{})
 		return err
 	},
 	"containerapp": func(ctx context.Context, base string) error {
-		_, err := containerapp.New("tok", "proj", base).List(ctx)
+		_, err := containerapp.New("fixture-status-token", "proj", base).List(ctx)
 		return err
 	},
 	"dbaas": func(ctx context.Context, base string) error {
-		_, err := dbaas.New("tok", "proj", base).ListClusters(ctx, nil)
+		_, err := dbaas.New("fixture-status-token", "proj", base).ListClusters(ctx, nil)
 		return err
 	},
 	"dns": func(ctx context.Context, base string) error {
-		_, err := dns.New("tok", "proj", base).ListZones(ctx, "public")
+		_, err := dns.New("fixture-status-token", "proj", base).ListZones(ctx, "public")
 		return err
 	},
 	"iamadmin": func(ctx context.Context, base string) error {
@@ -99,27 +99,27 @@ var statusClients = map[string]func(ctx context.Context, base string) error{
 		return err
 	},
 	"mk8s": func(ctx context.Context, base string) error {
-		_, err := mk8s.New("tok", "proj", base).ListClusters(ctx)
+		_, err := mk8s.New("fixture-status-token", "proj", base).ListClusters(ctx)
 		return err
 	},
 	"monitoring": func(ctx context.Context, base string) error {
-		_, err := monitoring.New("tok", "proj", base).ScrapeMetrics(ctx, "up")
+		_, err := monitoring.New("fixture-status-token", "proj", base).ScrapeMetrics(ctx, "up")
 		return err
 	},
 	"nlb": func(ctx context.Context, base string) error {
-		_, err := nlb.New("tok", "proj", base).ListNLB(ctx)
+		_, err := nlb.New("fixture-status-token", "proj", base).ListNLB(ctx)
 		return err
 	},
 	"postgresql": func(ctx context.Context, base string) error {
-		_, err := postgresql.New("tok", "proj", base).ListClusters(ctx)
+		_, err := postgresql.New("fixture-status-token", "proj", base).ListClusters(ctx)
 		return err
 	},
 	"secret": func(ctx context.Context, base string) error {
-		_, err := secret.New("tok", "proj", base).List(ctx)
+		_, err := secret.New("fixture-status-token", "proj", base).List(ctx)
 		return err
 	},
 	"vpc": func(ctx context.Context, base string) error {
-		_, err := vpc.New("tok", "proj", base).ListVPCs(ctx)
+		_, err := vpc.New("fixture-status-token", "proj", base).ListVPCs(ctx)
 		return err
 	},
 }
@@ -268,7 +268,7 @@ func TestExportMetrics_AllSeriesOrAPIError(t *testing.T) {
 				io.WriteString(w, tc.body)
 			}))
 			defer srv.Close()
-			got, err := monitoring.New("tok", "project", srv.URL).ExportMetrics(t.Context(), "up", 1, 2)
+			got, err := monitoring.New("fixture-status-token", "project", srv.URL).ExportMetrics(t.Context(), "up", 1, 2)
 			if tc.count < 0 {
 				var ce *clierrors.CLIError
 				if !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError || got != nil {
@@ -306,7 +306,7 @@ func TestExportMetrics_IncompleteZeroByteResponse(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			}))
 			defer server.Close()
-			got, err := monitoring.New("tok", "project", server.URL).ExportMetrics(t.Context(), "up", 1, 2)
+			got, err := monitoring.New("fixture-status-token", "project", server.URL).ExportMetrics(t.Context(), "up", 1, 2)
 			var ce *clierrors.CLIError
 			if got != nil || !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError {
 				t.Fatalf("incomplete zero-byte response: series=%v, err=%v", got, err)
@@ -326,7 +326,7 @@ func TestScrapeMetrics_RawTextOnlyAtOK(t *testing.T) {
 			w.WriteHeader(tc.status)
 			io.WriteString(w, tc.body)
 		}))
-		got, err := monitoring.New("tok", "project", srv.URL).ScrapeMetrics(t.Context(), "up")
+		got, err := monitoring.New("fixture-status-token", "project", srv.URL).ScrapeMetrics(t.Context(), "up")
 		srv.Close()
 		if tc.status == 200 {
 			if err != nil || got != tc.body {
@@ -351,43 +351,43 @@ func TestServiceReadsRequireCompleteHTTPBody(t *testing.T) {
 		read func(baseURL string) error
 	}{
 		{"vpc", `{"vpcs":[]}`, func(baseURL string) error {
-			_, err := vpc.New("token", "project", baseURL).ListVPCs(ctx)
+			_, err := vpc.New("fixture-status-token", "project", baseURL).ListVPCs(ctx)
 			return err
 		}},
 		{"nlb", `{"balancers":[]}`, func(baseURL string) error {
-			_, err := nlb.New("token", "project", baseURL).ListNLB(ctx)
+			_, err := nlb.New("fixture-status-token", "project", baseURL).ListNLB(ctx)
 			return err
 		}},
 		{"mk8s", `{"clusters":[]}`, func(baseURL string) error {
-			_, err := mk8s.New("token", "project", baseURL).ListClusters(ctx)
+			_, err := mk8s.New("fixture-status-token", "project", baseURL).ListClusters(ctx)
 			return err
 		}},
 		{"dns", `{"zones":[]}`, func(baseURL string) error {
-			_, err := dns.New("token", "project", baseURL).ListZones(ctx, "private")
+			_, err := dns.New("fixture-status-token", "project", baseURL).ListZones(ctx, "private")
 			return err
 		}},
 		{"artifact", `{"registries":[]}`, func(baseURL string) error {
-			_, err := artifact.New("token", "project", baseURL).ListRegistries(ctx)
+			_, err := artifact.New("fixture-status-token", "project", baseURL).ListRegistries(ctx)
 			return err
 		}},
 		{"certmanager", `{"certificates":[]}`, func(baseURL string) error {
-			_, err := certmanager.New("token", "project", baseURL).List(ctx, certmanager.ListOptions{})
+			_, err := certmanager.New("fixture-status-token", "project", baseURL).List(ctx, certmanager.ListOptions{})
 			return err
 		}},
 		{"secret", `{"secrets":[]}`, func(baseURL string) error {
-			_, err := secret.New("token", "project", baseURL).List(ctx)
+			_, err := secret.New("fixture-status-token", "project", baseURL).List(ctx)
 			return err
 		}},
 		{"billing", `{"consumptions":[]}`, func(baseURL string) error {
-			_, err := billing.New("token", "agreement", baseURL, baseURL).Consumption(ctx, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
+			_, err := billing.New("fixture-status-token", "agreement", baseURL, baseURL).Consumption(ctx, "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z")
 			return err
 		}},
 		{"audit", `{"events":[]}`, func(baseURL string) error {
-			_, err := audit.New("token", "project", baseURL).List(ctx, audit.ListOptions{})
+			_, err := audit.New("fixture-status-token", "project", baseURL).List(ctx, audit.ListOptions{})
 			return err
 		}},
 		{"monitoring", `[]`, func(baseURL string) error {
-			_, err := monitoring.New("token", "project", baseURL).ExportMetrics(ctx, "sample", 1, 2)
+			_, err := monitoring.New("fixture-status-token", "project", baseURL).ExportMetrics(ctx, "sample", 1, 2)
 			return err
 		}},
 		{"iamadmin", `{"permissions":[]}`, func(baseURL string) error {
@@ -399,11 +399,11 @@ func TestServiceReadsRequireCompleteHTTPBody(t *testing.T) {
 			return err
 		}},
 		{"postgresql", `{"databases":[]}`, func(baseURL string) error {
-			_, err := postgresql.New("token", "project", baseURL).ListDatabases(ctx, "sample")
+			_, err := postgresql.New("fixture-status-token", "project", baseURL).ListDatabases(ctx, "sample")
 			return err
 		}},
 		{"containerapp", `{"data":[]}`, func(baseURL string) error {
-			_, err := containerapp.New("token", "project", baseURL).List(ctx)
+			_, err := containerapp.New("fixture-status-token", "project", baseURL).List(ctx)
 			return err
 		}},
 	}

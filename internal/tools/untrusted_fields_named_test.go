@@ -68,7 +68,7 @@ func TestUntrusted_EveryFieldWithTextOfTheCloudIsNamed(t *testing.T) {
 	faultToolsIsolate(t)
 	api := &oddAPI{status: http.StatusOK, body: hostileBody(hostileNested())}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	found := map[string]bool{}
 	withMarker := 0

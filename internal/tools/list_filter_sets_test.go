@@ -116,7 +116,7 @@ func TestListFilters_EveryListSelectsBySeveralValues(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	api := newEveryArrayAPI(t)
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 
 	plural := map[string]string{"state": "states", "status": "statuses"}
