@@ -43,13 +43,13 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 			afterList: `{"items":[` +
 				`{"id":"bk-1","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}},` +
 				`{"id":"bk-2","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}` +
-				`]}`,
+				`],"total":2}`,
 			wantErr:     true,
 			wantPending: 1,
 		},
 		{
 			name:        "wrong resource_type leaves intent open",
-			afterList:   `{"items":[{"id":"bk-vm","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"virtual_machine"}}]}`,
+			afterList:   `{"items":[{"id":"bk-vm","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"virtual_machine"}}],"total":1}`,
 			wantErr:     true,
 			wantPending: 1,
 		},
@@ -58,19 +58,19 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 			afterList: `{"items":[` +
 				`{"id":"bk-1","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}},` +
 				`{"id":"bk-2","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `"}}` +
-				`]}`,
+				`],"total":2}`,
 			wantErr:     true,
 			wantPending: 1,
 		},
 		{
 			name:        "whitespace-only backup id leaves intent open",
-			afterList:   `{"items":[{"id":"   ","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}]}`,
+			afterList:   `{"items":[{"id":"   ","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`,
 			wantErr:     true,
 			wantPending: 1,
 		},
 		{
 			name:        "unique exact match with uppercase/lowercase UUID recovers backup_id",
-			afterList:   `{"items":[{"id":"bk-ok","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}]}`,
+			afterList:   `{"items":[{"id":"bk-ok","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`,
 			wantErr:     false,
 			wantPending: 0,
 			wantID:      "bk-ok",
@@ -89,7 +89,7 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 					_, _ = rec.WriteString(`{"id":"` + diskUUIDLower + `","name":"data","size":10,"state":"available","project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups":
 					if listCalls.Add(1) == 1 {
-						_, _ = rec.WriteString(`{"items":[]}`)
+						_, _ = rec.WriteString(`{"items":[],"total":0}`)
 					} else {
 						_, _ = rec.WriteString(tc.afterList)
 					}
@@ -159,10 +159,10 @@ func TestBackupRestore_408WithMultipleDisksKeepsPendingAndReturnsCandidates(t *t
 			_, _ = rec.WriteString(`{"items":[{"id":"` + diskTypeID + `","name":"SSD"}]}`)
 		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/disks":
 			if listDisksCalls.Add(1) == 1 {
-				_, _ = rec.WriteString(`{"items":[]}`)
+				_, _ = rec.WriteString(`{"items":[],"total":0}`)
 			} else {
 				now := time.Now().UTC().Format(time.RFC3339)
-				_, _ = fmt.Fprintf(rec, `{"items":[{"id":"d-cand-1","name":"restored","state":"available","created_time":%q},{"id":"d-cand-2","name":"restored","state":"available","created_time":%q}]}`, now, now)
+				_, _ = fmt.Fprintf(rec, `{"items":[{"id":"d-cand-1","name":"restored","state":"available","created_time":%q},{"id":"d-cand-2","name":"restored","state":"available","created_time":%q}],"total":2}`, now, now)
 			}
 		case req.Method == http.MethodPost && req.URL.Path == "/api/v1/backups/"+backupID+"/action":
 			restorePosts.Add(1)
@@ -249,9 +249,9 @@ func TestCloudRuAdapter_404And429PreserveStatusAndStopBackupRestoreReconcile(t *
 					if postSent.Load() {
 						listDisksAfterPost.Add(1)
 						now := time.Now().UTC().Format(time.RFC3339)
-						_, _ = fmt.Fprintf(rec, `{"items":[{"id":"foreign-disk","name":"restored","state":"available","created_time":%q}]}`, now)
+						_, _ = fmt.Fprintf(rec, `{"items":[{"id":"foreign-disk","name":"restored","state":"available","created_time":%q}],"total":1}`, now)
 					} else {
-						_, _ = rec.WriteString(`{"items":[]}`)
+						_, _ = rec.WriteString(`{"items":[],"total":0}`)
 					}
 				case req.Method == http.MethodPost && req.URL.Path == "/api/v1/backups/"+backupID+"/action":
 					postSent.Store(true)
@@ -340,14 +340,14 @@ func TestSGRuleCreate_DefiniteRefusalDoesNotAdoptConcurrentRule_409StillAlreadyE
 				rec.Header().Set("Content-Type", "application/json")
 				switch {
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/security-groups":
-					_, _ = rec.WriteString(`{"items":[{"id":"` + groupID + `","name":"web-sg","project_id":"` + raProject + `","availability_zone":{"id":"az-1","name":"ru.AZ-1"}}]}`)
+					_, _ = rec.WriteString(`{"items":[{"id":"` + groupID + `","name":"web-sg","project_id":"` + raProject + `","availability_zone":{"id":"az-1","name":"ru.AZ-1"}}],"total":1}`)
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/security-groups/"+groupID:
 					_, _ = rec.WriteString(`{"id":"` + groupID + `","name":"web-sg","project_id":"` + raProject + `","availability_zone":{"id":"az-1","name":"ru.AZ-1"}}`)
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/security-groups/"+groupID+"/rules":
 					if !postDone.Load() {
-						_, _ = rec.WriteString(`{"items":[]}`)
+						_, _ = rec.WriteString(`{"items":[],"total":0}`)
 					} else {
-						_, _ = rec.WriteString(`{"items":[{"id":"` + ruleID + `","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"443","remote_ip_prefix":"10.0.0.0/8","state":"created"}]}`)
+						_, _ = rec.WriteString(`{"items":[{"id":"` + ruleID + `","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"443","remote_ip_prefix":"10.0.0.0/8","state":"created"}],"total":1}`)
 					}
 				case req.Method == http.MethodPost && req.URL.Path == "/api/v1/security-groups/"+groupID+"/rules":
 					postDone.Store(true)

@@ -108,7 +108,7 @@ func TestBackupCreate_IncompleteSourceRejectedPreCreateAndAfter408(t *testing.T)
 					case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/v1/disks/"):
 						_, _ = rec.WriteString(`{"id":"` + diskUUIDLower + `","name":"data","size":10,"state":"available","project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 					case req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups":
-						_, _ = rec.WriteString(`{"items":[` + tc.itemJSON + `]}`)
+						_, _ = rec.WriteString(`{"items":[` + tc.itemJSON + `],"total":1}`)
 					case req.Method == http.MethodPost && req.URL.Path == "/api/v1/backups":
 						posts.Add(1)
 						rec.WriteHeader(http.StatusCreated)
@@ -166,9 +166,9 @@ func TestBackupCreate_IncompleteSourceRejectedPreCreateAndAfter408(t *testing.T)
 					_, _ = rec.WriteString(`{"id":"` + diskUUIDLower + `","name":"data","size":10,"state":"available","project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups":
 					if listCalls.Add(1) == 1 {
-						_, _ = rec.WriteString(`{"items":[]}`)
+						_, _ = rec.WriteString(`{"items":[],"total":0}`)
 					} else {
-						_, _ = rec.WriteString(`{"items":[` + tc.itemJSON + `]}`)
+						_, _ = rec.WriteString(`{"items":[` + tc.itemJSON + `],"total":1}`)
 					}
 				case req.Method == http.MethodPost && req.URL.Path == "/api/v1/backups":
 					posts.Add(1)
@@ -213,29 +213,37 @@ func TestBackupCreate_IncompleteSourceRejectedPreCreateAndAfter408(t *testing.T)
 				t.Fatalf("preview repeat after 408: pending intents = %d, want 1", len(pending))
 			}
 
-			// 3. First confirmed repeat after 408 must not send a POST or return will_create.
+			// 3. First confirmed repeat after 408 must return interrupted
+			// confirmation_required without will_create, retire the asked intent,
+			// and send 0 new POSTs.
 			m3, text3, isErr3 := callNamed(t, r, "backup_create", map[string]any{
 				"disk_id":   diskUUIDUpper,
 				"name":      "mycopy",
 				"confirmed": true,
 				"wait":      false,
 			})
-			if !isErr3 || m3["will_create"] != nil {
-				t.Fatalf("first confirmed repeat after 408: want error without will_create, got isErr=%v text=%s", isErr3, text3)
+			if !isErr3 || m3["status"] != "confirmation_required" || m3["interrupted"] == nil || m3["will_create"] != nil {
+				t.Fatalf("first confirmed repeat after 408: want interrupted confirmation_required without will_create, got isErr=%v text=%s", isErr3, text3)
+			}
+			if pending := intent.Pending(intent.Dir(root)); len(pending) != 0 {
+				t.Fatalf("first confirmed repeat after 408: pending intents = %d, want 0 after interrupted question", len(pending))
 			}
 			if n := posts.Load(); n != 1 {
 				t.Fatalf("first confirmed repeat after 408: POST count = %d, want 1", n)
 			}
 
-			// 4. Subsequent confirmed repeat must still fail with API_ERROR and 0 new POSTs.
+			// 4. Subsequent confirmed repeat must still fail with API_ERROR, leave 0 pending intents, and send 0 new POSTs.
 			m4, text4, isErr4 := callNamed(t, r, "backup_create", map[string]any{
 				"disk_id":   diskUUIDUpper,
 				"name":      "mycopy",
 				"confirmed": true,
 				"wait":      false,
 			})
-			if !isErr4 || m4["reason"] != clierrors.CodeAPIError {
+			if !isErr4 || m4["reason"] != clierrors.CodeAPIError || m4["status"] == "confirmation_required" || m4["status"] == "already_exists" {
 				t.Fatalf("second confirmed repeat after 408: want API_ERROR, got isErr=%v text=%s", isErr4, text4)
+			}
+			if pending := intent.Pending(intent.Dir(root)); len(pending) != 0 {
+				t.Fatalf("second confirmed repeat after 408: pending intents = %d, want 0", len(pending))
 			}
 			if n := posts.Load(); n != 1 {
 				t.Fatalf("second confirmed repeat after 408: POST count = %d, want 1", n)
@@ -283,7 +291,7 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 					case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/v1/disks/"):
 						_, _ = rec.WriteString(`{"id":"` + diskUUIDLower + `","name":"data","size":10,"state":"available","project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 					case req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups":
-						_, _ = rec.WriteString(`{"items":[` + itemJSON + `]}`)
+						_, _ = rec.WriteString(`{"items":[` + itemJSON + `],"total":1}`)
 					case req.Method == http.MethodPost && req.URL.Path == "/api/v1/backups":
 						posts.Add(1)
 						rec.WriteHeader(http.StatusCreated)
@@ -373,7 +381,7 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 				for i, order := range [][]string{{tc.aAPI, tc.bAPI}, {tc.bAPI, tc.aAPI}} {
 					root := t.TempDir()
 					var posts atomic.Int32
-					body := `{"items":[` + strings.Join(order, ",") + `]}`
+					body := `{"items":[` + strings.Join(order, ",") + `],"total":2}`
 					rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
@@ -446,7 +454,7 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 			case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/v1/disks/"):
 				_, _ = rec.WriteString(`{"id":"` + diskUUIDLower + `","name":"data","size":10,"state":"available","project_id":"` + raProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
 			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups":
-				_, _ = rec.WriteString(`{"items":[{"id":" ` + validID1 + ` ","name":"mycopy","state":"created","created_at":"2026-11-12T10:00:00Z","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}]}`)
+				_, _ = rec.WriteString(`{"items":[{"id":" ` + validID1 + ` ","name":"mycopy","state":"created","created_at":"2026-11-12T10:00:00Z","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`)
 			case req.Method == http.MethodPost && req.URL.Path == "/api/v1/backups":
 				mu.Lock()
 				posts++

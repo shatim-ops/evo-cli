@@ -285,11 +285,11 @@ func TestDoctor_BackupListRealResourceObjectClosesIntent(t *testing.T) {
 	}
 }
 
-// R4: All 7 non-positive / invalid-shape scenarios across stack_plan, k8s_create
+// All 7 non-positive / invalid-shape scenarios across stack_plan, k8s_create
 // and redis_create (with a subnet name) must refuse with USAGE before any HTTP
 // call, preview or persisted job, while omitted fields keep defaults and
 // STANDALONE with replicas=0 remains valid.
-func TestR4_NonPositiveAndShapeValidationBeforeNetworkAndConsent(t *testing.T) {
+func TestDBaaSAndStack_NonPositiveAndShapeValidationBeforeNetworkAndConsent(t *testing.T) {
 	t.Run("stack_plan refuses non-positive params with 0 HTTP and 0 saved jobs", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
@@ -465,11 +465,11 @@ func TestR4_NonPositiveAndShapeValidationBeforeNetworkAndConsent(t *testing.T) {
 	})
 }
 
-// R4 (audit R2): Conflicting case-variants of the same logical manifest section
+// Conflicting case-variants of the same logical manifest section
 // or field must be rejected with USAGE before decoding (0 HTTP, 0 saved jobs),
 // while non-conflicting case-variants, omitted fields and explicit 0 values
 // validate through the single canonical representation and shared validators.
-func TestR4_StackPlanCaseFoldConflictsAndValidCaseVariants(t *testing.T) {
+func TestStackPlan_CaseFoldConflictsAndValidCaseVariants(t *testing.T) {
 	t.Run("conflicting case-variants refuse with USAGE, 0 HTTP and 0 saved jobs", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string

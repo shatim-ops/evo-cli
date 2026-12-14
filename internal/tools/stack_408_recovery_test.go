@@ -418,10 +418,10 @@ func TestStackPlan_NestedChoiceFieldsValidation(t *testing.T) {
 	}
 }
 
-// R1a: After HTTP 408 on pg_create, if the list contains two live clusters with
+// After HTTP 408 on pg_create, if the list contains two live clusters with
 // the same name, neither lostCreate nor stack recovery may assign either ID,
 // and a subsequent confirmed stack_destroy must send 0 DELETEs.
-func TestR1_PGCreate408_AmbiguousDuplicateNamesAssignNoIDAndDeleteNothing(t *testing.T) {
+func TestStackPGCreate408_AmbiguousDuplicateNamesAssignNoIDAndDeleteNothing(t *testing.T) {
 	stackHome(t)
 	var posts, deletes, listCalls atomic.Int32
 	const foreignA = "55555555-1111-4333-8444-5555555555a1"
@@ -490,10 +490,10 @@ func TestR1_PGCreate408_AmbiguousDuplicateNamesAssignNoIDAndDeleteNothing(t *tes
 	}
 }
 
-// R1b: After definite refusals (403 Forbidden and 429 Too Many Requests), a
+// After definite refusals (403 Forbidden and 429 Too Many Requests), a
 // subsequently appearing foreign cluster with the same name must NOT be adopted
 // or deleted by stack_destroy.
-func TestR1_PGCreate403And429_ForeignClusterNeverAdoptedOrDeleted(t *testing.T) {
+func TestStackPGCreate403And429_ForeignClusterNeverAdoptedOrDeleted(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -579,12 +579,12 @@ func TestR1_PGCreate403And429_ForeignClusterNeverAdoptedOrDeleted(t *testing.T) 
 	}
 }
 
-// R1c + R2: After HTTP 408 with visibility lag, repeated stack_apply previews
+// After HTTP 408 with visibility lag, repeated stack_apply previews
 // separate UnknownOutcome into will_reconcile (excluded from will_create and
 // steps_cost), send 0 second POSTs, stack_destroy refuses to mark the job
 // destroyed while unresolved, and once the own unique resource appears
 // stack_destroy deletes it with a confirmed DELETE.
-func TestR2_PGCreate408_VisibilityLagPreviewAndDelayedDestroy(t *testing.T) {
+func TestStackPGCreate408_VisibilityLagPreviewAndDelayedDestroy(t *testing.T) {
 	stackHome(t)
 	var posts, deletes atomic.Int32
 	var visible atomic.Bool
@@ -692,11 +692,11 @@ func TestR2_PGCreate408_VisibilityLagPreviewAndDelayedDestroy(t *testing.T) {
 	}
 }
 
-// R3: All recovered Artifact Registry steps (both immediate recovery and after
+// All recovered Artifact Registry steps (both immediate recovery and after
 // visibility lag via finalizeStep) must verify readiness via ar_get by ID, send
 // 1 POST total, and require strictly ACTIVE: CREATING waits, FAILED and DELETING
 // fail, unknown/empty status never reports done, and ACTIVE finishes as done.
-func TestR3_ARCreate408_StrictActiveReadinessViaGetByID(t *testing.T) {
+func TestStackARCreate408_StrictActiveReadinessViaGetByID(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		lagList     bool     // true: list is empty on first 3 reads, appears on poll 4 (exercises finalizeStep)
@@ -786,12 +786,12 @@ func TestR3_ARCreate408_StrictActiveReadinessViaGetByID(t *testing.T) {
 	}
 }
 
-// R1 (audit R2): Once reconciliation observes two live same-named candidates
+// Once reconciliation observes two live same-named candidates
 // after 408, AmbiguousOutcome is persisted in the stack job so later list
 // shrinkage (2 -> 1, 2 -> 0 -> 1, or across a process restart) never
 // auto-assigns an ID or sends an automatic DELETE. A reliably identified own
 // resource (known ResourceID) still deletes normally.
-func TestR1_PGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testing.T) {
+func TestStackPGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testing.T) {
 	const foreignA = "55555555-1111-4333-8444-5555555555b1"
 	const foreignB = "55555555-1111-4333-8444-5555555555b2"
 	const ownID = "55555555-1111-4333-8444-5555555555b3"
@@ -993,13 +993,13 @@ func TestR1_PGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testing.
 	})
 }
 
-// R2 (audit R2): Network create steps (snat_create, vpc_create,
+// Network create steps (snat_create, vpc_create,
 // dns_record_create) must not be prematurely marked destroyed by stack_destroy
 // after 408 with an empty list / open intent; the unresolved state must
 // survive process restart, repeated reconciliation must send 0 duplicate POSTs,
 // SNAT zone/project ownership limits remain enforced, and confirmed cleanup of
 // an own resource completes the job.
-func TestR2_NetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing.T) {
+func TestStackNetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing.T) {
 	const azID = "11111111-1111-4111-8111-111111111111"
 	const ownSNATID = "22222222-2222-4222-8222-222222222201"
 	const ownVPCID = "33333333-3333-4333-8333-333333333301"
@@ -1302,13 +1302,13 @@ func TestR2_NetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing.T
 	})
 }
 
-// R2.1 (audit R3): One SNAT job must complete its entire lifecycle from POST 408
+// One SNAT job must complete its entire lifecycle from POST 408
 // through reconciliation (doctorRecords / snat_delete / stack_destroy) to
 // persisted destroyed, already_destroyed, and clean stack_plan (0 duplicate
 // warnings), including across disk restarts and for legacy jobs without
 // UnknownOutcome/IntentID, while preserving strict conservative guards when
 // ownership is unproven.
-func TestR2_SNAT408_FullLifecycleToDestroyed(t *testing.T) {
+func TestStackSNAT408_FullLifecycleToDestroyed(t *testing.T) {
 	const azID = "11111111-1111-4111-8111-111111111111"
 	const azOtherID = "11111111-1111-4111-8111-111111111122"
 	const ownSNATID = "22222222-2222-4222-8222-222222222211"
@@ -1395,7 +1395,7 @@ func TestR2_SNAT408_FullLifecycleToDestroyed(t *testing.T) {
 			}
 
 			// 1. stack_plan -> stack_apply (POST 408, empty list -> UnknownOutcome=true, 1 open intent)
-			planned := planSNAT(t, nextReg(), "net-r21")
+			planned := planSNAT(t, nextReg(), "net-snat-lifecycle")
 			jobID := stringArg(planned, "job_id")
 			if jobID == "" {
 				t.Fatalf("stack_plan missing job_id: %v", planned)
@@ -1421,7 +1421,7 @@ func TestR2_SNAT408_FullLifecycleToDestroyed(t *testing.T) {
 				t.Fatalf("primary destroy must be destroy_failed with 0 DELETEs: err=%v deletes=%d res=%v", d1Err, deletes.Load(), d1)
 			}
 			// Re-planning while unresolved MUST still warn about duplicates.
-			if warnPlan := planSNAT(t, nextReg(), "net-r21"); warnPlan["existing_jobs"] == nil {
+			if warnPlan := planSNAT(t, nextReg(), "net-snat-lifecycle"); warnPlan["existing_jobs"] == nil {
 				t.Fatalf("stack_plan while unresolved should warn of duplicates: %v", warnPlan)
 			}
 
@@ -1468,7 +1468,7 @@ func TestR2_SNAT408_FullLifecycleToDestroyed(t *testing.T) {
 			}
 
 			// 7. New stack_plan with the same stack name -> NO duplicate warning
-			assertCleanReplan(t, nextReg(), "net-r21")
+			assertCleanReplan(t, nextReg(), "net-snat-lifecycle")
 		})
 	}
 
@@ -1724,11 +1724,11 @@ func TestR2_SNAT408_FullLifecycleToDestroyed(t *testing.T) {
 	})
 }
 
-// R2.2 (audit R3): Full DNS job lifecycle from POST 408 -> delayed appearance ->
+// Full DNS job lifecycle from POST 408 -> delayed appearance ->
 // DELETE -> deleting -> confirmed absence -> destroyed -> already_destroyed must
 // consistently close the linked dns_record_create intent (pending=0 even after
 // doctorRecords) while leaving unrelated open intents untouched.
-func TestR2_DNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
+func TestStackDNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 	const ownDNSID = "44444444-4444-4444-8444-444444444411"
 	const azID = "11111111-1111-4111-8111-111111111111"
 
@@ -1797,7 +1797,7 @@ func TestR2_DNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 			r := reg()
 			planned, planErr := stackCall(t, r, "stack_plan", map[string]any{
 				"manifest": map[string]any{
-					"name": "net-dns-r22",
+					"name": "net-dns-lifecycle",
 					"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
 				},
 			})
@@ -1909,7 +1909,7 @@ func TestR2_DNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 			// 6. New stack_plan with the same stack name must not warn of duplicates.
 			replan, rpErr := stackCall(t, reg(), "stack_plan", map[string]any{
 				"manifest": map[string]any{
-					"name": "net-dns-r22",
+					"name": "net-dns-lifecycle",
 					"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
 				},
 			})
@@ -1920,13 +1920,13 @@ func TestR2_DNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 	}
 }
 
-// R4-F1: A same-named foreign SNAT gateway in the SAME zone appearing after
+// A same-named foreign SNAT gateway in the SAME zone appearing after
 // HTTP 408 and observed by doctorRecords (history.Found) MUST remain untouched
 // (0 DELETEs, destroy_failed, unresolved=[snat], warning preserved in stack_plan)
 // both in-process and after restarting state from disk, including for legacy
 // jobs without UnknownOutcome/IntentID. Meanwhile, a gateway with a known own
 // ResourceID from POST still honors D26 (already_deleted -> destroyed).
-func TestR4_F1_SNAT408_SameZoneForeignGatewayUntouchedAfterDoctor(t *testing.T) {
+func TestStackSNAT408_SameZoneForeignGatewayUntouchedAfterDoctor(t *testing.T) {
 	const azID = "11111111-1111-4111-8111-111111111111"
 	const foreignSameZoneID = "22222222-2222-4222-8222-2222222222f1"
 	const ownKnownID = "22222222-2222-4222-8222-2222222222d6"
@@ -1984,7 +1984,7 @@ func TestR4_F1_SNAT408_SameZoneForeignGatewayUntouchedAfterDoctor(t *testing.T) 
 
 			planned, planErr := stackCall(t, reg(), "stack_plan", map[string]any{
 				"manifest": map[string]any{
-					"name": "net-r4f1",
+					"name": "net-snat-foreign",
 					"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
 				},
 			})
@@ -2042,7 +2042,7 @@ func TestR4_F1_SNAT408_SameZoneForeignGatewayUntouchedAfterDoctor(t *testing.T) 
 			// New stack_plan must still warn of the unresolved job.
 			replan, rpErr := stackCall(t, reg(), "stack_plan", map[string]any{
 				"manifest": map[string]any{
-					"name": "net-r4f1",
+					"name": "net-snat-foreign",
 					"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
 				},
 			})
@@ -2113,12 +2113,12 @@ func TestR4_F1_SNAT408_SameZoneForeignGatewayUntouchedAfterDoctor(t *testing.T) 
 	})
 }
 
-// R4-F2: Visibility transitions empty -> visible -> doctorRecords -> empty ->
+// Visibility transitions empty -> visible -> doctorRecords -> empty ->
 // stack_destroy -> visible -> stack_destroy without a confirmed snat_delete
 // MUST send 0 DELETEs, NEVER transition to destroyed/already_destroyed, keep
 // destroy_failed with unresolved=[snat], and preserve duplicate warnings in a
 // new stack_plan (even if snat_delete was called during the transient empty list).
-func TestR4_F2_SNAT408_TransientEmptyListAfterDoctorNeverMarksDestroyed(t *testing.T) {
+func TestStackSNAT408_TransientEmptyListAfterDoctorNeverMarksDestroyed(t *testing.T) {
 	const azID = "11111111-1111-4111-8111-111111111111"
 	const gwID = "22222222-2222-4222-8222-2222222222f2"
 
@@ -2181,7 +2181,7 @@ func TestR4_F2_SNAT408_TransientEmptyListAfterDoctorNeverMarksDestroyed(t *testi
 	// 1. Empty list -> stack_apply gets 408 -> primary stack_destroy fails unresolved.
 	planned, planErr := stackCall(t, reg(), "stack_plan", map[string]any{
 		"manifest": map[string]any{
-			"name": "net-r4f2",
+			"name": "net-snat-transient",
 			"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
 		},
 	})
@@ -2223,7 +2223,7 @@ func TestR4_F2_SNAT408_TransientEmptyListAfterDoctorNeverMarksDestroyed(t *testi
 	// 5. New stack_plan still warns about the unfinished job.
 	replan, rpErr := stackCall(t, reg(), "stack_plan", map[string]any{
 		"manifest": map[string]any{
-			"name": "net-r4f2",
+			"name": "net-snat-transient",
 			"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
 		},
 	})
@@ -2232,13 +2232,13 @@ func TestR4_F2_SNAT408_TransientEmptyListAfterDoctorNeverMarksDestroyed(t *testi
 	}
 }
 
-// R4-F3: A temporary filesystem failure removing the linked dns_record_create
+// A temporary filesystem failure removing the linked dns_record_create
 // intent file when the DNS stack job transitions to destroyed MUST NOT leave
 // the intent permanently stuck pending. Once filesystem access recovers,
 // repeating stack_destroy sends 0 new cloud DELETEs, returns already_destroyed,
 // closes the linked intent (pending=0 and doctorRecords sees 0), and preserves
 // unrelated open intents. Cross-platform without any t.Skip.
-func TestR4_F3_DNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
+func TestStackDNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 	const ownDNSID = "44444444-4444-4444-8444-4444444444f3"
 	const azID = "11111111-1111-4111-8111-111111111111"
 
@@ -2281,10 +2281,10 @@ func TestR4_F3_DNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 			case req.Method == http.MethodDelete && req.URL.Path == "/v1/publicRecordsSole/"+ownDNSID:
 				deletes.Add(1)
 				visible.Store(false)
-				_, _ = w.Write([]byte(`{"id":"op-dns-del-r4f3","done":false}`))
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-fs","done":false}`))
 				return true
-			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-del-r4f3":
-				_, _ = w.Write([]byte(`{"id":"op-dns-del-r4f3","done":false}`))
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-del-fs":
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-fs","done":false}`))
 				return true
 			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
 				_, _ = w.Write([]byte(`{"items":[],"total":0}`))
@@ -2302,7 +2302,7 @@ func TestR4_F3_DNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 		r0 := reg()
 		planned, planErr := stackCall(t, r0, "stack_plan", map[string]any{
 			"manifest": map[string]any{
-				"name": "net-dns-r4f3",
+				"name": "net-dns-fs",
 				"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
 			},
 		})
@@ -2460,11 +2460,11 @@ func TestR4_F3_DNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 	}
 }
 
-// R5-F1: Repeating stack_destroy on an already-destroyed legacy DNS job that
+// Repeating stack_destroy on an already-destroyed legacy DNS job that
 // has no Step.IntentID MUST NOT match and close an open create intent belonging
 // to a newer DNS job reusing the same record name/zone, and MUST NOT write an
 // erroneous history.Deleted entry for the newer intent.
-func TestR5_F1_OldDestroyedJobWithoutIntentIDPreservesNewDNSIntent(t *testing.T) {
+func TestStackDNS408_OldDestroyedJobWithoutIntentIDPreservesNewDNSIntent(t *testing.T) {
 	const oldDNSID = "55555555-5555-4555-8555-5555555555f1"
 
 	runCase := func(t *testing.T, legacyWithoutIntentID bool) {
@@ -2504,21 +2504,21 @@ func TestR5_F1_OldDestroyedJobWithoutIntentIDPreservesNewDNSIntent(t *testing.T)
 				posts.Add(1)
 				if postMode.Load() == 0 {
 					visible.Store(true)
-					_, _ = w.Write([]byte(`{"id":"op-dns-create-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+					_, _ = w.Write([]byte(`{"id":"op-dns-create-legacy","done":true,"resourceId":"` + oldDNSID + `"}`))
 				} else {
 					http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
 				}
 				return true
-			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-create-r5f1":
-				_, _ = w.Write([]byte(`{"id":"op-dns-create-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-create-legacy":
+				_, _ = w.Write([]byte(`{"id":"op-dns-create-legacy","done":true,"resourceId":"` + oldDNSID + `"}`))
 				return true
 			case req.Method == http.MethodDelete && req.URL.Path == "/v1/publicRecordsSole/"+oldDNSID:
 				deletes.Add(1)
 				visible.Store(false)
-				_, _ = w.Write([]byte(`{"id":"op-dns-del-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-legacy","done":true,"resourceId":"` + oldDNSID + `"}`))
 				return true
-			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-del-r5f1":
-				_, _ = w.Write([]byte(`{"id":"op-dns-del-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-del-legacy":
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-legacy","done":true,"resourceId":"` + oldDNSID + `"}`))
 				return true
 			}
 			return false

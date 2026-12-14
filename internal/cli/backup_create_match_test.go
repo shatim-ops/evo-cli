@@ -43,7 +43,7 @@ func (w *backupHTTPWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 		if fn != nil {
 			_, _ = rec.WriteString(fn())
 		} else {
-			_, _ = rec.WriteString(`{"items":[]}`)
+			_, _ = rec.WriteString(`{"items":[],"total":0}`)
 		}
 	case r.Method == http.MethodPost && r.URL.Path == "/api/v1/backups":
 		w.posts.Add(1)
@@ -118,7 +118,7 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 	for _, tc := range cases {
 		t.Run(tc.name+"/cli_and_mcp_pre_create", func(t *testing.T) {
 			_, bw := withBackupHTTPWorld(t, diskUUIDLower)
-			bw.listHandler = func() string { return `{"items":[` + tc.itemJSON + `]}` }
+			bw.listHandler = func() string { return `{"items":[` + tc.itemJSON + `],"total":1}` }
 
 			for _, lang := range []string{i18n.EN, i18n.RU} {
 				t.Setenv("EVO_LANG", lang)
@@ -170,9 +170,9 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 			var listCalls atomic.Int32
 			bw.listHandler = func() string {
 				if listCalls.Add(1) == 1 {
-					return `{"items":[]}`
+					return `{"items":[],"total":0}`
 				}
-				return `{"items":[` + tc.itemJSON + `]}`
+				return `{"items":[` + tc.itemJSON + `],"total":1}`
 			}
 			bw.postStatus = http.StatusRequestTimeout
 			bw.postBody = `{"message":"request timeout"}`
@@ -224,7 +224,8 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 				t.Fatalf("call 2 preview repeat: pending intents = %d, want 1", len(pending))
 			}
 
-			// 4. First confirmed MCP repeat returns interrupted confirmation_required without will_create and sends 0 new POSTs.
+			// 4. First confirmed MCP repeat returns interrupted confirmation_required
+			// without will_create, retires the asked interrupted intent, and sends 0 new POSTs.
 			ans3 := callStdioTool(t, "backup_create", map[string]any{
 				"disk_id":   diskUUIDUpper,
 				"name":      "mycopy",
@@ -232,14 +233,17 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 				"wait":      false,
 			})
 			got3 := parseObject(ans3.text)
-			if !ans3.isErr || got3["will_create"] != nil {
-				t.Fatalf("call 3 confirmed repeat: want error without will_create, got isErr=%v text=%s", ans3.isErr, ans3.text)
+			if !ans3.isErr || got3["status"] != "confirmation_required" || got3["interrupted"] == nil || got3["will_create"] != nil {
+				t.Fatalf("call 3 confirmed repeat: want interrupted confirmation_required without will_create, got isErr=%v text=%s", ans3.isErr, ans3.text)
+			}
+			if pending := intent.Pending(intent.Dir(pw.dir)); len(pending) != 0 {
+				t.Fatalf("call 3 confirmed repeat: pending intents = %d, want 0 after interrupted question", len(pending))
 			}
 			if n := bw.posts.Load(); n != 1 {
 				t.Fatalf("call 3 confirmed repeat: POST count = %d, want 1", n)
 			}
 
-			// 5. Subsequent confirmed MCP repeat still refuses with API_ERROR and sends 0 new POSTs.
+			// 5. Subsequent confirmed MCP repeat still refuses with API_ERROR, leaves 0 pending intents, and sends 0 new POSTs.
 			ans4 := callStdioTool(t, "backup_create", map[string]any{
 				"disk_id":   diskUUIDUpper,
 				"name":      "mycopy",
@@ -247,8 +251,11 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 				"wait":      false,
 			})
 			got4 := parseObject(ans4.text)
-			if !ans4.isErr || got4["reason"] != clerrors.CodeAPIError {
+			if !ans4.isErr || got4["reason"] != clerrors.CodeAPIError || got4["status"] == "confirmation_required" || got4["status"] == "already_exists" {
 				t.Fatalf("call 4 confirmed repeat: want API_ERROR, got isErr=%v text=%s", ans4.isErr, ans4.text)
+			}
+			if pending := intent.Pending(intent.Dir(pw.dir)); len(pending) != 0 {
+				t.Fatalf("call 4 confirmed repeat: pending intents = %d, want 0", len(pending))
 			}
 			if n := bw.posts.Load(); n != 1 {
 				t.Fatalf("call 4 confirmed repeat: POST count = %d, want 1", n)
@@ -270,7 +277,7 @@ func TestBackupCreate_CLIMCP_BlankIDAndOrderIndependence(t *testing.T) {
 		t.Setenv("EVO_LANG", i18n.EN)
 		i18n.SetLang(i18n.EN)
 		bw.listHandler = func() string {
-			return `{"items":[{"id":" ","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}]}`
+			return `{"items":[{"id":" ","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`
 		}
 
 		for _, flags := range [][]string{{"--json"}, {"--json", "--yes"}} {
@@ -333,7 +340,7 @@ func TestBackupCreate_CLIMCP_BlankIDAndOrderIndependence(t *testing.T) {
 				pw, bw := withBackupHTTPWorld(t, diskUUIDLower)
 				t.Setenv("EVO_LANG", i18n.EN)
 				i18n.SetLang(i18n.EN)
-				body := `{"items":[` + strings.Join(order, ",") + `]}`
+				body := `{"items":[` + strings.Join(order, ",") + `],"total":2}`
 				bw.listHandler = func() string { return body }
 
 				// CLI --json --yes
