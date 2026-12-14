@@ -534,7 +534,10 @@ func warnIntentCloseFailure(stepKey string, err error) {
 
 // settleDestroyedNetworkIntents idempotently finishes closing any linked local
 // network create intents that survived a temporary filesystem failure when a
-// job transitioned to destroyed. No cloud DELETE is ever sent.
+// job transitioned to destroyed. Only steps with an explicit IntentID binding
+// are settled here so an older destroyed job without IntentID cannot match and
+// close a newer operation's open intent by resource attributes. No cloud DELETE
+// is ever sent.
 func (s *Registry) settleDestroyedNetworkIntents(ctx context.Context, job *stack.Job) {
 	if job == nil || !job.Destroyed() {
 		return
@@ -543,7 +546,7 @@ func (s *Registry) settleDestroyedNetworkIntents(ctx context.Context, job *stack
 		ctx = withCallProject(ctx, job.ProjectID)
 	}
 	for _, st := range job.Steps {
-		if !networkCreate(st.Tool) {
+		if !networkCreate(st.Tool) || st.IntentID == "" {
 			continue
 		}
 		ref := firstNonEmptyStr(job.Outputs[st.Key], st.ResourceID)
@@ -1516,14 +1519,6 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					continue
 				}
 				if st.ReadyKind == "" {
-					if st.Tool == "snat_create" && stringArg(res, "existing_id") != "" {
-						// lostCreate only observed a matching gateway by name/zone
-						// after a lost POST response ("Its creator is unknown");
-						// never adopt that heuristic ID for automatic DELETE.
-						st.WriteSent = true
-						st.UnknownOutcome = true
-						continue
-					}
 					// synchronous — capture what it made (Decl.Created) and
 					// finish. An answer that names nothing is not success:
 					// the step made something billed or nothing, and only

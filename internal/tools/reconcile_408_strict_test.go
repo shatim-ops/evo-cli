@@ -102,7 +102,7 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 				return rec.Result(), nil
 			})
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			old := httpretry.DefaultBase
 			httpretry.DefaultBase = rt
 			t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -174,7 +174,7 @@ func TestBackupRestore_408WithMultipleDisksKeepsPendingAndReturnsCandidates(t *t
 		return rec.Result(), nil
 	})
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = rt
 	t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -263,7 +263,7 @@ func TestCloudRuAdapter_404And429PreserveStatusAndStopBackupRestoreReconcile(t *
 				return rec.Result(), nil
 			})
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			old := httpretry.DefaultBase
 			httpretry.DefaultBase = rt
 			t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -359,7 +359,7 @@ func TestSGRuleCreate_DefiniteRefusalDoesNotAdoptConcurrentRule_409StillAlreadyE
 				return rec.Result(), nil
 			})
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			old := httpretry.DefaultBase
 			httpretry.DefaultBase = rt
 			t.Cleanup(func() { httpretry.DefaultBase = old })

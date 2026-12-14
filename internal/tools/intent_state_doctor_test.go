@@ -209,7 +209,7 @@ func TestIntentState_HTTP4xxClassificationAgreesAcrossIntentAndTools(t *testing.
 				return base.RoundTrip(req)
 			})
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			old := httpretry.DefaultBase
 			httpretry.DefaultBase = rt
 			t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -276,7 +276,7 @@ func TestIntentState_HTTP4xxClassificationAgreesAcrossIntentAndTools(t *testing.
 				return base.RoundTrip(req)
 			})
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			old := httpretry.DefaultBase
 			httpretry.DefaultBase = rt
 			t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -476,7 +476,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 					return base.RoundTrip(req)
 				})
 				cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-				cloud.SetToken("t")
+				cloud.SetToken("fixture-test-token")
 				old := httpretry.DefaultBase
 				httpretry.DefaultBase = rt
 				t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -542,7 +542,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 			return base.RoundTrip(req)
 		})
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		old := httpretry.DefaultBase
 		httpretry.DefaultBase = rt
 		t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -600,7 +600,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 			return base.RoundTrip(req)
 		})
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		old := httpretry.DefaultBase
 		httpretry.DefaultBase = rt
 		t.Cleanup(func() { httpretry.DefaultBase = old })
@@ -739,7 +739,7 @@ func TestIntentState_ContainerSamePIDReceiptNotStuckInFlight(t *testing.T) {
 				return rec.Result(), nil
 			})
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			old := httpretry.DefaultBase
 			httpretry.DefaultBase = rt
 			t.Cleanup(func() { httpretry.DefaultBase = old })

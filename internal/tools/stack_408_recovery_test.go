@@ -2459,3 +2459,178 @@ func TestR4_F3_DNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 		})
 	}
 }
+
+// R5-F1: Repeating stack_destroy on an already-destroyed legacy DNS job that
+// has no Step.IntentID MUST NOT match and close an open create intent belonging
+// to a newer DNS job reusing the same record name/zone, and MUST NOT write an
+// erroneous history.Deleted entry for the newer intent.
+func TestR5_F1_OldDestroyedJobWithoutIntentIDPreservesNewDNSIntent(t *testing.T) {
+	const oldDNSID = "55555555-5555-4555-8555-5555555555f1"
+
+	runCase := func(t *testing.T, legacyWithoutIntentID bool) {
+		stackHome(t)
+		stateDir := t.TempDir()
+		var posts, deletes atomic.Int32
+		var visible atomic.Bool
+		var postMode atomic.Int32 // 0: create oldDNSID OK, 1: 408 timeout
+
+		f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones":
+				_, _ = w.Write([]byte(`{"zones":[{"id":"east","domain":"east.example."}]}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/privateZones":
+				_, _ = w.Write([]byte(`{"zones":[]}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole":
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"records":[{"id":"` + oldDNSID + `","name":"www","type":"A","value":"192.0.2.1"}]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"records":[]}`))
+				}
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole/"+oldDNSID:
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"id":"` + oldDNSID + `","name":"www","type":"A","value":"192.0.2.1"}`))
+				} else {
+					http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
+				}
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/privateRecordsSole/"+oldDNSID:
+				http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
+				return true
+			case req.Method == http.MethodPost && req.URL.Path == "/v1/publicRecordsSole":
+				posts.Add(1)
+				if postMode.Load() == 0 {
+					visible.Store(true)
+					_, _ = w.Write([]byte(`{"id":"op-dns-create-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+				} else {
+					http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+				}
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-create-r5f1":
+				_, _ = w.Write([]byte(`{"id":"op-dns-create-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+				return true
+			case req.Method == http.MethodDelete && req.URL.Path == "/v1/publicRecordsSole/"+oldDNSID:
+				deletes.Add(1)
+				visible.Store(false)
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-del-r5f1":
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-r5f1","done":true,"resourceId":"` + oldDNSID + `"}`))
+				return true
+			}
+			return false
+		}}
+
+		reg := func() *Registry {
+			r := apiFakeRegistry(t, f)
+			r.SetStateDir(stateDir)
+			return r
+		}
+
+		// 1. Create and destroy the first DNS job for zone=east, name=www.
+		plan1, err1 := stackCall(t, reg(), "stack_plan", map[string]any{
+			"manifest": map[string]any{
+				"name": "net-dns-old",
+				"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+			},
+		})
+		if err1 {
+			t.Fatalf("old stack_plan failed: %v", plan1)
+		}
+		oldJobID := stringArg(plan1, "job_id")
+		_, _ = stackCall(t, reg(), "stack_apply", map[string]any{"job_id": oldJobID, "confirmed": true})
+
+		dOld, dOldErr := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": oldJobID, "confirmed": true})
+		if dOldErr || dOld["status"] != "destroyed" || deletes.Load() != 1 {
+			t.Fatalf("old stack_destroy expected destroyed: err=%v deletes=%d res=%v", dOldErr, deletes.Load(), dOld)
+		}
+
+		oldJob, err := stack.LoadJob(oldJobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if legacyWithoutIntentID {
+			// Persist old destroyed job in pre-IntentID legacy format.
+			oldJob.Steps[0].IntentID = ""
+			if err := oldJob.Save(); err != nil {
+				t.Fatal(err)
+			}
+		} else if oldJob.Steps[0].IntentID == "" {
+			t.Fatalf("expected current destroyed job to persist Step.IntentID, got %+v", oldJob.Steps[0])
+		}
+
+		// 2. Start a second independent DNS job for the same record that receives
+		// HTTP 408 (unknown create outcome) and leaves its own open local intent.
+		postMode.Store(1)
+		plan2, err2 := stackCall(t, reg(), "stack_plan", map[string]any{
+			"manifest": map[string]any{
+				"name": "net-dns-new",
+				"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+			},
+		})
+		if err2 {
+			t.Fatalf("new stack_plan failed: %v", plan2)
+		}
+		newJobID := stringArg(plan2, "job_id")
+		_, _ = stackCall(t, reg(), "stack_apply", map[string]any{"job_id": newJobID, "confirmed": true})
+
+		newJob, err := stack.LoadJob(newJobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		newIntentID := newJob.Steps[0].IntentID
+		if newIntentID == "" {
+			t.Fatalf("expected new DNS job to bind its own IntentID, got step=%+v", newJob.Steps[0])
+		}
+
+		intentsDir := intent.Dir(stateDir)
+		pendingBefore := intent.Pending(intentsDir)
+		if len(pendingBefore) != 1 || pendingBefore[0].ID != newIntentID {
+			t.Fatalf("expected new intent %s to be sole pending before repeat destroy, got %+v", newIntentID, pendingBefore)
+		}
+
+		postsBeforeRepeat := posts.Load()
+		deletesBeforeRepeat := deletes.Load()
+
+		// 3. Repeat stack_destroy on the old destroyed job (both preview and confirmed=true).
+		for _, confirmed := range []bool{false, true} {
+			res, isErr := stackCall(t, reg(), "stack_destroy", map[string]any{
+				"job_id":    oldJobID,
+				"confirmed": confirmed,
+			})
+			if isErr || res["status"] != "already_destroyed" {
+				t.Fatalf("repeat old stack_destroy (confirmed=%v) expected already_destroyed: err=%v res=%v", confirmed, isErr, res)
+			}
+		}
+
+		// 6. Zero additional cloud writes during repeat stack_destroy.
+		if posts.Load() != postsBeforeRepeat || deletes.Load() != deletesBeforeRepeat {
+			t.Fatalf("repeat old stack_destroy sent cloud writes: posts %d->%d deletes %d->%d",
+				postsBeforeRepeat, posts.Load(), deletesBeforeRepeat, deletes.Load())
+		}
+
+		// 4. Original ID of the new job's open intent MUST be preserved.
+		pendingAfter := intent.Pending(intentsDir)
+		if len(pendingAfter) != 1 || pendingAfter[0].ID != newIntentID {
+			t.Fatalf("expected only new intent %s to remain pending, got %+v", newIntentID, pendingAfter)
+		}
+
+		// 5. No erroneous history.Deleted entry for the new intent (nor linking it to oldDNSID).
+		lines, _ := historyOf(t, stateDir)
+		for _, l := range lines {
+			if l.IntentID == newIntentID && (l.Outcome == history.Deleted || l.ResourceID == oldDNSID) {
+				t.Fatalf("unexpected history line closing new intent %s from old job: %+v", newIntentID, l)
+			}
+		}
+	}
+
+	t.Run("legacy_destroyed_job_without_intent_id", func(t *testing.T) {
+		runCase(t, true)
+	})
+	t.Run("current_destroyed_job_with_intent_id", func(t *testing.T) {
+		runCase(t, false)
+	})
+}
