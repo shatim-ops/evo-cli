@@ -145,13 +145,13 @@ func TestNetworkCreateOperationReceiptSurvivesRestart(t *testing.T) {
 	const nonUUIDOp = "op-123"
 	const sampleResourceID = "00000000-0000-4000-8000-0000000000b1"
 	for _, tc := range []struct {
-		tool, fallbackTool, fallbackKey, fallbackVal, idField, change string
-		value                                                         any
-		args                                                          map[string]any
+		tool, opTool, fallbackTool, fallbackKey, fallbackVal, idField, change string
+		value                                                                 any
+		args                                                                  map[string]any
 	}{
-		{"dns_record_create", "dns_records", "zone_id", receiptZone, "record_id", "ttl", 600,
+		{"dns_record_create", "dns_operation", "dns_records", "zone_id", receiptZone, "record_id", "ttl", 600,
 			map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1"}},
-		{"vpc_route_create", "vpc_routes", "vpc_id", faultVPC, "route_id", "next_hop_vip_id", "00000000-0000-4000-8000-000000000002",
+		{"vpc_route_create", "vpc_operation", "vpc_routes", "vpc_id", faultVPC, "route_id", "next_hop_vip_id", "00000000-0000-4000-8000-000000000002",
 			map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": "00000000-0000-4000-8000-000000000001"}},
 	} {
 		for _, bound := range []bool{false, true} {
@@ -177,8 +177,11 @@ func TestNetworkCreateOperationReceiptSurvivesRestart(t *testing.T) {
 					if failed || api.posts != 1 || api.polls != 0 {
 						t.Fatalf("first create: failed=%v posts=%d polls=%d answer=%s", failed, api.posts, api.polls, answer)
 					}
-					if m["operation_id"] != nil || strings.Contains(answer, nonUUIDOp) {
-						t.Fatalf("first create leaked non-UUID operation_id: %s", answer)
+					if m["operation_id"] != nonUUIDOp || m["next_tool"] != tc.opTool {
+						t.Fatalf("first create operation_id=%v next_tool=%v, want %q/%q: %s", m["operation_id"], m["next_tool"], nonUUIDOp, tc.opTool, answer)
+					}
+					if firstNext, _ := m["next_args"].(map[string]any); firstNext["operation_id"] != nonUUIDOp {
+						t.Fatalf("first create next_args=%v, want operation_id=%q: %s", firstNext, nonUUIDOp, answer)
 					}
 					if resID == "" {
 						if m[tc.idField] != nil {
@@ -210,7 +213,6 @@ func TestNetworkCreateOperationReceiptSurvivesRestart(t *testing.T) {
 							t.Fatalf("fallback read %s(%v) failed: %s", tc.fallbackTool, nextArgs, readText)
 						}
 					}
-					verifyFallback(reg, m, answer)
 					if madeFiles(t, reg) != 1 {
 						t.Fatalf("expected 1 made receipt, got %d", madeFiles(t, reg))
 					}

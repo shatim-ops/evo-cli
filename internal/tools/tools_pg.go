@@ -1048,12 +1048,15 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 			rawOpID, rawResID = op.ID, op.ResourceID
 		}
 		validOpID, hasOpID := validCloudID(rawOpID)
+		_, hasCloudOpID := nonPlaceholderCloudID(rawOpID)
 		resID, _ := validCloudID(rawResID)
 		resUUID, hasResUUID := validCloudUUID(rawResID)
 		hasAcceptedBackupID := strings.TrimSpace(rawOpID) != "" && hasResUUID && pgBackupID(resUUID, cid, validOpID) && !previous[strings.ToLower(resUUID)]
+		var readBackupFailed bool
 		readBackup := func(ctx context.Context) ([]map[string]any, error) {
 			items, err := list(ctx)
 			if err != nil {
+				readBackupFailed = true
 				return nil, err
 			}
 			var match []map[string]any
@@ -1063,17 +1066,32 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 					continue
 				}
 				if len(match) != 0 || !pgBackupID(id, cid, validOpID) {
+					readBackupFailed = true
 					return nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the backup list does not identify a unique new backup", "по списку нельзя однозначно определить новую копию"), "")
 				}
 				match = append(match, item)
 			}
 			return match, nil
 		}
-		if err != nil || (!hasOpID && !hasAcceptedBackupID) {
+		if err != nil || !hasCloudOpID {
 			if err == nil {
 				err = noID("operation")
 			}
 			return lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
+		}
+		if !hasOpID && !hasAcceptedBackupID {
+			lostText, lostErr := lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), noID("operation")))
+			if !lostErr || readBackupFailed {
+				return lostText, lostErr
+			}
+			out := map[string]any{
+				"status":       "backing_up",
+				"operation_id": rawOpID,
+				"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
+					fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid)),
+			}
+			nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
+			return toJSON(out), false
 		}
 		if opID, ok := validCloudUUID(validOpID); ok {
 			// The read of the operation knows only its id and reads no backup:
@@ -1112,8 +1130,10 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 				if len(items) == 0 {
 					return nil, err
 				}
-				if id, ok := validCloudID(stringArg(items[0], "id")); ok && pgBackupID(id, cid, validOpID) {
-					out["backup_id"] = id
+				if id := stringArg(items[0], "id"); pgBackupID(id, cid, validOpID) {
+					if _, ok := nonPlaceholderCloudID(id); ok {
+						out["backup_id"] = id
+					}
 				}
 				return items[0], nil
 			})

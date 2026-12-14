@@ -1174,7 +1174,7 @@ var toolsRU = map[string]toolRU{
 			"L4 TCP и TLS не завершает, поэтому HTTPS завершается на ВМ (веб-сервер вроде Caddy или nginx держит " +
 			"сертификат или выпускает свой). Зоны " +
 			"доменов должны быть заранее делегированы в Evolution DNS, иначе — ошибка ERROR_CODE_NOT_DELEGATED. " +
-			"Операция асинхронная: следуйте next_tool/next_args — опрашивайте cert_operation ('evo cert operation <operation-id>', до done=true) при наличии UUID операции, иначе cert_get или cert_list.",
+			"Операция асинхронная: следуйте next_tool/next_args — при наличии UUID операции опрашивайте 'evo cert operation <operation-id>' (до done=true), иначе проверяйте состояние через 'evo cert get' или 'evo cert list'.",
 		Args: map[string]string{
 			"description": "Описание (необязательно)",
 			"dns_names":   "Домены для CN и SAN, например example.com и www.example.com (обязательный)",
@@ -1197,7 +1197,7 @@ var toolsRU = map[string]toolRU{
 	"cert_renew": {
 		Short: "Перевыпустить сертификат Let's Encrypt (асинхронно)",
 		Long: "Запустить перевыпуск сертификата Let's Encrypt. Операция асинхронная: следуйте next_tool/next_args — " +
-			"опрашивайте cert_operation ('evo cert operation <operation-id>') при наличии UUID операции, иначе cert_get. " +
+			"при наличии UUID операции опрашивайте 'evo cert operation <operation-id>', иначе проверяйте состояние через 'evo cert get'. " +
 			"Каждый вызов отправляет запрос на перевыпуск: повтор отправит ещё один.",
 		Args: map[string]string{
 			"certificate_id": "id сертификата (обязательный)",

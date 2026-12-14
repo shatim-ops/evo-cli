@@ -199,7 +199,7 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 		id = firstNonEmptyStr(strings.TrimSpace(stringArg(m, c.arg)), strings.TrimSpace(stringArg(nextArgs, c.arg)), strings.TrimSpace(stringArg(m, c.lost)))
 	}
 	if opTool := receiptOperation(tool); opTool != "" && networkCreate(tool) {
-		if op, ok := validCloudUUID(stringArg(m, "operation_id")); next == opTool && ok && op == stringArg(nextArgs, "operation_id") {
+		if op, ok := nonPlaceholderCloudID(stringArg(m, "operation_id")); next == opTool && ok && op == strings.TrimSpace(stringArg(nextArgs, "operation_id")) {
 			return id, next, nextArgs, true
 		}
 		if next == c.list && strings.TrimSpace(stringArg(m, "status")) == "creating" && len(c.listArgs) > 0 {
@@ -399,6 +399,13 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 			mc.OperationMAC = mc.operationMAC(eng)
 			if r.projectBound {
 				r.ops.rememberOwner(groupOf(next), mc.OperationID, mc.operationOwner())
+			}
+		} else if networkCreate(rec.Tool) {
+			if c, ok := createdOf(rec.Tool); ok && c.list != "" {
+				if listArgs, ok := listArgsFromCall(c, args, rec.Target); ok {
+					mc.Next = c.list
+					mc.NextArgs = listArgs
+				}
 			}
 		} else if rec.Tool == "cert_issue_le" {
 			mc.Next = "cert_list"
