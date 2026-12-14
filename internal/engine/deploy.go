@@ -194,7 +194,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			want.ComposeHash == "" || project == nil || project.Hash != want.ComposeHash ||
 			(want.Cidr != "" && sgrules.Source(opts.Cidr) != want.Cidr) ||
 			want.Force != opts.Force ||
-			(want.Action == "create" && (want.VMName == "" || want.VMName != actualVMName || want.Flavor != opts.Flavor || want.Region != opts.Region || want.Image != e.Config.Image || want.ImageID != e.Config.ImageID || want.DiskSize != e.Config.DiskSize)) {
+			(want.Action == "create" && (want.VMName == "" || want.VMName != actualVMName || want.Flavor != opts.Flavor || want.Region != opts.Region || want.Image != e.Config.Image || want.ImageID != e.Config.ImageID || want.DiskSize != e.Config.DiskSize || want.SecurityGroup != e.Config.SecurityGroup)) {
 			return ErrDeployTargetChanged
 		}
 	}
@@ -1268,18 +1268,21 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, err
 	}
 
-	selectNetwork := e.resolveNetwork
-	if opts.Gate != nil {
-		// The gate's preview will inspect the chosen group before consent.
-		selectNetwork = e.selectNetwork
-	}
 	parentErr := ctx.Err()
-	network, err := selectNetwork(ctx, projectID, region)
+	network, err := e.selectNetwork(ctx, projectID, region)
 	if parentErr == nil && ctx.Err() != nil {
 		return state.DeploymentRecord{}, ctx.Err()
 	}
 	if err != nil {
 		return state.DeploymentRecord{}, err
+	}
+	if want := opts.ExpectedTarget; want != nil && want.Action == "create" {
+		if want.SubnetID != network.SubnetID || want.SecurityGroupID != network.SecurityGroupID {
+			return state.DeploymentRecord{}, ErrDeployTargetChanged
+		}
+	}
+	if opts.Gate == nil {
+		network.warnGroupRules(ctx, e)
 	}
 	region = network.ZoneID // a zone named by its name, as its UUID
 	flavorAPIName, err := e.flavorAPIName(ctx, flavorName)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -341,4 +342,355 @@ func (d *snapshotCheckingDeployer) Upload(ctx context.Context, files []deploy.Fi
 		d.onUpload(files)
 	}
 	return d.cliDeployConsentDeployer.Upload(ctx, files)
+}
+
+type cliCreateDeployCloud struct {
+	provision.CloudAPI
+	mu         sync.Mutex
+	subnetID   string
+	sgID       string
+	zoneID     string
+	imageID    string
+	fipCreates int
+	vmCreates  int
+	lastReq    provision.CreateVMRequest
+}
+
+func (*cliCreateDeployCloud) SetToken(string) {}
+func (*cliCreateDeployCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return []*provision.AvailabilityZone{{ID: "00000000-0000-4000-8000-000000000002", Name: "ru.AZ-1"}}, nil
+}
+func (*cliCreateDeployCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
+	return []*provision.DiskType{{ID: "00000000-0000-4000-8000-0000000000d5", Name: "SSD"}}, nil
+}
+func (*cliCreateDeployCloud) ListFlavors(context.Context) ([]*provision.Flavor, error) {
+	return []*provision.Flavor{{ID: "00000000-0000-4000-8000-0000000000f1", Name: "lowcost10-1-1", VCPUs: 1, RAMGB: 1, Share: "1:10", GPU: new(int), Type: &provision.FlavorType{}}}, nil
+}
+func (c *cliCreateDeployCloud) GetImage(context.Context, string) (*provision.ImageDetail, error) {
+	return &provision.ImageDetail{
+		ID: c.imageID, Name: "Ubuntu-24.04", Public: true, Type: provision.ImageTypePublic,
+		MetadataFields: []provision.ImageMetadataField{
+			{Name: "name", FieldType: "linux_login", DefaultValue: "user1", MandatoryGroup: "name"},
+			{Name: "public_key", FieldType: "public_key", MandatoryGroup: "authentication"},
+			{Name: "linux_password", FieldType: "linux_password", MandatoryGroup: "authentication", Sensitive: true},
+		},
+	}, nil
+}
+func (c *cliCreateDeployCloud) ListImages(context.Context, ...provision.ImageFilter) ([]*provision.Image, error) {
+	return []*provision.Image{{ID: c.imageID, Name: "Ubuntu-24.04"}}, nil
+}
+func (*cliCreateDeployCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
+	return nil, nil
+}
+func (c *cliCreateDeployCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return []*provision.Subnet{{ID: c.subnetID, Name: "default", AvailabilityZoneID: c.zoneID}}, nil
+}
+func (c *cliCreateDeployCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return []*provision.SecurityGroup{{ID: c.sgID, Name: "default", Default: true, AvailabilityZoneID: c.zoneID}}, nil
+}
+func (*cliCreateDeployCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
+	return nil, nil
+}
+func (*cliCreateDeployCloud) AddSecurityGroupRule(_ context.Context, _, _ string, rule provision.SGRule) (*provision.SGRule, error) {
+	rule.ID = "rule-1"
+	return &rule, nil
+}
+func (*cliCreateDeployCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return nil, nil
+}
+func (*cliCreateDeployCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+func (c *cliCreateDeployCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	c.fipCreates++
+	c.mu.Unlock()
+	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "available"}, nil
+}
+func (*cliCreateDeployCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "in_use"}, nil
+}
+func (c *cliCreateDeployCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.mu.Lock()
+	c.vmCreates++
+	c.lastReq = req
+	c.mu.Unlock()
+	return &provision.VM{ID: "00000000-0000-4000-8000-0000000000e1", Name: req.Name, Status: "creating"}, nil
+}
+func (*cliCreateDeployCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: "evo-app", Status: "active", PublicIP: "203.0.113.21"}, nil
+}
+func (*cliCreateDeployCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID: id, Name: "evo-app", State: "active",
+		Interfaces: []provision.VMInterface{{
+			ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+			FloatingIP: &provision.IfaceFloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "in_use"},
+		}},
+	}, nil
+}
+
+func (c *cliCreateDeployCloud) counts() (fips, vms int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fipCreates, c.vmCreates
+}
+
+// evo tools call deploy --arg preview_token=... --yes must verify the explicit
+// token against the effective target and refuse changed parameters, mutated
+// compose files, changed subnets, replayed tokens, and invalid tokens with
+// exit 3 and zero resource POSTs while allowing an unchanged valid token and
+// keeping standard evo deploy --yes intact.
+func TestToolsCallDeploy_ExplicitPreviewTokenWithYes(t *testing.T) {
+	const (
+		zoneID  = "00000000-0000-4000-8000-000000000002"
+		imageID = "00000000-0000-4000-8000-0000000000a1"
+		subnetA = "00000000-0000-4000-8000-0000000000b1"
+		subnetB = "00000000-0000-4000-8000-0000000000b2"
+		sgA     = "00000000-0000-4000-8000-0000000000c1"
+	)
+
+	setupCreate := func(t *testing.T) (string, *cliCreateDeployCloud) {
+		t.Helper()
+		w, _ := withJSONWorld(t)
+		composeFile := filepath.Join(w.dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80:80\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cloud := &cliCreateDeployCloud{
+			subnetID: subnetA,
+			sgID:     sgA,
+			zoneID:   zoneID,
+			imageID:  imageID,
+		}
+		dep := &cliDeployConsentDeployer{}
+		prev := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prev(o)
+			if err != nil {
+				return nil, err
+			}
+			cloud.CloudAPI = e.Cloud
+			e.Cloud = cloud
+			e.Deployer = dep
+			e.Stages = dep
+			e.SSHKeyLoader = func() ([]byte, string, error) { return []byte("k"), "ssh-ed25519 AAAA", nil }
+			e.SSHDial = func(context.Context, string) error { return nil }
+			e.Config.ComposeFile = composeFile
+			e.Config.Region = zoneID
+			e.Config.ImageID = imageID
+			e.Config.Flavor = "lowcost10-1-1"
+			e.Config.ProjectName = "app"
+			if v, ok := o["DiskSize"].(int); ok && v > 0 {
+				e.Config.DiskSize = v
+			} else if v, ok := o["DiskSize"].(float64); ok && v > 0 {
+				e.Config.DiskSize = int(v)
+			}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prev })
+		return w.dir, cloud
+	}
+
+	previewTokenOf := func(t *testing.T, stdout string) (envStatus string, details map[string]any, token string) {
+		t.Helper()
+		var env struct {
+			Status  string `json:"status"`
+			Preview struct {
+				Details map[string]any `json:"details"`
+			} `json:"preview"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+			t.Fatalf("invalid JSON preview envelope %q: %v", stdout, err)
+		}
+		tok, _ := env.Preview.Details["preview_token"].(string)
+		return env.Status, env.Preview.Details, tok
+	}
+
+	getPreviewToken := func(t *testing.T) string {
+		t.Helper()
+		code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy",
+			"--arg", "image_id="+imageID,
+			"--arg", "flavor=lowcost10-1-1",
+			"--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("preview exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		st, _, tok := previewTokenOf(t, stdout)
+		if st != "confirmation_required" || tok == "" {
+			t.Fatalf("preview = %s, want confirmation_required with preview_token", stdout)
+		}
+		return tok
+	}
+
+	t.Run("changed_disk_size_rejected", func(t *testing.T) {
+		_, cloud := setupCreate(t)
+		tok := getPreviewToken(t)
+
+		code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy",
+			"--arg", "image_id="+imageID,
+			"--arg", "flavor=lowcost10-1-1",
+			"--arg", "disk_size=20",
+			"--arg", "preview_token="+tok,
+			"--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("changed disk_size exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		st, details, newTok := previewTokenOf(t, stdout)
+		if st != "confirmation_required" || details["target_changed_since_consent"] != true || newTok == "" || newTok == tok {
+			t.Fatalf("changed disk_size output = %s, want confirmation_required target_changed_since_consent=true with fresh token", stdout)
+		}
+		if fips, vms := cloud.counts(); fips != 0 || vms != 0 {
+			t.Fatalf("changed disk_size created resources: fips=%d vms=%d", fips, vms)
+		}
+	})
+
+	t.Run("changed_cidr_rejected", func(t *testing.T) {
+		_, cloud := setupCreate(t)
+		tok := getPreviewToken(t)
+
+		code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy",
+			"--arg", "image_id="+imageID,
+			"--arg", "flavor=lowcost10-1-1",
+			"--arg", "cidr=10.0.0.0/8",
+			"--arg", "preview_token="+tok,
+			"--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("changed cidr exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		st, details, newTok := previewTokenOf(t, stdout)
+		if st != "confirmation_required" || details["target_changed_since_consent"] != true || newTok == "" || newTok == tok {
+			t.Fatalf("changed cidr output = %s, want confirmation_required target_changed_since_consent=true with fresh token", stdout)
+		}
+		if fips, vms := cloud.counts(); fips != 0 || vms != 0 {
+			t.Fatalf("changed cidr created resources: fips=%d vms=%d", fips, vms)
+		}
+	})
+
+	t.Run("changed_compose_file_rejected", func(t *testing.T) {
+		dir, cloud := setupCreate(t)
+		tok := getPreviewToken(t)
+
+		if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte("services:\n  web:\n    image: nginx:latest\n    ports:\n      - \"8080:80\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy",
+			"--arg", "image_id="+imageID,
+			"--arg", "flavor=lowcost10-1-1",
+			"--arg", "preview_token="+tok,
+			"--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("changed compose exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		st, details, newTok := previewTokenOf(t, stdout)
+		if st != "confirmation_required" || details["target_changed_since_consent"] != true || newTok == "" || newTok == tok {
+			t.Fatalf("changed compose output = %s, want confirmation_required target_changed_since_consent=true with fresh token", stdout)
+		}
+		if fips, vms := cloud.counts(); fips != 0 || vms != 0 {
+			t.Fatalf("changed compose created resources: fips=%d vms=%d", fips, vms)
+		}
+	})
+
+	t.Run("changed_subnet_rejected", func(t *testing.T) {
+		_, cloud := setupCreate(t)
+		tok := getPreviewToken(t)
+
+		cloud.mu.Lock()
+		cloud.subnetID = subnetB
+		cloud.mu.Unlock()
+
+		code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy",
+			"--arg", "image_id="+imageID,
+			"--arg", "flavor=lowcost10-1-1",
+			"--arg", "preview_token="+tok,
+			"--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("changed subnet exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		st, details, newTok := previewTokenOf(t, stdout)
+		if st != "confirmation_required" || details["target_changed_since_consent"] != true || newTok == "" || newTok == tok {
+			t.Fatalf("changed subnet output = %s, want confirmation_required target_changed_since_consent=true with fresh token", stdout)
+		}
+		if fips, vms := cloud.counts(); fips != 0 || vms != 0 {
+			t.Fatalf("changed subnet created resources: fips=%d vms=%d", fips, vms)
+		}
+	})
+
+	t.Run("invalid_token_rejected", func(t *testing.T) {
+		_, cloud := setupCreate(t)
+		_ = getPreviewToken(t)
+
+		for _, bad := range []string{"not-a-valid-token", "00000000000000000000000000000000"} {
+			code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy",
+				"--arg", "image_id="+imageID,
+				"--arg", "flavor=lowcost10-1-1",
+				"--arg", "preview_token="+bad,
+				"--yes", "--json")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("invalid token %q exit = %d, want %d\nstdout=%s\nstderr=%s", bad, code, clerrors.ExitConfirmationRequired, stdout, stderr)
+			}
+			st, details, newTok := previewTokenOf(t, stdout)
+			if st != "confirmation_required" || details["target_changed_since_consent"] != true || newTok == "" || newTok == bad {
+				t.Fatalf("invalid token %q output = %s, want confirmation_required target_changed_since_consent=true with fresh token", bad, stdout)
+			}
+		}
+		if fips, vms := cloud.counts(); fips != 0 || vms != 0 {
+			t.Fatalf("invalid token created resources: fips=%d vms=%d", fips, vms)
+		}
+	})
+
+	t.Run("valid_unchanged_token_succeeds_and_replay_is_rejected", func(t *testing.T) {
+		dir, cloud := setupCreate(t)
+		tok := getPreviewToken(t)
+
+		// First use with unchanged target succeeds.
+		code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy",
+			"--arg", "image_id="+imageID,
+			"--arg", "flavor=lowcost10-1-1",
+			"--arg", "preview_token="+tok,
+			"--yes", "--json")
+		if code != 0 {
+			t.Fatalf("valid token exit = %d, want 0\nstdout=%s\nstderr=%s", code, stdout, stderr)
+		}
+		var okOut map[string]any
+		if err := json.Unmarshal([]byte(stdout), &okOut); err != nil || okOut["status"] != "ok" {
+			t.Fatalf("valid token output = %s, want status=ok", stdout)
+		}
+		if fips, vms := cloud.counts(); fips != 1 || vms != 1 {
+			t.Fatalf("valid token creates = (fips=%d, vms=%d), want (1, 1)", fips, vms)
+		}
+
+		// Clear state so a replay would try to create again, and verify the spent token is rejected.
+		_ = os.Remove(state.DefaultPath(dir))
+		code, stdout, stderr = runCLI(t, "", "tools", "call", "deploy",
+			"--arg", "image_id="+imageID,
+			"--arg", "flavor=lowcost10-1-1",
+			"--arg", "preview_token="+tok,
+			"--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("replayed token exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+		}
+		st, details, newTok := previewTokenOf(t, stdout)
+		if st != "confirmation_required" || details["target_changed_since_consent"] != true || newTok == "" || newTok == tok {
+			t.Fatalf("replayed token output = %s, want confirmation_required target_changed_since_consent=true with fresh token", stdout)
+		}
+		if fips, vms := cloud.counts(); fips != 1 || vms != 1 {
+			t.Fatalf("replayed token caused extra creates: fips=%d vms=%d", fips, vms)
+		}
+	})
+
+	t.Run("standard_evo_deploy_yes_without_preview_token_still_works", func(t *testing.T) {
+		_, cloud := setupCreate(t)
+		code, stdout, stderr := runCLI(t, "", "deploy", "--yes", "--json")
+		if code != 0 {
+			t.Fatalf("evo deploy --yes exit = %d, want 0\nstdout=%s\nstderr=%s", code, stdout, stderr)
+		}
+		if fips, vms := cloud.counts(); fips != 1 || vms != 1 {
+			t.Fatalf("evo deploy --yes creates = (fips=%d, vms=%d), want (1, 1)", fips, vms)
+		}
+	})
 }

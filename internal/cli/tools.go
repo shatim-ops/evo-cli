@@ -797,6 +797,28 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 
+	explicitDeployToken := false
+	if t.Name == "deploy" {
+		if v, ok := args["preview_token"]; ok && v != nil {
+			explicitDeployToken = true
+		}
+	}
+	if explicitDeployToken && flagYes && !flagDryRun {
+		confirmed := make(map[string]any, len(args)+1)
+		maps.Copy(confirmed, args)
+		confirmed["confirmed"] = true
+		text, isErr := t.Handler(ctx, confirmed)
+		if isErr {
+			if flagJSON {
+				if resp := parseObject(text); resp["status"] == "confirmation_required" {
+					return "", confirmDeployReconfirm(ctx, t.Name, resp, opts)
+				}
+			}
+			return text, toolError(text, hints)
+		}
+		return text, nil
+	}
+
 	text, isErr := t.Handler(ctx, args)
 	if isErr && human {
 		// A command at a terminal asks for the zone the call lacks and
@@ -836,7 +858,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			delete(confirmed, "name")
 			confirmed["subnet_id"] = id
 		}
-		if t.Name == "deploy" {
+		if t.Name == "deploy" && !explicitDeployToken {
 			if tok, _ := resp["preview_token"].(string); tok != "" {
 				confirmed["preview_token"] = tok
 			}
@@ -893,9 +915,28 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		text, isErr = t.Handler(ctx, confirmed)
 	}
 	if isErr {
+		if flagJSON && t.Name == "deploy" {
+			if resp := parseObject(text); resp["status"] == "confirmation_required" {
+				return "", confirmDeployReconfirm(ctx, t.Name, resp, opts)
+			}
+		}
 		return text, toolError(text, hints)
 	}
 	return text, nil
+}
+
+func confirmDeployReconfirm(ctx context.Context, name string, resp map[string]any, opts confirm.Options) error {
+	ask := opts
+	ask.NoPrompt = true
+	ask.PersonOnly = true
+	if w, _ := resp["warning"].(string); w != "" {
+		ask.Hint = w
+	} else {
+		ask.Hint = i18n.T("Review the updated preview and re-run with the new preview_token and --yes.",
+			"Проверьте обновлённое превью и повторите вызов с новым preview_token и --yes.")
+	}
+	_, err := confirm.Ask(ctx, toolPreview(name, resp), ask)
+	return err
 }
 
 // toolCommandPath is the command CLISpec gives the tool ("evo vm create";

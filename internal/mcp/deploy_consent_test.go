@@ -10,11 +10,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/tools"
+	"github.com/shatim-ops/evo-cli/internal/vmstage"
 )
 
 func httpInitSession(t *testing.T, ts *httptest.Server) string {
@@ -316,4 +324,266 @@ func TestHTTPDeploy_SameSessionOverlappingPreviewsAndCidrChange(t *testing.T) {
 				len(b.connections), b.vmCreates, b.fipCreates)
 		}
 	})
+}
+
+type deployNetworkCloud struct {
+	provisionCloud
+	subnets []*provision.Subnet
+	sgs     []*provision.SecurityGroup
+	stages  map[string]string
+}
+
+func (*deployNetworkCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
+	return []*provision.DiskType{{ID: "00000000-0000-4000-8000-0000000000d5", Name: "SSD"}}, nil
+}
+
+func (*deployNetworkCloud) PriceCalculation(context.Context, string, provision.PriceCalculationRequest) (*provision.PriceCalculation, error) {
+	return nil, io.EOF
+}
+
+func (c *deployNetworkCloud) ListSubnets(context.Context, string) ([]*provision.Subnet, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*provision.Subnet, len(c.subnets))
+	for i, s := range c.subnets {
+		cp := *s
+		out[i] = &cp
+	}
+	return out, nil
+}
+
+func (c *deployNetworkCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*provision.SecurityGroup, len(c.sgs))
+	for i, g := range c.sgs {
+		cp := *g
+		out[i] = &cp
+	}
+	return out, nil
+}
+
+func (c *deployNetworkCloud) AddSecurityGroupRule(_ context.Context, _, _ string, rule provision.SGRule) (*provision.SGRule, error) {
+	rule.ID = "rule-1"
+	return &rule, nil
+}
+
+func (c *deployNetworkCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID: id, Name: "evo-app", State: "active",
+		Interfaces: []provision.VMInterface{{
+			ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+			FloatingIP: &provision.IfaceFloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "in_use"},
+		}},
+	}, nil
+}
+
+func (*deployNetworkCloud) Connect(context.Context, string, int, string, []byte, string) error {
+	return nil
+}
+func (*deployNetworkCloud) Close() error                                 { return nil }
+func (*deployNetworkCloud) Exec(context.Context, string) (string, error) { return "", nil }
+func (*deployNetworkCloud) ExecStream(context.Context, string, io.Writer, io.Writer) error {
+	return nil
+}
+func (*deployNetworkCloud) Upload(context.Context, []deploy.FileEntry) error { return nil }
+func (*deployNetworkCloud) HostKeyFingerprint() string                       { return "SHA256:net-test" }
+func (c *deployNetworkCloud) Start(_ context.Context, name, input, _ string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stages == nil {
+		c.stages = map[string]string{}
+	}
+	c.stages[name] = input
+	return true, nil
+}
+func (c *deployNetworkCloud) Read(_ context.Context, name string) (vmstage.Stage, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return vmstage.Stage{State: "done", Input: c.stages[name]}, nil
+}
+
+func TestMCPDeploy_NetworkChangesRequireFreshConsent(t *testing.T) {
+	const (
+		zoneID    = "00000000-0000-4000-8000-000000000002"
+		imageID   = "00000000-0000-4000-8000-0000000000a1"
+		subnetA   = "00000000-0000-4000-8000-0000000000b1"
+		subnetB   = "00000000-0000-4000-8000-0000000000b2"
+		sgA       = "00000000-0000-4000-8000-0000000000c1"
+		sgB       = "00000000-0000-4000-8000-0000000000c2"
+		sgAltName = "sg-alt"
+	)
+
+	cases := []struct {
+		name      string
+		mutate    func(t *testing.T, dir string, cloud *deployNetworkCloud)
+		wantSubID string
+		wantSGID  string
+	}{
+		{
+			name: "security_group_in_evo_yaml",
+			mutate: func(t *testing.T, dir string, _ *deployNetworkCloud) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, ".evo.yaml"), []byte("security_group: "+sgAltName+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantSubID: subnetA,
+			wantSGID:  sgB,
+		},
+		{
+			name: "default_subnet_uuid_changed",
+			mutate: func(_ *testing.T, _ string, cloud *deployNetworkCloud) {
+				cloud.mu.Lock()
+				cloud.subnets = []*provision.Subnet{{ID: subnetB, Name: "default", AvailabilityZoneID: zoneID}}
+				cloud.mu.Unlock()
+			},
+			wantSubID: subnetB,
+			wantSGID:  sgA,
+		},
+		{
+			name: "default_security_group_uuid_changed",
+			mutate: func(_ *testing.T, _ string, cloud *deployNetworkCloud) {
+				cloud.mu.Lock()
+				cloud.sgs = []*provision.SecurityGroup{{ID: sgB, Name: "default", Default: true, AvailabilityZoneID: zoneID}}
+				cloud.mu.Unlock()
+			},
+			wantSubID: subnetA,
+			wantSGID:  sgB,
+		},
+		{
+			name: "both_subnet_and_security_group_uuid_changed",
+			mutate: func(_ *testing.T, _ string, cloud *deployNetworkCloud) {
+				cloud.mu.Lock()
+				cloud.subnets = []*provision.Subnet{{ID: subnetB, Name: "default", AvailabilityZoneID: zoneID}}
+				cloud.sgs = []*provision.SecurityGroup{{ID: sgB, Name: "default", Default: true, AvailabilityZoneID: zoneID}}
+				cloud.mu.Unlock()
+			},
+			wantSubID: subnetB,
+			wantSGID:  sgB,
+		},
+	}
+
+	for _, bound := range []bool{false, true} {
+		mode := "unrestricted"
+		if bound {
+			mode = "allow_project"
+		}
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				t.Setenv("HOME", dir)
+				t.Setenv(config.EnvConfigDir, filepath.Join(dir, "cfg"))
+				composePath := filepath.Join(dir, "docker-compose.yml")
+				if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				cloud := &deployNetworkCloud{
+					subnets: []*provision.Subnet{{ID: subnetA, Name: "default", AvailabilityZoneID: zoneID}},
+					sgs: []*provision.SecurityGroup{
+						{ID: sgA, Name: "default", Default: true, AvailabilityZoneID: zoneID},
+						{ID: sgB, Name: sgAltName, AvailabilityZoneID: zoneID},
+					},
+				}
+				policy := projectscope.New([]string{stateEast})
+				srv := New(func(over map[string]any) (*engine.Engine, error) {
+					project, _ := over["ProjectID"].(string)
+					if project == "" {
+						project = stateEast
+					}
+					if bound && !policy.Allows(project) {
+						return nil, tools.ErrProjectNotAllowed
+					}
+					sg := ""
+					if raw, err := os.ReadFile(filepath.Join(dir, ".evo.yaml")); err == nil {
+						for _, line := range strings.Split(string(raw), "\n") {
+							if v, ok := strings.CutPrefix(strings.TrimSpace(line), "security_group:"); ok {
+								sg = strings.TrimSpace(v)
+							}
+						}
+					}
+					cfg := config.Config{
+						ProjectID:     project,
+						Region:        zoneID,
+						ImageID:       imageID,
+						Flavor:        "lowcost10-1-1",
+						ComposeFile:   composePath,
+						ProjectName:   "app",
+						SecurityGroup: sg,
+						KeyID:         "fixture-key",
+						Secret:        "fixture-secret",
+					}
+					return &engine.Engine{
+						Config:       cfg,
+						StateDir:     dir,
+						Cloud:        cloud,
+						Auth:         breakToken{},
+						Deployer:     cloud,
+						Stages:       cloud,
+						SSHKeyLoader: func() ([]byte, string, error) { return []byte("k"), "ssh-ed25519 AAAA", nil },
+						SSHDial:      func(context.Context, string) error { return nil },
+					}, nil
+				}, "test")
+				srv.SetStateDir(dir)
+				if bound {
+					srv.SetProjectPolicy(policy)
+				}
+
+				h := NewHTTPHandler(srv, HTTPOptions{BearerToken: testToken})
+				ts := httptest.NewServer(h)
+				defer ts.Close()
+				defer h.Close()
+
+				sid := httpInitSession(t, ts)
+				baseArgs := map[string]any{"project_id": stateEast}
+
+				// 1. Obtain initial preview and capture preview_token.
+				prev, prevErr := httpSessionToolCall(t, ts, sid, "deploy", baseArgs)
+				tok1, _ := prev["preview_token"].(string)
+				if !prevErr || prev["status"] != "confirmation_required" || tok1 == "" {
+					t.Fatalf("initial preview = %v (err=%t), want confirmation_required with preview_token", prev, prevErr)
+				}
+
+				// 2. Mutate effective deployment network configuration.
+				tc.mutate(t, dir, cloud)
+
+				// 3. Confirm with stale preview_token -> must require fresh consent with 0 resource POSTs.
+				stale, staleErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{
+					"project_id":    stateEast,
+					"confirmed":     true,
+					"preview_token": tok1,
+				})
+				tok2, _ := stale["preview_token"].(string)
+				if !staleErr || stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true || tok2 == "" || tok2 == tok1 {
+					t.Fatalf("stale confirm = %v (err=%t), want confirmation_required target_changed_since_consent=true with fresh preview_token", stale, staleErr)
+				}
+				cloud.mu.Lock()
+				fipBefore, vmBefore := cloud.fipCreates, cloud.vmCreates
+				cloud.mu.Unlock()
+				if fipBefore != 0 || vmBefore != 0 {
+					t.Fatalf("stale confirm created cloud resources: fipCreates=%d vmCreates=%d, want 0", fipBefore, vmBefore)
+				}
+
+				// 4. Confirming with the refreshed preview_token proceeds with the updated network UUIDs.
+				okAns, okErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{
+					"project_id":    stateEast,
+					"confirmed":     true,
+					"preview_token": tok2,
+				})
+				if okErr || okAns["status"] != "ok" {
+					t.Fatalf("fresh token confirm = %v (err=%t), want status=ok", okAns, okErr)
+				}
+				cloud.mu.Lock()
+				fipAfter, vmAfter, req := cloud.fipCreates, cloud.vmCreates, cloud.req
+				cloud.mu.Unlock()
+				if fipAfter != 1 || vmAfter != 1 {
+					t.Fatalf("fresh token confirm creates = (fip=%d, vm=%d), want (1, 1)", fipAfter, vmAfter)
+				}
+				if len(req.Interfaces) != 1 || req.Interfaces[0].SubnetID != tc.wantSubID || len(req.Interfaces[0].SecurityGroups) != 1 || req.Interfaces[0].SecurityGroups[0] != tc.wantSGID {
+					t.Fatalf("CreateVM interfaces = %+v, want subnet=%s sg=%s", req.Interfaces, tc.wantSubID, tc.wantSGID)
+				}
+			})
+		}
+	}
 }

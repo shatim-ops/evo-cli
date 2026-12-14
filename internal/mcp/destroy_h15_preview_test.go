@@ -696,3 +696,145 @@ func TestDestroy_ByNameMissingTarget_AlreadyDeletedWithZeroDeletes(t *testing.T)
 		})
 	}
 }
+
+func TestMCPDestroy_AllowProjectNameConfirmHint(t *testing.T) {
+	const (
+		vmA = "00000000-0000-4000-8000-0000000000e1"
+		vmB = "00000000-0000-4000-8000-0000000000e2"
+	)
+
+	newServer := func(t *testing.T, cloud *multiVMPreviewCloud) *Server {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+		t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+		t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+		s := provisionServerAt(t.TempDir(), cloud)
+		s.SetProjectBound()
+		return s
+	}
+
+	t.Run("existing_vm_in_allowed_project_suggests_vm_id_not_gone", func(t *testing.T) {
+		for _, transport := range []string{"stdio", "http"} {
+			t.Run(transport, func(t *testing.T) {
+				cloud := &multiVMPreviewCloud{
+					vms: []*provision.VM{{ID: vmA, Name: "evo-shop", Status: "active"}},
+				}
+				s := newServer(t, cloud)
+
+				// Preview by name succeeds and returns UUID.
+				prev, prevErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"name": "evo-shop"})
+				if !prevErr || prev["status"] != "confirmation_required" {
+					t.Fatalf("preview = %v (isErr=%v), want confirmation_required", prev, prevErr)
+				}
+
+				// Confirm by name returns USAGE with vm_id hint, not "gone from allowed project list".
+				ans, isErr := callToolOverTransport(t, s, transport, "destroy", map[string]any{"name": "evo-shop", "confirmed": true})
+				hint, _ := ans["hint"].(string)
+				if !isErr || ans["status"] != "error" || ans["reason"] != "USAGE" {
+					t.Fatalf("confirm by name = %v (isErr=%v), want status=error reason=USAGE", ans, isErr)
+				}
+				if !strings.Contains(hint, "vm_id") || !strings.Contains(hint, vmA) {
+					t.Fatalf("hint = %q, want vm_id guidance mentioning %s", hint, vmA)
+				}
+				if strings.Contains(hint, "allowed project list") {
+					t.Fatalf("hint = %q, must not claim existing VM is gone from allowed project list", hint)
+				}
+				if len(cloud.deletedIDs) != 0 {
+					t.Fatalf("deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+				}
+			})
+		}
+	})
+
+	t.Run("direct_confirm_by_name_without_preview_suggests_vm_id", func(t *testing.T) {
+		cloud := &multiVMPreviewCloud{
+			vms: []*provision.VM{{ID: vmA, Name: "evo-shop", Status: "active"}},
+		}
+		s := newServer(t, cloud)
+		ans, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"name": "evo-shop", "confirmed": true})
+		hint, _ := ans["hint"].(string)
+		if !isErr || ans["status"] != "error" || ans["reason"] != "USAGE" {
+			t.Fatalf("direct confirm by name = %v (isErr=%v), want status=error reason=USAGE", ans, isErr)
+		}
+		if !strings.Contains(hint, "vm_id") || !strings.Contains(hint, vmA) || strings.Contains(hint, "allowed project list") {
+			t.Fatalf("hint = %q, want vm_id guidance for %s without gone-from-list claim", hint, vmA)
+		}
+		if len(cloud.deletedIDs) != 0 {
+			t.Fatalf("deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+		}
+	})
+
+	t.Run("swapped_name_when_previewed_vm_gone_reports_gone_from_allowed_project_list", func(t *testing.T) {
+		cloud := &multiVMPreviewCloud{
+			vms: []*provision.VM{{ID: vmA, Name: "evo-shop", Status: "active"}},
+		}
+		s := newServer(t, cloud)
+		if prev, err := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"name": "evo-shop"}); !err || prev["status"] != "confirmation_required" {
+			t.Fatalf("preview = %v (isErr=%v), want confirmation_required", prev, err)
+		}
+		// Replace vmA with vmB under the same name (vmA is gone from the allowed project).
+		cloud.mu.Lock()
+		cloud.vms = []*provision.VM{{ID: vmB, Name: "evo-shop", Status: "active"}}
+		cloud.mu.Unlock()
+
+		ans, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"name": "evo-shop", "confirmed": true})
+		hint, _ := ans["hint"].(string)
+		if !isErr || ans["status"] != "error" || ans["reason"] != "USAGE" {
+			t.Fatalf("swapped gone confirm = %v (isErr=%v), want status=error reason=USAGE", ans, isErr)
+		}
+		if !strings.Contains(hint, "gone from this server's allowed project list") {
+			t.Fatalf("hint = %q, want gone-from-allowed-project-list message", hint)
+		}
+		if len(cloud.deletedIDs) != 0 {
+			t.Fatalf("deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+		}
+	})
+
+	t.Run("swapped_name_when_previewed_vm_still_listed_suggests_vm_id", func(t *testing.T) {
+		cloud := &multiVMPreviewCloud{
+			vms: []*provision.VM{{ID: vmA, Name: "evo-shop", Status: "active"}},
+		}
+		s := newServer(t, cloud)
+		if prev, err := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"name": "evo-shop"}); !err || prev["status"] != "confirmation_required" {
+			t.Fatalf("preview = %v (isErr=%v), want confirmation_required", prev, err)
+		}
+		// Rename vmA and give "evo-shop" to vmB; vmA is still in the allowed project list.
+		cloud.mu.Lock()
+		cloud.vms = []*provision.VM{
+			{ID: vmA, Name: "evo-shop-old", Status: "active"},
+			{ID: vmB, Name: "evo-shop", Status: "active"},
+		}
+		cloud.mu.Unlock()
+
+		ans, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"name": "evo-shop", "confirmed": true})
+		hint, _ := ans["hint"].(string)
+		if !isErr || ans["status"] != "error" || ans["reason"] != "USAGE" {
+			t.Fatalf("swapped listed confirm = %v (isErr=%v), want status=error reason=USAGE", ans, isErr)
+		}
+		if !strings.Contains(hint, "vm_id") || !strings.Contains(hint, vmA) || strings.Contains(hint, "allowed project list") {
+			t.Fatalf("hint = %q, want vm_id guidance for %s without gone-from-list claim", hint, vmA)
+		}
+		if len(cloud.deletedIDs) != 0 {
+			t.Fatalf("deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+		}
+	})
+
+	t.Run("missing_vm_in_allowed_project_keeps_not_found_hint", func(t *testing.T) {
+		cloud := &multiVMPreviewCloud{vms: nil}
+		s := newServer(t, cloud)
+		ans, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"name": "evo-missing", "confirmed": true})
+		hint, _ := ans["hint"].(string)
+		if !isErr || ans["status"] != "error" || ans["reason"] != "NOT_FOUND" {
+			t.Fatalf("missing vm confirm = %v (isErr=%v), want status=error reason=NOT_FOUND", ans, isErr)
+		}
+		if hint == "" || !strings.Contains(hint, "list of the project's resources") {
+			t.Fatalf("missing vm hint = %q, want missing-resource guidance", hint)
+		}
+		if len(cloud.deletedIDs) != 0 {
+			t.Fatalf("deletedIDs = %v, want 0 deletes", cloud.deletedIDs)
+		}
+	})
+}

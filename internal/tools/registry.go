@@ -188,6 +188,12 @@ type persistedDeployPin struct {
 	At         time.Time           `json:"at"`
 }
 
+type persistedCLIDeployToken struct {
+	DiskKey string              `json:"disk_key"`
+	Target  engine.DeployTarget `json:"target"`
+	Expires time.Time           `json:"expires"`
+}
+
 type deployPinDiskStatus int
 
 const (
@@ -333,7 +339,21 @@ func (r *Registry) issueDeployPreview(key deployPinKey, target engine.DeployTarg
 	inst := r.ensureInstanceIDLocked()
 	r.deployPinMu.Unlock()
 
-	if !isCLIDeployScope(key.scope) {
+	if isCLIDeployScope(key.scope) {
+		if err := saveCLIDeployToken(key.stateDir, token, persistedCLIDeployToken{
+			DiskKey: key.diskKey(),
+			Target:  target,
+			Expires: now.Add(deployPreviewTokenTTL),
+		}); err != nil {
+			r.deployPinMu.Lock()
+			delete(r.deployTokens, token)
+			if cur, ok := r.deployPins[key]; ok && cur.token == token {
+				delete(r.deployPins, key)
+			}
+			r.deployPinMu.Unlock()
+			return "", err
+		}
+	} else {
 		if err := savePersistedDeployPin(key.stateDir, key.diskKey(), persistedDeployPin{
 			InstanceID: inst,
 			Target:     target,
@@ -365,28 +385,54 @@ func (r *Registry) redeemDeployPreview(key deployPinKey, token string, hasCompos
 		if ok {
 			delete(r.deployTokens, token)
 		}
-		if !ok || tokEntry.key != key {
-			if r.deployPins == nil {
-				r.deployPins = make(map[deployPinKey]deployPinEntry)
+		if ok {
+			if tokEntry.key != key {
+				if r.deployPins == nil {
+					r.deployPins = make(map[deployPinKey]deployPinEntry)
+				}
+				prev := r.deployPins[key]
+				prev.requireToken = true
+				r.deployPins[key] = prev
+				r.deployPinMu.Unlock()
+				if isCLIDeployScope(key.scope) {
+					_ = deleteCLIDeployToken(key.stateDir, token)
+				}
+				return nil, true, nil
 			}
-			prev := r.deployPins[key]
-			prev.requireToken = true
-			r.deployPins[key] = prev
+			if cur, hasPin := r.deployPins[key]; hasPin && cur.token == token {
+				delete(r.deployPins, key)
+			}
+			keepDisk := r.hasOtherTokensForDiskKeyLocked(key.diskKey())
 			r.deployPinMu.Unlock()
-			return nil, true, nil
+			if isCLIDeployScope(key.scope) {
+				if err := deleteCLIDeployToken(key.stateDir, token); err != nil {
+					return nil, false, err
+				}
+			} else if !keepDisk {
+				if err := deletePersistedDeployPin(key.stateDir, key.diskKey()); err != nil {
+					return nil, false, err
+				}
+			}
+			cp := tokEntry.target
+			return &cp, false, nil
 		}
-		if cur, hasPin := r.deployPins[key]; hasPin && cur.token == token {
-			delete(r.deployPins, key)
+		if r.deployPins == nil {
+			r.deployPins = make(map[deployPinKey]deployPinEntry)
 		}
-		keepDisk := r.hasOtherTokensForDiskKeyLocked(key.diskKey())
+		prev := r.deployPins[key]
+		prev.requireToken = true
+		r.deployPins[key] = prev
 		r.deployPinMu.Unlock()
-		if !isCLIDeployScope(key.scope) && !keepDisk {
-			if err := deletePersistedDeployPin(key.stateDir, key.diskKey()); err != nil {
+		if isCLIDeployScope(key.scope) {
+			diskTarget, found, err := consumeCLIDeployToken(key.stateDir, token, key.diskKey(), now)
+			if err != nil {
 				return nil, false, err
 			}
+			if found {
+				return diskTarget, false, nil
+			}
 		}
-		cp := tokEntry.target
-		return &cp, false, nil
+		return nil, true, nil
 	}
 
 	// Any transport-scoped call (MCP stdio, HTTP session, stateless HTTP, or
@@ -586,6 +632,140 @@ func deletePersistedDeployPin(stateDir, diskKey string) error {
 		return removeFile()
 	}
 	return writePersistedDeployPinsLocked(path, m)
+}
+
+func isHexDeployToken(token string) bool {
+	if len(token) != 32 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func cliDeployTokenFile(token string) string {
+	return "cli-" + token + ".json"
+}
+
+func saveCLIDeployToken(stateDir, token string, entry persistedCLIDeployToken) error {
+	dir, _, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt {
+		return errors.New(i18n.T("deploy preview cache location is invalid", "некорректное расположение кэша превью deploy"))
+	}
+	if dir == "" || !isHexDeployToken(token) {
+		return nil
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	if err := config.WriteFileAtomic(filepath.Join(dir, cliDeployTokenFile(token)), data, 0o600); err != nil {
+		return err
+	}
+	pruneExpiredCLIDeployTokensLocked(dir, time.Now().UTC())
+	return nil
+}
+
+func pruneExpiredCLIDeployTokensLocked(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	cutoff := now.Add(-deployPreviewTokenTTL)
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasPrefix(name, "cli-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = root.Remove(name)
+		}
+	}
+}
+
+func deleteCLIDeployToken(stateDir, token string) error {
+	dir, _, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt {
+		return errors.New(i18n.T("deploy preview cache location is invalid", "некорректное расположение кэша превью deploy"))
+	}
+	if dir == "" || !isHexDeployToken(token) {
+		return nil
+	}
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(cliDeployTokenFile(token)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func consumeCLIDeployToken(stateDir, token, wantDiskKey string, now time.Time) (*engine.DeployTarget, bool, error) {
+	if !isHexDeployToken(token) {
+		return nil, false, nil
+	}
+	dir, _, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt || dir == "" {
+		return nil, false, nil
+	}
+	deployPinDiskMu.Lock()
+	defer deployPinDiskMu.Unlock()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer root.Close()
+	src := cliDeployTokenFile(token)
+	claim := fmt.Sprintf("cli-%s.%d-%d.claim", token, os.Getpid(), registryInstanceSeq.Add(1))
+	if err := root.Rename(src, claim); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer root.Remove(claim)
+	info, err := root.Lstat(claim)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, false, nil
+	}
+	data, err := root.ReadFile(claim)
+	if err != nil {
+		return nil, false, nil
+	}
+	var entry persistedCLIDeployToken
+	if json.Unmarshal(data, &entry) != nil {
+		return nil, false, nil
+	}
+	if !entry.Expires.After(now) || entry.DiskKey != wantDiskKey {
+		return nil, false, nil
+	}
+	cp := entry.Target
+	return &cp, true, nil
 }
 
 type destroyPinKey struct {

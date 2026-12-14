@@ -2249,18 +2249,28 @@ func (s *Registry) deployAnswerWithOptions(ctx context.Context, args map[string]
 		}
 	}
 	if c := callerOf(ctx); liveCaller(ctx) == nil && (c == nil || !c.DryRun) {
+		var subnetID, sgID string
+		if p != nil {
+			subnetID = p.SubnetID
+			if p.SecurityGroup != nil {
+				sgID = p.SecurityGroup.ID
+			}
+		}
 		token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), engine.DeployTarget{
-			ProjectID:   projectscope.Canonical(createProject),
-			Action:      "create",
-			VMName:      plannedVMName,
-			ComposeHash: previewComposeHash,
-			Cidr:        sgrules.Source(stringArg(args, "cidr")),
-			Flavor:      eng.Config.Flavor,
-			Region:      eng.Config.Region,
-			Image:       eng.Config.Image,
-			ImageID:     eng.Config.ImageID,
-			DiskSize:    eng.Config.DiskSize,
-			Force:       force,
+			ProjectID:       projectscope.Canonical(createProject),
+			Action:          "create",
+			VMName:          plannedVMName,
+			ComposeHash:     previewComposeHash,
+			Cidr:            sgrules.Source(stringArg(args, "cidr")),
+			Flavor:          eng.Config.Flavor,
+			Region:          eng.Config.Region,
+			Image:           eng.Config.Image,
+			ImageID:         eng.Config.ImageID,
+			DiskSize:        eng.Config.DiskSize,
+			SecurityGroup:   eng.Config.SecurityGroup,
+			SubnetID:        subnetID,
+			SecurityGroupID: sgID,
+			Force:           force,
 		}, requireToken)
 		if perr != nil {
 			return "", clierrors.Wrap(clierrors.CodeConfigInvalid,
@@ -4066,16 +4076,25 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if vmID == "" && name != "" {
 			pinnedID, pinned := s.pinnedDestroyPreview(projectID, name)
 			if pinned && pinnedID != target.ID {
+				pinnedGone := s.projectBound
+				if pinnedGone {
+					for _, v := range vms {
+						if v.ID == pinnedID {
+							pinnedGone = false
+							break
+						}
+					}
+				}
 				return errResult(clierrors.New(clierrors.CodeUsage,
 					i18n.Tf("VM name %s now resolves to a different ID (%s) than shown in the preview (%s); nothing was deleted",
 						"имя ВМ %s теперь указывает на другой ID (%s), чем в превью (%s); ничего не удалено", quoteCloud(name), quoteCloud(target.ID), quoteCloud(pinnedID)),
-					destroyRetry(ctx, pinnedID, args, s.projectBound))), true
+					destroyRetry(ctx, pinnedID, args, pinnedGone))), true
 			}
 			if pinned || requireDestroyUUID(ctx) {
 				return errResult(clierrors.New(clierrors.CodeUsage,
 					i18n.T("confirm the VM shown in the preview by vm_id (target.id), not by name; nothing was deleted",
 						"подтвердите ВМ из превью по vm_id (target.id), а не по name; ничего не удалено"),
-					destroyRetry(ctx, firstNonEmptyStr(pinnedID, target.ID), args, s.projectBound))), true
+					destroyRetry(ctx, firstNonEmptyStr(pinnedID, target.ID), args, false))), true
 			}
 		}
 		// The wait for the VM to be gone (WaitVMGone) says the VM's state
