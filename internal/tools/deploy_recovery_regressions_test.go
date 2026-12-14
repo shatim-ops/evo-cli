@@ -1756,11 +1756,11 @@ func TestDestroy_PublicHandler_ExplicitReleaseIPConflictBothPolaritiesAndOmitted
 	})
 }
 
-// D132: direct MCP destroy with confirmed=true by name without vm_id must be
+// D138: direct MCP destroy with confirmed=true by name without vm_id must be
 // refused with USAGE for an existing VM (0 DELETEs), return already_deleted
 // for a missing VM without --allow-project, and NOT_FOUND with --allow-project.
-func TestD132_MCPDestroyConfirmedByNameWithoutVMIDRefused(t *testing.T) {
-	const vmID = "00000000-0000-4000-8000-00000000d132"
+func TestD138_MCPDestroyConfirmedByNameWithoutVMIDRefused(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-00000000d138"
 	newWorld := func(t *testing.T, hasVM bool, projectBound bool) (*Registry, *lateErrorCreatingCloud) {
 		t.Helper()
 		dir := t.TempDir()
@@ -1768,7 +1768,7 @@ func TestD132_MCPDestroyConfirmedByNameWithoutVMIDRefused(t *testing.T) {
 		cfg.Region = faultZone
 		cloud := &lateErrorCreatingCloud{}
 		if hasVM {
-			cloud.vm = &provision.VM{ID: vmID, Name: "web-d132", Status: "active"}
+			cloud.vm = &provision.VM{ID: vmID, Name: "web-d138", Status: "active"}
 		}
 		r := New(func(map[string]any) (*engine.Engine, error) {
 			return &engine.Engine{
@@ -1789,33 +1789,33 @@ func TestD132_MCPDestroyConfirmedByNameWithoutVMIDRefused(t *testing.T) {
 	t.Run("existing_vm_by_name_refused_with_USAGE_zero_deletes", func(t *testing.T) {
 		r, cloud := newWorld(t, true, false)
 		ctx := WithRequireDestroyUUID(context.Background())
-		text, isErr := r.handlers["destroy"](ctx, map[string]any{"name": "web-d132", "confirmed": true})
+		text, isErr := r.handlers["destroy"](ctx, map[string]any{"name": "web-d138", "confirmed": true})
 		if !isErr || decode(t, text)["reason"] != "USAGE" {
-			t.Fatalf("D132 existing VM by name = %s (err=%t), want USAGE", text, isErr)
+			t.Fatalf("D138 existing VM by name = %s (err=%t), want USAGE", text, isErr)
 		}
 		if len(cloud.deletedVMs) != 0 || len(cloud.deletedFIPs) != 0 {
-			t.Fatalf("D132 sent DELETEs: vms=%v fips=%v", cloud.deletedVMs, cloud.deletedFIPs)
+			t.Fatalf("D138 sent DELETEs: vms=%v fips=%v", cloud.deletedVMs, cloud.deletedFIPs)
 		}
 	})
 
 	t.Run("missing_vm_by_name_already_deleted_or_NOT_FOUND_when_bound", func(t *testing.T) {
 		rOpen, cloudOpen := newWorld(t, false, false)
 		ctx := WithRequireDestroyUUID(context.Background())
-		openText, openErr := rOpen.handlers["destroy"](ctx, map[string]any{"name": "web-d132", "confirmed": true})
+		openText, openErr := rOpen.handlers["destroy"](ctx, map[string]any{"name": "web-d138", "confirmed": true})
 		if openErr || decode(t, openText)["status"] != "already_deleted" {
-			t.Fatalf("D132 missing VM (unbounded) = %s (err=%t), want already_deleted", openText, openErr)
+			t.Fatalf("D138 missing VM (unbounded) = %s (err=%t), want already_deleted", openText, openErr)
 		}
 		if len(cloudOpen.deletedVMs) != 0 {
-			t.Fatalf("D132 unbounded missing VM sent DELETE: %v", cloudOpen.deletedVMs)
+			t.Fatalf("D138 unbounded missing VM sent DELETE: %v", cloudOpen.deletedVMs)
 		}
 
 		rBound, cloudBound := newWorld(t, false, true)
-		boundText, boundErr := rBound.handlers["destroy"](ctx, map[string]any{"name": "web-d132", "confirmed": true})
+		boundText, boundErr := rBound.handlers["destroy"](ctx, map[string]any{"name": "web-d138", "confirmed": true})
 		if !boundErr || decode(t, boundText)["reason"] != "NOT_FOUND" {
-			t.Fatalf("D132 missing VM (bound) = %s (err=%t), want NOT_FOUND", boundText, boundErr)
+			t.Fatalf("D138 missing VM (bound) = %s (err=%t), want NOT_FOUND", boundText, boundErr)
 		}
 		if len(cloudBound.deletedVMs) != 0 {
-			t.Fatalf("D132 bound missing VM sent DELETE: %v", cloudBound.deletedVMs)
+			t.Fatalf("D138 bound missing VM sent DELETE: %v", cloudBound.deletedVMs)
 		}
 	})
 }
