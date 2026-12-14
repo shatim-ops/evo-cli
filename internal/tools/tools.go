@@ -66,14 +66,15 @@ func (s *Registry) registerTools() {
 			}),
 		},
 		{
-			Name:        "provision",
-			Description: "Bare VM. Use 'deploy' for Compose. Public IP. Owner access_file, state_dir (key, state).",
+			Name: "provision",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP; " +
+				"access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
-				"region":     strProp("Zone"),
+				"region":     strProp("AZ"),
 				"project_id": strProp("ID"),
-				"image":      strProp("Image"),
+				"image":      strProp("OS"),
 				"image_id":   strProp("UUID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
 					"description": "Meta"},

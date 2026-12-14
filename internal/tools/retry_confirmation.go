@@ -177,5 +177,5 @@ func (r *Registry) retryDecision(project, fingerprint, tool, name, target string
 
 func declareRetryConfirmation(t Tool) {
 	props := t.InputSchema["properties"].(map[string]any)
-	props["retry_confirmation"] = map[string]any{"type": "string", "minLength": 1, "description": "One-use retry token; needs explicit person approval."}
+	props["retry_confirmation"] = map[string]any{"type": "string", "minLength": 1, "description": "One-use; explicit person approval."}
 }
