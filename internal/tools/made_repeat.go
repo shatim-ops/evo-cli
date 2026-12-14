@@ -1281,6 +1281,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if reads {
 		readArgs := maps.Clone(step)
 		isOp := strings.HasSuffix(nextTool, "_operation")
+		isBackupList := name == "pg_backup_create" && nextTool == "pg_backups"
 		expectedOpID := strings.TrimSpace(stringArg(step, "operation_id"))
 		if isOp {
 			// Poll the operation once on repeat rather than blocking for wait_seconds.
@@ -1295,7 +1296,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 				"The operation response did not match the expected operation ID; its outcome is unknown — read it again before creating anew.",
 				"Ответ операции не совпал с ожидаемым ID операции; исход неизвестен — прочитайте её снова перед повторным созданием.",
 			)
-		} else if madeEnded(read, readErr, clock.Since(mc.StartedAt), isOp, listSaid != "") {
+		} else if !(isBackupList && readErr) && madeEnded(read, readErr, clock.Since(mc.StartedAt), isOp, listSaid != "") {
 			// The read says the resource is not there, or its operation
 			// failed: nothing goes on, the file goes, and the call is planned
 			// as any other — a new create («Риск», conclusion 268, 1).
@@ -1306,6 +1307,11 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		} else {
 			var m map[string]any
 			switch {
+			case isBackupList && readErr && madeNotFound(read):
+				// A NOT_FOUND from reading the cluster backup collection does not
+				// prove the earlier backup is gone: keep the receipt and answer
+				// waiting with an uncertain-state note instead of NOT_FOUND.
+				out["note"] = pgBackupListRepeatNote(true, true, listed)
 			case readErr && madeNotFound(read):
 				// An operation the platform does not show yet (madeEnded):
 				// its NOT_FOUND would read as the resource gone — the answer
@@ -1325,8 +1331,18 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 					said += " " + was
 				}
 				out["message"] = said
+				if isBackupList {
+					if note := pgBackupListRepeatNote(readErr, false, listed); note != "" {
+						out["note"] = note
+					}
+				}
 				isErr = readErr
 			default:
+				if isBackupList {
+					if note := pgBackupListRepeatNote(readErr, false, listed); note != "" {
+						out["note"] = note
+					}
+				}
 				isErr = readErr
 			}
 		}
@@ -1337,6 +1353,38 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	out["repeat_of"] = map[string]any{"tool": name, refField: ref, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
 	nextStep(out, nextTool, step)
 	return toJSON(out), isErr, true
+}
+
+func pgBackupListRepeatNote(readErr, notFound, listedMismatch bool) string {
+	switch {
+	case readErr && notFound && listedMismatch:
+		return i18n.T(
+			"A backup with the same name had a different ID, and reading the backup list returned not found; whether the earlier backup exists is uncertain — check pg_backups again before creating anew.",
+			"В списке найдена резервная копия с тем же именем, но другим ID, а чтение списка резервных копий вернуло «не найдено»; исход предыдущей копии не определён — проверьте pg_backups снова перед повторным созданием.",
+		)
+	case readErr && notFound:
+		return i18n.T(
+			"Reading the backup list returned not found; the outcome of the earlier backup is uncertain — check pg_backups again before creating anew.",
+			"Чтение списка резервных копий вернуло «не найдено»; исход предыдущей копии не определён — проверьте pg_backups снова перед повторным созданием.",
+		)
+	case readErr && listedMismatch:
+		return i18n.T(
+			"A backup with the same name had a different ID, and reading the backup list failed; whether the earlier backup exists is uncertain — check pg_backups again before creating anew.",
+			"В списке найдена резервная копия с тем же именем, но другим ID, а чтение списка резервных копий завершилось ошибкой; исход предыдущей копии не определён — проверьте pg_backups снова перед повторным созданием.",
+		)
+	case readErr:
+		return i18n.T(
+			"Reading the backup list failed; the outcome of the earlier backup is uncertain — check pg_backups again before creating anew.",
+			"Не удалось прочитать список резервных копий; исход предыдущей копии не определён — проверьте pg_backups снова перед повторным созданием.",
+		)
+	case listedMismatch:
+		return i18n.T(
+			"A backup with the same name is listed under a different ID; whether it belongs to the earlier create is uncertain — check pg_backups again before creating anew.",
+			"В списке есть резервная копия с тем же именем, но другим ID; её принадлежность предыдущему созданию не определена — проверьте pg_backups снова перед повторным созданием.",
+		)
+	default:
+		return ""
+	}
 }
 
 type reservedIntentAction uint8
