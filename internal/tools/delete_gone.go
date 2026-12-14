@@ -223,8 +223,8 @@ func (r *Registry) deleteUncertainAnswer(ctx context.Context, tool string, args 
 			return text
 		}
 		m["hint"] = i18n.Tf(
-			"The delete request was sent and got HTTP %d; it may have already removed the resource. Check its state with %s before retrying.",
-			"Запрос удаления был отправлен и получил HTTP %d; ресурс уже мог быть удалён. Проверьте его состояние через %s перед повтором.",
+			"The delete request was sent and got HTTP %d (outcome is unknown); it may have already removed the resource. Check its state with %s before retrying.",
+			"Запрос удаления был отправлен и получил HTTP %d (исход операции неизвестен); ресурс уже мог быть удалён. Проверьте его состояние через %s перед повтором.",
 			st, read,
 		)
 	case st != 0:
