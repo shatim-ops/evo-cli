@@ -193,14 +193,6 @@ func validateCertRenewArgs(args map[string]any) error {
 	return err
 }
 
-func certRenewIDs(args map[string]any) []string {
-	id, err := certRenewID(args)
-	if err != nil {
-		return nil
-	}
-	return []string{id}
-}
-
 func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Plan, error) {
 	id, err := certRenewID(args)
 	if err != nil {

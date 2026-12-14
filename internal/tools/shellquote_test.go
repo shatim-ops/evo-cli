@@ -145,7 +145,7 @@ func TestK8sCreate_RU_NoteSingleQuotesShellMetacharacters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &k8sCustomIDAPI{resourceID: tc.id}
 			r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
-			m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "confirmed": true})
+			m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "confirmed": true})
 			if isErr {
 				t.Fatalf("k8s_create failed: %s", text)
 			}

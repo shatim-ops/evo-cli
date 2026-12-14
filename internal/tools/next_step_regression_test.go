@@ -1663,12 +1663,12 @@ func TestK8sAddNodepool_RepeatHintQuotesNewlineInClusterID(t *testing.T) {
 	rec := madeCall{
 		Tool:      "k8s_add_nodepool",
 		Name:      resource,
-		Target:    "cluster_id=" + multilineCluster,
+		Target:    target,
 		ProjectID: project,
 		Key:       eng.Maker(),
 		ID:        npID,
 		Next:      "k8s_nodepools",
-		NextArgs:  map[string]any{"cluster_id": multilineCluster},
+		NextArgs:  map[string]any{"cluster_id": faultK8sCluster},
 		StartedAt: clock.Now().UTC(),
 	}
 	root, _ := r.stateDir()
@@ -1686,7 +1686,25 @@ func TestK8sAddNodepool_RepeatHintQuotesNewlineInClusterID(t *testing.T) {
 	if !isErr || m["existing_id"] != npID {
 		t.Fatalf("expected existing_id=%s usage answer, got isErr=%v\n%s", npID, isErr, text)
 	}
-	hint, _ := m["hint"].(string)
+	if hint, _ := m["hint"].(string); !strings.Contains(hint, "cluster_id="+strconv.Quote(faultK8sCluster)) {
+		t.Fatalf("end-to-end hint did not quote cluster_id: got %q", hint)
+	}
+
+	// Defense-in-depth: even if a receipt carries a newline in Target,
+	// listedMadeRepeatAnswer must quote cluster_id with quoteCloud.
+	rec.Target = "cluster_id=" + multilineCluster
+	quotedText, quotedErr, handled := listedMadeRepeatAnswer("k8s_add_nodepool", resource, args, rec, npID, "STATE_CREATING")
+	if !handled || !quotedErr {
+		t.Fatalf("listedMadeRepeatAnswer: handled=%v isErr=%v text=%s", handled, quotedErr, quotedText)
+	}
+	var quotedMap map[string]any
+	if err := json.Unmarshal([]byte(quotedText), &quotedMap); err != nil {
+		t.Fatalf("unmarshal listedMadeRepeatAnswer: %v\n%s", err, quotedText)
+	}
+	if quotedMap["existing_id"] != npID {
+		t.Fatalf("expected existing_id=%s, got %s", npID, quotedText)
+	}
+	hint, _ := quotedMap["hint"].(string)
 	if strings.Contains(hint, "\n") {
 		t.Fatalf("hint leaked raw newline from cluster_id: %q", hint)
 	}
@@ -2560,33 +2578,11 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 			})
 		}
 
-		// Non-UUID certificate_id must not fall back to cert_get(format=uuid).
-		t.Run("non_uuid_cert_falls_back_to_cert_versions", func(t *testing.T) {
-			faultToolsIsolate(t)
-			r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
-				if req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/cert-opaque-1:renew" {
-					io.WriteString(w, `{"id":"<nil>","done":false}`)
-					return true
-				}
-				return false
-			}})
-			m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
-				"certificate_id": "cert-opaque-1", "confirmed": true,
-			})
-			if isErr {
-				t.Fatalf("cert_renew non-UUID fallback returned error: %s", text)
-			}
-			assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_versions", "certificate_id", "cert-opaque-1", false)
-			tl, _ := r.Lookup("cert_versions")
-			if err := CheckArgs(tl, maps.Clone(m["next_args"].(map[string]any))); err != nil {
-				t.Fatalf("cert_renew non-UUID next_args fail cert_versions CheckArgs: %v", err)
-			}
-		})
-
 		t.Run("invalid_certificate_id_rejected_before_http", func(t *testing.T) {
+			rejectedIDs := append(slices.Clone(invalidIDs), "cert-opaque-1", "  "+resMine+"  ")
 			for _, mode := range []string{"unrestricted", "project_bound"} {
 				t.Run(mode, func(t *testing.T) {
-					for _, badID := range invalidIDs {
+					for _, badID := range rejectedIDs {
 						for _, confirmed := range []bool{false, true} {
 							t.Run(fmt.Sprintf("%q_confirmed_%v", badID, confirmed), func(t *testing.T) {
 								faultToolsIsolate(t)
@@ -2614,16 +2610,16 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 			}
 		})
 
-		t.Run("project_bound_normalizes_valid_certificate_id_consistently", func(t *testing.T) {
+		t.Run("project_bound_valid_uuid_falls_back_to_cert_get", func(t *testing.T) {
 			faultToolsIsolate(t)
 			var gets, renews []string
 			r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
 				switch {
-				case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate/cert-opaque-1":
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate/"+resMine:
 					gets = append(gets, req.URL.Path)
-					fmt.Fprintf(w, `{"id":"cert-opaque-1","projectId":%q}`, dbaasProject)
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, resMine, dbaasProject)
 					return true
-				case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/cert-opaque-1:renew":
+				case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/"+resMine+":renew":
 					renews = append(renews, req.URL.Path)
 					fmt.Fprintf(w, `{"id":"null","done":false}`)
 					return true
@@ -2632,15 +2628,19 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 			}})
 			r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
 			m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
-				"certificate_id": "  cert-opaque-1  ", "confirmed": true,
+				"certificate_id": resMine, "confirmed": true,
 			})
 			if isErr {
-				t.Fatalf("project-bound cert_renew padded ID failed: %s", text)
+				t.Fatalf("project-bound cert_renew failed: %s", text)
 			}
 			if len(gets) != 1 || len(renews) != 1 {
-				t.Fatalf("expected 1 normalized ownership GET and 1 normalized renew POST, got gets=%v renews=%v", gets, renews)
+				t.Fatalf("expected 1 ownership GET and 1 renew POST, got gets=%v renews=%v", gets, renews)
 			}
-			assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_versions", "certificate_id", "cert-opaque-1", false)
+			assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
+			tl, _ := r.Lookup("cert_get")
+			if err := CheckArgs(tl, maps.Clone(m["next_args"].(map[string]any))); err != nil {
+				t.Fatalf("project-bound cert_renew next_args fail cert_get CheckArgs: %v", err)
+			}
 		})
 	})
 

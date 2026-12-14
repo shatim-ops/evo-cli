@@ -30,12 +30,14 @@ type hiddenImageCloud struct {
 	projected []provision.ImageFilter
 }
 
+const hiddenImageID = "00000000-0000-4000-8000-000000000081"
+
 func (c *hiddenImageCloud) ListImages(_ context.Context, f ...provision.ImageFilter) ([]*provision.Image, error) {
 	if len(f) > 0 && f[0].ProjectID != "" {
 		c.projected = append(c.projected, f[0])
 		return nil, nil
 	}
-	return []*provision.Image{{ID: "img-1", Name: "ubuntu", Type: "marketplace",
+	return []*provision.Image{{ID: hiddenImageID, Name: "ubuntu", Type: "marketplace",
 		AvailZones: []provision.ImageAvailZone{{AvailabilityZoneID: "z", State: "created"}}}}, nil
 }
 func (*hiddenImageCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
@@ -58,7 +60,7 @@ func imageRegistry(t *testing.T, cloud provision.CloudAPI) *Registry {
 	compose := writeTestCompose(t)
 	r := New(func(o map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
-		cfg := config.Config{ProjectID: "p", Region: "z", ImageID: "img-1", KeyID: "k", Secret: "s", ComposeFile: compose}
+		cfg := config.Config{ProjectID: "p", Region: "z", ImageID: hiddenImageID, KeyID: "k", Secret: "s", ComposeFile: compose}
 		if v, ok := o["Image"].(string); ok {
 			cfg.ImageID, cfg.Image = "", v
 		}
@@ -79,7 +81,7 @@ func TestProvision_ImageNotInProjectRefusedBeforeAnyMutation(t *testing.T) {
 	for name, args := range map[string]map[string]any{
 		"image_id из конфигурации": {},
 		"image по имени":           {"image": "ubuntu"},
-		"image_id аргументом":      {"image_id": "img-1"},
+		"image_id аргументом":      {"image_id": hiddenImageID},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cloud := &hiddenImageCloud{cancelCloud: cancelCloud{cancel: func() {}}}

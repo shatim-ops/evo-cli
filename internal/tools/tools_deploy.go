@@ -1879,16 +1879,20 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+func fipRefNotBoth() error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.T("pass id or ip_address, not both", "укажите id или ip_address, не оба"),
+		i18n.T("The id comes from list_floating_ips; ip_address finds the floating IP by its address.",
+			"id — из list_floating_ips; по ip_address floating IP ищется по адресу."))
+}
+
 // planReleaseFloatingIP plans the release of a floating IP (gate.go), refusing one in use.
 func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]any) (*Plan, error) {
 	// Both: the id was taken and the address dropped without a word —
 	// `evo vpc fip-release <id> --ip-address X` released the id's address
 	// (QA 20.10, QA-8). One of only spaces is USAGE too, as in vm_get
 	// (break r4, R4-11): id=" " alone went on to the lookup.
-	ref, key, err := oneOfArgs(args, clierrors.New(clierrors.CodeUsage,
-		i18n.T("pass id or ip_address, not both", "укажите id или ip_address, не оба"),
-		i18n.T("The id comes from list_floating_ips; ip_address finds the floating IP by its address.",
-			"id — из list_floating_ips; по ip_address floating IP ищется по адресу.")), "id", "ip_address")
+	ref, key, err := oneOfArgs(args, fipRefNotBoth(), "id", "ip_address")
 	if err != nil {
 		return nil, err
 	}

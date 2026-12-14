@@ -117,7 +117,7 @@ func TestFable_REL12_5_ReadOnlyRefusalOutermostOverHTTP(t *testing.T) {
 		args map[string]any
 	}{
 		{"deploy", map[string]any{"compose_file": "/etc/passwd", "confirmed": true}},
-		{"k8s_helm", map[string]any{"cluster_id": "c", "action": "install", "release": "web", "chart": "repo/app",
+		{"k8s_helm", map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "action": "install", "release": "web", "chart": "repo/app",
 			"repo_url": "https://charts.example.com", "confirmed": true}},
 	} {
 		text, isErr := call(s, c.tool, c.args)
@@ -130,7 +130,7 @@ func TestFable_REL12_5_ReadOnlyRefusalOutermostOverHTTP(t *testing.T) {
 	}
 
 	// A read goes on under the gate, through the checks of the transport.
-	if text, _ := call(s, "k8s_helm", map[string]any{"cluster_id": "c", "action": "status", "release": "web",
+	if text, _ := call(s, "k8s_helm", map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "action": "status", "release": "web",
 		"repo_url": "http://charts.example.com"}); !strings.Contains(text, "only https:// and oci:// URLs") {
 		t.Errorf("k8s_helm status skipped H4: %s", text)
 	}
