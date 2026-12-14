@@ -26,7 +26,7 @@ func stateDirWorld(t *testing.T) (dir string) {
 	t.Setenv("HOME", dir)
 	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(dir, "config"))
 	t.Setenv("CLOUDRU_KEY_ID", "k")
-	t.Setenv("CLOUDRU_SECRET", "s")
+	t.Setenv("CLOUDRU_SECRET", "fixture-statedir-env-secret")
 	t.Setenv("CLOUDRU_PROJECT_ID", "00000000-0000-4000-8000-0000000000aa")
 	if _, err := intent.Open(intent.Dir(dir), intent.Intent{Tool: "vm_reboot", Target: "vm_id=left-by-an-earlier-run", ProjectID: "00000000-0000-4000-8000-0000000000aa"}); err != nil {
 		t.Fatal(err)

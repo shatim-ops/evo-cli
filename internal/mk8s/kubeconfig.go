@@ -17,6 +17,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -38,6 +39,7 @@ func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastR
 // kube-apiserver bearer token. Prefers id_token, falls back to access_token
 // (they carry identical claims: iss=id.cloud.ru/auth/system, sub=serviceAccount).
 func FetchOIDCToken(ctx context.Context, tokenURL, keyID, secret string) (string, error) {
+	clierrors.PinProcessSecret(secret)
 	// The URL comes from the cluster's kubeconfig, i.e. from an API
 	// response, and the request carries the service account's secret: send
 	// it only to Cloud.ru IAM over https.
@@ -95,7 +97,8 @@ func fetchOIDCTokenOnce(ctx context.Context, tokenURL, keyID, secret string) (to
 		return "", false, err
 	}
 	if resp.StatusCode != 200 {
-		return "", resp.StatusCode >= 500, fmt.Errorf("OIDC token HTTP %d: %s", resp.StatusCode, string(data[:min(len(data), 200)]))
+		clean := clierrors.SanitizeCloudBodyWithExtra(string(data), secret)
+		return "", resp.StatusCode >= 500, fmt.Errorf("OIDC token HTTP %d: %s", resp.StatusCode, clean[:min(len(clean), 200)])
 	}
 	var r struct {
 		IDToken     string `json:"id_token"`
@@ -105,9 +108,11 @@ func fetchOIDCTokenOnce(ctx context.Context, tokenURL, keyID, secret string) (to
 		return "", false, fmt.Errorf(i18n.T("parse oidc token: %w", "разбор токена oidc: %w"), err)
 	}
 	if r.IDToken != "" {
+		clierrors.RegisterProcessSecret(r.IDToken)
 		return r.IDToken, false, nil
 	}
 	if r.AccessToken != "" {
+		clierrors.RegisterProcessSecret(r.AccessToken)
 		return r.AccessToken, false, nil
 	}
 	return "", false, errors.New(i18n.T("OIDC response had no id_token/access_token", "в ответе OIDC нет id_token или access_token"))

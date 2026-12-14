@@ -9,18 +9,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/artifact"
+	"github.com/shatim-ops/evo-cli/internal/billing"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/monitoring"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/vpc"
 )
 
 // failingVPC answers every request for a VPC with status and an id of its
@@ -138,4 +144,175 @@ var requestIDNamed = regexp.MustCompile(` \(X-Request-Id [^()]*\)`)
 // the rest.
 func withoutRequestIDs(text string) string {
 	return requestIDNamed.ReplaceAllString(text, " (X-Request-Id …)")
+}
+
+func overflowGlobalSecretFIFOs() {
+	for i := 0; i < 1200; i++ {
+		clierrors.RegisterProcessSecret(fmt.Sprintf("tools-fifo-evict-long-%05d-xyz", i))
+	}
+	for i := 0; i < 128; i++ {
+		clierrors.RegisterProcessSecret(fmt.Sprintf("w%02x!", i%256))
+	}
+}
+
+func TestRequestID_MultiClientReflectedSecretsAfterFIFOOverflow(t *testing.T) {
+	t.Cleanup(overflowGlobalSecretFIFOs)
+	const (
+		safeUUID  = "4f1d2c3b-0000-4000-8000-00000000e3f4"
+		longToken = "qa-multiclient-tok-18b-prefix-88776655443322"
+	)
+	prefix18 := longToken[:18]
+
+	type serviceCall struct {
+		name string
+		call func(ctx context.Context, baseURL, token string) error
+	}
+	services := []serviceCall{
+		{
+			name: "vpc",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := vpc.New(token, addonProject, baseURL).ListVPCs(ctx)
+				return err
+			},
+		},
+		{
+			name: "billing",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := billing.New(token, "agr-1", baseURL, baseURL).Balance(ctx)
+				return err
+			},
+		},
+		{
+			name: "monitoring",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := monitoring.New(token, addonProject, baseURL).ExportMetrics(ctx, "up", 1000, 2000)
+				return err
+			},
+		},
+		{
+			name: "artifact",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := artifact.New(token, addonProject, baseURL).ListRegistries(ctx)
+				return err
+			},
+		},
+	}
+
+	for _, afterOverflow := range []bool{false, true} {
+		phase := "before_overflow"
+		if afterOverflow {
+			phase = "after_overflow"
+		}
+		t.Run(phase, func(t *testing.T) {
+			for _, svc := range services {
+				for _, tc := range []struct {
+					name     string
+					token    string
+					answered string
+					wantUUID string
+					forbid   []string
+				}{
+					{
+						name:     "full_long_token",
+						token:    longToken,
+						answered: longToken,
+						forbid:   []string{longToken, prefix18},
+					},
+					{
+						name:     "prefix_18_long_token",
+						token:    longToken,
+						answered: "req-" + prefix18 + "-end",
+						forbid:   []string{longToken, prefix18},
+					},
+					{
+						name:     "safe_uuid_control",
+						token:    longToken,
+						answered: safeUUID,
+						wantUUID: safeUUID,
+						forbid:   []string{longToken, prefix18},
+					},
+				} {
+					t.Run(svc.name+"/"+tc.name, func(t *testing.T) {
+						srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							w.Header().Set("Content-Type", "application/json")
+							w.Header().Set(httpretry.RequestIDHeader, tc.answered)
+							w.WriteHeader(http.StatusForbidden)
+							_, _ = fmt.Fprintf(w, `{"message":"reflected %s and %s"}`, tc.token, prefix18)
+						}))
+						defer srv.Close()
+
+						clierrors.RegisterProcessSecret(tc.token)
+						if afterOverflow {
+							overflowGlobalSecretFIFOs()
+						}
+
+						ctx := httpretry.TraceRequests(context.Background())
+						err := svc.call(ctx, srv.URL, tc.token)
+						if err == nil {
+							t.Fatal("expected API error, got nil")
+						}
+						f, ok := httpretry.FailedRequest(ctx, http.StatusForbidden)
+						if !ok || f.Sent == "" {
+							t.Fatalf("missing FailedRequest 403: %+v, ok=%v", f, ok)
+						}
+						if f.Answered != tc.wantUUID {
+							t.Errorf("FailedRequest.Answered = %q, want %q", f.Answered, tc.wantUUID)
+						}
+						rawJSON := errAnswer(err, nil)
+						finalJSON := withoutAPIStatus(withRequestID(ctx, rawJSON))
+						for _, bad := range tc.forbid {
+							if strings.Contains(err.Error(), bad) {
+								t.Errorf("error body leaked %q: %q", bad, err.Error())
+							}
+							if strings.Contains(finalJSON, bad) {
+								t.Errorf("final JSON leaked %q: %s", bad, finalJSON)
+							}
+						}
+						if tc.wantUUID != "" && !strings.Contains(finalJSON, tc.wantUUID) {
+							t.Errorf("safe UUID %q missing from final JSON: %s", tc.wantUUID, finalJSON)
+						}
+					})
+				}
+			}
+
+			// Short tokens lengths 1..8 via real VPC client (body, FailedRequest.Answered, final JSON).
+			for _, sec := range []string{"Q", "Q2", "Q3x", "Q4x9", "Q5x9k", "Q6x9k1", "Q7x9k12", "Q8x9k123"} {
+				t.Run(fmt.Sprintf("vpc_short_len_%d", len(sec)), func(t *testing.T) {
+					answered := "req-" + sec + "-id"
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set(httpretry.RequestIDHeader, answered)
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = fmt.Fprintf(w, `{"message":"echo %s"}`, sec)
+					}))
+					defer srv.Close()
+
+					client := vpc.New(sec, addonProject, srv.URL)
+					if afterOverflow {
+						overflowGlobalSecretFIFOs()
+					}
+
+					ctx := httpretry.TraceRequests(context.Background())
+					_, err := client.ListVPCs(ctx)
+					if err == nil {
+						t.Fatal("expected API error, got nil")
+					}
+					f, ok := httpretry.FailedRequest(ctx, http.StatusForbidden)
+					if !ok || f.Sent == "" {
+						t.Fatalf("missing FailedRequest 403: %+v, ok=%v", f, ok)
+					}
+					if f.Answered != "" {
+						t.Errorf("FailedRequest.Answered leaked %d-byte secret %q: %q", len(sec), sec, f.Answered)
+					}
+					finalJSON := withoutAPIStatus(withRequestID(ctx, errAnswer(err, nil)))
+					if strings.Contains(err.Error(), sec) {
+						t.Errorf("error body leaked %d-byte secret %q: %q", len(sec), sec, err.Error())
+					}
+					if strings.Contains(finalJSON, answered) {
+						t.Errorf("final JSON leaked answered id %q: %s", answered, finalJSON)
+					}
+				})
+			}
+		})
+	}
 }

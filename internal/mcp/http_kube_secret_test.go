@@ -210,7 +210,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 		dir := t.TempDir()
 		s := New(func(map[string]any) (*engine.Engine, error) {
 			return &engine.Engine{
-				Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "s"},
+				Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "fixture-mcp-secret"},
 				Auth:     breakToken{},
 				StateDir: dir,
 				Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),
@@ -478,7 +478,7 @@ func TestHelm_StoppedAtLimitNextArgs_StdioAndHTTP(t *testing.T) {
 				dir := t.TempDir()
 				s := New(func(map[string]any) (*engine.Engine, error) {
 					return &engine.Engine{
-						Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "s"},
+						Config:   config.Config{ProjectID: projectID, KeyID: "k", Secret: "fixture-mcp-secret"},
 						Auth:     breakToken{},
 						StateDir: dir,
 						Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),

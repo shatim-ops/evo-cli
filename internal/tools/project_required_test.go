@@ -44,7 +44,7 @@ func noProjectRegistry(t *testing.T) (*Registry, *recorder) {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{Region: id, ImageID: id, KeyID: "k", Secret: "s",
-				S3: config.S3Config{Endpoint: s3srv.URL, AccessKey: "a", SecretKey: "b"}},
+				S3: config.S3Config{Endpoint: s3srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"}},
 			Auth:     staticToken{},
 			Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: rec}, ""),
 			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
