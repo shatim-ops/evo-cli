@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -110,12 +111,24 @@ var treeGroupShort = map[string]string{
 	"stack":       "Stacks: several resources from one manifest",
 }
 
+var (
+	treeGroupsStaticMu sync.RWMutex
+	treeGroupsStatic   = map[string][]treeGroup{}
+)
+
 // treeGroupsOf groups the commands of reg's tools by CLISpec.Group, sorted
 // by group and verb (cobra lists them so anyway). Tools without a command
 // (None) are left out, and so are the engine commands, which
 // internal/cli builds by hand (engineCommands). A group "" holds the
 // commands at the root.
 func treeGroupsOf(reg *tools.Registry) []treeGroup {
+	lang := i18n.Lang()
+	treeGroupsStaticMu.RLock()
+	if cached, ok := treeGroupsStatic[lang]; ok {
+		treeGroupsStaticMu.RUnlock()
+		return cached
+	}
+	treeGroupsStaticMu.RUnlock()
 	byGroup := map[string][]treeCmd{}
 	headers := map[string]map[string]string{} // treeHeadersRU, once per group
 	for _, t := range reg.Tools() {
@@ -160,6 +173,9 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	treeGroupsStaticMu.Lock()
+	treeGroupsStatic[lang] = out
+	treeGroupsStaticMu.Unlock()
 	return out
 }
 
@@ -291,9 +307,22 @@ func (c treeCmd) flagName(arg string) string {
 	return strings.ReplaceAll(arg, "_", "-")
 }
 
+var (
+	flagArgsCacheMu sync.RWMutex
+	flagArgsCache   = map[string][]param{}
+)
+
 // flagArgs are the tool arguments that become flags: everything in the
 // schema that is not positional and not served by the root.
 func (c treeCmd) flagArgs(t tools.Tool) []param {
+	if c.Tool != "" && c.Tool == t.Name {
+		flagArgsCacheMu.RLock()
+		if cached, ok := flagArgsCache[t.Name]; ok {
+			flagArgsCacheMu.RUnlock()
+			return cached
+		}
+		flagArgsCacheMu.RUnlock()
+	}
 	pos := map[string]bool{}
 	for _, p := range parsePositionals(c.Args) {
 		for _, n := range p.names {
@@ -307,10 +336,46 @@ func (c treeCmd) flagArgs(t tools.Tool) []param {
 		}
 		out = append(out, p)
 	}
+	if c.Tool != "" && c.Tool == t.Name {
+		flagArgsCacheMu.Lock()
+		flagArgsCache[t.Name] = out
+		flagArgsCacheMu.Unlock()
+	}
 	return out
 }
 
-func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
+type treeLeafKey struct {
+	tool string
+	lang string
+}
+
+type treeLeafStatic struct {
+	pos      []positional
+	use      string
+	useParts []string
+	useArgs  string
+	minArgs  int
+	maxArgs  int
+	short    string
+	long     string
+	flagArgs []param
+}
+
+var (
+	treeLeafCacheMu sync.RWMutex
+	treeLeafCache   = map[treeLeafKey]treeLeafStatic{}
+)
+
+func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
+	lang := i18n.Lang()
+	key := treeLeafKey{tool: t.Name, lang: lang}
+	treeLeafCacheMu.RLock()
+	if cached, ok := treeLeafCache[key]; ok {
+		treeLeafCacheMu.RUnlock()
+		return cached
+	}
+	treeLeafCacheMu.RUnlock()
+
 	pos := parsePositionals(c.Args)
 	use := []string{c.Verb}
 	minArgs, maxArgs := 0, 0
@@ -340,7 +405,7 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 	} else if tools.IsSensitive(t) {
 		long += "\nReveals a secret, so it asks for confirmation: a prompt on a terminal, --yes to confirm in advance."
 	}
-	if i18n.Lang() == i18n.RU {
+	if lang == i18n.RU {
 		if t.ShortRU != "" {
 			short = t.ShortRU
 		}
@@ -357,11 +422,35 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 			long += "\n\nПоказывает секрет, поэтому спрашивает подтверждение: вопрос на терминале, --yes — согласие заранее."
 		}
 	}
+	if maxArgs < 0 {
+		long += i18n.T("\nevo flags (--json, --yes, --dry-run, --profile) go before the arguments: everything after the first one is passed to the tool as is.",
+			"\nФлаги evo (--json, --yes, --dry-run, --profile) ставятся перед аргументами: всё после первого аргумента передаётся инструменту как есть.")
+	}
+	meta := treeLeafStatic{
+		pos:      pos,
+		use:      strings.Join(use, " "),
+		useParts: use,
+		useArgs:  strings.Join(use[1:], " "),
+		minArgs:  minArgs,
+		maxArgs:  maxArgs,
+		short:    short,
+		long:     long,
+		flagArgs: c.flagArgs(t),
+	}
+	treeLeafCacheMu.Lock()
+	treeLeafCache[key] = meta
+	treeLeafCacheMu.Unlock()
+	return meta
+}
+
+func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
+	meta := getTreeLeafStatic(c, t)
+	pos, minArgs, maxArgs := meta.pos, meta.minArgs, meta.maxArgs
 
 	cmd := &cobra.Command{
-		Use:         strings.Join(use, " "),
-		Short:       short,
-		Long:        long,
+		Use:         meta.use,
+		Short:       meta.short,
+		Long:        meta.long,
 		Annotations: map[string]string{toolAnnotation: t.Name},
 		Args: func(cmd *cobra.Command, args []string) error {
 			if maxArgs == 0 {
@@ -369,7 +458,7 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 			}
 			if len(args) < minArgs || (maxArgs >= 0 && len(args) > maxArgs) {
 				msg := fmt.Sprintf(i18n.T("%s: want %s, got %d argument(s)", "%s: нужно %s, передано аргументов: %d"),
-					cmd.CommandPath(), strings.Join(use[1:], " "), len(args))
+					cmd.CommandPath(), meta.useArgs, len(args))
 				if maxArgs >= 0 && len(args) > maxArgs {
 					// A value whose flag was left out reads as one more
 					// argument (dogfood 1.2.0, a zone after the name
@@ -389,12 +478,9 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		// (kubectl get pods -n x): stop parsing flags at the first argument.
 		// evo's own flags go before it.
 		cmd.Flags().SetInterspersed(false)
-		long += i18n.T("\nevo flags (--json, --yes, --dry-run, --profile) go before the arguments: everything after the first one is passed to the tool as is.",
-			"\nФлаги evo (--json, --yes, --dry-run, --profile) ставятся перед аргументами: всё после первого аргумента передаётся инструменту как есть.")
-		cmd.Long = long
 	}
 
-	flagArgs := c.flagArgs(t)
+	flagArgs := meta.flagArgs
 	for _, p := range flagArgs {
 		name := c.flagName(p.Name)
 		desc, ru := flagDesc(t, p)
@@ -474,7 +560,7 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		}
 		if samples := tools.ListFilterSamples(t); len(samples) > 0 {
 			var ex []string
-			for _, u := range use[1:] {
+			for _, u := range meta.useParts[1:] {
 				if strings.HasPrefix(u, "<") {
 					ex = append(ex, u)
 				}

@@ -516,7 +516,7 @@ func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 		// answers (EVO_RECORD_ANSWERS) and goes through the world.
 		a := provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(nil)}, "")
 		a.SetToken("fake-token")
-		a.Backoff = time.Millisecond
+		a.Backoff = time.Microsecond
 		jc.parityCloud.previewCloud.CloudAPI = a
 		e.Cloud = consoleCloud{jc}
 		return e, nil
@@ -524,6 +524,7 @@ func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 	t.Cleanup(func() { toolEngine = prev })
 
 	cases, _, bad := jsonCases(t)
+	forms := consoleMarkForms(fields)
 	var scan consoleScan
 	reached := map[string]bool{}
 	walked := 0
@@ -534,7 +535,7 @@ func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 		}
 		name += ", " + mode
 		check := func(what, text string) {
-			if l := consoleLeaks(text, fields); len(l) > 0 {
+			if l := consoleLeaksWithForms(text, fields, forms); len(l) > 0 {
 				bad = append(bad, fmt.Sprintf("%s: %s holds the console fields %v: %s", name, what, l, clipLine(text)))
 			}
 		}

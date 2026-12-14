@@ -640,7 +640,7 @@ func healthyProbe(_ context.Context, _ string, ports []int, _ time.Duration) []v
 // set, since a zero one is the production wait, which the fakes answering
 // at once only turn into sleep (TestParityWorlds_NoProductionWaits).
 var parityTimings = engine.Timings{
-	VMPollInterval: time.Millisecond, VMPollTimeout: time.Second, VMProgressInterval: time.Second,
+	VMPollInterval: 2 * time.Millisecond, VMPollTimeout: 20 * time.Millisecond, VMProgressInterval: time.Second,
 	IfacePollInterval: time.Millisecond, FIPRetryInterval: time.Millisecond, FIPLookupInterval: time.Millisecond,
 	FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond, SSHRetryInterval: time.Millisecond, SSHSlowNote: time.Second,
 	SettleDelay: time.Millisecond, VerifyTimeout: 50 * time.Millisecond,

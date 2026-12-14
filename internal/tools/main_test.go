@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -22,6 +23,8 @@ import (
 // Tests of the Russian output set the language themselves.
 func TestMain(m *testing.M) {
 	i18n.SetLang("en")
+	// Test worlds do not sleep production retry backoff intervals.
+	httpretry.DefaultBackoff = time.Microsecond
 	// The check of port 22 of deploy_apply gets no answer without a
 	// connect: the fake clouds' documentation addresses are not dialled,
 	// whatever network the tests run in (#1707).

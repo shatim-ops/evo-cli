@@ -146,7 +146,7 @@ func TestLogin_NoCreateBeforeTheGrant(t *testing.T) {
 			if !c.grant {
 				// A test bound on the person's choice, not a wall-clock
 				// read: the page is never granted here.
-				wait = 2 * time.Second
+				wait = 350 * time.Millisecond
 			}
 			loginOnWorld(t, w, wait)
 			done := make(chan struct{})

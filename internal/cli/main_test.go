@@ -62,7 +62,7 @@ func TestMain(m *testing.M) {
 	// intact.
 	minio.MaxRetry = 1
 	minio.DefaultRetryUnit = 0
-	httpretry.DefaultBackoff = time.Millisecond
+	httpretry.DefaultBackoff = time.Microsecond
 	if dir, err := os.MkdirTemp("", "evo-cli-run-*"); err == nil {
 		runCLIDir = dir
 	}

@@ -520,6 +520,9 @@ func (a *CloudRuAdapter) firstBackoff() time.Duration {
 	if a.Backoff > 0 {
 		return a.Backoff
 	}
+	if httpretry.DefaultBackoff > 0 {
+		return httpretry.DefaultBackoff
+	}
 	return initialBackoff
 }
 

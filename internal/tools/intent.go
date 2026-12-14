@@ -1212,6 +1212,10 @@ func (r *Registry) pendingNotes(root string, own []string, call callResource) (n
 type pendingRecordID struct{ dir, id string }
 
 func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
+	pending := r.pendingIntents(root)
+	if len(pending) == 0 {
+		return nil, false, nil
+	}
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
 	engineFor := func(in intent.Intent) *engine.Engine {
@@ -1228,7 +1232,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
-	for _, in := range r.pendingIntents(root) {
+	for _, in := range pending {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
 			continue

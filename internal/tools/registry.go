@@ -986,6 +986,7 @@ func cloneToolPropsSchema(schema map[string]any) map[string]any {
 func New(factory EngineFactory) *Registry {
 	r := &Registry{newEngine: factory}
 	r.registerTools()
+	r.unchecked = make(map[string]Handler, len(r.tools))
 	for i := range r.tools {
 		t := &r.tools[i]
 		t.Decl = decls[t.Name]
@@ -995,15 +996,23 @@ func New(factory EngineFactory) *Registry {
 			t.InputSchema = cloneToolPropsSchema(t.InputSchema)
 		}
 		if h := r.handlers[t.Name]; h != nil {
-			// Innermost: every policy of the call stands over the list
-			// the selection is made from.
-			if spec, isList := listSpecs[t.Name]; isList && spec.args() != nil {
-				h = r.filtered(spec, h)
-			}
-			r.uncheckedTool(*t, h)
+			toolCopy := *t
+			r.uncheckedTool(toolCopy, h)
 			// Outermost: the fields every answer marks (markAlways), over
-			// the answer every surface shows.
-			r.handlers[t.Name] = markAlways(r.budgeted(t.Name, outer(t.Name, t.InputSchema, r.unchecked[t.Name])))
+			// the answer every surface shows. Built lazily on first call so
+			// constructing a registry for one tool does not allocate wrapper
+			// chains for all others.
+			u := r.unchecked[toolCopy.Name]
+			name, schema := toolCopy.Name, toolCopy.InputSchema
+			var outerOnce sync.Once
+			var outerHandler Handler
+			wrapped := func(ctx context.Context, args map[string]any) (string, bool) {
+				outerOnce.Do(func() {
+					outerHandler = markAlways(r.budgeted(name, outer(name, schema, u)))
+				})
+				return outerHandler(ctx, args)
+			}
+			r.handlers[name] = wrapped
 		}
 		t.Handler = r.handlers[t.Name]
 	}
@@ -1013,6 +1022,25 @@ func New(factory EngineFactory) *Registry {
 // unrestricted and bound calls share the same handler. Bound calls must
 // establish admission before opening a record or inspecting a repeat.
 func (r *Registry) uncheckedTool(t Tool, h Handler) {
+	if r.unchecked == nil {
+		r.unchecked = map[string]Handler{}
+	}
+	var once sync.Once
+	var built Handler
+	r.unchecked[t.Name] = func(ctx context.Context, args map[string]any) (string, bool) {
+		once.Do(func() {
+			built = r.buildUncheckedTool(t, h)
+		})
+		return built(ctx, args)
+	}
+}
+
+func (r *Registry) buildUncheckedTool(t Tool, h Handler) Handler {
+	// Innermost: every policy of the call stands over the list
+	// the selection is made from.
+	if spec, isList := listSpecs[t.Name]; isList && spec.args() != nil {
+		h = r.filtered(spec, h)
+	}
 	h = withCallerDeadlineMessage(h)
 	decorate := func(h Handler) Handler {
 		if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
@@ -1035,16 +1063,19 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 		}
 		return h
 	}
-	plain := r.intended(t, decorate(projectAndRefs(h)))
-	bound := r.admitCall(t, projectAndRefs(r.boundToProjects(t, r.intended(t, decorate(h)))))
-	if r.unchecked == nil {
-		r.unchecked = map[string]Handler{}
-	}
+	var plainOnce, boundOnce sync.Once
+	var plain, bound Handler
 	next := func(ctx context.Context, args map[string]any) (string, bool) {
 		ctx = withCallAuthPin(ctx)
 		if r.projectBound {
+			boundOnce.Do(func() {
+				bound = r.admitCall(t, projectAndRefs(r.boundToProjects(t, r.intended(t, decorate(h)))))
+			})
 			return bound(ctx, args)
 		}
+		plainOnce.Do(func() {
+			plain = r.intended(t, decorate(projectAndRefs(h)))
+		})
 		return plain(ctx, args)
 	}
 	if fn := t.Decl.ValidateArgs; fn != nil {
@@ -1059,7 +1090,7 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 			return inner(ctx, args)
 		}
 	}
-	r.unchecked[t.Name] = checkedVMGetSelector(t.Name, checkedCreateName(t.Name, next))
+	return checkedVMGetSelector(t.Name, checkedCreateName(t.Name, next))
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline
@@ -1107,10 +1138,8 @@ func (r *Registry) Wrap(name string, wrap func(next Handler) Handler) bool {
 	r.unchecked[name] = wrap(next)
 	h := markAlways(r.budgeted(name, outer(name, t.InputSchema, r.unchecked[name])))
 	r.handlers[name] = h
-	for i := range r.tools {
-		if r.tools[i].Name == name {
-			r.tools[i].Handler = h
-		}
+	if i, ok := r.byName[name]; ok {
+		r.tools[i].Handler = h
 	}
 	return true
 }

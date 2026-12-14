@@ -514,7 +514,9 @@ func newRootCmd() *cobra.Command {
 					cwd, _ = stateDir()
 				}
 				if cwd != "" {
-					printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
+					if notes := reg.PendingNotes(cwd); len(notes) > 0 {
+						printWarnings(output.New(flagJSON, flagNoColor), notes)
+					}
 				}
 			}
 			return nil

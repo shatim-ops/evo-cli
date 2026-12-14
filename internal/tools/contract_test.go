@@ -204,7 +204,7 @@ func contractRegCfg(t *testing.T, rt *contractRT, edit func(*config.Config)) *Re
 	rt.mu.Unlock()
 	dir := t.TempDir()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
-	cloud.Backoff = time.Millisecond
+	cloud.Backoff = time.Microsecond
 	cloud.SetToken("a.eyJzdWIiOiJ4In0.c")
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
