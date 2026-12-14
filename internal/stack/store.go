@@ -189,6 +189,28 @@ type Step struct {
 	// VMRequest identifies the VM create whose reply may have been lost.
 	VMRequest string `json:"vm_request,omitempty"`
 	Attempts  int    `json:"attempts,omitempty"` // create retries used (transient-error tolerance)
+	// ReadAttempts counts retries of pre-write read failures before any write
+	// left the client, kept separate from Attempts so MayHaveCreated stays false.
+	ReadAttempts int `json:"read_attempts,omitempty"`
+	// RefusedAttempts counts writes the API definitely refused (e.g. 403/429/4xx
+	// other than 408) without creating a resource, kept separate from Attempts so
+	// MayHaveCreated stays false.
+	RefusedAttempts int `json:"refused_attempts,omitempty"`
+	// WriteSent marks that at least one write request left the client for this step.
+	WriteSent bool `json:"write_sent,omitempty"`
+	// UnknownOutcome marks a sent write whose outcome is unknown (e.g. 408, 5xx,
+	// dropped connection); subsequent polls only read/reconcile without re-POSTing.
+	UnknownOutcome bool `json:"unknown_outcome,omitempty"`
+	// AmbiguousOutcome marks that reconciliation saw multiple live candidates
+	// for this step's target name. Once observed, name-only lookup may never
+	// auto-assign a ResourceID or auto-delete a candidate on later cranks or
+	// stack_destroy; only an authoritative binding (known ResourceID or
+	// VMRequest) can identify the step's own resource.
+	AmbiguousOutcome bool `json:"ambiguous_outcome,omitempty"`
+	// IntentID binds a network create step to the local intent receipt opened
+	// when its write was sent, so stack_destroy can reliably match doctor or
+	// direct delete outcomes back to this step across restarts.
+	IntentID string `json:"intent_id,omitempty"`
 	// Missing counts the cranks that did not find the step's resource by
 	// its id while the step waits, since MissingSince, the first of them; a
 	// read that finds it resets both. A read right after a create may lag,
@@ -352,6 +374,10 @@ func FindResourcefulJobs(name, excludeID string, admit ...func(string) bool) []O
 		for _, st := range j.Steps {
 			if st.ResourceID != "" {
 				res = append(res, orphanResource(st.Key, st.ResourceID))
+			} else if st.AmbiguousOutcome {
+				res = append(res, st.Key+"=ambiguous")
+			} else if st.UnknownOutcome {
+				res = append(res, st.Key+"=unknown")
 			}
 		}
 		if len(res) > 0 {
@@ -374,9 +400,12 @@ func orphanResource(stepKey, resourceID string) string {
 }
 
 // MayHaveCreated reports whether the step may have made its resource: it
-// started, was interrupted mid-create, or used an attempt.
+// holds an id or op, was interrupted mid-create, left an unknown write outcome,
+// or used a non-refused write attempt. A write the cloud definitely refused
+// (403/429/4xx other than 408) records WriteSent/RefusedAttempts without
+// making MayHaveCreated true.
 func (st *Step) MayHaveCreated() bool {
-	if st.Interrupted || st.Attempts > 0 || st.OpID != "" {
+	if st.ResourceID != "" || st.Interrupted || st.UnknownOutcome || st.AmbiguousOutcome || st.Attempts > 0 || st.OpID != "" {
 		return true
 	}
 	switch st.Status {

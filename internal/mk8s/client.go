@@ -14,8 +14,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -103,10 +105,44 @@ func (c *Client) doWith(ctx context.Context, cl *http.Client, method, path strin
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
+		if wrapped := mk8sTransportErr(ctx, path, err); wrapped != nil {
+			return nil, 0, wrapped
+		}
 		return nil, 0, fmt.Errorf(i18n.T("mk8s request failed: %w", "запрос к mk8s не удался: %w"), err)
 	}
 	defer resp.Body.Close()
-	return httpretry.ReadAPIResponse(req, resp, 0)
+	data, status, err := httpretry.ReadAPIResponse(req, resp, 0)
+	if err != nil {
+		if wrapped := mk8sTransportErr(ctx, path, err); wrapped != nil {
+			return nil, status, wrapped
+		}
+		return nil, status, err
+	}
+	return data, status, nil
+}
+
+// mk8sTransportErr localizes context cancellations and transport timeouts
+// (whether from ctx deadline or http.Client.Timeout) without leaking raw Go
+// transport text or request URLs, while preserving the underlying cause.
+func mk8sTransportErr(ctx context.Context, path string, err error) error {
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		cause := err
+		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) && !errors.Is(err, context.Canceled) {
+			cause = errors.Join(err, ctxErr)
+		}
+		return clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("mk8s request cancelled", "запрос к mk8s отменён"),
+			i18n.T("Re-run the command when ready.", "Повторите команду, когда будете готовы."), cause)
+	}
+	var timeout net.Error
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+		cause := err
+		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+			cause = errors.Join(err, ctxErr)
+		}
+		return clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out calling mk8s %s", "истекло время ожидания ответа mk8s %s", path),
+			i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), cause)
+	}
+	return nil
 }
 
 // apiError extracts a readable message from a gRPC-gateway error body.
