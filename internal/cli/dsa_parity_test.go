@@ -33,6 +33,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/stack"
 )
 
 // real1024DSAPubBlobB64 is a genuine FIPS 186-2 / RFC 4253 1024/160-bit ssh-dss
@@ -1492,6 +1493,410 @@ func TestDeployPlan_UserKeys_NoTokenLeakAndUnknownOptionParity(t *testing.T) {
 		if code != clerrors.ExitConfirmationRequired || !strings.Contains(deployOut+deployErr, "confirmation_required") {
 			t.Fatalf("CLI deploy exit=%d, want %d (confirmation_required)\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, deployOut, deployErr)
 		}
+		if writes := fake.takeWrites(); len(writes) != 0 {
+			t.Errorf("positive control made cloud writes: %v", writes)
+		}
+	})
+}
+
+// F-01 parity regression across CLI (RU, EN, --json), stdio MCP, and HTTP MCP:
+//   - stack plan with a VM and DSA in .evo/user_authorized_keys fails locally
+//     with exit 2 / CONFIG_INVALID, 0 HTTP calls (0 IAM), 0 saved jobs, and
+//     clear RU/EN ssh-dss (DSA) + line-number diagnostics (never falling back
+//     to status="planned" with "the flavor size is unknown").
+//   - stack apply on a pre-existing saved job when .evo/user_authorized_keys
+//     contains DSA fails BEFORE consent with exit 2 / CONFIG_INVALID (never
+//     exit 3 CONFIRMATION_REQUIRED or exit 5 API_ERROR) and 0 HTTP calls.
+//   - Control case with valid `no-pty ssh-ed25519` succeeds on stack plan with
+//     VM pricing (total_monthly_rub > 0) and reaches confirmation_required on
+//     unconfirmed stack apply across all surfaces.
+func TestStackPlanAndApply_DSA_CLIAndMCPParity(t *testing.T) {
+	const sentinelComment = "SENTINEL-STACK-PARITY-DSA@example.test"
+	dsaKey := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " " + sentinelComment
+	edKey := fb180UserKey
+
+	newWorldMCPServer := func() *mcp.Server {
+		s := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+			if o == nil {
+				o = map[string]any{}
+			}
+			return toolEngine(o)
+		}, "fixture")
+		declareStateDir(s)
+		return s
+	}
+
+	setupZeroHTTPDir := func(t *testing.T) (string, *zeroHTTPRecorder) {
+		t.Helper()
+		dir := t.TempDir()
+		t.Setenv("HOME", dir)
+		t.Setenv("USERPROFILE", dir)
+		t.Setenv("CLOUDRU_CONFIG_DIR", dir)
+		t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+		t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
+		t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+		t.Setenv("CLOUDRU_REGION", pvZone)
+		t.Setenv("CLOUDRU_IMAGE_ID", pvImage)
+		t.Chdir(dir)
+
+		rec := &zeroHTTPRecorder{}
+		prevBase := httpretry.DefaultBase
+		httpretry.DefaultBase = rec
+		t.Cleanup(func() { httpretry.DefaultBase = prevBase })
+		return dir, rec
+	}
+
+	writeUserKeys := func(t *testing.T, dir, content string) {
+		t.Helper()
+		p := filepath.Join(config.DataDir(dir), "user_authorized_keys")
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	savedJobsCount := func(t *testing.T, home string) int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(config.DataDir(home), "stack-jobs"))
+		if os.IsNotExist(err) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("zero_http_stack_plan_dsa_all_surfaces", func(t *testing.T) {
+		dir, rec := setupZeroHTTPDir(t)
+		prevLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+		writeUserKeys(t, dir, "# test\nno-pty "+dsaKey+"\n")
+
+		manifestObj := map[string]any{
+			"name": "qa-stack",
+			"vm": map[string]any{
+				"name":   "web",
+				"flavor": "lowcost10-2-4",
+				"image":  "Ubuntu 22.04",
+				"zone":   pvZone,
+			},
+		}
+		manifestRaw, err := json.Marshal(manifestObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(dir, "stack.json")
+		if err := os.WriteFile(manifestPath, manifestRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. CLI RU (human) and CLI RU --json.
+		t.Setenv("EVO_LANG", "ru")
+		i18n.SetLang(i18n.RU)
+		code, stdout, stderr := runCLI(t, "", "stack", "plan", "--manifest", manifestPath)
+		combined := stdout + "\n" + stderr
+		if code != clerrors.ExitAuth {
+			t.Fatalf("RU CLI stack plan exit=%d, want %d (CONFIG_INVALID)\n%s", code, clerrors.ExitAuth, combined)
+		}
+		if !strings.Contains(combined, "ssh-dss (DSA)") || !strings.Contains(combined, "строка 2") {
+			t.Errorf("RU CLI stack plan missing ssh-dss (DSA) / строка 2:\n%s", combined)
+		}
+		if strings.Contains(combined, "размер flavor неизвестен") || strings.Contains(combined, sentinelComment) {
+			t.Errorf("RU CLI stack plan bad text or sentinel leak:\n%s", combined)
+		}
+
+		code, stdout, stderr = runCLI(t, "", "--json", "stack", "plan", "--manifest", manifestPath)
+		if code != clerrors.ExitAuth {
+			t.Fatalf("RU --json CLI stack plan exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, stdout, stderr)
+		}
+		var ruJSON struct {
+			Error struct {
+				Code    int    `json:"code"`
+				Reason  string `json:"reason"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(stderr), &ruJSON); err != nil {
+			t.Fatalf("unmarshal RU --json stack plan stderr: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+		}
+		if ruJSON.Error.Code != clerrors.ExitAuth || ruJSON.Error.Reason != clerrors.CodeConfigInvalid || !strings.Contains(ruJSON.Error.Message, "line 2") || !strings.Contains(ruJSON.Error.Message, "ssh-dss (DSA)") {
+			t.Errorf("RU --json stack plan unexpected error payload: %+v", ruJSON.Error)
+		}
+
+		// 2. CLI EN (human) and CLI EN --json.
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		code, stdout, stderr = runCLI(t, "", "stack", "plan", "--manifest", manifestPath)
+		combined = stdout + "\n" + stderr
+		if code != clerrors.ExitAuth {
+			t.Fatalf("EN CLI stack plan exit=%d, want %d (CONFIG_INVALID)\n%s", code, clerrors.ExitAuth, combined)
+		}
+		if !strings.Contains(combined, "ssh-dss (DSA)") || !strings.Contains(combined, "line 2") {
+			t.Errorf("EN CLI stack plan missing ssh-dss (DSA) / line 2:\n%s", combined)
+		}
+		if strings.Contains(combined, "the flavor size is unknown") || strings.Contains(combined, sentinelComment) {
+			t.Errorf("EN CLI stack plan bad text or sentinel leak:\n%s", combined)
+		}
+
+		code, stdout, stderr = runCLI(t, "", "--json", "stack", "plan", "--manifest", manifestPath)
+		if code != clerrors.ExitAuth {
+			t.Fatalf("EN --json CLI stack plan exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, stdout, stderr)
+		}
+		var enJSON struct {
+			Error struct {
+				Code    int    `json:"code"`
+				Reason  string `json:"reason"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(stderr), &enJSON); err != nil {
+			t.Fatalf("unmarshal EN --json stack plan stderr: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+		}
+		if enJSON.Error.Code != clerrors.ExitAuth || enJSON.Error.Reason != clerrors.CodeConfigInvalid || !strings.Contains(enJSON.Error.Message, "line 2") || !strings.Contains(enJSON.Error.Message, "ssh-dss (DSA)") {
+			t.Errorf("EN --json stack plan unexpected error payload: %+v", enJSON.Error)
+		}
+
+		// 3. stdio MCP and HTTP MCP (production newMCPServer factory).
+		for _, surface := range []struct {
+			name string
+			call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
+		}{
+			{"stdio MCP", callStdioMCPTool},
+			{"HTTP MCP", callHTTPMCPTool},
+		} {
+			m, raw, isErr := surface.call(t, newMCPServer(nil), "stack_plan", map[string]any{"manifest": manifestObj})
+			if !isErr || m["reason"] != clerrors.CodeConfigInvalid {
+				t.Fatalf("%s stack_plan isErr=%v reason=%v, want CONFIG_INVALID (%s)", surface.name, isErr, m["reason"], raw)
+			}
+			if msg, _ := m["error"].(string); !strings.Contains(msg, "ssh-dss (DSA)") || !strings.Contains(msg, "line 2") {
+				t.Errorf("%s stack_plan error=%q missing ssh-dss (DSA) / line 2", surface.name, msg)
+			}
+			if strings.Contains(raw, sentinelComment) || strings.Contains(raw, "the flavor size is unknown") {
+				t.Errorf("%s stack_plan bad text or sentinel leak: %s", surface.name, raw)
+			}
+		}
+
+		if calls := rec.snapshot(); len(calls) != 0 {
+			t.Errorf("stack_plan with DSA made HTTP calls %v, want 0", calls)
+		}
+		if n := savedJobsCount(t, dir); n != 0 {
+			t.Errorf("stack_plan with DSA persisted %d job(s), want 0", n)
+		}
+	})
+
+	t.Run("zero_http_stack_apply_dsa_after_plan_all_surfaces", func(t *testing.T) {
+		dir, rec := setupZeroHTTPDir(t)
+		prevLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+		// Pre-existing saved job (e.g. planned before .evo/user_authorized_keys changed).
+		job := stack.Plan(stack.Manifest{
+			Name: "preexisting",
+			VM: &stack.VMSpec{
+				Name:   "web",
+				Flavor: "lowcost10-2-4",
+				Image:  pvImage,
+				Zone:   pvZone,
+			},
+		})
+		job.ProjectID = pvProject
+		if err := job.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Mixed Ed25519 (line 1) + DSA (line 2).
+		writeUserKeys(t, dir, edKey+"\nno-pty "+dsaKey+"\n")
+
+		// CLI RU human (no --yes and with --yes).
+		t.Setenv("EVO_LANG", "ru")
+		i18n.SetLang(i18n.RU)
+		for _, cliArgs := range [][]string{
+			{"stack", "apply", job.ID},
+			{"stack", "apply", job.ID, "--yes"},
+		} {
+			code, stdout, stderr := runCLI(t, "", cliArgs...)
+			combined := stdout + "\n" + stderr
+			if code != clerrors.ExitAuth {
+				t.Fatalf("RU CLI %v exit=%d, want %d (CONFIG_INVALID, not 3/CONFIRMATION_REQUIRED or 5/API_ERROR)\n%s", cliArgs, code, clerrors.ExitAuth, combined)
+			}
+			if !strings.Contains(combined, "ssh-dss (DSA)") || !strings.Contains(combined, "строка 2") {
+				t.Errorf("RU CLI %v missing ssh-dss (DSA) / строка 2:\n%s", cliArgs, combined)
+			}
+			if strings.Contains(combined, clerrors.CodeConfirmationRequired) || strings.Contains(combined, sentinelComment) {
+				t.Errorf("RU CLI %v unexpected confirmation or sentinel leak:\n%s", cliArgs, combined)
+			}
+		}
+
+		// CLI EN human & --json (no --yes and with --yes).
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		for _, cliArgs := range [][]string{
+			{"stack", "apply", job.ID},
+			{"--json", "stack", "apply", job.ID},
+			{"--json", "stack", "apply", job.ID, "--yes"},
+		} {
+			code, stdout, stderr := runCLI(t, "", cliArgs...)
+			combined := stdout + "\n" + stderr
+			if code != clerrors.ExitAuth {
+				t.Fatalf("EN CLI %v exit=%d, want %d (CONFIG_INVALID)\n%s", cliArgs, code, clerrors.ExitAuth, combined)
+			}
+			if !strings.Contains(combined, "ssh-dss (DSA)") || !strings.Contains(combined, "line 2") {
+				t.Errorf("EN CLI %v missing ssh-dss (DSA) / line 2:\n%s", cliArgs, combined)
+			}
+			if strings.Contains(combined, clerrors.CodeConfirmationRequired) || strings.Contains(combined, sentinelComment) {
+				t.Errorf("EN CLI %v unexpected confirmation or sentinel leak:\n%s", cliArgs, combined)
+			}
+		}
+
+		// stdio MCP and HTTP MCP (confirmed=false and confirmed=true).
+		for _, surface := range []struct {
+			name string
+			call func(*testing.T, *mcp.Server, string, map[string]any) (map[string]any, string, bool)
+		}{
+			{"stdio MCP", callStdioMCPTool},
+			{"HTTP MCP", callHTTPMCPTool},
+		} {
+			for _, confirmed := range []bool{false, true} {
+				args := map[string]any{"job_id": job.ID}
+				if confirmed {
+					args["confirmed"] = true
+				}
+				m, raw, isErr := surface.call(t, newMCPServer(nil), "stack_apply", args)
+				if !isErr || m["reason"] != clerrors.CodeConfigInvalid {
+					t.Fatalf("%s stack_apply(confirmed=%v) isErr=%v reason=%v status=%v, want CONFIG_INVALID (%s)",
+						surface.name, confirmed, isErr, m["reason"], m["status"], raw)
+				}
+				if m["status"] == "confirmation_required" {
+					t.Fatalf("%s stack_apply(confirmed=%v) asked for confirmation despite DSA key: %s", surface.name, confirmed, raw)
+				}
+				if msg, _ := m["error"].(string); !strings.Contains(msg, "ssh-dss (DSA)") || !strings.Contains(msg, "line 2") {
+					t.Errorf("%s stack_apply(confirmed=%v) error=%q missing ssh-dss (DSA) / line 2", surface.name, confirmed, msg)
+				}
+				if strings.Contains(raw, sentinelComment) {
+					t.Errorf("%s stack_apply(confirmed=%v) leaked sentinel comment: %s", surface.name, confirmed, raw)
+				}
+			}
+		}
+
+		if calls := rec.snapshot(); len(calls) != 0 {
+			t.Errorf("stack_apply with DSA made HTTP calls %v, want 0", calls)
+		}
+		reloaded, err := stack.LoadJob(job.ID)
+		if err != nil || reloaded.Status != "planned" {
+			t.Errorf("job mutated after refused apply: %+v (%v), want status=planned", reloaded, err)
+		}
+	})
+
+	t.Run("positive_control_no_pty_ed25519_stack_plan_and_apply_priced_all_surfaces", func(t *testing.T) {
+		w, fake := withJSONWorld(t)
+		prevLang := i18n.Lang()
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+		writeUserKeys(t, w.dir, "# valid modern key\nno-pty "+edKey+"\n")
+
+		manifestObj := map[string]any{
+			"name": "ed-stack",
+			"vm": map[string]any{
+				"name":  "stack-vm-ed",
+				"image": "Ubuntu 22.04",
+				"zone":  pvZone,
+			},
+		}
+		manifestRaw, err := json.Marshal(manifestObj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(w.dir, "stack.json")
+		if err := os.WriteFile(manifestPath, manifestRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		checkPricedPlan := func(label string, m map[string]any, raw string) string {
+			t.Helper()
+			if m["status"] != "planned" {
+				t.Fatalf("%s status=%v, want planned (%s)", label, m["status"], raw)
+			}
+			jobID, _ := m["job_id"].(string)
+			if jobID == "" {
+				t.Fatalf("%s missing job_id: %s", label, raw)
+			}
+			cost, _ := m["cost"].(map[string]any)
+			total, _ := cost["total_monthly_rub"].(float64)
+			if total <= 0 {
+				t.Fatalf("%s total_monthly_rub=%v, want > 0 (%s)", label, total, raw)
+			}
+			if strings.Contains(raw, "the flavor size is unknown") || strings.Contains(raw, "размер flavor неизвестен") {
+				t.Errorf("%s unexpected unknown-flavor note with valid no-pty ed25519: %s", label, raw)
+			}
+			byComp, _ := cost["by_component"].([]any)
+			foundVM := false
+			for _, item := range byComp {
+				row, _ := item.(map[string]any)
+				if row["component"] == "vm" && row["resource"] == "vm" && row["class"] == "priced" {
+					foundVM = true
+				}
+			}
+			if !foundVM {
+				t.Errorf("%s missing priced vm component in cost.by_component: %s", label, raw)
+			}
+			return jobID
+		}
+
+		// 1. CLI --json stack plan + unconfirmed stack apply.
+		code, out, errOut := runCLI(t, "", "--json", "stack", "plan", "--manifest", manifestPath)
+		if code != 0 {
+			t.Fatalf("CLI --json stack plan exit=%d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
+		}
+		var cliPlan map[string]any
+		if err := json.Unmarshal([]byte(out), &cliPlan); err != nil {
+			t.Fatalf("unmarshal CLI stack plan: %v\n%s", err, out)
+		}
+		cliJobID := checkPricedPlan("CLI --json", cliPlan, out)
+
+		code, applyOut, applyErr := runCLI(t, "", "--json", "stack", "apply", cliJobID)
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("CLI --json stack apply exit=%d, want %d (confirmation_required)\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, applyOut, applyErr)
+		}
+
+		// 2. stdio MCP stack_plan (full VM pricing) + unconfirmed stack_apply.
+		m, raw, isErr := callStdioMCPTool(t, newWorldMCPServer(), "stack_plan", map[string]any{"manifest": manifestObj})
+		if isErr {
+			t.Fatalf("stdio MCP stack_plan failed: %s", raw)
+		}
+		stdioJobID := checkPricedPlan("stdio MCP", m, raw)
+		am, araw, aisErr := callStdioMCPTool(t, newWorldMCPServer(), "stack_apply", map[string]any{"job_id": stdioJobID})
+		if !aisErr || am["status"] != "confirmation_required" {
+			t.Fatalf("stdio MCP stack_apply isErr=%v status=%v, want confirmation_required (%s)", aisErr, am["status"], araw)
+		}
+
+		// 3. HTTP MCP stack_plan succeeds (no false DSA refusal) and unconfirmed
+		//    stack_apply reaches confirmation_required (VM pricing over HTTP MCP
+		//    without an explicit owner public_key is governed by H17).
+		hm, hraw, hisErr := callHTTPMCPTool(t, newWorldMCPServer(), "stack_plan", map[string]any{"manifest": manifestObj})
+		if hisErr || hm["status"] != "planned" {
+			t.Fatalf("HTTP MCP stack_plan isErr=%v status=%v, want planned (%s)", hisErr, hm["status"], hraw)
+		}
+		httpJobID, _ := hm["job_id"].(string)
+		if httpJobID == "" {
+			t.Fatalf("HTTP MCP stack_plan missing job_id: %s", hraw)
+		}
+		ham, haraw, haisErr := callHTTPMCPTool(t, newWorldMCPServer(), "stack_apply", map[string]any{"job_id": httpJobID})
+		if !haisErr || ham["status"] != "confirmation_required" {
+			t.Fatalf("HTTP MCP stack_apply isErr=%v status=%v, want confirmation_required (%s)", haisErr, ham["status"], haraw)
+		}
+
 		if writes := fake.takeWrites(); len(writes) != 0 {
 			t.Errorf("positive control made cloud writes: %v", writes)
 		}

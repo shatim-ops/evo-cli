@@ -29,6 +29,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/stack"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -1870,6 +1871,286 @@ func TestAuthorizedKeysOptions_ModernAcceptedAndDSARejectedZeroCalls(t *testing.
 		}
 		if len(rejected) != 1 || rejected[0].first != 2 {
 			t.Fatalf("rejected = %+v, want line 2 rejected for internal CR", rejected)
+		}
+	})
+}
+
+// F-01 regression (D15/D134): stack_plan and stack_apply with a VM step must
+// reject unsupported ssh-dss (DSA) keys in .evo/user_authorized_keys (and
+// explicit image_metadata on a saved VM step) with CONFIG_INVALID BEFORE any
+// IAM/cloud HTTP calls, BEFORE saving a job plan, and BEFORE asking for
+// consent. Valid no-pty ssh-ed25519 keys succeed with full VM cost calculation.
+func TestStackPlanAndApply_DSAKeysRefusedBeforeHTTPAndConsent(t *testing.T) {
+	const sentinelComment = "SENTINEL-STACK-DSA@example.test"
+	dsaKey := testValidDSAKey(sentinelComment)
+	edKey := testPubKey(t, "ed@example.test")
+
+	newStackWorld := func(t *testing.T) (*Registry, *countingAuthToken, *faultCloud, string, string) {
+		t.Helper()
+		home := stackHome(t)
+		dir := t.TempDir()
+		base := &faultCloud{}
+		cloud := &ubuntuMetaFaultCloud{faultCloud: base}
+		tok := &countingAuthToken{}
+		deployKey := testPubKey(t, "agent@evo")
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			var buf bytes.Buffer
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID: faultProject,
+					Region:    faultZone,
+					ImageID:   faultImage,
+					Flavor:    "low-1-1",
+					DiskSize:  10,
+					KeyID:     "k",
+					Secret:    "s",
+				},
+				Auth:      tok,
+				Cloud:     cloud,
+				Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+				StateDir:  dir,
+				SSHPubKey: deployKey,
+			}, nil
+		})
+		r.SetStateDir(dir)
+		return r, tok, base, dir, home
+	}
+
+	writeUserKeys := func(t *testing.T, dir, content string) {
+		t.Helper()
+		keyDir := config.DataDir(dir)
+		if err := os.MkdirAll(keyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(keyDir, userKeysFile), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	jobsCount := func(t *testing.T, home string) int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(config.DataDir(home), "stack-jobs"))
+		if os.IsNotExist(err) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+				n++
+			}
+		}
+		return n
+	}
+
+	vmManifest := map[string]any{
+		"name": "app",
+		"vm": map[string]any{
+			"name":   "web",
+			"flavor": "low-1-1",
+			"image":  "ubuntu-22.04",
+			"zone":   faultZone,
+		},
+	}
+
+	dsaFiles := []struct {
+		name     string
+		content  string
+		wantLine string
+	}{
+		{"comment_and_no_pty_dsa", "# test\nno-pty " + dsaKey + "\n", "2"},
+		{"mixed_ed25519_and_dsa", edKey + "\n" + dsaKey + "\n", "2"},
+		{"bare_dsa_line_1", dsaKey + "\n", "1"},
+	}
+
+	for _, tc := range dsaFiles {
+		t.Run("stack_plan_dsa_zero_calls_"+tc.name, func(t *testing.T) {
+			for _, lang := range []struct {
+				code      string
+				wantWhere string
+			}{
+				{i18n.EN, "line " + tc.wantLine},
+				{i18n.RU, "строка " + tc.wantLine},
+			} {
+				prev := i18n.Lang()
+				i18n.SetLang(lang.code)
+				t.Cleanup(func() { i18n.SetLang(prev) })
+
+				r, tok, base, dir, home := newStackWorld(t)
+				writeUserKeys(t, dir, tc.content)
+
+				text, isErr := r.handlers["stack_plan"](context.Background(), map[string]any{"manifest": vmManifest})
+				if !isErr {
+					t.Fatalf("[%s] stack_plan unexpectedly succeeded: %s", lang.code, text)
+				}
+				resp := faultJSON(t, text)
+				if resp["reason"] != clierrors.CodeConfigInvalid {
+					t.Fatalf("[%s] stack_plan reason=%v, want %s (%s)", lang.code, resp["reason"], clierrors.CodeConfigInvalid, text)
+				}
+				errMsg, _ := resp["error"].(string)
+				if !strings.Contains(errMsg, "ssh-dss (DSA)") || !strings.Contains(errMsg, userKeysFile) || !strings.Contains(errMsg, lang.wantWhere) {
+					t.Errorf("[%s] stack_plan error=%q missing ssh-dss (DSA) / %s / %q", lang.code, errMsg, userKeysFile, lang.wantWhere)
+				}
+				if strings.Contains(text, sentinelComment) || strings.Contains(text, real1024DSAPubBlobB64[:24]) {
+					t.Errorf("[%s] stack_plan leaked raw DSA key or comment: %s", lang.code, text)
+				}
+				if tok.calls.Load() != 0 {
+					t.Errorf("[%s] stack_plan made %d IAM token call(s), want 0", lang.code, tok.calls.Load())
+				}
+				if calls := base.callLog(); len(calls) != 0 {
+					t.Errorf("[%s] stack_plan made cloud calls %v, want 0", lang.code, calls)
+				}
+				if n := jobsCount(t, home); n != 0 {
+					t.Errorf("[%s] stack_plan persisted %d job(s), want 0", lang.code, n)
+				}
+			}
+		})
+	}
+
+	t.Run("stack_plan_without_vm_not_blocked_by_dsa_user_keys", func(t *testing.T) {
+		r, _, _, dir, _ := newStackWorld(t)
+		writeUserKeys(t, dir, "no-pty "+dsaKey+"\n")
+
+		text, isErr := r.handlers["stack_plan"](context.Background(), map[string]any{
+			"manifest": map[string]any{
+				"name": "novm",
+				"vpc":  map[string]any{"name": "net"},
+			},
+		})
+		if isErr {
+			t.Fatalf("stack_plan without VM failed: %s", text)
+		}
+		if got := faultJSON(t, text)["status"]; got != "planned" {
+			t.Fatalf("status=%v, want planned (%s)", got, text)
+		}
+	})
+
+	t.Run("stack_apply_refused_before_consent_when_user_keys_change_to_dsa", func(t *testing.T) {
+		prev := i18n.Lang()
+		i18n.SetLang(i18n.EN)
+		t.Cleanup(func() { i18n.SetLang(prev) })
+
+		r, tok, base, dir, _ := newStackWorld(t)
+		var vpcCalls atomic.Int32
+		r.handlers["vpc_create"] = func(context.Context, map[string]any) (string, bool) {
+			vpcCalls.Add(1)
+			return toJSON(map[string]any{"operation_id": "op-1"}), false
+		}
+		// Simulate a previously saved job (with VPC + VM) before DSA entered user_authorized_keys.
+		job := stack.Plan(stack.Manifest{
+			Name: "preplanned",
+			VPC:  &stack.VPCSpec{Name: "net"},
+			VM:   &stack.VMSpec{Name: "web", Flavor: "low-1-1", Image: faultImage, Zone: faultZone},
+		})
+		job.ProjectID = faultProject
+		if err := job.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		writeUserKeys(t, dir, "# test\nno-pty "+dsaKey+"\n")
+
+		for _, confirmed := range []bool{false, true} {
+			text, isErr := r.handlers["stack_apply"](context.Background(), map[string]any{
+				"job_id":    job.ID,
+				"confirmed": confirmed,
+			})
+			if !isErr {
+				t.Fatalf("stack_apply(confirmed=%v) unexpectedly succeeded: %s", confirmed, text)
+			}
+			resp := faultJSON(t, text)
+			if resp["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("stack_apply(confirmed=%v) reason=%v status=%v, want %s (%s)", confirmed, resp["reason"], resp["status"], clierrors.CodeConfigInvalid, text)
+			}
+			if resp["status"] == "confirmation_required" {
+				t.Fatalf("stack_apply(confirmed=%v) asked for confirmation despite DSA key: %s", confirmed, text)
+			}
+			if errMsg, _ := resp["error"].(string); !strings.Contains(errMsg, "ssh-dss (DSA)") || !strings.Contains(errMsg, "line 2") {
+				t.Errorf("stack_apply(confirmed=%v) error=%q missing ssh-dss (DSA) / line 2", confirmed, errMsg)
+			}
+			if strings.Contains(text, sentinelComment) {
+				t.Errorf("stack_apply(confirmed=%v) leaked raw comment: %s", confirmed, text)
+			}
+		}
+		if tok.calls.Load() != 0 || len(base.callLog()) != 0 || vpcCalls.Load() != 0 {
+			t.Errorf("stack_apply made calls: iam=%d cloud=%v vpc=%d, want all 0", tok.calls.Load(), base.callLog(), vpcCalls.Load())
+		}
+		reloaded, err := stack.LoadJob(job.ID)
+		if err != nil || reloaded.Status != "planned" {
+			t.Errorf("job after refused apply: %+v (%v), want status=planned", reloaded, err)
+		}
+	})
+
+	t.Run("stack_apply_refused_before_consent_for_explicit_dsa_in_saved_vm_step", func(t *testing.T) {
+		prev := i18n.Lang()
+		i18n.SetLang(i18n.EN)
+		t.Cleanup(func() { i18n.SetLang(prev) })
+
+		r, tok, base, _, _ := newStackWorld(t)
+		job := stack.Plan(stack.Manifest{
+			Name: "explicit-dsa",
+			VM:   &stack.VMSpec{Name: "web", Flavor: "low-1-1", Image: faultImage, Zone: faultZone},
+		})
+		job.ProjectID = faultProject
+		job.Steps[0].Args["image_metadata"] = map[string]any{"public_key": "no-pty " + dsaKey}
+		if err := job.Save(); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, confirmed := range []bool{false, true} {
+			text, isErr := r.handlers["stack_apply"](context.Background(), map[string]any{
+				"job_id":    job.ID,
+				"confirmed": confirmed,
+			})
+			if !isErr {
+				t.Fatalf("stack_apply(confirmed=%v) unexpectedly succeeded: %s", confirmed, text)
+			}
+			resp := faultJSON(t, text)
+			if resp["reason"] != clierrors.CodeConfigInvalid {
+				t.Fatalf("stack_apply(confirmed=%v) reason=%v, want %s (%s)", confirmed, resp["reason"], clierrors.CodeConfigInvalid, text)
+			}
+			if errMsg, _ := resp["error"].(string); !strings.Contains(errMsg, "ssh-dss (DSA)") || !strings.Contains(errMsg, "public_key") {
+				t.Errorf("stack_apply(confirmed=%v) error=%q missing ssh-dss (DSA) / public_key", confirmed, errMsg)
+			}
+		}
+		if tok.calls.Load() != 0 || len(base.callLog()) != 0 {
+			t.Errorf("stack_apply made calls: iam=%d cloud=%v, want 0", tok.calls.Load(), base.callLog())
+		}
+	})
+
+	t.Run("stack_plan_and_apply_control_no_pty_ed25519_succeeds_and_prices_vm", func(t *testing.T) {
+		prev := i18n.Lang()
+		i18n.SetLang(i18n.EN)
+		t.Cleanup(func() { i18n.SetLang(prev) })
+
+		r, _, _, dir, _ := newStackWorld(t)
+		writeUserKeys(t, dir, "# valid modern key\nno-pty "+edKey+"\n")
+
+		planText, isErr := r.handlers["stack_plan"](context.Background(), map[string]any{"manifest": vmManifest})
+		if isErr {
+			t.Fatalf("stack_plan with no-pty ed25519 failed: %s", planText)
+		}
+		planResp := faultJSON(t, planText)
+		if planResp["status"] != "planned" {
+			t.Fatalf("status=%v, want planned (%s)", planResp["status"], planText)
+		}
+		cost, _ := planResp["cost"].(map[string]any)
+		total, _ := cost["total_monthly_rub"].(float64)
+		if total <= 0 {
+			t.Fatalf("total_monthly_rub=%v, want > 0 (%s)", total, planText)
+		}
+		if strings.Contains(planText, "the flavor size is unknown") {
+			t.Errorf("unexpected unknown-flavor note with valid no-pty ed25519: %s", planText)
+		}
+		jobID, _ := planResp["job_id"].(string)
+		applyText, isErr := r.handlers["stack_apply"](context.Background(), map[string]any{"job_id": jobID})
+		if !isErr {
+			t.Fatalf("unconfirmed stack_apply should ask for confirmation: %s", applyText)
+		}
+		applyResp := faultJSON(t, applyText)
+		if applyResp["status"] != "confirmation_required" {
+			t.Fatalf("unconfirmed stack_apply status=%v, want confirmation_required (%s)", applyResp["status"], applyText)
 		}
 	})
 }
