@@ -951,6 +951,10 @@ type VMDetail struct {
 	Name       string        `json:"name"`
 	State      string        `json:"state"`
 	Interfaces []VMInterface `json:"interfaces"`
+	// InterfacesUnknown is true when the JSON payload omitted the "interfaces"
+	// field or returned null, distinct from an explicit empty array
+	// "interfaces": [] confirming the VM has no interfaces.
+	InterfacesUnknown bool `json:"-"`
 	// Image is the image the VM was made of (image{id,name} of the card;
 	// the item of the list of VMs carries none).
 	Image *ZoneRef `json:"image,omitempty"`
@@ -964,6 +968,34 @@ type VMDetail struct {
 	// SerialReady is is_serial_ready of the card: the serial console is
 	// ready on the VM; nil when the answer carries none (vm_console).
 	SerialReady *bool `json:"is_serial_ready,omitempty"`
+}
+
+// UnmarshalJSON decodes a VM card and tracks whether "interfaces" was omitted
+// or null (InterfacesUnknown), distinct from an explicit empty array
+// "interfaces": [].
+func (d *VMDetail) UnmarshalJSON(b []byte) error {
+	type plain VMDetail
+	var raw struct {
+		plain
+		Interfaces json.RawMessage `json:"interfaces"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*d = VMDetail(raw.plain)
+	trimmed := bytes.TrimSpace(raw.Interfaces)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		d.Interfaces = nil
+		d.InterfacesUnknown = true
+		return nil
+	}
+	var ifaces []VMInterface
+	if err := json.Unmarshal(trimmed, &ifaces); err != nil {
+		return err
+	}
+	d.Interfaces = ifaces
+	d.InterfacesUnknown = false
+	return nil
 }
 
 // AttachedFloatingIP is the address and ID of the first floating IP bound to

@@ -89,7 +89,7 @@ func (s *Registry) planVpcCreate(ctx context.Context, args map[string]any) (*Pla
 		return nil, fmt.Errorf(i18n.T("check the name is free: list VPCs: %w", "проверка, что имя свободно: список VPC: %w"), err)
 	}
 	if id, st, ok := takenName(existing, name); ok {
-		return answered(nameTakenResult("VPC", name, id, st, "vpc_get id="+id)), nil
+		return answered(nameTakenResult("VPC", name, id, st, "vpc_get id="+quoteCloud(id))), nil
 	}
 	preview := map[string]any{
 		"message": i18n.Tf("vpc_create creates a new VPC %q (async).",
@@ -178,14 +178,18 @@ func (s *Registry) handleVpcRoutes(ctx context.Context, args map[string]any) (st
 	return toJSON(map[string]any{"routes": out}), false
 }
 
+func routeNextHopNotBoth() error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.T("pass one next hop: next_hop_vm_id, next_hop_vip_id or next_hop_magic_router_id",
+			"укажите один следующий узел: next_hop_vm_id, next_hop_vip_id или next_hop_magic_router_id"), "")
+}
+
 // routeNextHop builds the nextHop object from vm_id+interface_id, vip_id, or magic_router_id.
 // Two next hops given, or one of only spaces, is USAGE: the first of vm,
 // vip and magic router was taken and the others dropped without a word
 // (break r4, R4-11, as vm_get).
 func routeNextHop(args map[string]any) (map[string]any, error) {
-	ref, key, err := oneOfArgs(args, clierrors.New(clierrors.CodeUsage,
-		i18n.T("pass one next hop: next_hop_vm_id, next_hop_vip_id or next_hop_magic_router_id",
-			"укажите один следующий узел: next_hop_vm_id, next_hop_vip_id или next_hop_magic_router_id"), ""),
+	ref, key, err := oneOfArgs(args, routeNextHopNotBoth(),
 		"next_hop_vm_id", "next_hop_vip_id", "next_hop_magic_router_id")
 	if err != nil {
 		return nil, err

@@ -50,32 +50,32 @@ func (s *Registry) registerTools() {
 	s.tools = []Tool{
 		{
 			Name:        "deploy",
-			Description: "Deploy the local compose project to a VM evo-<project_name> (billed on creation) with a public floating IP. It uploads the compose files over SSH and runs them. Ports open from cidr in the zone's shared security group. Works in evo's directory (MCP: server's). Updates ask too (compose_changed).",
+			Description: "Deploy the local compose project to a VM evo-<project_name> (billed on creation) with a public floating IP. Uploads the compose files over SSH, runs them. Ports open from cidr in the zone's shared security group. Works in evo's directory (MCP: server's). Updates ask too (compose_changed).",
 			InputSchema: objSchema(map[string]any{
 				"compose_file": strProp("Default: docker-compose.yml."),
-				"flavor":       strProp("Default: 'auto'."),
+				"flavor":       strProp("Default: auto."),
 				"region":       strProp("Zone UUID."),
-				"project_id":   strProp("Project UUID."),
-				"image_id":     strProp("Image UUID."),
-				"image":        strProp("Ubuntu or Debian; excludes Astra, Alt, RED OS."),
-				"disk_size":    atLeast(0, intProp("Boot disk GB (default 10 or min_disk).")),
+				"project_id":   uuidProp("Project UUID."),
+				"image_id":     uuidProp("Image UUID."),
+				"image":        strProp("Ubuntu or Debian (no Astra/Alt/RED OS)."),
+				"disk_size":    atLeast(0, intProp("Boot GB (default 10 or min_disk).")),
 				"force":        boolProp("Redeploy unchanged files."),
 				"cidr":         cidrProp(portsCidrDesc),
-				"compose_hash": strProp("next_args: consented hash"),
+				"compose_hash": strProp("next_args: hash."),
 				"confirmed":    confirmedProp(),
 			}),
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
-				"Returns ssh/access_file for the owner, state_dir (key, state).",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP; " +
+				"ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
 				"region":     strProp("Zone"),
-				"project_id": strProp("ID"),
+				"project_id": uuidProp("ID"),
 				"image":      strProp("Image"),
-				"image_id":   strProp("UUID"),
+				"image_id":   uuidProp("UUID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
 					"description": "Fields"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
@@ -83,7 +83,7 @@ func (s *Registry) registerTools() {
 				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, SG)"),
 				"disk_size":    atLeast(0, intProp("GB")),
 				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("Private VM, no public IP."),
+				"no_public_ip": boolProp("Private VM"),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -212,13 +212,13 @@ func (s *Registry) registerTools() {
 				"A Marketplace image needs user_data_template and image_metadata for every {{ var }}. Async: poll image_get until ready=true.",
 			InputSchema: objSchema(map[string]any{
 				"name":               strProp("Unique image name."),
-				"disk_id":            strProp("Disk UUID."),
+				"disk_id":            uuidProp("Disk UUID."),
 				"display_name":       strProp("Console name."),
-				"description":        strProp("At most 255 characters."),
+				"description":        strProp("At most 255 chars."),
 				"zone":               strProp("Zone name or UUID; must be the disk's."),
 				"min_cpu":            atLeast(0, intProp("Minimum vCPUs.")),
 				"min_ram":            atLeast(0, intProp("Minimum RAM, GB.")),
-				"min_disk":           atLeast(0, intProp("Minimum boot disk, GB: at least the image size.")),
+				"min_disk":           atLeast(0, intProp("Minimum boot disk, GB (>= image size).")),
 				"user_data_template": strProp("cloud-init template (Jinja)."),
 				"image_metadata": map[string]any{
 					"type":  "array",
@@ -259,7 +259,7 @@ func (s *Registry) registerTools() {
 			Name:        "deploy_plan",
 			Description: "Read-only VM plan: size, image, zone, disk, cost (no license), plan_id. Show the person, then deploy_apply.",
 			InputSchema: objSchema(map[string]any{
-				"base_plan_id": strProp("Patch plan_id."),
+				"base_plan_id": planIDProp("Patch plan_id."),
 				"product":      strProp("Product."),
 				"mode":         strProp("auto or manual."),
 				"cpu":          intProp("vCPUs."),
@@ -284,7 +284,7 @@ func (s *Registry) registerTools() {
 			Name:        "deploy_apply",
 			Description: "Creates only the VM, without the application, from a plan of deploy_plan (STEP 2 of the deploy wizard): a compose project goes through deploy. Its own VM (in this folder's state, or made by this plan) is adopted, not duplicated; another VM with the plan's name is refused with existing_id. Returns vm_id, public_ip, ssh or access_file (a path relative to the evo configuration directory for the owner when login needs a generated password); a VM not running within ~45 s (MCP) gives status creating with vm_status, access_file when applicable, and next_tool/next_args: repeat the same call to finish it.",
 			InputSchema: objSchema(map[string]any{
-				"plan_id":      strProp("The plan_id returned by deploy_plan."),
+				"plan_id":      planIDProp("The plan_id returned by deploy_plan."),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -435,8 +435,8 @@ func (s *Registry) registerTools() {
 				"master_count":      intProp("Control-plane nodes: 1, 3 or 5 (default 1)."),
 				"zone":              strProp("Control-plane zone name or UUID (default: subnet's, else platform's)."),
 				"subnet_id":         strProp("Control-plane VIP subnet in the cluster's zone: UUID or name (default: main subnet)."),
-				"cluster_sa_id":     strProp("Cluster service-account UUID (default: the agent's own)."),
-				"kube_api_internet": boolPropTrue("Publish kube-apiserver to the internet (default true)."),
+				"cluster_sa_id":     uuidProp("Cluster service-account UUID (default: the agent's own)."),
+				"kube_api_internet": boolPropTrue("Public kube-apiserver (default true)."),
 			}),
 		},
 		{
@@ -447,8 +447,8 @@ func (s *Registry) registerTools() {
 				"version": strProp("Kubernetes version."), "flavor": strProp("Control-plane flavor name."),
 				"cpu": intProp("Control-plane vCPUs."), "ram_gb": intProp("Control-plane RAM GB."),
 				"master_count": intProp("1, 3 or 5 (default 1)."), "zone": strProp("Zone name or UUID (as in k8s_plan)."),
-				"subnet_id": strProp("Control-plane VIP subnet UUID or name, of the cluster's zone."), "cluster_sa_id": strProp("Cluster service-account UUID."),
-				"kube_api_internet": boolPropTrue("Publish kube-apiserver to the internet (default true)."),
+				"subnet_id": strProp("Control-plane VIP subnet UUID or name, of the cluster's zone."), "cluster_sa_id": uuidProp("Cluster service-account UUID."),
+				"kube_api_internet": boolPropTrue("Public kube-apiserver (default true)."),
 				"confirmed":         confirmedProp(),
 			}),
 		},
@@ -456,7 +456,7 @@ func (s *Registry) registerTools() {
 			Name:        "k8s_kubeconfig",
 			Description: "Get the kubeconfig of a Managed Kubernetes cluster. By default it embeds a static bearer token (TTL ~1h): the raw Cloud.ru kubeconfig needs the 'cloudlogin' exec plugin. The answer holds that token: a secret — do not print it or pass it on. embed_token=false gives the raw one.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id":  strProp("Cluster UUID."),
+				"cluster_id":  uuidProp("Cluster UUID."),
 				"network":     enumProp("NETWORK_TYPE_PUBLIC or NETWORK_TYPE_PRIVATE (default: cluster default).", "NETWORK_TYPE_PUBLIC", "NETWORK_TYPE_PRIVATE"),
 				"embed_token": boolPropTrue("Embed a static bearer token (default true)."),
 			}, "cluster_id"),
@@ -483,14 +483,14 @@ func (s *Registry) registerTools() {
 			Name:        "k8s_operation",
 			Description: "Poll a Managed Kubernetes async operation by id (from k8s_create, k8s_delete and the node pool changes). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"operation_id": strProp("Operation id, as the call that started it returned. Required."),
+				"operation_id": uuidProp("Operation id, as the call that started it returned. Required."),
 				"wait_seconds": opWaitProp(),
 			}, "operation_id"),
 		},
 		{
 			Name:        "k8s_nodepools",
 			Description: "List node pools of one Managed Kubernetes cluster (name, state, desired/ready nodes). Read-only. The API has no list across clusters: get cluster_id from k8s_list.",
-			InputSchema: objSchema(map[string]any{"cluster_id": strProp("Cluster UUID (from k8s_list). Required.")}, "cluster_id"),
+			InputSchema: objSchema(map[string]any{"cluster_id": uuidProp("Cluster UUID (from k8s_list). Required.")}, "cluster_id"),
 		},
 		{
 			Name:        "k8s_nodepool_get",
@@ -528,14 +528,14 @@ func (s *Registry) registerTools() {
 			Name:        "k8s_add_nodepool",
 			Description: "Add a worker node pool to a Managed Kubernetes cluster (pods need workers; a fresh cluster has none). Async. A 503 'no healthy upstream' of the node-pool backend is transient: retry.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id":        strProp("Cluster UUID."),
+				"cluster_id":        uuidProp("Cluster UUID."),
 				"name":              strProp("Pool name, 4-60 (default nodepool-1)."),
 				"count":             atLeast(1, intProp("Worker nodes, fixed (default 2).")),
 				"flavor":            strProp("Node flavor (k8s_options); overrides cpu/ram_gb."),
 				"cpu":               atLeast(1, intProp("Node vCPUs (default 2).")),
 				"ram_gb":            atLeast(1, intProp("Node RAM, GB (default 4).")),
 				"disk_gb":           atLeast(10, intProp("Node disk, GB (default 20).")),
-				"zone":              strProp("Zone name (default: the control plane's; refused when the cluster does not report it)."),
+				"zone":              strProp("Zone name (default: control plane's; refused if cluster omits it)."),
 				"nodes_subnet_id":   strProp("Subnet UUID or name (default: one of the zone)."),
 				"security_group_id": strProp("Security group UUID or name (default: the zone's SSH-access)."),
 				"confirmed":         confirmedProp(),
@@ -562,10 +562,10 @@ func (s *Registry) registerTools() {
 			Name:        "k8s_add_addon",
 			Description: "Install a Managed Kubernetes addon. Read-only preview: chosen version, namespace, release requirements and cluster checks (Kubernetes version, ready workers); what cannot be checked is in not_checked, a certain mismatch is refused. Async: status installing with operation_id; ready when the addon's pods run (k8s_kubectl get pods -n <namespace>). Pods in ImagePullBackOff may mean the cluster has no internet egress (snat_create).",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id":   strProp("Cluster UUID."),
+				"cluster_id":   uuidProp("Cluster UUID."),
 				"name":         strProp("Addon name (k8s_addons)."),
 				"version":      strProp("App version from k8s_addon_versions; an addon_version only if the newest of its app version. Default: newest ACTIVE."),
-				"config":       map[string]any{"type": "object", "description": "Configuration per the release's schema (k8s_addon_versions full=true), a JSON object or a string of one. Default: the addon's last configuration in the cluster, else its defaults."},
+				"config":       map[string]any{"type": "object", "description": "Configuration per the release's schema (k8s_addon_versions full=true), JSON object or string. Default: the addon's last configuration in the cluster, else its defaults."},
 				"resolve_mode": enumProp("Addon objects in the cluster: NONE (default) keeps them, install may fail; OVERWRITE replaces them.", mk8s.ResolveModes...),
 				"confirmed":    confirmedProp(),
 			}, "cluster_id", "name"),
@@ -574,7 +574,7 @@ func (s *Registry) registerTools() {
 			Name:        "k8s_kubectl",
 			Description: "Run a known kubectl command on a cluster (token embedded; unknown verbs refused). Read verbs (get/describe/logs/top/events/'rollout status'/explain/…) run freely. Mutating verbs (create/delete/patch/scale/label/'rollout restart'/exec/cordon/…) require confirmed=true after the user approves, as do -f/--filename, -k/--kustomize, --output-directory, --cache-dir or file -o (go-template-file=…, jsonpath-file=…, custom-columns-file=…). Every call runs the command again: a repeated mutating verb is a new change. Output masks --from-literal/env/--set credential keys, --docker-password and URL passwords, not other args; stopped_at_limit omits secret next_args (re-supply them). Prefer k8s_apply/k8s_helm.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID."),
+				"cluster_id": uuidProp("Cluster UUID."),
 				"args":       strProp("kubectl arguments as a single string, e.g. \"get pods -A -o wide\"."),
 				"confirmed":  confirmedPropNote("Only for mutating verbs; read verbs need none."),
 			}, "cluster_id", "args"),
@@ -583,7 +583,7 @@ func (s *Registry) registerTools() {
 			Name:        "k8s_apply",
 			Description: "Apply a Kubernetes manifest (YAML/JSON, may be multi-document) to a cluster, like `kubectl apply -f -`. Every call applies the manifest again; what changes is the cluster's to decide. A fresh cluster needs egress (snat_create) to pull public images, and CRDs (e.g. ServiceMonitor) must exist before objects that use them.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID."),
+				"cluster_id": uuidProp("Cluster UUID."),
 				"manifest":   strProp("The manifest YAML/JSON to apply (multi-doc allowed)."),
 				"namespace":  strProp("Namespace to apply into (optional; manifests may set their own)."),
 				"confirmed":  confirmedProp(),
@@ -593,7 +593,7 @@ func (s *Registry) registerTools() {
 			Name:        "k8s_helm",
 			Description: "Helm: install/upgrade/uninstall require confirmed=true after the user approves. Every call runs helm again; repeated install/upgrade updates the same release; MCP: deploying, then status. Needs egress (snat_create). Output masks set/values credential keys and URL passwords, not other keys; stopped_at_limit drops secret next_args and consent.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID."),
+				"cluster_id": uuidProp("Cluster UUID."),
 				"action":     strProp("install | upgrade | uninstall | list | status."),
 				"release":    strProp("Release name (except list)."),
 				"chart":      strProp("Chart ref, e.g. 'bitnami/nginx'."),
@@ -756,7 +756,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "iam_service_accounts",
 			Description: "List IAM service accounts for a project (id, name, email, type, enabled). Read-only. Use this to find a cluster_sa_id for k8s_create, or to audit service accounts.",
-			InputSchema: objSchema(map[string]any{"project_id": strProp("Project UUID (default: current project).")}),
+			InputSchema: objSchema(map[string]any{"project_id": uuidProp("Project UUID (default: current project).")}),
 		},
 		{
 			Name:        "org_projects",
@@ -766,7 +766,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "org_quotas",
 			Description: "List quota usages (resource code, its name, unit and product where the quota-type catalogue names them, limit, current usage) — for capacity planning. Read-only. Optionally scope to a project_id. (May be permission-limited depending on the service account's rights.)",
-			InputSchema: objSchema(map[string]any{"project_id": strProp("Project UUID to scope quotas to (optional).")}),
+			InputSchema: objSchema(map[string]any{"project_id": uuidProp("Project UUID to scope quotas to (optional).")}),
 		},
 		{
 			Name:        "agent_skill",
@@ -816,7 +816,7 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(map[string]any{
 				"name":                 strProp("Name for the SNAT gateway (required)."),
 				"zone":                 strProp("Availability-zone NAME (e.g. 'ru.AZ-2'). Optional; resolved to a UUID. Defaults to the configured region."),
-				"availability_zone_id": strProp("Availability-zone UUID (alternative to 'zone')."),
+				"availability_zone_id": uuidProp("Availability-zone UUID (alternative to 'zone')."),
 				"confirmed":            confirmedProp(),
 			}, "name"),
 		},
@@ -859,7 +859,7 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(map[string]any{
 				"name":                  strProp("Name."),
 				"version":               strProp("PG version."),
-				"specification_id":      strProp("Spec UUID (or cpu+ram)."),
+				"specification_id":      uuidProp("Spec UUID (or cpu+ram)."),
 				"cpu":                   intProp("vCPU."),
 				"ram":                   intProp("RAM GB."),
 				"storage_gb":            atLeast(1, intProp("Disk GB.")),
@@ -887,7 +887,7 @@ func (s *Registry) registerTools() {
 			Name:        "pg_operation",
 			Description: "Poll a Managed PostgreSQL async operation by id (returned by pg_create/pg_delete/pg_backup_create). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"operation_id": strProp("Operation UUID. Required."),
+				"operation_id": uuidProp("Operation UUID. Required."),
 				"wait_seconds": opWaitProp(),
 			}, "operation_id"),
 		},
@@ -910,7 +910,7 @@ func (s *Registry) registerTools() {
 			Name:        "kafka_specs",
 			Description: "List Managed Kafka flavor specifications (id, cpu, memory_gb, min_storage_gb, min/max_brokers) for a version. Read-only. Use to choose specification_id for kafka_create.",
 			InputSchema: objSchema(map[string]any{
-				"version_id": strProp("Version UUID (from kafka_versions); optional — defaults to latest."),
+				"version_id": uuidProp("Version UUID (from kafka_versions); optional — defaults to latest."),
 				"zone":       strProp("Zone name (ru.AZ-2) or UUID. Default: the configured region's, else ru.AZ-2."),
 			}),
 		},
@@ -919,12 +919,12 @@ func (s *Registry) registerTools() {
 			Description: "Create a Managed Kafka cluster. Refuses a taken name. Default subnet: the main subnet of the configured zone, else of the first zone with one (ru.AZ-2 first); its zone hosts the cluster. Default brokers: spec min_brokers, else 1 (no replication). Controllers: combined; dedicated (controller_spec): Cloud.ru console only.",
 			InputSchema: objSchema(map[string]any{
 				"name":             strProp("Cluster name, 2-63 characters."),
-				"version_id":       strProp("Kafka version UUID. Default: latest."),
-				"specification_id": strProp("Specification UUID, or cpu and ram."),
+				"version_id":       uuidProp("Kafka version UUID. Default: latest."),
+				"specification_id": uuidProp("Spec UUID or cpu and ram."),
 				"cpu":              intProp("vCPU, with ram: picks the spec."),
 				"ram":              intProp("RAM GB, with cpu."),
 				"storage_gib":      atLeast(1, intProp("Disk, GiB. Default: the spec minimum.")),
-				"brokers":          intProp("Broker count, 3 for a replicated cluster; checked against the spec's min/max_brokers, if any."),
+				"brokers":          intProp("Brokers (3 for replication; checked against spec min/max_brokers)."),
 				"ui_enabled":       boolProp("Kafka UI (default false)."),
 				"subnet_id":        strProp("Subnet UUID or name."),
 				"description":      strProp("Description."),
@@ -943,7 +943,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "kafka_operation",
 			Description: "Poll a Managed Kafka async operation by id (from kafka_create/kafka_delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
-			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
+			InputSchema: objSchema(map[string]any{"operation_id": uuidProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
 			Name:        "redis_list",
@@ -964,22 +964,22 @@ func (s *Registry) registerTools() {
 			Name:        "redis_specs",
 			Description: "List Managed Redis flavor specifications (id, cpu, memory_gb, deployment_mode, min_storage_gb) for a version. Read-only. Use to choose specification_id for redis_create.",
 			InputSchema: objSchema(map[string]any{
-				"version_id": strProp("Version UUID (from redis_versions); optional — defaults to latest."),
+				"version_id": uuidProp("Version UUID (from redis_versions); optional — defaults to latest."),
 				"zone":       strProp("Zone name (ru.AZ-2) or UUID. Default: the configured region's, else ru.AZ-2."),
 			}),
 		},
 		{
 			Name:        "redis_create",
-			Description: "Create a Managed Redis cluster. Unique name, all hosts in the subnet's zone. MASTER_REPLICA: three billed hosts per shard. STANDALONE: one. paid_unpriced: billable, no estimate. Rates: " + engine.TariffURL(engine.ResourceRedis),
+			Description: "Create a Managed Redis cluster. Unique name; all hosts in subnet's zone. MASTER_REPLICA: three billed hosts per shard. STANDALONE: 1. paid_unpriced: billable, no estimate. Rates: " + engine.TariffURL(engine.ResourceRedis),
 			InputSchema: objSchema(map[string]any{
 				"name":             strProp("Cluster name."),
-				"version_id":       strProp("Version UUID. Default: latest."),
-				"specification_id": strProp("Spec UUID or cpu + ram."),
+				"version_id":       uuidProp("Version UUID. Default: latest."),
+				"specification_id": uuidProp("Spec UUID or cpu+ram."),
 				"cpu":              intProp("vCPU with ram."),
-				"ram":              intProp("RAM in GB."),
-				"storage_gb":       atLeast(1, intProp("Disk, GB. Default: the spec minimum.")),
+				"ram":              intProp("RAM GB."),
+				"storage_gb":       atLeast(1, intProp("Disk GB (default spec min).")),
 				"shards":           intProp("Shards, 1-8 (default 1)."),
-				"replicas":         intProp("Per shard excluding master: 2 by default, 0 for STANDALONE. redis_get includes master."),
+				"replicas":         intProp("Per shard without master (default 2; 0 for STANDALONE; redis_get counts master)."),
 				"type":             enumProp("Default: MASTER_REPLICA.", "MASTER_REPLICA", "STANDALONE"),
 				"subnet_id":        strProp("UUID or name. Default: zone's main subnet, else another zone's."),
 				"description":      strProp("Description."),
@@ -998,20 +998,20 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "redis_operation",
 			Description: "Poll a Managed Redis async operation by id (from redis_create/redis_delete). Returns {done, error, elapsed_sec, resource_status}. wait_seconds includes API reads. At the limit, returns the last observed state or an error if no poll succeeded. Read-only.",
-			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
+			InputSchema: objSchema(map[string]any{"operation_id": uuidProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
 			Name:        "pg_databases",
 			Description: "List databases in a PostgreSQL cluster (name, owner, size). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID (from pg_list). Required."),
+				"cluster_id": uuidProp("Cluster UUID (from pg_list). Required."),
 			}, "cluster_id"),
 		},
 		{
 			Name:        "pg_db_create",
 			Description: "Create a database in a PostgreSQL cluster. The preview does not check the name is free (pg_databases).",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID. Required."),
+				"cluster_id": uuidProp("Cluster UUID. Required."),
 				"name":       strProp("Database name. Required."),
 				"owner":      strProp("Owning user (from pg_users). Required."),
 				"lc_collate": strProp("Collation locale (optional, default C)."),
@@ -1032,14 +1032,14 @@ func (s *Registry) registerTools() {
 			Name:        "pg_users",
 			Description: "List users of a PostgreSQL cluster (name, granted roles). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID (from pg_list). Required."),
+				"cluster_id": uuidProp("Cluster UUID (from pg_list). Required."),
 			}, "cluster_id"),
 		},
 		{
 			Name:        "pg_user_create",
 			Description: "Create a user in a PostgreSQL cluster. The preview does not check the name is free (pg_users). The password is never echoed back.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID. Required."),
+				"cluster_id": uuidProp("Cluster UUID. Required."),
 				"name":       strProp("User name. Required."),
 				"password":   strProp("User password. Required."),
 				"confirmed":  confirmedProp(),
@@ -1058,14 +1058,14 @@ func (s *Registry) registerTools() {
 			Name:        "pg_backups",
 			Description: "List backups of a PostgreSQL cluster (name, status, size, timestamps). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID (from pg_list). Required."),
+				"cluster_id": uuidProp("Cluster UUID (from pg_list). Required."),
 			}, "cluster_id"),
 		},
 		{
 			Name:        "pg_backup_create",
 			Description: "Start a manual backup of a PostgreSQL cluster (async).",
 			InputSchema: objSchema(map[string]any{
-				"cluster_id": strProp("Cluster UUID. Required."),
+				"cluster_id": uuidProp("Cluster UUID. Required."),
 				"name":       strProp("Backup name (letters/digits/hyphens/dots; not starting/ending with - or .). Required."),
 				"confirmed":  confirmedProp(),
 			}, "cluster_id", "name"),
@@ -1083,7 +1083,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "lb_operation",
 			Description: "Poll a Load Balancer async operation by id (from lb_create/lb_delete/tg_create/tg_delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
-			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
+			InputSchema: objSchema(map[string]any{"operation_id": uuidProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
 			Name:        "tg_list",
@@ -1100,8 +1100,8 @@ func (s *Registry) registerTools() {
 			Description: "Create a target group (the set of VMs a load balancer distributes traffic to). Provide targets as just vm_id (single) or a 'targets' array of {id}. evo finds the VM's network interface itself; interface_id only overrides it. Targets must be private VPC-subnet VMs (provision with no_public_ip).",
 			InputSchema: objSchema(map[string]any{
 				"name":         strProp("Target group name (unique in project). Required."),
-				"vm_id":        strProp("VM UUID for a single target. The interface is auto-resolved. vm_id or targets is required, not both."),
-				"interface_id": strProp("Optional: network interface UUID (auto-resolved from the VM if omitted)."),
+				"vm_id":        uuidProp("VM UUID for a single target. The interface is auto-resolved. vm_id or targets is required, not both."),
+				"interface_id": uuidProp("Optional: network interface UUID (auto-resolved from the VM if omitted)."),
 				"targets":      map[string]any{"type": "array", "description": "Multiple targets: array of {id} (interface_id optional, auto-resolved).", "items": map[string]any{"type": "object"}},
 				"confirmed":    confirmedProp(),
 			}, "name"),
@@ -1115,13 +1115,13 @@ func (s *Registry) registerTools() {
 			Name:        "lb_create",
 			Description: "Create an L4 TCP load balancer in front of a target group, billable: it forwards TCP and terminates no TLS (HTTPS ends on the VM). A listener on port to target_port with a TCP health check. Zone: zone, else subnet_id's, else the target group's VMs', else the configured region; none is refused.",
 			InputSchema: objSchema(map[string]any{
-				"name":            strProp("Balancer name."),
-				"target_group_id": strProp("Target group UUID."),
+				"name":            strProp("Name."),
+				"target_group_id": uuidProp("Target group UUID."),
 				"port":            inRange(1, 65535, intProp("Listener port.")),
-				"target_port":     inRange(1, 65535, intProp("Target port (default: port).")),
-				"hc_port":         inRange(1, 65535, intProp("Health-check port (default: target_port).")),
+				"target_port":     inRange(1, 65535, intProp("Default: port.")),
+				"hc_port":         inRange(1, 65535, intProp("Health check (default: target_port).")),
 				"external":        boolPropTrue("Allocate a public IP (default true); false: internal only."),
-				"vpc_id":          strProp("VPC UUID (default: the target group's)."),
+				"vpc_id":          uuidProp("VPC UUID (default: target group's)."),
 				"zone":            strProp("Zone name or UUID."),
 				"subnet_id":       strProp("Subnet UUID or name (default: the zone's main subnet of the VPC)."),
 				"confirmed":       confirmedProp(),
@@ -1163,7 +1163,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "vpc_operation",
 			Description: "Poll a VPC async operation by id (from vpc_create/delete, vpc_route_create/delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
-			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
+			InputSchema: objSchema(map[string]any{"operation_id": uuidProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
 			Name:        "vpc_routes",
@@ -1174,14 +1174,14 @@ func (s *Registry) registerTools() {
 			Name:        "vpc_route_create",
 			Description: "Add a static route to a VPC (async). Destination is a CIDR; the next hop is a VM interface (next_hop_vm_id+next_hop_interface_id), a VIP (next_hop_vip_id), or a Magic Router (next_hop_magic_router_id+next_hop_az).",
 			InputSchema: objSchema(map[string]any{
-				"vpc_id":                   strProp("VPC UUID."),
+				"vpc_id":                   uuidProp("VPC UUID."),
 				"subnet":                   cidrProp("Destination CIDR, e.g. 192.168.0.0/24."),
-				"next_hop_vm_id":           strProp("VM UUID in the VPC's project."),
-				"next_hop_interface_id":    strProp("VM network interface UUID."),
-				"next_hop_vip_id":          strProp("Virtual IP UUID."),
-				"next_hop_magic_router_id": strProp("Magic Router UUID."),
+				"next_hop_vm_id":           uuidProp("VM UUID in the VPC's project."),
+				"next_hop_interface_id":    uuidProp("VM interface UUID."),
+				"next_hop_vip_id":          uuidProp("Virtual IP UUID."),
+				"next_hop_magic_router_id": uuidProp("Magic Router UUID."),
 				"next_hop_az":              strProp("Magic Router zone name, e.g. ru.AZ-1."),
-				"description":              strProp("Optional route description."),
+				"description":              strProp("Route description."),
 				"confirmed":                confirmedProp(),
 			}, "vpc_id", "subnet"),
 		},
@@ -1241,13 +1241,13 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "dns_operation",
 			Description: "Poll a DNS async operation by id (from dns_zone_create/delete/unlink, dns_record_create/delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
-			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
+			InputSchema: objSchema(map[string]any{"operation_id": uuidProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
 			Name:        "dns_records",
 			Description: "List resource records of a DNS zone (id, name, type, values, ttl). Read-only.",
 			InputSchema: objSchema(map[string]any{
-				"zone_id": strProp("Zone UUID (from dns_zones). Required."),
+				"zone_id": uuidProp("Zone UUID (from dns_zones). Required."),
 				"type":    enumProp("Zone visibility. Optional: evo finds it by the id.", "public", "private"),
 			}, "zone_id"),
 		},
@@ -1263,7 +1263,7 @@ func (s *Registry) registerTools() {
 			Name:        "dns_record_create",
 			Description: "Add a DNS record to a zone (async).",
 			InputSchema: objSchema(map[string]any{
-				"zone_id":     strProp("Zone UUID (from dns_zones). Required."),
+				"zone_id":     uuidProp("Zone UUID (from dns_zones). Required."),
 				"name":        strProp("Record name/host (e.g. 'www' or '@'). Required."),
 				"record_type": enumProp("a, aaaa, cname, mx, ns, spf, txt, caa, srv (any case). Required.", dnsRecordTypes...),
 				"value":       strProp("Single record value (e.g. an IP for A). Use this or 'values', not both."),
@@ -1309,7 +1309,7 @@ func (s *Registry) registerTools() {
 				"path":        strProp("Secret path: 'name' at root, or 'folder/name'. Required."),
 				"value":       strProp("Secret value (plaintext; stored encrypted). Required."),
 				"description": strProp("Optional description."),
-				"kms_key_id":  strProp("Optional KMS key id for encryption."),
+				"kms_key_id":  uuidProp("Optional KMS key id for encryption."),
 				"confirmed":   confirmedProp(),
 			}, "path", "value"),
 		},
@@ -1364,7 +1364,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "ar_operation",
 			Description: "Poll an Artifact Registry async operation by id (from ar_create/ar_delete). Returns {done, error, elapsed_sec, resource_status}. Read-only.",
-			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
+			InputSchema: objSchema(map[string]any{"operation_id": uuidProp("Operation UUID. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
 			Name:        "billing_balance",
@@ -1377,7 +1377,7 @@ func (s *Registry) registerTools() {
 			InputSchema: objSchema(map[string]any{
 				"start":      strProp("Start date YYYY-MM-DD. Required."),
 				"end":        strProp("End date YYYY-MM-DD (default = start)."),
-				"project_id": strProp("Project UUID to read the consumption of (default: the current project when CLOUDRU_AGREEMENT_ID is not set; with it, the whole agreement)."),
+				"project_id": uuidProp("Project UUID to read the consumption of (default: the current project when CLOUDRU_AGREEMENT_ID is not set; with it, the whole agreement)."),
 			}, "start"),
 		},
 		{
@@ -1388,7 +1388,7 @@ func (s *Registry) registerTools() {
 				"end":        strProp("End date YYYY-MM-DD. Optional; default = today."),
 				"days":       inRange(1, maxFinopsDays, intProp("Window length in days if start omitted: 1-366 (default 30).")),
 				"budget":     intProp("Monthly budget in RUB → projected-monthly threshold check (optional)."),
-				"project_id": strProp("Project UUID (default: the current project when CLOUDRU_AGREEMENT_ID is not set; with it, the whole agreement)."),
+				"project_id": uuidProp("Project UUID (default: the current project when CLOUDRU_AGREEMENT_ID is not set; with it, the whole agreement)."),
 			}),
 		},
 		{
@@ -1456,7 +1456,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "cert_renew",
 			Description: "Ask Let's Encrypt to renew a certificate (async). Returns an operation id. Every call sends a renewal request: a repeat sends another.",
-			InputSchema: objSchema(map[string]any{"certificate_id": strProp("Certificate id. Required."), "confirmed": confirmedProp()}, "certificate_id"),
+			InputSchema: objSchema(map[string]any{"certificate_id": uuidProp("Certificate id. Required."), "confirmed": confirmedProp()}, "certificate_id"),
 		},
 		{
 			Name:        "cert_delete",
@@ -1470,18 +1470,18 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "cert_usage",
 			Description: "List the resources that USE a certificate. Check before deleting it. Read-only.",
-			InputSchema: objSchema(map[string]any{"id": strProp("Certificate id. Required.")}, "id"),
+			InputSchema: objSchema(map[string]any{"id": uuidProp("Certificate id. Required.")}, "id"),
 		},
 		{
 			Name:        "cert_versions",
 			Description: "List a certificate's versions (id, CN, DNS names, status, expiry), all pages. Read-only.",
-			InputSchema: objSchema(map[string]any{"certificate_id": strProp("Certificate id. Required.")}, "certificate_id"),
+			InputSchema: objSchema(map[string]any{"certificate_id": uuidProp("Certificate id. Required.")}, "certificate_id"),
 		},
 		{
 			Name:        "cert_private_key",
 			Description: "Return the SECRET private key of a certificate version: privateKey is PEM text, decoded from the API's Base64 (key_format: pem; base64 if the API's value is not a Base64 PEM). cert_import takes the key Base64-encoded.",
 			InputSchema: objSchema(map[string]any{
-				"certificate_id": strProp("Certificate id. Required."),
+				"certificate_id": uuidProp("Certificate id. Required."),
 				"version_id":     intProp("Version number; 0 or omitted = latest version."),
 				"confirmed":      confirmedPropNote("The answer holds the plaintext private key."),
 			}, "certificate_id"),
@@ -1489,7 +1489,7 @@ func (s *Registry) registerTools() {
 		{
 			Name:        "cert_operation",
 			Description: "Poll a certificate operation (issue/renew) by id until done=true. Returns {done, error, elapsed_sec, resource_status}. Read-only.",
-			InputSchema: objSchema(map[string]any{"operation_id": strProp("Operation id from cert_issue_le/cert_renew. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
+			InputSchema: objSchema(map[string]any{"operation_id": uuidProp("Operation id from cert_issue_le/cert_renew. Required."), "wait_seconds": opWaitProp()}, "operation_id"),
 		},
 		{
 			Name:        "s3_buckets",
@@ -1562,7 +1562,7 @@ func (s *Registry) registerTools() {
 			Name:        "stack_apply",
 			Description: "Apply a planned stack (from stack_plan). Starts the steps that are ready and returns a compact status: over MCP within ~45 s — a VM still coming up stays pending (details: creating) and stack_status finishes it; the CLI waits for the VM. Postgres, Kafka, Redis, k8s and NLB only start. access_files maps VM steps to their owner's password files. Then poll stack_status(job_id) until status=done; do not orchestrate the resources yourself.",
 			InputSchema: objSchema(map[string]any{
-				"job_id":    strProp("Job id from stack_plan. Required."),
+				"job_id":    jobIDProp("Job id from stack_plan. Required."),
 				"confirmed": confirmedProp(),
 			}, "job_id"),
 		},
@@ -1570,7 +1570,7 @@ func (s *Registry) registerTools() {
 			Name:        "stack_status",
 			Description: "Poll a stack: compact progress {status, done[], running[], pending[], details{step: reason} of a step not done, error_reasons{step: reason code, e.g. USAGE, NOT_FOUND, API_ERROR} of a step in error, attempts{step: n}, outputs{postgres,vm,tg,lb,…; lb_external_ip once the balancer has a public address}, access_files{step} for the owner}. For a job started by stack_apply each call advances the deploy and waits (up to wait_seconds): a few calls cover a long deploy. A planned job (stack_plan without stack_apply) is reported, never started. Keep polling until status=done (then read outputs) or status=error. status=deleting (with deleting[]): a teardown not finished, which stack_status does not move — call stack_destroy again (next_tool) until destroyed. The job lives on disk: after a lost context poll the job_id again.",
 			InputSchema: objSchema(map[string]any{
-				"job_id":       strProp("Job id. Required."),
+				"job_id":       jobIDProp("Job id. Required."),
 				"wait_seconds": inRange(1, stackStatusMaxWait, intProp("How long this call may block while advancing, in seconds (default and at most 20). Fewer calls for a long deploy.")),
 			}, "job_id"),
 		},
@@ -1578,7 +1578,7 @@ func (s *Registry) registerTools() {
 			Name:        "stack_destroy",
 			Description: "Tear down every resource of a stack, in reverse order. status=destroyed: everything is gone. status=deleting (exit 0): the VM, secrets and S3 objects are gone, the resources in 'deleting' (Postgres, Kafka, Redis, k8s, NLB, …) are still being deleted by the cloud for minutes — call stack_destroy with confirmed=true again (next_tool) until it answers destroyed. A destroyed job answers already_destroyed without the question; a deleting one is asked about again and re-checked.",
 			InputSchema: objSchema(map[string]any{
-				"job_id":    strProp("Job id. Required."),
+				"job_id":    jobIDProp("Job id. Required."),
 				"confirmed": confirmedProp(),
 			}, "job_id"),
 		},
@@ -1840,6 +1840,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 
 			force, _ := args["force"].(bool)
 			if eng.DeployUpdateOf(force) == nil {
+				if s.projectBound {
+					if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+						return s.deployRefusal(eng, err, nil), true
+					}
+				}
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 					return s.deployRefusal(eng, err, nil), true
 				}
@@ -2098,6 +2103,11 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	// The VM deploy would create, with the reads of provision's preview
 	// (spec REQ-7).
+	if s.projectBound {
+		if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+			return "", err
+		}
+	}
 	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 		return "", err
 	}
@@ -2245,10 +2255,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if _, _, err := oneOfArgs(args, imageRefNotBoth(), "image", "image_id"); err != nil {
 		return nil, err
 	}
-	// A step that goes on with a VM that is gone makes no new one (D102).
-	if err := s.continuedVM(ctx, "provision", args, stringArg(args, "name")); err != nil {
-		return nil, err
-	}
 	metaValues, err := metadataArg(args, "image_metadata")
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeUsage, err.Error(), "", err)
@@ -2266,6 +2272,13 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		err = stderrors.New("engine unavailable")
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+		return nil, err
+	}
+	// A step that goes on with a VM that is gone makes no new one (D102).
+	if err := s.continuedVM(ctx, "provision", args, stringArg(args, "name")); err != nil {
 		return nil, err
 	}
 	if missing, fields, err := provisionInputError(ctx, eng); err != nil {
@@ -2337,6 +2350,34 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
 			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
 	}
+	mode := vmAccessModeForConfig(ctx, eng.Config)
+	if vm == nil {
+		if img := preview.BootImage; img != nil {
+			_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
+			if err != nil {
+				return nil, err
+			}
+			if err := requiredVMMetadata(filled); err != nil {
+				return nil, err
+			}
+			delivery, err := deliveryFor(mode, filled, len(filled.KeyFields) > 0, noPublicIP)
+			if err != nil {
+				return nil, err
+			}
+			if delivery == passwordFile {
+				if err := config.CheckVMAccess(); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			if err := images.RejectEmptyMetadataValues(metaValues); err != nil {
+				return nil, err
+			}
+			if err := images.RejectUnsupportedDSAValues(metaValues); err != nil {
+				return nil, err
+			}
+		}
+	}
 	// The address an earlier call of this name asked for with no answer,
 	// not listed now: the question, with or without consent — a person
 	// says whether to reserve another (D107; «Риск», conclusion 180, У2).
@@ -2344,25 +2385,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		project := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID)
 		if ask := addressAsked(ctx, eng, project, stringArg(args, "name")); ask != nil {
 			return answered(s.addressQuestion(ctx, "provision", eng, ask, answer), false), nil
-		}
-	}
-	mode := vmAccessModeForConfig(ctx, eng.Config)
-	if img := preview.BootImage; vm == nil && img != nil {
-		_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
-		if err != nil {
-			return nil, err
-		}
-		if err := requiredVMMetadata(filled); err != nil {
-			return nil, err
-		}
-		delivery, err := deliveryFor(mode, filled, len(filled.KeyFields) > 0, noPublicIP)
-		if err != nil {
-			return nil, err
-		}
-		if delivery == passwordFile {
-			if err := config.CheckVMAccess(); err != nil {
-				return nil, err
-			}
 		}
 	}
 	return &Plan{
@@ -2730,19 +2752,19 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		}
 		if s.projectBound {
 			return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
-				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", vmID)
+				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", quoteCloud(vmID))
 		}
 		if recorded, _ := recordedVM(statePath, vmID); recorded {
 			return i18n.Tf(" WARNING: the state file could not be updated (%v); an earlier record for VM %s remains in the state and may lack its final status, IP or opened ports; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
 				" Не удалось обновить файл состояния (%v). В файле состояния осталась прежняя запись о ВМ %s без итогового статуса, IP или открытых портов. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
 		}
 		return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
-			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, vmID)
+			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
 	}
 
 	vm := adopted
 	if vm != nil {
-		pp.StepDone(i18n.Tf("VM %s (id %s), which an earlier call left creating, is adopted: no second VM", "ВМ %s (id %s), которую оставил создаваться прошлый вызов, подхвачена: второй ВМ не будет", vmName, vm.ID))
+		pp.StepDone(i18n.Tf("VM %s (id %s), which an earlier call left creating, is adopted: no second VM", "ВМ %s (id %s), которую оставил создаваться прошлый вызов, подхвачена: второй ВМ не будет", vmName, quoteCloud(vm.ID)))
 	} else {
 		createStart := time.Now()
 		removeFile = false
@@ -2775,7 +2797,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				serr := saveState(found.ID, "creating", "")
 				pp.Hint(vmLeftNote(found.ID, ""))
 				msg := i18n.Tf("VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", found.ID, notInState(found.ID, serr))
+					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", quoteCloud(found.ID), notInState(found.ID, serr))
 				reason := clierrors.CodeAPIError
 				if stderrors.Is(err, context.Canceled) {
 					reason = clierrors.ReasonInterrupted
@@ -2804,7 +2826,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				"ВМ %s создана, но сохранить её ID для восстановления не удалось. Проверьте ВМ по ID перед повторным вызовом.", quoteCloud(vm.ID))
 			return errAnswer(stderrors.New(msg), access.fields(map[string]any{"vm_id": vm.ID})), true
 		}
-		pp.StepDone(i18n.Tf("Request accepted: VM %s, id %s", "Запрос принят: ВМ %s, id %s", vmName, vm.ID))
+		pp.StepDone(i18n.Tf("Request accepted: VM %s, id %s", "Запрос принят: ВМ %s, id %s", vmName, quoteCloud(vm.ID)))
 	}
 
 	leftFields := func(fields map[string]any) map[string]any {
@@ -2819,7 +2841,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		serr := saveState(vm.ID, "creating", publicIP)
 		pp.Hint(vmLeftNote(vm.ID, ""))
 		msg := i18n.Tf("VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", vm.ID, notInState(vm.ID, serr))
+			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", quoteCloud(vm.ID), notInState(vm.ID, serr))
 		return errAnswer(clierrors.Wrap(clierrors.ReasonInterrupted, msg, "", context.Canceled),
 			leftFields(map[string]any{})), true
 	}
@@ -2879,8 +2901,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			if serr == nil {
 				saved = i18n.T(", and it is recorded in the state", ". Запись о ВМ сохранена в файле состояния")
 			}
-			msg := i18n.Tf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
-				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её через evo vm get. Спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s", vm.ID, pollTimeout, saved, notInState(vm.ID, serr))
+			msg := i18n.T(
+				fmt.Sprintf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+					quoteCloud(vm.ID), pollTimeout, saved, notInState(vm.ID, serr)),
+				fmt.Sprintf("ВМ %s не стала активной за %s. Создание продолжается, ВМ оплачивается%s. Проверьте её через evo vm get. Спросите человека, нужно ли %s. Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%s",
+					quoteCloud(vm.ID), pollTimeout, saved, vmDeleteHintRU(vm.ID), notInState(vm.ID, serr)))
 			return errAnswer(stderrors.New(msg), leftFields(map[string]any{"status": "timeout"})), true
 		case <-wait.C():
 			wait.Show()
@@ -2916,7 +2941,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 						serr := saveState(vm.ID, "provisioned", "")
 						fields := leftFields(s.addressFields(err, werr))
 						msg := i18n.Tf("VM %s is active and billed. The floating IP create did not return an address. Check the VM and its addresses.%s",
-							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", vm.ID, notInState(vm.ID, serr))
+							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))
 						reason, _, _ := errReason(err, fields)
 						return errAnswer(clierrors.New(reason, msg, ""), fields), true
 					}
@@ -2949,7 +2974,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					engine.ShowOpenedPorts(pp, res, &ports, firstNonEmptyStr(sgName, sgIDs[0]))
 				}
 				if serr := saveState(vm.ID, "running", publicIP); serr != nil {
-					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", vm.ID, notInState(vm.ID, serr))),
+					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))),
 						leftFields(map[string]any{"vm_ip": publicIP})), true
 				}
 
@@ -3007,8 +3032,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				}
 				access.fields(res)
 				res["message"] = msg + access.note()
-				if diskNote != "" {
-					res["warning"] = diskNote
+				warning := diskNote
+				if warning != "" {
+					res["warning"] = warning
 				}
 				if fipErr != nil {
 					if len(filled.Sensitive) > 0 {
@@ -3021,8 +3047,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				if !noPublicIP && bootFIP == nil {
 					note := i18n.T("the public IP could not be reserved before the VM was created; it was attached after boot, so the first boot can be slow",
 						"публичный IP не удалось зарезервировать до создания ВМ; он подключён после запуска, поэтому первый запуск может быть медленнее")
-					if w, ok := res["warning"].(string); ok {
-						note = w + "; " + note
+					if warning != "" {
+						note = warning + "; " + note
 					}
 					res["warning"] = note
 				}
@@ -3045,15 +3071,26 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					fipNote = i18n.Tf(" Its floating IP %s is attached and billed too; a destroy of the VM releases it — ask the person before deleting.",
 						" Плавающий IP %s тоже привязан и оплачивается. При удалении ВМ адрес освобождается. Подтвердите удаление у пользователя.", ip)
 				}
-				return errAnswer(stderrors.New(i18n.Tf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
-					"ВМ %[1]s перешла в состояние %[2]s. Проверьте её и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
-					vm.ID, quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr))),
+				return errAnswer(stderrors.New(i18n.T(
+					fmt.Sprintf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
+						quoteCloud(vm.ID), quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr)),
+					fmt.Sprintf("ВМ %s перешла в состояние %s. Проверьте её и спросите человека, нужно ли %s.%s%s",
+						quoteCloud(vm.ID), quoteCloud(vmStatus), vmDeleteHintRU(vm.ID), fipNote, notInState(vm.ID, serr)))),
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():
 			return interrupted("")
 		}
 	}
+}
+
+// vmDeleteHintRU returns a copyable Russian CLI delete hint when id can be
+// passed verbatim in single quotes, or a safe discovery hint otherwise.
+func vmDeleteHintRU(id string) string {
+	if q, ok := shellQuoteCLI(id); ok {
+		return "удалить ВМ (evo vm delete " + q + ")"
+	}
+	return "удалить ВМ (ID содержит небезопасные для команды символы — найдите ВМ через evo vm list или в консоли Cloud.ru)"
 }
 
 // vmLeftNote is the next step for the person at the CLI (Caller.Progress)
@@ -3494,10 +3531,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		ids := make([]string, 0, len(byName))
 		for _, v := range byName {
 			cands = append(cands, map[string]any{"id": v.ID, "zone": vmZone(v), "status": v.Status})
-			ids = append(ids, fmt.Sprintf("%s (zone %s)", v.ID, firstNonEmptyStr(vmZone(v), "unknown")))
+			zone := "unknown"
+			if z := vmZone(v); z != "" {
+				zone = quoteCloud(z)
+			}
+			ids = append(ids, fmt.Sprintf("%s (zone %s)", quoteCloud(v.ID), zone))
 		}
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("%d VMs in this project are named %s: %s; nothing was deleted", "в проекте %d ВМ с именем %s: %s; ничего не удалено", len(byName), name, strings.Join(ids, ", ")),
+			i18n.Tf("%d VMs in this project are named %s: %s; nothing was deleted", "в проекте %d ВМ с именем %s: %s; ничего не удалено", len(byName), quoteCloud(name), strings.Join(ids, ", ")),
 			i18n.T("Pass the VM to delete by vm_id (evo vm delete <vm_id>).", "Укажите удаляемую ВМ по vm_id (evo vm delete <vm_id>).")),
 			map[string]any{"candidates": cands}), true), nil
 	}
@@ -3731,6 +3772,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	hasFIP := !onlyRuleReceipts && (fipRec.FloatingIPID != "" || fipRec.VMIP != "" || identifyErr != nil)
 
 	preview := destroyTargetPreview(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
+	previewMsg := destroyTargetMessage(alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
 	// (engine.OpenLeft): the groups its records here name, else those of
 	// its interfaces.
@@ -3763,19 +3805,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				"Что останется открытым в интернет в группе безопасности ВМ, evo не узнал (%s; см. open_to_internet_left)", left.Unread))
 		}
 		if len(parts) > 0 {
-			fact := strings.Join(parts, "; ") + ". "
-			msg, ask := fmt.Sprint(preview["message"]), i18n.T("Get the user's approval", "Получите согласие")
-			if at := strings.Index(msg, ask); at >= 0 {
-				preview["message"] = msg[:at] + fact + msg[at:]
-			} else {
-				preview["message"] = fact + msg
-			}
+			fact := strings.Join(parts, "; ") + "."
+			previewMsg = destroyTargetMessage(alreadyGone, fact)
+			preview["message"] = previewMsg
 		}
 	}
 	preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)
 	if uncheckedErr != nil {
 		preview["labelled_rules_unchecked"] = clierrors.Reason(uncheckedErr)
-		preview["message"] = fmt.Sprint(preview["message"]) + "; " + engine.UncheckedRules(uncheckedErr)
+		previewMsg = previewMsg + "; " + engine.UncheckedRules(uncheckedErr)
+		preview["message"] = previewMsg
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		// The wait for the VM to be gone (WaitVMGone) says the VM's state
@@ -4242,12 +4281,53 @@ func vmZone(v *provision.VM) string {
 	return v.ZoneID()
 }
 
-// addrLabel is "203.0.113.5 (fip-id)", or whichever of the two is known.
+// addrLabel is "203.0.113.5 ("fip-id")", or whichever of the two is known,
+// escaping untrusted cloud values in human-readable text.
 func addrLabel(ip, id string) string {
+	if ip != "" {
+		ip = engine.PreviewText(ip)
+	}
+	if id != "" {
+		id = quoteCloud(id)
+	}
 	if ip == "" || id == "" {
 		return ip + id
 	}
 	return ip + " (" + id + ")"
+}
+
+// destroyTargetSummary describes the VM destroy targets without the approval
+// prompt, so warnings such as open_to_internet_left can be placed between the
+// target summary and the approval prompt cleanly.
+// Variant V: prose names the data field (target), while the cloud's VM
+// id, name and zone stay in target under "_untrusted". No confirmed=true
+// in preview prose.
+func destroyTargetSummary(alreadyGone bool) string {
+	if alreadyGone {
+		return i18n.T("The VM in target is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below.",
+			"ВМ из поля target записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже.")
+	}
+	return i18n.T("destroy permanently deletes the VM in target and all data on its disks (irreversible).",
+		"destroy безвозвратно удаляет ВМ из поля target и все данные на её дисках.")
+}
+
+func destroyApprovalPrompt() string {
+	return i18n.T("Get the user's approval before proceeding.",
+		"Получите согласие пользователя перед продолжением.")
+}
+
+// destroyTargetMessage assembles the target summary, any extra warnings (such
+// as open_to_internet_left), and the approval prompt as distinct parts.
+func destroyTargetMessage(alreadyGone bool, extra ...string) string {
+	parts := make([]string, 0, len(extra)+2)
+	parts = append(parts, destroyTargetSummary(alreadyGone))
+	for _, e := range extra {
+		if e != "" {
+			parts = append(parts, e)
+		}
+	}
+	parts = append(parts, destroyApprovalPrompt())
+	return strings.Join(parts, " ")
 }
 
 // destroyTargetPreview is the preview of destroy vm_id=/name=:
@@ -4261,24 +4341,12 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	if !target.CreatedAt.IsZero() {
 		tgt["created_at"] = target.CreatedAt
 	}
-	// Variant V: prose names the data field (target), while the cloud's VM
-	// id, name and zone stay in target under "_untrusted". No confirmed=true
-	// in preview prose.
-	msg := i18n.T("destroy permanently deletes the VM in target and all data on its disks (irreversible). "+
-		"Get the user's approval before proceeding.",
-		"destroy безвозвратно удаляет ВМ из поля target и все данные на её дисках. "+
-			"Получите согласие пользователя перед продолжением.")
-	if alreadyGone {
-		msg = i18n.T("The VM in target is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below. "+
-			"Get the user's approval before proceeding.",
-			"ВМ из поля target записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже. "+
-				"Получите согласие пользователя перед продолжением.")
-	}
+	msg := destroyTargetMessage(alreadyGone)
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {
 	case keptFIP != "":
 		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
-			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", keptFIP, keptWhy)
+			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)
 	case hasFIP && releaseIP:
 		// Future tense: the preview is before consent; "released:" read as
 		// already done (G130-36). The answer after confirmed=true still says
@@ -4301,10 +4369,10 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	for _, p := range rules {
 		if p.KeptFor != "" {
 			ports = append(ports, i18n.Tf("keep port %s in security group %s (still needed by deployment %s)",
-				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), p.Rule.SecurityGroupID, p.KeptFor))
+				"сохранить порт %s в группе безопасности %s (он ещё нужен развёртыванию %s)", sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID), quoteCloud(p.KeptFor)))
 			continue
 		}
-		line := i18n.Tf("delete rule %s (port %s) in security group %s", "удалить правило %s (порт %s) в группе безопасности %s", p.Rule.ID, sgrules.Label(p.Rule.Port), p.Rule.SecurityGroupID)
+		line := i18n.Tf("delete rule %s (port %s) in security group %s", "удалить правило %s (порт %s) в группе безопасности %s", quoteCloud(p.Rule.ID), sgrules.Label(p.Rule.Port), quoteCloud(p.Rule.SecurityGroupID))
 		if p.RecordID == "" {
 			line += i18n.T(" (labelled for this VM, not recorded in this folder)", " (помечено для этой ВМ, в этой папке не записано)")
 		}
@@ -4342,7 +4410,7 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 	if fipErr != nil && fip != nil {
 		fields["floating_ip_id"], fields["floating_ip"] = fip.ID, fip.IPAddress
 		err = fmt.Errorf(i18n.T("%w; the floating IP %s (%s) made for this VM was NOT released (%v) and is billed — ask the person whether to release it (release_floating_ip)", "%w; floating IP %s (%s), созданный для этой ВМ, НЕ освобождён (%v) и тарифицируется — спросите человека, освободить ли его (release_floating_ip)"),
-			err, fip.IPAddress, fip.ID, fipErr)
+			err, fip.IPAddress, quoteCloud(fip.ID), fipErr)
 	}
 	return errAnswer(err, fields)
 }
@@ -4402,8 +4470,9 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 	if vmStatus != "" {
 		vmStatus = provision.SafeVMStatus(vmStatus)
 	}
+	next := i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")
 	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": firstNonEmptyStr(vmStatus, "deleting"), "cleanup_pending": true,
-		"next": i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")}
+		"next": next}
 
 	if fipRec.FloatingIPID != "" {
 		out["floating_ip_id"] = fipRec.FloatingIPID
@@ -4419,7 +4488,7 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 	// billed: the way out of DeleteWayOut, the one for every delete.
 	if _, way := engine.DeleteWayOut(target.Status, target.ID); way != "" && strings.EqualFold(target.Status, "deleting") {
 		out["way_out"] = way
-		out["next"] = out["next"].(string) + " " + way
+		out["next"] = next + " " + way
 	}
 	repeat := map[string]any{"vm_id": target.ID, "confirmed": true}
 	if v, ok := args["release_ip"]; ok {
@@ -4616,6 +4685,18 @@ func inRange(min, max int, p map[string]any) map[string]any {
 func uuidProp(desc string) map[string]any {
 	p := strProp(desc)
 	p["format"] = "uuid"
+	return p
+}
+
+func planIDProp(desc string) map[string]any {
+	p := strProp(desc)
+	p["format"] = "plan-id"
+	return p
+}
+
+func jobIDProp(desc string) map[string]any {
+	p := strProp(desc)
+	p["format"] = "stack-job-id"
 	return p
 }
 
@@ -5175,7 +5256,19 @@ func isUUID(s string) bool {
 	return uuidRe.MatchString(s)
 }
 
-var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+func isPlanID(s string) bool {
+	return planIDRe.MatchString(s)
+}
+
+func isStackJobID(s string) bool {
+	return stackJobIDRe.MatchString(s)
+}
+
+var (
+	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	planIDRe     = regexp.MustCompile(`^plan-[0-9a-fA-F]{12}$`)
+	stackJobIDRe = regexp.MustCompile(`^stk-[0-9a-f]{10}$`)
+)
 
 // flavorNameOf is the name of flavor id in the catalogue, "" when not in it.
 func flavorNameOf(flavors []*provision.Flavor, id string) string {

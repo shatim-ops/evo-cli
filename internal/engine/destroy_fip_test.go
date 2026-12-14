@@ -62,7 +62,7 @@ func TestDestroy_ReleasesFloatingIPFromState(t *testing.T) {
 	if len(cloud.deletedFIPs) != 1 || cloud.deletedFIPs[0] != "fip-9" {
 		t.Errorf("released FIPs = %v, want [fip-9]", cloud.deletedFIPs)
 	}
-	if !strings.Contains(out.String(), "Floating IP 198.51.100.10 (fip-9) released") ||
+	if !strings.Contains(out.String(), `Floating IP 198.51.100.10 ("fip-9") released`) ||
 		!strings.HasSuffix(strings.TrimSpace(out.String()), "Deployment destroyed successfully.") {
 		t.Errorf("output:\n%s", out.String())
 	}

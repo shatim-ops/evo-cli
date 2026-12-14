@@ -125,7 +125,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	// through the API).
 	if !isNewDeploy && existing.Status == "error" {
 		return clerrors.New(clerrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s of this deployment is in an error state", "ВМ %s этого развёртывания в состоянии ошибки", existing.VMID),
+			i18n.Tf("VM %s of this deployment is in an error state", "ВМ %s этого развёртывания в состоянии ошибки", strconv.Quote(existing.VMID)),
 			i18n.T("Ask the person whether to delete it ('evo destroy'), then deploy again (in another zone if it repeats).",
 				"Спросите человека, удалить ли её ('evo destroy'), и разверните заново (если повторится — в другой зоне)."))
 	}
@@ -233,6 +233,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	// token as the project is (D48).
 	if isNewDeploy {
 		if err := e.DeployInputError(); err != nil {
+			return err
+		}
+		if err := CheckUserAuthorizedKeys(e.StateDir); err != nil {
 			return err
 		}
 	}
@@ -394,6 +397,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				rec.Status = "ssh_auth_failed"
 			case clerrors.CodeSSHHostKeyChanged:
 				rec.Status = "ssh_host_key_changed"
+			case clerrors.CodeSSHHostKeyUnsupported:
+				rec.Status = "ssh_host_key_unsupported"
 			}
 		}
 		rec.UpdatedAt = time.Now()
@@ -818,16 +823,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// .evo.yaml. linux_password is set as well: without it the VM never
 	// leaves "creating" (seen live 2026-10-14). Login is by SSH key: the
 	// password is random and not kept.
-	imgMeta, filled, err := images.FillMetadata(imgDetail.MetadataFields, images.Inputs{
-		PublicKey:   e.SSHPubKey,
-		KeyLater:    true,
-		Hostname:    vmName,
-		Login:       "ubuntu",
-		GenPassword: func() string { return randomPassword(16) },
-		Values:      e.Config.ImageMetadata,
-	})
+	imgMeta, filled, err := e.fillDeployMetadata(imgDetail.MetadataFields, vmName, func() string { return randomPassword(16) })
 	if err != nil {
-		return state.DeploymentRecord{}, inProjectFile(err)
+		return state.DeploymentRecord{}, err
 	}
 	if len(filled.Missing) > 0 {
 		return state.DeploymentRecord{}, images.MissingError(clerrors.CodeConfigInvalid, filled.Missing,
@@ -960,8 +958,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			created := i18n.T("nothing was created", "ничего не создано")
 			if relErr != nil {
 				// Not "nothing": the address stays billed (break r3a R3A-2).
-				created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: release it with 'evo vpc fip-release %s'; a later deploy of this directory reuses it",
-					"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: освободите его ('evo vpc fip-release %s'); следующий deploy этого каталога использует его", bootFIP.IPAddress, bootFIP.ID, bootFIP.ID)
+				if q, ok := ShellQuoteCLI(bootFIP.ID); ok {
+					created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: release it with evo vpc fip-release %s; a later deploy of this directory reuses it",
+						"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: освободите его (evo vpc fip-release %s); следующий deploy этого каталога использует его", PreviewText(bootFIP.IPAddress), strconv.Quote(bootFIP.ID), q)
+				} else {
+					created = i18n.Tf("the VM was not created, but floating IP %s (%s) is left and billed: its ID contains characters unsafe for a shell command, so no copyable command is shown — find it in evo vpc fips or the Cloud.ru console and release it; a later deploy of this directory reuses it",
+						"ВМ не создана, но floating IP %s (%s) остался и тарифицируется: ID содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите адрес в evo vpc fips или консоли Cloud.ru и освободите его; следующий deploy этого каталога использует его", PreviewText(bootFIP.IPAddress), strconv.Quote(bootFIP.ID))
+				}
 			}
 			return state.DeploymentRecord{}, clerrors.Wrap(clerrors.CodeConfigInvalid,
 				i18n.Tf("a VM named %s already exists in the project (Cloud.ru answered 409); %s",
@@ -1027,16 +1030,16 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		// The VM exists and is billed; without its ID here nothing would
 		// point to it.
 		return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s was created, but the state file could not be saved", "ВМ %s создана, но файл state не удалось сохранить", vm.ID),
+			i18n.Tf("VM %s was created, but the state file could not be saved", "ВМ %s создана, но файл state не удалось сохранить", strconv.Quote(vm.ID)),
 			i18n.Tf("VM %s is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
-				"ВМ %s работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", vm.ID),
+				"ВМ %s работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", strconv.Quote(vm.ID)),
 			e.deployStateError(err))
 	}
 	if createErr != nil {
 		return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s was created, but the create call failed", "ВМ %s создана, но запрос на создание завершился ошибкой", vm.ID),
+			i18n.Tf("VM %s was created, but the create call failed", "ВМ %s создана, но запрос на создание завершился ошибкой", strconv.Quote(vm.ID)),
 			i18n.Tf("VM %s is billed and recorded in the state: run 'evo deploy' again to finish it; whether to delete it instead ('evo destroy') — ask the person.",
-				"ВМ %s тарифицируется и записана в state: повторите 'evo deploy', чтобы завершить развёртывание; удалять ли её ('evo destroy') — спросите человека.", vm.ID),
+				"ВМ %s тарифицируется и записана в state: повторите 'evo deploy', чтобы завершить развёртывание; удалять ли её ('evo destroy') — спросите человека.", strconv.Quote(vm.ID)),
 			createErr)
 	}
 
@@ -1069,7 +1072,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				// Deletion accepted but not confirmed: keep the record, or
 				// a VM stuck in deleting would be billed without a trace.
 				ferr = stderrors.New(i18n.Tf("deletion of VM %s is not confirmed yet; ask the person whether to finish it ('evo destroy')",
-					"удаление ВМ %s ещё не подтверждено; спросите человека, завершить ли его ('evo destroy')", vm.ID))
+					"удаление ВМ %s ещё не подтверждено; спросите человека, завершить ли его ('evo destroy')", strconv.Quote(vm.ID)))
 			}
 			if ferr != nil {
 				e.Printer.Warning(ferr.Error())
@@ -1104,9 +1107,8 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			return rec, &InProgress{Phase: "vm", Detail: vmState}
 		case <-pollDeadline:
 			return rec, clerrors.New(clerrors.CodeVMProvisionFailed,
-				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", vm.ID, t.VMPollTimeout),
-				i18n.Tf("Check the VM with 'evo vm get %s' or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-					"Проверьте ВМ: 'evo vm get %s' или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", vm.ID))
+				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", strconv.Quote(vm.ID), t.VMPollTimeout),
+				vmGetTimeoutHint(vm.ID))
 		case <-wait.C():
 			wait.Show()
 		case <-pollTick:
@@ -1121,9 +1123,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				if keyRefused {
 					return rec, clerrors.Wrap(clerrors.Reason(err),
 						i18n.Tf("VM %s was created, but checking it failed: the key was refused (%v)",
-							"ВМ %s создана, но проверить её не удалось: ключ отклонён (%v)", vm.ID, err),
+							"ВМ %s создана, но проверить её не удалось: ключ отклонён (%v)", strconv.Quote(vm.ID), err),
 						i18n.Tf("VM %s is billed and recorded in the state. Check the key ('evo whoami'), then run 'evo deploy' again to finish; whether to delete it instead ('evo destroy') — ask the person.",
-							"ВМ %s тарифицируется и записана в state. Проверьте ключ ('evo whoami') и повторите 'evo deploy', чтобы завершить; удалять ли её ('evo destroy') — спросите человека.", vm.ID),
+							"ВМ %s тарифицируется и записана в state. Проверьте ключ ('evo whoami') и повторите 'evo deploy', чтобы завершить; удалять ли её ('evo destroy') — спросите человека.", strconv.Quote(vm.ID)),
 						err)
 				}
 				e.Printer.Warning(i18n.Tf("poll error: %v", "ошибка опроса: %v", err))
@@ -1189,7 +1191,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				// The record says the VM failed: so does the answer, whenever
 				// the bound comes (FB171-4).
 				return rec, e.writeDecided(statePath, stateFile, clerrors.New(clerrors.CodeVMProvisionFailed,
-					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", vm.ID, strconv.Quote(updated.Status)),
+					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", strconv.Quote(vm.ID), strconv.Quote(updated.Status)),
 					i18n.T("Check Cloud.ru console for details.", "Подробности — в консоли Cloud.ru.")))
 			}
 		case <-ctx.Done():
@@ -1534,7 +1536,7 @@ func (e *Engine) settledBootFIP(ctx context.Context, fip *provision.FloatingIP, 
 	for poll := 0; poll < t.settlePolls() && !fip.Available() && !strings.HasPrefix(fip.State, "error"); poll++ {
 		if fip.State != last {
 			last = fip.State
-			e.Printer.Step(0, 0, i18n.Tf("Floating IP %s: %s, waiting until it is ready…", "Floating IP %s: %s, жду, пока он будет готов…", fip.IPAddress, fip.State))
+			e.Printer.Step(0, 0, i18n.Tf("Floating IP %s: %s, waiting until it is ready…", "Floating IP %s: %s, жду, пока он будет готов…", fip.IPAddress, strconv.Quote(fip.State)))
 		}
 		select {
 		case <-ctx.Done():
@@ -1632,7 +1634,7 @@ func (e *Engine) releaseBootFIP(fip *provision.FloatingIP, projectID string) err
 			}
 		}
 		e.Printer.Warning(i18n.Tf("floating IP %s (%s) was not released: %v; delete it in the Cloud.ru console",
-			"floating IP %s (%s) не освобождён: %v; удалите его в консоли Cloud.ru", fip.IPAddress, fip.ID, err))
+			"floating IP %s (%s) не освобождён: %v; удалите его в консоли Cloud.ru", fip.IPAddress, strconv.Quote(fip.ID), err))
 		return err
 	}
 }
@@ -1651,7 +1653,7 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 		}
 		if fip.State != last {
 			last = fip.State
-			e.Printer.Step(0, 0, i18n.Tf("Floating IP %s: %s, waiting until it is attached to the VM…", "Floating IP %s: %s, жду, пока он привяжется к ВМ…", fip.IPAddress, fip.State))
+			e.Printer.Step(0, 0, i18n.Tf("Floating IP %s: %s, waiting until it is attached to the VM…", "Floating IP %s: %s, жду, пока он привяжется к ВМ…", fip.IPAddress, strconv.Quote(fip.State)))
 		}
 		select {
 		case <-ctx.Done():
@@ -1730,7 +1732,7 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		// Never a second one next to the recorded FIP.
 		f, err := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
 		if err != nil {
-			e.Printer.Warning(i18n.Tf("floating IP %s: %v", "не удалось прочитать floating IP %s: %v", rec.FloatingIPID, err))
+			e.Printer.Warning(i18n.Tf("floating IP %s: %v", "не удалось прочитать floating IP %s: %v", strconv.Quote(rec.FloatingIPID), err))
 			return nil
 		}
 		rec.VMIP = f.IPAddress
@@ -1775,17 +1777,16 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 			return ctx.Err()
 		case <-timeout:
 			return clerrors.New(clerrors.CodeVMProvisionFailed,
-				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", rec.VMID, t.VMPollTimeout),
-				i18n.Tf("Check the VM with 'evo vm get %s' or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-					"Проверьте ВМ: 'evo vm get %s' или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", rec.VMID))
+				i18n.Tf("VM %s did not become active within %s; it is still being created and is billed", "ВМ %s не стала активной за %s; она продолжает создаваться и оплачивается", strconv.Quote(rec.VMID), t.VMPollTimeout),
+				vmGetTimeoutHint(rec.VMID))
 		case <-tick:
 			vm, err := e.Cloud.GetVM(ctx, rec.VMID)
 			// One refused token is the sleep's; two, the key's (refusals).
 			if refused.keyRefused(err) {
 				return clerrors.Wrap(clerrors.Reason(err),
-					i18n.Tf("checking VM %s failed: the key was refused (%v)", "проверить ВМ %s не удалось: ключ отклонён (%v)", rec.VMID, err),
+					i18n.Tf("checking VM %s failed: the key was refused (%v)", "проверить ВМ %s не удалось: ключ отклонён (%v)", strconv.Quote(rec.VMID), err),
 					i18n.Tf("VM %s is billed and recorded in the state. Check the key ('evo whoami'), then run 'evo deploy' again to finish.",
-						"ВМ %s тарифицируется и записана в state. Проверьте ключ ('evo whoami') и повторите 'evo deploy', чтобы завершить.", rec.VMID),
+						"ВМ %s тарифицируется и записана в state. Проверьте ключ ('evo whoami') и повторите 'evo deploy', чтобы завершить.", strconv.Quote(rec.VMID)),
 					err)
 			}
 			if err != nil {
@@ -1810,7 +1811,7 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 				stateFile.UpsertDeployment(*rec)
 				// As in provisionVM (FB171-4).
 				return e.writeDecided(statePath, stateFile, clerrors.New(clerrors.CodeVMProvisionFailed,
-					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", rec.VMID, strconv.Quote(vm.Status)),
+					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", strconv.Quote(rec.VMID), strconv.Quote(vm.Status)),
 					i18n.T("Check Cloud.ru console for details.", "Подробности — в консоли Cloud.ru.")))
 			}
 		}
@@ -1889,11 +1890,9 @@ func (e *Engine) waitForSSH(ctx context.Context, ip, user, knownHostKey string, 
 			noted = true
 		}
 
-		// Don't retry on auth failures or host key mismatches.
-		if cliErr, ok := err.(*clerrors.CLIError); ok {
-			if cliErr.Code == clerrors.CodeSSHAuthFailed || cliErr.Code == clerrors.CodeSSHHostKeyChanged {
-				return err
-			}
+		// Don't retry on auth failures, host key mismatches, or unsupported host key algorithms.
+		if isFatalSSHError(err) {
+			return err
 		}
 		// The bound of the deploy (D69): the next deploy waits on.
 		if e.past() {
@@ -2219,9 +2218,7 @@ func (e *Engine) reconnect(ctx context.Context, ip, user, hostKey string) error 
 
 // isFatalSSHError reports errors that retrying cannot fix.
 func isFatalSSHError(err error) bool {
-	var cliErr *clerrors.CLIError
-	return stderrors.As(err, &cliErr) &&
-		(cliErr.Code == clerrors.CodeSSHAuthFailed || cliErr.Code == clerrors.CodeSSHHostKeyChanged)
+	return clerrors.IsFatalSSHError(err)
 }
 
 // lastLines returns up to n trailing lines of s.
@@ -2402,7 +2399,7 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 			// The wait says the VM's state when it changes (CLAUDE.md §6,
 			// axis 2), not only that time passes.
 			lastStatus = vm.Status
-			e.Printer.Step(0, 0, i18n.Tf("VM %s: %s, waiting until it is deleted…", "ВМ %s: %s, жду, пока она удалится…", vmID, vm.Status))
+			e.Printer.Step(0, 0, i18n.Tf("VM %s: %s, waiting until it is deleted…", "ВМ %s: %s, жду, пока она удалится…", vmID, strconv.Quote(vm.Status)))
 		}
 		select {
 		case <-ctx.Done():

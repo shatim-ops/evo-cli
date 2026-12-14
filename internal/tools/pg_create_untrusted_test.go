@@ -34,7 +34,7 @@ func TestPGCreateMarksCloudFields(t *testing.T) {
 				}
 				return true
 			}})
-			args := map[string]any{"name": "new", "specification_id": "std"}
+			args := map[string]any{"name": "new", "specification_id": pgFakeStd}
 			preview, raw, isErr := callNamed(t, r, "pg_create", args)
 			willCreate, _ := preview["will_create"].(map[string]any)
 			if !isErr || preview["status"] != "confirmation_required" || willCreate["subnet_name"] != subnetName {

@@ -118,7 +118,7 @@ func TestPgBackupCreateRepeatWhileListLags(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run(map[bool]string{false: "operation only", true: "older cluster receipt"}[legacy], func(t *testing.T) {
 			faultToolsIsolate(t)
-			w := &pgBackupWorld{cluster: faultPGCluster, resource: faultPGCluster, operation: "op-1"}
+			w := &pgBackupWorld{cluster: faultPGCluster, resource: faultPGCluster, operation: "00000000-0000-4000-8000-0000000000e1"}
 			r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
 			args := map[string]any{"name": "nightly", "cluster_id": w.cluster, "confirmed": true}
 			first, text, failed := callNamed(t, r, "pg_backup_create", args)

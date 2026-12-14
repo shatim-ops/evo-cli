@@ -488,6 +488,17 @@ func newRootCmd() *cobra.Command {
 			if err := emptyFlagGiven(cmd); err != nil {
 				return err
 			}
+			switch cmd.CommandPath() {
+			case "evo whoami", "evo doctor", "evo login":
+				// whoami and doctor report whatever --project-id is configured;
+				// login refuses --project-id with its own message naming --project.
+			default:
+				if err := checkGlobalProjectID(commandHints(cmd, func(arg string) string {
+					return strings.ReplaceAll(arg, "_", "-")
+				})); err != nil {
+					return err
+				}
+			}
 			mcp := inMCPCommandTree(cmd)
 			bounded := mcp && cmd.Flags().Changed("allow-project")
 			config.SetWarnFunc(func(msg string) {
@@ -914,6 +925,12 @@ func handleError(p *output.Printer, err error) {
 	if path, _ := details["access_file"].(string); path != "" {
 		p.Errorf("%s", vmAccessFileLine(path))
 	}
+	if line := portRulePartialLine(details); line != "" {
+		p.Errorf("%s", line)
+		if warn, _ := details["warning"].(string); warn != "" {
+			p.Errorf("%s", warn)
+		}
+	}
 	// --verbose: the underlying cause too (SSH exit status, HTTP error),
 	// which the message and hint summarise (QA r4 Q14).
 	if flagVerbose && cliErr != nil && cliErr.Err != nil {
@@ -922,6 +939,49 @@ func handleError(p *output.Printer, err error) {
 	if hint != "" {
 		p.Hint(hint)
 	}
+}
+
+// portRulePartialLine summarizes confirmed created or deleted rule IDs and the
+// target security group ID when open_ports or close_ports ends partially.
+func portRulePartialLine(details map[string]any) string {
+	if details == nil || details["status"] != "partial" {
+		return ""
+	}
+	sgID, _ := details["security_group_id"].(string)
+	if sgID == "" {
+		return ""
+	}
+	for _, spec := range []struct {
+		key, en, ru string
+	}{
+		{"created_rules", "confirmed created rule IDs", "подтверждённые ID созданных правил"},
+		{"deleted_rules", "confirmed deleted rule IDs", "подтверждённые ID удалённых правил"},
+	} {
+		raw, ok := details[spec.key].([]any)
+		if !ok {
+			continue
+		}
+		var parts []string
+		for _, item := range raw {
+			m, _ := item.(map[string]any)
+			id, _ := m["id"].(string)
+			if id == "" {
+				continue
+			}
+			if port, ok := m["port"].(float64); ok && port > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%s %d)", output.SanitizeCell(id), i18n.T("port", "порт"), int(port)))
+			} else {
+				parts = append(parts, output.SanitizeCell(id))
+			}
+		}
+		summary := i18n.T("none", "нет")
+		if len(parts) > 0 {
+			summary = strings.Join(parts, ", ")
+		}
+		return i18n.Tf("security group %s: %s: %s", "группа безопасности %s: %s: %s",
+			output.SanitizeCell(sgID), i18n.T(spec.en, spec.ru), summary)
+	}
+	return ""
 }
 
 // --- verify ---

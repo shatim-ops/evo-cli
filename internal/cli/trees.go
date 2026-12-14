@@ -511,6 +511,9 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		// gives, as every refusal of a tool is shown. Hints name flags
 		// and positionals, not inputSchema (G130-35).
 		hints := treeCommandHints(cmd, c)
+		if err := checkGlobalProjectID(hints); err != nil {
+			return err
+		}
 		if err := tools.CheckArgs(t, callArgs); err != nil {
 			return toolError(tools.ErrResult(err), hints)
 		}
@@ -1281,7 +1284,11 @@ func renderList(p *output.Printer, w io.Writer, rows []any, view tableView) {
 		m, _ := r.(map[string]any)
 		line := make([]string, len(columns))
 		for i, c := range columns {
-			line[i] = view.cell(refValue(m, c), 40)
+			limit := 40
+			if c == "error" || c == "fingerprint" {
+				limit = 0
+			}
+			line[i] = view.cell(refValue(m, c), limit)
 		}
 		out = append(out, line)
 	}
@@ -1289,11 +1296,16 @@ func renderList(p *output.Printer, w io.Writer, rows []any, view tableView) {
 }
 
 // autoColumns picks up to maxAutoColumns keys with scalar values across all
-// rows: the preferred ones first, then the rest by name.
+// rows: the preferred ones first, then the rest by name. Scanning every row
+// ensures heterogeneous lists (e.g. accepted keys followed by rejected rows
+// with an "error" field) keep their diagnostic column.
 func autoColumns(rows []any) []string {
 	scalar := map[string]bool{}
 	for _, r := range rows {
-		m, _ := r.(map[string]any)
+		m, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
 		for k, v := range m {
 			switch v.(type) {
 			case map[string]any, []any:
@@ -1319,6 +1331,21 @@ func autoColumns(rows []any) []string {
 	sort.Strings(rest)
 	cols = append(cols, rest...)
 	if len(cols) > maxAutoColumns {
+		hasError := false
+		for _, c := range cols[:maxAutoColumns] {
+			if c == "error" {
+				hasError = true
+				break
+			}
+		}
+		if !hasError {
+			for _, c := range cols[maxAutoColumns:] {
+				if c == "error" {
+					cols[maxAutoColumns-1] = "error"
+					break
+				}
+			}
+		}
 		cols = cols[:maxAutoColumns]
 	}
 	return cols
