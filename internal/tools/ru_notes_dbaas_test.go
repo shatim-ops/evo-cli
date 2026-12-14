@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -55,12 +54,12 @@ func TestRussianNotes_DbaasCreateNamesNoEmptyArgument(t *testing.T) {
 			if emptyArg.MatchString(note) {
 				t.Errorf("%s (cluster id %v): a command with an empty argument: %s", tool, withID, note)
 			}
-			if !strings.Contains(note, "evo "+svc+" operation "+strconv.Quote("op-1")) {
-				t.Errorf("%s (cluster id %v): the operation's id is not quoted: %s", tool, withID, note)
+			if !strings.Contains(note, "evo "+svc+" operation 'op-1'") {
+				t.Errorf("%s (cluster id %v): the operation's id is not single-quoted: %s", tool, withID, note)
 			}
 			switch {
-			case withID && !strings.Contains(note, "evo "+svc+" get "+strconv.Quote(auditUUID)):
-				t.Errorf("%s: the cluster's id is not named quoted: %s", tool, note)
+			case withID && !strings.Contains(note, "evo "+svc+" get '"+auditUUID+"'"):
+				t.Errorf("%s: the cluster's id is not named single-quoted: %s", tool, note)
 			case !withID && !strings.Contains(note, "evo "+svc+" list"):
 				t.Errorf("%s without the cluster's id: the note does not name the list that finds it by name: %s", tool, note)
 			}

@@ -90,6 +90,7 @@ func planRegistry(t *testing.T, cfg config.Config) (*Registry, string) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg.ProjectID, cfg.KeyID, cfg.Secret = "proj-1", "k", "s"
+	deployKey := testPubKey(t, "test")
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
@@ -99,7 +100,7 @@ func planRegistry(t *testing.T, cfg config.Config) (*Registry, string) {
 			Printer:   output.NewWithWriter(&buf, output.ModeText, false),
 			StateDir:  dir,
 			SSHKeyPEM: []byte("key"),
-			SSHPubKey: "ssh-ed25519 AAAA test",
+			SSHPubKey: deployKey,
 		}, nil
 	})
 	r.SetStateDir(dir)
