@@ -530,6 +530,9 @@ func gone(k *ownerKind, id string, err error) error {
 // notThere tells the error of a read by id that says the API has no such
 // resource: its code, or a 404.
 func notThere(err error) bool {
+	if pager.IsIncomplete(err) {
+		return false
+	}
 	var ce *clierrors.CLIError
 	return stderrors.As(err, &ce) && (ce.Code == clierrors.CodeNotFound || ce.Code == clierrors.CodeVMNotFound) ||
 		apiStatus(err) == http.StatusNotFound

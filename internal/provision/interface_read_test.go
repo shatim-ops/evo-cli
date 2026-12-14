@@ -613,3 +613,48 @@ func TestListInterfaces_CloudErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestVMDetailUnmarshal_InterfacesPresence(t *testing.T) {
+	t.Run("omitted_sets_unknown", func(t *testing.T) {
+		var vm VMDetail
+		if err := json.Unmarshal([]byte(`{"id":"00000000-0000-4000-8000-000000000021","name":"web","state":"running"}`), &vm); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !vm.InterfacesUnknown || vm.Interfaces != nil {
+			t.Fatalf("got InterfacesUnknown=%v Interfaces=%#v, want true and nil", vm.InterfacesUnknown, vm.Interfaces)
+		}
+	})
+	t.Run("null_sets_unknown", func(t *testing.T) {
+		var vm VMDetail
+		if err := json.Unmarshal([]byte(`{"id":"00000000-0000-4000-8000-000000000021","name":"web","state":"running","interfaces":null}`), &vm); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !vm.InterfacesUnknown || vm.Interfaces != nil {
+			t.Fatalf("got InterfacesUnknown=%v Interfaces=%#v, want true and nil", vm.InterfacesUnknown, vm.Interfaces)
+		}
+	})
+	t.Run("explicit_empty_array_is_known_empty", func(t *testing.T) {
+		var vm VMDetail
+		if err := json.Unmarshal([]byte(`{"id":"00000000-0000-4000-8000-000000000021","name":"web","state":"running","interfaces":[]}`), &vm); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if vm.InterfacesUnknown || vm.Interfaces == nil || len(vm.Interfaces) != 0 {
+			t.Fatalf("got InterfacesUnknown=%v Interfaces=%#v, want false and empty non-nil slice", vm.InterfacesUnknown, vm.Interfaces)
+		}
+	})
+	t.Run("explicit_nonempty_array", func(t *testing.T) {
+		var vm VMDetail
+		if err := json.Unmarshal([]byte(`{"id":"00000000-0000-4000-8000-000000000021","name":"web","state":"running","interfaces":[{"id":"00000000-0000-4000-8000-000000000011","name":"nic-1","primary":true}]}`), &vm); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if vm.InterfacesUnknown || len(vm.Interfaces) != 1 || vm.Interfaces[0].ID != "00000000-0000-4000-8000-000000000011" || !vm.Interfaces[0].Primary {
+			t.Fatalf("got InterfacesUnknown=%v Interfaces=%#v", vm.InterfacesUnknown, vm.Interfaces)
+		}
+	})
+	t.Run("invalid_type_errors", func(t *testing.T) {
+		var vm VMDetail
+		if err := json.Unmarshal([]byte(`{"id":"00000000-0000-4000-8000-000000000021","interfaces":{}}`), &vm); err == nil {
+			t.Fatalf("expected error for object interfaces, got nil")
+		}
+	})
+}
