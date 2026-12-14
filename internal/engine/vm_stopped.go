@@ -103,12 +103,15 @@ func (e *VMInTransitError) Unwrap() error { return e.err }
 // inTransit is err of a command on the VM of rec that was in state transit
 // when it began, with the state named as its cause; err as it is when
 // there is no failure, the VM was not on its way up, the command was
-// interrupted, or err carries no reason of its own — the cause never
-// changes the reason or the exit code of the failure.
+// interrupted, err is a permanent SSH host-key failure (sshd already
+// answered, and waiting for running will not fix a host-key mismatch or an
+// unsupported host-key algorithm), or err carries no reason of its own —
+// the cause never changes the reason or the exit code of the failure.
 func inTransit(err error, rec *state.DeploymentRecord, transit string) error {
 	var ce *clerrors.CLIError
 	if err == nil || transit == "" || !stderrors.As(err, &ce) || ce.Code == "" ||
-		clerrors.ExitCode(err) == clerrors.ExitInterrupted {
+		clerrors.ExitCode(err) == clerrors.ExitInterrupted ||
+		clerrors.IsPermanentSSHHostKeyError(err) {
 		return err
 	}
 	hint := i18n.Tf("Wait until VM %s shows running in evo vm list or the Cloud.ru console (MCP: vm_get with vm_id; its ID contains characters unsafe for a shell command, so no copyable command is shown), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
