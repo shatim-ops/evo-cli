@@ -98,12 +98,11 @@ func TestDeployApply_PreviewNamesTheSSHKeys(t *testing.T) {
 	if err := eng.EnsureSSHKey(); err != nil {
 		t.Fatal(err)
 	}
-	// The world's deploy key is no real key: the preview names such a key
-	// by its text; a real one by its fingerprint.
-	want := eng.SSHPubKey
-	if deploy, _, _, _, err := ssh.ParseAuthorizedKey([]byte(eng.SSHPubKey)); err == nil {
-		want = ssh.FingerprintSHA256(deploy)
+	deploy, _, _, _, err := ssh.ParseAuthorizedKey([]byte(eng.SSHPubKey))
+	if err != nil {
+		t.Fatalf("deploy key fixture must be a valid public key: %v", err)
 	}
+	want := ssh.FingerprintSHA256(deploy)
 	if !strings.Contains(preview, want) {
 		t.Errorf("the preview does not name the key the VM is created with %s: %s", want, preview)
 	}
