@@ -199,11 +199,18 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 		id = firstNonEmptyStr(strings.TrimSpace(stringArg(m, c.arg)), strings.TrimSpace(stringArg(nextArgs, c.arg)), strings.TrimSpace(stringArg(m, c.lost)))
 	}
 	if opTool := receiptOperation(tool); opTool != "" && networkCreate(tool) {
-		op, ok := validCloudUUID(stringArg(m, "operation_id"))
-		if next != opTool || !ok || op != stringArg(nextArgs, "operation_id") {
-			return "", "", nil, false
+		if op, ok := validCloudUUID(stringArg(m, "operation_id")); next == opTool && ok && op == stringArg(nextArgs, "operation_id") {
+			return id, next, nextArgs, true
 		}
-		return id, next, nextArgs, true
+		if next == c.list && strings.TrimSpace(stringArg(m, "status")) == "creating" && len(c.listArgs) > 0 {
+			for _, arg := range c.listArgs {
+				if strings.TrimSpace(stringArg(nextArgs, arg)) == "" {
+					return "", "", nil, false
+				}
+			}
+			return id, next, nextArgs, true
+		}
+		return "", "", nil, false
 	}
 	if id == "" && next != "" && next == receiptOperation(tool) {
 		op, ok := validCloudUUID(stringArg(m, "operation_id"))
@@ -217,6 +224,11 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 	if id == "" && tool == "cert_issue_le" && next == "cert_list" &&
 		strings.TrimSpace(stringArg(m, "status")) == "issuing" &&
 		strings.TrimSpace(stringArg(nextArgs, "name")) != "" {
+		return "", next, nextArgs, true
+	}
+	if id == "" && tool == "pg_backup_create" && next == "pg_backups" &&
+		strings.TrimSpace(stringArg(m, "status")) == "backing_up" &&
+		strings.TrimSpace(stringArg(nextArgs, "cluster_id")) != "" {
 		return "", next, nextArgs, true
 	}
 	if id == "" || next == tool {
@@ -373,6 +385,9 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 	}
 	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
 		ID: id, Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
+	if networkCreate(rec.Tool) && mc.KeyFingerprint == "" && eng != nil {
+		mc.KeyFingerprint = makerFingerprint(eng)
+	}
 	if next == receiptOperation(rec.Tool) && (networkCreate(rec.Tool) || rec.Tool == "cert_issue_le") {
 		if opID, ok := validCloudUUID(stringArg(nextArgs, "operation_id")); ok {
 			mc.OperationID = opID
@@ -914,8 +929,7 @@ func (g *networkReservation) reviewMade(ctx context.Context, r *Registry, args m
 		}
 		for _, file := range files {
 			mc := file.call
-			op := receiptOperation(mc.Tool)
-			if op != "" && (mc.Next != op || mc.OperationID == "" || mc.OperationID != stringArg(mc.NextArgs, "operation_id")) || op == "" && mc.Next != "snat_list" {
+			if !validNetworkMadeStep(mc) {
 				if r.projectBound {
 					return safeRetryStop(false), nil
 				}
@@ -951,6 +965,31 @@ type networkMadeFile struct {
 	call madeCall
 	path string
 	data []byte
+}
+
+func validNetworkMadeStep(mc madeCall) bool {
+	op := receiptOperation(mc.Tool)
+	if op == "" {
+		return mc.Next == "snat_list"
+	}
+	if mc.Next == op {
+		return mc.OperationID != "" && mc.OperationID == stringArg(mc.NextArgs, "operation_id")
+	}
+	c, ok := createdOf(mc.Tool)
+	if !ok || mc.Next != c.list || mc.OperationID != "" || len(c.listArgs) == 0 {
+		return false
+	}
+	targetKey, targetVal, hasTarget := strings.Cut(canonicalNetworkTarget(mc.Target), "=")
+	if !hasTarget || targetVal == "" {
+		return false
+	}
+	for _, arg := range c.listArgs {
+		val := projectscope.Canonical(stringArg(mc.NextArgs, arg))
+		if val == "" || (arg == targetKey && val != targetVal) {
+			return false
+		}
+	}
+	return true
 }
 
 // A change of TTL or next hop still addresses the original resource. A
@@ -1163,7 +1202,10 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 			ref, refField = op, "operation_id"
 		}
 	}
-	if ref == "" && name == "cert_issue_le" && strings.TrimSpace(resource) != "" {
+	if name == "pg_backup_create" && refField == "id" && !pgBackupID(ref, stringArg(args, "cluster_id"), stringArg(mc.NextArgs, "operation_id")) {
+		ref = ""
+	}
+	if ref == "" && (name == "cert_issue_le" || name == "pg_backup_create") && strings.TrimSpace(resource) != "" {
 		ref, refField = strings.TrimSpace(resource), "name"
 	}
 	said := i18n.Tf("An earlier %s of %s was taken by the platform (see repeat_of) and its outcome is not known yet: no second create was sent; this is its progress.",
@@ -1176,7 +1218,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	// with no consent, for the caller to take (A19-1, #2418).
 	nextTool := mc.Next
 	step := withoutConsent(mc.NextArgs)
-	if nextTool == "cert_operation" || nextTool == "vpc_operation" {
+	if nextTool == "cert_operation" || nextTool == "vpc_operation" || nextTool == "dns_operation" || nextTool == "pg_operation" {
 		if opID, ok := validCloudUUID(stringArg(step, "operation_id")); ok {
 			step["operation_id"] = opID
 		} else if name == "cert_issue_le" {
@@ -1190,6 +1232,13 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	}
 	if name == "cert_issue_le" && nextTool == "cert_list" && strings.TrimSpace(stringArg(step, "name")) == "" && strings.TrimSpace(resource) != "" {
 		step = map[string]any{"name": strings.TrimSpace(resource)}
+	}
+	if name == "pg_backup_create" && nextTool == "pg_backups" && strings.TrimSpace(stringArg(step, "cluster_id")) == "" {
+		if c, ok := createdOf(name); ok {
+			if listArgs, ok := listArgsFromCall(c, args, mc.Target); ok {
+				step = listArgs
+			}
+		}
 	}
 	if r.projectBound && name == "cert_issue_le" && nextTool == "cert_operation" {
 		opID := strings.TrimSpace(stringArg(step, "operation_id"))

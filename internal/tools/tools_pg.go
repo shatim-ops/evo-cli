@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/postgresql"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
@@ -1014,10 +1015,11 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 		"preview": willPreview(engine.ResourcePGBackup, name, "", map[string]any{"cluster_id": cid}, []string{"cluster_id"})}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.CreateBackup(ctx, cid, name)
-		var opID string
+		var rawOpID, rawResID string
 		if op != nil {
-			opID = op.ID
+			rawOpID, rawResID = op.ID, op.ResourceID
 		}
+		validOpID, hasOpID := validCloudID(rawOpID)
 		readBackup := func(ctx context.Context) ([]map[string]any, error) {
 			items, err := list(ctx)
 			if err != nil {
@@ -1029,40 +1031,60 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 				if item["name"] != name || previous[strings.ToLower(id)] || statusGone(stringArg(item, "status")) {
 					continue
 				}
-				if len(match) != 0 || !pgBackupID(id, cid, opID) {
+				if len(match) != 0 || !pgBackupID(id, cid, validOpID) {
 					return nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the backup list does not identify a unique new backup", "по списку нельзя однозначно определить новую копию"), "")
 				}
 				match = append(match, item)
 			}
 			return match, nil
 		}
-		if err != nil || opID == "" {
+		if err != nil || !hasOpID {
 			if err == nil {
 				err = noID("operation")
 			}
 			return lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
 		}
-		// The read of the operation knows only its id and reads no backup:
-		// the note names the read after it ends (#1816; a convention of the
-		// step after an operation — the backlog of 1.10).
-		out := map[string]any{"status": "backing_up", "operation_id": op.ID,
-			"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
-				fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(op.ID), cid))}
-		// The operation can identify the cluster. In that case only the
-		// cluster's backup list can supply the ID of the new backup.
-		if id := op.ResourceID; pgBackupID(id, cid, opID) && !previous[strings.ToLower(id)] {
-			out["backup_id"] = id
-			s.goingOn(ctx, out, "pg_operation", opID, id, listedBy(list, id, name))
-		} else {
-			s.goingOn(ctx, out, "pg_operation", opID, "", func(ctx context.Context) (map[string]any, error) {
-				items, err := readBackup(ctx)
-				if len(items) == 0 {
-					return nil, err
-				}
-				out["backup_id"] = items[0]["id"]
-				return items[0], nil
-			})
+		resID, _ := validCloudID(rawResID)
+		if opID, ok := validCloudUUID(validOpID); ok {
+			// The read of the operation knows only its id and reads no backup:
+			// the note names the read after it ends (#1816; a convention of the
+			// step after an operation — the backlog of 1.10).
+			out := map[string]any{"status": "backing_up", "operation_id": opID,
+				"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
+					fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(opID), cid))}
+			// The operation can identify the cluster. In that case only the
+			// cluster's backup list can supply the ID of the new backup.
+			if pgBackupID(resID, cid, opID) && !previous[strings.ToLower(resID)] {
+				out["backup_id"] = resID
+				s.goingOn(ctx, out, "pg_operation", opID, resID, listedBy(list, resID, name))
+			} else {
+				s.goingOn(ctx, out, "pg_operation", opID, "", func(ctx context.Context) (map[string]any, error) {
+					items, err := readBackup(ctx)
+					if len(items) == 0 {
+						return nil, err
+					}
+					out["backup_id"] = items[0]["id"]
+					return items[0], nil
+				})
+			}
+			return toJSON(out), false
 		}
+		out := map[string]any{"status": "backing_up",
+			"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
+				fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid))}
+		if pgBackupID(resID, cid, validOpID) && !previous[strings.ToLower(resID)] {
+			out["backup_id"] = resID
+		} else {
+			readCtx, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
+			items, readErr := readBackup(readCtx)
+			cancel()
+			if readErr == nil && len(items) == 1 {
+				if id, ok := validCloudID(stringArg(items[0], "id")); ok && pgBackupID(id, cid, validOpID) {
+					out["backup_id"] = id
+				}
+			}
+		}
+		nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
 		return toJSON(out), false
 	}}, nil
 }

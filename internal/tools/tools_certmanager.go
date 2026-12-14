@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -86,7 +87,15 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 			return lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), err))
 		}
 		if _, ok := validCloudID(rawOpID); !ok {
-			return lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), noID("operation")))
+			text, isErr := lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), noID("operation")))
+			if isErr {
+				var out map[string]any
+				if json.Unmarshal([]byte(text), &out) == nil && out["next_tool"] == nil {
+					nextStep(out, "cert_list", map[string]any{"name": name})
+					text = toJSON(out)
+				}
+			}
+			return text, isErr
 		}
 		// The operation does not name the certificate; the list does, at once
 		// (fault matrix, process audit 1.2.1).

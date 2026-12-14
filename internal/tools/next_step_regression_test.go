@@ -2535,31 +2535,120 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 	invalidIDs := []string{"<nil>", "null", "NULL", "nil", "undefined", "   ", "op\n1"}
 
 	t.Run("cert_issue_le_rejects_placeholder_operation_ids", func(t *testing.T) {
+		type badOpCase struct {
+			name string
+			body string
+			leak string
+		}
+		cases := []badOpCase{
+			{name: "empty", body: `{"id":"","done":false}`},
+			{name: "omitted_id", body: `{"done":false}`},
+		}
 		for _, badID := range invalidIDs {
-			t.Run(fmt.Sprintf("%q", badID), func(t *testing.T) {
-				faultToolsIsolate(t)
-				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
-					switch {
-					case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
-						io.WriteString(w, `{"items":[]}`)
-					case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
-						fmt.Fprintf(w, `{"id":%q,"done":false}`, badID)
-					default:
-						return false
-					}
-					return true
-				}})
-				m, text, isErr := callNamed(t, r, "cert_issue_le", map[string]any{
-					"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true,
-				})
-				if !isErr || m["reason"] != "API_ERROR" {
-					t.Fatalf("cert_issue_le(%q): want API_ERROR, got isErr=%v text=%s", badID, isErr, text)
-				}
-				if m["next_tool"] != nil || m["next_args"] != nil {
-					t.Fatalf("cert_issue_le(%q): unexpected next_tool/next_args: %s", badID, text)
-				}
-				if strings.Contains(text, strings.TrimSpace(badID)) && strings.TrimSpace(badID) != "" {
-					t.Fatalf("cert_issue_le(%q): leaked placeholder ID: %s", badID, text)
+			cases = append(cases, badOpCase{
+				name: fmt.Sprintf("%q", badID),
+				body: fmt.Sprintf(`{"id":%q,"done":false}`, badID),
+				leak: strings.TrimSpace(badID),
+			})
+		}
+		for _, bound := range []bool{false, true} {
+			mode := "unrestricted"
+			if bound {
+				mode = "project_bound"
+			}
+			t.Run(mode, func(t *testing.T) {
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						faultToolsIsolate(t)
+						var posts, opGets atomic.Int32
+						api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							rec := httptest.NewRecorder()
+							rec.Header().Set("Content-Type", "application/json")
+							switch {
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
+								io.WriteString(rec, `{"certificates":[]}`)
+							case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
+								posts.Add(1)
+								io.WriteString(rec, tc.body)
+							case strings.HasPrefix(req.URL.Path, "/v1/operation/"):
+								opGets.Add(1)
+								http.Error(rec, `{"message":"unexpected operation poll"}`, http.StatusBadRequest)
+							default:
+								http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+							}
+							return rec.Result(), nil
+						})
+						newReg := func(stateDir string) *Registry {
+							r := asyncReceiptRegistry(t, stateDir, raProject, "key-cert-badop", "secret-cert-badop", api)
+							if bound {
+								r.SetProjectBound()
+								r.projects = projectscope.New([]string{raProject})
+							}
+							return r
+						}
+						stateDir := t.TempDir()
+						r1 := newReg(stateDir)
+						args := map[string]any{
+							"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true,
+						}
+						m, text, isErr := callNamed(t, r1, "cert_issue_le", args)
+						if !isErr || m["reason"] != "API_ERROR" {
+							t.Fatalf("cert_issue_le(%s/%s): want API_ERROR, got isErr=%v text=%s", mode, tc.name, isErr, text)
+						}
+						if m["status"] != "error" {
+							t.Fatalf("cert_issue_le(%s/%s): want status=error, got status=%v: %s", mode, tc.name, m["status"], text)
+						}
+						if m["next_tool"] != "cert_list" {
+							t.Fatalf("cert_issue_le(%s/%s): next_tool=%v, want cert_list: %s", mode, tc.name, m["next_tool"], text)
+						}
+						nextArgs, _ := m["next_args"].(map[string]any)
+						if nextArgs["name"] != "site-cert" {
+							t.Fatalf("cert_issue_le(%s/%s): next_args=%v, want name=site-cert: %s", mode, tc.name, nextArgs, text)
+						}
+						if _, hasConfirmed := nextArgs["confirmed"]; hasConfirmed {
+							t.Fatalf("cert_issue_le(%s/%s): next_args contains confirmed: %s", mode, tc.name, text)
+						}
+						if tc.leak != "" && strings.Contains(text, tc.leak) {
+							t.Fatalf("cert_issue_le(%s/%s): leaked placeholder ID %q: %s", mode, tc.name, tc.leak, text)
+						}
+						tl, ok := r1.Lookup("cert_list")
+						if !ok {
+							t.Fatal("missing cert_list tool")
+						}
+						if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
+							t.Fatalf("cert_issue_le(%s/%s): CheckArgs(cert_list, %v) failed: %v", mode, tc.name, nextArgs, err)
+						}
+						if _, listText, listErr := callNamed(t, r1, "cert_list", maps.Clone(nextArgs)); listErr {
+							t.Fatalf("cert_issue_le(%s/%s): cert_list(%v) failed: %s", mode, tc.name, nextArgs, listText)
+						}
+						open := intent.Pending(intent.Dir(stateDir))
+						if len(open) != 1 || !open[0].Sent {
+							t.Fatalf("cert_issue_le(%s/%s): expected 1 sent intent preserved, got %+v", mode, tc.name, open)
+						}
+						if posts.Load() != 1 || opGets.Load() != 0 {
+							t.Fatalf("cert_issue_le(%s/%s): posts=%d opGets=%d, want 1 and 0", mode, tc.name, posts.Load(), opGets.Load())
+						}
+
+						// Restarted registry repeat while list is still empty must send 0 second POSTs.
+						r2 := newReg(stateDir)
+						repMap, repText, repErr := callNamed(t, r2, "cert_issue_le", args)
+						if !repErr || repMap["status"] != "confirmation_required" || repMap["next_tool"] != "cert_list" {
+							t.Fatalf("restarted repeat cert_issue_le(%s/%s): isErr=%v text=%s", mode, tc.name, repErr, repText)
+						}
+						repNext, _ := repMap["next_args"].(map[string]any)
+						if repNext["name"] != "site-cert" {
+							t.Fatalf("restarted repeat next_args=%v, want name=site-cert: %s", repNext, repText)
+						}
+						if err := CheckArgs(tl, maps.Clone(repNext)); err != nil {
+							t.Fatalf("restarted repeat CheckArgs(cert_list, %v) failed: %v", repNext, err)
+						}
+						if _, listText, listErr := callNamed(t, r2, "cert_list", maps.Clone(repNext)); listErr {
+							t.Fatalf("restarted repeat cert_list(%v) failed: %s", repNext, listText)
+						}
+						if posts.Load() != 1 || opGets.Load() != 0 {
+							t.Fatalf("restarted repeat(%s/%s): posts=%d opGets=%d, want 1 and 0", mode, tc.name, posts.Load(), opGets.Load())
+						}
+					})
 				}
 			})
 		}
