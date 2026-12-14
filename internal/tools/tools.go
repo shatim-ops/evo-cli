@@ -3828,6 +3828,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			eng.Printer = pp
 		}
 
+		// Record whether this delete intentionally leaves a floating IP behind
+		// (non-evo address kept by default, or release_ip=false on a VM with
+		// an external floating IP) before DeleteVM detaches it, so open create
+		// receipts are not settled as fully cleaned up.
+		retainedFIP := keptFIP != ""
+		if !retainedFIP && !releaseIP && !onlyRuleReceipts {
+			if fipRec.FloatingIPID != "" || target.FloatingIP != "" || target.PublicIP != "" || engine.RecordedExternalIP(fipRec.VMIP) || identifyErr != nil {
+				retainedFIP = true
+			} else if !alreadyGone && s.hasOpenCreateForDelete("destroy", projectID) {
+				retainedFIP = hasBoundOrEvoFloatingIP(ctx, eng.Cloud, projectID, target)
+			}
+		}
+
 		deleteVM := func() error {
 			// This binding is available only while the VM still exists. Keep
 			// the state lock from its checkpoint through the initial DELETE.
@@ -4096,7 +4109,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					". ID этого адреса сохранён в записи развёртывания для следующей попытки уборки.")
 			}
 		}
-		if keptFIP != "" {
+		if retainedFIP {
 			out[floatingIPRetainedField] = true
 		}
 		if fipLeft || keptFIPUnconfirmed || extraPending || receiptPending || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0 {
@@ -4143,6 +4156,26 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		out["message"] = msg
 		return toJSON(out), false
 	}}, nil
+}
+
+// hasBoundOrEvoFloatingIP checks the project's floating IPs before VM deletion
+// when release_ip=false and the VM card/state did not already name a floating
+// IP. Any error fails closed so an open create receipt is not settled without
+// proving no floating IP remains in the project.
+func hasBoundOrEvoFloatingIP(ctx context.Context, cloud provision.CloudAPI, projectID string, target *provision.VM) bool {
+	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+	if err != nil {
+		return true
+	}
+	for _, f := range fips {
+		if f == nil || f.OnNATGateway() {
+			continue
+		}
+		if f.BoundTo(target.ID) || (!f.Bound() && provision.IsEvoFIPOf(f.Name, target.ID, target.Name)) {
+			return true
+		}
+	}
+	return false
 }
 
 // closedPortsMessage formats closed port labels for an unmarked destroy

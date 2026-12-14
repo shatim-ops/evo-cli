@@ -829,6 +829,12 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 	return proved, matched, false
 }
 
+// RecordedExternalIP reports whether address looks like an external (billed)
+// IP rather than empty or a private/non-routable VM address.
+func RecordedExternalIP(address string) bool {
+	return recordedExternalIP(address)
+}
+
 // A private-only VM may have its private address in VMIP. Emptiness or a
 // non-routable address alone is not a receipt for a billed floating IP.
 func recordedExternalIP(address string) bool {

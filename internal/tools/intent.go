@@ -389,11 +389,31 @@ func isUnchangedDeploy(answer string) bool {
 	return a.DeployAction == "unchanged" && (a.Status == "ok" || a.Status == "unchanged")
 }
 
+// hasOpenCreateForDelete reports whether the state directory holds any open
+// create receipt that deleteTool could settle in projectID.
+func (r *Registry) hasOpenCreateForDelete(deleteTool, projectID string) bool {
+	root, ok := r.stateDir()
+	if !ok {
+		return false
+	}
+	wantProj := projectscope.Canonical(projectID)
+	for _, in := range intent.Records(intent.Dir(root), r.sameRecordProject(projectID)) {
+		if c, isCreate := createdOf(in.Tool); !isCreate || c.delete != deleteTool {
+			continue
+		}
+		if wantProj != "" && in.ProjectID != "" && projectscope.Canonical(in.ProjectID) != wantProj {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // settleCreatedByDelete closes earlier cut create intents of the same target
 // once its declared delete (Decl.Created.delete) finishes deleting the resource.
 // An already_deleted answer, a partial/pending cleanup, a delete marker in a
-// versioned S3 bucket, or a retained non-evo floating IP leaves open create
-// records intact so no unconfirmed remainder is hidden.
+// versioned S3 bucket, or a retained floating IP (including release_ip=false)
+// leaves open create records intact so no unconfirmed remainder is hidden.
 func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done intent.Intent, args map[string]any, out history.Outcome, eng *engine.Engine) {
 	d, isDelete := deleteOf(done.Tool)
 	if !isDelete || out.Result != history.Deleted || out.CleanupPending || out.ResourceID == "" {
