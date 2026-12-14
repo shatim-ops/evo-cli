@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -442,14 +444,26 @@ type treeCommand struct {
 	cmd   treeCmd
 }
 
-// commandsByTool are the commands of the trees by tool name.
+var (
+	commandsByToolCacheMu sync.Mutex
+	commandsByToolCache   = map[string]map[string]treeCommand{}
+)
+
+// commandsByTool are the commands of the trees by tool name, cached per language.
 func commandsByTool() map[string]treeCommand {
+	lang := i18n.Lang()
+	commandsByToolCacheMu.Lock()
+	defer commandsByToolCacheMu.Unlock()
+	if cached, ok := commandsByToolCache[lang]; ok {
+		return cached
+	}
 	out := map[string]treeCommand{}
 	for _, g := range allTreeGroups() {
 		for _, c := range g.Cmds {
 			out[c.Tool] = treeCommand{group: g, cmd: c}
 		}
 	}
+	commandsByToolCache[lang] = out
 	return out
 }
 
@@ -631,8 +645,8 @@ var parityTimings = engine.Timings{
 	FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond, SSHRetryInterval: time.Millisecond, SSHSlowNote: time.Second,
 	SettleDelay: time.Millisecond, VerifyTimeout: 50 * time.Millisecond,
 	DockerPollInterval: time.Millisecond, DockerWaitTimeout: time.Second, StagePollInterval: time.Millisecond,
-	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: time.Second,
-	DeletableWaitTimeout: time.Second, DeletablePollInterval: time.Millisecond,
+	DestroyPollInterval: time.Millisecond, DestroyPollTimeout: 50 * time.Millisecond,
+	DeletableWaitTimeout: 20 * time.Millisecond, DeletablePollInterval: time.Millisecond,
 	StatusRefreshTimeout: time.Second,
 }
 

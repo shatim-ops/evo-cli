@@ -370,15 +370,32 @@ func (c consoleCloud) ListVMsInProject(ctx context.Context, project string) ([]*
 	return c.parityCloud.previewCloud.CloudAPI.ListVMsInProject(ctx, project)
 }
 
-// consoleLeaks names the marks in text.
-func consoleLeaks(text string, fields []string) []string {
+// consoleMarkForms precomputes every secret spelling for each field mark.
+func consoleMarkForms(fields []string) [][]string {
+	out := make([][]string, len(fields))
+	for i, f := range fields {
+		out[i] = secretForms(consoleMark(f))
+	}
+	return out
+}
+
+// consoleLeaksWithForms names the marks in text using precomputed spellings.
+func consoleLeaksWithForms(text string, fields []string, forms [][]string) []string {
 	var out []string
-	for _, f := range fields {
-		if leaks(text, consoleMark(f)) != "" {
-			out = append(out, f)
+	for i, f := range fields {
+		for _, form := range forms[i] {
+			if strings.Contains(text, form) {
+				out = append(out, f)
+				break
+			}
 		}
 	}
 	return out
+}
+
+// consoleLeaks names the marks in text.
+func consoleLeaks(text string, fields []string) []string {
+	return consoleLeaksWithForms(text, fields, consoleMarkForms(fields))
 }
 
 // consoleScan walks every file under root and reports each that holds a
@@ -388,11 +405,22 @@ func consoleLeaks(text string, fields []string) []string {
 // the whole file again — read whole each time, the two files of hundreds
 // of KB made the walks the most of the test's two minutes and pushed
 // internal/cli past its limit on macOS (17.11, push run 6283). Any other
-// file — rewritten, not grown — is read whole every time.
-type consoleScan struct{ read map[string]int64 }
+// file — rewritten, not grown — is read whole whenever it is new, changed,
+// or recently touched (within filesystem mtime granularity).
+type consoleFileState struct {
+	size    int64
+	modTime time.Time
+}
 
-// consoleAppendOnly are the files that only grow, by name.
-var consoleAppendOnly = map[string]bool{"answers.jsonl": true, "journal.jsonl": true}
+type consoleScan struct{ read map[string]consoleFileState }
+
+// isConsoleAppendOnly reports append-only log/journal files that only grow
+// during the test: answers.jsonl, legacy journal.jsonl, and dated history
+// journal files (YYYY-MM-DD.jsonl, live.jsonl, stray.jsonl).
+func isConsoleAppendOnly(name string) bool {
+	return name == "answers.jsonl" || name == "journal.jsonl" || name == "live.jsonl" || name == "stray.jsonl" ||
+		(len(name) == len("2006-01-02.jsonl") && strings.HasSuffix(name, ".jsonl") && name[4] == '-' && name[7] == '-')
+}
 
 // consoleMargin is read again before what a file grew by: a mark cut at
 // the end of the last walk is read whole.
@@ -400,23 +428,56 @@ const consoleMargin = 4096
 
 func (c *consoleScan) in(root string, fields []string) (bad []string, files int) {
 	if c.read == nil {
-		c.read = map[string]int64{}
+		c.read = map[string]consoleFileState{}
 	}
+	now := time.Now()
+	forms := consoleMarkForms(fields)
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
 		files++
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return err
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
 		}
-		from := int64(0)
-		if last, ok := c.read[p]; ok && consoleAppendOnly[d.Name()] && int64(len(b)) >= last {
-			from = max(0, last-consoleMargin)
+		size := info.Size()
+		modTime := info.ModTime()
+		prev, seen := c.read[p]
+		var b []byte
+		if isConsoleAppendOnly(d.Name()) {
+			if seen && size == prev.size {
+				return nil
+			}
+			f, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			from := int64(0)
+			if seen && size > prev.size {
+				from = max(0, prev.size-consoleMargin)
+				if _, err := f.Seek(from, io.SeekStart); err != nil {
+					_ = f.Close()
+					return err
+				}
+			}
+			b, err = io.ReadAll(f)
+			_ = f.Close()
+			if err != nil {
+				return err
+			}
+			c.read[p] = consoleFileState{size: from + int64(len(b)), modTime: modTime}
+		} else {
+			if seen && size == prev.size && modTime.Equal(prev.modTime) && now.Sub(modTime) > 2*time.Second {
+				return nil
+			}
+			b, err = os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			c.read[p] = consoleFileState{size: int64(len(b)), modTime: modTime}
 		}
-		c.read[p] = int64(len(b))
-		if l := consoleLeaks(string(b[from:]), fields); len(l) > 0 {
+		if l := consoleLeaksWithForms(string(b), fields, forms); len(l) > 0 {
 			rel, _ := filepath.Rel(root, p)
 			bad = append(bad, fmt.Sprintf("file %s holds %v", rel, l))
 		}
@@ -587,9 +648,15 @@ func TestSecrets_VMConsoleFieldsLeaveNoSurface(t *testing.T) {
 		}
 	}
 
-	// The journal and its copy.
+	// The journal and its copy; force a full re-read of every non-append-only
+	// file at the end so nothing can slip past mtime checks.
 	if code, out, errOut := runCLI(t, "", "diag", "export", "--out", "journal-copy.jsonl"); code != 0 {
 		t.Errorf("diag export: exit %d: %s%s", code, out, errOut)
+	}
+	for p := range scan.read {
+		if !isConsoleAppendOnly(filepath.Base(p)) {
+			delete(scan.read, p)
+		}
 	}
 	b, n := scan.in(w.dir, fields)
 	bad = append(bad, b...)

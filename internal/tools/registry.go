@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
@@ -95,6 +96,7 @@ const OpWaitMaxSeconds = opWaitMaxSeconds
 type Registry struct {
 	newEngine EngineFactory
 	tools     []Tool
+	byName    map[string]int
 	handlers  map[string]toolHandler
 	// unchecked are the handlers under the check of the arguments
 	// (checkedArgs): Wrap wraps them, so the check stays the first layer of
@@ -919,13 +921,17 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 	}
 }
 
-// New builds the registry. factory is called by handlers that need an
-// engine (credentials, project, region).
-func New(factory EngineFactory) *Registry {
-	r := &Registry{newEngine: factory}
-	r.registerTools()
-	for i := range r.tools {
-		t := &r.tools[i]
+var (
+	baseToolsOnce  sync.Once
+	baseToolsReady atomic.Bool
+	baseToolsList  []Tool
+	baseToolsIdx   map[string]int
+)
+
+func initBaseTools(list []Tool) {
+	idx := make(map[string]int, len(list))
+	for i := range list {
+		t := &list[i]
 		t.Decl = decls[t.Name]
 		t.Group = groupOf(t.Name)
 		t.Mutating = isMutating(*t)
@@ -954,17 +960,44 @@ func New(factory EngineFactory) *Registry {
 		ru := t.Decl.RU
 		t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
 		t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
-		spec, isList := listSpecs[t.Name]
+		spec, _ := listSpecs[t.Name]
 		spec.declare(t)
 		noEmptyValue(t, scopeArgs...)
 		noEmptyValue(t, t.Decl.Place...)
 		noEmptyValue(t, t.Decl.Source...)
 		noEmptyValue(t, spec.own...)
 		declareLegacyAliases(t)
+		idx[t.Name] = i
+	}
+	baseToolsList = list
+	baseToolsIdx = idx
+}
+
+func cloneToolPropsSchema(schema map[string]any) map[string]any {
+	out := maps.Clone(schema)
+	if props, ok := out["properties"].(map[string]any); ok {
+		out["properties"] = maps.Clone(props)
+	}
+	return out
+}
+
+// New builds the registry. factory is called by handlers that need an
+// engine (credentials, project, region).
+func New(factory EngineFactory) *Registry {
+	r := &Registry{newEngine: factory}
+	r.registerTools()
+	for i := range r.tools {
+		t := &r.tools[i]
+		t.Decl = decls[t.Name]
+		// Tools whose InputSchema SetProjectBound mutates get their own
+		// shallow copy of the schema and its properties map.
+		if t.Name == "stack_plan" || (everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0) {
+			t.InputSchema = cloneToolPropsSchema(t.InputSchema)
+		}
 		if h := r.handlers[t.Name]; h != nil {
 			// Innermost: every policy of the call stands over the list
 			// the selection is made from.
-			if isList && spec.args() != nil {
+			if spec, isList := listSpecs[t.Name]; isList && spec.args() != nil {
 				h = r.filtered(spec, h)
 			}
 			r.uncheckedTool(*t, h)
@@ -1050,10 +1083,8 @@ func (r *Registry) Tools() []Tool {
 
 // Lookup returns the tool with the given name.
 func (r *Registry) Lookup(name string) (Tool, bool) {
-	for _, t := range r.tools {
-		if t.Name == name {
-			return t, true
-		}
+	if i, ok := r.byName[name]; ok {
+		return r.tools[i], true
 	}
 	return Tool{}, false
 }
@@ -1513,6 +1544,9 @@ func (r *Registry) SetServed(served func(name string) bool) { r.served = served 
 // stands in and whether an engine can be built. dir comes from the build
 // of evo, never from an argument of a tool.
 func (r *Registry) SetStateDir(dir string) { r.stateDirOf = dir }
+
+// StateDir returns the directory declared by SetStateDir, or "".
+func (r *Registry) StateDir() string { return r.stateDirOf }
 
 // stateDir is the directory declared by SetStateDir; false when none is.
 func (r *Registry) stateDir() (string, bool) { return r.stateDirOf, r.stateDirOf != "" }

@@ -20,7 +20,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/minio/minio-go/v7"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -55,11 +57,23 @@ func TestMain(m *testing.M) {
 		c.Ports = []int{0} // no test takes a registered port
 		return c
 	}
+	// CLAUDE.md §5: test worlds do not wait production retry intervals;
+	// matches internal/tools/s3_retry_test.go while leaving production defaults
+	// intact.
+	minio.MaxRetry = 1
+	minio.DefaultRetryUnit = 0
+	httpretry.DefaultBackoff = time.Millisecond
+	if dir, err := os.MkdirTemp("", "evo-cli-run-*"); err == nil {
+		runCLIDir = dir
+	}
 	// No test goes to the network (noNetwork): a request off this
 	// machine is refused, and the run fails naming it.
 	guard := &noNetwork{base: httpretry.DefaultBase, seen: map[string]bool{}}
 	httpretry.DefaultBase = guard
 	code := m.Run()
+	if runCLIDir != "" {
+		_ = os.RemoveAll(runCLIDir)
+	}
 	removeFakeEvos()
 	removeFakeKubeBins()
 	if leaks := guard.leaks(); len(leaks) > 0 {

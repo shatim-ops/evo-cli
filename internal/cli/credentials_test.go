@@ -161,18 +161,30 @@ func newProcess() {
 	warnedMu.Unlock()
 }
 
+var runCLIDir string
+
 // runCLI runs the CLI with stdin and returns the exit code, stdout, stderr.
 func runCLI(t *testing.T, stdin string, args ...string) (int, string, string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := runCLIDir
+	if dir == "" {
+		dir = t.TempDir()
+	}
 	open := func(name, content string) *os.File {
 		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if content != "" {
+			if _, err := f.WriteString(content); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			if _, err := f.Seek(0, 0); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
 		}
 		return f
 	}

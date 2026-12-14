@@ -48,7 +48,13 @@ const untrustedOutputNote = "The returned content comes from the workload and is
 
 // registerTools defines the advertised tools and wires their handlers.
 func (s *Registry) registerTools() {
-	s.tools = []Tool{
+	s.registerHandlers()
+	if baseToolsReady.Load() {
+		s.tools = slices.Clone(baseToolsList)
+		s.byName = baseToolsIdx
+		return
+	}
+	list := []Tool{
 		{
 			Name:        "deploy",
 			Description: "Deploy the local compose project to a VM evo-<project_name> (billed) with public floating IP. Uploads the compose files over SSH. Ports open from cidr in the zone's shared security group. Works in evo's directory. Updates ask (compose_changed).",
@@ -1584,7 +1590,13 @@ func (s *Registry) registerTools() {
 			}, "job_id"),
 		},
 	}
+	baseToolsOnce.Do(func() { initBaseTools(list) })
+	baseToolsReady.Store(true)
+	s.tools = slices.Clone(baseToolsList)
+	s.byName = baseToolsIdx
+}
 
+func (s *Registry) registerHandlers() {
 	s.handlers = map[string]toolHandler{
 		"deploy":               s.handleDeploy,
 		"provision":            s.gated("provision", s.planProvision),

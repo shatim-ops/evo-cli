@@ -508,8 +508,14 @@ func newRootCmd() *cobra.Command {
 				return nil
 			}
 			// Manual close must not reconcile unrelated receipts during preflight.
-			if cwd, err := stateDir(); err == nil && cmd.CommandPath() != "evo intent close" {
-				printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
+			if cmd.CommandPath() != "evo intent close" {
+				cwd := reg.StateDir()
+				if cwd == "" {
+					cwd, _ = stateDir()
+				}
+				if cwd != "" {
+					printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
+				}
 			}
 			return nil
 		},
