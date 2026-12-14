@@ -2036,7 +2036,7 @@ func TestStackPlanAndApply_DSAKeysRefusedBeforeHTTPAndConsent(t *testing.T) {
 		var vpcCalls atomic.Int32
 		r.handlers["vpc_create"] = func(context.Context, map[string]any) (string, bool) {
 			vpcCalls.Add(1)
-			return toJSON(map[string]any{"operation_id": "op-1"}), false
+			return toJSON(map[string]any{"vpc_id": "vpc-1", "operation_id": "op-1"}), false
 		}
 		// Simulate a previously saved job (with VPC + VM) before DSA entered user_authorized_keys.
 		job := stack.Plan(stack.Manifest{
