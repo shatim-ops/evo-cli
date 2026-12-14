@@ -56,7 +56,7 @@ func TestProvisionMCP_AnswersWithinBudgetWhenReadsAreSlow(t *testing.T) {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: faultProject, Region: faultZone, ImageID: faultImage,
-				Flavor: "low-1-1", DiskSize: 10, KeyID: "k", Secret: "s"},
+				Flavor: "low-1-1", DiskSize: 10, KeyID: "k", Secret: "fixture-budget-secret"},
 			Auth: staticToken{}, Cloud: cloud,
 			Printer:   output.NewWithWriter(&buf, output.ModeText, false),
 			StateDir:  dir,

@@ -5,6 +5,7 @@
 package errors
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -45,7 +46,20 @@ func matchCloudKnown(service string, status int, body string) (code, hint string
 		}
 		return r.code, h, true
 	}
+	if status == http.StatusRequestTimeout {
+		return CodeAPIError, RequestTimeoutHint(), true
+	}
 	return "", "", false
+}
+
+// RequestTimeoutHint is the actionable hint for HTTP 408 Request Timeout:
+// unlike 400/409/422, a 408 leaves the outcome unknown because the request may
+// already have been applied in Cloud.ru.
+func RequestTimeoutHint() string {
+	return i18n.T(
+		"Request timed out (HTTP 408); the outcome is unknown. Check the actual result in Cloud.ru before retrying.",
+		"Истёк таймаут запроса (HTTP 408); исход операции неизвестен. Проверьте фактический результат в Cloud.ru перед повтором.",
+	)
 }
 
 func caInstanceTypeHint() string {

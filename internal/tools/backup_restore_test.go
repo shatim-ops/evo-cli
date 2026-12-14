@@ -157,7 +157,7 @@ func (w *restoreWorld) backup() string {
 func restoreRegistry(t *testing.T, w *restoreWorld) *Registry {
 	t.Helper()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = w
 	t.Cleanup(func() { httpretry.DefaultBase = old })
