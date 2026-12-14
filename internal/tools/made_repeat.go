@@ -1175,6 +1175,19 @@ func listedMadeRepeatAnswer(name, resource string, args map[string]any, mc madeC
 		// a stale second list read cannot allow another Create.
 		text, isErr := nameTakenResult(i18n.T("certificate", "сертификат"), mc.Name, listedID, listedStatus, "cert_list")
 		return text, isErr, true
+	case "pg_backup_create":
+		clusterID := stringArg(args, "cluster_id")
+		if id, ok := strings.CutPrefix(mc.Target, "cluster_id="); ok && strings.TrimSpace(id) != "" {
+			clusterID = id
+		}
+		clusterID = strings.TrimSpace(clusterID)
+		opID := firstNonEmptyStr(mc.OperationID, stringArg(mc.NextArgs, "operation_id"))
+		if pgBackupID(listedID, clusterID, opID) && (!pgBackupID(mc.ID, clusterID, opID) || strings.EqualFold(strings.TrimSpace(listedID), strings.TrimSpace(mc.ID))) {
+			// Answer directly from the first list read and keep the receipt so
+			// a stale second list read cannot allow another Create.
+			text, isErr := nameTakenResult(i18n.T("backup", "резервная копия"), mc.Name, listedID, listedStatus, "pg_backups cluster_id="+quoteCloud(clusterID))
+			return text, isErr, true
+		}
 	}
 	return "", false, false
 }
@@ -1189,7 +1202,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		if text, isErr, handled := listedMadeRepeatAnswer(name, resource, args, mc, listedID, listedStatus); handled {
 			return text, isErr, true
 		}
-		if name != "image_create" {
+		if name != "image_create" && name != "pg_backup_create" {
 			forget()
 			return "", false, false
 		}

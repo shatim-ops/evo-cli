@@ -20,7 +20,6 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
-	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/postgresql"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
@@ -1072,19 +1071,22 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 		out := map[string]any{"status": "backing_up",
 			"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
 				fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid))}
+		nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
 		if pgBackupID(resID, cid, validOpID) && !previous[strings.ToLower(resID)] {
 			out["backup_id"] = resID
+			s.goingOnResourceStatus(ctx, out, "", resID, listedBy(list, resID, name))
 		} else {
-			readCtx, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
-			items, readErr := readBackup(readCtx)
-			cancel()
-			if readErr == nil && len(items) == 1 {
+			s.goingOnResourceStatus(ctx, out, "", "", func(ctx context.Context) (map[string]any, error) {
+				items, err := readBackup(ctx)
+				if len(items) == 0 {
+					return nil, err
+				}
 				if id, ok := validCloudID(stringArg(items[0], "id")); ok && pgBackupID(id, cid, validOpID) {
 					out["backup_id"] = id
 				}
-			}
+				return items[0], nil
+			})
 		}
-		nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
 		return toJSON(out), false
 	}}, nil
 }
