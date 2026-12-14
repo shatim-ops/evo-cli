@@ -708,6 +708,168 @@ func notWritten(dir string, err error) error {
 			"Сделайте каталог %s доступным для записи (evo хранит там, что мог оставить в облаке прерванный вызов) и повторите вызов.", filepath.Dir(dir)), err)
 }
 
+// CheckWritable verifies that dir can accept intent records without creating
+// dir or leaving files behind. When dir already exists, it probes creating and
+// removing a file inside dir. When dir does not exist yet, it probes creating
+// a temporary subdirectory in the nearest existing ancestor and a file inside
+// that subdirectory — matching both subdirectory-creation and file-creation
+// rights (distinct on Windows: FILE_ADD_SUBDIRECTORY vs FILE_ADD_FILE). Used
+// before asking for consent so a call that cannot record its intent is refused
+// before the question (#2517).
+func CheckWritable(dir string) error {
+	root, exists, err := openProbeRoot(dir)
+	if err != nil {
+		return notWritten(dir, err)
+	}
+	defer root.Close()
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return notWritten(dir, err)
+	}
+	name := ".evo-probe-" + hex.EncodeToString(b[:])
+	if err := probeWritable(exists, name, rootProbeOps(root)); err != nil {
+		return notWritten(dir, err)
+	}
+	return nil
+}
+
+// openProbeRoot opens the target directory (exists=true) or its nearest
+// existing ancestor (exists=false) for writability probing without creating
+// missing directories, rejecting symlinks and Windows reparse points on
+// dataDir or intents consistently with OpenExistingIntentsRoot.
+func openProbeRoot(dir string) (*os.Root, bool, error) {
+	if root, err := OpenExistingIntentsRoot(dir); err == nil {
+		return root, true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+	clean := filepath.Clean(dir)
+	dataDir := filepath.Dir(clean)
+	parentDir := filepath.Dir(dataDir)
+	dataBase := filepath.Base(dataDir)
+	if parentDir != dataDir && dataBase != "." && dataBase != ".." {
+		parentRoot, err := os.OpenRoot(parentDir)
+		if err == nil {
+			dataRoot, subErr := openExistingSubdir(parentRoot, dataDir, dataBase)
+			parentRoot.Close()
+			if subErr == nil {
+				return dataRoot, false, nil
+			}
+			if !errors.Is(subErr, os.ErrNotExist) {
+				return nil, false, subErr
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, false, err
+		}
+	}
+	probeDir, _, err := existingParentDir(parentDir)
+	if err != nil {
+		return nil, false, err
+	}
+	root, err := os.OpenRoot(probeDir)
+	if err != nil {
+		return nil, false, err
+	}
+	return root, false, nil
+}
+
+type probeOps struct {
+	createFile  func(name string) (func() error, error)
+	removeEntry func(name string) error
+	mkdir       func(name string) error
+	openSubdir  func(name string) (probeOps, func() error, error)
+}
+
+func rootProbeOps(root *os.Root) probeOps {
+	return probeOps{
+		createFile: func(name string) (func() error, error) {
+			f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return nil, err
+			}
+			return f.Close, nil
+		},
+		removeEntry: root.Remove,
+		mkdir: func(name string) error {
+			return root.Mkdir(name, 0o700)
+		},
+		openSubdir: func(name string) (probeOps, func() error, error) {
+			sub, err := root.OpenRoot(name)
+			if err != nil {
+				return probeOps{}, nil, err
+			}
+			return rootProbeOps(sub), sub.Close, nil
+		},
+	}
+}
+
+func probeWritable(exists bool, name string, ops probeOps) error {
+	if exists {
+		closeFile, err := ops.createFile(name)
+		if err != nil {
+			return err
+		}
+		return finishProbe(closeFile, func() error { return ops.removeEntry(name) })
+	}
+	if err := ops.mkdir(name); err != nil {
+		return err
+	}
+	subOps, closeSub, err := ops.openSubdir(name)
+	if err != nil {
+		cleanupErr := finishProbe(func() error { return nil }, func() error { return ops.removeEntry(name) })
+		return errors.Join(err, cleanupErr)
+	}
+	fileName := name + "-file"
+	var fileErr error
+	if closeFile, cerr := subOps.createFile(fileName); cerr != nil {
+		fileErr = cerr
+	} else {
+		fileErr = finishProbe(closeFile, func() error { return subOps.removeEntry(fileName) })
+	}
+	dirErr := finishProbe(closeSub, func() error { return ops.removeEntry(name) })
+	return errors.Join(fileErr, dirErr)
+}
+
+func finishProbe(closeFile, removeFile func() error) error {
+	closeErr := closeFile()
+	removeErr := removeFile()
+	if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+		if retryErr := removeFile(); retryErr == nil {
+			removeErr = nil
+		} else {
+			removeErr = errors.Join(removeErr, retryErr)
+		}
+	}
+	return errors.Join(closeErr, removeErr)
+}
+
+func existingParentDir(dir string) (string, bool, error) {
+	clean := filepath.Clean(dir)
+	cur := clean
+	for {
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.IsDir() {
+				return cur, cur == clean, nil
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				if target, serr := os.Stat(cur); serr == nil && target.IsDir() {
+					return cur, cur == clean, nil
+				}
+			}
+			return "", false, errors.New(i18n.T("not a directory", "не каталог"))
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false, err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false, err
+		}
+		cur = parent
+	}
+}
+
 // idForm is the form of the id begin gives a record: its file's name.
 var idForm = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
@@ -1043,6 +1205,12 @@ func Close(in Intent, out history.Outcome) error {
 	return removeReceiptFiles(intentsRoot, in.Dir, in.ID, lockFile)
 }
 
+// CloseErr removes the intent in like Close and returns any error deleting its
+// local intent files so callers can log or retry cleanup.
+func CloseErr(in Intent, out history.Outcome) error {
+	return Close(in, out)
+}
+
 // journal writes the line of what is known now of the record in, before
 // the record changes: a process killed between the two leaves the line
 // and the record, not neither («Риск», conclusion 296, У4). A line that
@@ -1061,7 +1229,8 @@ func journal(in Intent, out history.Outcome) {
 		ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target,
 		CreateReceipt: out.CreateReceipt, Kind: out.Kind, Parent: out.Parent, ResourceID: out.ResourceID, Outcome: out.Result, Reason: out.Reason, OperationID: out.OperationID,
 		IntentID: in.ID, JobID: out.JobID, StateDir: stateDirOf(in.Dir), Key: in.Key}
-	if out.Kind == "disk" {
+	if out.Kind == "disk" || in.Tool == "snat_create" || in.Tool == "dns_record_create" || in.Tool == "vpc_route_create" ||
+		in.Tool == "snat_delete" || in.Tool == "dns_record_delete" || in.Tool == "vpc_route_delete" {
 		l.KeyFingerprint = in.KeyFingerprint
 	}
 	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
@@ -1099,6 +1268,10 @@ var beforeRemoveReceipt = func(dir, id, suffix string) {}
 var removeReceiptFile = func(root *os.Root, name string) error {
 	return root.Remove(name)
 }
+
+// removeHook, when non-nil in tests, intercepts file removal to inject
+// cross-platform filesystem errors without OS skips.
+var removeHook func(string) error
 
 func defaultRemoveReceiptFiles(intentsRoot *os.Root, dir, id string, lockFile *os.File) error {
 	err := removeInRoot(intentsRoot, dir, id, ".json")
@@ -1152,7 +1325,12 @@ func removeInRoot(root *os.Root, dir, id, suffix string) error {
 	name := id + suffix
 	// A concurrent read of the record by another call blocks the
 	// removal on Windows: it is retried (config.YieldingToReaders).
-	err := config.YieldingToReaders(func() error { return removeReceiptFile(root, name) })
+	err := config.YieldingToReaders(func() error {
+		if removeHook != nil {
+			return removeHook(filepath.Join(dir, name))
+		}
+		return removeReceiptFile(root, name)
+	})
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

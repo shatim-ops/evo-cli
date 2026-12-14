@@ -389,6 +389,7 @@ func canonicalNetworkTarget(target string) string {
 
 type networkReservation struct {
 	lock                        *os.File
+	readOnly                    bool
 	dirs                        []string
 	project, tool, name, target string
 	engine                      *engine.Engine
@@ -464,6 +465,34 @@ func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[str
 	return &networkReservation{lock: lock, dirs: intent.Dirs(root), project: project, tool: tool, name: name, target: target, engine: eng}, nil
 }
 
+// reserveNetworkReadOnly builds a lock-free reservation for CLI --dry-run so
+// interrupted network creates and visibility windows are still reported without
+// creating lock files or failing when the intent directory is unwritable.
+func (r *Registry) reserveNetworkReadOnly(ctx context.Context, tool string, args map[string]any) (*networkReservation, bool) {
+	eng, err := r.engineOfProjectCall(ctx, args)
+	if err != nil || eng == nil || decls[tool].Project && eng.Config.ProjectID == "" {
+		return nil, false
+	}
+	name, target, err := r.resourceOf(ctx, tool, args)
+	if err != nil {
+		return nil, false
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return nil, false
+	}
+	project := projectscope.Canonical(eng.Config.ProjectID)
+	return &networkReservation{
+		readOnly: true,
+		dirs:     intent.Dirs(root),
+		project:  project,
+		tool:     tool,
+		name:     name,
+		target:   target,
+		engine:   eng,
+	}, true
+}
+
 func networkLockScope(tool, project, target string) string {
 	scope := tool + "\x00" + project
 	if tool != "snat_create" {
@@ -518,6 +547,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || g.tool == "snat_create" || byID && proven.matches(g.target))
 		})
 		if err != nil {
+			if g.readOnly {
+				continue
+			}
 			return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
 				i18n.T("Could not check earlier network requests.", "Не удалось проверить предыдущие сетевые запросы."),
 				i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err))
@@ -555,9 +587,15 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			if legacy {
 				ids = append(ids, in.Dir+"\x00"+in.ID)
 				readStarted := clock.Now()
-				anchor, err := g.ensureLegacyVisibilityAnchor(in, fingerprint, readStarted)
-				if err != nil {
-					return networkVisibilityStorageError(err)
+				var anchor time.Time
+				if g.readOnly {
+					anchor = visibilityAnchor(in)
+				} else {
+					var err error
+					anchor, err = g.ensureLegacyVisibilityAnchor(in, fingerprint, readStarted)
+					if err != nil {
+						return networkVisibilityStorageError(err)
+					}
 				}
 				// Read strictly using the verified scope of this call; never supply
 				// cloud read arguments from a projectless historical receipt.
@@ -581,7 +619,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			if in.AcceptedID == "" && in.AcceptedOperation == "" {
 				readStarted = clock.Now()
 				anchor = visibilityAnchor(in)
-				if anchor.IsZero() {
+				if anchor.IsZero() && !g.readOnly {
 					updated, err := intent.MarkObserved(in, readStarted)
 					if errors.Is(err, config.ErrLocked) {
 						return safeRetryStop(true)
@@ -632,10 +670,12 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				}
 			}
 			if id != "" {
-				if !r.settleObservedIntent(in, id, row, g.engine) {
-					return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
+				if !g.readOnly {
+					if !r.settleObservedIntent(in, id, row, g.engine) {
+						return g.observedAnswer(id, in.Name == g.name && in.Target == g.target)
+					}
+					forgetPending(ctx)
 				}
-				forgetPending(ctx)
 				observed = id
 				if in.Name == g.name && in.Target == g.target {
 					exactID = id
@@ -648,14 +688,16 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if observed != "" {
 		return g.observedAnswer(firstNonEmptyStr(exactID, observed), exactID != "")
 	}
-	answer, receipts, madeUnverified := g.reviewMade(ctx, r, args)
-	if answer != "" {
-		return answer
+	if !g.readOnly {
+		answer, receipts, madeUnverified := g.reviewMade(ctx, r, args)
+		if answer != "" {
+			return answer
+		}
+		if madeUnverified {
+			unverified = true
+		}
+		ids = append(ids, receipts...)
 	}
-	if madeUnverified {
-		unverified = true
-	}
-	ids = append(ids, receipts...)
 	if len(ids) == 0 {
 		if token != "" {
 			return safeRetryStop(false)
@@ -689,6 +731,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		g.claimedBinding = binding
 		g.claimedToken = token
 		return ""
+	}
+	if err := r.checkWritableForConsent(ctx, g.tool); err != nil {
+		return errResult(err)
 	}
 	text, _ := preview(ctx, withoutConsent(args))
 	if answerStatus(text) != "confirmation_required" {

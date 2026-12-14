@@ -166,12 +166,14 @@ func TestPickK8sFlavor(t *testing.T) {
 			{"gen-16-128", 2, 4, "fl-16", ""},
 			{"gpu-2-4", 2, 4, "", "GPU"},
 			{"gen-9-9", 2, 4, "", "not in the catalogue"},
-			{"", 32, 256, "", "cpu>=32 ram>=256"},
+			{"", 32, 256, "", "cpu and ram_gb"},
 		} {
 			got, err := pickK8sFlavor(flavors, c.want, c.cpu, c.ram)
 			switch {
 			case c.wantErrSub != "" && (err == nil || !strings.Contains(err.Error(), c.wantErrSub)):
 				t.Errorf("%q cpu %d ram %d: err %v, want %q", c.want, c.cpu, c.ram, err, c.wantErrSub)
+			case c.wantErrSub == "cpu and ram_gb" && (strings.Contains(err.Error(), "32") || strings.Contains(err.Error(), "256")):
+				t.Errorf("%q cpu %d ram %d: refusal echoes requested numbers: %v", c.want, c.cpu, c.ram, err)
 			case c.wantErrSub == "" && (err != nil || got.FlavorID != c.wantID):
 				t.Errorf("%q cpu %d ram %d: %v %v, want %s", c.want, c.cpu, c.ram, got.FlavorID, err, c.wantID)
 			}

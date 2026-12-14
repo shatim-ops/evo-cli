@@ -15,8 +15,10 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // QA-9: a server that ignores offset answers the first page again. The
@@ -548,4 +550,102 @@ func TestD119_ListNATGatewaysRequiresEnvelopeAndCompletePagination(t *testing.T)
 			}
 		})
 	})
+}
+
+func TestListPages_ExpiredContextLocalized(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	srv, a := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected HTTP request %s %s with expired context", r.Method, r.URL.Path)
+	})
+	defer srv.Close()
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Time{})
+			defer cancelExpired()
+			_, err := a.ListImages(expiredCtx)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("deadline: err=%v, want context.DeadlineExceeded", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeAPIUnreachable {
+				t.Fatalf("deadline: reason=%q, want %q (err=%v)", got, clierrors.CodeAPIUnreachable, err)
+			}
+			wantSub := i18n.T("timed out reading /api/v1/images", "истекло время ожидания ответа /api/v1/images")
+			if !strings.Contains(err.Error(), wantSub) {
+				t.Errorf("deadline: err=%q, want substring %q", err.Error(), wantSub)
+			}
+			if lang == i18n.RU && strings.Contains(err.Error(), "context deadline exceeded") {
+				t.Errorf("deadline: raw English leaked in ru error: %q", err.Error())
+			}
+
+			canceledCtx, cancelNow := context.WithCancel(context.Background())
+			cancelNow()
+			_, err = a.ListImages(canceledCtx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled: err=%v, want context.Canceled", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.ReasonInterrupted {
+				t.Fatalf("canceled: reason=%q, want %q (err=%v)", got, clierrors.ReasonInterrupted, err)
+			}
+			wantCancel := i18n.T("request cancelled", "запрос отменён")
+			if !strings.Contains(err.Error(), wantCancel) {
+				t.Errorf("canceled: err=%q, want substring %q", err.Error(), wantCancel)
+			}
+		})
+	}
+}
+
+func TestListPages_InFlightDeadlineAndCancelLocalized(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	srv, a := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	defer srv.Close()
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			// Deadline expires while the HTTP request is in flight.
+			dlCtx, dlCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer dlCancel()
+			_, err := a.ListImages(dlCtx)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("in-flight deadline: err=%v, want context.DeadlineExceeded", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeAPIUnreachable {
+				t.Fatalf("in-flight deadline: reason=%q, want %q (err=%v)", got, clierrors.CodeAPIUnreachable, err)
+			}
+			wantTimeout := i18n.T("timed out reading /api/v1/images", "истекло время ожидания ответа /api/v1/images")
+			if !strings.Contains(err.Error(), wantTimeout) {
+				t.Errorf("in-flight deadline: err=%q, want substring %q", err.Error(), wantTimeout)
+			}
+			for _, bad := range []string{srv.URL, "Client.Timeout", "context deadline exceeded", "request cancelled", "запрос отменён"} {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("in-flight deadline: unexpected substring %q in %q", bad, err.Error())
+				}
+			}
+
+			// Explicit cancellation while the HTTP request is in flight.
+			cCtx, cCancel := context.WithCancel(context.Background())
+			time.AfterFunc(25*time.Millisecond, cCancel)
+			_, err = a.ListImages(cCtx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("in-flight cancel: err=%v, want context.Canceled", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.ReasonInterrupted {
+				t.Fatalf("in-flight cancel: reason=%q, want %q (err=%v)", got, clierrors.ReasonInterrupted, err)
+			}
+			wantCancel := i18n.T("request cancelled", "запрос отменён")
+			if !strings.Contains(err.Error(), wantCancel) {
+				t.Errorf("in-flight cancel: err=%q, want substring %q", err.Error(), wantCancel)
+			}
+		})
+	}
 }

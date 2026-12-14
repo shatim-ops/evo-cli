@@ -6,6 +6,7 @@ package output
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 )
 
@@ -36,6 +37,73 @@ func TestJSONError_NoHintOmitted(t *testing.T) {
 	want := `{"error":{"code":4,"reason":"NOT_FOUND","message":"dns_zones: not found"}}` + "\n"
 	if stderr.String() != want {
 		t.Errorf("got %q, want %q", stderr.String(), want)
+	}
+}
+
+func TestJSONError_UntrustedMapsErrorToMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		details     map[string]any
+		wantTop     []string
+		wantDetails []string
+	}{
+		{
+			name:    "[]any with error and hint maps to top-level message and hint",
+			details: map[string]any{"_untrusted": []any{"error", "hint"}},
+			wantTop: []string{"message", "hint"},
+		},
+		{
+			name:    "[]string with error maps to top-level message",
+			details: map[string]any{"_untrusted": []string{"error"}},
+			wantTop: []string{"message"},
+		},
+		{
+			name:    "already containing message does not duplicate",
+			details: map[string]any{"_untrusted": []string{"error", "message", "hint"}},
+			wantTop: []string{"message", "hint"},
+		},
+		{
+			name:        "without error leaves detail _untrusted unchanged",
+			details:     map[string]any{"log": "line", "output": "text", "_untrusted": []any{"log", "output"}},
+			wantDetails: []string{"log", "output"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			p := NewWithWriters(&bytes.Buffer{}, &stderr, ModeJSON, false)
+			if err := p.JSONError(5, "API_ERROR", "cloud text", "cloud hint", tc.details); err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Error struct {
+					Message   string   `json:"message"`
+					Hint      string   `json:"hint"`
+					Untrusted []string `json:"_untrusted"`
+					Details   struct {
+						Untrusted []string `json:"_untrusted"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(stderr.Bytes(), &got); err != nil {
+				t.Fatalf("decode: %v (%s)", err, stderr.String())
+			}
+			if len(got.Error.Untrusted) != len(tc.wantTop) {
+				t.Fatalf("error._untrusted = %v, want %v (%s)", got.Error.Untrusted, tc.wantTop, stderr.String())
+			}
+			for i := range tc.wantTop {
+				if got.Error.Untrusted[i] != tc.wantTop[i] {
+					t.Errorf("error._untrusted[%d] = %q, want %q (%v)", i, got.Error.Untrusted[i], tc.wantTop[i], got.Error.Untrusted)
+				}
+			}
+			if len(got.Error.Details.Untrusted) != len(tc.wantDetails) {
+				t.Fatalf("details._untrusted = %v, want %v (%s)", got.Error.Details.Untrusted, tc.wantDetails, stderr.String())
+			}
+			for i := range tc.wantDetails {
+				if got.Error.Details.Untrusted[i] != tc.wantDetails[i] {
+					t.Errorf("details._untrusted[%d] = %q, want %q (%v)", i, got.Error.Details.Untrusted[i], tc.wantDetails[i], got.Error.Details.Untrusted)
+				}
+			}
+		})
 	}
 }
 
