@@ -60,7 +60,7 @@ func TestPgCreate_TakenNameOnLaterPage(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/versions":
 			_, _ = io.WriteString(w, `{"versions":[{"id":"v17","name":"17"}]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/specifications":
-			_, _ = io.WriteString(w, `{"specifications":[{"id":"std","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
+			_, _ = io.WriteString(w, `{"specifications":[{"id":"`+pgFakeStd+`","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/clusters":
 			_, _ = io.WriteString(w, `{"id":"op-1","resource_id":"`+pagesID2+`","done":false}`)
 		default:
@@ -70,7 +70,7 @@ func TestPgCreate_TakenNameOnLaterPage(t *testing.T) {
 	}}
 	r := apiFakeRegistry(t, f)
 	m, text, isErr := callNamed(t, r, "pg_create", map[string]any{
-		"name": "page-two", "specification_id": "std", "confirmed": true,
+		"name": "page-two", "specification_id": pgFakeStd, "confirmed": true,
 	})
 	if !isErr || m["reason"] != "USAGE" || m["existing_id"] != pagesID2 {
 		t.Fatalf("name on page 2 was not refused: %s", text)
@@ -226,8 +226,8 @@ func TestPgListAndCreate_RequireACompleteClusterList(t *testing.T) {
 		args map[string]any
 	}{
 		{"list", "pg_list", nil},
-		{"preview", "pg_create", map[string]any{"name": "new", "specification_id": "std"}},
-		{"confirmed", "pg_create", map[string]any{"name": "new", "specification_id": "std", "confirmed": true}},
+		{"preview", "pg_create", map[string]any{"name": "new", "specification_id": pgFakeStd}},
+		{"confirmed", "pg_create", map[string]any{"name": "new", "specification_id": pgFakeStd, "confirmed": true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var pages int
@@ -277,7 +277,7 @@ func TestPgListAndCreate_ValidateClusterPage(t *testing.T) {
 			}}
 			r := apiFakeRegistry(t, f)
 			list, listText, failed := callNamed(t, r, "pg_list", nil)
-			preview, previewText, _ := callNamed(t, r, "pg_create", map[string]any{"name": "new", "specification_id": "std"})
+			preview, previewText, _ := callNamed(t, r, "pg_create", map[string]any{"name": "new", "specification_id": pgFakeStd})
 			if tc.want < 0 {
 				if !failed || list["reason"] != "API_ERROR" || preview["reason"] != "API_ERROR" || preview["will_create"] != nil {
 					t.Fatalf("malformed list: %s; create: %s", listText, previewText)

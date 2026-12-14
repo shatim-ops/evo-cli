@@ -76,6 +76,8 @@ type listFilter struct {
 	many bool
 	// ref is the read tool that lists what a filterRef names.
 	ref string
+	// format is the static format rule of the filter's schema property (e.g. "uuid").
+	format string
 	// byID: a filterRef whose item field holds the referenced resource's id
 	// (e.g. vpc_id, vm_id, subnet_id, security_group_ids). Once listed resolves
 	// the reference to its id, matching compares strictly against that id so
@@ -235,7 +237,7 @@ var listSpecs = withSets(map[string]listSpec{
 	"backup_list": {rows: "backups", filters: []listFilter{
 		enumFilter("state", backupStates...), nameFilter(),
 		enumFilter("resource_type", "virtual_machine", "disk"),
-		{arg: "resource_id", kind: filterExact, fields: []string{"resource_id"}, en: "Only the backups of this VM or disk: its id.", ru: "Только копии этой ВМ или диска: её id"},
+		{arg: "resource_id", kind: filterExact, format: "uuid", fields: []string{"resource_id"}, en: "Only the backups of this VM or disk: its id.", ru: "Только копии этой ВМ или диска: её id"},
 	}},
 	"list_floating_ips": {rows: "floating_ips", filters: []listFilter{
 		zoneFilter().inCloud("/api/v1/floating-ips", "availability_zone_id"), enumFilter("state", fipStates...), nameFilter(),
@@ -374,6 +376,9 @@ func (f listFilter) prop() map[string]any {
 		p = strProp(f.en)
 	}
 	p["minLength"] = 1
+	if f.format != "" {
+		p["format"] = f.format
+	}
 	return p
 }
 

@@ -9,13 +9,19 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
-// oneDiskCloud is the preview world with one disk, data.
+// oneDiskCloud is the preview world with one disk, data, and one VM, web.
 type oneDiskCloud struct{ previewCloud }
 
 func (oneDiskCloud) ListDisks(context.Context, string) ([]map[string]any, error) {
 	return []map[string]any{{"id": "00000000-0000-4000-8000-0000000000d1", "name": "data", "state": "available"}}, nil
+}
+
+func (oneDiskCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{{ID: "00000000-0000-4000-8000-0000000000f1", Name: "web"}}, nil
 }
 
 // complete runs what the shell runs on Tab (cobra's __complete) in the
@@ -45,6 +51,31 @@ func TestSubnetDeleteCompletesNameAndUUID(t *testing.T) {
 	for _, line := range []string{id + "\t" + name, name + "\t" + id} {
 		if !strings.Contains(out, line+"\n") {
 			t.Errorf("subnet completion missing %q in:\n%s", line, out)
+		}
+	}
+}
+
+func TestTab_UUIDOnlyFlagOffersUUIDNotName(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-0000000000f1"
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"tg create --vm-id", []string{"tg", "create", "my-tg", "--vm-id", ""}},
+		{"vpc route-create --next-hop-vm-id", []string{"vpc", "route-create", "00000000-0000-4000-8000-000000000001", "--next-hop-vm-id", ""}},
+	} {
+		out := complete(t, tc.args...)
+		if !strings.Contains(out, vmID+"\tweb\n") {
+			t.Errorf("%s: missing UUID candidate with name description in:\n%s", tc.name, out)
+		}
+		if strings.Contains(out, "web\t"+vmID) || strings.HasPrefix(out, "web\n") || strings.Contains(out, "\nweb\n") {
+			t.Errorf("%s: must not insert VM name for UUID-only flag:\n%s", tc.name, out)
+		}
+	}
+	vmGetOut := complete(t, "vm", "get", "")
+	for _, line := range []string{vmID + "\tweb", "web\t" + vmID} {
+		if !strings.Contains(vmGetOut, line+"\n") {
+			t.Errorf("vm get completion missing %q in:\n%s", line, vmGetOut)
 		}
 	}
 }

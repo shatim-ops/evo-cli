@@ -19,7 +19,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -431,6 +432,11 @@ func numberOf(v any) float64 {
 	return f
 }
 
+func backupSourceNotBoth() error {
+	return usageErr("pass vm_id or disk_id, not both: one backup is of one resource",
+		"передайте vm_id или disk_id, не оба: копия — одного ресурса")
+}
+
 // planBackupCreate plans the backup of a VM or a disk (wave В5, D106). Before
 // the question: the source is read (not there: NOT_FOUND), and a backup of
 // it with the same name is the answer of a repeat — already_exists with its
@@ -452,7 +458,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	// an empty id.
 	switch vm, disk := stringArg(args, "vm_id"), stringArg(args, "disk_id"); {
 	case vm != "" && disk != "":
-		return answered(usageT("pass vm_id or disk_id, not both: one backup is of one resource", "передайте vm_id или disk_id, не оба: копия — одного ресурса"), true), nil
+		return answered(errResult(backupSourceNotBoth()), true), nil
 	case vm == "" && disk == "":
 		return answered(usageT("vm_id or disk_id is required: the resource to back up", "нужен vm_id или disk_id: ресурс, копию которого сделать"), true), nil
 	}
@@ -468,15 +474,24 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
+	srcCanonical := strings.ToLower(strings.TrimSpace(src.id))
 	// The backups of the source, read once: the repeat and the preview.
 	ofSource := func(ctx context.Context) ([]map[string]any, error) {
-		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
+		all, err := api.ListBackups(provision.WithCompleteList(ctx), eng.Config.ProjectID)
 		if err != nil {
 			return nil, err
 		}
 		out := make([]map[string]any, 0, len(all))
 		for _, b := range all {
-			if row := backupRow(b); row["resource_id"] == src.id {
+			row := backupRow(b)
+			rid, ok := row["resource_id"].(string)
+			if !ok || !images.IsUUID(rid) {
+				return nil, pager.Incomplete(i18n.T("a backup in the list has an invalid source resource ID", "у резервной копии в списке некорректный ID исходного ресурса"))
+			}
+			if strings.EqualFold(rid, srcCanonical) {
+				if strings.TrimSpace(stringArg(row, "name")) == "" {
+					return nil, pager.Incomplete(i18n.T("a backup in the list has no name to check", "у резервной копии в списке нет имени для проверки"))
+				}
 				out = append(out, map[string]any{"id": row["id"], "name": row["name"], "status": row["state"],
 					"created_at": row["created_at"], "size_mb": row["size_mb"]})
 			}
@@ -709,7 +724,9 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		return nil, err
 	}
 	pid := eng.Config.ProjectID
-	list := func(ctx context.Context) ([]map[string]any, error) { return eng.Cloud.ListDisks(ctx, pid) }
+	list := func(ctx context.Context) ([]map[string]any, error) {
+		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
+	}
 	// A restore of this backup into this name that the platform took and
 	// whose disk evo still waits for (the held record of the call): the
 	// call answers where it stands — the disk, or that it is not listed

@@ -6,6 +6,8 @@ package tools
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -71,7 +73,8 @@ func TestProjectBound_VMRefConfirmedBeforeReadByID(t *testing.T) {
 		{"vm_console vm_id non-hex UUID-like", "vm_console", map[string]any{"vm_id": nonHexUUIDLike}, "USAGE"},
 		{"vm_console name valid-name UUID-like", "vm_console", map[string]any{"name": validNameLikeID}, "NOT_FOUND"},
 		{"tg_create targets non-hex UUID-like", "tg_create", map[string]any{"name": "tg-probe", "targets": []any{map[string]any{"id": nonHexUUIDLike}}}, "NOT_FOUND"},
-		{"tg_create vm_id non-hex UUID-like", "tg_create", map[string]any{"name": "tg-probe", "vm_id": nonHexUUIDLike}, "NOT_FOUND"},
+		{"tg_create vm_id non-hex UUID-like", "tg_create", map[string]any{"name": "tg-probe", "vm_id": nonHexUUIDLike}, "USAGE"},
+		{"tg_create vm_id foreign UUID", "tg_create", map[string]any{"name": "tg-probe", "vm_id": resForeign}, "NOT_FOUND"},
 		{"tg_create targets non-UUID", "tg_create", map[string]any{"name": "tg-probe", "targets": []any{map[string]any{"id": nonUUIDForeignID}}}, "NOT_FOUND"},
 		{"vm_start vm_id non-hex UUID-like", "vm_start", map[string]any{"vm_id": nonHexUUIDLike}, "USAGE"},
 		{"vm_start name non-hex UUID-like", "vm_start", map[string]any{"name": nonHexUUIDLike}, "NOT_FOUND"},
@@ -99,6 +102,20 @@ func TestProjectBound_VMRefConfirmedBeforeReadByID(t *testing.T) {
 		assertNoVMCardRead(t, "vm_get", f.log())
 	})
 
+	// Defense-in-depth below CheckArgs: boundToProjects itself still refuses a
+	// non-hex UUID-like vm_id on tg_create with NOT_FOUND and zero VM card reads.
+	t.Run("tg_create vm_id non-hex UUID-like boundToProjects defense", func(t *testing.T) {
+		f := &ownerFake{}
+		r := ownerRegistry(t, f, true, ownProject)
+		text, isErr := r.unchecked["tg_create"](context.Background(), map[string]any{"name": "tg-probe", "vm_id": nonHexUUIDLike})
+		var m map[string]any
+		_ = json.Unmarshal([]byte(text), &m)
+		if !isErr || m["reason"] != "NOT_FOUND" {
+			t.Fatalf("unchecked tg_create vm_id non-hex UUID-like: got isErr=%v reason=%v text=%s, want NOT_FOUND", isErr, m["reason"], text)
+		}
+		assertNoVMCardRead(t, "unchecked tg_create vm_id non-hex UUID-like", f.log())
+	})
+
 	// Allowed VM ID: project VM list must be queried strictly before reading
 	// the VM card by ID.
 	for _, tc := range []struct {
@@ -108,6 +125,7 @@ func TestProjectBound_VMRefConfirmedBeforeReadByID(t *testing.T) {
 	}{
 		{"vm_console allowed UUID", "vm_console", map[string]any{"vm_id": resMine}},
 		{"tg_create allowed UUID", "tg_create", map[string]any{"name": "tg-ok", "targets": []any{map[string]any{"id": resMine}}}},
+		{"tg_create vm_id allowed UUID", "tg_create", map[string]any{"name": "tg-ok", "vm_id": resMine}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &ownerFake{}

@@ -770,7 +770,7 @@ func TestK8sUpgrade_OperationIDMismatchKeepsReceipt(t *testing.T) {
 			},
 			{
 				"get_same_op_id_foreign_resource",
-				fmt.Sprintf(`{"id":"op-expected","resourceId":%q,"done":true}`, foreignResID),
+				fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a001","resourceId":%q,"done":true}`, foreignResID),
 			},
 		} {
 			t.Run(tool+"/"+tc.name, func(t *testing.T) {
@@ -787,8 +787,8 @@ func TestK8sUpgrade_OperationIDMismatchKeepsReceipt(t *testing.T) {
 						case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 							return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 						case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-							return jsonResp(200, fmt.Sprintf(`{"id":"op-expected","resourceId":%q,"done":false}`, idVal)), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-expected":
+							return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a001","resourceId":%q,"done":false}`, idVal)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a001":
 							return jsonResp(200, tc.getOpJSON), nil
 						default:
 							return jsonResp(404, `{"message":"not found"}`), nil
@@ -809,7 +809,7 @@ func TestK8sUpgrade_OperationIDMismatchKeepsReceipt(t *testing.T) {
 				}
 				assertNoRejectedLeak(t, "primary_wait_get", text)
 				rec, found, err := loadK8sUpgradeReceipt(root, tool, idVal)
-				if err != nil || !found || rec.OperationID != "op-expected" {
+				if err != nil || !found || rec.OperationID != "00000000-0000-4000-8000-00000000a001" {
 					t.Fatalf("receipt must be preserved after op mismatch in wait: found=%v err=%v rec=%+v", found, err, rec)
 				}
 
@@ -820,12 +820,12 @@ func TestK8sUpgrade_OperationIDMismatchKeepsReceipt(t *testing.T) {
 				}
 				assertNoRejectedLeak(t, "recovery_get", text)
 				rec, found, err = loadK8sUpgradeReceipt(root, tool, idVal)
-				if err != nil || !found || rec.OperationID != "op-expected" {
+				if err != nil || !found || rec.OperationID != "00000000-0000-4000-8000-00000000a001" {
 					t.Fatalf("receipt must stay preserved after op mismatch in recovery: found=%v err=%v rec=%+v", found, err, rec)
 				}
 
 				// Direct k8s_operation must also return neutral refusal without leaking rejected markers.
-				opText, opErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-expected"})
+				opText, opErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a001"})
 				if !opErr || answerReason(opText) != clerrors.CodeConfigInvalid {
 					t.Fatalf("k8s_operation mismatch: want CONFIG_INVALID, got err=%v %s", opErr, opText)
 				}
@@ -1091,8 +1091,8 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 				case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
 					return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":"v1.31.4"},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1)), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade":
-					return jsonResp(200, fmt.Sprintf(`{"id":"op-bound-1","resourceId":%q,"done":false}`, upgradeClusterID)), nil
-				case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-bound-1":
+					return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a002","resourceId":%q,"done":false}`, upgradeClusterID)), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a002":
 					if r.Context().Err() == nil {
 						once.Do(func() { close(waitStarted) })
 					}
@@ -1100,7 +1100,7 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 					case <-r.Context().Done():
 						return nil, r.Context().Err()
 					case <-time.After(10 * time.Millisecond):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-bound-1","resourceId":%q,"done":false}`, upgradeClusterID)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a002","resourceId":%q,"done":false}`, upgradeClusterID)), nil
 					}
 				default:
 					return jsonResp(404, `{"message":"not found"}`), nil
@@ -1122,19 +1122,19 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 			cancel()
 		}()
 		text, isErr := r.handlers["k8s_upgrade"](callCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
-		if !isErr || !strings.Contains(text, "op-bound-1") || !strings.Contains(text, "k8s_operation") {
-			t.Fatalf("cancelled wait should return error with op-bound-1 and k8s_operation: err=%v %s", isErr, text)
+		if !isErr || !strings.Contains(text, "00000000-0000-4000-8000-00000000a002") || !strings.Contains(text, "k8s_operation") {
+			t.Fatalf("cancelled wait should return error with 00000000-0000-4000-8000-00000000a002 and k8s_operation: err=%v %s", isErr, text)
 		}
 
 		// Same bound registry: k8s_operation must succeed (NOT CONFIG_INVALID!).
-		opText, opErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-bound-1"})
+		opText, opErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a002"})
 		if opErr {
 			t.Fatalf("k8s_operation after cancelled wait failed: %s", opText)
 		}
 
 		// Restarted bound registry sharing root: signed receipt authorizes k8s_operation!
 		rRestart := newAuditRegistry(t, rt, root, cfg, true, auditProjUUID1)
-		opText, opErr = rRestart.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-bound-1"})
+		opText, opErr = rRestart.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a002"})
 		if opErr {
 			t.Fatalf("k8s_operation after restart failed: %s", opText)
 		}
@@ -1142,7 +1142,7 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 		// Foreign key after restart must still be refused CONFIG_INVALID.
 		foreignCfg := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "k-other", Secret: "s-other"}
 		rForeign := newAuditRegistry(t, rt, root, foreignCfg, true, auditProjUUID1)
-		opText, opErr = rForeign.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-bound-1"})
+		opText, opErr = rForeign.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a002"})
 		if !opErr || answerReason(opText) != clerrors.CodeConfigInvalid {
 			t.Fatalf("foreign key must be refused CONFIG_INVALID: err=%v %s", opErr, opText)
 		}
@@ -1156,9 +1156,9 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 				case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
 					return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":"v1.31.4"},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1)), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade":
-					return jsonResp(200, fmt.Sprintf(`{"id":"op-bound-saveerr","resourceId":%q,"done":false}`, upgradeClusterID)), nil
-				case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-bound-saveerr":
-					return jsonResp(200, fmt.Sprintf(`{"id":"op-bound-saveerr","resourceId":%q,"done":false}`, upgradeClusterID)), nil
+					return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a003","resourceId":%q,"done":false}`, upgradeClusterID)), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a003":
+					return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a003","resourceId":%q,"done":false}`, upgradeClusterID)), nil
 				default:
 					return jsonResp(404, `{"message":"not found"}`), nil
 				}
@@ -1185,11 +1185,11 @@ func TestK8sUpgrade_AllowProjectOperationOwnerOnCancelSaveErrorAndRestart(t *tes
 		t.Cleanup(func() { k8sUpgradeSyncFile = prevSync })
 
 		text, isErr := r.handlers["k8s_upgrade"](sessCtx, map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
-		if !isErr || !strings.Contains(text, "op-bound-saveerr") || !strings.Contains(text, "receipt_save_error") {
-			t.Fatalf("expected save error with op-bound-saveerr: err=%v %s", isErr, text)
+		if !isErr || !strings.Contains(text, "00000000-0000-4000-8000-00000000a003") || !strings.Contains(text, "receipt_save_error") {
+			t.Fatalf("expected save error with 00000000-0000-4000-8000-00000000a003: err=%v %s", isErr, text)
 		}
 		// Follow-up k8s_operation must still succeed on the bound registry!
-		opText, opErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-bound-saveerr"})
+		opText, opErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a003"})
 		if opErr {
 			t.Fatalf("k8s_operation after receipt save error failed: %s", opText)
 		}
@@ -1687,9 +1687,9 @@ func TestK8sUpgrade_RestartRepeatUpgradePreservesOperationOwnerSubject(t *testin
 						mu.Lock()
 						started = true
 						mu.Unlock()
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-restart-owner","resourceId":%q,"done":false}`, idVal)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-restart-owner":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-restart-owner","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a004","resourceId":%q,"done":false}`, idVal)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a004":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a004","resourceId":%q,"done":false}`, idVal)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -1705,7 +1705,7 @@ func TestK8sUpgrade_RestartRepeatUpgradePreservesOperationOwnerSubject(t *testin
 				t.Fatalf("preview: err=%v %s", isErr, prevText)
 			}
 			text, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
-			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "op-restart-owner") {
+			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "00000000-0000-4000-8000-00000000a004") {
 				t.Fatalf("start: err=%v %s", isErr, text)
 			}
 
@@ -1732,19 +1732,19 @@ func TestK8sUpgrade_RestartRepeatUpgradePreservesOperationOwnerSubject(t *testin
 			r2.SetStateDir(root)
 			r2.SetProjectPolicy(projectscope.New([]string{auditProjUUID1}))
 
-			// Repeat upgrade in Process 2 returns op-restart-owner and populates ops cache.
+			// Repeat upgrade in Process 2 returns 00000000-0000-4000-8000-00000000a004 and populates ops cache.
 			text, isErr = r2.handlers[tool](WithConsentSession(context.Background(), "mcp:session-restart-p2"), map[string]any{idKey: idVal, "version": "v1.32.1"})
-			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "op-restart-owner") {
+			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "00000000-0000-4000-8000-00000000a004") {
 				t.Fatalf("restarted repeat upgrade: err=%v %s", isErr, text)
 			}
 
 			// Original subject reads k8s_operation successfully.
-			opGetsBefore := rt.getsMatching("/v3/operations/op-restart-owner")
-			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-restart-owner"})
+			opGetsBefore := rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a004")
+			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a004"})
 			if opErr {
 				t.Fatalf("original subject k8s_operation failed: %s", opText)
 			}
-			if rt.getsMatching("/v3/operations/op-restart-owner") != opGetsBefore+1 {
+			if rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a004") != opGetsBefore+1 {
 				t.Fatalf("expected 1 GET for original subject")
 			}
 
@@ -1752,13 +1752,13 @@ func TestK8sUpgrade_RestartRepeatUpgradePreservesOperationOwnerSubject(t *testin
 			keyMu.Lock()
 			curCfg = config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-foreign", Secret: "sec-foreign", ServiceAccountID: "sa-foreign"}
 			keyMu.Unlock()
-			opGetsBeforeForeign := rt.getsMatching("/v3/operations/op-restart-owner")
-			opText, opErr = r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-restart-owner"})
+			opGetsBeforeForeign := rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a004")
+			opText, opErr = r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a004"})
 			if !opErr || answerReason(opText) != clerrors.CodeConfigInvalid {
 				t.Fatalf("foreign subject after repeat upgrade must be refused CONFIG_INVALID: err=%v %s", opErr, opText)
 			}
-			if rt.getsMatching("/v3/operations/op-restart-owner") != opGetsBeforeForeign {
-				t.Fatalf("foreign subject reached GET /v3/operations/! gets before=%d after=%d", opGetsBeforeForeign, rt.getsMatching("/v3/operations/op-restart-owner"))
+			if rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a004") != opGetsBeforeForeign {
+				t.Fatalf("foreign subject reached GET /v3/operations/! gets before=%d after=%d", opGetsBeforeForeign, rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a004"))
 			}
 		})
 	}
@@ -1816,10 +1816,10 @@ func TestK8sUpgrade_EmptyResourceIDRefused(t *testing.T) {
 				case r.Method == http.MethodGet && r.URL.Path == "/v3/clusters/"+upgradeClusterID:
 					return jsonResp(200, fmt.Sprintf(`{"id":%q,"name":"c1","status":"OBJECT_STATUS_RUNNING","projectId":%q,"controlPlane":{"version":"v1.31.4"},"versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradeClusterID, auditProjUUID1)), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade":
-					return jsonResp(200, fmt.Sprintf(`{"id":"op-empty-res","resourceId":%q,"done":false}`, upgradeClusterID)), nil
-				case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-empty-res":
+					return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a008","resourceId":%q,"done":false}`, upgradeClusterID)), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a008":
 					// Empty resourceId!
-					return jsonResp(200, `{"id":"op-empty-res","done":true}`), nil
+					return jsonResp(200, `{"id":"00000000-0000-4000-8000-00000000a008","done":true}`), nil
 				default:
 					return jsonResp(404, `{"message":"not found"}`), nil
 				}
@@ -2011,9 +2011,9 @@ func TestK8sUpgrade_KeyRotationSameServiceAccountAndRestartAllowsOperationRead(t
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-rot-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a005","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a005":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a005","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -2026,28 +2026,28 @@ func TestK8sUpgrade_KeyRotationSameServiceAccountAndRestartAllowsOperationRead(t
 			ctx1 := WithConsentSession(context.Background(), "mcp:rot-restart-p1")
 			prevText, _ := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1"})
 			text, isErr := r1.handlers[tool](ctx1, map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true, "preview_id": previewIDOf(t, prevText)})
-			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "op-rot-1") {
+			if isErr || answerStatus(text) != "upgrading" || !strings.Contains(text, "00000000-0000-4000-8000-00000000a005") {
 				t.Fatalf("start under key-v1: err=%v %s", isErr, text)
 			}
 
 			// 2. Rotate key of SAME SA-1 to key-v2/secret-v2 AND restart server (fresh Registry).
 			cfgV2 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-v2", Secret: "secret-v2", ServiceAccountID: "sa-shared-1"}
 			r2 := newAuditRegistry(t, rt, root, cfgV2, true, auditProjUUID1)
-			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-rot-1"})
+			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a005"})
 			if opErr {
 				t.Fatalf("k8s_operation after same-SA key rotation + restart failed: %s", opText)
 			}
 
-			// 3. Different SA after restart MUST be refused BEFORE GET /v3/operations/op-rot-1.
+			// 3. Different SA after restart MUST be refused BEFORE GET /v3/operations/00000000-0000-4000-8000-00000000a005.
 			cfgOther := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-other", Secret: "secret-other", ServiceAccountID: "sa-other-2"}
 			rOther := newAuditRegistry(t, rt, root, cfgOther, true, auditProjUUID1)
-			getsBefore := rt.getsMatching("/v3/operations/op-rot-1")
-			opText, opErr = rOther.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-rot-1"})
+			getsBefore := rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a005")
+			opText, opErr = rOther.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a005"})
 			if !opErr || answerReason(opText) != clerrors.CodeConfigInvalid {
 				t.Fatalf("different SA must be refused CONFIG_INVALID: err=%v %s", opErr, opText)
 			}
-			if rt.getsMatching("/v3/operations/op-rot-1") != getsBefore {
-				t.Fatalf("different SA reached GET /v3/operations/: before=%d after=%d", getsBefore, rt.getsMatching("/v3/operations/op-rot-1"))
+			if rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a005") != getsBefore {
+				t.Fatalf("different SA reached GET /v3/operations/: before=%d after=%d", getsBefore, rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a005"))
 			}
 		})
 	}
@@ -2466,13 +2466,13 @@ func TestK8sUpgrade_KeyRotationOperationProvenanceVerification(t *testing.T) {
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-legit-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-legit-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-legit-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-foreign-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-foreign-1","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, foreignClusterID, foreignSecretErr)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-empty-res":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-empty-res","done":true,"error":{"code":13,"message":%q}}`, foreignSecretErr)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a006","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a006":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a006","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a007":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a007","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, foreignClusterID, foreignSecretErr)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a008":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a008","done":true,"error":{"code":13,"message":%q}}`, foreignSecretErr)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -2491,14 +2491,14 @@ func TestK8sUpgrade_KeyRotationOperationProvenanceVerification(t *testing.T) {
 
 			cfgV2 := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-v2", Secret: "secret-v2", ServiceAccountID: "sa-rot-1"}
 			r2 := newAuditRegistry(t, rt, root, cfgV2, true, auditProjUUID1)
-			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-legit-1"})
-			if opErr || !strings.Contains(opText, "op-legit-1") {
+			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a006"})
+			if opErr || !strings.Contains(opText, "00000000-0000-4000-8000-00000000a006") {
 				t.Fatalf("legit same-SA key rotation must succeed: err=%v %s", opErr, opText)
 			}
 
 			// (b) Tampered receipt substituting operation_id -> foreign resourceId OR empty resourceId:
 			//     MUST be refused BEFORE returning any foreign operation data and recommend reading the verified card.
-			for _, badOpID := range []string{"op-foreign-1", "op-empty-res"} {
+			for _, badOpID := range []string{"00000000-0000-4000-8000-00000000a007", "00000000-0000-4000-8000-00000000a008"} {
 				t.Run("tampered_"+badOpID, func(t *testing.T) {
 					rec, found, err := loadK8sUpgradeReceipt(root, tool, idVal)
 					if err != nil || !found {
@@ -2704,9 +2704,9 @@ func TestK8sUpgrade_ProfileSwitchWithinSingleCallPinsClientAndSender(t *testing.
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-profile-pin-1","resourceId":%q,"done":false}`, idVal)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-profile-pin-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-profile-pin-1","resourceId":%q,"done":false}`, idVal)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a009","resourceId":%q,"done":false}`, idVal)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a009":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a009","resourceId":%q,"done":false}`, idVal)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -2813,7 +2813,7 @@ func TestK8sUpgrade_ProfileSwitchWithinSingleCallPinsClientAndSender(t *testing.
 			mu.Lock()
 			activeKey = "B"
 			mu.Unlock()
-			bOut, bErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-profile-pin-1"})
+			bOut, bErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a009"})
 			if !bErr || answerReason(bOut) != clerrors.CodeConfigInvalid {
 				t.Fatalf("Key B must be refused reading Key A's operation: err=%v %s", bErr, bOut)
 			}
@@ -2824,8 +2824,8 @@ func TestK8sUpgrade_ProfileSwitchWithinSingleCallPinsClientAndSender(t *testing.
 			activeKey = "A"
 			opGetAuths = nil
 			mu.Unlock()
-			aOut, aErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-profile-pin-1"})
-			if aErr || !strings.Contains(aOut, "op-profile-pin-1") {
+			aOut, aErr := r.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a009"})
+			if aErr || !strings.Contains(aOut, "00000000-0000-4000-8000-00000000a009") {
 				t.Fatalf("original sender Key A must NOT be locked out of k8s_operation: err=%v %s", aErr, aOut)
 			}
 			mu.Lock()
@@ -3126,13 +3126,13 @@ func TestK8sUpgrade_SameResourceHistoricalAndForeignOperationProvenance(t *testi
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-cur-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-cur-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-cur-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-old-same-res":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-old-same-res","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, oldCreated, oldCreated, oldErrSecret)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-nots-same-res":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-nots-same-res","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, noTsErrSecret)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a010","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a010":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a010","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a011":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a011","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, oldCreated, oldCreated, oldErrSecret)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a012":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a012","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, noTsErrSecret)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -3157,13 +3157,13 @@ func TestK8sUpgrade_SameResourceHistoricalAndForeignOperationProvenance(t *testi
 			cfgB := config.Config{ProjectID: auditProjUUID1, Region: "ru.AZ-1", KeyID: "key-b-1", Secret: "sec-b-1", ServiceAccountID: "sa-sender-B"}
 			rB := newAuditRegistry(t, rt, root, cfgB, true, auditProjUUID1)
 			opGetsBefore := rt.getsMatching("/v3/operations/")
-			bOpText, bOpErr := rB.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-cur-1"})
+			bOpText, bOpErr := rB.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a010"})
 			if !bOpErr || answerReason(bOpText) != clerrors.CodeConfigInvalid || rt.getsMatching("/v3/operations/") != opGetsBefore {
 				t.Fatalf("Sender B must be refused k8s_operation BEFORE GET: err=%v gets_delta=%d %s", bOpErr, rt.getsMatching("/v3/operations/")-opGetsBefore, bOpText)
 			}
 			bUpgText, bUpgErr := rB.handlers[tool](WithConsentSession(context.Background(), "mcp:prov-b"), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
-			if !bUpgErr || answerStatus(bUpgText) != "confirmation_required" || strings.Contains(bUpgText, "op-cur-1") || rt.postCount() != 1 {
-				t.Fatalf("Sender B upgrade on Sender A's receipt must block without disclosing op-cur-1: err=%v posts=%d %s", bUpgErr, rt.postCount(), bUpgText)
+			if !bUpgErr || answerStatus(bUpgText) != "confirmation_required" || strings.Contains(bUpgText, "00000000-0000-4000-8000-00000000a010") || rt.postCount() != 1 {
+				t.Fatalf("Sender B upgrade on Sender A's receipt must block without disclosing 00000000-0000-4000-8000-00000000a010: err=%v posts=%d %s", bUpgErr, rt.postCount(), bUpgText)
 			}
 			var bm map[string]any
 			_ = json.Unmarshal([]byte(bUpgText), &bm)
@@ -3171,20 +3171,20 @@ func TestK8sUpgrade_SameResourceHistoricalAndForeignOperationProvenance(t *testi
 				t.Fatalf("Sender B refusal must guide verified card %s: %s", spec.readTool, bUpgText)
 			}
 
-			// 3. Same key (no rotation) with tampered receipt pointing to op-old-same-res:
+			// 3. Same key (no rotation) with tampered receipt pointing to 00000000-0000-4000-8000-00000000a011:
 			//    MAC mismatch refuses BEFORE GET, preserves receipt, and does not apply old error.
 			tamperedSameKey := *origRec
-			tamperedSameKey.OperationID = "op-old-same-res"
+			tamperedSameKey.OperationID = "00000000-0000-4000-8000-00000000a011"
 			if err := saveK8sUpgradeReceipt(root, tamperedSameKey); err != nil {
 				t.Fatal(err)
 			}
 			rA1Restart := newAuditRegistry(t, rt, root, cfgA1, true, auditProjUUID1)
-			oldGetsBefore := rt.getsMatching("/v3/operations/op-old-same-res")
+			oldGetsBefore := rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a011")
 			sameKeyText, sameKeyErr := rA1Restart.handlers[tool](WithConsentSession(context.Background(), "mcp:prov-a1-tamper"), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
 			if !sameKeyErr || answerStatus(sameKeyText) != "confirmation_required" || strings.Contains(sameKeyText, oldErrSecret) || rt.postCount() != 1 {
 				t.Fatalf("same-key MAC tamper must preserve receipt without applying old error: err=%v posts=%d %s", sameKeyErr, rt.postCount(), sameKeyText)
 			}
-			if rt.getsMatching("/v3/operations/op-old-same-res") != oldGetsBefore {
+			if rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a011") != oldGetsBefore {
 				t.Fatalf("same-key MAC mismatch must refuse before polling historical operation")
 			}
 			if _, found, err := loadK8sUpgradeReceipt(root, tool, idVal); err != nil || !found {
@@ -3201,9 +3201,9 @@ func TestK8sUpgrade_SameResourceHistoricalAndForeignOperationProvenance(t *testi
 				clearOpCreated  bool
 				forbiddenSecret string
 			}{
-				{"historical_same_resource_op", "op-old-same-res", false, oldErrSecret},
-				{"historical_same_resource_cleared_ts", "op-old-same-res", true, oldErrSecret},
-				{"timestampless_failed_same_resource_op", "op-nots-same-res", true, noTsErrSecret},
+				{"historical_same_resource_op", "00000000-0000-4000-8000-00000000a011", false, oldErrSecret},
+				{"historical_same_resource_cleared_ts", "00000000-0000-4000-8000-00000000a011", true, oldErrSecret},
+				{"timestampless_failed_same_resource_op", "00000000-0000-4000-8000-00000000a012", true, noTsErrSecret},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					tampered := *origRec
@@ -3248,14 +3248,14 @@ func TestK8sUpgrade_SameResourceHistoricalAndForeignOperationProvenance(t *testi
 				})
 			}
 
-			// 5. Restore genuine receipt -> rotated key of same SA succeeds for op-cur-1!
+			// 5. Restore genuine receipt -> rotated key of same SA succeeds for 00000000-0000-4000-8000-00000000a010!
 			if err := saveK8sUpgradeReceipt(root, *origRec); err != nil {
 				t.Fatal(err)
 			}
 			rA2Good := newAuditRegistry(t, rt, root, cfgA2, true, auditProjUUID1)
-			okOp, okOpErr := rA2Good.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-cur-1"})
-			if okOpErr || !strings.Contains(okOp, "op-cur-1") {
-				t.Fatalf("genuine op-cur-1 after same-SA rotation must succeed: err=%v %s", okOpErr, okOp)
+			okOp, okOpErr := rA2Good.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a010"})
+			if okOpErr || !strings.Contains(okOp, "00000000-0000-4000-8000-00000000a010") {
+				t.Fatalf("genuine 00000000-0000-4000-8000-00000000a010 after same-SA rotation must succeed: err=%v %s", okOpErr, okOp)
 			}
 		})
 	}
@@ -3378,9 +3378,9 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 					case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 						return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 					case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-env-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
-					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-env-rot-1":
-						return jsonResp(200, fmt.Sprintf(`{"id":"op-env-rot-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a013","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a013":
+						return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a013","resourceId":%q,"done":false,"createdAt":%q}`, idVal, opCreatedAt)), nil
 					default:
 						return jsonResp(404, `{"message":"not found"}`), nil
 					}
@@ -3418,11 +3418,11 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 			cfgV2 := loadEnvCfg("env-key-v2", "env-sec-v2")
 			r2 := newAuditRegistryWithAuth(t, rt, root, cfgV2, auditTokenForSub("sa-env-shared"), true, auditProjUUID1)
 			contText, contErr := r2.handlers[tool](WithConsentSession(context.Background(), "mcp:env-rot-2"), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
-			if contErr || answerStatus(contText) != "upgrading" || !strings.Contains(contText, "op-env-rot-1") || rt.postCount() != 1 {
+			if contErr || answerStatus(contText) != "upgrading" || !strings.Contains(contText, "00000000-0000-4000-8000-00000000a013") || rt.postCount() != 1 {
 				t.Fatalf("same-SA env key rotation must continue observing receipt: err=%v posts=%d %s", contErr, rt.postCount(), contText)
 			}
-			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-env-rot-1"})
-			if opErr || !strings.Contains(opText, "op-env-rot-1") {
+			opText, opErr := r2.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a013"})
+			if opErr || !strings.Contains(opText, "00000000-0000-4000-8000-00000000a013") {
 				t.Fatalf("same-SA env key rotation must allow k8s_operation: err=%v %s", opErr, opText)
 			}
 
@@ -3431,7 +3431,7 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 			cfgOther := loadEnvCfg("env-key-other", "env-sec-other")
 			rOther := newAuditRegistryWithAuth(t, rt, root, cfgOther, auditTokenForSub("sa-env-other"), true, auditProjUUID1)
 			otherUpg, otherUpgErr := rOther.handlers[tool](WithConsentSession(context.Background(), "mcp:env-rot-other"), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
-			if !otherUpgErr || answerStatus(otherUpg) != "confirmation_required" || strings.Contains(otherUpg, "op-env-rot-1") || rt.postCount() != 1 {
+			if !otherUpgErr || answerStatus(otherUpg) != "confirmation_required" || strings.Contains(otherUpg, "00000000-0000-4000-8000-00000000a013") || rt.postCount() != 1 {
 				t.Fatalf("different-SA env key must be blocked without leaking receipt: err=%v posts=%d %s", otherUpgErr, rt.postCount(), otherUpg)
 			}
 			var om map[string]any
@@ -3439,9 +3439,9 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 			if om["read_tool"] != spec.readTool || om["next_tool"] != spec.readTool {
 				t.Fatalf("different-SA refusal must guide verified card %s: %s", spec.readTool, otherUpg)
 			}
-			getsBefore := rt.getsMatching("/v3/operations/op-env-rot-1")
-			otherOp, otherOpErr := rOther.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-env-rot-1"})
-			if !otherOpErr || answerReason(otherOp) != clerrors.CodeConfigInvalid || rt.getsMatching("/v3/operations/op-env-rot-1") != getsBefore {
+			getsBefore := rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a013")
+			otherOp, otherOpErr := rOther.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a013"})
+			if !otherOpErr || answerReason(otherOp) != clerrors.CodeConfigInvalid || rt.getsMatching("/v3/operations/00000000-0000-4000-8000-00000000a013") != getsBefore {
 				t.Fatalf("different-SA env key must be refused k8s_operation BEFORE GET: err=%v %s", otherOpErr, otherOp)
 			}
 
@@ -3450,7 +3450,7 @@ func TestK8sUpgrade_EnvKeyRotationResolvesIAMSubject(t *testing.T) {
 			cfgOpaque := loadEnvCfg("env-key-opaque", "env-sec-opaque")
 			rOpaque := newAuditRegistryWithAuth(t, rt, root, cfgOpaque, namedStaticToken("opaque-no-jwt-sub"), true, auditProjUUID1)
 			opaqueUpg, opaqueErr := rOpaque.handlers[tool](WithConsentSession(context.Background(), "mcp:env-rot-opaque"), map[string]any{idKey: idVal, "version": "v1.32.1", "confirmed": true})
-			if !opaqueErr || answerStatus(opaqueUpg) != "confirmation_required" || strings.Contains(opaqueUpg, "op-env-rot-1") || rt.postCount() != 1 {
+			if !opaqueErr || answerStatus(opaqueUpg) != "confirmation_required" || strings.Contains(opaqueUpg, "00000000-0000-4000-8000-00000000a013") || rt.postCount() != 1 {
 				t.Fatalf("unprovable rotated env key must fail closed without leaking receipt: err=%v posts=%d %s", opaqueErr, rt.postCount(), opaqueUpg)
 			}
 			var qm map[string]any
@@ -3564,19 +3564,19 @@ func TestK8sUpgrade_UnifiedOperationProvenanceAllFourPaths(t *testing.T) {
 			}{
 				{
 					"predating_terminal_error",
-					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, oldCreated, oldCreated, getStaleSecret),
+					fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a014","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, oldCreated, oldCreated, getStaleSecret),
 				},
 				{
 					"close_shifted_createdAt_terminal_error",
-					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, closeCreated, closeCreated, getStaleSecret),
+					fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a014","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, closeCreated, closeCreated, getStaleSecret),
 				},
 				{
 					"missing_createdAt_terminal_error",
-					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, getStaleSecret),
+					fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a014","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, getStaleSecret),
 				},
 				{
 					"close_shifted_createdAt_running",
-					fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":false,"createdAt":%q}`, idVal, closeCreated),
+					fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a014","resourceId":%q,"done":false,"createdAt":%q}`, idVal, closeCreated),
 				},
 			} {
 				t.Run("same_attempt_get_vs_restart/"+tc.name, func(t *testing.T) {
@@ -3593,8 +3593,8 @@ func TestK8sUpgrade_UnifiedOperationProvenanceAllFourPaths(t *testing.T) {
 							case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 								return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 							case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-								return jsonResp(200, fmt.Sprintf(`{"id":"op-cur-get","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
-							case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-cur-get":
+								return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a014","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a014":
 								return jsonResp(200, tc.getOpJSON), nil
 							default:
 								return jsonResp(404, `{"message":"not found"}`), nil
@@ -3648,7 +3648,7 @@ func TestK8sUpgrade_UnifiedOperationProvenanceAllFourPaths(t *testing.T) {
 							allowed = []string{auditProjUUID1}
 						}
 						rOp := newAuditRegistry(t, rt, root, cfg, bound, allowed...)
-						opOut, opErr := rOp.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-cur-get"})
+						opOut, opErr := rOp.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a014"})
 						if !opErr || answerReason(opOut) != clerrors.CodeConfigInvalid {
 							t.Fatalf("k8s_operation (bound=%v) %s: want CONFIG_INVALID, got err=%v %s", bound, tc.name, opErr, opOut)
 						}
@@ -3683,17 +3683,17 @@ func TestK8sUpgrade_UnifiedOperationProvenanceAllFourPaths(t *testing.T) {
 						case r.Method == http.MethodGet && r.URL.Path == "/v3/nodePools/"+upgradePoolID:
 							return jsonResp(200, fmt.Sprintf(`{"id":%q,"clusterId":%q,"name":"np1","zone":"ru.AZ-1","version":"v1.31.4","status":"OBJECT_STATUS_RUNNING","versionUpgrade":{"upgradeAvailable":true,"availableVersions":["v1.32.1"]}}`, upgradePoolID, upgradeClusterID)), nil
 						case r.Method == http.MethodPost && (r.URL.Path == "/v3/clusters/"+upgradeClusterID+":upgrade" || r.URL.Path == "/v3/nodePools/"+upgradePoolID+":upgrade"):
-							return jsonResp(200, fmt.Sprintf(`{"id":"op-primary-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-primary-1":
-							return jsonResp(200, fmt.Sprintf(`{"id":"op-primary-1","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-nots-running":
-							return jsonResp(200, fmt.Sprintf(`{"id":"op-nots-running","resourceId":%q,"done":false,"updatedAt":%q,"error":{"code":0,"message":%q}}`, idVal, curCreated, noTsRunSecret)), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-nots-failed":
-							return jsonResp(200, fmt.Sprintf(`{"id":"op-nots-failed","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, noTsFailSecret)), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-close-running":
-							return jsonResp(200, fmt.Sprintf(`{"id":"op-close-running","resourceId":%q,"done":false,"createdAt":%q}`, idVal, closeCreated)), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-close-failed":
-							return jsonResp(200, fmt.Sprintf(`{"id":"op-close-failed","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, closeCreated, closeCreated, closeTsSecret)), nil
+							return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a015","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a015":
+							return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a015","resourceId":%q,"done":false,"createdAt":%q}`, idVal, curCreated)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a016":
+							return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a016","resourceId":%q,"done":false,"updatedAt":%q,"error":{"code":0,"message":%q}}`, idVal, curCreated, noTsRunSecret)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a017":
+							return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a017","resourceId":%q,"done":true,"error":{"code":13,"message":%q}}`, idVal, noTsFailSecret)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a018":
+							return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a018","resourceId":%q,"done":false,"createdAt":%q}`, idVal, closeCreated)), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a019":
+							return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a019","resourceId":%q,"done":true,"createdAt":%q,"updatedAt":%q,"error":{"code":13,"message":%q}}`, idVal, closeCreated, closeCreated, closeTsSecret)), nil
 						default:
 							return jsonResp(404, `{"message":"not found"}`), nil
 						}
@@ -3720,10 +3720,10 @@ func TestK8sUpgrade_UnifiedOperationProvenanceAllFourPaths(t *testing.T) {
 					clearOpCreated  bool
 					forbiddenMarker string
 				}{
-					{"missing_ts_in_progress", "op-nots-running", true, noTsRunSecret},
-					{"missing_ts_terminal_failure", "op-nots-failed", true, noTsFailSecret},
-					{"close_ts_in_progress", "op-close-running", false, closeCreated},
-					{"close_ts_terminal_failure", "op-close-failed", false, closeTsSecret},
+					{"missing_ts_in_progress", "00000000-0000-4000-8000-00000000a016", true, noTsRunSecret},
+					{"missing_ts_terminal_failure", "00000000-0000-4000-8000-00000000a017", true, noTsFailSecret},
+					{"close_ts_in_progress", "00000000-0000-4000-8000-00000000a018", false, closeCreated},
+					{"close_ts_terminal_failure", "00000000-0000-4000-8000-00000000a019", false, closeTsSecret},
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						recCopy := *origRec
@@ -3781,9 +3781,9 @@ func TestK8sUpgrade_UnifiedOperationProvenanceAllFourPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 				rGood := newAuditRegistry(t, rt, root, cfgV2, true, auditProjUUID1)
-				okOp, okErr := rGood.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-primary-1"})
-				if okErr || !strings.Contains(okOp, "op-primary-1") {
-					t.Fatalf("genuine op-primary-1 after key rotation must succeed: err=%v %s", okErr, okOp)
+				okOp, okErr := rGood.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a015"})
+				if okErr || !strings.Contains(okOp, "00000000-0000-4000-8000-00000000a015") {
+					t.Fatalf("genuine 00000000-0000-4000-8000-00000000a015 after key rotation must succeed: err=%v %s", okErr, okOp)
 				}
 			})
 		})
@@ -3980,7 +3980,7 @@ func TestK8sUpgrade_ProfileSubjectConsistencyWithTokenSub(t *testing.T) {
 						t.Fatalf("contradictory profile must not write receipt: found=%v err=%v", found, err)
 					}
 					// k8s_operation also refused before GET /v3/operations/.
-					opOut, opErr := rBad.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "op-any"})
+					opOut, opErr := rBad.handlers["k8s_operation"](context.Background(), map[string]any{"operation_id": "00000000-0000-4000-8000-00000000a020"})
 					if !opErr || answerReason(opOut) != clerrors.CodeConfigInvalid {
 						t.Fatalf("contradictory profile k8s_operation: want CONFIG_INVALID, got err=%v %s", opErr, opOut)
 					}
@@ -4278,12 +4278,12 @@ func TestK8sOperation_WaitNonTerminalZeroCodeErrorContinuesPolling(t *testing.T)
 	rt := &auditUpgradeRT{
 		handle: func(r *http.Request) (*http.Response, error) {
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/op-zero-err":
+			case r.Method == http.MethodGet && r.URL.Path == "/v3/operations/00000000-0000-4000-8000-00000000a021":
 				n := opGets.Add(1)
 				if n == 1 {
-					return jsonResp(200, fmt.Sprintf(`{"id":"op-zero-err","resourceId":%q,"done":false,"error":{"code":0,"message":""}}`, upgradeClusterID)), nil
+					return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a021","resourceId":%q,"done":false,"error":{"code":0,"message":""}}`, upgradeClusterID)), nil
 				}
-				return jsonResp(200, fmt.Sprintf(`{"id":"op-zero-err","resourceId":%q,"done":true}`, upgradeClusterID)), nil
+				return jsonResp(200, fmt.Sprintf(`{"id":"00000000-0000-4000-8000-00000000a021","resourceId":%q,"done":true}`, upgradeClusterID)), nil
 			default:
 				return jsonResp(404, `{"message":"not found"}`), nil
 			}
@@ -4293,7 +4293,7 @@ func TestK8sOperation_WaitNonTerminalZeroCodeErrorContinuesPolling(t *testing.T)
 	r := newAuditRegistry(t, rt, root, cfg, false)
 
 	out, isErr := r.handlers["k8s_operation"](context.Background(), map[string]any{
-		"operation_id": "op-zero-err",
+		"operation_id": "00000000-0000-4000-8000-00000000a021",
 		"wait_seconds": 5,
 	})
 	if isErr {

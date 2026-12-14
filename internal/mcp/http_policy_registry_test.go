@@ -19,7 +19,7 @@ func TestHTTPPolicy_AppliesToInProcessCalls(t *testing.T) {
 	if !ok {
 		t.Fatal("cert_private_key not in the registry")
 	}
-	text, isErr := tl.Handler(context.Background(), map[string]any{"certificate_id": "c", "confirmed": true})
+	text, isErr := tl.Handler(context.Background(), map[string]any{"certificate_id": "00000000-0000-4000-8000-000000000001", "confirmed": true})
 	if !isErr || !strings.Contains(text, "--allow-secret-export") {
 		t.Errorf("registry handler is not restricted: %s", text)
 	}

@@ -64,8 +64,8 @@ var answerBudget = map[string]listBudget{
 	"k8s_nodepools node_pools":              {1, 190}, // 145
 	"k8s_options flavors":                   {1, 110}, // 85
 	"kafka_list clusters":                   {1, 210}, // 168
-	"kafka_specs specifications":            {1, 130}, // 99
-	"kafka_versions versions":               {1, 30},  // 22
+	"kafka_specs specifications":            {1, 170}, // 132
+	"kafka_versions versions":               {1, 70},  // 56
 	"lb_list load_balancers":                {1, 200}, // 156
 	"list deployments":                      {1, 310}, // 247
 	"list_disk_types disk_types":            {1, 80},  // 58
@@ -86,8 +86,8 @@ var answerBudget = map[string]listBudget{
 	"pg_users users":                        {1, 20},  // 14
 	"pg_versions versions":                  {1, 30},  // 24
 	"redis_list clusters":                   {1, 180}, // 139
-	"redis_specs specifications":            {1, 130}, // 99
-	"redis_versions versions":               {1, 30},  // 22
+	"redis_specs specifications":            {1, 170}, // 132
+	"redis_versions versions":               {1, 70},  // 56
 	"s3_buckets buckets":                    {2, 60},  // 41
 	"s3_ls objects":                         {1, 70},  // 49
 	"secret_list secrets":                   {1, 140}, // 106
