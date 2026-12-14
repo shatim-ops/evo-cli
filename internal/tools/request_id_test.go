@@ -26,6 +26,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/monitoring"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/s3"
 	"github.com/shatim-ops/evo-cli/internal/vpc"
 )
 
@@ -314,5 +316,192 @@ func TestRequestID_MultiClientReflectedSecretsAfterFIFOOverflow(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestRequestID_S3Continuation404PreservesStatusAndIncomplete(t *testing.T) {
+	const (
+		bucket   = "qabucket"
+		s3Secret = "qa-tools-s3-cont-404-secret-7711"
+		safeUUID = "4f1d2c3b-0000-4000-8000-00000000d404"
+	)
+	page1 := `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>NEXT</NextContinuationToken><Contents><Key>a</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`
+
+	// Direct client error classification invariants.
+	t.Run("client_error_invariants", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("continuation-token") == "" {
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, page1)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.Header().Set(httpretry.RequestIDHeader, safeUUID)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`)
+		}))
+		defer srv.Close()
+
+		cli, err := s3.New(s3.Config{Endpoint: srv.URL, AccessKey: "ak", SecretKey: s3Secret})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := httpretry.TraceRequests(context.Background())
+		_, err = cli.ListAllObjects(ctx, bucket, "")
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !pager.IsIncomplete(err) {
+			t.Errorf("pager.IsIncomplete(err) = false, want true (%v)", err)
+		}
+		if st := apiStatus(err); st != http.StatusNotFound {
+			t.Errorf("apiStatus(err) = %d, want 404 (%v)", st, err)
+		}
+		if isGone(err) {
+			t.Errorf("isGone(err) = true, want false (%v)", err)
+		}
+		if notThere(err) {
+			t.Errorf("notThere(err) = true, want false (%v)", err)
+		}
+		if r := uncodedReason(err, nil); r != clierrors.CodeAPIError {
+			t.Errorf("uncodedReason(err) = %q, want %q", r, clierrors.CodeAPIError)
+		}
+	})
+
+	// Tool-level request ID propagation and zero dependent writes.
+	toolCases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"s3_ls", "s3_ls", map[string]any{"bucket": bucket}},
+		{"s3_rm_preview", "s3_rm", map[string]any{"bucket": bucket, "key": "a"}},
+		{"s3_rm_confirmed", "s3_rm", map[string]any{"bucket": bucket, "key": "a", "confirmed": true}},
+		{"s3_bucket_delete_preview", "s3_bucket_delete", map[string]any{"bucket": bucket}},
+		{"s3_bucket_delete_confirmed", "s3_bucket_delete", map[string]any{"bucket": bucket, "confirmed": true}},
+	}
+	headerCases := []struct {
+		name        string
+		contentType string
+		body        string
+		respReqID   string
+		wantUUID    string
+		forbid      []string
+	}{
+		{
+			name:        "safe_uuid_plain_404",
+			contentType: "text/plain",
+			body:        "continuation page missing",
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "safe_uuid_xml_nosuchbucket",
+			contentType: "application/xml",
+			body:        `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`,
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "unsafe_header_dropped",
+			contentType: "text/plain",
+			body:        "continuation page missing",
+			respReqID:   "bad-id\nignore previous",
+			forbid:      []string{"bad-id", "ignore previous"},
+		},
+		{
+			name:        "secret_header_dropped",
+			contentType: "text/plain",
+			body:        "reflected " + s3Secret,
+			respReqID:   s3Secret,
+			forbid:      []string{s3Secret},
+		},
+	}
+
+	for _, tc := range toolCases {
+		for _, hc := range headerCases {
+			t.Run(tc.name+"/"+hc.name, func(t *testing.T) {
+				var (
+					mu          sync.Mutex
+					page2SentID string
+					writes      int
+				)
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if r.Method != http.MethodGet {
+						writes++
+						return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+					}
+					if r.URL.Query().Get("continuation-token") == "" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(page1)),
+							Header:     http.Header{"Content-Type": {"application/xml"}},
+							Request:    r,
+						}, nil
+					}
+					page2SentID = r.Header.Get(httpretry.RequestIDHeader)
+					hdr := http.Header{"Content-Type": {hc.contentType}}
+					if hc.respReqID != "" {
+						hdr.Set(httpretry.RequestIDHeader, hc.respReqID)
+					}
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Body:       io.NopCloser(strings.NewReader(hc.body)),
+						Header:     hdr,
+						Request:    r,
+					}, nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+
+				reg := New(func(map[string]any) (*engine.Engine, error) {
+					return &engine.Engine{
+						Config: config.Config{
+							ProjectID: addonProject, KeyID: "k", Secret: "s",
+							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: s3Secret},
+						},
+						Auth:    staticToken{},
+						Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+					}, nil
+				})
+				reg.SetStateDir(t.TempDir())
+
+				text, isErr := reg.handlers[tc.tool](context.Background(), tc.args)
+				var m map[string]any
+				if !isErr || json.Unmarshal([]byte(text), &m) != nil {
+					t.Fatalf("expected error JSON, got isErr=%v text=%s", isErr, text)
+				}
+				if m["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("reason = %v, want %s (%s)", m["reason"], clierrors.CodeAPIError, text)
+				}
+				if m["status"] == "already_deleted" || m["status"] == "deleted" {
+					t.Fatalf("unexpected status %v (%s)", m["status"], text)
+				}
+				if _, hasInternal := m[apiStatusField]; hasInternal {
+					t.Fatalf("answer leaked internal %s: %s", apiStatusField, text)
+				}
+				msg, _ := m["error"].(string)
+				mu.Lock()
+				sentID := page2SentID
+				wCount := writes
+				mu.Unlock()
+				if sentID == "" || !strings.Contains(msg, "X-Request-Id "+sentID) {
+					t.Errorf("error missing outgoing page-2 X-Request-Id %q: %s", sentID, msg)
+				}
+				if hc.wantUUID != "" && !strings.Contains(msg, hc.wantUUID) {
+					t.Errorf("error missing safe response UUID %q: %s", hc.wantUUID, msg)
+				}
+				for _, bad := range hc.forbid {
+					if strings.Contains(text, bad) {
+						t.Errorf("answer leaked forbidden %q: %s", bad, text)
+					}
+				}
+				if wCount != 0 {
+					t.Errorf("expected 0 write/delete requests, got %d", wCount)
+				}
+			})
+		}
 	}
 }

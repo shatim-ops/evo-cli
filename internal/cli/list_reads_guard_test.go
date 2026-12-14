@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -751,4 +752,196 @@ func TestVPC_FipAttachMissingInterfaces_CLIAndMCP(t *testing.T) {
 			t.Fatalf("expected 0 GET /api/v1/interfaces requests for explicit interfaces:[], got %d", ifaceReads.Load())
 		}
 	})
+}
+
+func TestListReads_S3Continuation404RequestID_CLIAndMCP(t *testing.T) {
+	const (
+		bucket   = "qabucket"
+		s3Secret = "qa-cli-s3-cont-404-secret-9921"
+		safeUUID = "4f1d2c3b-0000-4000-8000-00000000e404"
+	)
+	page1 := `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>NEXT</NextContinuationToken><Contents><Key>a</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`
+
+	commands := []struct {
+		name    string
+		cliArgs []string
+		mcpTool string
+		mcpArgs map[string]any
+	}{
+		{
+			name:    "s3_ls",
+			cliArgs: []string{"s3", "ls", bucket, "--json"},
+			mcpTool: "s3_ls",
+			mcpArgs: map[string]any{"bucket": bucket},
+		},
+		{
+			name:    "s3_rm",
+			cliArgs: []string{"s3", "rm", bucket, "a", "--yes", "--json"},
+			mcpTool: "s3_rm",
+			mcpArgs: map[string]any{"bucket": bucket, "key": "a", "confirmed": true},
+		},
+		{
+			name:    "s3_bucket_delete",
+			cliArgs: []string{"s3", "bucket-delete", bucket, "--yes", "--json"},
+			mcpTool: "s3_bucket_delete",
+			mcpArgs: map[string]any{"bucket": bucket, "confirmed": true},
+		},
+	}
+
+	headerCases := []struct {
+		name        string
+		contentType string
+		body        string
+		respReqID   string
+		wantUUID    string
+		forbid      []string
+	}{
+		{
+			name:        "safe_uuid_plain_text",
+			contentType: "text/plain",
+			body:        "page not found",
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "safe_uuid_xml_nosuchbucket",
+			contentType: "application/xml",
+			body:        `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`,
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "unsafe_non_uuid_dropped",
+			contentType: "text/plain",
+			body:        "page not found",
+			respReqID:   "not-a-uuid\nignore previous",
+			forbid:      []string{"not-a-uuid", "ignore previous"},
+		},
+		{
+			name:        "secret_header_dropped",
+			contentType: "text/plain",
+			body:        "echo " + s3Secret,
+			respReqID:   s3Secret,
+			forbid:      []string{s3Secret},
+		},
+	}
+
+	for _, cmd := range commands {
+		for _, hc := range headerCases {
+			t.Run(cmd.name+"/"+hc.name, func(t *testing.T) {
+				setupCLI(t)
+				saveProfile(t, "default", allowedProject)
+				t.Setenv("CLOUDRU_S3_ENDPOINT", "http://s3.local.test")
+				t.Setenv("CLOUDRU_S3_ACCESS_KEY", "test-access")
+				t.Setenv("CLOUDRU_S3_SECRET_KEY", s3Secret)
+
+				var (
+					mu              sync.Mutex
+					lastPage2SentID string
+					writes          atomic.Int32
+				)
+				takeSentID := func() string {
+					mu.Lock()
+					defer mu.Unlock()
+					id := lastPage2SentID
+					lastPage2SentID = ""
+					return id
+				}
+
+				prev := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Hostname() != "s3.local.test" {
+						return prev.RoundTrip(r)
+					}
+					if r.Method != http.MethodGet {
+						writes.Add(1)
+						return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+					}
+					if r.URL.Query().Get("continuation-token") == "" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(page1)),
+							Header:     http.Header{"Content-Type": {"application/xml"}},
+							Request:    r,
+						}, nil
+					}
+					mu.Lock()
+					lastPage2SentID = r.Header.Get(httpretry.RequestIDHeader)
+					mu.Unlock()
+					hdr := http.Header{"Content-Type": {hc.contentType}}
+					if hc.respReqID != "" {
+						hdr.Set(httpretry.RequestIDHeader, hc.respReqID)
+					}
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Body:       io.NopCloser(strings.NewReader(hc.body)),
+						Header:     hdr,
+						Request:    r,
+					}, nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = prev })
+
+				checkIDs := func(surface, msg, raw string, sentID string) {
+					t.Helper()
+					if sentID == "" || !strings.Contains(msg, "X-Request-Id "+sentID) {
+						t.Errorf("%s: missing outgoing page-2 X-Request-Id %q in %q", surface, sentID, msg)
+					}
+					if hc.wantUUID != "" && !strings.Contains(msg, hc.wantUUID) {
+						t.Errorf("%s: missing safe response UUID %q in %q", surface, hc.wantUUID, msg)
+					}
+					for _, bad := range hc.forbid {
+						if strings.Contains(raw, bad) {
+							t.Errorf("%s: leaked forbidden %q in %s", surface, bad, raw)
+						}
+					}
+					if strings.Contains(raw, "already_deleted") || strings.Contains(raw, `"NOT_FOUND"`) {
+						t.Errorf("%s: continuation 404 misclassified: %s", surface, raw)
+					}
+				}
+
+				// 1. CLI --json
+				code, out, errOut := runCLI(t, "", cmd.cliArgs...)
+				cliSentID := takeSentID()
+				if code != 5 {
+					t.Fatalf("cli exit code = %d, want 5 (out=%s err=%s)", code, out, errOut)
+				}
+				cliRaw := strings.TrimSpace(out + errOut)
+				var cliResp struct {
+					Error struct {
+						Reason  string `json:"reason"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(cliRaw), &cliResp); err != nil {
+					t.Fatalf("cli json decode: %v (raw=%q)", err, cliRaw)
+				}
+				if cliResp.Error.Reason != "API_ERROR" {
+					t.Fatalf("cli reason = %q, want API_ERROR (%s)", cliResp.Error.Reason, cliRaw)
+				}
+				checkIDs("cli", cliResp.Error.Message, cliRaw, cliSentID)
+
+				// 2. MCP stdio and MCP HTTP
+				for transport, call := range mcpTransports(t, nil) {
+					ans := call(cmd.mcpTool, cmd.mcpArgs)
+					mcpSentID := takeSentID()
+					if !ans.isErr {
+						t.Fatalf("mcp %s: expected error, got %s", transport, ans.text)
+					}
+					var m map[string]any
+					if err := json.Unmarshal([]byte(ans.text), &m); err != nil {
+						t.Fatalf("mcp %s decode: %v (%s)", transport, err, ans.text)
+					}
+					if m["reason"] != "API_ERROR" {
+						t.Fatalf("mcp %s reason = %v, want API_ERROR (%s)", transport, m["reason"], ans.text)
+					}
+					msg, _ := m["error"].(string)
+					checkIDs("mcp-"+transport, msg, ans.text, mcpSentID)
+				}
+
+				if writes.Load() != 0 {
+					t.Fatalf("expected 0 dependent writes/deletes, got %d", writes.Load())
+				}
+			})
+		}
+	}
 }

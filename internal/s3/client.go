@@ -385,7 +385,15 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if guard != nil && guard.kind == s3OpListObjects && resp.StatusCode == http.StatusNotFound &&
 		(req.URL.Query().Get("continuation-token") != "" || req.URL.Query().Get("marker") != "") {
-		return failTerminal(pager.Incomplete(i18n.T("S3 returned 404 on a continuation page", "S3 вернул 404 на странице продолжения списка")))
+		cloudErr := &clierrors.CloudError{
+			Service: "s3",
+			Status:  http.StatusNotFound,
+			Body:    sanitizeS3ErrorBody(resp, t.secretKey),
+		}
+		return nil, guard.fail(pager.IncompleteWithCause(
+			i18n.T("S3 returned 404 on a continuation page", "S3 вернул 404 на странице продолжения списка"),
+			cloudErr,
+		))
 	}
 	if guard != nil && resp.StatusCode == http.StatusOK && (guard.kind == s3OpListBuckets || guard.kind == s3OpListObjects) {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxS3ListBody+1))
@@ -536,6 +544,22 @@ func bufferSmallS3RequestBody(req *http.Request) (*http.Request, error) {
 		Closer: origBody,
 	}
 	return cloned, nil
+}
+
+func sanitizeS3ErrorBody(resp *http.Response, secretKey string) string {
+	if resp == nil || resp.Body == nil {
+		return ""
+	}
+	b, rerr := io.ReadAll(io.LimitReader(resp.Body, maxS3ErrorBody+1))
+	resp.Body.Close()
+	switch {
+	case rerr != nil || (resp.ContentLength > 0 && int64(len(b)) != resp.ContentLength):
+		return clierrors.OmittedBodyIncomplete()
+	case len(b) > maxS3ErrorBody:
+		return clierrors.OmittedBodyTooLarge()
+	default:
+		return clierrors.SanitizeCloudBodyWithExtra(string(b), secretKey)
+	}
 }
 
 func s3OmittedXML(msg string) string {

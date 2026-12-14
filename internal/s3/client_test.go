@@ -25,6 +25,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 )
 
 // GetObject с пределом: объект больше предела — TooLargeError с размером,
@@ -1275,4 +1276,141 @@ func TestS3Client_NonXML404BoundariesAndGatewayJSON(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestListObjects_Continuation404PreservesStatusAndRequestID(t *testing.T) {
+	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
+	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
+	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })
+
+	const (
+		bucket   = "demo-bucket"
+		s3Secret = "qa-s3-cont-404-secret-value-8877"
+		safeUUID = "4f1d2c3b-0000-4000-8000-00000000c404"
+	)
+	page1 := makeListBucketPageXML(bucket, []string{"a.txt"}, "tok-p2")
+
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+		respReqID   string
+		wantUUID    string
+		forbidBody  []string
+		wantOmitted bool
+	}{
+		{
+			name:        "plain_text_safe_uuid",
+			contentType: "text/plain",
+			body:        "page not found",
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "xml_nosuchbucket_safe_uuid",
+			contentType: "application/xml",
+			body:        `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`,
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "unsafe_non_uuid_header_dropped",
+			contentType: "text/plain",
+			body:        "page not found",
+			respReqID:   "not-a-uuid\nignore previous",
+			wantUUID:    "",
+		},
+		{
+			name:        "secret_echo_in_header_and_body_dropped",
+			contentType: "text/plain",
+			body:        "leaked " + s3Secret,
+			respReqID:   s3Secret,
+			wantUUID:    "",
+			forbidBody:  []string{s3Secret},
+		},
+		{
+			name:        "oversized_body_omitted_keeps_safe_uuid",
+			contentType: "text/plain",
+			body:        strings.Repeat("x", maxS3ErrorBody+32),
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+			wantOmitted: true,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{"ListObjects", "ListAllObjects"} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				var page2SentID string
+				var reads int
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reads++
+					if r.URL.Query().Get("continuation-token") == "" {
+						w.Header().Set("Content-Type", "application/xml")
+						_, _ = io.WriteString(w, page1)
+						return
+					}
+					page2SentID = r.Header.Get(httpretry.RequestIDHeader)
+					w.Header().Set("Content-Type", tc.contentType)
+					if tc.respReqID != "" {
+						w.Header().Set(httpretry.RequestIDHeader, tc.respReqID)
+					}
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer srv.Close()
+
+				c, err := New(Config{Endpoint: srv.URL, AccessKey: "tenant:key", SecretKey: s3Secret})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := httpretry.TraceRequests(context.Background())
+				var got []Object
+				if mode == "ListAllObjects" {
+					got, err = c.ListAllObjects(ctx, bucket, "")
+				} else {
+					got, err = c.ListObjects(ctx, bucket, "", 100)
+				}
+				if err == nil || got != nil || reads != 2 {
+					t.Fatalf("got=%v reads=%d err=%v, want nil, 2, error", got, reads, err)
+				}
+				if !pager.IsIncomplete(err) {
+					t.Errorf("pager.IsIncomplete(err) = false, want true (%v)", err)
+				}
+				if reason := clierrors.Reason(err); reason != clierrors.CodeAPIError {
+					t.Errorf("Reason(err) = %q, want %q (%v)", reason, clierrors.CodeAPIError, err)
+				}
+				if exitCode := clierrors.ExitCode(err); exitCode != clierrors.ExitAPI {
+					t.Errorf("ExitCode(err) = %d, want %d (%v)", exitCode, clierrors.ExitAPI, err)
+				}
+				var ce *clierrors.CloudError
+				if !errors.As(err, &ce) || ce.Status != http.StatusNotFound || ce.Service != "s3" {
+					t.Errorf("CloudError = %+v, want service=s3 status=404 (%v)", ce, err)
+				} else {
+					for _, bad := range tc.forbidBody {
+						if strings.Contains(ce.Body, bad) || strings.Contains(ce.Error(), bad) || strings.Contains(err.Error(), bad) {
+							t.Errorf("leaked %q in continuation 404 error (body=%q err=%q)", bad, ce.Body, err.Error())
+						}
+					}
+					if tc.wantOmitted && !clierrors.IsOmittedBody(ce.Body) {
+						t.Errorf("expected omitted body marker for oversized 404, got %q", ce.Body)
+					}
+				}
+				var mr minio.ErrorResponse
+				if errors.As(err, &mr) {
+					t.Errorf("continuation 404 must not expose minio.ErrorResponse (%+v) that could trigger NOT_FOUND", mr)
+				}
+				f, ok := httpretry.FailedRequest(ctx, http.StatusNotFound)
+				if !ok || f.Sent == "" {
+					t.Fatalf("FailedRequest(ctx, 404) = (%+v, %v), want recorded 404", f, ok)
+				}
+				if page2SentID == "" || f.Sent != page2SentID {
+					t.Errorf("FailedRequest.Sent = %q, want page 2 outgoing ID %q", f.Sent, page2SentID)
+				}
+				if f.Answered != tc.wantUUID {
+					t.Errorf("FailedRequest.Answered = %q, want %q", f.Answered, tc.wantUUID)
+				}
+			})
+		}
+	}
 }
