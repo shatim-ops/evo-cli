@@ -273,7 +273,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.Keep(rec, out)
-			r.settleSupersededRetainedDestroy(ctx, dir, rec, answerReleasedFloatingIPIDs(answer), settledOf(out))
+			r.settleRetainedDestroy(ctx, dir, rec, answerReleasedFloatingIPIDs(answer), settledOf(out))
 			return
 		}
 		intent.Close(rec, out)
@@ -287,15 +287,6 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			return // A failed or refused retry never resolves an earlier unknown send.
 		}
 		settledOut := settledOf(out)
-		if _, isDelete := deleteOf(name); isDelete && !isErr && answerFloatingIPRetained(answer) && (!answerCleanupPending(answer) || answerRetainedFIPOnlyCleanup(answer)) {
-			// Retaining a floating IP keeps create receipts open, while a
-			// confirmed VM deletion with no retryable cleanup still settles
-			// earlier incomplete delete intents for the same VM.
-			settledOut.CleanupPending = false
-			if settledOut.Result == history.Unknown {
-				settledOut.Result = history.Deleted
-			}
-		}
 		if answerRulesOnlyDestroy(answer) && !out.CleanupPending {
 			if vmID := answerDeletedVM(answer); vmID != "" {
 				// Completing a rules-only retry settles an earlier interrupted
@@ -306,6 +297,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 		}
 		r.settleCall(ctx, dir, rec, settledOut)
+		if _, isDelete := deleteOf(name); isDelete && !isErr && !out.CleanupPending && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
+			r.settleRetainedDestroy(ctx, dir, rec, answerReleasedFloatingIPIDs(answer), settledOut)
+		}
 		if !answerRulesOnlyDestroy(answer) {
 			r.settleCreatedByDelete(ctx, dir, rec, args, out, eng)
 		}
@@ -364,13 +358,13 @@ func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Inten
 	intent.Settle(dir, done, out, sameProject)
 }
 
-// settleSupersededRetainedDestroy retires earlier Ended destroy intents for the
-// same VM target whose retained floating IP evidence is completely carried
-// forward by current (or explicitly confirmed released), preventing unbounded
-// receipt accumulation across repeated retries while never dropping retained
-// floating IP warnings or Held records.
-func (r *Registry) settleSupersededRetainedDestroy(ctx context.Context, dir string, current intent.Intent, releasedIDs []string, out history.Outcome) {
-	if current.Target == "" || !current.FloatingIPRetained {
+// settleRetainedDestroy retires earlier Ended destroy intents for the same VM
+// target once a terminal delete outcome confirms their retained floating IP
+// evidence is completely carried forward by current or explicitly confirmed
+// released. It never drops retained floating IP warnings, never touches Held
+// records, and never writes an unknown journal line onto an earlier receipt.
+func (r *Registry) settleRetainedDestroy(ctx context.Context, dir string, current intent.Intent, releasedIDs []string, out history.Outcome) {
+	if current.Target == "" || (out.Result != history.Deleted && out.Result != history.AlreadyDeleted) {
 		return
 	}
 	sameProject := r.sameRecordProject(current.ProjectID)
@@ -383,9 +377,11 @@ func (r *Registry) settleSupersededRetainedDestroy(ctx context.Context, dir stri
 		if id == "" {
 			return false
 		}
-		for _, cur := range current.RetainedFloatingIPIDs {
-			if strings.EqualFold(strings.TrimSpace(cur), id) {
-				return true
+		if current.FloatingIPRetained {
+			for _, cur := range current.RetainedFloatingIPIDs {
+				if strings.EqualFold(strings.TrimSpace(cur), id) {
+					return true
+				}
 			}
 		}
 		for _, rel := range releasedIDs {
@@ -399,6 +395,9 @@ func (r *Registry) settleSupersededRetainedDestroy(ctx context.Context, dir stri
 		if in.ID == current.ID || in.Tool != current.Tool || in.Target != current.Target {
 			continue
 		}
+		if !current.FloatingIPRetained && !in.FloatingIPRetained {
+			continue
+		}
 		if in.Held || in.InFlight() || in.StartedAt.After(current.StartedAt) {
 			continue
 		}
@@ -408,7 +407,10 @@ func (r *Registry) settleSupersededRetainedDestroy(ctx context.Context, dir stri
 		if in.Key.Other(current.Key) || in.DifferentMaker(current.Key, current.KeyFingerprint) || !in.SameMaker(current.Key, current.KeyFingerprint) {
 			continue
 		}
-		if in.RetainedFloatingIPUnknown && !current.RetainedFloatingIPUnknown {
+		if in.RetainedFloatingIPUnknown && (!current.FloatingIPRetained || !current.RetainedFloatingIPUnknown) {
+			continue
+		}
+		if !current.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0 {
 			continue
 		}
 		allCovered := true
@@ -1950,7 +1952,11 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			}.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
 			remainingRet := priorRet.Merge(answerRetainedFloatingIP(answer))
 			if remainingRet.Retained {
-				_ = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
+				if !isErr && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
+					_ = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
+				} else {
+					_ = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
+				}
 				forgetPending(ctx)
 				continue
 			}
@@ -2220,26 +2226,6 @@ func answerRetainedFloatingIP(answer string) engine.PriorRetainedFIP {
 		IDs:      result.IDs,
 		Unknown:  result.Unknown || len(result.IDs) == 0,
 	}
-}
-
-func answerRetainedFIPOnlyCleanup(answer string) bool {
-	if !strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) {
-		return false
-	}
-	var result struct {
-		Only bool `json:"_retained_fip_only_cleanup"`
-	}
-	return json.Unmarshal([]byte(answer), &result) == nil && result.Only
-}
-
-func answerCleanupPending(answer string) bool {
-	if !strings.Contains(answer, `"cleanup_pending"`) {
-		return false
-	}
-	var result struct {
-		Pending bool `json:"cleanup_pending"`
-	}
-	return json.Unmarshal([]byte(answer), &result) == nil && result.Pending
 }
 
 func answerReleasedFloatingIPIDs(answer string) []string {

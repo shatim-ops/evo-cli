@@ -900,3 +900,62 @@ func TestEngineDestroy_TwoAttemptRealCutAfterAReleasedPreservesB(t *testing.T) {
 		t.Fatalf("attempt 2 must send 0 extra FIP DELETEs (never B), got %v", cloud.deletedFIPs)
 	}
 }
+
+func TestRetainedFloatingIPCheck_DeduplicatedAndPreviewPreserveBoundsCandidatesAndConflicts(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		vmID  = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa901"
+		fipA  = "cccccccc-cccc-4ccc-8ccc-ccccccccc901"
+		fipB  = "cccccccc-cccc-4ccc-8ccc-ccccccccc902"
+		fipC  = "cccccccc-cccc-4ccc-8ccc-ccccccccc903"
+		ipA   = "203.0.113.51"
+		ipB   = "203.0.113.52"
+	)
+
+	// Distinct bound B and unconfirmed candidate A must both survive deduplication and preview rendering.
+	check := RetainedFloatingIPCheck{
+		Retained: true,
+		Bounds: []*provision.FloatingIP{
+			{ID: fipB, IPAddress: ipB},
+			{IPAddress: ipB}, // IP-only duplicate should collapse into fipB.
+		},
+		Candidates: []*provision.FloatingIP{
+			{ID: fipA, IPAddress: ipA},
+			{IPAddress: ipB},           // IP-only duplicate of bound B should drop.
+			{ID: fipC, IPAddress: ipB}, // Different non-empty UUID on same IP must stay as conflict.
+		},
+		Unknown: true,
+	}
+	bounds, cands := check.Deduplicated()
+	if len(bounds) != 1 || bounds[0].ID != fipB || bounds[0].IPAddress != ipB {
+		t.Fatalf("Deduplicated bounds = %+v, want single [%s %s]", bounds, fipB, ipB)
+	}
+	if len(cands) != 2 || cands[0].ID != fipA || cands[1].ID != fipC {
+		t.Fatalf("Deduplicated candidates = %+v, want [%s, %s]", cands, fipA, fipC)
+	}
+
+	// Same IP with two different non-empty UUIDs inside bounds must also keep both entries.
+	conflictBounds := DedupFloatingIPs([]*provision.FloatingIP{
+		{ID: fipB, IPAddress: ipB},
+		{ID: fipC, IPAddress: ipB},
+	})
+	if len(conflictBounds) != 2 || conflictBounds[0].ID != fipB || conflictBounds[1].ID != fipC {
+		t.Fatalf("DedupFloatingIPs dropped conflicting UUID on same IP: %+v", conflictBounds)
+	}
+
+	rec := &state.DeploymentRecord{
+		ID:        "dep-preview-both",
+		ProjectID: projA,
+		VMID:      vmID,
+		VMName:    "both-vm",
+		VMIP:      ipA,
+		Status:    "running",
+	}
+	pv := destroyPreviewWithRetained(rec, &state.File{}, nil, nil, nil, nil, projA, originRecord, time.Now(), nil, check, PriorRetainedFIP{})
+	joined := strings.Join(pv.Lines, "\n")
+	for _, want := range []string{ipB, fipB, ipA, fipA, fipC} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("preview lines missing %s:\n%s", want, joined)
+		}
+	}
+}

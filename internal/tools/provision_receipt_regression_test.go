@@ -32,6 +32,16 @@ import (
 
 const testProvisionReceiptPubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAqpH6CquGwydHHTrIDK/mcZXCUnNqEnugLa3ugpoznp"
 
+func answerCleanupPending(answer string) bool {
+	if !strings.Contains(answer, `"cleanup_pending"`) {
+		return false
+	}
+	var result struct {
+		Pending bool `json:"cleanup_pending"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.Pending
+}
+
 type provisionReceiptCloud struct {
 	*cancelCloud
 	mu                   sync.Mutex
@@ -1145,10 +1155,16 @@ func TestDestroyTwoStepDeletingToOK_RetainedFIPSurvivesDetachment(t *testing.T) 
 					}
 				}
 				// Verify destroy intent persisted FloatingIPRetained=true.
+				var origHeldID string
+				var origHeldStart time.Time
 				hasRetainedMarker := false
 				for _, in := range intent.Pending(dir) {
 					if in.Tool == "destroy" && in.FloatingIPRetained {
 						hasRetainedMarker = true
+						if in.Held {
+							origHeldID = in.ID
+							origHeldStart = in.StartedAt
+						}
 					}
 				}
 				if !hasRetainedMarker {
@@ -1169,7 +1185,8 @@ func TestDestroyTwoStepDeletingToOK_RetainedFIPSurvivesDetachment(t *testing.T) 
 				cloud.mu.Unlock()
 
 				// Attempt 2: VM is in status=deleting -> 0 extra DeleteVMInProject,
-				// finishes ok, closes destroy intent, keeps open create receipt.
+				// finishes ok, records final deleted outcome in history, keeps open
+				// create receipt and retained-FIP destroy receipt.
 				text2, err2 := r.handlers["destroy"](context.Background(), map[string]any{
 					"vm_id":      vmID,
 					"release_ip": false,
@@ -1194,13 +1211,48 @@ func TestDestroyTwoStepDeletingToOK_RetainedFIPSurvivesDetachment(t *testing.T) 
 				}
 
 				left := intent.Pending(dir)
-				if len(left) != 1 || left[0].ID != opened.ID {
-					t.Fatalf("expected only open %s receipt %s to remain, got %+v", tool, opened.ID, left)
+				var createCount, destroyCount int
+				var retainedDestroy intent.Intent
+				for _, in := range left {
+					switch {
+					case in.ID == opened.ID && in.Tool == tool:
+						createCount++
+					case in.Tool == "destroy" && in.FloatingIPRetained && slices.Equal(in.RetainedFloatingIPIDs, []string{fipID}) && !in.RetainedFloatingIPUnknown:
+						destroyCount++
+						retainedDestroy = in
+					default:
+						t.Fatalf("unexpected pending receipt %+v in %+v", in, left)
+					}
+				}
+				if len(left) != 2 || createCount != 1 || destroyCount != 1 {
+					t.Fatalf("expected exactly 2 receipts (%s %s + retained-FIP destroy %s), got %+v", tool, opened.ID, fipID, left)
+				}
+				if mode == "deleting_to_ok" {
+					if retainedDestroy.ID != origHeldID || !retainedDestroy.Held || !retainedDestroy.StartedAt.Equal(origHeldStart) || !retainedDestroy.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+						t.Fatalf("Held destroy receipt metadata altered: got %+v (want id=%s started=%v)", retainedDestroy, origHeldID, origHeldStart)
+					}
 				}
 				if notes := r.PendingNotes(root); len(notes) == 0 {
 					t.Errorf("expected pending warning to remain")
 				}
+				// Doctor must keep the retained-FIP destroy receipt open and name fipID while it exists.
+				cloud.mu.Lock()
+				cloud.vmsByProject[projA] = nil
+				cloud.mu.Unlock()
+				if detail, settled, _ := r.checkPending(context.Background(), retainedDestroy, eng, ""); settled || !strings.Contains(detail, fipID) {
+					t.Fatalf("doctor must keep retained-FIP receipt open and name %s: settled=%v detail=%q", fipID, settled, detail)
+				}
 				lines, _ := historyOf(t, root)
+				if !slices.ContainsFunc(lines, func(l history.Line) bool {
+					return l.Tool == "destroy" && l.Outcome == history.Deleted && l.ResourceID == vmID
+				}) {
+					t.Errorf("expected final destroy->deleted history line for %s, got %+v", vmID, lines)
+				}
+				for _, live := range history.Live(lines) {
+					if live.ResourceID == vmID || live.Tool == "destroy" {
+						t.Errorf("deleted VM %s or its destroy must not remain in history.Live: %+v", vmID, history.Live(lines))
+					}
+				}
 				if slices.ContainsFunc(lines, func(l history.Line) bool {
 					return l.Tool == tool && l.Outcome == history.Deleted
 				}) {
@@ -2176,19 +2228,36 @@ func TestDestroy_PrivateStateVMIPWithLiveUserFIPAndPurePrivateControl(t *testing
 					t.Fatalf("expected open create receipt closed for purely private VM, got %+v", left)
 				}
 			} else {
-				hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
-				if !hasCreate {
-					t.Fatalf("expected open create receipt %s kept open, got %+v", opened.ID, left)
-				}
-				if answerCleanupPending(text) {
-					hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
-					if !hasDestroy || len(left) != 2 {
-						t.Fatalf("expected open create receipt %s and retained-FIP destroy receipt kept open, got %+v", opened.ID, left)
+				var createCount, destroyCount int
+				var retainedDestroy intent.Intent
+				for _, in := range left {
+					switch {
+					case in.ID == opened.ID && in.Tool == "provision":
+						createCount++
+					case in.Tool == "destroy" && in.FloatingIPRetained && slices.Equal(in.RetainedFloatingIPIDs, []string{fipID}) && !in.RetainedFloatingIPUnknown:
+						destroyCount++
+						retainedDestroy = in
+					default:
+						t.Fatalf("unexpected pending receipt %+v in %+v", in, left)
 					}
-				} else if len(left) != 1 {
-					t.Fatalf("expected only open create receipt %s kept open for deliberate keep, got %+v", opened.ID, left)
+				}
+				if len(left) != 2 || createCount != 1 || destroyCount != 1 {
+					t.Fatalf("expected exactly 2 receipts (provision %s + retained-FIP destroy %s), got %+v", opened.ID, fipID, left)
+				}
+				if detail, settled, _ := r.checkPending(context.Background(), retainedDestroy, eng, ""); settled || !strings.Contains(detail, fipID) {
+					t.Fatalf("doctor must keep retained-FIP destroy receipt open and name %s: settled=%v detail=%q", fipID, settled, detail)
 				}
 				lines, _ := historyOf(t, root)
+				if !slices.ContainsFunc(lines, func(l history.Line) bool {
+					return l.Tool == "destroy" && l.Outcome == history.Deleted && l.ResourceID == vmID
+				}) {
+					t.Errorf("expected destroy->deleted history line for %s, got %+v", vmID, lines)
+				}
+				for _, live := range history.Live(lines) {
+					if live.ResourceID == vmID || live.Tool == "destroy" {
+						t.Errorf("deleted VM %s must not stay in history.Live: %+v", vmID, history.Live(lines))
+					}
+				}
 				if slices.ContainsFunc(lines, func(l history.Line) bool {
 					return l.Tool == "provision" && l.Outcome == history.Deleted
 				}) {
@@ -2355,13 +2424,43 @@ func TestDestroyHeldContinuation_PersistsRetainedFIPBeforeDeleteAndFailsClosed(t
 		}
 		left := intent.Pending(dir)
 		hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
-		hasHeldDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool {
-			return in.ID == held.ID && in.Tool == "destroy" && in.Held && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, fipID)
-		})
-		if !hasCreate || !hasHeldDestroy || len(left) != 2 {
-			t.Fatalf("expected open provision receipt %s and Held destroy receipt %s with retained FIP %s to remain, got %+v", opened.ID, held.ID, fipID, left)
+		var retainedHeld *intent.Intent
+		for _, in := range left {
+			if in.ID == held.ID && in.Tool == "destroy" && in.Held && in.FloatingIPRetained &&
+				slices.Equal(in.RetainedFloatingIPIDs, []string{fipID}) && !in.RetainedFloatingIPUnknown &&
+				in.StartedAt.Equal(heldStart) && in.ProjectID == projA {
+				cp := in
+				retainedHeld = &cp
+			}
+		}
+		if !hasCreate || retainedHeld == nil || len(left) != 2 {
+			t.Fatalf("expected open provision receipt %s and Held destroy receipt %s with retained FIP %s (started=%v, project=%s) to remain, got %+v",
+				opened.ID, held.ID, fipID, heldStart, projA, left)
+		}
+		eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !retainedHeld.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+			t.Fatalf("Held destroy receipt owner altered: %+v", retainedHeld)
+		}
+		cloud.mu.Lock()
+		cloud.vmsByProject[projA] = nil
+		cloud.mu.Unlock()
+		if detail, settled, _ := r.checkPending(context.Background(), *retainedHeld, eng, ""); settled || !strings.Contains(detail, fipID) {
+			t.Fatalf("doctor must keep Held retained-FIP receipt open and name %s: settled=%v detail=%q", fipID, settled, detail)
 		}
 		lines, _ := historyOf(t, root)
+		if !slices.ContainsFunc(lines, func(l history.Line) bool {
+			return l.IntentID == held.ID && l.Tool == "destroy" && l.Outcome == history.Deleted && l.ResourceID == vmID
+		}) {
+			t.Errorf("expected final destroy->deleted history line for Held intent %s (vm %s), got %+v", held.ID, vmID, lines)
+		}
+		for _, live := range history.Live(lines) {
+			if live.IntentID == held.ID || live.ResourceID == vmID {
+				t.Errorf("completed Held destroy %s (vm %s) must not remain in history.Live: %+v", held.ID, vmID, history.Live(lines))
+			}
+		}
 		if slices.ContainsFunc(lines, func(l history.Line) bool {
 			return l.Tool == "provision" && l.Outcome == history.Deleted
 		}) {

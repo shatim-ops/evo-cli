@@ -395,6 +395,15 @@ func SetFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
 	return nil
 }
 
+// KeepFloatingIPRetained records out in the journal while preserving the open
+// receipt with its updated retained floating IP set, original StartedAt,
+// project, and owner (for example when a Held VM delete finishes deleting the
+// VM while one or more floating IPs remain retained).
+func KeepFloatingIPRetained(in Intent, ids []string, unknown bool, out history.Outcome) error {
+	journal(in, out)
+	return SetFloatingIPRetainedInfo(in, ids, unknown)
+}
+
 // End marks the record in as a call that returned with its outcome not
 // known: the record stays, and a later call of the same may settle it.
 // Its line is unknown, with what out says of the answer (its code).
@@ -957,7 +966,7 @@ func SettleWithIDs(dir string, done Intent, out history.Outcome, sameProject fun
 			kept = append(kept, in)
 			continue
 		}
-		if in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || (in.Print != "" && in.Key == nil) {
+		if in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || in.FloatingIPRetained || (in.Print != "" && in.Key == nil) {
 			continue
 		}
 		journal(in, out)

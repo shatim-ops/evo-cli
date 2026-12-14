@@ -436,9 +436,9 @@ func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pen
 		res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})
 		lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(rec.VMIP, rec.FloatingIPID)))
 	}
-	switch {
-	case len(retained.AllBounds()) > 0:
-		for _, b := range retained.AllBounds() {
+	bounds, cands := retained.Deduplicated()
+	if len(bounds) > 0 {
+		for _, b := range bounds {
 			res = append(res, destroyResource{
 				Type: "floating_ip", ID: b.ID, Address: b.IPAddress, Action: "keep",
 				Note: i18n.T("not released automatically; may remain billed", "не освобождается автоматически; может оставаться платным"),
@@ -447,9 +447,10 @@ func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pen
 		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
 			"floating IP %s will be kept (not released automatically; may remain billed)",
 			"floating IP %s будет сохранён (не освобождается автоматически; может оставаться платным)",
-			fipLabels(retained.AllBounds())))
-	case len(retained.AllCandidates()) > 0:
-		for _, c := range retained.AllCandidates() {
+			fipLabels(bounds)))
+	}
+	if len(cands) > 0 {
+		for _, c := range cands {
 			res = append(res, destroyResource{
 				Type: "floating_ip", ID: c.ID, Address: c.IPAddress, Action: "keep",
 				Note: i18n.T("VM binding unconfirmed; not released automatically", "привязка к ВМ не подтверждена; не освобождается автоматически"),
@@ -458,14 +459,16 @@ func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pen
 		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
 			"floating IP %s may remain (VM binding unconfirmed; not released automatically)",
 			"floating IP %s может остаться (привязка к ВМ не подтверждена; не освобождается автоматически)",
-			fipLabels(retained.AllCandidates())))
-	case retained.Err != nil:
+			fipLabels(cands)))
+	}
+	if retained.Err != nil {
 		res = append(res, destroyResource{Type: "floating_ip", Action: "unchecked", Note: clerrors.Reason(retained.Err)})
 		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
 			"could not verify floating IP (%s); it will not be released automatically and may remain billed",
 			"не удалось проверить floating IP (%s); адрес не будет освобождён автоматически и может оставаться платным",
 			PreviewText(retained.Err.Error())))
-	case priorRetained.Retained:
+	}
+	if len(bounds) == 0 && len(cands) == 0 && retained.Err == nil && priorRetained.Retained {
 		if len(priorRetained.IDs) > 0 {
 			for _, id := range priorRetained.IDs {
 				res = append(res, destroyResource{

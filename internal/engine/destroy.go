@@ -493,30 +493,34 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
 	}
 
-	var retainedNotice string
-	switch {
-	case len(retainedCheck.Bounds) > 0 || retainedCheck.Bound != nil:
-		retainedNotice = i18n.Tf("floating IP %s was kept (not released automatically; may remain billed)",
+	bounds, cands := retainedCheck.Deduplicated()
+	var noticeParts []string
+	if len(bounds) > 0 {
+		noticeParts = append(noticeParts, i18n.Tf("floating IP %s was kept (not released automatically; may remain billed)",
 			"floating IP %s сохранён (не освобождается автоматически; может оставаться платным)",
-			fipLabels(retainedCheck.AllBounds()))
-	case len(retainedCheck.Candidates) > 0 || retainedCheck.Candidate != nil:
-		retainedNotice = i18n.Tf("floating IP %s may remain (VM binding unconfirmed; not released automatically)",
+			fipLabels(bounds)))
+	}
+	if len(cands) > 0 {
+		noticeParts = append(noticeParts, i18n.Tf("floating IP %s may remain (VM binding unconfirmed; not released automatically)",
 			"floating IP %s может остаться (привязка к ВМ не подтверждена; не освобождается автоматически)",
-			fipLabels(retainedCheck.AllCandidates()))
-	case retainedCheck.Err != nil:
-		retainedNotice = i18n.Tf("could not check floating IPs (%s); an address may remain billed",
+			fipLabels(cands)))
+	}
+	if retainedCheck.Err != nil {
+		noticeParts = append(noticeParts, i18n.Tf("could not check floating IPs (%s); an address may remain billed",
 			"не удалось проверить floating IP (%s); адрес может оставаться платным",
-			PreviewText(retainedCheck.Err.Error()))
-	case priorLeft.Retained && !ipPending:
+			PreviewText(retainedCheck.Err.Error())))
+	}
+	if len(noticeParts) == 0 && priorLeft.Retained && !ipPending {
 		if len(priorLeft.IDs) > 0 {
-			retainedNotice = i18n.Tf("floating IP %s observed on an earlier delete attempt may remain billed",
+			noticeParts = append(noticeParts, i18n.Tf("floating IP %s observed on an earlier delete attempt may remain billed",
 				"floating IP %s, обнаруженный на предыдущей попытке удаления, может оставаться платным",
-				fipIDLabels(priorLeft.IDs))
+				fipIDLabels(priorLeft.IDs)))
 		} else {
-			retainedNotice = i18n.T("a floating IP observed on an earlier delete attempt may remain billed",
-				"floating IP, обнаруженный на предыдущей попытке удаления, может оставаться платным")
+			noticeParts = append(noticeParts, i18n.T("a floating IP observed on an earlier delete attempt may remain billed",
+				"floating IP, обнаруженный на предыдущей попытке удаления, может оставаться платным"))
 		}
 	}
+	retainedNotice := strings.Join(noticeParts, "; ")
 
 	if e.Printer.IsJSON() {
 		out := map[string]any{"status": status, "cleanup_pending": cleanupPending, "vm_id": vmID, "vm_ip": vmIP}
@@ -1057,6 +1061,105 @@ func (c RetainedFloatingIPCheck) AllCandidates() []*provision.FloatingIP {
 	return nil
 }
 
+// DedupFloatingIPs deduplicates floating IP entries by ID and canonical
+// external IP while preserving conflicts when two entries share the same
+// external IP with different non-empty UUIDs.
+func DedupFloatingIPs(fips []*provision.FloatingIP) []*provision.FloatingIP {
+	var out []*provision.FloatingIP
+	seenIDs := map[string]int{}
+	seenIPIdx := map[string][]int{}
+	for _, f := range fips {
+		if f == nil {
+			continue
+		}
+		id := strings.TrimSpace(f.ID)
+		ip := strings.TrimSpace(f.IPAddress)
+		if id == "" && ip == "" {
+			continue
+		}
+		idKey := strings.ToLower(id)
+		if idKey != "" {
+			if idx, ok := seenIDs[idKey]; ok {
+				if out[idx].IPAddress == "" && ip != "" {
+					out[idx].IPAddress = ip
+				}
+				continue
+			}
+		}
+		kind, canon, _ := provision.ClassifyIP(ip)
+		if kind == provision.IPExternal {
+			if idxs := seenIPIdx[canon]; len(idxs) > 0 {
+				if id == "" {
+					continue
+				}
+				merged := false
+				for _, idx := range idxs {
+					if out[idx].ID == "" {
+						out[idx].ID = id
+						seenIDs[idKey] = idx
+						merged = true
+						break
+					}
+				}
+				if merged {
+					continue
+				}
+				// Different non-empty UUIDs on the same external IP: keep both
+				// entries so the conflict stays visible.
+			}
+		}
+		cp := *f
+		cp.ID = id
+		cp.IPAddress = ip
+		idx := len(out)
+		out = append(out, &cp)
+		if idKey != "" {
+			seenIDs[idKey] = idx
+		}
+		if kind == provision.IPExternal {
+			seenIPIdx[canon] = append(seenIPIdx[canon], idx)
+		}
+	}
+	return out
+}
+
+// Deduplicated returns the deduplicated confirmed bounds and unconfirmed
+// candidates while preserving each entry's status and any UUID conflict on the
+// same external IP.
+func (c RetainedFloatingIPCheck) Deduplicated() (bounds, candidates []*provision.FloatingIP) {
+	bounds = DedupFloatingIPs(c.AllBounds())
+	rawCands := DedupFloatingIPs(c.AllCandidates())
+	if len(rawCands) == 0 {
+		return bounds, nil
+	}
+	boundIDs := map[string]bool{}
+	boundIPs := map[string]bool{}
+	for _, b := range bounds {
+		if idKey := strings.ToLower(strings.TrimSpace(b.ID)); idKey != "" {
+			boundIDs[idKey] = true
+		}
+		if kind, canon, _ := provision.ClassifyIP(b.IPAddress); kind == provision.IPExternal {
+			boundIPs[canon] = true
+		}
+	}
+	for _, cand := range rawCands {
+		idKey := strings.ToLower(strings.TrimSpace(cand.ID))
+		if idKey != "" && boundIDs[idKey] {
+			continue
+		}
+		// Drop an IP-only candidate when the same external IP is already
+		// confirmed in bounds; keep candidates with a different non-empty UUID
+		// on the same IP so the conflict remains visible.
+		if idKey == "" {
+			if kind, canon, _ := provision.ClassifyIP(cand.IPAddress); kind == provision.IPExternal && boundIPs[canon] {
+				continue
+			}
+		}
+		candidates = append(candidates, cand)
+	}
+	return bounds, candidates
+}
+
 // ToPrior converts the check into a durable PriorRetainedFIP summary.
 func (c RetainedFloatingIPCheck) ToPrior() PriorRetainedFIP {
 	if !c.Retained {
@@ -1361,8 +1464,10 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		if in.ID != "" && seenBoundIDs[strings.ToLower(in.ID)] {
 			continue
 		}
-		if kind, canon, _ := provision.ClassifyIP(in.IPAddress); kind == provision.IPExternal && seenBoundIPs[canon] {
-			continue
+		if in.ID == "" {
+			if kind, canon, _ := provision.ClassifyIP(in.IPAddress); kind == provision.IPExternal && seenBoundIPs[canon] {
+				continue
+			}
 		}
 		addBound(&provision.FloatingIP{
 			ID:        in.ID,
@@ -1562,11 +1667,9 @@ func nonEmptySlice(s string) []string {
 }
 
 func fipLabels(fips []*provision.FloatingIP) string {
-	parts := make([]string, 0, len(fips))
-	for _, f := range fips {
-		if f == nil {
-			continue
-		}
+	dedup := DedupFloatingIPs(fips)
+	parts := make([]string, 0, len(dedup))
+	for _, f := range dedup {
 		if lbl := fipLabel(f.IPAddress, f.ID); lbl != "" {
 			parts = append(parts, lbl)
 		}
