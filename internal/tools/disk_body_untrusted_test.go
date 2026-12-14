@@ -36,7 +36,7 @@ func TestDisk_BodyOfTheCloudMarked(t *testing.T) {
 	} {
 		api := &oddAPI{status: http.StatusOK, body: c.body}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		cloud.Backoff = 1
 		r := raRegistry(t, api, cloud, nil)
 		r.SetCallBudget(containerBudget)

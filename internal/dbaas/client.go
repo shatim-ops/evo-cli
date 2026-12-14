@@ -110,16 +110,18 @@ func ReadAPIResponse(req *http.Request, resp *http.Response) ([]byte, int, error
 	return data, status, nil
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return clierrors.Cloud("dbaas", status, msg)
+	return clierrors.CloudWithExtra("dbaas", status, msg, c.token)
 }
 
 func (c *Client) listData(ctx context.Context, path string, query url.Values, token string) ([]byte, error) {
@@ -134,7 +136,7 @@ func (c *Client) listData(ctx context.Context, path string, query url.Values, to
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
+	if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
 		return nil, err
 	}
 	return data, nil
@@ -159,7 +161,7 @@ func (c *Client) getObject(ctx context.Context, path string, query url.Values) (
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -174,7 +176,7 @@ func (c *Client) doOperation(ctx context.Context, method, path string, query url
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -264,7 +266,7 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {

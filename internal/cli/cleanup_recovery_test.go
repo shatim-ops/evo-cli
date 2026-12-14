@@ -616,7 +616,7 @@ func TestCleanup_SelectDeploymentFromLocalError(t *testing.T) {
 	w := withParityWorld(t)
 	path := state.DefaultPath(w.dir)
 	t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000001")
-	t.Setenv("CLOUDRU_SECRET", "fixture")
+	t.Setenv("CLOUDRU_SECRET", "fixture-cleanup-secret")
 	var sf state.File
 	for _, id := range []string{"one", "two", "foreign-project", "foreign-key", "duplicate", "duplicate"} {
 		project := pvProject

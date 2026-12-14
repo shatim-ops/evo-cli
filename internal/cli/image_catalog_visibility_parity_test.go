@@ -139,7 +139,7 @@ func newVisibilityParityCloud() *visibilityParityCloud {
 		hiddenIDs: map[string]bool{parityVisAstraID: true},
 	}
 	c.adapter = provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(c)}, "https://fixture.invalid")
-	c.adapter.SetToken("fixture")
+	c.adapter.SetToken("fixture-visibility-token")
 	c.adapter.Backoff = time.Millisecond
 	return c
 }

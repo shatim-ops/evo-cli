@@ -43,7 +43,7 @@ func TestOperationID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusAccepted} {
 		api := &oddAPI{status: status, body: body}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		cloud.Backoff = 1
 		r := raRegistry(t, api, cloud, nil)
 		r.SetCallBudget(containerBudget)

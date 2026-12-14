@@ -218,7 +218,7 @@ func raRegistry(tb testing.TB, api http.RoundTripper, cloud provision.CloudAPI, 
 	tb.Cleanup(func() { httpretry.DefaultBase = old })
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
-		c := config.Config{ProjectID: raProject, KeyID: "k", Secret: "s"}
+		c := config.Config{ProjectID: raProject, KeyID: "k", Secret: "fixture-ra-secret"}
 		if cfg != nil {
 			cfg(&c)
 		}
@@ -857,7 +857,7 @@ func TestK8s_NotesInCLIWords(t *testing.T) {
 }
 
 // raS3 gives the configuration S3 keys: a manifest's bucket is looked up.
-func raS3(c *config.Config) { c.S3 = config.S3Config{AccessKey: "a", SecretKey: "s"} }
+func raS3(c *config.Config) { c.S3 = config.S3Config{AccessKey: "a", SecretKey: "fixture-s3-secret"} }
 
 // D19 for stacks: an s3 object of the manifest with a bucket name S3 cannot
 // take ("../x") passed stack_plan; stack_apply then created the VM and the

@@ -20,6 +20,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -51,6 +52,9 @@ const statusClientClosed = 499
 func uncodedReason(err error, fields map[string]any) string {
 	answer := strings.ToLower(toJSON(fields) + " " + err.Error())
 	notFound := strings.Contains(answer, "not found") || strings.Contains(answer, "не найден")
+	if httpretry.RouteNotFound(err) {
+		return clierrors.CodeAPIError
+	}
 	if st := apiStatus(err); st != 0 {
 		// The status decides; the words of the answer name a missing
 		// resource only on the statuses the platform answers it with
@@ -128,6 +132,8 @@ func uncodedHint(err error, reason string) string {
 				return clierrors.S3AccessHint()
 			}
 			return clierrors.NoRoleHint()
+		case http.StatusRequestTimeout:
+			return clierrors.RequestTimeoutHint()
 		}
 	}
 	return ""
