@@ -704,15 +704,6 @@ func ShellQuoteCLI(s string) (string, bool) {
 	return "'" + s + "'", true
 }
 
-func vmGetTimeoutHint(id string) string {
-	if q, ok := ShellQuoteCLI(id); ok {
-		return i18n.Tf("Check the VM with evo vm get %s or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-			"Проверьте ВМ: evo vm get %s или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", q)
-	}
-	return i18n.Tf("VM ID %s contains characters unsafe for a shell command, so no copyable command is shown: find the VM in evo vm list or the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-		"ID ВМ %s содержит небезопасные для команды символы, поэтому готовая команда не подставлена: найдите ВМ через evo vm list или в консоли Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(id))
-}
-
 func contains(list []string, s string) bool {
 	for _, x := range list {
 		if x == s {
