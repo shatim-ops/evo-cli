@@ -127,8 +127,20 @@ func listAll[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.V
 
 var errMissingListPage = errors.New("a promised list page was not found")
 
+type incompleteListError struct{ err error }
+
+func (e incompleteListError) Error() string { return e.err.Error() }
+func (e incompleteListError) Unwrap() error { return e.err }
+
+// IsIncompleteList reports whether err came from an incomplete, truncated, or
+// malformed list response rather than an initial transport or service refusal.
+func IsIncompleteList(err error) bool {
+	var inc incompleteListError
+	return errors.As(err, &inc) || pager.IsIncomplete(err)
+}
+
 func invalidListPage(path string) error {
-	return clierrors.New(clierrors.CodeAPIError, i18n.Tf("incomplete or invalid list response for %s", "неполный или некорректный список %s", path), hintUnexpectedFormatVerbose())
+	return incompleteListError{err: clierrors.New(clierrors.CodeAPIError, i18n.Tf("incomplete or invalid list response for %s", "неполный или некорректный список %s", path), hintUnexpectedFormatVerbose())}
 }
 
 // A caller that requires completeness needs whole HTTP 200 pages with
@@ -172,6 +184,9 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			if offset > 0 && (clierrors.Reason(err) == clierrors.CodeNotFound || clierrors.Reason(err) == clierrors.CodeVMNotFound) {
 				return nil, errMissingListPage
 			}
+			if offset > 0 {
+				return nil, incompleteListError{err: err}
+			}
 			return nil, err
 		}
 		body, err := readListPage(resp, path)
@@ -184,30 +199,28 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				return nil, invalidListPage(path)
 			}
 		}
-		var page struct {
-			Items []*T `json:"items"`
-			Total int  `json:"total"`
+		page, itemsRaw, envStatus, _ := decodeListEnvelope[T](body)
+		if envStatus == listEnvelopeAmbiguous {
+			return nil, invalidListPage(path)
 		}
-		if err := json.Unmarshal(body, &page); err == nil && page.Items != nil {
+		if envStatus == listEnvelopeOK && page.Items != nil {
 			// The ids of the page, to drop items already read: a server
 			// that ignores offset answers the first page again and again
 			// (QA-9: 300 items, 100 distinct).
-			var ids struct {
-				Items []struct {
-					ID string `json:"id"`
-				} `json:"items"`
-				Total  *int `json:"total"`
-				Offset *int `json:"offset"`
+			var ids []struct {
+				ID string `json:"id"`
 			}
-			idsErr := json.Unmarshal(body, &ids)
-			if idsErr != nil || complete && ids.Total == nil || ids.Offset != nil && *ids.Offset != offset {
+			idsErr := json.Unmarshal(itemsRaw, &ids)
+			totalVal, hasTotal, totalOK := parseOptionalNonNegInt(page.Total)
+			offsetVal, hasOffset, offsetOK := parseOptionalNonNegInt(page.Offset)
+			if idsErr != nil || !totalOK || !offsetOK || complete && !hasTotal || hasOffset && offsetVal != offset {
 				return nil, invalidListPage(path)
 			}
-			if ids.Total != nil {
-				if page.Total < offset+len(page.Items) || expectedTotal >= 0 && expectedTotal != page.Total {
+			if hasTotal {
+				if totalVal < offset+len(page.Items) || expectedTotal >= 0 && expectedTotal != totalVal {
 					return nil, invalidListPage(path)
 				}
-				expectedTotal = page.Total
+				expectedTotal = totalVal
 			} else if expectedTotal >= 0 {
 				return nil, invalidListPage(path)
 			}
@@ -217,8 +230,8 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 					return nil, invalidListPage(path)
 				}
 				id := ""
-				if i < len(ids.Items) {
-					id = ids.Items[i].ID
+				if i < len(ids) {
+					id = ids[i].ID
 				}
 				if id != "" {
 					key := strings.ToLower(strings.TrimSpace(id))
@@ -240,11 +253,14 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				}
 				return out, nil
 			}
-			done, err := offsetPageEnd(len(page.Items), fresh, len(out), offset, page.Total, listPageSize)
+			done, err := offsetPageEnd(len(page.Items), fresh, len(out), offset, totalVal, listPageSize)
 			if err != nil {
 				return nil, pager.Named(path, err)
 			}
 			if done {
+				if expectedTotal >= 0 && len(out) != expectedTotal {
+					return nil, invalidListPage(path)
+				}
 				return out, nil
 			}
 			continue
@@ -277,11 +293,126 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			}
 			return arr, nil
 		}
-		return nil, clierrors.New(clierrors.CodeAPIError, i18n.Tf("failed to decode list response for %s", "не удалось разобрать список %s", path), hintUnexpectedFormatVerbose())
+		return nil, incompleteListError{err: clierrors.New(clierrors.CodeAPIError, i18n.Tf("failed to decode list response for %s", "не удалось разобрать список %s", path), hintUnexpectedFormatVerbose())}
 	}
 	// Past listMaxPages the list is cut short: an error, as pager.All
 	// gives, not a partial list without a word (QA-9).
 	return nil, pager.Named(path, pager.TooManyPages(listMaxPages))
+}
+
+type listEnvelope[T any] struct {
+	Items  []*T            `json:"items"`
+	Total  json.RawMessage `json:"total"`
+	Offset json.RawMessage `json:"offset"`
+}
+
+type listEnvelopeStatus int
+
+const (
+	listEnvelopeOK listEnvelopeStatus = iota
+	listEnvelopeNotObject
+	listEnvelopeAmbiguous
+	listEnvelopeInvalid
+)
+
+type completeListKey struct{}
+
+// WithCompleteList marks ctx so compute list reads (images, disks, backups)
+// require explicit total pagination metadata on every page (listComplete),
+// failing closed with API_ERROR when a pre-write inventory response omits total.
+func WithCompleteList(ctx context.Context) context.Context {
+	return context.WithValue(ctx, completeListKey{}, true)
+}
+
+func completeListRequested(ctx context.Context) bool {
+	strict, _ := ctx.Value(completeListKey{}).(bool)
+	return strict
+}
+
+// decodeListEnvelope parses a top-level JSON list envelope object and rejects
+// duplicate or case-conflicting items/total/offset keys (such as "total" and
+// "Total" in the same object), which encoding/json would otherwise resolve
+// silently to the last value.
+func decodeListEnvelope[T any](body []byte) (listEnvelope[T], json.RawMessage, listEnvelopeStatus, error) {
+	var env listEnvelope[T]
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return env, nil, listEnvelopeNotObject, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return env, nil, listEnvelopeInvalid, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return env, nil, listEnvelopeNotObject, nil
+	}
+	var (
+		itemsRaw   json.RawMessage
+		seenItems  bool
+		seenTotal  bool
+		seenOffset bool
+	)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return env, nil, listEnvelopeInvalid, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return env, nil, listEnvelopeInvalid, nil
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return env, nil, listEnvelopeInvalid, err
+		}
+		switch {
+		case strings.EqualFold(key, "items"):
+			if seenItems {
+				return env, nil, listEnvelopeAmbiguous, nil
+			}
+			seenItems = true
+			itemsRaw = val
+		case strings.EqualFold(key, "total"):
+			if seenTotal {
+				return env, nil, listEnvelopeAmbiguous, nil
+			}
+			seenTotal = true
+			env.Total = val
+		case strings.EqualFold(key, "offset"):
+			if seenOffset {
+				return env, nil, listEnvelopeAmbiguous, nil
+			}
+			seenOffset = true
+			env.Offset = val
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return env, nil, listEnvelopeInvalid, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return env, nil, listEnvelopeInvalid, nil
+	}
+	if seenItems {
+		if err := json.Unmarshal(itemsRaw, &env.Items); err != nil {
+			return env, nil, listEnvelopeInvalid, err
+		}
+	}
+	return env, itemsRaw, listEnvelopeOK, nil
+}
+
+func parseOptionalNonNegInt(raw json.RawMessage) (val int, present, ok bool) {
+	if raw == nil {
+		return 0, false, true
+	}
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] < '0' || b[0] > '9' {
+		return 0, true, false
+	}
+	if err := json.Unmarshal(b, &val); err != nil || val < 0 {
+		return 0, true, false
+	}
+	return val, true, true
 }
 
 func readListPage(resp *http.Response, path string) ([]byte, error) {
@@ -296,7 +427,7 @@ func readListPage(resp *http.Response, path string) ([]byte, error) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", path),
 				i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), err)
 		}
-		return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.Tf("failed to read response for %s", "не удалось прочитать ответ %s", path), hintUnexpectedFormat(), err)
+		return nil, incompleteListError{err: clierrors.Wrap(clierrors.CodeAPIError, i18n.Tf("failed to read response for %s", "не удалось прочитать ответ %s", path), hintUnexpectedFormat(), err)}
 	}
 
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" || len(body) > maxListBody || resp.ContentLength > 0 && int64(len(body)) != resp.ContentLength {
@@ -405,6 +536,13 @@ func ReadSecurityGroupRulesForCleanup(ctx context.Context, cloud CloudAPI, sgID,
 	return cloud.ListSecurityGroupRules(context.WithValue(ctx, cleanupRuleReadKey{}, projectID), sgID)
 }
 
+// ReadSecurityGroupRulesComplete requires a complete, non-overlapping listing
+// of a security group's rules before planning or verifying port changes. A 404
+// stays an error because no project is supplied for absence confirmation.
+func ReadSecurityGroupRulesComplete(ctx context.Context, cloud CloudAPI, sgID string) ([]*SGRule, error) {
+	return ReadSecurityGroupRulesForCleanup(ctx, cloud, sgID, "")
+}
+
 // ListSecurityGroupRules lists a group's rules via
 // GET /api/v1/security-groups/{id}/rules, following offset pages. The group
 // list (GET /api/v1/security-groups) carries only rule counts. The walk
@@ -443,27 +581,28 @@ func (a *CloudRuAdapter) ListSecurityGroupRules(ctx context.Context, sgID string
 		if err != nil {
 			return nil, err
 		}
-		var page struct {
-			Items  []*SGRule `json:"items"`
-			Total  *int      `json:"total"`
-			Offset *int      `json:"offset"`
-		}
-		if err := json.Unmarshal(body, &page); err != nil {
-			return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("failed to decode security group rules", "не удалось разобрать правила группы безопасности"), hintUnexpectedFormatVerbose(), err)
-		}
-		total := 0
-		if page.Total != nil {
-			total = *page.Total
-		}
-		if page.Items == nil {
+		page, _, envStatus, err := decodeListEnvelope[SGRule](body)
+		if envStatus == listEnvelopeAmbiguous || envStatus == listEnvelopeNotObject {
 			return nil, invalidListPage(base)
 		}
-		if strict || page.Total != nil {
-			if page.Total == nil || total < offset+len(page.Items) ||
-				(expectedTotal >= 0 && total != expectedTotal) || (page.Offset != nil && *page.Offset != offset) {
+		if err != nil {
+			return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("failed to decode security group rules", "не удалось разобрать правила группы безопасности"), hintUnexpectedFormatVerbose(), err)
+		}
+		if envStatus != listEnvelopeOK || page.Items == nil {
+			return nil, invalidListPage(base)
+		}
+		total, hasTotal, totalOK := parseOptionalNonNegInt(page.Total)
+		pageOffset, hasOffset, offsetOK := parseOptionalNonNegInt(page.Offset)
+		if !totalOK || !offsetOK || (hasOffset && pageOffset != offset) {
+			return nil, invalidListPage(base)
+		}
+		if strict || hasTotal {
+			if !hasTotal || total < offset+len(page.Items) || (expectedTotal >= 0 && total != expectedTotal) {
 				return nil, invalidListPage(base)
 			}
 			expectedTotal = total
+		} else if expectedTotal >= 0 {
+			return nil, invalidListPage(base)
 		}
 		fresh := 0
 		for i := range page.Items {
@@ -471,17 +610,22 @@ func (a *CloudRuAdapter) ListSecurityGroupRules(ctx context.Context, sgID string
 				return nil, invalidListPage(base)
 			}
 			id := page.Items[i].ID
-			if id == "" || strings.TrimSpace(id) != id || strict && seen[id] {
+			if id == "" || strings.TrimSpace(id) != id {
 				return nil, invalidListPage(base)
 			}
-			if id != "" {
-				if seen[id] {
-					continue
-				}
-				seen[id] = true
+			key := strings.ToLower(id)
+			if strict && seen[key] {
+				return nil, invalidListPage(base)
 			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
 			fresh++
 			out = append(out, page.Items[i])
+		}
+		if fresh != len(page.Items) && fresh != 0 {
+			return nil, invalidListPage(base)
 		}
 		offset += len(page.Items)
 		done, err := offsetPageEnd(len(page.Items), fresh, len(out), offset, total, sgRulesPageSize)
@@ -489,6 +633,9 @@ func (a *CloudRuAdapter) ListSecurityGroupRules(ctx context.Context, sgID string
 			return nil, pager.Named(base, err)
 		}
 		if done {
+			if expectedTotal >= 0 && len(out) != expectedTotal {
+				return nil, invalidListPage(base)
+			}
 			return out, nil
 		}
 	}
@@ -955,7 +1102,7 @@ func (a *CloudRuAdapter) groupAbsentInProject(ctx context.Context, projectID, sg
 		return false, err
 	}
 	for _, group := range groups {
-		if group.ID == sgID {
+		if strings.EqualFold(group.ID, sgID) {
 			return false, nil
 		}
 	}
@@ -1028,7 +1175,7 @@ func (a *CloudRuAdapter) ListSecurityGroups(ctx context.Context, projectID strin
 	if strict, _ := ctx.Value(cleanupGroupsKey{}).(bool); strict {
 		return a.completeSecurityGroups(ctx, projectID)
 	}
-	return listProjectScoped[SecurityGroup](a, ctx, "/api/v1/security-groups", projectID)
+	return listProjectPages[SecurityGroup](a, ctx, "/api/v1/security-groups", projectID, listComplete)
 }
 
 // ListFloatingIPs lists floating IPs via GET /api/v1/floating-ips.

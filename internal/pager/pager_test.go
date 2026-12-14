@@ -274,3 +274,25 @@ func TestNamedKeepsParseContextAndCause(t *testing.T) {
 		t.Fatalf("lost reason or hint: %v", err)
 	}
 }
+
+func TestIncompleteWithCause_PreservesIncompleteAndCloudError(t *testing.T) {
+	cloud := &clierrors.CloudError{Service: "s3", Status: 404, Body: "page not found"}
+	err := IncompleteWithCause("S3 returned 404 on a continuation page", cloud)
+	if !IsIncomplete(err) {
+		t.Fatalf("IsIncomplete(err) = false, want true (%v)", err)
+	}
+	if got := clierrors.Reason(err); got != clierrors.CodeAPIError {
+		t.Fatalf("Reason(err) = %q, want %q", got, clierrors.CodeAPIError)
+	}
+	if got := clierrors.ExitCode(err); got != clierrors.ExitAPI {
+		t.Fatalf("ExitCode(err) = %d, want %d", got, clierrors.ExitAPI)
+	}
+	var ce *clierrors.CloudError
+	if !errors.As(err, &ce) || ce.Status != 404 || ce.Service != "s3" {
+		t.Fatalf("errors.As(*CloudError) = %+v, want s3/404", ce)
+	}
+	named := Named("s3: list objects", err)
+	if !IsIncomplete(named) || !errors.As(named, &ce) || ce.Status != 404 {
+		t.Fatalf("Named lost IsIncomplete or CloudError: %v", named)
+	}
+}

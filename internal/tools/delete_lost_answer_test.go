@@ -65,6 +65,10 @@ func (w *lostDeleteWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 				fmt.Fprintf(rec, `{"items":[{"id":%q,"direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"80:80","remote_ip_prefix":"0.0.0.0/0","state":"created"}],"total":1}`, liveID)
 			}
 			return rec.Result(), nil
+		case (w.tool == "sg_rule_delete" || w.tool == "close_ports") && r.URL.Path == "/api/v1/interfaces":
+			rec.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(rec, `{"items":[],"total":0}`)
+			return rec.Result(), nil
 		case w.tool == "dns_zone_delete" && r.URL.Path == "/v1/publicZones":
 			rec.Header().Set("Content-Type", "application/json")
 			if w.taken {
