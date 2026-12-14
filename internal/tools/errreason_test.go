@@ -112,11 +112,11 @@ func TestUncodedReason_AuditExamples(t *testing.T) {
 	if !isErr || !strings.Contains(text, `"reason": "USAGE"`) || !strings.Contains(text, "invalid job_id") {
 		t.Errorf("stack_apply job_id=../../etc/passwd: %s", text)
 	}
-	_, text, isErr = callNamed(t, r, "k8s_helm", map[string]any{"cluster_id": "c", "action": "install", "release": "r", "chart": "repo/app", "repo_url": "charts/local", "confirmed": true})
+	_, text, isErr = callNamed(t, r, "k8s_helm", map[string]any{"cluster_id": "00000000-0000-4000-8000-000000000001", "action": "install", "release": "r", "chart": "repo/app", "repo_url": "charts/local", "confirmed": true})
 	if !isErr || !strings.Contains(text, `"reason": "USAGE"`) || !strings.Contains(text, "repo_url") {
 		t.Errorf("k8s_helm repo_url=charts/local: %s", text)
 	}
-	_, text, isErr = callNamed(t, r, "image_create", map[string]any{"name": "img1", "disk_id": "d", "image_metadata": "nope", "confirmed": true})
+	_, text, isErr = callNamed(t, r, "image_create", map[string]any{"name": "img1", "disk_id": "00000000-0000-4000-8000-000000000001", "image_metadata": "nope", "confirmed": true})
 	if !isErr || !strings.Contains(text, `"reason": "USAGE"`) || !strings.Contains(text, "image_metadata") {
 		t.Errorf("image_create image_metadata=nope: %s", text)
 	}

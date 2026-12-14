@@ -64,7 +64,7 @@ func TestPGListAndCreateRequireCompleteClusterPages(t *testing.T) {
 				}}
 				args := map[string]any{}
 				if name == "pg_create" {
-					args = map[string]any{"name": "requested", "specification_id": "std", "version": "17", "subnet_id": "sn-1"}
+					args = map[string]any{"name": "requested", "specification_id": pgFakeStd, "version": "17", "subnet_id": "sn-1"}
 				}
 				got, raw, isError := callNamed(t, apiFakeRegistry(t, fake), name, args)
 				if writes != 0 || pageReads != len(tc.pages) {
@@ -162,7 +162,7 @@ func TestClusterListAndCreateRequireCompleteHTTPBody(t *testing.T) {
 					if action == "create" {
 						args = map[string]any{"name": "requested", "cpu": 2, "ram": 4, "confirmed": true}
 						if service == "pg" {
-							args = map[string]any{"name": "requested", "version": "17", "specification_id": "std", "subnet_id": "sn-1", "confirmed": true}
+							args = map[string]any{"name": "requested", "version": "17", "specification_id": pgFakeStd, "subnet_id": "sn-1", "confirmed": true}
 						}
 					}
 					result, raw, failed := callNamed(t, reg, service+"_"+action, args)
@@ -286,7 +286,7 @@ func TestClusterListContract_AllServicesAllForms(t *testing.T) {
 					if action == "create" {
 						args = map[string]any{"name": "requested", "cpu": 2, "ram": 4, "confirmed": true}
 						if service == "pg" {
-							args = map[string]any{"name": "requested", "version": "17", "specification_id": "std", "subnet_id": "sn-1", "confirmed": true}
+							args = map[string]any{"name": "requested", "version": "17", "specification_id": pgFakeStd, "subnet_id": "sn-1", "confirmed": true}
 						}
 					}
 					got, raw, failed := callNamed(t, apiFakeRegistry(t, fake), service+"_"+action, args)

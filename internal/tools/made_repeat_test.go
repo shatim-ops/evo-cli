@@ -403,7 +403,7 @@ func (a *dnsWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch {
 	case r.URL.Path == "/v1/publicZones" && r.Method == http.MethodPost:
 		a.posts++
-		_, _ = io.WriteString(rec, `{"id":"op-1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":false}`)
+		_, _ = io.WriteString(rec, `{"id":"00000000-0000-4000-8000-0000000000e1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":false}`)
 	case a.listFails && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "Zones"):
 		http.Error(rec, `{"message":"internal"}`, http.StatusInternalServerError)
 	case a.listed && r.URL.Path == "/v1/publicZones":
@@ -417,7 +417,7 @@ func (a *dnsWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.URL.Path == "/v1/privateZones":
 		_, _ = io.WriteString(rec, `{"zones":[{"id":"00000000-0000-4000-8000-0000000000f9","name":"other","domain":"other.example."}]}`)
 	case strings.HasPrefix(r.URL.Path, "/v1/operations/"):
-		_, _ = io.WriteString(rec, `{"id":"op-1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":`+strconv.FormatBool(a.done)+`}`)
+		_, _ = io.WriteString(rec, `{"id":"00000000-0000-4000-8000-0000000000e1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":`+strconv.FormatBool(a.done)+`}`)
 	default:
 		http.Error(rec, `{"message":"not found"}`, 404)
 	}

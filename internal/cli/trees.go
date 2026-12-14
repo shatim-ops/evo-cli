@@ -496,6 +496,9 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		// gives, as every refusal of a tool is shown. Hints name flags
 		// and positionals, not inputSchema (G130-35).
 		hints := treeCommandHints(cmd, c)
+		if err := checkGlobalProjectID(hints); err != nil {
+			return err
+		}
 		if err := tools.CheckArgs(t, callArgs); err != nil {
 			return toolError(tools.ErrResult(err), hints)
 		}
