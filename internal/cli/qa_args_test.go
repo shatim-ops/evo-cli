@@ -99,9 +99,14 @@ func TestBuildToolArgs_EmptyRequiredIsMissing(t *testing.T) {
 			t.Errorf("%v %s: %v", src.pairs, src.json, err)
 		}
 	}
-	// Необязательный пустой аргумент передаётся как есть.
-	if _, err := buildToolArgs(disk, "", "", []string{"name=d", "size_gb=5", "attach_to="}); err != nil {
+	// Необязательный пустой аргумент без ограничения minLength передаётся как есть.
+	backup := lookup(t, "backup_create")
+	if _, err := buildToolArgs(backup, "", "", []string{"name=b", "disk_id=00000000-0000-4000-8000-000000000001", "description="}); err != nil {
 		t.Errorf("empty optional: %v", err)
+	}
+	// Пустой attach_to у disk_create (Decl.Place, D100) отклоняется с USAGE.
+	if _, err := buildToolArgs(disk, "", "", []string{"name=d", "size_gb=5", "attach_to="}); clerrors.ExitCode(err) != clerrors.ExitGeneral || err == nil || !strings.Contains(err.Error(), "attach_to") {
+		t.Errorf("empty attach_to: want USAGE naming attach_to, got %v", err)
 	}
 }
 

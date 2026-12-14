@@ -76,13 +76,14 @@ func doctorCheckWithList(t *testing.T, r *Registry, list, reply string) DoctorCh
 }
 
 func TestDoctorRecoversBackupByNameWithSourceVMID(t *testing.T) {
+	const bkID = "22222222-2222-4333-8444-555555555599"
 	r, root := historyRegistry(t, false)
 	dir := intent.Dir(root)
 	in, err := intent.Open(dir, intent.Intent{Tool: "backup_create", Name: "daily", Target: "vm_id=source-vm"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := doctorCheckWithList(t, r, "backup_list", `{"backups":[{"id":"backup-id","name":"daily"}]}`)
+	check := doctorCheckWithList(t, r, "backup_list", `{"backups":[{"id":"`+bkID+`","name":"daily","resource_id":"source-vm","resource_type":"virtual_machine","state":"created"}]}`)
 	if check.Status != CheckOK || len(intent.Pending(dir)) != 0 {
 		t.Fatalf("expected the backup create record to close, got %+v", check)
 	}
@@ -90,7 +91,7 @@ func TestDoctorRecoversBackupByNameWithSourceVMID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(j.Lines) != 1 || j.Lines[0].IntentID != in.ID || j.Lines[0].Outcome != history.Found || j.Lines[0].ResourceID != "backup-id" {
+	if len(j.Lines) != 1 || j.Lines[0].IntentID != in.ID || j.Lines[0].Outcome != history.Found || j.Lines[0].ResourceID != bkID {
 		t.Errorf("expected the created backup ID in the journal, got %+v", j.Lines)
 	}
 }

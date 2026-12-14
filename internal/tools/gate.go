@@ -74,11 +74,43 @@ func answered(text string, isErr bool) *Plan {
 // the question.
 type Planner func(ctx context.Context, args map[string]any) (*Plan, error)
 
+type stepExecKey struct{}
+
+// stepExecTracker lets stack advance tell a failure inside a tool's read-only
+// planner apart from a failure after Execute was entered, and records whether
+// post-write name reconciliation observed multiple live candidates or opened a
+// network intent receipt.
+type stepExecTracker struct {
+	usedGate  bool
+	executed  bool
+	ambiguous bool
+	intentID  string
+}
+
+func noteStepAmbiguous(ctx context.Context) {
+	if tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker); tr != nil {
+		tr.ambiguous = true
+	}
+}
+
+func noteStepIntent(ctx context.Context, id string) {
+	if id == "" {
+		return
+	}
+	if tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker); tr != nil {
+		tr.intentID = id
+	}
+}
+
 // gated is the handler of tool name on its planner: the plan first, then
 // the question when this call needs consent (NeedsConsent), then the
 // execution.
 func (r *Registry) gated(name string, plan Planner) Handler {
 	return func(ctx context.Context, args map[string]any) (string, bool) {
+		tr, _ := ctx.Value(stepExecKey{}).(*stepExecTracker)
+		if tr != nil {
+			tr.usedGate = true
+		}
 		p, err := plan(ctx, args)
 		if err != nil {
 			return errResult(err), true
@@ -115,6 +147,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
 		}
+		if tr != nil {
+			tr.executed = true
+		}
 		text, isErr := p.Execute(ctx)
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
 			text = deleteDeadlineAnswer(name, args, text)
@@ -136,6 +171,13 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 		// confirmed has it from intended already.
 		var end func(string)
 		prev := c.consent
+		prevPre := c.preConsent
+		c.preConsent = func() error {
+			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
+				return nil
+			}
+			return r.checkIntentDirWritable(name)
+		}
 		c.consent = func(p *confirm.Preview) error {
 			if confirmed, _ := args["confirmed"].(bool); end != nil || confirmed {
 				return nil
@@ -154,7 +196,10 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 			end = e
 			return err
 		}
-		defer func() { c.consent = prev }()
+		defer func() {
+			c.consent = prev
+			c.preConsent = prevPre
+		}()
 		text, isErr := live(c)
 		if end != nil {
 			end(text)
@@ -166,6 +211,12 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 		return preview()
 	}
 	return execute()
+}
+
+// isDryRun reports whether ctx belongs to a CLI --dry-run preview call.
+func isDryRun(ctx context.Context) bool {
+	c := callerOf(ctx)
+	return c != nil && c.DryRun
 }
 
 // intended is the handler of a tool that takes consent, under its intent:
@@ -215,10 +266,11 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		if confirmed {
 			ctx = withConfirmAttempted(ctx)
 		}
+		dryRun := !confirmed && isDryRun(ctx)
 		var decision string
 		var guarded bool
 		var reservation *networkReservation
-		if t.Decl.ReserveTarget != nil {
+		if t.Decl.ReserveTarget != nil && !dryRun {
 			resCtx, release, err := t.Decl.ReserveTarget(ctx, r, t, args)
 			if err != nil {
 				return errResult(err), true
@@ -230,7 +282,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				ctx = resCtx
 			}
 		}
-		if networkCreate(t.Name) && r.newEngine != nil {
+		if networkCreate(t.Name) && r.newEngine != nil && !dryRun {
 			var err error
 			reservation, err = r.reserveNetwork(ctx, t.Name, args)
 			if err != nil {
@@ -239,7 +291,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			defer reservation.release()
 			decision = reservation.review(ctx, r, args, token, confirmed, next)
 			guarded = true
-		} else {
+		} else if !dryRun {
 			decision, guarded = r.retryByID(ctx, t, args, token, confirmed, next)
 		}
 		if decision != "" {
@@ -247,16 +299,23 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		// The same create before was taken and goes on: its progress is
 		// read, with or without consent, and no second create is sent.
-		if reservation == nil {
+		if reservation == nil && !dryRun {
 			if text, isErr, ok := r.repeatOfMade(ctx, t.Name, args); ok {
 				return text, isErr
 			}
 		}
 		if !confirmed || !NeedsConsent(t, args) {
 			text, isErr := next(ctx, args)
-			r.settleHeld(ctx, t.Name, args, text)
-			if !guarded {
-				text = r.questionNamesTheCut(ctx, t.Name, args, text)
+			if answerStatus(text) == "confirmation_required" {
+				if err := r.checkWritableForConsent(ctx, t.Name); err != nil {
+					return errResult(err), true
+				}
+			}
+			if !dryRun {
+				r.settleHeld(ctx, t.Name, args, text)
+				if !guarded {
+					text = r.questionNamesTheCut(ctx, t.Name, args, text)
+				}
 			}
 			return r.namedKept(ctx, t.Name, args, text), isErr
 		}

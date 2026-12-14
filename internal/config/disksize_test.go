@@ -28,8 +28,11 @@ func TestResolve_NegativeDiskSizeRefused(t *testing.T) {
 	isolate(t)
 	for _, v := range []any{-5, "-5", float64(-1)} {
 		_, _, err := ResolveWithSources(Options{Flags: map[string]any{"DiskSize": v}})
-		if reasonOf(err) != clerrors.CodeUsage || !strings.Contains(err.Error(), "-") {
-			t.Errorf("flag %v: err = %v, want USAGE", v, err)
+		if reasonOf(err) != clerrors.CodeUsage || !strings.Contains(err.Error(), "boot disk size") {
+			t.Errorf("flag %v: err = %v, want USAGE naming boot disk size", v, err)
+		}
+		if err != nil && (strings.Contains(err.Error(), "-5") || strings.Contains(err.Error(), "-1")) {
+			t.Errorf("flag %v: refusal echoes caller number: %v", v, err)
 		}
 		if err != nil && strings.Contains(err.Error(), "flag DiskSize") {
 			t.Errorf("flag %v: the internal field name in the message: %v", v, err)
