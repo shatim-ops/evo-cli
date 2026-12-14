@@ -47,7 +47,7 @@ func asyncReceiptRegistry(t *testing.T, root, defaultProj, keyID, secret string,
 		}
 		var buf bytes.Buffer
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		return &engine.Engine{
 			Config:   config.Config{ProjectID: pid, Region: "ru.AZ-1", KeyID: keyID, Secret: secret},
 			Auth:     staticToken{},
