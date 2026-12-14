@@ -1291,13 +1291,14 @@ func TestListObjects_Continuation404PreservesStatusAndRequestID(t *testing.T) {
 	page1 := makeListBucketPageXML(bucket, []string{"a.txt"}, "tok-p2")
 
 	cases := []struct {
-		name        string
-		contentType string
-		body        string
-		respReqID   string
-		wantUUID    string
-		forbidBody  []string
-		wantOmitted bool
+		name         string
+		contentType  string
+		contentRange string
+		body         string
+		respReqID    string
+		wantUUID     string
+		forbidBody   []string
+		wantOmitted  bool
 	}{
 		{
 			name:        "plain_text_safe_uuid",
@@ -1336,6 +1337,24 @@ func TestListObjects_Continuation404PreservesStatusAndRequestID(t *testing.T) {
 			wantUUID:    safeUUID,
 			wantOmitted: true,
 		},
+		{
+			name:         "content_range_xml_nosuchbucket_secret_masked_keeps_safe_uuid",
+			contentType:  "application/xml",
+			contentRange: "bytes 0-10/20",
+			body:         `<Error><Code>NoSuchBucket</Code><Message>leaked ` + s3Secret + `</Message></Error>`,
+			respReqID:    safeUUID,
+			wantUUID:     safeUUID,
+			forbidBody:   []string{s3Secret},
+		},
+		{
+			name:         "content_range_secret_in_header_and_body_dropped",
+			contentType:  "text/plain",
+			contentRange: "bytes 0-10/20",
+			body:         "leaked " + s3Secret,
+			respReqID:    s3Secret,
+			wantUUID:     "",
+			forbidBody:   []string{s3Secret},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1352,6 +1371,9 @@ func TestListObjects_Continuation404PreservesStatusAndRequestID(t *testing.T) {
 					}
 					page2SentID = r.Header.Get(httpretry.RequestIDHeader)
 					w.Header().Set("Content-Type", tc.contentType)
+					if tc.contentRange != "" {
+						w.Header().Set("Content-Range", tc.contentRange)
+					}
 					if tc.respReqID != "" {
 						w.Header().Set(httpretry.RequestIDHeader, tc.respReqID)
 					}

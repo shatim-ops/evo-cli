@@ -379,12 +379,11 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, e
 	}
-	if req.Method == http.MethodGet && req.Header.Get("Range") == "" &&
-		(resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != "") {
-		return failTerminal(pager.Incomplete(i18n.T("S3 returned an unexpected partial response", "S3 вернул неожиданный частичный ответ")))
-	}
 	if guard != nil && guard.kind == s3OpListObjects && resp.StatusCode == http.StatusNotFound &&
 		(req.URL.Query().Get("continuation-token") != "" || req.URL.Query().Get("marker") != "") {
+		// Handle continuation 404 before unexpected Content-Range checks so a
+		// 404 carrying Content-Range still preserves structured CloudError(404)
+		// and X-Request-Id diagnostics while staying incomplete (API_ERROR).
 		cloudErr := &clierrors.CloudError{
 			Service: "s3",
 			Status:  http.StatusNotFound,
@@ -394,6 +393,10 @@ func (t s3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			i18n.T("S3 returned 404 on a continuation page", "S3 вернул 404 на странице продолжения списка"),
 			cloudErr,
 		))
+	}
+	if req.Method == http.MethodGet && req.Header.Get("Range") == "" &&
+		(resp.StatusCode == http.StatusPartialContent || resp.Header.Get("Content-Range") != "") {
+		return failTerminal(pager.Incomplete(i18n.T("S3 returned an unexpected partial response", "S3 вернул неожиданный частичный ответ")))
 	}
 	if guard != nil && resp.StatusCode == http.StatusOK && (guard.kind == s3OpListBuckets || guard.kind == s3OpListObjects) {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxS3ListBody+1))

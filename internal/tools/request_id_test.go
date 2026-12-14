@@ -381,12 +381,13 @@ func TestRequestID_S3Continuation404PreservesStatusAndIncomplete(t *testing.T) {
 		{"s3_bucket_delete_confirmed", "s3_bucket_delete", map[string]any{"bucket": bucket, "confirmed": true}},
 	}
 	headerCases := []struct {
-		name        string
-		contentType string
-		body        string
-		respReqID   string
-		wantUUID    string
-		forbid      []string
+		name         string
+		contentType  string
+		contentRange string
+		body         string
+		respReqID    string
+		wantUUID     string
+		forbid       []string
 	}{
 		{
 			name:        "safe_uuid_plain_404",
@@ -416,6 +417,15 @@ func TestRequestID_S3Continuation404PreservesStatusAndIncomplete(t *testing.T) {
 			respReqID:   s3Secret,
 			forbid:      []string{s3Secret},
 		},
+		{
+			name:         "content_range_404_xml_nosuchbucket_secret_masked",
+			contentType:  "application/xml",
+			contentRange: "bytes 0-10/20",
+			body:         `<Error><Code>NoSuchBucket</Code><Message>reflected ` + s3Secret + `</Message></Error>`,
+			respReqID:    safeUUID,
+			wantUUID:     safeUUID,
+			forbid:       []string{s3Secret},
+		},
 	}
 
 	for _, tc := range toolCases {
@@ -444,6 +454,9 @@ func TestRequestID_S3Continuation404PreservesStatusAndIncomplete(t *testing.T) {
 					}
 					page2SentID = r.Header.Get(httpretry.RequestIDHeader)
 					hdr := http.Header{"Content-Type": {hc.contentType}}
+					if hc.contentRange != "" {
+						hdr.Set("Content-Range", hc.contentRange)
+					}
 					if hc.respReqID != "" {
 						hdr.Set(httpretry.RequestIDHeader, hc.respReqID)
 					}
