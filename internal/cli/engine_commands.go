@@ -138,7 +138,29 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 	if c.Err != nil {
 		return text, cliMissingBootImageHint(withAnswerDetails(c.Err, text, tool), text)
 	}
+	if tool == "deploy" && !flagJSON {
+		if resp := parseObject(text); resp["status"] == "confirmation_required" {
+			renderDeployUpdatedPreview(cmd.ErrOrStderr(), resp)
+		}
+	}
 	return text, cliMissingBootImageHint(toolError(text, commandHints(cmd, nil)), text)
+}
+
+func renderDeployUpdatedPreview(w io.Writer, resp map[string]any) {
+	if w == nil || resp == nil {
+		return
+	}
+	p, ok := createPreview("deploy", resp)
+	if !ok {
+		p = toolPreview("deploy", resp)
+	}
+	if p.Summary == "" && len(p.Lines) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "%s%s%s\n", i18n.T("Updated preview: ", "Обновлённое превью: "), p.Summary, i18n.T(":", ""))
+	for _, line := range p.Lines {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
 }
 
 // cliMissingBootImageHint replaces the engine's MCP-safe boot-image argument

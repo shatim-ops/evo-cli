@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -1028,5 +1029,224 @@ func TestDeployApplyCLI_SaveFIPPreviewError_NoUnusableConfirmCommand(t *testing.
 				t.Fatalf("createdFIPs = %v, want [qa-save-err-fip-r1]", gotFIPs)
 			}
 		})
+	}
+}
+
+// TestDeployApplyCLIAndMCP_PreviewTTLExpired_ReconfirmBeforeWrite verifies the
+// exact behavior of 'evo deploy apply' when the 15-minute preview TTL expires
+// while the plan itself is still valid and the base floating IP is occupied:
+//   - Re-running with the expired --confirm-preview token returns exit 3
+//     (CONFIRMATION_REQUIRED) with the unchecked base name
+//     (floating_ip_name_checked=false), no persisted preview, no --confirm-preview
+//     hint, and 0 VM/FIP writes.
+//   - A fresh check cycle saves the verified replacement FIP preview with a new
+//     token and --confirm-preview hint (still 0 writes).
+//   - Confirming the freshly persisted token creates 1 VM and 1 FIP with the
+//     verified replacement name.
+func TestDeployApplyCLIAndMCP_PreviewTTLExpired_ReconfirmBeforeWrite(t *testing.T) {
+	world := withParityWorld(t)
+
+	ownerKey, err := deployplan.ParseOwnerPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	origNow := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = origNow })
+
+	plan := &deployplan.Plan{
+		PlanID:    "plan-aa11bb22cc33",
+		CreatedAt: now.Add(-time.Minute),
+		ExpiresAt: now.Add(time.Hour),
+		ProjectID: pvProject,
+		VM: deployplan.VMSpec{
+			Name:   "ttl-vm",
+			Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-1-1", VCPUs: 1, RAMGB: 1},
+			Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu-24.04"},
+			Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
+			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+		},
+		Network: deployplan.NetworkSpec{
+			SubnetID:        "00000000-0000-4000-8000-000000000051",
+			SecurityGroupID: "00000000-0000-4000-8000-000000000052",
+			FloatingIP:      true,
+		},
+		SSH:                deployplan.SSHSpec{Login: "user1"},
+		PublicKey:          ownerKey,
+		CallerSSHKey:       true,
+		MetaSchemaVerified: true,
+		SSHKeyFields:       []string{"public_key"},
+		SSHKeyFingerprint:  deployplan.KeyFingerprint(ownerKey),
+		MetaStatic:         map[string]string{"public_key": ownerKey},
+	}
+	if err := deployplan.Save(world.dir, plan); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	occupied := []string{"ttl-vm-fip"}
+	var createdFIPs []string
+	var vmPosts, fipPosts atomic.Int32
+
+	prevEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prevEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		e.Cloud = occupiedFIPApplyTestCloud{
+			CloudAPI:      e.Cloud,
+			mu:            &mu,
+			occupiedNames: &occupied,
+			vmPosts:       &vmPosts,
+			fipPosts:      &fipPosts,
+			createdFIPs:   &createdFIPs,
+			completeCloud: true,
+		}
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prevEngine })
+
+	type errEnvelope struct {
+		Error struct {
+			Code    int            `json:"code"`
+			Reason  string         `json:"reason"`
+			Message string         `json:"message"`
+			Hint    string         `json:"hint"`
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	parseErrEnv := func(t *testing.T, errOut string) errEnvelope {
+		t.Helper()
+		lines := strings.Split(strings.TrimSpace(errOut), "\n")
+		var env errEnvelope
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+			t.Fatalf("unmarshal stderr JSON: %v\n%s", err, errOut)
+		}
+		return env
+	}
+	previewParam := func(t *testing.T, details map[string]any, key string) (any, bool) {
+		t.Helper()
+		pm, _ := details["preview"].(map[string]any)
+		params, _ := pm["params"].([]any)
+		for _, item := range params {
+			entry, _ := item.(map[string]any)
+			if entry["key"] == key {
+				return entry["value"], true
+			}
+		}
+		return nil, false
+	}
+
+	// Step 1 (T=0): initial --yes detects occupied base FIP, persists verified
+	// preview for ttl-vm-fip-r1, issues token + --confirm-preview hint, 0 writes.
+	t.Setenv("EVO_LANG", "en")
+	i18n.SetLang(i18n.EN)
+	newProcess()
+	code, out, errOut := runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--yes")
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("step 1 exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+	}
+	if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+		t.Fatalf("step 1 sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+	}
+	env1 := parseErrEnv(t, errOut)
+	tok1, _ := env1.Error.Details["preview_token"].(string)
+	if tok1 == "" {
+		t.Fatalf("step 1 missing preview_token:\n%s", errOut)
+	}
+	if got, _ := previewParam(t, env1.Error.Details, "floating_ip_name"); got != "ttl-vm-fip-r1" {
+		t.Fatalf("step 1 floating_ip_name = %#v, want ttl-vm-fip-r1", got)
+	}
+	if _, hasUnchecked := previewParam(t, env1.Error.Details, "floating_ip_name_checked"); hasUnchecked {
+		t.Fatalf("step 1 unexpectedly marked verified FIP as unchecked:\n%s", errOut)
+	}
+	if !strings.Contains(env1.Error.Hint, "--confirm-preview "+tok1) {
+		t.Fatalf("step 1 hint = %q, want --confirm-preview %s", env1.Error.Hint, tok1)
+	}
+	if _, ok := deployplan.LoadFIPPreview(world.dir, plan.PlanID, plan.ProjectID); !ok {
+		t.Fatal("step 1 did not persist FIPPreview")
+	}
+
+	// Step 2 (T+16m): preview TTL (15m) expired while plan (60m) is still valid.
+	now = now.Add(16 * time.Minute)
+	if _, ok := deployplan.LoadFIPPreview(world.dir, plan.PlanID, plan.ProjectID); ok {
+		t.Fatal("FIPPreview should be expired at T+16m")
+	}
+	newProcess()
+	code, out, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--confirm-preview", tok1, "--yes")
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("step 2 (expired TTL) exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+	}
+	if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+		t.Fatalf("step 2 (expired TTL) sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+	}
+	env2 := parseErrEnv(t, errOut)
+	if env2.Error.Reason != clerrors.CodeConfirmationRequired {
+		t.Fatalf("step 2 reason = %q, want %q", env2.Error.Reason, clerrors.CodeConfirmationRequired)
+	}
+	if !strings.Contains(env2.Error.Message, "expired") {
+		t.Fatalf("step 2 error.message = %q, want expired preview warning", env2.Error.Message)
+	}
+	if _, hasWarn := env2.Error.Details["warning"]; hasWarn {
+		t.Fatalf("step 2 error.details unexpectedly contains warning: %#v", env2.Error.Details["warning"])
+	}
+	if got, _ := previewParam(t, env2.Error.Details, "floating_ip_name"); got != "ttl-vm-fip" {
+		t.Fatalf("step 2 floating_ip_name = %#v, want unchecked base name ttl-vm-fip", got)
+	}
+	if checked, ok := previewParam(t, env2.Error.Details, "floating_ip_name_checked"); !ok || checked != false {
+		t.Fatalf("step 2 floating_ip_name_checked = (%#v, %v), want (false, true)", checked, ok)
+	}
+	if strings.Contains(env2.Error.Hint, "--confirm-preview") {
+		t.Fatalf("step 2 hint unexpectedly suggested --confirm-preview for unchecked preview: %q", env2.Error.Hint)
+	}
+	if _, ok := deployplan.LoadFIPPreview(world.dir, plan.PlanID, plan.ProjectID); ok {
+		t.Fatal("step 2 must not persist an unchecked FIPPreview after TTL expiry")
+	}
+
+	// Step 3 (T+16m): fresh check cycle re-verifies cloud FIP occupancy, saves
+	// updated preview for ttl-vm-fip-r1, returns exit 3 with --confirm-preview hint, 0 writes.
+	newProcess()
+	code, out, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--yes")
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("step 3 exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+	}
+	if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+		t.Fatalf("step 3 sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
+	}
+	env3 := parseErrEnv(t, errOut)
+	tok2, _ := env3.Error.Details["preview_token"].(string)
+	if tok2 == "" {
+		t.Fatalf("step 3 missing preview_token:\n%s", errOut)
+	}
+	if got, _ := previewParam(t, env3.Error.Details, "floating_ip_name"); got != "ttl-vm-fip-r1" {
+		t.Fatalf("step 3 floating_ip_name = %#v, want ttl-vm-fip-r1", got)
+	}
+	if _, hasUnchecked := previewParam(t, env3.Error.Details, "floating_ip_name_checked"); hasUnchecked {
+		t.Fatalf("step 3 unexpectedly kept floating_ip_name_checked=false:\n%s", errOut)
+	}
+	if !strings.Contains(env3.Error.Hint, "--confirm-preview "+tok2) {
+		t.Fatalf("step 3 hint = %q, want --confirm-preview %s", env3.Error.Hint, tok2)
+	}
+	if _, ok := deployplan.LoadFIPPreview(world.dir, plan.PlanID, plan.ProjectID); !ok {
+		t.Fatal("step 3 did not persist refreshed FIPPreview")
+	}
+
+	// Step 4 (T+16m): confirming the refreshed token creates 1 VM and 1 FIP with ttl-vm-fip-r1.
+	newProcess()
+	code, out, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--confirm-preview", tok2, "--yes")
+	if code != 0 {
+		t.Fatalf("step 4 exit = %d, want 0\nstdout=%s\nstderr=%s", code, out, errOut)
+	}
+	if vmPosts.Load() != 1 || fipPosts.Load() != 1 {
+		t.Fatalf("step 4 writes = (vm=%d, fip=%d), want (1, 1)", vmPosts.Load(), fipPosts.Load())
+	}
+	mu.Lock()
+	gotFIPs := append([]string(nil), createdFIPs...)
+	mu.Unlock()
+	if len(gotFIPs) != 1 || gotFIPs[0] != "ttl-vm-fip-r1" {
+		t.Fatalf("createdFIPs = %v, want [ttl-vm-fip-r1]", gotFIPs)
 	}
 }

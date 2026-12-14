@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
@@ -468,6 +469,9 @@ func TestPreviewBody_D135FloatingIPNameJSONPaths(t *testing.T) {
 					if tok, _ := ans["preview_token"].(string); tok == "" {
 						t.Fatalf("MCP %s %s missing preview_token: %#v", surface, tc.tool, ans)
 					}
+					if warn, _ := ans["warning"].(string); !strings.Contains(warn, "floating IP selection changed") || !strings.Contains(warn, wantPlanBaseFIP) || !strings.Contains(warn, wantPlanNextFIP) {
+						t.Fatalf("MCP %s %s warning = %#v, want FIP change warning mentioning %q and %q", surface, tc.tool, ans["warning"], wantPlanBaseFIP, wantPlanNextFIP)
+					}
 				}
 			}
 		})
@@ -528,6 +532,7 @@ func TestPreviewBody_D135FloatingIPNameJSONPaths(t *testing.T) {
 			Error struct {
 				Code    int            `json:"code"`
 				Reason  string         `json:"reason"`
+				Message string         `json:"message"`
 				Details map[string]any `json:"details"`
 			} `json:"error"`
 		}
@@ -537,9 +542,371 @@ func TestPreviewBody_D135FloatingIPNameJSONPaths(t *testing.T) {
 		if env.Error.Reason != clerrors.CodeConfirmationRequired {
 			t.Fatalf("error.reason = %q, want %q", env.Error.Reason, clerrors.CodeConfirmationRequired)
 		}
+		if !strings.Contains(env.Error.Message, "floating IP selection changed") || !strings.Contains(env.Error.Message, wantPlanBaseFIP) || !strings.Contains(env.Error.Message, wantPlanNextFIP) {
+			t.Fatalf("CLI --json error.message = %q, want FIP change warning mentioning %q and %q", env.Error.Message, wantPlanBaseFIP, wantPlanNextFIP)
+		}
+		if _, hasDetailsWarning := env.Error.Details["warning"]; hasDetailsWarning {
+			t.Fatalf("CLI --json error.details unexpectedly contains separate warning field: %#v", env.Error.Details["warning"])
+		}
 		assertPreviewParamFIP(t, env.Error.Details["preview"], wantPlanNextFIP)
 		if tok, _ := env.Error.Details["preview_token"].(string); tok == "" {
 			t.Fatalf("error.details missing preview_token:\n%s", errOut)
+		}
+	})
+}
+
+type driftingBootFIPCloud struct {
+	provision.CloudAPI
+	mu            sync.Mutex
+	listCalls     int
+	occupyFrom    int
+	baseFIPName   string
+	fipPosts      atomic.Int32
+	vmPosts       atomic.Int32
+	createdFIPs   []string
+	stopAfterFIPs bool
+}
+
+func (c *driftingBootFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listCalls++
+	if c.occupyFrom > 0 && c.listCalls >= c.occupyFrom {
+		return []*provision.FloatingIP{{
+			ID:        "fip-occupied-concurrent",
+			Name:      c.baseFIPName,
+			IPAddress: "203.0.113.88",
+			State:     "available",
+		}}, nil
+	}
+	return nil, nil
+}
+
+func (c *driftingBootFIPCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipPosts.Add(1)
+	c.mu.Lock()
+	c.createdFIPs = append(c.createdFIPs, req.Name)
+	c.mu.Unlock()
+	return &provision.FloatingIP{
+		ID:        "fip-created-confirmed",
+		Name:      req.Name,
+		IPAddress: "203.0.113.99",
+		State:     "available",
+	}, nil
+}
+
+func (c *driftingBootFIPCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.vmPosts.Add(1)
+	if c.stopAfterFIPs {
+		return nil, errors.New("stop-after-confirmed-fip-post")
+	}
+	return &provision.VM{
+		ID:     "vm-created-confirmed",
+		Name:   req.Name,
+		Status: "running",
+	}, nil
+}
+
+func (c *driftingBootFIPCloud) DeleteFloatingIP(context.Context, string, string) error { return nil }
+
+func (c *driftingBootFIPCloud) reset(occupyFrom int, stopAfterFIPs bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listCalls = 0
+	c.occupyFrom = occupyFrom
+	c.createdFIPs = nil
+	c.stopAfterFIPs = stopAfterFIPs
+	c.fipPosts.Store(0)
+	c.vmPosts.Store(0)
+}
+
+func (c *driftingBootFIPCloud) createdNames() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.createdFIPs...)
+}
+
+// TestDeployNativeCLI_FIPDriftAndConfirmPreview verifies parity between native
+// 'evo deploy' (plus 'evo vm create') and MCP/tools call when the chosen
+// floating IP name shifts between the preview GET and the pre-POST GET, and
+// when a stale --confirm-preview token is passed after the cloud FIP list changes.
+func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
+	world := withParityWorld(t)
+	composePath := filepath.Join(world.dir, "docker-compose.yml")
+	writeFile(t, composePath, "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
+
+	deployVM := "evo-" + filepathBase(world.dir)
+	baseDeployFIP := provision.DefaultBootFIPName(deployVM)
+	shiftedDeployFIP := baseDeployFIP + "1"
+
+	cloud := &driftingBootFIPCloud{baseFIPName: baseDeployFIP}
+	prevEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prevEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		cloud.CloudAPI = e.Cloud
+		e.Cloud = cloud
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prevEngine })
+
+	previewParam := func(t *testing.T, previewObj any, key string) (any, bool) {
+		t.Helper()
+		pm, _ := previewObj.(map[string]any)
+		params, _ := pm["params"].([]any)
+		for _, item := range params {
+			entry, _ := item.(map[string]any)
+			if entry["key"] == key {
+				return entry["value"], true
+			}
+		}
+		return nil, false
+	}
+
+	// Capture the initial preview token when baseDeployFIP is still free.
+	cloud.reset(0, false)
+	t.Setenv("EVO_LANG", "en")
+	i18n.SetLang(i18n.EN)
+	newProcess()
+	code, dryOut, dryErr := runCLI(t, "", "deploy", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("deploy --dry-run --json exit = %d, want 0\nstdout=%s\nstderr=%s", code, dryOut, dryErr)
+	}
+	var dryEnv map[string]any
+	if err := json.Unmarshal([]byte(dryOut), &dryEnv); err != nil {
+		t.Fatalf("unmarshal dry-run JSON: %v\n%s", err, dryOut)
+	}
+	dryPreview, _ := dryEnv["preview"].(map[string]any)
+	dryDetails, _ := dryPreview["details"].(map[string]any)
+	if got, _ := previewParam(t, dryDetails["preview"], "floating_ip_name"); got != baseDeployFIP {
+		t.Fatalf("initial dry-run floating_ip_name = %#v, want %q", got, baseDeployFIP)
+	}
+	oldToken, _ := dryDetails["preview_token"].(string)
+	if oldToken == "" {
+		t.Fatalf("initial dry-run missing preview_token: %s", dryOut)
+	}
+
+	// 1a. Native 'evo deploy --yes --json' when GET #1 is free and GET #2 is occupied:
+	//     must stop before any POST with exit 3, CONFIRMATION_REQUIRED, updated preview
+	//     naming shiftedDeployFIP and a new preview_token.
+	var newToken string
+	t.Run("deploy_yes_drift_json", func(t *testing.T) {
+		cloud.reset(2, false)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		newProcess()
+		code, out, errOut := runCLI(t, "", "deploy", "--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("deploy --yes --json exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+		}
+		if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
+			t.Fatalf("expected 0 writes on drift, got fipPosts=%d vmPosts=%d", cloud.fipPosts.Load(), cloud.vmPosts.Load())
+		}
+		lines := strings.Split(strings.TrimSpace(errOut), "\n")
+		var env struct {
+			Error struct {
+				Code    int            `json:"code"`
+				Reason  string         `json:"reason"`
+				Message string         `json:"message"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+			t.Fatalf("unmarshal stderr JSON: %v\n%s", err, errOut)
+		}
+		if env.Error.Code != clerrors.ExitConfirmationRequired || env.Error.Reason != clerrors.CodeConfirmationRequired {
+			t.Fatalf("error = (code=%d reason=%q), want (%d, %q)\n%s", env.Error.Code, env.Error.Reason, clerrors.ExitConfirmationRequired, clerrors.CodeConfirmationRequired, errOut)
+		}
+		if !strings.Contains(env.Error.Message, baseDeployFIP) || !strings.Contains(env.Error.Message, shiftedDeployFIP) {
+			t.Fatalf("error.message = %q, want old %q and new %q FIP names", env.Error.Message, baseDeployFIP, shiftedDeployFIP)
+		}
+		if _, hasWarn := env.Error.Details["warning"]; hasWarn {
+			t.Fatalf("CLI --json error.details unexpectedly contains separate warning field: %#v", env.Error.Details["warning"])
+		}
+		if got, _ := previewParam(t, env.Error.Details["preview"], "floating_ip_name"); got != shiftedDeployFIP {
+			t.Fatalf("updated preview floating_ip_name = %#v, want %q\n%s", got, shiftedDeployFIP, errOut)
+		}
+		newToken, _ = env.Error.Details["preview_token"].(string)
+		if newToken == "" || newToken == oldToken {
+			t.Fatalf("updated preview_token = %q (old=%q), want distinct non-empty token", newToken, oldToken)
+		}
+	})
+
+	// 1b. Native 'evo deploy --yes' in EN and RU text modes on FIP drift:
+	//     must stop with exit 3, 0 POSTs, updated preview with shiftedDeployFIP and preview_token.
+	for _, tc := range []struct {
+		lang       string
+		wantWarn   string
+		wantTokLbl string
+	}{
+		{i18n.EN, "floating IP selection changed", "preview token: "},
+		{i18n.RU, "Выбор floating IP изменился", "токен превью: "},
+	} {
+		t.Run("deploy_yes_drift_text_"+tc.lang, func(t *testing.T) {
+			cloud.reset(2, false)
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+			newProcess()
+			code, out, errOut := runCLI(t, "", "deploy", "--yes")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("deploy --yes (%s) exit = %d, want %d\nstdout=%s\nstderr=%s", tc.lang, code, clerrors.ExitConfirmationRequired, out, errOut)
+			}
+			if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
+				t.Fatalf("expected 0 writes on drift (%s), got fipPosts=%d vmPosts=%d", tc.lang, cloud.fipPosts.Load(), cloud.vmPosts.Load())
+			}
+			if !strings.Contains(errOut, tc.wantWarn) || !strings.Contains(errOut, shiftedDeployFIP) || !strings.Contains(errOut, tc.wantTokLbl+newToken) {
+				t.Fatalf("stderr (%s) missing drift warning, shifted FIP %q, or token %q:\n%s", tc.lang, shiftedDeployFIP, newToken, errOut)
+			}
+		})
+	}
+
+	// 2. Stale --confirm-preview after FIP list changed in native 'evo deploy':
+	//    must also stop with exit 3, updated preview and 0 POSTs.
+	t.Run("deploy_stale_confirm_preview_json", func(t *testing.T) {
+		cloud.reset(1, false)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		newProcess()
+		code, out, errOut := runCLI(t, "", "deploy", "--confirm-preview", oldToken, "--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("stale --confirm-preview exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+		}
+		if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
+			t.Fatalf("stale --confirm-preview sent writes: fipPosts=%d vmPosts=%d", cloud.fipPosts.Load(), cloud.vmPosts.Load())
+		}
+		lines := strings.Split(strings.TrimSpace(errOut), "\n")
+		var env struct {
+			Error struct {
+				Code    int            `json:"code"`
+				Reason  string         `json:"reason"`
+				Message string         `json:"message"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+			t.Fatalf("unmarshal stale stderr JSON: %v\n%s", err, errOut)
+		}
+		if env.Error.Reason != clerrors.CodeConfirmationRequired {
+			t.Fatalf("error.reason = %q, want %q", env.Error.Reason, clerrors.CodeConfirmationRequired)
+		}
+		if got, _ := previewParam(t, env.Error.Details["preview"], "floating_ip_name"); got != shiftedDeployFIP {
+			t.Fatalf("stale --confirm-preview updated floating_ip_name = %#v, want %q", got, shiftedDeployFIP)
+		}
+		if tok, _ := env.Error.Details["preview_token"].(string); tok != newToken {
+			t.Fatalf("stale --confirm-preview returned token = %q, want %q", tok, newToken)
+		}
+	})
+
+	for _, tc := range []struct {
+		lang       string
+		wantWarn   string
+		wantTokLbl string
+	}{
+		{i18n.EN, "previous preview expired", "preview token: "},
+		{i18n.RU, "Предыдущее превью устарело", "токен превью: "},
+	} {
+		t.Run("deploy_stale_confirm_preview_text_"+tc.lang, func(t *testing.T) {
+			cloud.reset(1, false)
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+			newProcess()
+			code, out, errOut := runCLI(t, "", "deploy", "--confirm-preview", oldToken, "--yes")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("stale --confirm-preview (%s) exit = %d, want %d\nstdout=%s\nstderr=%s", tc.lang, code, clerrors.ExitConfirmationRequired, out, errOut)
+			}
+			if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
+				t.Fatalf("stale --confirm-preview (%s) sent writes: fipPosts=%d vmPosts=%d", tc.lang, cloud.fipPosts.Load(), cloud.vmPosts.Load())
+			}
+			if !strings.Contains(errOut, tc.wantWarn) || !strings.Contains(errOut, shiftedDeployFIP) || !strings.Contains(errOut, tc.wantTokLbl+newToken) {
+				t.Fatalf("stale --confirm-preview stderr (%s) missing warning, shifted FIP %q, or token %q:\n%s", tc.lang, shiftedDeployFIP, newToken, errOut)
+			}
+		})
+	}
+
+	t.Run("tools_call_deploy_yes_drift_json", func(t *testing.T) {
+		cloud.reset(2, false)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		newProcess()
+		code, out, errOut := runCLI(t, "", "tools", "call", "deploy", "--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("tools call deploy --yes --json drift exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+		}
+		if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
+			t.Fatalf("tools call deploy --yes --json drift sent writes: fipPosts=%d vmPosts=%d", cloud.fipPosts.Load(), cloud.vmPosts.Load())
+		}
+		lines := strings.Split(strings.TrimSpace(errOut), "\n")
+		var env struct {
+			Error struct {
+				Reason  string         `json:"reason"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+			t.Fatalf("unmarshal tools call deploy stderr JSON: %v\n%s", err, errOut)
+		}
+		if env.Error.Reason != clerrors.CodeConfirmationRequired {
+			t.Fatalf("tools call deploy error.reason = %q, want %q", env.Error.Reason, clerrors.CodeConfirmationRequired)
+		}
+		if got, _ := previewParam(t, env.Error.Details["preview"], "floating_ip_name"); got != shiftedDeployFIP {
+			t.Fatalf("tools call deploy updated floating_ip_name = %#v, want %q", got, shiftedDeployFIP)
+		}
+		if tok, _ := env.Error.Details["preview_token"].(string); tok != newToken {
+			t.Fatalf("tools call deploy updated preview_token = %q, want %q", tok, newToken)
+		}
+	})
+
+	// 3. Stable confirmation with the updated token sends the exact confirmed FIP name in POST.
+	t.Run("deploy_confirmed_new_token_posts_exact_fip_name", func(t *testing.T) {
+		cloud.reset(1, true)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		newProcess()
+		_, _, _ = runCLI(t, "", "deploy", "--confirm-preview", newToken, "--yes", "--json")
+		got := cloud.createdNames()
+		if len(got) != 1 || got[0] != shiftedDeployFIP {
+			t.Fatalf("POST /floating-ips names = %v, want [%q]", got, shiftedDeployFIP)
+		}
+		if cloud.vmPosts.Load() != 1 {
+			t.Fatalf("vmPosts = %d, want 1", cloud.vmPosts.Load())
+		}
+	})
+
+	// 4. Native 'evo vm create --yes --json' also stops with exit 3 and 0 POSTs on FIP drift.
+	t.Run("vm_create_yes_drift_json", func(t *testing.T) {
+		baseVMFIP := provision.DefaultBootFIPName("drift-vm")
+		shiftedVMFIP := baseVMFIP + "1"
+		cloud.baseFIPName = baseVMFIP
+		cloud.reset(2, false)
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		newProcess()
+		code, out, errOut := runCLI(t, "", "vm", "create", "drift-vm", "--meta", "public_key="+vmCreateOwnerKey, "--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("vm create --yes --json exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+		}
+		if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
+			t.Fatalf("vm create sent writes on drift: fipPosts=%d vmPosts=%d", cloud.fipPosts.Load(), cloud.vmPosts.Load())
+		}
+		lines := strings.Split(strings.TrimSpace(errOut), "\n")
+		var env struct {
+			Error struct {
+				Reason  string         `json:"reason"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+			t.Fatalf("unmarshal vm create stderr JSON: %v\n%s", err, errOut)
+		}
+		if env.Error.Reason != clerrors.CodeConfirmationRequired {
+			t.Fatalf("vm create error.reason = %q, want %q", env.Error.Reason, clerrors.CodeConfirmationRequired)
+		}
+		if got, _ := previewParam(t, env.Error.Details["preview"], "floating_ip_name"); got != shiftedVMFIP {
+			t.Fatalf("vm create updated floating_ip_name = %#v, want %q", got, shiftedVMFIP)
 		}
 	})
 }

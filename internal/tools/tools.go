@@ -1887,8 +1887,8 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			}
 
 			deployErr := eng.Deploy(deployCtx, opts)
-			if _, changed := engine.AsFIPChoiceChanged(deployErr); changed {
-				return s.deployFloatingIPChangedAnswer(ctx, args, eng, false)
+			if changedErr, changed := engine.AsFIPChoiceChanged(deployErr); changed {
+				return s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, changedErr.Expected.Name, changedErr.Actual.Name)
 			}
 			if ask, ok := floatingip.AsAsk(deployErr); ok {
 				return s.addressQuestion(ctx, "deploy", eng, ask, map[string]any{"log": buf.String()}), false
@@ -2213,9 +2213,35 @@ func deployPreviewKey(ctx context.Context, eng *engine.Engine) string {
 	return "deploy|" + eng.StateDir + "|" + proj
 }
 
-func (s *Registry) deployFloatingIPChangedAnswer(ctx context.Context, args map[string]any, eng *engine.Engine, expired bool) (string, bool) {
+func deployChoiceSigFIPName(sig string) string {
+	_, after, ok := strings.Cut(sig, "|name=")
+	if !ok {
+		return ""
+	}
+	name, err := strconv.Unquote(after)
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
+func deployFIPChangedCLIHint(nextName string) string {
+	if nextName != "" {
+		return i18n.Tf(
+			"Review the updated preview (floating IP %s) and confirm again by re-running 'evo deploy'.",
+			"Проверьте обновлённое превью (floating IP %s) и подтвердите ещё раз, повторив 'evo deploy'.",
+			quoteCloud(nextName),
+		)
+	}
+	return i18n.T(
+		"Review the updated preview and confirm again by re-running 'evo deploy'.",
+		"Проверьте обновлённое превью и подтвердите ещё раз, повторив 'evo deploy'.",
+	)
+}
+
+func (s *Registry) deployFloatingIPChangedAnswerWithNames(ctx context.Context, args map[string]any, eng *engine.Engine, expired bool, prevName, nextName string) (string, bool) {
 	s.forgetPreviewSig(ctx, deployPreviewKey(ctx, eng))
-	answer, err := s.deployAnswer(ctx, args, eng)
+	answer, shownChoice, err := s.deployAnswerChoice(ctx, args, eng)
 	if err != nil {
 		return s.deployRefusal(eng, err, nil), true
 	}
@@ -2223,12 +2249,17 @@ func (s *Registry) deployFloatingIPChangedAnswer(ctx context.Context, args map[s
 	if json.Unmarshal([]byte(answer), &m) != nil {
 		return answer, true
 	}
+	if nextName == "" && shownChoice != nil {
+		nextName = shownChoice.Name
+	}
 	if expired {
 		m["warning"] = i18n.T("The previous preview expired or is no longer available. Review the updated preview and confirm again.",
 			"Предыдущее превью устарело или больше недоступно. Проверьте обновлённое превью и подтвердите снова.")
 	} else {
-		m["warning"] = i18n.T("The floating IP selection changed since the previous preview. Review the updated preview and confirm again.",
-			"Выбор floating IP изменился после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.")
+		m["warning"] = fipSelectionChangeWarning(prevName, nextName)
+	}
+	if callerOf(ctx) != nil {
+		m["hint"] = deployFIPChangedCLIHint(nextName)
 	}
 	return toJSON(m), true
 }
@@ -2253,16 +2284,16 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	case previewSigAbsent:
 		return nil, "", false
 	case previewSigStale:
-		if directCLIYes {
+		if directCLIYes && previewToken == "" {
 			return nil, "", false
 		}
-		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng, true)
+		ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, true, "", "")
 		return nil, ans, true
 	case previewSigConflict:
-		if directCLIYes {
+		if directCLIYes && previewToken == "" {
 			return nil, "", false
 		}
-		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng, false)
+		ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, "", "")
 		return nil, ans, true
 	}
 	var currentSig string
@@ -2283,11 +2314,22 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		return nil, "", false
 	}
 	if currentSig != priorSig {
-		ans, _ := s.deployFloatingIPChangedAnswer(ctx, args, eng, false)
+		ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, deployChoiceSigFIPName(priorSig), currentChoice.Name)
 		return nil, ans, true
 	}
 	s.forgetPreviewToken(ctx, key, previewToken)
 	return &currentChoice, "", false
+}
+
+type deployPreviewMismatchError struct {
+	answer string
+}
+
+func (e *deployPreviewMismatchError) Error() string {
+	return i18n.T(
+		"The previous preview expired or is no longer available.",
+		"Предыдущее превью устарело или больше недоступно.",
+	)
 }
 
 // deployLive is 'evo deploy': the engine shows its steps, its prompts and
@@ -2321,8 +2363,32 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 			if err != nil {
 				return false, err
 			}
+			if !c.DryRun {
+				if suppliedTok := stringArg(args, "preview_token"); suppliedTok != "" {
+					var m map[string]any
+					currentTok := ""
+					if json.Unmarshal([]byte(answer), &m) == nil {
+						currentTok, _ = m["preview_token"].(string)
+					}
+					if currentTok == "" || suppliedTok != currentTok {
+						if m != nil {
+							nextName := ""
+							if fipChoice != nil {
+								nextName = fipChoice.Name
+							}
+							m["warning"] = i18n.T(
+								"The previous preview expired or is no longer available. Review the updated preview and confirm again.",
+								"Предыдущее превью устарело или больше недоступно. Проверьте обновлённое превью и подтвердите снова.",
+							)
+							m["hint"] = deployFIPChangedCLIHint(nextName)
+							answer = toJSON(m)
+						}
+						return false, &deployPreviewMismatchError{answer: answer}
+					}
+				}
+			}
 			ok, err := c.ask(ctx, answer, redeploy)
-			if ok && err == nil && !c.Yes && fipChoice != nil {
+			if ok && err == nil && fipChoice != nil {
 				shownFIP = *fipChoice
 			}
 			return ok, err
@@ -2330,11 +2396,12 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 	})
 	fields := deployResultFields(deployment)
 	if err != nil {
-		if _, changed := engine.AsFIPChoiceChanged(err); changed {
-			err = clierrors.Wrap(clierrors.CodeConfirmationRequired,
-				i18n.T("The floating IP selection changed after the preview.", "Выбор floating IP изменился после показанного превью."),
-				i18n.T("Review the updated preview and confirm again by re-running 'evo deploy'.", "Запустите 'evo deploy' снова, проверьте обновлённое превью и подтвердите ещё раз."),
-				err)
+		var mismatch *deployPreviewMismatchError
+		if stderrors.As(err, &mismatch) {
+			return mismatch.answer, true
+		}
+		if changedErr, changed := engine.AsFIPChoiceChanged(err); changed {
+			return s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, changedErr.Expected.Name, changedErr.Actual.Name)
 		}
 		return failed(ctx, err, deployFields(err, fields)), true
 	}
