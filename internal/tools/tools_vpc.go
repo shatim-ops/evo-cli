@@ -332,7 +332,7 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		opID := strings.TrimSpace(op.ID)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
 			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: opID}
-			return deleteOperationRefused(watch, msg, code)
+			return deleteOperationRefused(ctx, watch, msg, code)
 		}
 		p.deleteDone = opID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
 		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": opID}

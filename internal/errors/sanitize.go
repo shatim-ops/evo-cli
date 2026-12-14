@@ -362,7 +362,31 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			return true
 		}
 	}
+	if isUUID {
+		return false
+	}
 	return SanitizeCloudBodyWithExtra(val, extraSecrets...) != val
+}
+
+// SanitizeCloudIdentifier sanitizes a cloud-supplied identifier (such as an
+// operation ID or resource ID) while preserving ordinary non-secret UUIDs
+// even when another UUID is present in the process secret registry.
+func SanitizeCloudIdentifier(val string, extraSecrets ...string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return ""
+	}
+	if headerUUIDRe.MatchString(trimmed) {
+		if EchoesActiveSecret(trimmed, extraSecrets...) {
+			return redactedPlaceholder
+		}
+		return trimmed
+	}
+	clean := SanitizeCloudBodyWithExtra(trimmed, extraSecrets...)
+	if IsOmittedBody(clean) || EchoesActiveSecret(clean, extraSecrets...) {
+		return redactedPlaceholder
+	}
+	return clean
 }
 
 func sanitizeCloudBody(body string, extraSecrets []string) string {

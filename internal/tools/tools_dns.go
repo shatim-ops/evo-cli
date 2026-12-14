@@ -991,7 +991,7 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 		}
 		watch := opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", read)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-			return deleteOperationRefused(watch, msg, code)
+			return deleteOperationRefused(ctx, watch, msg, code)
 		}
 		return deleteOutcome(ctx, args, watch)
 	}}, nil

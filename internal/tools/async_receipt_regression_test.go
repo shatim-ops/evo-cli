@@ -23,9 +23,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -2673,4 +2675,255 @@ func TestRouteDelete_FinishedDeleteSendHonorsContextCancelAndReleasesLock(t *tes
 	if isErr2 || posts.Load() != 1 || m2["operation_id"] != nextOp {
 		t.Fatalf("second vpc_route_create after lock release: isErr=%v posts=%d\n%s", isErr2, posts.Load(), text2)
 	}
+}
+
+type staticBearerProvider string
+
+func (p staticBearerProvider) Token(context.Context) (auth.Token, error) {
+	return auth.Token{Value: string(p), ExpiresAt: clock.Now().Add(time.Hour)}, nil
+}
+
+// Regression tests for QA-2909-R2-01 (HTTP 200 op.Error secret leakage) and
+// QA-2909-R2-02 (<nil> message and empty operation id in ca_deploy diagnostics),
+// plus vpc_route_delete HTTP 200 op.Error secret masking.
+func TestCaDeployAndVpcRouteDelete_HTTP200OpErrorMaskingAndDiagnostics(t *testing.T) {
+	faultToolsIsolate(t)
+	const (
+		bearerTok = "TOOLS-SYNTH-BEARER-2909-9988"
+		envSecret = "TOOLS-SYNTH-SECRET-2909-7766"
+		opUUID    = "00000009-aaaa-4bbb-8ccc-123456789012"
+	)
+	t.Setenv("CLOUDRU_SECRET", envSecret)
+
+	newReg := func(t *testing.T, api http.RoundTripper) (*Registry, string) {
+		t.Helper()
+		old := httpretry.DefaultBase
+		httpretry.DefaultBase = api
+		t.Cleanup(func() { httpretry.DefaultBase = old })
+		root := t.TempDir()
+		r := New(func(over map[string]any) (*engine.Engine, error) {
+			pid := raProject
+			if p, _ := over["ProjectID"].(string); p != "" {
+				pid = p
+			}
+			var buf bytes.Buffer
+			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
+			cloud.SetToken(bearerTok)
+			return &engine.Engine{
+				Config:   config.Config{ProjectID: pid, Region: "ru.AZ-1", KeyID: "k-qa-2909", Secret: envSecret},
+				Auth:     staticBearerProvider(bearerTok),
+				Cloud:    cloud,
+				Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+				StateDir: root,
+			}, nil
+		})
+		r.SetStateDir(root)
+		return r, root
+	}
+
+	t.Run("ca_deploy_http200_op_error_masks_reflected_secrets", func(t *testing.T) {
+		oldLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(oldLang) })
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			t.Run(lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					if req.Method == http.MethodPost && req.URL.Path == "/v2/containers" {
+						fmt.Fprintf(rec, `{"id":%q,"error":{"code":13,"message":"qa-failure Authorization: Bearer %s secret %s"}}`, opUUID, bearerTok, envSecret)
+						return rec.Result(), nil
+					}
+					http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+					return rec.Result(), nil
+				})
+				r, root := newReg(t, api)
+				tl, ok := r.Lookup("ca_deploy")
+				if !ok {
+					t.Fatal("ca_deploy missing")
+				}
+				args := map[string]any{"name": "qa-demo", "image": "nginx:1.27", "confirmed": true}
+
+				// MCP surface.
+				textMCP, isErrMCP := tl.Handler(context.Background(), args)
+				if !isErrMCP {
+					t.Fatalf("MCP expected error, got: %s", textMCP)
+				}
+				for _, bad := range []string{bearerTok, envSecret, `"status":"deploying"`} {
+					if strings.Contains(textMCP, bad) {
+						t.Fatalf("MCP (%s) contained forbidden %q:\n%s", lang, bad, textMCP)
+					}
+				}
+				if !strings.Contains(textMCP, "[REDACTED]") {
+					t.Fatalf("MCP (%s) missing [REDACTED]:\n%s", lang, textMCP)
+				}
+				mMCP := parseAnswer(t, textMCP)
+				if mMCP["reason"] != clierrors.CodeAPIError || mMCP["platform_code"] != float64(13) || mMCP["operation_id"] != opUUID {
+					t.Fatalf("MCP (%s) unexpected fields: %s", lang, textMCP)
+				}
+				untrustedStr := fmt.Sprint(mMCP["_untrusted"])
+				for _, f := range []string{"error", "hint", "operation_id"} {
+					if !strings.Contains(untrustedStr, f) {
+						t.Fatalf("MCP (%s) _untrusted missing %q: %s", lang, f, textMCP)
+					}
+				}
+
+				// CLI Caller surface.
+				caller := &Caller{}
+				textCLI, isErrCLI := tl.Handler(WithCaller(context.Background(), caller), args)
+				if !isErrCLI {
+					t.Fatalf("CLI expected error, got text=%s", textCLI)
+				}
+				for _, bad := range []string{bearerTok, envSecret} {
+					if strings.Contains(textCLI, bad) || (caller.Err != nil && strings.Contains(caller.Err.Error(), bad)) {
+						t.Fatalf("CLI (%s) leaked %q: text=%s err=%v", lang, bad, textCLI, caller.Err)
+					}
+				}
+				if !strings.Contains(textCLI, "[REDACTED]") {
+					t.Fatalf("CLI (%s) text missing [REDACTED]: %s", lang, textCLI)
+				}
+				if files, _ := filepath.Glob(filepath.Join(MadeDir(root), "*.json")); len(files) != 0 {
+					t.Fatalf("expected 0 made/ files, got %v", files)
+				}
+			})
+		}
+	})
+
+	t.Run("ca_deploy_http200_op_error_masks_secret_in_op_id", func(t *testing.T) {
+		oldLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(oldLang) })
+		i18n.SetLang(i18n.EN)
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			if req.Method == http.MethodPost && req.URL.Path == "/v2/containers" {
+				fmt.Fprintf(rec, `{"id":"op-%s","error":{"code":"ERR_%s","message":"failed"}}`, envSecret, bearerTok)
+				return rec.Result(), nil
+			}
+			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			return rec.Result(), nil
+		})
+		r, _ := newReg(t, api)
+		m, text, isErr := callNamed(t, r, "ca_deploy", map[string]any{"name": "qa-demo", "image": "nginx:1.27", "confirmed": true})
+		if !isErr || m["reason"] != clierrors.CodeAPIError {
+			t.Fatalf("expected API_ERROR, got isErr=%v text=%s", isErr, text)
+		}
+		for _, bad := range []string{bearerTok, envSecret} {
+			if strings.Contains(text, bad) {
+				t.Fatalf("leaked %q in op_id/code error:\n%s", bad, text)
+			}
+		}
+		if !strings.Contains(text, "[REDACTED]") {
+			t.Fatalf("missing [REDACTED]:\n%s", text)
+		}
+	})
+
+	t.Run("ca_deploy_http200_op_error_without_message_has_no_nil", func(t *testing.T) {
+		oldLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(oldLang) })
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			t.Run(lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					if req.Method == http.MethodPost && req.URL.Path == "/v2/containers" {
+						fmt.Fprintf(rec, `{"id":%q,"error":{"code":13}}`, opUUID)
+						return rec.Result(), nil
+					}
+					http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+					return rec.Result(), nil
+				})
+				r, _ := newReg(t, api)
+				m, text, isErr := callNamed(t, r, "ca_deploy", map[string]any{"name": "qa-demo", "image": "nginx:1.27", "confirmed": true})
+				if !isErr || m["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("(%s) expected API_ERROR, got isErr=%v text=%s", lang, isErr, text)
+				}
+				if strings.Contains(text, "<nil>") {
+					t.Fatalf("(%s) output contains <nil>:\n%s", lang, text)
+				}
+				if !strings.Contains(stringArg(m, "error"), "13") || m["platform_code"] != float64(13) {
+					t.Fatalf("(%s) expected platform code 13 in error and platform_code:\n%s", lang, text)
+				}
+			})
+		}
+	})
+
+	t.Run("ca_deploy_http200_op_error_without_id_omits_empty_operation_clause", func(t *testing.T) {
+		oldLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(oldLang) })
+		for _, rawID := range []string{"", "   "} {
+			for _, lang := range []string{i18n.EN, i18n.RU} {
+				t.Run(fmt.Sprintf("%s_id_%q", lang, rawID), func(t *testing.T) {
+					i18n.SetLang(lang)
+					api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if req.Method == http.MethodPost && req.URL.Path == "/v2/containers" {
+							if rawID == "" {
+								io.WriteString(rec, `{"error":{"code":13,"message":"not accepted"}}`)
+							} else {
+								fmt.Fprintf(rec, `{"id":%q,"error":{"code":13,"message":"not accepted"}}`, rawID)
+							}
+							return rec.Result(), nil
+						}
+						http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+						return rec.Result(), nil
+					})
+					r, _ := newReg(t, api)
+					m, text, isErr := callNamed(t, r, "ca_deploy", map[string]any{"name": "qa-demo", "image": "nginx:1.27", "confirmed": true})
+					if !isErr || m["reason"] != clierrors.CodeAPIError {
+						t.Fatalf("expected API_ERROR, got isErr=%v text=%s", isErr, text)
+					}
+					for _, bad := range []string{`(operation "")`, `(операция "")`, `(operation \"\")`, `(операция \"\")`} {
+						if strings.Contains(text, bad) {
+							t.Fatalf("output contains empty operation clause %q:\n%s", bad, text)
+						}
+					}
+					if m["operation_id"] != nil {
+						t.Fatalf("expected no operation_id field, got %v in %s", m["operation_id"], text)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("vpc_route_delete_http200_op_error_masks_reflected_secrets", func(t *testing.T) {
+		oldLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(oldLang) })
+		i18n.SetLang(i18n.EN)
+		const routeID = "00000000-0000-4000-8000-00000000a555"
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC+"/routes/static":
+				fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"10.88.0.0/24"}]}`, routeID)
+			case req.Method == http.MethodDelete && req.URL.Path == "/v1/vpcs/"+faultVPC+"/routes/static/"+routeID:
+				fmt.Fprintf(rec, `{"id":%q,"done":true,"error":{"code":13,"message":"route delete refused Authorization: Bearer %s secret %s"}}`, opUUID, bearerTok, envSecret)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+		r, _ := newReg(t, api)
+		m, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+			"vpc_id":    faultVPC,
+			"route_id":  routeID,
+			"confirmed": true,
+		})
+		if !isErr || m["reason"] != clierrors.CodeAPIError {
+			t.Fatalf("vpc_route_delete expected API_ERROR, got isErr=%v text=%s", isErr, text)
+		}
+		for _, bad := range []string{bearerTok, envSecret} {
+			if strings.Contains(text, bad) {
+				t.Fatalf("vpc_route_delete leaked %q:\n%s", bad, text)
+			}
+		}
+		if !strings.Contains(text, "[REDACTED]") {
+			t.Fatalf("vpc_route_delete missing [REDACTED]:\n%s", text)
+		}
+	})
 }

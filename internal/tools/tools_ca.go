@@ -221,18 +221,23 @@ func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan
 		op, err := cli.Create(ctx, req)
 		if err == nil && op != nil {
 			if msg, code, failed := opFailure(op.Error); failed {
-				opID := strings.TrimSpace(op.ID)
+				opID := sanitizeOpID(ctx, op.ID)
+				detail, cleanCode := formatOpFailureDetail(ctx, msg, code)
+				opSuffix := ""
+				if opID != "" {
+					opSuffix = i18n.Tf(" (operation %s)", " (операция %s)", quoteCloud(opID))
+				}
 				e := clierrors.New(clierrors.CodeAPIError,
-					i18n.Tf("Cloud.ru did not deploy container app %q: %s (operation %s)",
-						"Cloud.ru не развернул приложение %q: %s (операция %s)",
-						name, quoteCloud(fmt.Sprint(msg)), quoteCloud(opID)),
+					i18n.Tf("Cloud.ru did not deploy container app %q: %s%s",
+						"Cloud.ru не развернул приложение %q: %s%s",
+						name, detail, opSuffix),
 					i18n.T("ca_get shows the state of the app.", "Состояние приложения показывает ca_get."))
 				fields := map[string]any{"name": name, apiRefusedField: true}
 				if opID != "" {
 					fields["operation_id"] = opID
 				}
-				if code != nil {
-					fields["platform_code"] = code
+				if cleanCode != nil {
+					fields["platform_code"] = cleanCode
 				}
 				return errAnswer(e, fields), true
 			}
@@ -395,13 +400,22 @@ func (s *Registry) planCaStartStop(action string) Planner {
 // is gone (CLAUDE.md §6, axis 2; Астра #1813).
 func caStartStopAnswer(ctx context.Context, cli *containerapp.Client, name, action string, op *containerapp.Operation) (string, bool) {
 	if msg, code, failed := opFailure(op.Error); failed {
+		opID := sanitizeOpID(ctx, op.ID)
+		detail, cleanCode := formatOpFailureDetail(ctx, msg, code)
+		opSuffix := ""
+		if opID != "" {
+			opSuffix = i18n.Tf(" (operation %s)", " (операция %s)", quoteCloud(opID))
+		}
 		e := clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("Cloud.ru did not %s container app %q: %s (operation %s)", "Cloud.ru не выполнил %s приложения %q: %s (операция %s)",
-				action, name, quoteCloud(fmt.Sprint(msg)), op.ID),
+			i18n.Tf("Cloud.ru did not %s container app %q: %s%s", "Cloud.ru не выполнил %s приложения %q: %s%s",
+				action, name, detail, opSuffix),
 			i18n.T("ca_get shows the state of the app.", "Состояние приложения показывает ca_get."))
-		fields := map[string]any{"name": name, "action": action, "operation_id": op.ID}
-		if code != nil {
-			fields["platform_code"] = code
+		fields := map[string]any{"name": name, "action": action}
+		if opID != "" {
+			fields["operation_id"] = opID
+		}
+		if cleanCode != nil {
+			fields["platform_code"] = cleanCode
 		}
 		return errAnswer(e, fields), true
 	}
