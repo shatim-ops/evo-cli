@@ -7,7 +7,6 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -469,25 +468,8 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	// The backups of the source, read once for preview and pre-create check.
-	ofSource := func(ctx context.Context) ([]map[string]any, error) {
-		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]map[string]any, 0, len(all))
-		for _, b := range all {
-			if row := backupRow(b); classifyBackupSource(row, src.kind, src.id) == backupSourceExact {
-				out = append(out, map[string]any{"id": row["id"], "name": row["name"], "status": row["state"],
-					"created_at": row["created_at"], "size_mb": row["size_mb"]})
-			}
-		}
-		return out, nil
-	}
-	// Strict post-send reconciliation shared with doctor: requires exact source
-	// (canonical resource_id + resource_type), uniqueness (no duplicate or
-	// unknown-source same-name rows), and a usable non-blank backup id.
-	recoverSource := func(ctx context.Context) ([]map[string]any, error) {
+	// Read the project's backups once for pre-create checks and preview counts.
+	listRows := func(ctx context.Context) ([]map[string]any, error) {
 		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
 		if err != nil {
 			return nil, err
@@ -496,34 +478,40 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		for _, b := range all {
 			rows = append(rows, backupRow(b))
 		}
-		match := matchBackupCreateRows(rows, name, src.kind, src.id)
-		if match.total() == 0 {
-			return nil, nil
-		}
-		if match.total() > 1 {
-			return nil, errors.New(i18n.T("multiple matching backups", "найдено несколько подходящих копий"))
-		}
-		if len(match.exact) != 1 || len(match.unknown) > 0 {
-			return nil, errors.New(i18n.T("backup source details are incomplete", "данные источника резервной копии неполные"))
-		}
-		row := match.exact[0]
-		rid := strings.TrimSpace(stringArg(row, "id"))
-		if rid == "" {
-			return nil, errors.New(i18n.T("backup has no usable id", "у резервной копии нет пригодного id"))
-		}
-		return []map[string]any{{"id": rid, "name": row["name"], "status": row["state"],
-			"created_at": row["created_at"], "size_mb": row["size_mb"]}}, nil
+		return rows, nil
 	}
-	kept, err := ofSource(ctx)
+	// Strict reconciliation shared across pre-create checks, post-send recovery,
+	// and doctor: requires exact source (canonical resource_id + resource_type),
+	// uniqueness (no duplicate or unknown-source same-name rows), and a usable
+	// non-blank backup id.
+	recoverSource := func(ctx context.Context) ([]map[string]any, error) {
+		rows, err := listRows(ctx)
+		if err != nil {
+			return nil, err
+		}
+		matched, err := resolveBackupCreateMatch(rows, name, src.kind, src.id)
+		if err != nil || matched == nil {
+			return nil, err
+		}
+		return []map[string]any{matched}, nil
+	}
+	rows, err := listRows(ctx)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("list the backups of %s: %w", "список копий %s: %w"), quoteCloud(src.id), err)
 	}
+	if matched, err := resolveBackupCreateMatch(rows, name, src.kind, src.id); err != nil {
+		return nil, err
+	} else if matched != nil {
+		return answered(backupOfTheName(matched)), nil
+	}
+	keptCount := 0
 	sizeMB := 0.0
-	for _, b := range kept {
-		if b["name"] == name {
-			return answered(backupOfTheName(b)), nil
+	for _, row := range rows {
+		rowState := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		if !statusGone(rowState) && classifyBackupSource(row, src.kind, src.id) == backupSourceExact {
+			keptCount++
+			sizeMB += numberOf(row["size_mb"])
 		}
-		sizeMB += numberOf(b["size_mb"])
 	}
 	req := provision.CreateBackupReq{Name: name, Description: stringArg(args, "description"), ProjectID: eng.Config.ProjectID,
 		Resource: provision.BackupResource{ResourceID: src.id, ResourceType: src.kind}}
@@ -531,7 +519,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 		"name": name, "resource_type": src.kind, "resource_state": src.state,
 		"type": i18n.T("chosen by the platform: full or incremental", "выбирает платформа: полная или инкрементальная"), "resource_id": src.id, "resource_name": src.name,
 		"resource_size_gb": src.sizeGB, "resource_disks": src.disks,
-		"backups_of_resource": len(kept), "backups_of_resource_size_mb": sizeMB,
+		"backups_of_resource": keptCount, "backups_of_resource_size_mb": sizeMB,
 		"kept":     i18n.T("until it is deleted: the platform keeps backups with no term", "пока её не удалят: платформа хранит копии бессрочно"),
 		"outlives": i18n.T("the source: a backup stays, and is billed, after its source is deleted", "исходный ресурс: копия остаётся и тарифицируется после его удаления"),
 	}
@@ -631,7 +619,59 @@ func matchBackupCreateRows(rows []map[string]any, name, wantType, wantID string)
 			out.ids = append(out.ids, quoteCloud(id))
 		}
 	}
+	slices.Sort(out.ids)
 	return out
+}
+
+func backupMissingIDError(name string) error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.Tf("a backup named %s already exists for this source in backup_list without a usable backup ID: no new backup was made",
+			"в списке резервных копий уже есть копия с именем %s для этого источника без пригодного ID резервной копии: новая копия не сделана",
+			quoteCloud(name)),
+		i18n.T("Check backup_list before retrying, or take another name.",
+			"Проверьте список копий (evo backup list) перед повтором или выберите другое имя."))
+}
+
+// resolveBackupCreateMatch evaluates backup_list rows against the requested
+// backup name and source using matchBackupCreateRows (shared with doctor).
+// It returns (nil, nil) when no live backup could match, a normalized row with
+// a trimmed non-blank id when a unique exact match exists, or a diagnostic
+// API_ERROR on ambiguity, incomplete source details, or an unusable blank id.
+func resolveBackupCreateMatch(rows []map[string]any, name, wantType, wantID string) (map[string]any, error) {
+	match := matchBackupCreateRows(rows, name, wantType, wantID)
+	switch {
+	case match.total() == 0:
+		return nil, nil
+	case match.total() > 1:
+		msg := i18n.Tf("multiple backups named %s already exist in backup_list and may belong to this source (%d matches): no new backup was made",
+			"в списке резервных копий уже есть несколько копий с именем %s, которые могут относиться к этому источнику (совпадений: %d): новая копия не сделана",
+			quoteCloud(name), match.total())
+		if len(match.ids) > 0 {
+			msg += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(match.ids, ", ")
+		}
+		return nil, clierrors.New(clierrors.CodeAPIError, msg,
+			i18n.T("Check backup_list and backup_get to identify the existing backup, or take another name.",
+				"Проверьте список и карточку копий (evo backup list, evo backup get), чтобы определить существующую копию, или выберите другое имя."))
+	case len(match.exact) != 1 || len(match.unknown) > 0:
+		return nil, clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("a backup named %s already exists in backup_list without complete source details (resource_id/resource_type): evo cannot tell whether it belongs to this source, so no new backup was made",
+				"в списке резервных копий уже есть копия с именем %s без полных данных источника (resource_id/resource_type): evo не может определить, относится ли она к этому источнику, поэтому новая копия не сделана",
+				quoteCloud(name)),
+			i18n.T("Check backup_list and backup_get before retrying, or take another name.",
+				"Проверьте список и карточку копий (evo backup list, evo backup get) перед повтором или выберите другое имя."))
+	}
+	row := match.exact[0]
+	rid := strings.TrimSpace(stringArg(row, "id"))
+	if rid == "" {
+		return nil, backupMissingIDError(name)
+	}
+	return map[string]any{
+		"id":         rid,
+		"name":       row["name"],
+		"status":     firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state")),
+		"created_at": row["created_at"],
+		"size_mb":    row["size_mb"],
+	}, nil
 }
 
 // backupOfTheName is the answer when a backup of the source has the name
@@ -641,11 +681,14 @@ func matchBackupCreateRows(rows []map[string]any, name, wantType, wantID string)
 // call waits for it to go, or takes another name. None is a success that
 // would let an agent change the resource «under a backup» it has not got.
 func backupOfTheName(b map[string]any) (string, bool) {
-	id, _ := b["id"].(string)
+	id := strings.TrimSpace(stringArg(b, "id"))
+	if id == "" {
+		return errResult(backupMissingIDError(stringArg(b, "name"))), true
+	}
 	st, _ := b["status"].(string)
 	switch st {
 	case "created":
-		return backupExists(b), false
+		return backupExists(b, id), false
 	case "creating", "updating":
 		ans := map[string]any{"status": "creating", "backup_id": id, "name": b["name"], "state": st, "created_at": b["created_at"],
 			"note": i18n.Tf("A backup of the source with this name, asked for at %v, is still being made: no second one was asked for. backup_get shows when it is created.",
@@ -667,8 +710,8 @@ func backupOfTheName(b map[string]any) (string, bool) {
 
 // backupExists is the answer of a repeat: the backup of the source by the
 // name, its age, and that no new backup was made (conclusion 164, У1).
-func backupExists(b map[string]any) string {
-	ans := map[string]any{"status": "already_exists", "backup_id": b["id"], "name": b["name"], "state": b["status"], "created_at": b["created_at"]}
+func backupExists(b map[string]any, id string) string {
+	ans := map[string]any{"status": "already_exists", "backup_id": id, "name": b["name"], "state": b["status"], "created_at": b["created_at"]}
 	if at, err := time.Parse(time.RFC3339, fmt.Sprint(b["created_at"])); err == nil {
 		days := int(math.Floor(clock.Now().Sub(at).Hours() / 24))
 		ans["age_days"] = days
