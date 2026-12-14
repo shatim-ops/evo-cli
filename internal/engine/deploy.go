@@ -1269,8 +1269,15 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		return "", "", askAddress(err)
 	}
 	if f != nil {
-		if fipConfirmedOnVM(f, vmID, "") && f.IPAddress != "" {
+		var ifaceID string
+		if f.Bound() && f.BoundVMID() != vmID {
+			ifaceID = e.primaryInterfaceID(ctx, vmID)
+		}
+		if fipConfirmedOnVM(f, f.ID, vmID, ifaceID) && f.IPAddress != "" {
 			return f.IPAddress, f.ID, nil
+		}
+		if fipBoundElsewhere(f, vmID, ifaceID) {
+			return "", f.ID, fipBoundElsewhereError(fipDisplay(f), vmID)
 		}
 		return e.attachToPrimary(ctx, f, vmID, projectID)
 	}
@@ -1386,34 +1393,63 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		return "", "", fmt.Errorf(i18n.T("create floating IP: %w", "создание floating IP: %w"), err)
 	}
 
-	// Poll until floating IP is active.
+	// Poll until floating IP is confirmed bound to this VM or its primary
+	// interface in an active/in_use state. Unconfirmed binding stops before SSH
+	// while keeping fipID so destroy releases it and a retry does not reserve a
+	// second address.
 	fipID := fip.ID
+	knownIP := fip.IPAddress
 	for attempt := 0; attempt < 12; attempt++ {
-		if fip.State == "in_use" || fip.State == "active" {
-			return fip.IPAddress, fipID, nil
+		if fipIDMismatch(fip, fipID) {
+			return "", fipID, fipIDMismatchError(fip.ID, fipID, vmID)
+		}
+		if fipBoundElsewhere(fip, vmID, ifaceID) {
+			return "", fipID, fipBoundElsewhereError(fipDisplay(fip), vmID)
+		}
+		if fipConfirmedOnVM(fip, fipID, vmID, ifaceID) {
+			if ip := firstNonEmpty(fip.IPAddress, knownIP); ip != "" {
+				return ip, fipID, nil
+			}
 		}
 		if attempt == 0 {
-			report(i18n.T("Waiting for floating IP %s to attach...", "Ожидание привязки floating IP %s..."), fip.IPAddress)
+			report(i18n.T("Waiting for floating IP %s to attach...", "Ожидание привязки floating IP %s..."), fipDisplay(fip))
 		} else if attempt%fipProgressEvery == 0 {
 			report(i18n.T("Still waiting for floating IP %s (state %q, %s)", "Всё ещё ждём floating IP %s (состояние %q, %s)"),
-				fip.IPAddress, fip.State, elapsed())
+				fipDisplay(fip), fip.State, elapsed())
 		}
 		select {
 		case <-ctx.Done():
-			return fip.IPAddress, fipID, ctx.Err()
+			return knownIP, fipID, ctx.Err()
 		case <-time.After(t.FIPPollInterval):
 		}
 		updated, err := cloud.GetFloatingIP(ctx, fipID)
 		if err != nil {
 			continue
 		}
-		fip = updated
+		if updated != nil {
+			fip = updated
+			if fip.IPAddress != "" {
+				knownIP = fip.IPAddress
+			}
+		}
+	}
+	if fipIDMismatch(fip, fipID) {
+		return "", fipID, fipIDMismatchError(fip.ID, fipID, vmID)
+	}
+	if fipBoundElsewhere(fip, vmID, ifaceID) {
+		return "", fipID, fipBoundElsewhereError(fipDisplay(fip), vmID)
+	}
+	if fipConfirmedOnVM(fip, fipID, vmID, ifaceID) {
+		if ip := firstNonEmpty(fip.IPAddress, knownIP); ip != "" {
+			return ip, fipID, nil
+		}
 	}
 
-	// Return whatever IP we got even if state isn't confirmed.
-	report(i18n.T("Floating IP %s not confirmed after %s; continuing", "Привязка floating IP %s не подтвердилась за %s; продолжаем"),
-		fip.IPAddress, elapsed())
-	return fip.IPAddress, fipID, nil
+	return "", fipID, clerrors.New(clerrors.CodeAPIError,
+		i18n.Tf("floating IP %s attachment to VM %s was not confirmed after %s (state %s)",
+			"привязка floating IP %s к ВМ %s не подтверждена за %s (состояние %s)",
+			fipDisplay(fip), vmDisplay(vmID), elapsed(), strconv.Quote(fip.State)),
+		"")
 }
 
 // createBootFIP makes a free floating IP to attach to the VM at creation.
@@ -1653,12 +1689,16 @@ func (e *Engine) releaseBootFIP(fip *provision.FloatingIP, projectID string) err
 func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (string, string, error) {
 	t := e.timings()
 	last := ""
+	expectedFIPID := fip.ID
 	origName := fip.Name
 	knownIP := fip.IPAddress
 	var ifaceID string
 	var ifaceChecked bool
 	for attempt := 0; attempt < 12; attempt++ {
-		if f, err := e.Cloud.GetFloatingIP(ctx, fip.ID); err == nil && f != nil {
+		if f, err := e.Cloud.GetFloatingIP(ctx, expectedFIPID); err == nil && f != nil {
+			if fipIDMismatch(f, expectedFIPID) {
+				return "", expectedFIPID, fipIDMismatchError(f.ID, expectedFIPID, vmID)
+			}
 			fip = f
 			if fip.Name == "" {
 				fip.Name = origName
@@ -1668,17 +1708,17 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 			} else if knownIP != "" {
 				fip.IPAddress = knownIP
 			}
-			if f.Bound() && !f.BoundTo(vmID) && !ifaceChecked {
+			if f.Bound() && f.BoundVMID() != vmID && !ifaceChecked {
 				ifaceID = e.primaryInterfaceID(ctx, vmID)
 				ifaceChecked = true
 			}
-			if fipConfirmedOnVM(f, vmID, ifaceID) {
-				if ip := firstNonEmpty(f.IPAddress, knownIP); ip != "" {
-					return ip, f.ID, nil
-				}
+			if fipBoundElsewhere(f, vmID, ifaceID) {
+				return "", expectedFIPID, fipBoundElsewhereError(fipDisplay(f), vmID)
 			}
-			if f.OnNATGateway() || (ifaceChecked && fipBoundElsewhere(f, vmID, ifaceID)) {
-				return "", f.ID, fipBoundElsewhereError(fipDisplay(f), vmID)
+			if fipConfirmedOnVM(f, expectedFIPID, vmID, ifaceID) {
+				if ip := firstNonEmpty(f.IPAddress, knownIP); ip != "" {
+					return ip, expectedFIPID, nil
+				}
 			}
 		}
 		if fip.State != last {
@@ -1687,32 +1727,62 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 		}
 		select {
 		case <-ctx.Done():
-			return "", fip.ID, ctx.Err()
+			return "", expectedFIPID, ctx.Err()
 		case <-time.After(t.FIPPollInterval):
 		}
 	}
-	if fipConfirmedOnVM(fip, vmID, ifaceID) {
-		return firstNonEmpty(fip.IPAddress, knownIP), fip.ID, nil
+	if fipConfirmedOnVM(fip, expectedFIPID, vmID, ifaceID) {
+		return firstNonEmpty(fip.IPAddress, knownIP), expectedFIPID, nil
 	}
 	// Not attached at creation: bind it to the primary interface.
-	return e.attachToPrimary(ctx, fip, vmID, projectID)
+	target := *fip
+	target.ID = expectedFIPID
+	if target.Name == "" {
+		target.Name = origName
+	}
+	if target.IPAddress == "" {
+		target.IPAddress = knownIP
+	}
+	return e.attachToPrimary(ctx, &target, vmID, projectID)
 }
 
 // fipConfirmedOnVM reports whether f is confirmed attached to vmID (or its
-// interface ifaceID) in an active/in_use state. Absence of binding fields is
-// never treated as confirmation.
-func fipConfirmedOnVM(f *provision.FloatingIP, vmID, ifaceID string) bool {
-	if f == nil || f.OnNATGateway() {
+// interface ifaceID) in an explicit active/in_use state with matching FIP ID.
+// Empty state, missing/mismatched ID, missing binding, or conflicting binding
+// are never treated as confirmation.
+func fipConfirmedOnVM(f *provision.FloatingIP, expectedFIPID, vmID, ifaceID string) bool {
+	if f == nil || f.OnNATGateway() || f.ID == "" {
 		return false
 	}
-	if !f.BoundTo(vmID) && (ifaceID == "" || !f.BoundTo(ifaceID)) {
+	if expectedFIPID != "" && f.ID != expectedFIPID {
 		return false
 	}
 	switch f.State {
-	case "in_use", "active", "":
-		return true
+	case "in_use", "active":
+	default:
+		return false
 	}
-	return false
+	gotVM := f.BoundVMID()
+	gotIface := f.BoundInterfaceID()
+	if gotVM != "" && gotVM != vmID {
+		return false
+	}
+	if gotIface != "" && ifaceID != "" && gotIface != ifaceID {
+		return false
+	}
+	return (gotVM != "" && gotVM == vmID) || (ifaceID != "" && gotIface != "" && gotIface == ifaceID)
+}
+
+func fipIDMismatch(f *provision.FloatingIP, expectedFIPID string) bool {
+	return f != nil && expectedFIPID != "" && f.ID != "" && f.ID != expectedFIPID
+}
+
+func fipIDMismatchError(gotID, wantID, vmID string) error {
+	return clerrors.New(clerrors.CodeAPIError,
+		i18n.Tf("floating IP response returned ID %s instead of %s for VM %s",
+			"ответ облака по floating IP вернул ID %s вместо %s для ВМ %s",
+			quoteCloud(gotID), quoteCloud(wantID), vmDisplay(vmID)),
+		"")
 }
 
 func fipBoundElsewhere(f *provision.FloatingIP, vmID, ifaceID string) bool {
@@ -1722,7 +1792,13 @@ func fipBoundElsewhere(f *provision.FloatingIP, vmID, ifaceID string) bool {
 	if f.OnNATGateway() {
 		return true
 	}
-	return f.Bound() && !f.BoundTo(vmID) && (ifaceID == "" || !f.BoundTo(ifaceID))
+	if gotVM := f.BoundVMID(); gotVM != "" && gotVM != vmID {
+		return true
+	}
+	if gotIface := f.BoundInterfaceID(); gotIface != "" && ifaceID != "" && gotIface != ifaceID {
+		return true
+	}
+	return false
 }
 
 func vmDisplay(vmID string) string {
@@ -1781,13 +1857,16 @@ func (e *Engine) confirmAttachedFIP(ctx context.Context, fipID, label, vmID, ifa
 			lastErr = gerr
 			continue
 		}
-		if fipConfirmedOnVM(cur, vmID, ifaceID) {
-			if ip := firstNonEmpty(cur.IPAddress, fallbackIP); ip != "" {
-				return ip, fipID, nil
-			}
+		if fipIDMismatch(cur, fipID) {
+			return "", fipID, fipIDMismatchError(cur.ID, fipID, vmID)
 		}
 		if fipBoundElsewhere(cur, vmID, ifaceID) {
 			return "", fipID, fipBoundElsewhereError(label, vmID)
+		}
+		if fipConfirmedOnVM(cur, fipID, vmID, ifaceID) {
+			if ip := firstNonEmpty(cur.IPAddress, fallbackIP); ip != "" {
+				return ip, fipID, nil
+			}
 		}
 		if cur != nil && cur.State != lastState {
 			lastState = cur.State
@@ -1829,7 +1908,7 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 				// After a failed PUT (e.g. 500 or timeout), verify whether the
 				// cloud actually bound this address to the target VM.
 				if ctx.Err() == nil {
-					if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && fipConfirmedOnVM(cur, vmID, iface.ID) {
+					if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && fipConfirmedOnVM(cur, fip.ID, vmID, iface.ID) {
 						if ip := firstNonEmpty(cur.IPAddress, fip.IPAddress); ip != "" {
 							return ip, fip.ID, nil
 						}
@@ -1837,16 +1916,19 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 				}
 				return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: %w", "привязка floating IP %s: %w"), label, err)
 			}
+			if fipIDMismatch(attached, fip.ID) {
+				return "", fip.ID, fipIDMismatchError(attached.ID, fip.ID, vmID)
+			}
+			if fipBoundElsewhere(attached, vmID, iface.ID) {
+				return "", fip.ID, fipBoundElsewhereError(label, vmID)
+			}
 			attachedIP := ""
 			if attached != nil {
 				attachedIP = attached.IPAddress
 			}
 			fallbackIP := firstNonEmpty(attachedIP, fip.IPAddress)
-			if fipConfirmedOnVM(attached, vmID, iface.ID) && fallbackIP != "" {
+			if fipConfirmedOnVM(attached, fip.ID, vmID, iface.ID) && fallbackIP != "" {
 				return fallbackIP, fip.ID, nil
-			}
-			if fipBoundElsewhere(attached, vmID, iface.ID) {
-				return "", fip.ID, fipBoundElsewhereError(label, vmID)
 			}
 			return e.confirmAttachedFIP(ctx, fip.ID, label, vmID, iface.ID, fallbackIP)
 		}
@@ -1904,11 +1986,19 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			}
 			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, err)
 		}
+		if fipIDMismatch(f, rec.FloatingIPID) {
+			rec.VMIP = ""
+			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipIDMismatchError(f.ID, rec.FloatingIPID, rec.VMID))
+		}
 		var ifaceID string
-		if f.Bound() && !f.BoundTo(rec.VMID) {
+		if f != nil && f.Bound() && f.BoundVMID() != rec.VMID {
 			ifaceID = e.primaryInterfaceID(ctx, rec.VMID)
 		}
-		if fipConfirmedOnVM(f, rec.VMID, ifaceID) {
+		if fipBoundElsewhere(f, rec.VMID, ifaceID) {
+			rec.VMIP = ""
+			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipBoundElsewhereError(fipDisplay(f), rec.VMID))
+		}
+		if fipConfirmedOnVM(f, rec.FloatingIPID, rec.VMID, ifaceID) {
 			if f.IPAddress != "" {
 				rec.VMIP = f.IPAddress
 				return nil
@@ -1916,15 +2006,16 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			rec.VMIP = ""
 			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, nil)
 		}
-		if f.OnNATGateway() || fipBoundElsewhere(f, rec.VMID, ifaceID) {
-			rec.VMIP = ""
-			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipBoundElsewhereError(fipDisplay(f), rec.VMID))
+		target := provision.FloatingIP{ID: rec.FloatingIPID}
+		if f != nil {
+			target = *f
+			target.ID = rec.FloatingIPID
 		}
 		var ip, fipID string
-		if !waitFirst && f.Available() {
-			ip, fipID, err = e.attachToPrimary(ctx, f, rec.VMID, e.projectOf(rec))
+		if !waitFirst && target.Available() {
+			ip, fipID, err = e.attachToPrimary(ctx, &target, rec.VMID, e.projectOf(rec))
 		} else {
-			ip, fipID, err = e.waitBootFIP(ctx, f, rec.VMID, e.projectOf(rec))
+			ip, fipID, err = e.waitBootFIP(ctx, &target, rec.VMID, e.projectOf(rec))
 		}
 		if fipID != "" {
 			rec.FloatingIPID = fipID
@@ -2509,10 +2600,6 @@ func (e *Engine) deployNoPublicIPError(vmID, fipID string, cause error) error {
 	code := clerrors.CodeVMProvisionFailed
 	if cause != nil {
 		code = clerrors.CodeAPIError
-		var ce *clerrors.CLIError
-		if stderrors.As(cause, &ce) && clerrors.IsCode(ce.Code) {
-			code = ce.Code
-		}
 	}
 
 	var msg, hint string
@@ -2645,14 +2732,9 @@ func (e *Engine) deployVMTimeoutError(vmID string, timeout time.Duration) error 
 			i18n.Tf("Check the VM with evo vm get %[1]s (or in the Cloud.ru console); ask the person whether to delete it (evo vm delete %[1]s or evo destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
 				"Проверьте ВМ командой evo vm get %[1]s (или в консоли Cloud.ru); спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s или evo destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", q))
 	}
-	if q, ok := ShellQuoteCLI(vmID); ok {
-		return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
-			i18n.Tf("VM %[1]s is billed, and its ID is not a valid UUID, so no delete command with this ID is shown. Find it with evo vm list (or check with evo vm get %[2]s or in the Cloud.ru console) and ask the person whether to delete it (evo destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-				"ВМ %[1]s оплачивается, но её ID не имеет формата UUID, поэтому команда удаления с этим ID не подставлена. Найдите её через evo vm list (или проверьте командой evo vm get %[2]s / в консоли Cloud.ru) и спросите человека, нужно ли удалить ВМ (evo destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", quoteCloud(vmID), q))
-	}
 	return clerrors.New(clerrors.CodeVMProvisionFailed, msg,
-		i18n.Tf("VM ID %s is not a valid UUID and contains characters unsafe for a shell command, so no copyable command is shown: find the VM in evo vm list or the Cloud.ru console; ask the person whether to delete it (evo destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-			"ID ВМ %s не имеет формата UUID и содержит небезопасные для команды символы, поэтому готовая команда не подставлена: найдите ВМ через evo vm list или в консоли Cloud.ru; спросите человека, нужно ли удалить ВМ (evo destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(vmID)))
+		i18n.Tf("VM %s is billed, and its ID is not a valid UUID, so no copyable command with this ID is shown. Find it with evo vm list (or in the Cloud.ru console) and ask the person whether to delete it (evo destroy); to wait longer, set CLOUDRU_TIMEOUT (seconds).",
+			"ВМ %s оплачивается, но её ID не имеет формата UUID, поэтому готовая команда с этим ID не подставлена. Найдите её через evo vm list (или в консоли Cloud.ru) и спросите человека, нужно ли удалить ВМ (evo destroy); чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", quoteCloud(vmID)))
 }
 
 func deployInterrupted() string {

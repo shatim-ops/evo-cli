@@ -887,16 +887,72 @@ type FloatingIP struct {
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
 }
 
-// BoundTo reports whether the answer names vmID — a VM, or its interface —
-// as the address's: in vm, or in the interface it is attached to. The
-// shapes (VmMiniResponse, InterfaceMiniResponse) are read loosely, so the
-// ID is looked for as a JSON string in either.
-func (f FloatingIP) BoundTo(vmID string) bool {
-	if vmID == "" {
+// BoundVMID returns the structured VM identifier bound to this floating IP
+// from f.VM (a JSON string or object with an "id" field). If f.VM carries no
+// ID, it checks structured vm / vm_id fields inside f.Interface.
+func (f FloatingIP) BoundVMID() string {
+	if id, ok := parseRawID(f.VM); ok {
+		return id
+	}
+	trimmed := bytes.TrimSpace(f.Interface)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var obj struct {
+			VMID string          `json:"vm_id"`
+			VM   json.RawMessage `json:"vm"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err == nil {
+			if id := strings.TrimSpace(obj.VMID); id != "" {
+				return id
+			}
+			if id, ok := parseRawID(obj.VM); ok {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// BoundInterfaceID returns the structured interface identifier bound to this
+// floating IP from f.Interface (a JSON string or object with an "id" field).
+func (f FloatingIP) BoundInterfaceID() string {
+	id, _ := parseRawID(f.Interface)
+	return id
+}
+
+// BoundTo reports whether the floating IP is bound to id — either as the
+// structured VM ID or as the structured interface ID. Arbitrary text fields
+// (such as name or description) are never matched.
+func (f FloatingIP) BoundTo(id string) bool {
+	if id == "" {
 		return false
 	}
-	q := []byte(strconv.Quote(vmID))
-	return bytes.Contains(f.VM, q) || bytes.Contains(f.Interface, q)
+	return f.BoundVMID() == id || f.BoundInterfaceID() == id
+}
+
+func parseRawID(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", false
+		}
+		s = strings.TrimSpace(s)
+		return s, s != ""
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return "", false
+		}
+		id := strings.TrimSpace(obj.ID)
+		return id, id != ""
+	}
+	return "", false
 }
 
 // Bound reports an address the answer binds to a VM or its interface.

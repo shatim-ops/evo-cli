@@ -706,7 +706,7 @@ poll:
 
 	// --- Floating IP ---
 	var lostFIP state.LostFloatingIP
-	ip, fipID, fipNote := ensureFloatingIP(ctx, cloud, plan, vm.ID, &lostFIP)
+	ip, fipID, fipNote := ensureFloatingIP(ctx, cloud, plan, vm.ID, &lostFIP, cli)
 	var lostName string
 	if lostFIP.ID == "" {
 		lostName = lostFIP.Name
@@ -881,9 +881,14 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, vmID stri
 }
 
 // lostMark records the attempt when its create got no answer.
-func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP) (ip, fipID, note string) {
+func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP, cliFlag ...bool) (ip, fipID, note string) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if !plan.Network.FloatingIP {
 		return "", "", ""
+	}
+	retryCLI := "evo deploy apply"
+	if plan.PlanID != "" {
+		retryCLI = "evo deploy apply " + plan.PlanID
 	}
 	detail, err := cloud.GetVMDetail(ctx, vmID)
 	if err == nil {
@@ -898,7 +903,12 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		}
 	}
 	if err != nil || len(detail.Interfaces) == 0 {
-		return "", "", "could not read the VM interface yet — attach a floating IP later via the Cloud.ru console"
+		if cli {
+			return "", "", i18n.Tf("could not read the VM interface yet — re-run %s or attach a floating IP later via the Cloud.ru console",
+				"не удалось прочитать сетевой интерфейс ВМ — повторите %s или привяжите floating IP позже через консоль Cloud.ru", retryCLI)
+		}
+		return "", "", i18n.T("could not read the VM interface yet — run deploy_apply again with the same plan or attach a floating IP later via the Cloud.ru console",
+			"не удалось прочитать сетевой интерфейс ВМ — повторите deploy_apply с тем же планом или привяжите floating IP позже через консоль Cloud.ru")
 	}
 	ifaceID := detail.Interfaces[0].ID
 	for _, in := range detail.Interfaces {
@@ -947,23 +957,45 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		return f.IPAddress, f.ID, i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")
 	}
 	if provision.IsQuotaError(e) {
-		return "", "", "⚠️ Floating-IP quota exhausted — the VM was created WITHOUT a public IP. Increase the floating-IP quota in the Cloud.ru console, then attach an IP to this VM manually."
+		if cli {
+			return "", "", i18n.Tf("⚠️ Floating-IP quota exhausted — the VM was created WITHOUT a public IP. Increase the floating-IP quota in the Cloud.ru console, then re-run %s or attach an IP to this VM manually.",
+				"⚠️ Исчерпана квота floating IP — ВМ создана БЕЗ внешнего IP. Увеличьте квоту floating IP в консоли Cloud.ru, затем повторите %s или привяжите IP к этой ВМ вручную.", retryCLI)
+		}
+		return "", "", i18n.T("⚠️ Floating-IP quota exhausted — the VM was created WITHOUT a public IP. Increase the floating-IP quota in the Cloud.ru console, then run deploy_apply again with the same plan or attach an IP to this VM manually.",
+			"⚠️ Исчерпана квота floating IP — ВМ создана БЕЗ внешнего IP. Увеличьте квоту floating IP в консоли Cloud.ru, затем повторите deploy_apply с тем же планом или привяжите IP к этой ВМ вручную.")
 	}
 	if lost, ok := floatingip.AsLost(e); ok {
 		lostMark.Name, lostMark.Attempt = lost.Name, lost.Attempt
-		return "", "", lostFIPNote(lost.Name, lost.Err)
+		return "", "", lostFIPNote(lost.Name, plan.PlanID, lost.Err, cli)
 	}
-	// A refusal: no address came of it. deploy_apply again adopts the VM
-	// with the address it has, or attaches a new one.
-	return "", "", "could not attach a floating IP (" + e.Error() + ") — the VM has no public IP evo could confirm; run deploy_apply again with the same plan: it adopts the VM and the floating IP already on it, or attaches a new one"
+	// A refusal: no address came of it. Re-running with the same plan adopts
+	// the VM with the address it has, or attaches a new one.
+	if cli {
+		return "", "", i18n.Tf("could not attach a floating IP (%s) — the VM has no public IP evo could confirm; re-run %s with the same plan: it adopts the VM and the floating IP already on it, or attaches a new one",
+			"не удалось привязать floating IP (%s) — у ВМ нет подтверждённого внешнего IP; повторите %s с тем же планом: команда подхватит ВМ и уже привязанный к ней floating IP либо привяжет новый", e.Error(), retryCLI)
+	}
+	return "", "", i18n.Tf("could not attach a floating IP (%s) — the VM has no public IP evo could confirm; run deploy_apply again with the same plan: it adopts the VM and the floating IP already on it, or attaches a new one",
+		"не удалось привязать floating IP (%s) — у ВМ нет подтверждённого внешнего IP; повторите deploy_apply с тем же планом: инструмент подхватит ВМ и уже привязанный к ней floating IP либо привяжет новый", e.Error())
 }
 
 // lostFIPNote is the note of an apply whose create of the VM's floating IP
 // got no answer: the address may exist and be billed, and no second one
 // was requested (ApplyResult.LostFloatingIP names it).
-func lostFIPNote(name string, err error) string {
-	return "the create of floating IP " + name + " got no answer from the cloud (" + err.Error() + "): the request may have been accepted, and the address billed. No second address was requested. Check list_floating_ips for the name " + name +
-		"; deploy_apply again with the same plan takes that address if the list identifies this request and its address on the VM; otherwise it asks first — whether to reserve another address is the person's to answer"
+func lostFIPNote(name, planID string, err error, cli bool) string {
+	if cli {
+		retryCLI := "evo deploy apply"
+		if planID != "" {
+			retryCLI = "evo deploy apply " + planID
+		}
+		return i18n.Tf(
+			"the create of floating IP %[1]s got no answer from the cloud (%[2]s): the request may have been accepted, and the address billed. No second address was requested. Check evo vpc fips for the name %[1]s; re-run %[3]s to take that address if the list identifies this request and its address on the VM; otherwise it asks first — whether to reserve another address is the person's to answer",
+			"запрос на создание floating IP %[1]s остался без ответа облака (%[2]s): запрос мог быть принят, а адрес — оплачиваться. Второй адрес не запрашивался. Проверьте evo vpc fips по имени %[1]s; повторите %[3]s — команда возьмёт этот адрес, если список подтвердит этот запрос и его привязку к ВМ; иначе сначала спросит человека, резервировать ли другой адрес",
+			name, err.Error(), retryCLI)
+	}
+	return i18n.Tf(
+		"the create of floating IP %[1]s got no answer from the cloud (%[2]s): the request may have been accepted, and the address billed. No second address was requested. Check list_floating_ips for the name %[1]s; deploy_apply again with the same plan takes that address if the list identifies this request and its address on the VM; otherwise it asks first — whether to reserve another address is the person's to answer",
+		"запрос на создание floating IP %[1]s остался без ответа облака (%[2]s): запрос мог быть принят, а адрес — оплачиваться. Второй адрес не запрашивался. Проверьте list_floating_ips по имени %[1]s; повторный вызов deploy_apply с тем же планом возьмёт этот адрес, если список подтвердит этот запрос и его привязку к ВМ; иначе сначала спросит человека, резервировать ли другой адрес",
+		name, err.Error())
 }
 
 // FloatingIPName is the name the plan's VM's floating IP is created by:

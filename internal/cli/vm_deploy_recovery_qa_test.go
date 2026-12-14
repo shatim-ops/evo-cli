@@ -629,7 +629,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 		fipIP      string
 		fipState   string
 		fipBoundVM bool
-		put500     bool
+		putStatus  int
 		wantCode   int
 		wantReason string
 		wantPuts   int
@@ -638,7 +638,16 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			name:       "put500_known_ip",
 			fipIP:      "192.0.2.10",
 			fipState:   "available",
-			put500:     true,
+			putStatus:  http.StatusInternalServerError,
+			wantCode:   clerrors.ExitAPI,
+			wantReason: clerrors.CodeAPIError,
+			wantPuts:   1,
+		},
+		{
+			name:       "put404_known_ip",
+			fipIP:      "192.0.2.10",
+			fipState:   "available",
+			putStatus:  http.StatusNotFound,
 			wantCode:   clerrors.ExitAPI,
 			wantReason: clerrors.CodeAPIError,
 			wantPuts:   1,
@@ -647,7 +656,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			name:       "put500_empty_ip",
 			fipIP:      "",
 			fipState:   "available",
-			put500:     true,
+			putStatus:  http.StatusInternalServerError,
 			wantCode:   clerrors.ExitAPI,
 			wantReason: clerrors.CodeAPIError,
 			wantPuts:   1,
@@ -657,7 +666,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			fipIP:      "",
 			fipState:   "in_use",
 			fipBoundVM: true,
-			put500:     false,
+			putStatus:  0,
 			wantCode:   clerrors.ExitGeneral,
 			wantReason: clerrors.CodeVMProvisionFailed,
 			wantPuts:   0,
@@ -666,7 +675,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			name:       "incomplete_card_no_binding",
 			fipIP:      "192.0.2.10",
 			fipState:   "in_use",
-			put500:     false,
+			putStatus:  0,
 			wantCode:   clerrors.ExitAPI,
 			wantReason: clerrors.CodeAPIError,
 			wantPuts:   1,
@@ -696,8 +705,11 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 								return consentJSON(http.StatusOK, fipBody), nil
 							case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
 								fipPuts++
-								if tc.put500 {
-									return consentJSON(http.StatusInternalServerError, `{"error":"internal error"}`), nil
+								if tc.putStatus == http.StatusNotFound {
+									return consentJSON(http.StatusNotFound, `{"message":"floating IP not found"}`), nil
+								}
+								if tc.putStatus >= 400 {
+									return consentJSON(tc.putStatus, `{"error":"internal error"}`), nil
 								}
 								return consentJSON(http.StatusOK, fipBody), nil
 							case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
@@ -746,6 +758,9 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 						if env.Details["vm_id"] != vmUUID {
 							t.Errorf("cli-json details.vm_id=%v want %s (%+v)", env.Details["vm_id"], vmUUID, env.Details)
 						}
+						if env.Details["floating_ip_id"] != fipUUID {
+							t.Errorf("cli-json details.floating_ip_id=%v want %s (%+v)", env.Details["floating_ip_id"], fipUUID, env.Details)
+						}
 						combined = env.Message + "\n" + env.Hint
 
 					case "mcp":
@@ -761,6 +776,13 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 						}
 						if fields["vm_id"] != vmUUID {
 							t.Errorf("mcp vm_id=%v want %s (%s)", fields["vm_id"], vmUUID, reply.text)
+						}
+						depObj, _ := fields["deployment"].(map[string]any)
+						if depObj["floating_ip_id"] != fipUUID {
+							t.Errorf("mcp deployment.floating_ip_id=%v want %s (%s)", depObj["floating_ip_id"], fipUUID, reply.text)
+						}
+						if gotIP, _ := depObj["vm_ip"].(string); gotIP != "" {
+							t.Errorf("mcp deployment.vm_ip=%q want empty (%s)", gotIP, reply.text)
 						}
 						logText, _ := fields["log"].(string)
 						progressOut = logText

@@ -928,15 +928,19 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return errAnswer(deployApplyStateSaveErr(res.VMID, err, cli), fields), true
 		}
 	}
-	// The plan stays until the VM runs: a timeout or a VM still creating
-	// is finished by the same plan_id (the VM is adopted, its IP and ports
-	// set then); answering such a VM as a success and dropping the plan made
-	// that retry impossible (release QA, B-lifecycle 3). A VM in error does
-	// not get better: its plan goes after state is saved, while the access file
-	// and its binding remain as long as the failed VM exists in the cloud.
+	// The plan stays until the VM runs AND any requested floating IP outcome
+	// is resolved: a timeout, a VM still creating, or an unresolved/failed
+	// floating IP is finished by repeating the same plan_id (the VM is adopted,
+	// its IP and ports set then); deleting the plan before FIP resolution broke
+	// the retry recommended in the note. A VM in error does not get better: its
+	// plan goes after state is saved, while the access file and its binding
+	// remain as long as the failed VM exists in the cloud.
+	fipResolved := !plan.Network.FloatingIP || ((res.PublicIP != "" || res.FloatingIPID != "") && res.LostFloatingIP == "")
 	switch res.Status {
 	case "running":
-		deployplan.Delete(eng.StateDir, planID)
+		if fipResolved {
+			deployplan.Delete(eng.StateDir, planID)
+		}
 	case "creating":
 		// Cut by the call's budget or wait=false: not an error, the state
 		// so far and the plan to repeat, which finishes the VM (D69).
@@ -1023,6 +1027,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	out := map[string]any{}
 	if b, merr := json.Marshal(res); merr == nil {
 		_ = json.Unmarshal(b, &out)
+	}
+	if !fipResolved {
+		out["plan_id"] = planID
 	}
 	access.fields(out)
 	return toJSON(out), false

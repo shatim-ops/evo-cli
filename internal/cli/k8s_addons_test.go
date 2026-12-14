@@ -134,6 +134,7 @@ func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func withAddonAPI(t *testing.T) *addonAPI {
 	t.Helper()
+	t.Chdir(t.TempDir())
 	t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
 	api := &addonAPI{}
 	oldRT := httpretry.DefaultBase

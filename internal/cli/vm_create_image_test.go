@@ -76,6 +76,7 @@ func (*vmCreateCloud) ListFloatingIPs(context.Context, string) ([]*provision.Flo
 func (c *vmCreateCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
 	fip := *c.fip
 	fip.State = "in_use"
+	fip.VM = json.RawMessage(`{"id":"` + vcVM + `"}`)
 	return &fip, nil
 }
 func (c *vmCreateCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {

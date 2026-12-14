@@ -7,6 +7,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +47,12 @@ func (c *pollCheckCloud) GetVM(context.Context, string) (*provision.VM, error) {
 	return &provision.VM{ID: "vm-made", Status: "creating"}, nil
 }
 func (c *pollCheckCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "fip-boot", IPAddress: "203.0.113.9", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        "fip-boot",
+		IPAddress: "203.0.113.9",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"vm-made"}`),
+	}, nil
 }
 
 // provision has no dry_run: the schema does not declare it and the CLI

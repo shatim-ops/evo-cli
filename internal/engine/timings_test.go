@@ -7,6 +7,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -148,7 +149,12 @@ func TestAssignFloatingIP_InterfaceStateFallback(t *testing.T) {
 	var gotIface string
 	cloud.createFloatingIPFn = func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 		gotIface = req.InterfaceID
-		return &provision.FloatingIP{ID: "fip-1", IPAddress: "127.0.0.1", State: "in_use"}, nil
+		return &provision.FloatingIP{
+			ID:        "fip-1",
+			IPAddress: "127.0.0.1",
+			State:     "in_use",
+			Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+		}, nil
 	}
 
 	ip, _, err := assignFloatingIP(context.Background(), cloud, fastTimings, nil, "vm-1", fipName("vm-1"), "proj", "az")

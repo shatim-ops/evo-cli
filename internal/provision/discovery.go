@@ -822,11 +822,8 @@ func (a *CloudRuAdapter) AttachFloatingIP(ctx context.Context, fipID, projectID,
 
 	var fip FloatingIP
 	if err := json.NewDecoder(resp.Body).Decode(&fip); err != nil {
-		// PUT may return 204/empty; callers verify binding via control read.
-		return &FloatingIP{ID: fipID}, nil
-	}
-	if fip.ID == "" {
-		fip.ID = fipID
+		// PUT may return 204/empty; leave ID empty so callers verify binding via control read.
+		return &FloatingIP{}, nil
 	}
 	return &fip, nil
 }
