@@ -6,12 +6,15 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -1364,5 +1367,259 @@ func TestNetworkRetryReadsAcceptedDeleteOutcome_ZeroStatusError(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func snapshotDirFiles(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	snap := make(map[string][]byte)
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			snap[rel+"/"] = nil
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		snap[rel] = data
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("snapshot %s: %v", root, err)
+	}
+	return snap
+}
+
+func assertDirFilesUnchanged(t *testing.T, label string, before, after map[string][]byte) {
+	t.Helper()
+	if !maps.EqualFunc(before, after, bytes.Equal) {
+		t.Fatalf("%s mutated local state:\nbefore keys=%v\nafter  keys=%v", label, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
+	}
+}
+
+func callNamedWithCtx(t *testing.T, ctx context.Context, r *Registry, name string, args map[string]any) (map[string]any, string, bool) {
+	t.Helper()
+	tool, ok := r.Lookup(name)
+	if !ok {
+		t.Fatalf("tool %q missing", name)
+	}
+	reply, bad := tool.Handler(ctx, args)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(reply), &m); err != nil {
+		t.Fatalf("%s returned invalid JSON %q: %v", name, reply, err)
+	}
+	return m, reply, bad
+}
+
+func TestDryRunStandaloneVpcRouteReceiptImmutable(t *testing.T) {
+	postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+	operationPath := "/v1/vpcs/operations/"
+	deleteArgs := func(confirmed bool) map[string]any {
+		return map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": confirmed}
+	}
+
+	type scenario struct {
+		name              string
+		routeStatus       string
+		opDone            bool
+		opFailed          bool
+		readonlyGenDir    bool
+		blockGenWithFile  bool
+		wantStatus        string
+		wantErr           bool
+		wantOpID          string
+		wantNextTool      string
+		verifyNormalRetry bool
+	}
+
+	cases := []scenario{
+		{
+			name:              "refused_standalone_receipt",
+			routeStatus:       "ROUTE_STATUS_CREATED",
+			opDone:            true,
+			opFailed:          true,
+			wantStatus:        "confirmation_required",
+			wantErr:           true,
+			verifyNormalRetry: true,
+		},
+		{
+			name:           "readonly_deleting_gen",
+			routeStatus:    "ROUTE_STATUS_CREATED",
+			opDone:         true,
+			opFailed:       true,
+			readonlyGenDir: true,
+			wantStatus:     "confirmation_required",
+			wantErr:        true,
+		},
+		{
+			name:             "blocked_deleting_gen_file",
+			routeStatus:      "ROUTE_STATUS_CREATED",
+			opDone:           true,
+			opFailed:         true,
+			blockGenWithFile: true,
+			wantStatus:       "confirmation_required",
+			wantErr:          true,
+		},
+		{
+			name:         "pending_operation",
+			routeStatus:  "ROUTE_STATUS_DELETING",
+			opDone:       false,
+			opFailed:     false,
+			wantStatus:   "deleting",
+			wantErr:      false,
+			wantOpID:     resOther,
+			wantNextTool: "vpc_operation",
+		},
+		{
+			name:        "terminal_resource_already_deleted",
+			routeStatus: "ROUTE_STATUS_DELETED",
+			opDone:      true,
+			opFailed:    false,
+			wantStatus:  "already_deleted",
+			wantErr:     false,
+		},
+		{
+			name:        "terminal_resource_refused_operation",
+			routeStatus: "ROUTE_STATUS_DELETED",
+			opDone:      true,
+			opFailed:    true,
+			wantStatus:  "already_deleted",
+			wantErr:     false,
+		},
+		{
+			name:        "deleting_status_refused_operation",
+			routeStatus: "ROUTE_STATUS_DELETING",
+			opDone:      true,
+			opFailed:    true,
+			wantStatus:  "deleting",
+			wantErr:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			faultToolsIsolate(t)
+			root := t.TempDir()
+			routeStatus := "ROUTE_STATUS_CREATED"
+			opDone := false
+			opFailed := false
+			deletes := 0
+
+			api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+					deletes++
+					op := resOther
+					if deletes > 1 {
+						op = zoneOther
+					}
+					routeStatus = "ROUTE_STATUS_DELETING"
+					fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, op, resMine)
+				case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+					op := map[string]any{"id": resOther, "done": opDone, "resourceId": resMine}
+					if opFailed {
+						op["error"] = map[string]any{"code": 13, "message": "delete failed"}
+					}
+					_ = json.NewEncoder(w).Encode(op)
+				case req.Method == http.MethodGet && req.URL.Path == postPath:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"routes": []map[string]any{{
+							"id":     resMine,
+							"subnet": "192.0.2.0/24",
+							"status": routeStatus,
+							"vpcId":  faultVPC,
+						}},
+					})
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+					fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+resMine:
+					http.Error(w, `{"code":5,"message":"not a VPC"}`, http.StatusNotFound)
+				default:
+					t.Fatalf("unexpected %s %s", req.Method, req.URL)
+				}
+				return true
+			}}
+			fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+
+			// Step 1: create standalone delete receipt via confirmed DELETE.
+			m1, reply1, bad1 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+			if bad1 || m1["status"] != "deleting" || m1["operation_id"] != resOther || deletes != 1 {
+				t.Fatalf("step 1 delete: deletes=%d %s", deletes, reply1)
+			}
+			if files := deleteReceiptEntries(t, root); len(files) != 1 {
+				t.Fatalf("step 1 expected 1 deleting receipt, got %v", files)
+			}
+
+			// Transition to target test state.
+			routeStatus = tc.routeStatus
+			opDone = tc.opDone
+			opFailed = tc.opFailed
+
+			genDir := standaloneDeleteGenDir(intent.Dir(root))
+			if tc.blockGenWithFile {
+				if err := os.RemoveAll(genDir); err != nil {
+					t.Fatalf("remove deleting-gen dir: %v", err)
+				}
+				if err := os.WriteFile(genDir, []byte("blocked"), 0o600); err != nil {
+					t.Fatalf("write deleting-gen blocker file: %v", err)
+				}
+			}
+			if tc.readonlyGenDir && runtime.GOOS != "windows" && os.Geteuid() != 0 {
+				if err := os.Chmod(genDir, 0o500); err != nil {
+					t.Fatalf("chmod deleting-gen read-only: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(genDir, 0o700) })
+			}
+
+			before := snapshotDirFiles(t, intent.Dir(root))
+
+			// Step 2: dry-run preview must not mutate receipts, generation, or journal, and must send 0 additional DELETEs.
+			dryCtx := WithCaller(context.Background(), &Caller{DryRun: true})
+			mDry, replyDry, badDry := callNamedWithCtx(t, dryCtx, fresh(), "vpc_route_delete", deleteArgs(false))
+			if badDry != tc.wantErr || mDry["status"] != tc.wantStatus {
+				t.Fatalf("dry-run: bad=%v status=%v (want bad=%v status=%s): %s", badDry, mDry["status"], tc.wantErr, tc.wantStatus, replyDry)
+			}
+			if tc.wantOpID != "" {
+				nextDry, _ := mDry["next_args"].(map[string]any)
+				if mDry["operation_id"] != tc.wantOpID || mDry["next_tool"] != tc.wantNextTool || nextDry["operation_id"] != tc.wantOpID {
+					t.Fatalf("dry-run pending operation lost fields: %s", replyDry)
+				}
+			}
+			if deletes != 1 {
+				t.Fatalf("dry-run sent extra DELETE: deletes=%d, want 1", deletes)
+			}
+			after := snapshotDirFiles(t, intent.Dir(root))
+			assertDirFilesUnchanged(t, "dry-run "+tc.name, before, after)
+
+			if tc.verifyNormalRetry {
+				// Normal non-dry-run preview retires the refused standalone receipt with 0 additional DELETEs.
+				mPrev, replyPrev, badPrev := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(false))
+				if !badPrev || mPrev["status"] != "confirmation_required" || deletes != 1 {
+					t.Fatalf("normal preview: deletes=%d %s", deletes, replyPrev)
+				}
+				if files := deleteReceiptEntries(t, root); len(files) != 0 {
+					t.Fatalf("normal preview expected refused receipt retired, got %v", files)
+				}
+
+				// Subsequent confirmed delete sends exactly 1 new DELETE and stores the new receipt.
+				mRetry, replyRetry, badRetry := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
+				nextRetry, _ := mRetry["next_args"].(map[string]any)
+				if badRetry || mRetry["status"] != "deleting" || mRetry["operation_id"] != zoneOther ||
+					mRetry["next_tool"] != "vpc_operation" || nextRetry["operation_id"] != zoneOther || deletes != 2 {
+					t.Fatalf("confirmed retry: deletes=%d %s", deletes, replyRetry)
+				}
+			}
+		})
 	}
 }

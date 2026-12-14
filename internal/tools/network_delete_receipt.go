@@ -437,6 +437,9 @@ func (d networkDeletion) senderOwnsLock() bool {
 }
 
 func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
+	if isDryRun(ctx) {
+		return false
+	}
 	mc := d.made
 	scope := networkLockScope(mc.Tool, projectscope.Canonical(mc.ProjectID), mc.Target)
 	if d.standalone {
@@ -702,6 +705,14 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 					return deleteProgress(previous, id, "deleting"), false, true
 				}
+				if isDryRun(ctx) {
+					if d.standalone {
+						retireReceipt(d)
+					} else {
+						d.made = previous.withoutDelete()
+					}
+					return "", false, false
+				}
 				if d.standalone {
 					if !d.replace(ctx, nil) {
 						if priorAnswer == "" {
@@ -733,13 +744,15 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							}
 							switch state := r.readDeleteOperation(ctx, d.made); state {
 							case deleteRefused:
-								if d.standalone {
-									if d.replace(ctx, nil) {
-										retireReceipt(d)
+								if !isDryRun(ctx) {
+									if d.standalone {
+										if d.replace(ctx, nil) {
+											retireReceipt(d)
+										}
+									} else {
+										previous := d.made.withoutDelete()
+										d.replace(ctx, &previous)
 									}
-								} else {
-									previous := d.made.withoutDelete()
-									d.replace(ctx, &previous)
 								}
 								return p, nil
 							case deletePending, deleteUnreadable:
@@ -750,7 +763,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								}
 							}
 						}
-						if d.replace(ctx, nil) {
+						if !isDryRun(ctx) && d.replace(ctx, nil) {
 							retireReceipt(d)
 						}
 					}
@@ -1301,7 +1314,7 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 		proof = r.networkOperationProof(ctx, create, id)
 	}
 	answer, failed := r.operation(ctx, receiptOperation(create), args, get)
-	if proof == nil || failed {
+	if proof == nil || failed || isDryRun(ctx) {
 		return answer, failed
 	}
 	var op struct {

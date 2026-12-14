@@ -5,9 +5,14 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1367,6 +1372,242 @@ func TestFipRelease_LegacyR2SpacedReceiptCLI(t *testing.T) {
 			}
 			if pending := intent.Pending(intent.Dir(w.dir)); len(pending) != 1 || pending[0].Target != "id="+fipA {
 				t.Fatalf("reassigned repeat (%q) must preserve legacy receipt A, got %+v", repeatIP, pending)
+			}
+		})
+	}
+}
+
+func snapshotCLIDirFiles(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	snap := make(map[string][]byte)
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			snap[rel+"/"] = nil
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		snap[rel] = data
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("snapshot %s: %v", root, err)
+	}
+	return snap
+}
+
+func TestDryRunVpcRouteDeleteReceiptImmutableCLI(t *testing.T) {
+	const (
+		vpcID   = "11111111-1111-4111-8111-111111111111"
+		routeID = "22222222-2222-4222-8222-222222222222"
+		opID1   = "33333333-3333-4333-8333-333333333333"
+		opID2   = "44444444-4444-4444-8444-444444444444"
+	)
+
+	cases := []struct {
+		name              string
+		routeStatus       string
+		opDone            bool
+		opFailed          bool
+		readonlyGenDir    bool
+		blockGenWithFile  bool
+		wantStatus        string
+		wantPreview       bool
+		wantOpID          string
+		wantNextTool      string
+		verifyNormalRetry bool
+	}{
+		{
+			name:              "refused_standalone_receipt",
+			routeStatus:       "ROUTE_STATUS_CREATED",
+			opDone:            true,
+			opFailed:          true,
+			wantStatus:        "dry_run",
+			wantPreview:       true,
+			verifyNormalRetry: true,
+		},
+		{
+			name:           "readonly_deleting_gen",
+			routeStatus:    "ROUTE_STATUS_CREATED",
+			opDone:         true,
+			opFailed:       true,
+			readonlyGenDir: true,
+			wantStatus:     "dry_run",
+			wantPreview:    true,
+		},
+		{
+			name:             "blocked_deleting_gen_file",
+			routeStatus:      "ROUTE_STATUS_CREATED",
+			opDone:           true,
+			opFailed:         true,
+			blockGenWithFile: true,
+			wantStatus:       "dry_run",
+			wantPreview:      true,
+		},
+		{
+			name:         "pending_operation",
+			routeStatus:  "ROUTE_STATUS_DELETING",
+			opDone:       false,
+			opFailed:     false,
+			wantStatus:   "deleting",
+			wantOpID:     opID1,
+			wantNextTool: "vpc_operation",
+		},
+		{
+			name:        "terminal_resource_already_deleted",
+			routeStatus: "ROUTE_STATUS_DELETED",
+			opDone:      true,
+			opFailed:    false,
+			wantStatus:  "already_deleted",
+		},
+		{
+			name:        "deleting_status_refused_operation",
+			routeStatus: "ROUTE_STATUS_DELETING",
+			opDone:      true,
+			opFailed:    true,
+			wantStatus:  "deleting",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := withParityWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", "test-key-id")
+			t.Setenv("CLOUDRU_SECRET", "test-key-secret")
+
+			routeStatus := "ROUTE_STATUS_CREATED"
+			opDone := false
+			opFailed := false
+			deletes := 0
+
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "vpc.api.cloud.ru" {
+					return nil, nil
+				}
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID:
+					return contractRT{status: http.StatusOK, body: fmt.Sprintf(`{"id":%q,"name":"default","projectId":%q}`, vpcID, pvProject)}.RoundTrip(r)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static":
+					body := fmt.Sprintf(
+						`{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":%q,"vpcId":%q}],"total":1}`,
+						routeID, routeStatus, vpcID,
+					)
+					return contractRT{status: http.StatusOK, body: body}.RoundTrip(r)
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static/"+routeID:
+					deletes++
+					op := opID1
+					if deletes > 1 {
+						op = opID2
+					}
+					routeStatus = "ROUTE_STATUS_DELETING"
+					return contractRT{status: http.StatusOK, body: fmt.Sprintf(`{"id":%q,"done":false,"resourceId":%q}`, op, routeID)}.RoundTrip(r)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/operations/"+opID1:
+					op := map[string]any{"id": opID1, "done": opDone, "resourceId": routeID}
+					if opFailed {
+						op["error"] = map[string]any{"code": 13, "message": "delete failed"}
+					}
+					b, _ := json.Marshal(op)
+					return contractRT{status: http.StatusOK, body: string(b)}.RoundTrip(r)
+				}
+				return nil, nil
+			}
+
+			// Step 1: initial confirmed DELETE creates standalone receipt and generation file.
+			code1, out1, errOut1 := runCLI(t, "", "vpc", "route-delete", vpcID, routeID, "--yes", "--json")
+			if code1 != 0 || deletes != 1 {
+				t.Fatalf("step 1: code=%d deletes=%d out=%q err=%q", code1, deletes, out1, errOut1)
+			}
+			_ = w.rt.takeWrites()
+
+			// Transition to target test state.
+			routeStatus = tc.routeStatus
+			opDone = tc.opDone
+			opFailed = tc.opFailed
+
+			genDir := filepath.Join(intent.Dir(w.dir), "deleting-gen")
+			if tc.blockGenWithFile {
+				if err := os.RemoveAll(genDir); err != nil {
+					t.Fatalf("remove deleting-gen dir: %v", err)
+				}
+				if err := os.WriteFile(genDir, []byte("blocked"), 0o600); err != nil {
+					t.Fatalf("write deleting-gen blocker file: %v", err)
+				}
+			}
+			if tc.readonlyGenDir && runtime.GOOS != "windows" && os.Geteuid() != 0 {
+				if err := os.Chmod(genDir, 0o500); err != nil {
+					t.Fatalf("chmod deleting-gen read-only: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(genDir, 0o700) })
+			}
+
+			before := snapshotCLIDirFiles(t, intent.Dir(w.dir))
+
+			// Step 2: --dry-run --json must exit 0, send 0 DELETEs, and leave all local state unchanged.
+			codeDry, outDry, errDry := runCLI(t, "", "--dry-run", "--json", "vpc", "route-delete", vpcID, routeID)
+			if codeDry != 0 || deletes != 1 || len(w.rt.takeWrites()) != 0 {
+				t.Fatalf("dry-run: code=%d deletes=%d out=%q err=%q", codeDry, deletes, outDry, errDry)
+			}
+			var mDry map[string]any
+			if err := json.Unmarshal([]byte(outDry), &mDry); err != nil {
+				t.Fatalf("dry-run invalid JSON %q: %v", outDry, err)
+			}
+			if mDry["status"] != tc.wantStatus {
+				t.Fatalf("dry-run status=%v, want %s: %s", mDry["status"], tc.wantStatus, outDry)
+			}
+			if tc.wantPreview && mDry["preview"] == nil {
+				t.Fatalf("dry-run expected preview, got: %s", outDry)
+			}
+			if tc.wantOpID != "" {
+				nextDry, _ := mDry["next_args"].(map[string]any)
+				if mDry["operation_id"] != tc.wantOpID || mDry["next_tool"] != tc.wantNextTool || nextDry["operation_id"] != tc.wantOpID {
+					t.Fatalf("dry-run pending operation lost fields: %s", outDry)
+				}
+			}
+			after := snapshotCLIDirFiles(t, intent.Dir(w.dir))
+			if !maps.EqualFunc(before, after, bytes.Equal) {
+				t.Fatalf("dry-run %s mutated local state:\nbefore keys=%v\nafter  keys=%v",
+					tc.name, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
+			}
+
+			if tc.verifyNormalRetry {
+				// Normal non-dry-run preview (without --yes) retires the refused receipt with 0 additional DELETEs.
+				codePrev, outPrev, errPrev := runCLI(t, "", "--json", "vpc", "route-delete", vpcID, routeID)
+				if codePrev != 3 || deletes != 1 || len(w.rt.takeWrites()) != 0 {
+					t.Fatalf("normal preview: code=%d deletes=%d out=%q err=%q", codePrev, deletes, outPrev, errPrev)
+				}
+				deletingDir := filepath.Join(intent.Dir(w.dir), "deleting")
+				entries, err := os.ReadDir(deletingDir)
+				if err != nil {
+					t.Fatalf("read deleting dir: %v", err)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("normal preview expected refused receipt retired, got %d files", len(entries))
+				}
+
+				// Subsequent confirmed delete sends 1 new DELETE and stores the new receipt.
+				codeRetry, outRetry, errRetry := runCLI(t, "", "--yes", "--json", "vpc", "route-delete", vpcID, routeID)
+				if codeRetry != 0 || deletes != 2 {
+					t.Fatalf("confirmed retry: code=%d deletes=%d out=%q err=%q", codeRetry, deletes, outRetry, errRetry)
+				}
+				var mRetry map[string]any
+				if err := json.Unmarshal([]byte(outRetry), &mRetry); err != nil {
+					t.Fatalf("confirmed retry invalid JSON %q: %v", outRetry, err)
+				}
+				if mRetry["status"] != "deleting" || mRetry["operation_id"] != opID2 || mRetry["next_tool"] != "vpc_operation" {
+					t.Fatalf("confirmed retry unexpected answer: %s", outRetry)
+				}
 			}
 		})
 	}
