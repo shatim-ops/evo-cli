@@ -125,6 +125,7 @@ func TestIntent_CutDiskCreateClosedByDiskDeleteByUUID_CLIAndMCP(t *testing.T) {
 			diskProjB: {id: diskProjB, name: "data-del", project: otherProj},
 		}
 		postCut := true
+		postCount := 0
 		inner := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == "compute.api.cloud.ru" {
@@ -132,6 +133,7 @@ func TestIntent_CutDiskCreateClosedByDiskDeleteByUUID_CLIAndMCP(t *testing.T) {
 				switch {
 				case r.Method == http.MethodPost && p == "/api/v1/disks":
 					mu.Lock()
+					postCount++
 					cut := postCut
 					if cut {
 						// Server created the disk, then connection broke before response.
@@ -163,7 +165,7 @@ func TestIntent_CutDiskCreateClosedByDiskDeleteByUUID_CLIAndMCP(t *testing.T) {
 					mu.Unlock()
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(rec).Encode(map[string]any{"items": rows})
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": rows, "total": len(rows)})
 					return rec.Result(), nil
 				case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/disks/"):
 					id := strings.TrimPrefix(p, "/api/v1/disks/")
@@ -199,13 +201,17 @@ func TestIntent_CutDiskCreateClosedByDiskDeleteByUUID_CLIAndMCP(t *testing.T) {
 
 		// Step 1: interrupted disk create leaves open receipt without AcceptedID.
 		newProcess()
-		code, _, _ := runCLI(t, "", "--json", "--yes", "disk", "create", "data-del", "--size-gb", "10")
+		code, cOut, cErr := runCLI(t, "", "--json", "--yes", "disk", "create", "data-del", "--size-gb", "10")
 		if code == 0 {
 			t.Fatalf("expected cut disk create to fail, got exit 0")
 		}
 		mu.Lock()
 		postCut = false
+		gotPosts := postCount
 		mu.Unlock()
+		if gotPosts != 1 {
+			t.Fatalf("expected 1 POST /api/v1/disks before receipt check, got %d\nstdout: %s\nstderr: %s", gotPosts, cOut, cErr)
+		}
 
 		dir := intent.Dir(w.dir)
 		pending := intent.Pending(dir)
@@ -620,7 +626,7 @@ func TestIntent_RepeatCreateWarningAndDeployDoctor_CLI(t *testing.T) {
 					mu.Unlock()
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(rec).Encode(map[string]any{"items": rows})
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": rows, "total": len(rows)})
 					return rec.Result(), nil
 				}
 			}
@@ -629,13 +635,17 @@ func TestIntent_RepeatCreateWarningAndDeployDoctor_CLI(t *testing.T) {
 
 		// Step 1: cut disk create leaves open receipt.
 		newProcess()
-		code, _, _ := runCLI(t, "", "--json", "--yes", "disk", "create", "data-del", "--size-gb", "10")
+		code, cOut, cErr := runCLI(t, "", "--json", "--yes", "disk", "create", "data-del", "--size-gb", "10")
 		if code == 0 {
 			t.Fatalf("expected cut disk create to fail")
 		}
 		mu.Lock()
 		postCut = false
+		firstPosts := postCount
 		mu.Unlock()
+		if firstPosts != 1 {
+			t.Fatalf("expected 1 POST /api/v1/disks before receipt check, got %d\nstdout: %s\nstderr: %s", firstPosts, cOut, cErr)
+		}
 
 		dir := intent.Dir(w.dir)
 		pending := intent.Pending(dir)
@@ -898,7 +908,7 @@ func TestIntent_DuplicateDiskNameAmbiguity_CLIAndMCP(t *testing.T) {
 					mu.Unlock()
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(rec).Encode(map[string]any{"items": rows})
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": rows, "total": len(rows)})
 					return rec.Result(), nil
 				case r.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/disks/"):
 					id := strings.TrimPrefix(p, "/api/v1/disks/")
@@ -948,6 +958,9 @@ func TestIntent_DuplicateDiskNameAmbiguity_CLIAndMCP(t *testing.T) {
 		hideInList = false
 		gotPosts := postCount
 		mu.Unlock()
+		if gotPosts != createCalls {
+			t.Fatalf("expected %d POST /api/v1/disks before receipt check, got %d\nstdout: %s\nstderr: %s", createCalls, gotPosts, lastOut, lastErr)
+		}
 
 		dir := intent.Dir(w.dir)
 		pending := intent.Pending(dir)

@@ -40,6 +40,9 @@ type targetCloud struct {
 func (*targetCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
 	return nil, nil
 }
+func (*targetCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
 
 func (*targetCloud) SetToken(string) {}
 func (*targetCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {

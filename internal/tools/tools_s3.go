@@ -168,8 +168,8 @@ func (s *Registry) planS3Rm(ctx context.Context, args map[string]any) (*Plan, er
 		return answered(s.deleteFailed("s3_rm", key, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no object s3://%s/%s", "объекта s3://%s/%s нет", bucket, key), ""))), nil
 	}
-	preview := map[string]any{"message": i18n.Tf("s3_rm permanently deletes s3://%s/%s.",
-		"s3_rm безвозвратно удаляет s3://%s/%s.", bucket, key),
+	preview := map[string]any{"message": i18n.Tf("s3_rm deletes s3://%s/%s. If bucket versioning is enabled, previous object versions may be retained and continue to be billed.",
+		"s3_rm удалит s3://%s/%s. Если в бакете включено версионирование, предыдущие версии объекта могут сохраниться и продолжить тарифицироваться.", bucket, key),
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		res, err := cli.RemoveObjectMeta(ctx, bucket, key)

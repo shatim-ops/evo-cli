@@ -175,6 +175,13 @@ type Intent struct {
 	// or a user-owned address). It keeps create receipts open when a later retry
 	// finishes deleting the VM after detachment, without authorizing FIP deletion.
 	FloatingIPRetained bool `json:"floating_ip_retained,omitempty"`
+	// RetainedFloatingIPIDs lists specific floating IP IDs observed as retained
+	// on an earlier incomplete VM delete.
+	RetainedFloatingIPIDs []string `json:"retained_floating_ip_ids,omitempty"`
+	// RetainedFloatingIPUnknown records that an earlier incomplete VM delete
+	// observed an unidentified/unconfirmed floating IP or failed to verify
+	// floating IPs, so releasing known IDs alone cannot clear the remainder.
+	RetainedFloatingIPUnknown bool `json:"retained_floating_ip_unknown,omitempty"`
 	// CutSend is when a call that went on with this held operation sent
 	// its write again and was cut before the answer: the operation's
 	// resource may have been changed once more, and the next call asks
@@ -343,7 +350,28 @@ func MarkCutSend(in Intent, at time.Time) {
 // floating IP was observed before VM deletion. An error means the marker was
 // not written and the caller must not proceed with VM deletion.
 func MarkFloatingIPRetained(in Intent) error {
+	return MarkFloatingIPRetainedInfo(in, nil, true)
+}
+
+// MarkFloatingIPRetainedInfo durably records retained floating IP IDs and
+// whether any unidentified/unconfirmed remainder was observed before VM
+// deletion.
+func MarkFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
 	in.FloatingIPRetained = true
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
+			return strings.EqualFold(existing, id)
+		}) {
+			in.RetainedFloatingIPIDs = append(in.RetainedFloatingIPIDs, id)
+		}
+	}
+	if unknown || len(in.RetainedFloatingIPIDs) == 0 {
+		in.RetainedFloatingIPUnknown = true
+	}
 	if err := write(in); err != nil {
 		return notWritten(in.Dir, err)
 	}

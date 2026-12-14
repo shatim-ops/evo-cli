@@ -1801,7 +1801,7 @@ func TestDestroyLostAnswerAfterDeleteVM_RetainedFIPSurvivesDetachment(t *testing
 			hasOpen: true,
 			open:    intent.Intent{ID: "not-a-valid-id", Dir: t.TempDir(), Tool: "destroy"},
 		})
-		err := recordRetainedFloatingIPIntent(badCtx)
+		err := recordRetainedFloatingIPIntent(badCtx, engine.PriorRetainedFIP{Retained: true, Unknown: true})
 		if err == nil || clierrors.Reason(err) != clierrors.CodeConfigInvalid {
 			t.Fatalf("expected CONFIG_INVALID fail-closed error, got %v", err)
 		}

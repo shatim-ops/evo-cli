@@ -35,8 +35,13 @@ type VM struct {
 	PublicIP   string `json:"public_ip,omitempty"`
 	FloatingIP string `json:"floating_ip,omitempty"`
 	// InterfaceIDs holds network interface IDs listed on the VM (interfaces[].id).
-	InterfaceIDs []string  `json:"-"`
-	CreatedAt    time.Time `json:"created_time"`
+	InterfaceIDs []string `json:"-"`
+	// InterfaceFloatingIPs holds all floating IPs listed on the VM's interfaces
+	// (interfaces[].floating_ip) in response order.
+	InterfaceFloatingIPs []IfaceFloatingIP `json:"-"`
+	// DirectIPs holds addresses from direct_ip interfaces in response order.
+	DirectIPs []string  `json:"-"`
+	CreatedAt time.Time `json:"created_time"`
 	// The /api/v1/vms list returns the zone nested, not as a flat id.
 	AvailabilityZone *ZoneRef `json:"availability_zone,omitempty"`
 }
@@ -78,11 +83,27 @@ func (v *VM) UnmarshalJSON(b []byte) error {
 		if id := strings.TrimSpace(in.ID); id != "" && !slices.Contains(v.InterfaceIDs, id) {
 			v.InterfaceIDs = append(v.InterfaceIDs, id)
 		}
-		if v.FloatingIP == "" && in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
-			v.FloatingIP = in.FloatingIP.IPAddress
+		if in.FloatingIP != nil {
+			fip := IfaceFloatingIP{
+				ID:        strings.TrimSpace(in.FloatingIP.ID),
+				Name:      strings.TrimSpace(in.FloatingIP.Name),
+				IPAddress: strings.TrimSpace(in.FloatingIP.IPAddress),
+				State:     strings.TrimSpace(in.FloatingIP.State),
+			}
+			if fip.ID != "" || fip.IPAddress != "" {
+				v.InterfaceFloatingIPs = append(v.InterfaceFloatingIPs, fip)
+			}
+			if strings.TrimSpace(v.FloatingIP) == "" && fip.IPAddress != "" {
+				v.FloatingIP = fip.IPAddress
+			}
 		}
-		if v.PublicIP == "" && in.Type == "direct_ip" && in.IPAddress != "" {
-			v.PublicIP = in.IPAddress
+		if in.Type == "direct_ip" {
+			if ip := strings.TrimSpace(in.IPAddress); ip != "" {
+				v.DirectIPs = append(v.DirectIPs, ip)
+				if strings.TrimSpace(v.PublicIP) == "" {
+					v.PublicIP = ip
+				}
+			}
 		}
 	}
 	return nil
@@ -904,26 +925,41 @@ func (f FloatingIP) BoundTo(vmID string) bool {
 	return bytes.Contains(f.VM, q) || bytes.Contains(f.Interface, q)
 }
 
+// BoundVM parses f.VM as an object {"id":...} or string ID, returning its
+// normalized ID and parse state.
+func (f FloatingIP) BoundVM() (string, RefState) {
+	return ParseRawID(f.VM)
+}
+
+// BoundInterface parses f.Interface as an object {"id":...} or string ID,
+// returning its normalized ID and parse state.
+func (f FloatingIP) BoundInterface() (string, RefState) {
+	return ParseRawID(f.Interface)
+}
+
 // BoundVMID returns the VM ID named in f.VM when present, or "".
 func (f FloatingIP) BoundVMID() string {
-	return rawObjectOrStringID(f.VM)
+	id, _ := f.BoundVM()
+	return id
 }
 
 // BoundInterfaceID returns the interface ID named in f.Interface when present, or "".
 func (f FloatingIP) BoundInterfaceID() string {
-	return rawObjectOrStringID(f.Interface)
+	id, _ := f.BoundInterface()
+	return id
 }
 
-// BoundToAny reports whether f is bound to any of the given VM or interface IDs.
+// BoundToAny reports whether f is bound by parsed VM or interface ID to any of
+// the given IDs.
 func (f FloatingIP) BoundToAny(ids ...string) bool {
-	vmID := f.BoundVMID()
-	ifID := f.BoundInterfaceID()
+	vmID, vmSt := f.BoundVM()
+	ifID, ifSt := f.BoundInterface()
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			continue
 		}
-		if f.BoundTo(id) || (vmID != "" && strings.EqualFold(vmID, id)) || (ifID != "" && strings.EqualFold(ifID, id)) {
+		if (vmSt == RefID && strings.EqualFold(vmID, id)) || (ifSt == RefID && strings.EqualFold(ifID, id)) {
 			return true
 		}
 	}
@@ -933,25 +969,8 @@ func (f FloatingIP) BoundToAny(ids ...string) bool {
 // BoundToOtherVM reports whether f explicitly names a different VM than vmID.
 func (f FloatingIP) BoundToOtherVM(vmID string) bool {
 	vmID = strings.TrimSpace(vmID)
-	bound := f.BoundVMID()
-	return vmID != "" && bound != "" && !strings.EqualFold(bound, vmID)
-}
-
-func rawObjectOrStringID(raw json.RawMessage) string {
-	if isEmptyRaw(raw) {
-		return ""
-	}
-	var obj struct {
-		ID string `json:"id"`
-	}
-	if json.Unmarshal(raw, &obj) == nil && strings.TrimSpace(obj.ID) != "" {
-		return strings.TrimSpace(obj.ID)
-	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
-		return strings.TrimSpace(s)
-	}
-	return ""
+	bound, st := f.BoundVM()
+	return vmID != "" && st == RefID && !strings.EqualFold(bound, vmID)
 }
 
 // Bound reports an address the answer binds to a VM or its interface.

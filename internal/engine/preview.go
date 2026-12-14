@@ -418,10 +418,10 @@ func pendingRulesPreview(sf *state.File, pending []string, unchecked error) conf
 
 // destroyPreview lists what destroy deletes and what it leaves behind.
 func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error) confirm.Preview {
-	return destroyPreviewWithRetained(rec, sf, pending, labeled, unchecked, left, project, from, made, madeErr, RetainedFloatingIPCheck{}, false)
+	return destroyPreviewWithRetained(rec, sf, pending, labeled, unchecked, left, project, from, made, madeErr, RetainedFloatingIPCheck{}, PriorRetainedFIP{})
 }
 
-func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, retained RetainedFloatingIPCheck, priorRetained bool) confirm.Preview {
+func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, retained RetainedFloatingIPCheck, priorRetained PriorRetainedFIP) confirm.Preview {
 	res := []destroyResource{
 		{Type: "vm", ID: rec.VMID, Name: rec.VMName, Address: rec.VMIP, Action: "delete",
 			Note: i18n.T("all data on its disks is lost", "все данные на её дисках будут потеряны")},
@@ -439,38 +439,57 @@ func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pen
 		// releases it after the VM (by floating_ip_id, else by address).
 		res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})
 		lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(rec.VMIP, rec.FloatingIPID)))
-	} else if retained.Bound != nil {
-		res = append(res, destroyResource{
-			Type: "floating_ip", ID: retained.Bound.ID, Address: retained.Bound.IPAddress, Action: "keep",
-			Note: i18n.T("not released automatically; may remain billed", "не освобождается автоматически; может оставаться платным"),
-		})
+	}
+	switch {
+	case len(retained.AllBounds()) > 0:
+		for _, b := range retained.AllBounds() {
+			res = append(res, destroyResource{
+				Type: "floating_ip", ID: b.ID, Address: b.IPAddress, Action: "keep",
+				Note: i18n.T("not released automatically; may remain billed", "не освобождается автоматически; может оставаться платным"),
+			})
+		}
 		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
 			"floating IP %s will be kept (not released automatically; may remain billed)",
 			"floating IP %s будет сохранён (не освобождается автоматически; может оставаться платным)",
-			fipLabel(retained.Bound.IPAddress, retained.Bound.ID)))
-	} else if retained.Candidate != nil {
-		res = append(res, destroyResource{
-			Type: "floating_ip", ID: retained.Candidate.ID, Address: retained.Candidate.IPAddress, Action: "keep",
-			Note: i18n.T("VM binding unconfirmed; not released automatically", "привязка к ВМ не подтверждена; не освобождается автоматически"),
-		})
+			fipLabels(retained.AllBounds())))
+	case len(retained.AllCandidates()) > 0:
+		for _, c := range retained.AllCandidates() {
+			res = append(res, destroyResource{
+				Type: "floating_ip", ID: c.ID, Address: c.IPAddress, Action: "keep",
+				Note: i18n.T("VM binding unconfirmed; not released automatically", "привязка к ВМ не подтверждена; не освобождается автоматически"),
+			})
+		}
 		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
 			"floating IP %s may remain (VM binding unconfirmed; not released automatically)",
 			"floating IP %s может остаться (привязка к ВМ не подтверждена; не освобождается автоматически)",
-			fipLabel(retained.Candidate.IPAddress, retained.Candidate.ID)))
-	} else if retained.Err != nil {
+			fipLabels(retained.AllCandidates())))
+	case retained.Err != nil:
 		res = append(res, destroyResource{Type: "floating_ip", Action: "unchecked", Note: clerrors.Reason(retained.Err)})
 		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
 			"could not verify floating IP (%s); it will not be released automatically and may remain billed",
 			"не удалось проверить floating IP (%s); адрес не будет освобождён автоматически и может оставаться платным",
 			PreviewText(retained.Err.Error())))
-	} else if priorRetained {
-		res = append(res, destroyResource{
-			Type: "floating_ip", Action: "keep",
-			Note: i18n.T("observed on earlier delete attempt; not released automatically", "обнаружен на предыдущей попытке удаления; не освобождается автоматически"),
-		})
-		lines = append(lines, previewLabel("warning", "внимание")+i18n.T(
-			"floating IP observed on earlier delete attempt may remain billed (not released automatically)",
-			"floating IP, обнаруженный на предыдущей попытке удаления, может оставаться платным (не освобождается автоматически)"))
+	case priorRetained.Retained:
+		if len(priorRetained.IDs) > 0 {
+			for _, id := range priorRetained.IDs {
+				res = append(res, destroyResource{
+					Type: "floating_ip", ID: id, Action: "keep",
+					Note: i18n.T("observed on earlier delete attempt; not released automatically", "обнаружен на предыдущей попытке удаления; не освобождается автоматически"),
+				})
+			}
+			lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
+				"floating IP %s observed on earlier delete attempt may remain billed (not released automatically)",
+				"floating IP %s, обнаруженный на предыдущей попытке удаления, может оставаться платным (не освобождается автоматически)",
+				fipIDLabels(priorRetained.IDs)))
+		} else {
+			res = append(res, destroyResource{
+				Type: "floating_ip", Action: "keep",
+				Note: i18n.T("observed on earlier delete attempt; not released automatically", "обнаружен на предыдущей попытке удаления; не освобождается автоматически"),
+			})
+			lines = append(lines, previewLabel("warning", "внимание")+i18n.T(
+				"floating IP observed on earlier delete attempt may remain billed (not released automatically)",
+				"floating IP, обнаруженный на предыдущей попытке удаления, может оставаться платным (не освобождается автоматически)"))
+		}
 	}
 	// The addresses asked for this VM with no answer (floatingip): each
 	// is released if the list shows it by its name, else named.

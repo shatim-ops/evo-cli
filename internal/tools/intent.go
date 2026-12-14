@@ -142,7 +142,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.ProjectID = firstNonEmptyStr(rec.ProjectID, own.open.ProjectID)
 			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
 			rec.Sent = rec.Sent || own.open.Sent
-			rec.FloatingIPRetained = rec.FloatingIPRetained || own.open.FloatingIPRetained
+			mergeRetainedFIPIntoIntent(&rec, engine.PriorRetainedFIP{
+				Retained: own.open.FloatingIPRetained,
+				IDs:      own.open.RetainedFloatingIPIDs,
+				Unknown:  own.open.RetainedFloatingIPUnknown,
+			})
 		}
 		if eng != nil {
 			if pm := pinnedMaker(ctx, eng); pm != nil && pm.ServiceAccountID != "" {
@@ -190,8 +194,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			// The call returned, the record stays: a later call of the
 			// same may settle it (intent.Settle).
 			rec.Sent = rec.Sent || callSent(ctx)
-			if answerFloatingIPRetained(answer) {
-				rec.FloatingIPRetained = true
+			if ret := answerRetainedFloatingIP(answer); ret.Retained {
+				mergeRetainedFIPIntoIntent(&rec, ret)
 			}
 			intent.End(rec, out)
 			return
@@ -219,8 +223,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			if _, _, byID := intentTarget(rec); byID && callProject(ctx) == "" && stringArg(next, "project_id") == "" {
 				rec.ProjectID = ""
 			}
-			if answerFloatingIPRetained(answer) {
-				rec.FloatingIPRetained = true
+			if ret := answerRetainedFloatingIP(answer); ret.Retained {
+				mergeRetainedFIPIntoIntent(&rec, ret)
 			}
 			intent.Hold(rec, out)
 			rec.Held = true
@@ -265,11 +269,14 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			return // A failed or refused retry never resolves an earlier unknown send.
 		}
 		settledOut := settledOf(out)
-		if _, isDelete := deleteOf(name); isDelete && answerFloatingIPRetained(answer) && !answerCleanupPending(answer) {
+		if _, isDelete := deleteOf(name); isDelete && !isErr && answerFloatingIPRetained(answer) && (!answerCleanupPending(answer) || answerRetainedFIPOnlyCleanup(answer)) {
 			// Retaining a floating IP keeps create receipts open, while a
-			// confirmed VM deletion still settles earlier incomplete delete
-			// intents for the same VM.
+			// confirmed VM deletion with no retryable cleanup still settles
+			// earlier incomplete delete intents for the same VM.
 			settledOut.CleanupPending = false
+			if settledOut.Result == history.Unknown {
+				settledOut.Result = history.Deleted
+			}
 		}
 		if answerRulesOnlyDestroy(answer) && !out.CleanupPending {
 			if vmID := answerDeletedVM(answer); vmID != "" {
@@ -441,10 +448,13 @@ func (r *Registry) hasOpenCreateForDelete(deleteTool, projectID string) bool {
 // intent for vmID/vmName already observed a retained floating IP. Any read
 // error fails closed (true) so an open create receipt is not prematurely
 // settled across a multi-step deletion.
-func (r *Registry) hasRetainedFIPDestroyIntent(ctx context.Context, projectID, vmID, vmName string, eng *engine.Engine) bool {
+// hasRetainedFIPDestroyIntent returns retained floating IP information from
+// earlier incomplete destroy intents for this VM. On read errors it fails
+// closed with Retained=true, Unknown=true.
+func (r *Registry) hasRetainedFIPDestroyIntent(ctx context.Context, projectID, vmID, vmName string, eng *engine.Engine) engine.PriorRetainedFIP {
 	root, ok := r.stateDir()
 	if !ok {
-		return false
+		return engine.PriorRetainedFIP{}
 	}
 	var admit func(string) bool
 	if r.projectBound {
@@ -452,7 +462,7 @@ func (r *Registry) hasRetainedFIPDestroyIntent(ctx context.Context, projectID, v
 	}
 	records, err := intent.ReadRecords(intent.Dir(root), admit)
 	if err != nil {
-		return true
+		return engine.PriorRetainedFIP{Retained: true, Unknown: true}
 	}
 	matchCtx := ctx
 	if projectID != "" && callProject(ctx) == "" {
@@ -462,6 +472,7 @@ func (r *Registry) hasRetainedFIPDestroyIntent(ctx context.Context, projectID, v
 	if vmID != "" {
 		wantTarget = "vm_id=" + vmID
 	}
+	var combined engine.PriorRetainedFIP
 	for _, in := range records {
 		if _, isDelete := deleteOf(in.Tool); !isDelete || !in.FloatingIPRetained {
 			continue
@@ -475,9 +486,13 @@ func (r *Registry) hasRetainedFIPDestroyIntent(ctx context.Context, projectID, v
 		if !r.matchesRecord(matchCtx, in, eng) {
 			continue
 		}
-		return true
+		combined = combined.Merge(engine.PriorRetainedFIP{
+			Retained: true,
+			IDs:      in.RetainedFloatingIPIDs,
+			Unknown:  in.RetainedFloatingIPUnknown || len(in.RetainedFloatingIPIDs) == 0,
+		})
 	}
-	return false
+	return combined
 }
 
 // settleCreatedByDelete closes earlier cut create intents of the same target
@@ -959,12 +974,15 @@ func noteIntentProject(ctx context.Context, projectID string) {
 	}
 }
 
-// recordRetainedFloatingIPIntent durably records FloatingIPRetained on the
-// active delete intent (either newly opened or a continued Held record) before
-// VM deletion goes out, failing closed if the receipt cannot be updated.
+// recordRetainedFloatingIPIntent durably records retained floating IP info on
+// the active delete intent (either newly opened or a continued Held record)
+// before VM deletion goes out, failing closed if the receipt cannot be updated.
 // Updating the active record in place ensures subsequent markSent or cutSendOf
 // writes preserve the marker alongside original metadata (such as StartedAt).
-func recordRetainedFloatingIPIntent(ctx context.Context) error {
+func recordRetainedFloatingIPIntent(ctx context.Context, retained engine.PriorRetainedFIP) error {
+	if !retained.Retained {
+		return nil
+	}
 	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
 	if !ok || own == nil {
 		return nil
@@ -978,15 +996,44 @@ func recordRetainedFloatingIPIntent(ctx context.Context) error {
 	default:
 		return nil
 	}
-	if active.FloatingIPRetained {
+	updated := *active
+	if !mergeRetainedFIPIntoIntent(&updated, retained) {
 		return nil
 	}
-	if err := intent.MarkFloatingIPRetained(*active); err != nil {
+	if err := intent.MarkFloatingIPRetainedInfo(*active, updated.RetainedFloatingIPIDs, updated.RetainedFloatingIPUnknown); err != nil {
 		return err
 	}
-	active.FloatingIPRetained = true
+	*active = updated
 	forgetPending(ctx)
 	return nil
+}
+
+func mergeRetainedFIPIntoIntent(in *intent.Intent, retained engine.PriorRetainedFIP) bool {
+	if !retained.Retained {
+		return false
+	}
+	changed := false
+	if !in.FloatingIPRetained {
+		in.FloatingIPRetained = true
+		changed = true
+	}
+	for _, id := range retained.IDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
+			return strings.EqualFold(existing, id)
+		}) {
+			in.RetainedFloatingIPIDs = append(in.RetainedFloatingIPIDs, id)
+			changed = true
+		}
+	}
+	if (retained.Unknown || len(retained.IDs) == 0) && !in.RetainedFloatingIPUnknown {
+		in.RetainedFloatingIPUnknown = true
+		changed = true
+	}
+	return changed
 }
 
 // recordAcceptedDeployVM persists AcceptedID atomically onto the open deploy
@@ -1811,7 +1858,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		intent.Close(in, out)
 		if !answerRulesOnlyDestroy(answer) {
 			createOut := out
-			if in.FloatingIPRetained && !answerReleasedFloatingIP(answer) {
+			if in.FloatingIPRetained && !answerReleasedFloatingIP(answer, in.RetainedFloatingIPIDs, in.RetainedFloatingIPUnknown) {
 				createOut.CleanupPending = true
 			}
 			r.settleCreatedByDelete(ctx, dir, done, args, createOut, eng)
@@ -1850,10 +1897,13 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 // 177, У13). A call that sent nothing — it only read the operation — or
 // that has its outcome leaves the record as it was.
 func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
-	if answerFloatingIPRetained(answer) && !held.FloatingIPRetained {
-		if intent.MarkFloatingIPRetained(held) == nil {
-			held.FloatingIPRetained = true
-			forgetPending(ctx)
+	if ret := answerRetainedFloatingIP(answer); ret.Retained {
+		updated := held
+		if mergeRetainedFIPIntoIntent(&updated, ret) {
+			if intent.MarkFloatingIPRetainedInfo(held, updated.RetainedFloatingIPIDs, updated.RetainedFloatingIPUnknown) == nil {
+				held = updated
+				forgetPending(ctx)
+			}
 		}
 	}
 	if callerErr(ctx) == nil && !answerOutcomeUnknown(answer) {
@@ -2031,6 +2081,10 @@ const apiRefusedField = "_api_refused"
 const rulesOnlyDestroyField = "_rules_only_destroy"
 
 const floatingIPRetainedField = "_floating_ip_retained"
+const retainedFloatingIPIDsField = "_retained_floating_ip_ids"
+const retainedFloatingIPUnknownField = "_retained_floating_ip_unknown"
+const releasedFloatingIPIDsField = "_released_floating_ip_ids"
+const retainedFIPOnlyCleanupField = "_retained_fip_only_cleanup"
 
 const s3VersionIDField = "_s3_version_id"
 
@@ -2045,13 +2099,36 @@ func answerRulesOnlyDestroy(answer string) bool {
 }
 
 func answerFloatingIPRetained(answer string) bool {
+	return answerRetainedFloatingIP(answer).Retained
+}
+
+func answerRetainedFloatingIP(answer string) engine.PriorRetainedFIP {
 	if !strings.Contains(answer, `"`+floatingIPRetainedField+`"`) {
+		return engine.PriorRetainedFIP{}
+	}
+	var result struct {
+		Retained bool     `json:"_floating_ip_retained"`
+		IDs      []string `json:"_retained_floating_ip_ids"`
+		Unknown  bool     `json:"_retained_floating_ip_unknown"`
+	}
+	if json.Unmarshal([]byte(answer), &result) != nil || !result.Retained {
+		return engine.PriorRetainedFIP{}
+	}
+	return engine.PriorRetainedFIP{
+		Retained: true,
+		IDs:      result.IDs,
+		Unknown:  result.Unknown || len(result.IDs) == 0,
+	}
+}
+
+func answerRetainedFIPOnlyCleanup(answer string) bool {
+	if !strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) {
 		return false
 	}
 	var result struct {
-		Retained bool `json:"_floating_ip_retained"`
+		Only bool `json:"_retained_fip_only_cleanup"`
 	}
-	return json.Unmarshal([]byte(answer), &result) == nil && result.Retained
+	return json.Unmarshal([]byte(answer), &result) == nil && result.Only
 }
 
 func answerCleanupPending(answer string) bool {
@@ -2064,18 +2141,48 @@ func answerCleanupPending(answer string) bool {
 	return json.Unmarshal([]byte(answer), &result) == nil && result.Pending
 }
 
-func answerReleasedFloatingIP(answer string) bool {
-	if !strings.Contains(answer, `"released_floating_ip"`) && !strings.Contains(answer, `"lost_floating_ips_released"`) {
-		return false
+func answerReleasedFloatingIPIDs(answer string) []string {
+	if !strings.Contains(answer, `"`+releasedFloatingIPIDsField+`"`) {
+		return nil
 	}
 	var result struct {
-		Released     string   `json:"released_floating_ip"`
-		LostReleased []string `json:"lost_floating_ips_released"`
+		ReleasedIDs []string `json:"_released_floating_ip_ids"`
 	}
 	if json.Unmarshal([]byte(answer), &result) != nil {
+		return nil
+	}
+	return result.ReleasedIDs
+}
+
+// answerReleasedFloatingIP reports whether answer confirmed release of every
+// floating IP ID recorded in retainedIDs. If retainedUnknown is true or
+// retainedIDs is empty, releasing any other floating IP never clears the
+// retained remainder.
+func answerReleasedFloatingIP(answer string, retainedIDs []string, retainedUnknown bool) bool {
+	if retainedUnknown || len(retainedIDs) == 0 {
 		return false
 	}
-	return result.Released != "" || len(result.LostReleased) > 0
+	released := answerReleasedFloatingIPIDs(answer)
+	if len(released) == 0 {
+		return false
+	}
+	for _, want := range retainedIDs {
+		want = strings.TrimSpace(want)
+		if want == "" {
+			return false
+		}
+		found := false
+		for _, got := range released {
+			if strings.EqualFold(strings.TrimSpace(got), want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func answerDeletedVM(answer string) string {
@@ -2153,6 +2260,10 @@ func withoutAPIStatus(answer string) string {
 		!strings.Contains(answer, `"`+apiRefusedField+`"`) &&
 		!strings.Contains(answer, `"`+rulesOnlyDestroyField+`"`) &&
 		!strings.Contains(answer, `"`+floatingIPRetainedField+`"`) &&
+		!strings.Contains(answer, `"`+retainedFloatingIPIDsField+`"`) &&
+		!strings.Contains(answer, `"`+retainedFloatingIPUnknownField+`"`) &&
+		!strings.Contains(answer, `"`+releasedFloatingIPIDsField+`"`) &&
+		!strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) &&
 		!strings.Contains(answer, `"`+s3VersionIDField+`"`) {
 		return answer
 	}
@@ -2164,6 +2275,10 @@ func withoutAPIStatus(answer string) string {
 	delete(m, apiRefusedField)
 	delete(m, rulesOnlyDestroyField)
 	delete(m, floatingIPRetainedField)
+	delete(m, retainedFloatingIPIDsField)
+	delete(m, retainedFloatingIPUnknownField)
+	delete(m, releasedFloatingIPIDsField)
+	delete(m, retainedFIPOnlyCleanupField)
 	delete(m, s3VersionIDField)
 	return toJSON(m)
 }

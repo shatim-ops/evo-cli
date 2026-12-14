@@ -129,7 +129,11 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 		out.Reason = firstNonEmptyStr(reason, clierrors.CodeConfirmationRequired)
 	case name == "destroy" && (status == "partial" || boolArg(res, "cleanup_pending", false)):
 		out.CleanupPending = true
-		out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+		if status == "ok" && reason == "" && boolArg(res, retainedFIPOnlyCleanupField, false) {
+			out.Result, out.ResourceID = history.Deleted, deleteID
+		} else {
+			out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+		}
 	case reason != "" && answerOutcomeUnknown(answer):
 		// Cut after it sent — the network, a time limit, Ctrl-C: what it
 		// made may be there, named by its argument too («Риск», conclusion
