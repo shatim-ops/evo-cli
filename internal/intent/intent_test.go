@@ -5,14 +5,17 @@
 package intent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 )
 
@@ -158,5 +161,165 @@ func TestScanSkipsReceiptClosedAfterReadDir(t *testing.T) {
 	}, nil)
 	if len(got) != 1 || got[0].ID == second.ID || len(foreign) != 0 {
 		t.Fatalf("scan after Close returned records %v, foreign %v", got, foreign)
+	}
+}
+
+func TestCheckWritable_DoesNotCreateDirAndCatchesUnwritable(t *testing.T) {
+	root := t.TempDir()
+	dir := Dir(root)
+	if err := CheckWritable(dir); err != nil {
+		t.Fatalf("CheckWritable on clean writable root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(dir)); !os.IsNotExist(err) {
+		t.Errorf("CheckWritable must not create .evo on preview, stat err = %v", err)
+	}
+	// Regular file blocking .evo/intents must fail.
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckWritable(dir); err == nil {
+		t.Errorf("CheckWritable accepted regular file at %s", dir)
+	}
+}
+
+func TestFinishProbe_PreservesRemoveErrorAndRetriesCleanup(t *testing.T) {
+	errClose := errors.New("close failed")
+	errRemove := errors.New("remove failed")
+
+	t.Run("both close and remove fail", func(t *testing.T) {
+		removeCalls := 0
+		err := finishProbe(
+			func() error { return errClose },
+			func() error {
+				removeCalls++
+				return errRemove
+			},
+		)
+		if removeCalls != 2 {
+			t.Fatalf("remove calls = %d, want 2 (initial + retry)", removeCalls)
+		}
+		if !errors.Is(err, errClose) || !errors.Is(err, errRemove) {
+			t.Fatalf("finishProbe error = %v, want both %v and %v", err, errClose, errRemove)
+		}
+		wrapped := notWritten(Dir(t.TempDir()), err)
+		if clierrors.Reason(wrapped) != clierrors.CodeConfigInvalid {
+			t.Fatalf("notWritten reason = %q, want %q", clierrors.Reason(wrapped), clierrors.CodeConfigInvalid)
+		}
+		if !errors.Is(wrapped, errClose) || !errors.Is(wrapped, errRemove) {
+			t.Fatalf("notWritten lost joined causes: %v", wrapped)
+		}
+	})
+
+	t.Run("close fails and remove succeeds on retry", func(t *testing.T) {
+		removeCalls := 0
+		err := finishProbe(
+			func() error { return errClose },
+			func() error {
+				removeCalls++
+				if removeCalls == 1 {
+					return errRemove
+				}
+				return nil
+			},
+		)
+		if removeCalls != 2 {
+			t.Fatalf("remove calls = %d, want 2", removeCalls)
+		}
+		if !errors.Is(err, errClose) {
+			t.Fatalf("finishProbe error = %v, want %v", err, errClose)
+		}
+		if errors.Is(err, errRemove) {
+			t.Fatalf("finishProbe error = %v, did not expect cleared %v", err, errRemove)
+		}
+	})
+
+	t.Run("close succeeds and remove fails persistently", func(t *testing.T) {
+		removeCalls := 0
+		err := finishProbe(
+			func() error { return nil },
+			func() error {
+				removeCalls++
+				return errRemove
+			},
+		)
+		if removeCalls != 2 {
+			t.Fatalf("remove calls = %d, want 2", removeCalls)
+		}
+		if !errors.Is(err, errRemove) {
+			t.Fatalf("finishProbe error = %v, want %v", err, errRemove)
+		}
+	})
+
+	t.Run("close succeeds and remove succeeds on retry", func(t *testing.T) {
+		removeCalls := 0
+		err := finishProbe(
+			func() error { return nil },
+			func() error {
+				removeCalls++
+				if removeCalls == 1 {
+					return errRemove
+				}
+				return nil
+			},
+		)
+		if removeCalls != 2 {
+			t.Fatalf("remove calls = %d, want 2", removeCalls)
+		}
+		if err != nil {
+			t.Fatalf("finishProbe error = %v, want nil", err)
+		}
+	})
+
+	t.Run("remove ErrNotExist does not retry", func(t *testing.T) {
+		removeCalls := 0
+		err := finishProbe(
+			func() error { return nil },
+			func() error {
+				removeCalls++
+				return os.ErrNotExist
+			},
+		)
+		if removeCalls != 1 {
+			t.Fatalf("remove calls = %d, want 1", removeCalls)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("finishProbe error = %v, want os.ErrNotExist", err)
+		}
+	})
+}
+
+func TestCloseErr_ReturnsRemoveErrorAndRetries(t *testing.T) {
+	dir := Dir(t.TempDir())
+	rec, err := Open(dir, Intent{Tool: "dns_record_create", Name: "www\x00a", Target: "zone_id=east", StartedAt: time.Now(), Sent: true, Ended: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fail := true
+	prev := removeHook
+	removeHook = func(path string) error {
+		if fail && strings.HasSuffix(path, ".json") {
+			return os.ErrPermission
+		}
+		return os.Remove(path)
+	}
+	t.Cleanup(func() { removeHook = prev })
+
+	if err := CloseErr(rec, history.Outcome{Result: history.Deleted, ResourceID: "rec-1"}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("CloseErr error = %v, want os.ErrPermission", err)
+	}
+	if pending := Pending(dir); len(pending) != 1 || pending[0].ID != rec.ID {
+		t.Fatalf("intent should remain pending after failed removal, got %+v", pending)
+	}
+
+	fail = false
+	if err := CloseErr(rec, history.Outcome{Result: history.Deleted, ResourceID: "rec-1"}); err != nil {
+		t.Fatalf("retry CloseErr error = %v, want nil", err)
+	}
+	if pending := Pending(dir); len(pending) != 0 {
+		t.Fatalf("expected 0 pending after retry CloseErr, got %+v", pending)
 	}
 }

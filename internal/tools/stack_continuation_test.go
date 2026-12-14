@@ -31,6 +31,8 @@ var stepShapes = []stepShape{
 		st.ResourceID, st.Interrupted = "00000000-0000-4000-8000-0000000000a2", true
 	}},
 	{"cut off without an id", func(st *stack.Step) { st.Interrupted = true }},
+	{"unknown outcome", func(st *stack.Step) { st.WriteSent, st.UnknownOutcome = true, true }},
+	{"ambiguous outcome", func(st *stack.Step) { st.WriteSent, st.UnknownOutcome, st.AmbiguousOutcome = true, true, true }},
 	{"waiting", func(st *stack.Step) {
 		st.Status, st.ResourceID, st.OpID = "waiting", "00000000-0000-4000-8000-0000000000a3", "op-1"
 	}},
@@ -184,12 +186,13 @@ func checkContinuation(t *testing.T, job *stack.Job, step *stack.Step, gone bool
 	}
 	create, toCreate := inRows("will_create")
 	_, toFinish := inRows("will_finish")
+	_, toReconcile := inRows("will_reconcile")
 	_, failed := inRows("failed_steps")
 	if priced := strings.Contains(text, `"component": "`+step.Key+`"`); toCreate != priced {
 		t.Errorf("%s: in will_create %v, priced in steps_cost %v; want both or neither:\n%s", step.Key, toCreate, priced, text)
 	}
-	if n := btoi(toCreate) + btoi(toFinish) + btoi(failed); n > 1 || (n == 0 && step.Status != "done") {
-		t.Fatalf("the question names %s %s in %d of will_create, will_finish, failed_steps; want one:\n%s", step.Key, step.Status, n, text)
+	if n := btoi(toCreate) + btoi(toFinish) + btoi(toReconcile) + btoi(failed); n > 1 || (n == 0 && step.Status != "done") {
+		t.Fatalf("the question names %s %s in %d of will_create, will_finish, will_reconcile, failed_steps; want one:\n%s", step.Key, step.Status, n, text)
 	}
 
 	out, _ := apply(context.Background(), map[string]any{"job_id": job.ID, "confirmed": true})

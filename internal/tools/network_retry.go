@@ -271,6 +271,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if authorized {
 		return ""
 	}
+	if err := r.checkWritableForConsent(ctx, g.tool); err != nil {
+		return errResult(err)
+	}
 	out := map[string]any{"status": "confirmation_required"}
 	if text, _ := preview(ctx, withoutConsent(args)); answerStatus(text) == "confirmation_required" {
 		_ = json.Unmarshal([]byte(text), &out)

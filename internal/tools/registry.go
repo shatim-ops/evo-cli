@@ -487,6 +487,7 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 			noEmptyValue(t, scopeArgs...)
 			noEmptyValue(t, t.Decl.Place...)
 			noEmptyValue(t, t.Decl.Source...)
+			noEmptyValue(t, t.Decl.Choice...)
 			noEmptyValue(t, spec.own...)
 			declareLegacyAliases(t)
 			idx[t.Name] = i

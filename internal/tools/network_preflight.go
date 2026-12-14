@@ -6,6 +6,7 @@ package tools
 
 import (
 	"context"
+	"net/http"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -24,7 +25,7 @@ func (r *Registry) networkPreflightError(ctx context.Context, tool string, args 
 	default:
 		return errResult(cause)
 	}
-	if status := apiStatus(cause); status >= 400 && status < 500 && status != 408 && status != 429 {
+	if status := apiStatus(cause); intent.DefiniteRefusal(status) && status != http.StatusTooManyRequests {
 		return errResult(cause)
 	}
 	root, ok := r.stateDir()
