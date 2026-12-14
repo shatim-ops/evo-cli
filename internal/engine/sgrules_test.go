@@ -202,7 +202,7 @@ func TestDestroy_RuleDeleteFailureWarnsAndRetries(t *testing.T) {
 	if err := eng.Destroy(context.Background(), DestroyOptions{DryRun: true}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "delete the rule rule-53 opening port 53/udp in security group sg-1 (left by an earlier destroy)") {
+	if !strings.Contains(out.String(), `delete the rule "rule-53" opening port 53/udp in security group "sg-1" (left by an earlier destroy)`) {
 		t.Errorf("retry preview:\n%s", out.String())
 	}
 
