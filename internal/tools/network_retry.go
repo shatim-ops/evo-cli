@@ -349,6 +349,21 @@ func networkVisibilityWaitAnswer(read string, waitSeconds int) string {
 	})
 }
 
+func networkVisibilityRecheckAnswer(read string) string {
+	return toJSON(map[string]any{
+		"status": "confirmation_required",
+		"reason": clierrors.CodeConfirmationRequired,
+		"message": i18n.Tf(
+			"An earlier request may have been accepted and its result may not be listed yet. The list check started before the cloud visibility window elapsed: check %s again before requesting a new confirmation.",
+			"Предыдущий запрос мог быть принят, а ресурс мог ещё не появиться в списке. Проверка списка началась до истечения окна видимости облака: перепроверьте %s перед новым запросом согласия.",
+			read,
+		),
+		"interrupted": map[string]any{
+			"read_tool": read,
+		},
+	})
+}
+
 func networkListUnverifiedAnswer(read string) string {
 	return toJSON(map[string]any{
 		"status": "confirmation_required",
@@ -492,7 +507,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	proven, byID := targetOfCall(ctx, g.tool)
 	var ids []string
 	var observed, exactID string
-	var waitSeconds int
+	var waitAnchors []time.Time
 	var unverified bool
 	for _, dir := range g.dirs {
 		// Projectless receipts are consulted locally only for the parent ID
@@ -556,7 +571,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				if !complete {
 					unverified = true
 				}
-				waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, readStarted))
+				if networkVisibilityWaitAt(anchor, readStarted) > 0 {
+					waitAnchors = append(waitAnchors, anchor)
+				}
 				continue
 			}
 			var readStarted time.Time
@@ -609,7 +626,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 					if !complete {
 						unverified = true
 					}
-					waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, readStarted))
+					if networkVisibilityWaitAt(anchor, readStarted) > 0 {
+						waitAnchors = append(waitAnchors, anchor)
+					}
 				}
 			}
 			if id != "" {
@@ -644,8 +663,22 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		return ""
 	}
 	read := everySendIsAChange[g.tool].read
-	if waitSeconds > 0 {
-		return networkVisibilityWaitAnswer(read, waitSeconds)
+	if len(waitAnchors) > 0 {
+		// The decision that this list read started too early stays anchored to
+		// readStarted above; the reported remaining wait reflects the current
+		// time once the list read finishes.
+		now := clock.Now()
+		waitSeconds := 0
+		for _, anchor := range waitAnchors {
+			waitSeconds = max(waitSeconds, networkVisibilityWaitAt(anchor, now))
+		}
+		if waitSeconds > 0 {
+			return networkVisibilityWaitAnswer(read, waitSeconds)
+		}
+		if unverified {
+			return networkListUnverifiedAnswer(read)
+		}
+		return networkVisibilityRecheckAnswer(read)
 	}
 	if unverified {
 		return networkListUnverifiedAnswer(read)

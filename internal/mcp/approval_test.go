@@ -52,6 +52,7 @@ func mustJSON(t *testing.T, v any) string {
 
 func TestD119_MCPStdioWaitApprovalNote(t *testing.T) {
 	waitResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"wait 60 s","interrupted":{"read_tool":"snat_list","wait_seconds":60}}`
+	recheckResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"The list check started before the cloud visibility window elapsed: check snat_list again before requesting a new confirmation.","interrupted":{"read_tool":"snat_list"}}`
 	unverifiedResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"list unavailable","interrupted":{"read_tool":"dns_records"}}`
 	goingOnResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"running","going_on":{"calls":1,"read":"snat_list"}}`
 	actionableRetryResp := `{"status":"confirmation_required","reason":"CONFIRMATION_REQUIRED","message":"ask user","preview":{"resource":"SNAT"},"interrupted":{"read_tool":"snat_list","retry_confirmation":"tok-1"}}`
@@ -63,6 +64,7 @@ func TestD119_MCPStdioWaitApprovalNote(t *testing.T) {
 		forbidPreviewQ bool
 	}{
 		{"visibility window wait", waitResp, waitApprovalNote, true},
+		{"visibility window boundary recheck", recheckResp, waitApprovalNote, true},
 		{"unverified list stop", unverifiedResp, waitApprovalNote, true},
 		{"going on stop", goingOnResp, waitApprovalNote, true},
 		{"actionable retry with preview and token", actionableRetryResp, approvalNote, false},

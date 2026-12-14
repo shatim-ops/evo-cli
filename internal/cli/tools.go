@@ -930,8 +930,8 @@ func blockedRetryHint(cmd *cobra.Command, resp, args map[string]any) string {
 				return i18n.Tf("Wait %d s, check the resource with '%s', then run the command again at a terminal.",
 					"Подождите %d с, проверьте ресурс командой «%s», затем повторите команду в терминале.", int(wait), readCmd)
 			}
-			return i18n.Tf("Check the resource with '%s' when it is available, then run the command again at a terminal.",
-				"Проверьте ресурс командой «%s», когда список станет доступен, затем повторите команду в терминале.", readCmd)
+			return i18n.Tf("Check the resource with '%s', then run the command again at a terminal.",
+				"Проверьте ресурс командой «%s», затем повторите команду в терминале.", readCmd)
 		}
 	}
 	if going, _ := resp["going_on"].(map[string]any); going != nil {

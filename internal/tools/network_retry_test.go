@@ -1163,9 +1163,10 @@ func TestD119_EmptyReadStartingBeforeWindowDoesNotAuthorize(t *testing.T) {
 	listStage.Store("crossing")
 	out, text, failed := callNamed(t, r, "snat_create", args)
 	cut, _ := out["interrupted"].(map[string]any)
-	wait, _ := cut["wait_seconds"].(float64)
-	if !failed || out["status"] != "confirmation_required" || int(wait) != 1 || stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
-		t.Fatalf("D119: GET crossing 59->61s must NOT issue retry_confirmation, posts=%d: %s", posts.Load(), text)
+	if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||
+		cut["read_tool"] != "snat_list" || cut["wait_seconds"] != nil || out["preview"] != nil ||
+		stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
+		t.Fatalf("GET crossing 59->61s must NOT issue retry_confirmation or stale wait_seconds, posts=%d: %s", posts.Load(), text)
 	}
 
 	// Subsequent retry started at 61s sees the live SNAT, persists it in observed/, closes intent, and refuses duplicate creation.
@@ -3538,6 +3539,210 @@ func verifyDoctorAbandonedUnsentRemoveFailureReturnsWarnAndRetries(t *testing.T,
 			}
 			if _, statErr := os.Lstat(receiptPath); !errors.Is(statErr, os.ErrNotExist) {
 				t.Fatalf("abandoned receipt must be removed after recovery, stat err=%v", statErr)
+			}
+		})
+	}
+}
+
+func TestNetworkRetryWaitSecondsReflectsSlowListRead(t *testing.T) {
+	type scenario struct {
+		tool     string
+		readTool string
+		setup    func(t *testing.T, onList func()) (r *Registry, args map[string]any, posts *atomic.Int32)
+	}
+	scenarios := []scenario{
+		{
+			tool:     "snat_create",
+			readTool: "snat_list",
+			setup: func(t *testing.T, onList func()) (*Registry, map[string]any, *atomic.Int32) {
+				var posts atomic.Int32
+				mux := http.NewServeMux()
+				mux.HandleFunc("GET /api/v1/availability-zones", func(w http.ResponseWriter, _ *http.Request) {
+					fmt.Fprintf(w, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneAZ1)
+				})
+				mux.HandleFunc("GET /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+					if onList != nil {
+						onList()
+					}
+					io.WriteString(w, `{"items":[],"total":0}`)
+				})
+				mux.HandleFunc("POST /api/v1/nat-gateways", func(w http.ResponseWriter, _ *http.Request) {
+					posts.Add(1)
+					http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+				})
+				s := httptest.NewServer(mux)
+				t.Cleanup(s.Close)
+				r := gatewayRegistry(t.TempDir(), s.URL)
+				args := map[string]any{"name": "egress", "availability_zone_id": zoneAZ1, "confirmed": true}
+				return r, args, &posts
+			},
+		},
+		{
+			tool:     "vpc_route_create",
+			readTool: "vpc_routes",
+			setup: func(t *testing.T, onList func()) (*Registry, map[string]any, *atomic.Int32) {
+				var posts atomic.Int32
+				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch req.URL.Path {
+					case "/v1/vpcs/" + faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+					case "/v1/vpcs/" + faultVPC + "/routes/static":
+						if req.Method == http.MethodPost {
+							posts.Add(1)
+							http.Error(w, `{"message":"upstream timeout"}`, http.StatusGatewayTimeout)
+							return true
+						}
+						if onList != nil {
+							onList()
+						}
+						io.WriteString(w, `{"routes":[]}`)
+					default:
+						http.NotFound(w, req)
+					}
+					return true
+				}}
+				r := waitingRegistry(t, f)
+				args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+				return r, args, &posts
+			},
+		},
+		{
+			tool:     "dns_record_create",
+			readTool: "dns_records",
+			setup: func(t *testing.T, onList func()) (*Registry, map[string]any, *atomic.Int32) {
+				var posts atomic.Int32
+				f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch req.URL.Path {
+					case "/v1/publicZones":
+						fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example.","projectId":%q}]}`, receiptZone, raProject)
+					case "/v1/privateZones":
+						io.WriteString(w, `{"zones":[]}`)
+					case "/v1/publicRecordsSole":
+						if req.Method == http.MethodPost {
+							posts.Add(1)
+							http.Error(w, `{"message":"upstream timeout"}`, http.StatusGatewayTimeout)
+							return true
+						}
+						if onList != nil {
+							onList()
+						}
+						io.WriteString(w, `{"records":[]}`)
+					default:
+						http.NotFound(w, req)
+					}
+					return true
+				}}
+				r := waitingRegistry(t, f)
+				args := map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1", "confirmed": true}
+				return r, args, &posts
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.tool, func(t *testing.T) {
+			t.Setenv(config.EnvConfigDir, t.TempDir())
+			baseTime := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+			var mu sync.Mutex
+			now := baseTime
+			var listDelay time.Duration
+			restoreNow := clock.Now
+			clock.Now = func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			}
+			t.Cleanup(func() { clock.Now = restoreNow })
+			origLang := i18n.Lang()
+			t.Cleanup(func() { i18n.SetLang(origLang) })
+
+			setNow := func(at time.Time) {
+				mu.Lock()
+				now = at
+				mu.Unlock()
+			}
+			setListDelay := func(d time.Duration) {
+				mu.Lock()
+				listDelay = d
+				mu.Unlock()
+			}
+
+			r, args, posts := sc.setup(t, func() {
+				mu.Lock()
+				now = now.Add(listDelay)
+				mu.Unlock()
+			})
+
+			// Initial create fails with 504 at baseTime, opening the 60s visibility window.
+			if _, text, failed := callNamed(t, r, sc.tool, args); !failed || posts.Load() != 1 {
+				t.Fatalf("initial create: posts=%d text=%s", posts.Load(), text)
+			}
+
+			// 1. Slow list read taking 5s inside the window: wait_seconds must reflect post-read time (55s, not 60s).
+			for _, lang := range []struct {
+				code    string
+				wantSub string
+				forbid  string
+			}{
+				{i18n.EN, "wait 55 s", "wait 60 s"},
+				{i18n.RU, "подождите 55 с", "подождите 60 с"},
+			} {
+				i18n.SetLang(lang.code)
+				setNow(baseTime)
+				setListDelay(5 * time.Second)
+				out, text, failed := callNamed(t, r, sc.tool, args)
+				cut, _ := out["interrupted"].(map[string]any)
+				wait, _ := cut["wait_seconds"].(float64)
+				msg := stringArg(out, "message")
+				if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||
+					cut["read_tool"] != sc.readTool || int(wait) != 55 || out["preview"] != nil ||
+					stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
+					t.Fatalf("lang=%s slow 5s read inside window: want wait_seconds=55 without token, posts=%d: %s", lang.code, posts.Load(), text)
+				}
+				if !strings.Contains(msg, lang.wantSub) || strings.Contains(msg, lang.forbid) {
+					t.Fatalf("lang=%s message=%q, want %q and no %q", lang.code, msg, lang.wantSub, lang.forbid)
+				}
+			}
+
+			// 2. Slow list read starting at 58s and finishing at 61s: must still block retry_confirmation
+			// (read started before window elapsed) and must NOT report a stale positive wait_seconds (e.g. 2).
+			for _, lang := range []struct {
+				code   string
+				forbid []string
+			}{
+				{i18n.EN, []string{"wait 2 s", "wait 1 s", "wait 0 s"}},
+				{i18n.RU, []string{"подождите 2 с", "подождите 1 с", "подождите 0 с"}},
+			} {
+				i18n.SetLang(lang.code)
+				setNow(baseTime.Add(58 * time.Second))
+				setListDelay(3 * time.Second)
+				out, text, failed := callNamed(t, r, sc.tool, args)
+				cut, _ := out["interrupted"].(map[string]any)
+				msg := stringArg(out, "message")
+				if !failed || out["status"] != "confirmation_required" || out["reason"] != "CONFIRMATION_REQUIRED" ||
+					cut["read_tool"] != sc.readTool || cut["wait_seconds"] != nil || out["preview"] != nil ||
+					stringArg(cut, "retry_confirmation") != "" || posts.Load() != 1 {
+					t.Fatalf("lang=%s 58s->61s crossing read: must block retry without stale wait_seconds, posts=%d: %s", lang.code, posts.Load(), text)
+				}
+				for _, bad := range lang.forbid {
+					if strings.Contains(msg, bad) {
+						t.Fatalf("lang=%s 58s->61s crossing message=%q must not contain %q", lang.code, msg, bad)
+					}
+				}
+				if !strings.Contains(msg, sc.readTool) {
+					t.Fatalf("lang=%s 58s->61s crossing message=%q must name %s", lang.code, msg, sc.readTool)
+				}
+			}
+
+			// 3. Follow-up check started at 61s (after window elapsed) now returns preview + retry_confirmation.
+			i18n.SetLang(i18n.EN)
+			setNow(baseTime.Add(61 * time.Second))
+			setListDelay(0)
+			out, text, failed := callNamed(t, r, sc.tool, args)
+			cut, _ := out["interrupted"].(map[string]any)
+			if !failed || out["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") == "" ||
+				(out["preview"] == nil && out["will_create"] == nil) || posts.Load() != 1 {
+				t.Fatalf("post-window follow-up at 61s expected preview + retry_confirmation, posts=%d: %s", posts.Load(), text)
 			}
 		})
 	}
