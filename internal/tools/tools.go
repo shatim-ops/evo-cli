@@ -1840,6 +1840,11 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 
 			force, _ := args["force"].(bool)
 			if eng.DeployUpdateOf(force) == nil {
+				if s.projectBound {
+					if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+						return s.deployRefusal(eng, err, nil), true
+					}
+				}
 				if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 					return s.deployRefusal(eng, err, nil), true
 				}
@@ -2098,6 +2103,11 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 	}
 	// The VM deploy would create, with the reads of provision's preview
 	// (spec REQ-7).
+	if s.projectBound {
+		if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+			return "", err
+		}
+	}
 	if err := s.checkConfiguredImage(ctx, eng, args); err != nil {
 		return "", err
 	}
@@ -2245,10 +2255,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if _, _, err := oneOfArgs(args, imageRefNotBoth(), "image", "image_id"); err != nil {
 		return nil, err
 	}
-	// A step that goes on with a VM that is gone makes no new one (D102).
-	if err := s.continuedVM(ctx, "provision", args, stringArg(args, "name")); err != nil {
-		return nil, err
-	}
 	metaValues, err := metadataArg(args, "image_metadata")
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeUsage, err.Error(), "", err)
@@ -2266,6 +2272,13 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		err = stderrors.New("engine unavailable")
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := engine.CheckUserAuthorizedKeys(eng.StateDir); err != nil {
+		return nil, err
+	}
+	// A step that goes on with a VM that is gone makes no new one (D102).
+	if err := s.continuedVM(ctx, "provision", args, stringArg(args, "name")); err != nil {
 		return nil, err
 	}
 	if missing, fields, err := provisionInputError(ctx, eng); err != nil {
@@ -2337,6 +2350,34 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
 			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
 	}
+	mode := vmAccessModeForConfig(ctx, eng.Config)
+	if vm == nil {
+		if img := preview.BootImage; img != nil {
+			_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
+			if err != nil {
+				return nil, err
+			}
+			if err := requiredVMMetadata(filled); err != nil {
+				return nil, err
+			}
+			delivery, err := deliveryFor(mode, filled, len(filled.KeyFields) > 0, noPublicIP)
+			if err != nil {
+				return nil, err
+			}
+			if delivery == passwordFile {
+				if err := config.CheckVMAccess(); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			if err := images.RejectEmptyMetadataValues(metaValues); err != nil {
+				return nil, err
+			}
+			if err := images.RejectUnsupportedDSAValues(metaValues); err != nil {
+				return nil, err
+			}
+		}
+	}
 	// The address an earlier call of this name asked for with no answer,
 	// not listed now: the question, with or without consent — a person
 	// says whether to reserve another (D107; «Риск», conclusion 180, У2).
@@ -2344,25 +2385,6 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		project := firstNonEmptyStr(stringArg(args, "project_id"), eng.Config.ProjectID)
 		if ask := addressAsked(ctx, eng, project, stringArg(args, "name")); ask != nil {
 			return answered(s.addressQuestion(ctx, "provision", eng, ask, answer), false), nil
-		}
-	}
-	mode := vmAccessModeForConfig(ctx, eng.Config)
-	if img := preview.BootImage; vm == nil && img != nil {
-		_, filled, err := images.FillMetadata(img.MetadataFields, images.Inputs{KeyLater: true, ValidateOwnerKey: true, Hostname: "vm", Login: "user1", Values: metaValues})
-		if err != nil {
-			return nil, err
-		}
-		if err := requiredVMMetadata(filled); err != nil {
-			return nil, err
-		}
-		delivery, err := deliveryFor(mode, filled, len(filled.KeyFields) > 0, noPublicIP)
-		if err != nil {
-			return nil, err
-		}
-		if delivery == passwordFile {
-			if err := config.CheckVMAccess(); err != nil {
-				return nil, err
-			}
 		}
 	}
 	return &Plan{

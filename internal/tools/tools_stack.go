@@ -1726,6 +1726,11 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 			return errResult(err), true
 		}
 	}
+	if m.VM != nil {
+		if err := s.checkStackVMKeys(ctx, nil); err != nil {
+			return errResult(err), true
+		}
+	}
 	// Validate + normalize the manifest BEFORE planning, so a malformed field
 	// fails fast at plan time (nothing created) instead of wedging the stack in
 	// "error" mid-deploy after other resources are already live.
@@ -2165,6 +2170,9 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 	if admitted, ok := ctx.Value(admittedJobKey{}).(*stack.Job); ok && !reflect.DeepEqual(admitted, job) {
 		return nil, unavailableJob()
 	}
+	if err := s.checkStackJobVMKeys(ctx, job); err != nil {
+		return nil, err
+	}
 	// The preview is built for the question only: its price reads what a
 	// consented call does not need.
 	previewOf := func(ctx context.Context) (map[string]any, error) {
@@ -2231,6 +2239,9 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		if err != nil {
 			return errResult(err), true
 		}
+		if err := s.checkStackJobVMKeys(ctx, job); err != nil {
+			return errResult(err), true
+		}
 		// Done before this call: the call creates nothing, and its answer
 		// says so, as the question does — a call sent with confirmed at
 		// once never sees the question («Риск», conclusion 139).
@@ -2248,6 +2259,58 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 			fmt.Sprintf("Асинхронно — следите через evo stack status %q, пока не будет status=done. Каждый опрос продвигает развёртывание.", job.ID))
 		return toJSON(out), job.Failed()
 	}}, nil
+}
+
+// checkStackVMKeys validates local user SSH keys (and any explicit VM
+// image_metadata keys carried on a saved provision step) before stack_plan
+// makes cloud/IAM requests or persists a job, and before stack_apply asks for
+// consent or starts executing steps (D15, D134).
+func (s *Registry) checkStackVMKeys(ctx context.Context, stepArgs map[string]any) error {
+	if err := engine.CheckUserAuthorizedKeys(s.stackVMStateDir(ctx)); err != nil {
+		return err
+	}
+	if len(stepArgs) > 0 {
+		if _, hasMeta := stepArgs["image_metadata"]; hasMeta {
+			metaValues, err := metadataArg(stepArgs, "image_metadata")
+			if err != nil {
+				return clierrors.Wrap(clierrors.CodeUsage, err.Error(), "", err)
+			}
+			if err := images.RejectUnsupportedDSAValues(metaValues); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkStackJobVMKeys checks SSH keys for any pending VM step of job before
+// stack_apply asks for consent or advances the job (D15, D134).
+func (s *Registry) checkStackJobVMKeys(ctx context.Context, job *stack.Job) error {
+	if job == nil {
+		return nil
+	}
+	if s.projectBound && job.ProjectID != "" {
+		ctx = withCallProject(ctx, job.ProjectID)
+	}
+	for _, st := range job.Steps {
+		if st == nil || st.Tool != "provision" || st.Status == "done" || st.Status == "error" {
+			continue
+		}
+		if err := s.checkStackVMKeys(ctx, st.Args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Registry) stackVMStateDir(ctx context.Context) string {
+	if s.newEngine != nil {
+		if eng, err := s.engineFor(ctx, nil); err == nil && eng != nil && eng.StateDir != "" {
+			return eng.StateDir
+		}
+	}
+	dir, _ := s.stateDir()
+	return dir
 }
 
 // secretNotShown stands for the value of a secret in the question.
