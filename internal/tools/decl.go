@@ -289,7 +289,7 @@ var decls = map[string]Decl{
 	"vm_resize":            {Choice: []string{"flavor"}, Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, Destructive: true, IDArgs: []idArg{{name: "vm_id", kind: kindVM, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "state", "details"}}},
 	"vm_list":              {Project: true, Untrusted: untrustedAnswer{fields: []string{"vms"}}},
 	"logs":                 {Group: "deploy", Untrusted: untrustedAnswer{fields: []string{"log"}, workload: true}},
-	"destroy":              {Group: "deploy", Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "port_rules", "resources", "open_to_internet_left", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules"}}},
+	"destroy":              {Group: "deploy", Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "candidates", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "port_rules", "resources", "open_to_internet_left", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules"}}},
 	"list_zones":           {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"marketplace_list":     {Group: "image", Untrusted: untrustedAnswer{fields: []string{"items"}}},
 	"list_images":          {Group: "image", Untrusted: untrustedAnswer{fields: []string{"images"}}},
@@ -549,7 +549,7 @@ var decls = map[string]Decl{
 	// The names of the fields a manifest of stack_plan has and its type
 	// does not: the caller's text, which a manifest a cloned repository
 	// brings may write (D108; «Риск», 186, У8).
-	"stack_plan": {Untrusted: untrustedAnswer{fields: []string{"unknown_fields", "error", "vm", "s3"}}},
+	"stack_plan": {Untrusted: untrustedAnswer{fields: []string{"unknown_fields", "error", "vm", "s3", "existing_jobs"}}},
 	// The steps of the job in the question of stack_apply: the names and
 	// the values of a manifest, the caller's text a cloned repository may
 	// bring, as stack_plan's. The job's error and the details of its steps

@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	stderrors "errors"
+	"strconv"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -69,12 +70,17 @@ func (e *Engine) vmStopped(ctx context.Context, rec *state.DeploymentRecord, cod
 	if vmTransitStates[vm.Status] {
 		return vm.Status, nil
 	}
+	hint := i18n.Tf("Start VM %s by finding it in evo vm list or the Cloud.ru console (MCP: vm_start with vm_id; its ID contains characters unsafe for a shell command, so no copyable command is shown), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
+		"Запустите ВМ %s, найдя её в evo vm list или консоли Cloud.ru (MCP: vm_start с vm_id; ID содержит небезопасные для команды символы, поэтому готовая команда не подставлена), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", strconv.Quote(rec.VMID))
+	if q, ok := ShellQuoteCLI(rec.VMID); ok {
+		hint = i18n.Tf("Start it: evo vm start %s (MCP: vm_start with vm_id; a VM that is stopping is waited for first), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
+			"Запустите её: evo vm start %s (MCP: vm_start с vm_id; ВМ, которая останавливается, он сначала дождётся) и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", q)
+	}
 	return "", &VMStoppedError{State: vm.Status, err: &clerrors.CLIError{
 		Code: code,
 		Message: i18n.Tf("VM %s of this deployment is %s: its SSH and its service do not answer until it is started",
-			"ВМ %s этого развёртывания в состоянии %s: её SSH и сервис не отвечают, пока она не запущена", rec.VMID, vm.Status),
-		Hint: i18n.Tf("Start it: 'evo vm start %s' (MCP: vm_start with vm_id; a VM that is stopping is waited for first), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
-			"Запустите её: 'evo vm start %s' (MCP: vm_start с vm_id; ВМ, которая останавливается, он сначала дождётся) и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", rec.VMID),
+			"ВМ %s этого развёртывания в состоянии %s: её SSH и сервис не отвечают, пока она не запущена", strconv.Quote(rec.VMID), strconv.Quote(vm.Status)),
+		Hint: hint,
 		Details: map[string]any{
 			"cause": "vm_stopped", "vm_id": rec.VMID, "vm_state": vm.Status,
 			"next_tool": "vm_start", "next_args": map[string]any{"vm_id": rec.VMID},
@@ -105,14 +111,19 @@ func inTransit(err error, rec *state.DeploymentRecord, transit string) error {
 		clerrors.ExitCode(err) == clerrors.ExitInterrupted {
 		return err
 	}
+	hint := i18n.Tf("Wait until VM %s shows running in evo vm list or the Cloud.ru console (MCP: vm_get with vm_id; its ID contains characters unsafe for a shell command, so no copyable command is shown), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
+		"Дождитесь, пока ВМ %s покажет running в evo vm list или консоли Cloud.ru (MCP: vm_get с vm_id; ID содержит небезопасные для команды символы, поэтому готовая команда не подставлена), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", strconv.Quote(rec.VMID))
+	if q, ok := ShellQuoteCLI(rec.VMID); ok {
+		hint = i18n.Tf("Wait until evo vm get %s shows running (MCP: vm_get with vm_id), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
+			"Дождитесь, пока evo vm get %s покажет running (MCP: vm_get с vm_id), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", q)
+	}
 	return &VMInTransitError{State: transit, err: &clerrors.CLIError{
 		Code: ce.Code,
 		Message: i18n.Tf("%s (VM %s of this deployment was %s when the command began: SSH and its service may not answer until it is running)",
 			"%s (ВМ %s этого развёртывания была в состоянии %s, когда команда началась: SSH и сервис могут не отвечать, пока она не запущена)",
-			ce.Message, rec.VMID, transit),
-		Hint: i18n.Tf("Wait until 'evo vm get %s' shows running (MCP: vm_get with vm_id), then repeat. The VM, its disks and this record are intact: nothing here needs a delete.",
-			"Дождитесь, пока 'evo vm get %s' покажет running (MCP: vm_get с vm_id), и повторите. ВМ, её диски и эта запись целы: удалять здесь нечего.", rec.VMID),
-		Err: err,
+			ce.Message, strconv.Quote(rec.VMID), strconv.Quote(transit)),
+		Hint: hint,
+		Err:  err,
 		Details: map[string]any{
 			"cause": "vm_in_transition", "vm_id": rec.VMID, "vm_state": transit,
 			"next_tool": "vm_get", "next_args": map[string]any{"vm_id": rec.VMID},
