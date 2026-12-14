@@ -6,7 +6,9 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -31,6 +34,7 @@ type pgBackupWorld struct {
 	before, after                []map[string]any
 	afterSeq                     [][]map[string]any
 	afterStatusSeq               []int
+	afterErrSeq                  []error
 	postStatus, listStatus       int
 	posts, operationReads        int
 	listReadsAfterPost           int
@@ -58,6 +62,7 @@ func (w *pgBackupWorld) RoundTrip(req *http.Request) (*http.Response, error) {
 			var onAfter func(*http.Request) (*http.Response, error)
 			var items []map[string]any
 			listStatus := 0
+			var listErr error
 			if posted {
 				w.listReadsAfterPost++
 				onAfter = w.onAfterList
@@ -73,12 +78,19 @@ func (w *pgBackupWorld) RoundTrip(req *http.Request) (*http.Response, error) {
 				} else {
 					listStatus = w.listStatus
 				}
+				if len(w.afterErrSeq) > 0 {
+					listErr = w.afterErrSeq[0]
+					w.afterErrSeq = w.afterErrSeq[1:]
+				}
 			} else {
 				items = w.before
 			}
 			w.mu.Unlock()
 			if onAfter != nil {
 				return onAfter(req)
+			}
+			if listErr != nil {
+				return nil, listErr
 			}
 			if listStatus != 0 {
 				rec.WriteHeader(listStatus)
@@ -642,6 +654,285 @@ func TestPgBackupCreateRepeatCollectionNotFoundKeepsReceipt(t *testing.T) {
 					assertSameReceipt(t, fresh, receiptPath, receiptData)
 					verifyCallableBackupListStep(t, fresh, m3, text3, w.cluster)
 				})
+			}
+		}
+	}
+}
+
+func TestPgBackupCreateRepeatCollectionErrorsKeepReceipt(t *testing.T) {
+	const nonUUIDOp = "op-colerr-1"
+	const sampleBackupID = "backup-colerr-1"
+	const otherBackupID = "backup-other-colerr-1"
+	matchedList := []map[string]any{{"id": sampleBackupID, "name": "nightly", "status": "BACKUP_STATUS_STARTED"}}
+	mismatchList := []map[string]any{{"id": otherBackupID, "name": "nightly", "status": "BACKUP_STATUS_STARTED"}}
+
+	readOnlyReceipt := func(t *testing.T, r *Registry) (string, []byte) {
+		t.Helper()
+		root, _ := r.stateDir()
+		files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("expected 1 made receipt, got %v (%v)", files, err)
+		}
+		data, err := os.ReadFile(files[0])
+		if err != nil {
+			t.Fatalf("read receipt %s: %v", files[0], err)
+		}
+		return files[0], data
+	}
+
+	assertSameReceipt := func(t *testing.T, r *Registry, wantPath string, wantData []byte) {
+		t.Helper()
+		gotPath, gotData := readOnlyReceipt(t, r)
+		if gotPath != wantPath || !bytes.Equal(gotData, wantData) {
+			t.Fatalf("receipt changed: got path=%q len=%d, want path=%q len=%d", gotPath, len(gotData), wantPath, len(wantData))
+		}
+	}
+
+	verifyCallableBackupListStep := func(t *testing.T, r *Registry, m map[string]any, raw string, clusterID string) {
+		t.Helper()
+		if m["next_tool"] != "pg_backups" {
+			t.Fatalf("next_tool=%v, want pg_backups: %s", m["next_tool"], raw)
+		}
+		nextArgs, _ := m["next_args"].(map[string]any)
+		if nextArgs["cluster_id"] != clusterID {
+			t.Fatalf("next_args=%v, want cluster_id=%q: %s", nextArgs, clusterID, raw)
+		}
+		if _, hasConfirmed := nextArgs["confirmed"]; hasConfirmed {
+			t.Fatalf("next_args carried confirmed: %s", raw)
+		}
+		tl, ok := r.Lookup("pg_backups")
+		if !ok {
+			t.Fatal("missing pg_backups tool")
+		}
+		if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
+			t.Fatalf("CheckArgs(pg_backups, %v) failed: %v", nextArgs, err)
+		}
+		if _, readText, readErr := callNamed(t, r, "pg_backups", maps.Clone(nextArgs)); readErr {
+			t.Fatalf("pg_backups(%v) failed: %s", nextArgs, readText)
+		}
+	}
+
+	callRepeat := func(t *testing.T, r *Registry, args map[string]any, once bool) (map[string]any, string, bool) {
+		t.Helper()
+		tl, ok := r.Lookup("pg_backup_create")
+		if !ok {
+			t.Fatal("missing pg_backup_create tool")
+		}
+		ctx := context.Background()
+		if once {
+			ctx = httpretry.Once(ctx)
+		}
+		text, isErr := tl.Handler(ctx, args)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(text), &m); err != nil {
+			t.Fatalf("pg_backup_create returned non-JSON: %v\n%s", err, text)
+		}
+		return m, text, isErr
+	}
+
+	errCases := []struct {
+		name        string
+		listStatus  int
+		listErr     error
+		once        bool
+		wantErrCode string
+	}{
+		{
+			name:        "http_403",
+			listStatus:  http.StatusForbidden,
+			wantErrCode: clierrors.CodeAPIError,
+		},
+		{
+			name:        "http_500",
+			listStatus:  http.StatusInternalServerError,
+			wantErrCode: clierrors.CodeAPIError,
+		},
+		{
+			name:        "transport_error",
+			listErr:     errors.New("dial tcp: connection refused"),
+			once:        true,
+			wantErrCode: clierrors.CodeAPIUnreachable,
+		},
+	}
+
+	for _, ec := range errCases {
+		// Sequence A: ID mismatch -> collection error on pg_backups -> empty list.
+		for _, bound := range []bool{false, true} {
+			for _, confirmed := range []bool{false, true} {
+				mode := "unrestricted"
+				if bound {
+					mode = "project_bound"
+				}
+				confCase := "confirmed_false"
+				if confirmed {
+					confCase = "confirmed_true"
+				}
+				t.Run("seqA_"+ec.name+"_"+mode+"_"+confCase, func(t *testing.T) {
+					faultToolsIsolate(t)
+					w := &pgBackupWorld{cluster: faultPGCluster, resource: sampleBackupID, operation: nonUUIDOp}
+					newReg := func(stateDir string) *Registry {
+						r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
+						if stateDir != "" {
+							r.SetStateDir(stateDir)
+						}
+						if bound {
+							r.SetProjectPolicy(projectscope.New([]string{raProject}))
+						}
+						return r
+					}
+					r := newReg("")
+					args := map[string]any{"name": "nightly", "cluster_id": w.cluster, "confirmed": true}
+					first, firstText, firstErr := callNamed(t, r, "pg_backup_create", args)
+					if firstErr || w.posts != 1 || w.operationReads != 0 || first["next_tool"] != "pg_backups" {
+						t.Fatalf("first create: err=%v posts=%d opReads=%d text=%s", firstErr, w.posts, w.operationReads, firstText)
+					}
+					receiptPath, receiptData := readOnlyReceipt(t, r)
+
+					root, _ := r.stateDir()
+					fresh := newReg(root)
+					w.mu.Lock()
+					w.after = nil
+					w.listStatus = 0
+					w.afterSeq = [][]map[string]any{mismatchList, nil}
+					w.afterStatusSeq = []int{http.StatusOK, ec.listStatus}
+					w.afterErrSeq = []error{nil, ec.listErr}
+					w.mu.Unlock()
+
+					repArgs := maps.Clone(args)
+					repArgs["confirmed"] = confirmed
+					m1, text1, err1 := callRepeat(t, fresh, repArgs, ec.once)
+					if err1 || m1["status"] != "waiting" || m1["reason"] != nil {
+						t.Fatalf("repeat after mismatch+%s: err=%v status=%v reason=%v text=%s", ec.name, err1, m1["status"], m1["reason"], text1)
+					}
+					if m1["resource_status_error"] != ec.wantErrCode {
+						t.Fatalf("repeat after mismatch+%s: resource_status_error=%v, want %q: %s",
+							ec.name, m1["resource_status_error"], ec.wantErrCode, text1)
+					}
+					if w.posts != 1 || w.operationReads != 0 || strings.Contains(text1, nonUUIDOp) {
+						t.Fatalf("repeat side effects: posts=%d opReads=%d text=%s", w.posts, w.operationReads, text1)
+					}
+					repeat1, _ := m1["repeat_of"].(map[string]any)
+					if repeat1["tool"] != "pg_backup_create" || repeat1["id"] != sampleBackupID || repeat1["operation_id"] != nil {
+						t.Fatalf("repeat_of=%v: %s", repeat1, text1)
+					}
+					note1, _ := m1["note"].(string)
+					if note1 == "" || (!strings.Contains(strings.ToLower(note1), "different id") && !strings.Contains(strings.ToLower(note1), "другим id")) {
+						t.Fatalf("expected uncertain ID mismatch diagnostic note, got %q: %s", note1, text1)
+					}
+					assertSameReceipt(t, fresh, receiptPath, receiptData)
+					verifyCallableBackupListStep(t, fresh, m1, text1, w.cluster)
+
+					// Follow-up confirmed repeat on empty list must still block a second POST.
+					againArgs := maps.Clone(args)
+					againArgs["confirmed"] = true
+					m2, text2, err2 := callNamed(t, fresh, "pg_backup_create", againArgs)
+					if err2 || m2["status"] != "waiting" || m2["reason"] != nil || w.posts != 1 || w.operationReads != 0 {
+						t.Fatalf("follow-up empty repeat: err=%v status=%v reason=%v posts=%d opReads=%d text=%s",
+							err2, m2["status"], m2["reason"], w.posts, w.operationReads, text2)
+					}
+					assertSameReceipt(t, fresh, receiptPath, receiptData)
+					verifyCallableBackupListStep(t, fresh, m2, text2, w.cluster)
+				})
+			}
+		}
+
+		// Sequence B: ID matches on 1st repeat -> empty list -> collection error on pg_backups -> empty list.
+		for _, bound := range []bool{false, true} {
+			for _, resource := range []string{faultPGCluster, sampleBackupID} {
+				for _, confirmed := range []bool{false, true} {
+					mode := "unrestricted"
+					if bound {
+						mode = "project_bound"
+					}
+					idCase := "without_backup_id"
+					if resource == sampleBackupID {
+						idCase = "with_backup_id"
+					}
+					confCase := "confirmed_false"
+					if confirmed {
+						confCase = "confirmed_true"
+					}
+					t.Run("seqB_"+ec.name+"_"+mode+"_"+idCase+"_"+confCase, func(t *testing.T) {
+						faultToolsIsolate(t)
+						w := &pgBackupWorld{cluster: faultPGCluster, resource: resource, operation: nonUUIDOp}
+						newReg := func(stateDir string) *Registry {
+							r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
+							if stateDir != "" {
+								r.SetStateDir(stateDir)
+							}
+							if bound {
+								r.SetProjectPolicy(projectscope.New([]string{raProject}))
+							}
+							return r
+						}
+						r := newReg("")
+						args := map[string]any{"name": "nightly", "cluster_id": w.cluster, "confirmed": true}
+						first, firstText, firstErr := callNamed(t, r, "pg_backup_create", args)
+						if firstErr || w.posts != 1 || w.operationReads != 0 || first["next_tool"] != "pg_backups" {
+							t.Fatalf("first create: err=%v posts=%d opReads=%d text=%s", firstErr, w.posts, w.operationReads, firstText)
+						}
+						receiptPath, receiptData := readOnlyReceipt(t, r)
+
+						root, _ := r.stateDir()
+						fresh := newReg(root)
+						w.mu.Lock()
+						w.after = nil
+						w.listStatus = 0
+						w.afterSeq = [][]map[string]any{matchedList, nil, nil}
+						w.afterStatusSeq = []int{http.StatusOK, http.StatusOK, ec.listStatus}
+						w.afterErrSeq = []error{nil, nil, ec.listErr}
+						w.mu.Unlock()
+
+						repArgs := maps.Clone(args)
+						repArgs["confirmed"] = confirmed
+						m1, text1, err1 := callNamed(t, fresh, "pg_backup_create", repArgs)
+						if !err1 || m1["reason"] != clierrors.CodeUsage || m1["existing_id"] != sampleBackupID || w.posts != 1 {
+							t.Fatalf("1st repeat (matched): err=%v reason=%v existing_id=%v posts=%d text=%s",
+								err1, m1["reason"], m1["existing_id"], w.posts, text1)
+						}
+						assertSameReceipt(t, fresh, receiptPath, receiptData)
+
+						// 2nd repeat sees empty list then collection error on pg_backups.
+						m2, text2, err2 := callRepeat(t, fresh, repArgs, ec.once)
+						if err2 || m2["status"] != "waiting" || m2["reason"] != nil {
+							t.Fatalf("2nd repeat (empty+%s): err=%v status=%v reason=%v text=%s", ec.name, err2, m2["status"], m2["reason"], text2)
+						}
+						if m2["resource_status_error"] != ec.wantErrCode {
+							t.Fatalf("2nd repeat (empty+%s): resource_status_error=%v, want %q: %s",
+								ec.name, m2["resource_status_error"], ec.wantErrCode, text2)
+						}
+						if w.posts != 1 || w.operationReads != 0 || strings.Contains(text2, nonUUIDOp) {
+							t.Fatalf("2nd repeat side effects: posts=%d opReads=%d text=%s", w.posts, w.operationReads, text2)
+						}
+						repeat2, _ := m2["repeat_of"].(map[string]any)
+						if repeat2["tool"] != "pg_backup_create" || repeat2["operation_id"] != nil {
+							t.Fatalf("2nd repeat repeat_of=%v: %s", repeat2, text2)
+						}
+						if resource == sampleBackupID {
+							if repeat2["id"] != sampleBackupID {
+								t.Fatalf("2nd repeat repeat_of.id=%v, want %q: %s", repeat2["id"], sampleBackupID, text2)
+							}
+						} else if repeat2["name"] != "nightly" || repeat2["id"] != nil {
+							t.Fatalf("2nd repeat repeat_of=%v: %s", repeat2, text2)
+						}
+						if note2, _ := m2["note"].(string); note2 == "" {
+							t.Fatalf("2nd repeat missing uncertain-state note: %s", text2)
+						}
+						assertSameReceipt(t, fresh, receiptPath, receiptData)
+						verifyCallableBackupListStep(t, fresh, m2, text2, w.cluster)
+
+						// 3rd repeat with confirmed=true on empty list must still send no 2nd POST.
+						againArgs := maps.Clone(args)
+						againArgs["confirmed"] = true
+						m3, text3, err3 := callNamed(t, fresh, "pg_backup_create", againArgs)
+						if err3 || m3["status"] != "waiting" || m3["reason"] != nil || w.posts != 1 || w.operationReads != 0 {
+							t.Fatalf("3rd repeat (empty): err=%v status=%v reason=%v posts=%d opReads=%d text=%s",
+								err3, m3["status"], m3["reason"], w.posts, w.operationReads, text3)
+						}
+						assertSameReceipt(t, fresh, receiptPath, receiptData)
+						verifyCallableBackupListStep(t, fresh, m3, text3, w.cluster)
+					})
+				}
 			}
 		}
 	}

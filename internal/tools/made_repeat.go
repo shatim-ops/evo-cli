@@ -1307,11 +1307,19 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		} else {
 			var m map[string]any
 			switch {
-			case isBackupList && readErr && madeNotFound(read):
-				// A NOT_FOUND from reading the cluster backup collection does not
-				// prove the earlier backup is gone: keep the receipt and answer
-				// waiting with an uncertain-state note instead of NOT_FOUND.
-				out["note"] = pgBackupListRepeatNote(true, true, listed)
+			case isBackupList && readErr:
+				// Any error from reading the cluster backup collection (404, 403,
+				// 5xx, transport failure, etc.) does not prove the earlier backup
+				// is gone or failed: keep the receipt and answer waiting with an
+				// uncertain-state note and a callable pg_backups next step.
+				out["note"] = pgBackupListRepeatNote(true, madeNotFound(read), listed)
+				code := clierrors.CodeAPIError
+				if json.Unmarshal([]byte(read), &m) == nil {
+					if r := strings.TrimSpace(stringArg(m, "reason")); r != "" {
+						code = r
+					}
+				}
+				out["resource_status_error"] = code
 			case readErr && madeNotFound(read):
 				// An operation the platform does not show yet (madeEnded):
 				// its NOT_FOUND would read as the resource gone — the answer
@@ -1332,14 +1340,14 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 				}
 				out["message"] = said
 				if isBackupList {
-					if note := pgBackupListRepeatNote(readErr, false, listed); note != "" {
+					if note := pgBackupListRepeatNote(false, false, listed); note != "" {
 						out["note"] = note
 					}
 				}
 				isErr = readErr
 			default:
 				if isBackupList {
-					if note := pgBackupListRepeatNote(readErr, false, listed); note != "" {
+					if note := pgBackupListRepeatNote(false, false, listed); note != "" {
 						out["note"] = note
 					}
 				}
