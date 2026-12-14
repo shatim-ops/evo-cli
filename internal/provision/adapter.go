@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -671,8 +672,30 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: computeRetry}
 	resp, err := client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), err)
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+			cause := err
+			if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) && !errors.Is(err, context.Canceled) {
+				cause = errors.Join(err, ctxErr)
+			}
+			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), cause)
+		}
+		var timeout net.Error
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+			cause := err
+			if ctxErr := ctx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+				cause = errors.Join(err, ctxErr)
+			}
+			cleanPath, _, _ := strings.Cut(path, "?")
+			hint := i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите")
+			if method != http.MethodGet && method != http.MethodDelete {
+				hint = i18n.T("The request may have reached Cloud.ru before the connection broke: check the Cloud.ru console for a resource it created before retrying.",
+					"Запрос мог дойти до Cloud.ru до обрыва соединения: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
+			}
+			msg := i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", cleanPath)
+			if method != http.MethodGet {
+				msg = i18n.Tf("timed out calling %s", "истекло время ожидания ответа %s", cleanPath)
+			}
+			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, msg, hint, cause)
 		}
 		// An untrusted certificate stays untrusted; the request never left.
 		untrusted := clierrors.TLSUntrusted(err)
@@ -721,8 +744,12 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		} else {
 			resp.Body.Close()
 		}
-		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден: %s %s", method, path),
-			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), evidence)
+		cause := error(&StatusError{Status: resp.StatusCode})
+		if evidence != nil {
+			cause = errors.Join(evidence, cause)
+		}
+		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден — %s %s", method, path),
+			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), cause)
 
 	case resp.StatusCode >= 500 && resp.StatusCode < 600 && method == http.MethodGet && resp.Header.Get(httpretry.Replaced) == "":
 		// A read the transport repeated (computeRetry) and still failed.

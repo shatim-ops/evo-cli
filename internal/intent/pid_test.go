@@ -263,3 +263,42 @@ func TestOwnerBusyWithUnreadableLock(t *testing.T) {
 		t.Fatal("could not inspect the lock, but the owner was reported as inactive")
 	}
 }
+
+func TestContainerSamePIDReceiptNotInFlight(t *testing.T) {
+	for _, ownerLock := range []bool{false, true} {
+		for _, sent := range []bool{false, true} {
+			dir := t.TempDir()
+			in := Intent{
+				Dir:       dir,
+				ID:        "fedcba9876543210",
+				Tool:      "vm_reboot",
+				Target:    "vm_id=v1",
+				Machine:   thisMachine(),
+				PID:       os.Getpid(),
+				OwnerLock: ownerLock,
+				Counts:    true,
+				Sent:      sent,
+				StartedAt: time.Now().Add(-time.Minute),
+			}
+			if err := write(in); err != nil {
+				t.Fatal(err)
+			}
+			if ownerLock {
+				if err := os.WriteFile(filepath.Join(dir, in.ID+".lock"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rows := Pending(dir)
+			want := 0
+			if sent {
+				want = 1
+			}
+			if len(rows) != want {
+				t.Fatalf("ownerLock=%t sent=%t: Pending = %d, want %d", ownerLock, sent, len(rows), want)
+			}
+			if sent && rows[0].InFlight() {
+				t.Errorf("ownerLock=%t sent=%t: restarted process with same PID reported InFlight=true", ownerLock, sent)
+			}
+		}
+	}
+}

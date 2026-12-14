@@ -23,8 +23,11 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -117,13 +120,459 @@ func stepFinder(st *stack.Step) (f stepFind, ok bool) {
 	return f, f.name != ""
 }
 
+// ambiguousStepDetail is the localized message persisted on a step once
+// reconciliation has observed multiple live candidates with the target name.
+func ambiguousStepDetail() string {
+	return i18n.T(
+		"multiple live resources with this name were observed; automatic identification and deletion are disabled — inspect the cloud and reconcile manually",
+		"обнаружено несколько действующих ресурсов с этим именем; автоматическое определение и удаление отключены — проверьте облако и выполните сверку вручную",
+	)
+}
+
+func (s *Registry) stackStepProject(ctx context.Context, job *stack.Job, st *stack.Step) string {
+	project := projectscope.Canonical(job.ProjectID)
+	if project == "" {
+		if eng, err := s.engineOfProjectCall(ctx, st.Args); err == nil && eng != nil {
+			project = projectscope.Canonical(eng.Config.ProjectID)
+		}
+	}
+	return project
+}
+
+// pendingNetworkIntents returns open local intent records matching network step
+// st in job's project. blocked is true when the resource or intent directory
+// cannot be inspected reliably (fail closed).
+func (s *Registry) pendingNetworkIntents(ctx context.Context, job *stack.Job, st *stack.Step) (matched []intent.Intent, blocked bool) {
+	if !networkCreate(st.Tool) || s.newEngine == nil {
+		return nil, false
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return nil, false
+	}
+	project := s.stackStepProject(ctx, job, st)
+	name, target, err := s.resourceOf(ctx, st.Tool, st.Args)
+	if err != nil {
+		return nil, true
+	}
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return nil, true
+		}
+		for _, in := range records {
+			if in.Tool != st.Tool {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Held && !in.InFlight() && !in.Ended {
+				continue
+			}
+			if st.IntentID != "" {
+				if in.ID != st.IntentID {
+					continue
+				}
+			} else if !networkTargetsOverlap(st.Tool, name, target, in.Name, in.Target) {
+				continue
+			}
+			matched = append(matched, in)
+		}
+	}
+	return matched, false
+}
+
+func (s *Registry) historyMakerMatches(l history.Line, eng *engine.Engine) bool {
+	if eng == nil {
+		return l.Key == nil && !s.projectBound
+	}
+	if l.Key == nil {
+		return !s.projectBound
+	}
+	if l.Key.Other(eng.Maker()) {
+		return false
+	}
+	fp := makerFingerprint(eng)
+	if l.KeyFingerprint != "" && fp != "" && l.KeyFingerprint != fp {
+		return false
+	}
+	if s.projectBound {
+		cur := eng.Maker()
+		if cur == nil {
+			return false
+		}
+		if l.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
+			return strings.EqualFold(strings.TrimSpace(l.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
+		}
+		return fp != "" && l.KeyFingerprint == fp
+	}
+	return true
+}
+
+type networkStepResolution uint8
+
+const (
+	networkStepNoMatch networkStepResolution = iota
+	// networkStepUnresolved means local history/intents still record an
+	// unresolved create or heuristic Found observation without a confirmed delete.
+	networkStepUnresolved
+	// networkStepCreated means history recorded an authoritative Created outcome
+	// (the cloud POST itself returned this ID, e.g. process stopped before save).
+	networkStepCreated
+	// networkStepConfirmedDeleted means the resource associated with this step's
+	// intent was explicitly confirmed deleted (history.Deleted, never bare Found,
+	// AlreadyDeleted, or NOT_FOUND).
+	networkStepConfirmedDeleted
+)
+
+// reconcileNetworkStepOutcome separates heuristic resource discovery
+// (history.Found, e.g. from doctorRecords) from authoritative creation
+// (history.Created returned by POST) and confirmed deletion (history.Deleted
+// on the step's intent or by a subsequent delete tool call for that ID).
+// A bare history.Found or an empty list never authorizes automatic DELETE or
+// already_deleted -> destroyed.
+func (s *Registry) reconcileNetworkStepOutcome(ctx context.Context, job *stack.Job, st *stack.Step) (string, networkStepResolution) {
+	if !networkCreate(st.Tool) || s.newEngine == nil || st.AmbiguousOutcome {
+		return "", networkStepNoMatch
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return "", networkStepNoMatch
+	}
+	if pending, blocked := s.pendingNetworkIntents(ctx, job, st); blocked || len(pending) > 0 {
+		return "", networkStepUnresolved
+	}
+	project := s.stackStepProject(ctx, job, st)
+	eng, _ := s.engineOfProjectCall(ctx, st.Args)
+	deleteTool := decls[st.Tool].Created.delete
+
+	var lines []history.Line
+	for _, dir := range intent.Dirs(root) {
+		j, err := history.ReadSelected(history.DirOf(dir), s.historyCheck, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return "", networkStepUnresolved
+		}
+		lines = append(lines, j.Lines...)
+	}
+	if len(lines) == 0 {
+		return "", networkStepNoMatch
+	}
+
+	// Order lines stably by timestamp so append order within the same second
+	// is preserved (same ordering rule as history.liveMask).
+	order := make([]int, len(lines))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return strings.Compare(lines[a].Time, lines[b].Time)
+	})
+
+	projectMatches := func(l history.Line) bool {
+		return projectscope.Canonical(l.ProjectID) == project || (l.ProjectID == "" && !s.projectBound)
+	}
+
+	// confirmedDeleteAfter reports whether a confirmed delete tool call
+	// (Outcome == history.Deleted, never AlreadyDeleted/NotFound/Error)
+	// removed resourceID strictly after afterRank in the same project/maker.
+	confirmedDeleteAfter := func(resourceID string, afterRank int) bool {
+		if deleteTool == "" || resourceID == "" {
+			return false
+		}
+		for rank := afterRank + 1; rank < len(order); rank++ {
+			l := lines[order[rank]]
+			if l.Format != history.Format || l.Tool != deleteTool || l.Outcome != history.Deleted {
+				continue
+			}
+			if strings.TrimSpace(l.ResourceID) != resourceID {
+				continue
+			}
+			if !projectMatches(l) || !s.historyMakerMatches(l, eng) {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+
+	type intentEvidence struct {
+		sawAny          bool
+		sawUnknown      bool
+		ambiguous       bool
+		earliest        time.Time
+		resourceID      string
+		createdID       string
+		createdRank     int
+		directDeletedID string
+		foundID         string
+		foundRank       int
+	}
+	addLine := func(ev *intentEvidence, l history.Line, rank int) {
+		ev.sawAny = true
+		if t, err := time.Parse(time.RFC3339, l.Time); err == nil && (ev.earliest.IsZero() || t.Before(ev.earliest)) {
+			ev.earliest = t
+		}
+		if l.Outcome == history.Unknown {
+			ev.sawUnknown = true
+		}
+		if l.Outcome != history.Created && l.Outcome != history.Deleted && l.Outcome != history.Found {
+			return
+		}
+		id := strings.TrimSpace(l.ResourceID)
+		if id == "" {
+			return
+		}
+		if ev.resourceID != "" && ev.resourceID != id {
+			ev.ambiguous = true
+			return
+		}
+		ev.resourceID = id
+		switch l.Outcome {
+		case history.Created:
+			ev.createdID = id
+			ev.createdRank = rank
+		case history.Deleted:
+			ev.directDeletedID = id
+		case history.Found:
+			ev.foundID = id
+			ev.foundRank = rank
+		}
+	}
+	resolveEvidence := func(ev *intentEvidence) (string, networkStepResolution) {
+		if !ev.sawAny {
+			return "", networkStepNoMatch
+		}
+		if ev.ambiguous {
+			return "", networkStepUnresolved
+		}
+		if ev.directDeletedID != "" {
+			return ev.directDeletedID, networkStepConfirmedDeleted
+		}
+		if ev.createdID != "" {
+			if confirmedDeleteAfter(ev.createdID, ev.createdRank) {
+				return ev.createdID, networkStepConfirmedDeleted
+			}
+			return ev.createdID, networkStepCreated
+		}
+		if ev.foundID != "" {
+			if confirmedDeleteAfter(ev.foundID, ev.foundRank) {
+				return ev.foundID, networkStepConfirmedDeleted
+			}
+			return "", networkStepUnresolved
+		}
+		if ev.sawUnknown {
+			return "", networkStepUnresolved
+		}
+		return "", networkStepNoMatch
+	}
+
+	if st.IntentID != "" {
+		ev := &intentEvidence{createdRank: -1, foundRank: -1}
+		for rank, idx := range order {
+			l := lines[idx]
+			if l.Format != history.Format || l.IntentID != st.IntentID || l.Tool != st.Tool {
+				continue
+			}
+			if !projectMatches(l) || !s.historyMakerMatches(l, eng) {
+				continue
+			}
+			addLine(ev, l, rank)
+		}
+		return resolveEvidence(ev)
+	}
+
+	name, target, err := s.resourceOf(ctx, st.Tool, st.Args)
+	if err != nil || name == "" || target == "" {
+		return "", networkStepUnresolved
+	}
+	target = canonicalNetworkTarget(target)
+
+	groups := map[string]*intentEvidence{}
+	for rank, idx := range order {
+		l := lines[idx]
+		if l.Format != history.Format || l.IntentID == "" || l.Tool != st.Tool {
+			continue
+		}
+		if !projectMatches(l) || !s.historyMakerMatches(l, eng) {
+			continue
+		}
+		if l.Name != name || canonicalNetworkTarget(l.Target) != target {
+			continue
+		}
+		g := groups[l.IntentID]
+		if g == nil {
+			g = &intentEvidence{createdRank: -1, foundRank: -1}
+			groups[l.IntentID] = g
+		}
+		addLine(g, l, rank)
+	}
+	var floor time.Time
+	if !st.StartedAt.IsZero() {
+		floor = st.StartedAt.UTC().Truncate(time.Second).Add(-2 * time.Second)
+	}
+	matchedID := ""
+	matchedIntentID := ""
+	matchedRes := networkStepNoMatch
+	sawUnresolved := false
+	for intentID, g := range groups {
+		if !floor.IsZero() && (g.earliest.IsZero() || g.earliest.Before(floor)) {
+			continue
+		}
+		if !g.sawUnknown && g.createdID == "" {
+			continue
+		}
+		id, res := resolveEvidence(g)
+		if res == networkStepUnresolved {
+			sawUnresolved = true
+			continue
+		}
+		if res == networkStepNoMatch || id == "" {
+			continue
+		}
+		if matchedRes != networkStepNoMatch && (matchedID != id || matchedRes != res) {
+			return "", networkStepUnresolved
+		}
+		matchedID = id
+		matchedIntentID = intentID
+		matchedRes = res
+	}
+	if sawUnresolved {
+		return "", networkStepUnresolved
+	}
+	if matchedRes != networkStepNoMatch && matchedIntentID != "" {
+		st.IntentID = matchedIntentID
+		return matchedID, matchedRes
+	}
+	return "", networkStepNoMatch
+}
+
+// closeIntent closes a local intent and returns any removal error; tests may
+// swap it to inject cross-platform filesystem failures without OS skips.
+var closeIntent = intent.CloseErr
+
+// settleNetworkStepIntent closes the open local create intent associated with
+// network step st after stack_destroy has confirmed removal of resourceID and
+// persisted the job. Unrelated open intents are left untouched.
+func (s *Registry) settleNetworkStepIntent(ctx context.Context, job *stack.Job, st *stack.Step, resourceID string) error {
+	if !networkCreate(st.Tool) || resourceID == "" || s.newEngine == nil {
+		return nil
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return nil
+	}
+	project := s.stackStepProject(ctx, job, st)
+	eng, _ := s.engineOfProjectCall(ctx, st.Args)
+	var name, target string
+	if st.IntentID == "" {
+		var resErr error
+		name, target, resErr = s.resourceOf(ctx, st.Tool, st.Args)
+		if resErr != nil || name == "" || target == "" {
+			return nil
+		}
+		target = canonicalNetworkTarget(target)
+	}
+	var matched []intent.Intent
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return err
+		}
+		for _, in := range records {
+			if in.Tool != st.Tool || in.InFlight() || in.Held {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Ended {
+				continue
+			}
+			if eng != nil && in.Key != nil {
+				if in.Key.Other(eng.Maker()) {
+					continue
+				}
+				if (s.projectBound || in.KeyFingerprint != "") && !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+					continue
+				}
+			} else if s.projectBound {
+				continue
+			}
+			if in.AcceptedID != "" && in.AcceptedID != resourceID {
+				continue
+			}
+			if st.IntentID != "" {
+				if in.ID != st.IntentID {
+					continue
+				}
+			} else if in.Name != name || canonicalNetworkTarget(in.Target) != target {
+				continue
+			}
+			matched = append(matched, in)
+		}
+	}
+	if st.IntentID == "" && len(matched) > 1 {
+		return nil
+	}
+	var firstErr error
+	for _, in := range matched {
+		out := settledOutcome(in, resourceID)
+		out.Result = history.Deleted
+		if err := closeIntent(in, out); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		forgetPending(ctx)
+	}
+	return firstErr
+}
+
+func warnIntentCloseFailure(stepKey string, err error) {
+	config.Warn(i18n.Tf("could not close local intent for %q (%v); check state directory access and retry cleanup",
+		"не удалось закрыть локальное намерение для %q (%v); проверьте доступ к каталогу состояния и повторите очистку", stepKey, err))
+}
+
+// settleDestroyedNetworkIntents idempotently finishes closing any linked local
+// network create intents that survived a temporary filesystem failure when a
+// job transitioned to destroyed. Only steps with an explicit IntentID binding
+// are settled here so an older destroyed job without IntentID cannot match and
+// close a newer operation's open intent by resource attributes. No cloud DELETE
+// is ever sent.
+func (s *Registry) settleDestroyedNetworkIntents(ctx context.Context, job *stack.Job) {
+	if job == nil || !job.Destroyed() {
+		return
+	}
+	if s.projectBound && job.ProjectID != "" {
+		ctx = withCallProject(ctx, job.ProjectID)
+	}
+	for _, st := range job.Steps {
+		if !networkCreate(st.Tool) || st.IntentID == "" {
+			continue
+		}
+		ref := firstNonEmptyStr(job.Outputs[st.Key], st.ResourceID)
+		if ref == "" {
+			continue
+		}
+		if err := s.settleNetworkStepIntent(ctx, job, st, ref); err != nil {
+			warnIntentCloseFailure(st.Key, err)
+		}
+	}
+}
+
 // findStepID finds only a listed resource with a usable ID.
 func (s *Registry) findStepID(ctx context.Context, st *stack.Step) string {
 	if st.VMRequest != "" {
 		id, _ := s.findStepResource(ctx, st)
 		return id
 	}
-	id, _ := s.stackNamedResource(ctx, st, false)
+	if st.AmbiguousOutcome && st.ResourceID == "" {
+		return ""
+	}
+	id, err := s.stackNamedResource(ctx, st, false)
+	if isAmbiguousMatch(err) && st.ResourceID == "" {
+		st.AmbiguousOutcome = true
+		return ""
+	}
 	return id
 }
 
@@ -158,24 +607,41 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 			if !snatMatches(row, f.name, zone) {
 				continue
 			}
-			if id != "" {
-				return "", errors.New(i18n.T("snat_list returned multiple gateways with this name and zone", "snat_list вернул несколько шлюзов с таким именем в этой зоне"))
+			cur := strings.TrimSpace(stringArg(row, "id"))
+			if cur == "" {
+				return "", fmt.Errorf(i18n.T("%s listed %q without an id", "%s вернул %q без id"), f.list, f.name)
 			}
-			id = stringArg(row, "id")
+			if id != "" {
+				return "", ambiguousMatchError{errors.New(i18n.T("snat_list returned multiple gateways with this name and zone", "snat_list вернул несколько шлюзов с таким именем в этой зоне"))}
+			}
+			id = cur
 		}
 		return id, nil
 	}
-	for _, it := range arr {
-		m, _ := it.(map[string]any)
-		if stringArg(m, "name") != f.name || statusGone(stringArg(m, "status")) {
-			continue
+	if checkingName {
+		for _, it := range arr {
+			m, _ := it.(map[string]any)
+			if stringArg(m, "name") != f.name || statusGone(rowStatus(m)) {
+				continue
+			}
+			if cur := strings.TrimSpace(stringArg(m, "id")); cur != "" {
+				return cur, nil
+			}
+			return f.name, nil
 		}
-		if id := stringArg(m, "id"); id != "" || !checkingName {
-			return id, nil
-		}
-		return f.name, nil
+		return "", nil
 	}
-	return "", nil
+	rows := make([]map[string]any, 0, len(arr))
+	for _, it := range arr {
+		if m, ok := it.(map[string]any); ok {
+			rows = append(rows, m)
+		}
+	}
+	match, err := uniqueLiveMatch(rows, f.name, decls[st.Tool].Created.arg == "")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(stringArg(match, "id")), nil
 }
 
 // The list is scoped by zone_id. A dotted name or the apex on either side
@@ -232,7 +698,14 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		if st.Tool == "snat_create" && st.ResourceID == "" {
 			return "", ""
 		}
-		id, _ := s.stackNamedResource(ctx, st, false)
+		if st.AmbiguousOutcome && st.ResourceID == "" {
+			return "", ""
+		}
+		id, err := s.stackNamedResource(ctx, st, false)
+		if isAmbiguousMatch(err) && st.ResourceID == "" {
+			st.AmbiguousOutcome = true
+			return "", ""
+		}
 		if st.ResourceID != "" && id != st.ResourceID {
 			return "", ""
 		}
@@ -252,11 +725,15 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		}
 		return vm.ID, provisionStatus(vm.Status)
 	}
+	if st.AmbiguousOutcome && st.ResourceID == "" {
+		return "", ""
+	}
 	res, err := s.callTool(ctx, f.list, f.args)
 	if err != nil {
 		return "", ""
 	}
 	arr, _ := res[f.field].([]any)
+	var matchID, matchState string
 	for _, it := range arr {
 		m, ok := it.(map[string]any)
 		if !ok {
@@ -265,7 +742,8 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		if n, _ := m["name"].(string); n != f.name {
 			continue
 		}
-		if vid, _ := m["id"].(string); st.ResourceID != "" && vid != st.ResourceID {
+		vid := strings.TrimSpace(stringArg(m, "id"))
+		if st.ResourceID != "" && vid != st.ResourceID {
 			continue
 		}
 		created, _ := m["created_time"].(string)
@@ -273,11 +751,19 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		if err != nil || t.Before(st.StartedAt.Add(-vmClockSkew)) {
 			continue
 		}
-		vid, _ := m["id"].(string)
-		vstate, _ := m["state"].(string)
-		return vid, vstate
+		if matchID != "" {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		if vid == "" {
+			return "", ""
+		}
+		matchID = vid
+		matchState = stringArg(m, "state")
 	}
-	return "", ""
+	return matchID, matchState
 }
 
 // adoptVM finishes a provision step with a VM found by findStepResource: an
@@ -422,11 +908,15 @@ func stepMissing(job *stack.Job, st *stack.Step, why, check, reason string) bool
 	if reason != clierrors.CodeNotFound {
 		what = "not read by its id (" + reason + ")"
 	}
+	target := "resource of the step"
+	if st.ResourceID != "" {
+		target = "resource " + quoteCloud(st.ResourceID) + " of the step"
+	}
 	failStep(job, st, reason, fmt.Sprintf(
-		"%s: resource %s of the step %s: %s, %d times since %s; no new one was made. "+
+		"%s: %s %s: %s, %d times since %s; no new one was made. "+
 			"Whether it is there, %s tells; stack_destroy of this job removes what the job made by id, and one that is not there any more is not an error to it — whether to remove it, ask the person; "+
 			"a new plan with the same names is refused while that resource is there",
-		st.Key, quoteCloud(st.ResourceID), what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
+		st.Key, target, what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
 	return true
 }
 
@@ -443,7 +933,7 @@ func foundAgain(st *stack.Step) {
 // (then the id is not checked, and the step does not end done on it:
 // Астра, #1830, #1866; «Риск», 239). check is the addressed read the
 // answer names.
-func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (found, ok bool, reason, check string) {
+func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (card map[string]any, found, ok bool, reason, check string, noState bool) {
 	reads := operationReads[st.PollTool]
 	own := strings.TrimSuffix(st.Tool, "_create") + "_get"
 	for _, r := range reads {
@@ -455,22 +945,32 @@ func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (found, ok bool
 		}
 	}
 	if len(reads) == 0 {
-		return false, false, "", ""
+		return nil, false, false, "", "", false
 	}
 	check = reads[0].tool + " " + reads[0].arg + "=" + quoteCloud(st.ResourceID)
 	for _, r := range reads {
 		res, err := s.callTool(ctx, r.tool, map[string]any{r.arg: st.ResourceID})
 		if err == nil {
-			return true, true, "", check
+			return res, true, true, "", check, r.noState != ""
 		}
 		if reason, _ = res["reason"].(string); reason != clierrors.CodeNotFound {
 			if reason == "" {
 				reason = clierrors.CodeAPIError
 			}
-			return false, false, reason, check
+			return nil, false, false, reason, check, r.noState != ""
 		}
 	}
-	return false, true, clierrors.CodeNotFound, check
+	return nil, false, true, clierrors.CodeNotFound, check, reads[0].noState != ""
+}
+
+// isPendingResourceStatus reports a resource status that means creation or
+// update is still in progress (not yet ready and not failed).
+func isPendingResourceStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "CREATING", "UPDATING", "PENDING", "PROVISIONING", "STARTING", "IN_PROGRESS", "INITIALIZING", "BUILDING":
+		return true
+	}
+	return false
 }
 
 // stackCrankInterval is the pause between cranks inside one stack_status
@@ -485,6 +985,32 @@ func isTerminalFail(status string) bool {
 	return strings.Contains(u, "FAIL") || strings.Contains(u, "ERROR") || strings.Contains(u, "ERASED")
 }
 
+// isDeletingOrGoneStatus reports a resource status that means the resource is
+// being deleted or already removed and therefore cannot become ready.
+func isDeletingOrGoneStatus(status string) bool {
+	u := strings.ToUpper(strings.TrimSpace(status))
+	return u == "DELETING" || strings.HasSuffix(u, "_DELETING") || statusGone(u)
+}
+
+// opStepReady reports whether a recovered ReadyKind="op" resource card has a
+// confirmed ready status. Artifact Registry requires strictly ACTIVE.
+func opStepReady(tool, status string) bool {
+	u := strings.ToUpper(strings.TrimSpace(status))
+	if u == "" {
+		return false
+	}
+	switch tool {
+	case "ar_create":
+		return u == "ACTIVE"
+	default:
+		switch u {
+		case "ACTIVE", "READY", "RUNNING", "CREATED", "AVAILABLE", "ENABLED", "ONLINE":
+			return true
+		}
+		return false
+	}
+}
+
 // finalizeStep transitions a step to its resolved state given a resource id that
 // was either just created or ADOPTED during reconcile (create response failed but
 // the resource exists). ReadyKind decides whether it's done or still needs a wait.
@@ -494,17 +1020,10 @@ func (s *Registry) finalizeStep(ctx context.Context, job *stack.Job, st *stack.S
 	case "status":
 		st.Status = "waiting" // resource exists; poll its status on later cranks
 	case "op":
-		job.Outputs[st.Key] = id
-		if st.Key == "lb" && id != "" {
-			if lb, e := s.callTool(ctx, "lb_get", map[string]any{"id": id}); e == nil {
-				if ext, ok := lb["external_address"].(map[string]any); ok {
-					if ip, _ := ext["ipv4"].(string); ip != "" {
-						job.Outputs["lb_external_ip"] = ip
-					}
-				}
-			}
-		}
-		st.Status = "done"
+		// Verify recovered op-based resources through the unified waiting/stepRead
+		// readiness path (GET by ID) instead of marking done directly.
+		st.OpID = ""
+		st.Status = "waiting"
 	default:
 		job.Outputs[st.Key] = id
 		st.Status = "done"
@@ -531,8 +1050,53 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 			case "waiting":
 				if st.ReadyKind == "op" {
 					if st.OpID == "" {
-						failStep(job, st, clierrors.CodeAPIError, st.Key+": missing operation id")
-						return
+						if st.ResourceID == "" {
+							failStep(job, st, clierrors.CodeAPIError, st.Key+": missing operation id")
+							return
+						}
+						card, found, _, reason, check, noState := s.stepRead(ctx, st)
+						if check == "" {
+							failStep(job, st, clierrors.CodeAPIError, st.Key+": missing operation id")
+							return
+						}
+						if !found {
+							if stepMissing(job, st, check+" answers "+reason, check, reason) {
+								return
+							}
+							continue
+						}
+						status := firstNonEmptyStr(stringArg(card, "status"), stringArg(card, "state"))
+						switch {
+						case isTerminalFail(status) || isDeletingOrGoneStatus(status):
+							failStep(job, st, clierrors.CodeAPIError, fmt.Sprintf("%s: resource reached terminal status %s", st.Key, quoteCloud(status)))
+							return
+						case noState || opStepReady(st.Tool, status):
+							foundAgain(st)
+							job.Outputs[st.Key] = st.ResourceID
+							if st.Key == "lb" {
+								if ext, ok := card["external_address"].(map[string]any); ok {
+									if ip, _ := ext["ipv4"].(string); ip != "" {
+										job.Outputs["lb_external_ip"] = ip
+									}
+								}
+							}
+							st.Status = "done"
+							progress = true
+							continue
+						case isPendingResourceStatus(status):
+							foundAgain(st)
+							st.Detail = "status=" + status
+							continue
+						default:
+							why := "unexpected resource status " + quoteCloud(status)
+							if strings.TrimSpace(status) == "" {
+								why = "resource status is not ready"
+							}
+							if stepMissing(job, st, why, check, clierrors.CodeAPIError) {
+								return
+							}
+							continue
+						}
 					}
 					op, err := s.callTool(ctx, st.PollTool, map[string]any{"operation_id": st.OpID})
 					if err != nil {
@@ -554,7 +1118,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						// («Риск», 222, У2).
 						if st.ResourceID == "" {
 							st.ResourceID = s.findStepID(ctx, st)
-						} else if found, _, reason, check := s.stepRead(ctx, st); check != "" && !found {
+						} else if _, found, _, reason, check, _ := s.stepRead(ctx, st); check != "" && !found {
 							// The operation is done and the step's resource
 							// is not read: not found, or the read fails. Not
 							// done with an output that is not checked; the
@@ -627,6 +1191,57 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 				if !depsDone(st, job) {
 					continue
 				}
+				if st.UnknownOutcome || st.AmbiguousOutcome {
+					// A previous write left the client with an unknown or ambiguous
+					// outcome (408, 5xx, dropped connection). Subsequent polls only
+					// read/reconcile; never send a second POST automatically.
+					id, state := st.ResourceID, ""
+					if id == "" {
+						id, state = s.findStepResource(ctx, st)
+					}
+					if ctx.Err() != nil {
+						return
+					}
+					if id != "" {
+						st.UnknownOutcome = false
+						st.AmbiguousOutcome = false
+						st.Interrupted = false
+						foundAgain(st)
+						if st.Tool == "provision" && state != "" {
+							s.adoptVM(ctx, job, st, id, state)
+							if job.Failed() {
+								return
+							}
+						} else {
+							s.finalizeStep(ctx, job, st, id)
+						}
+						st.Detail = "adopted after an unknown create outcome"
+						progress = true
+						continue
+					}
+					check := st.Tool
+					if f, ok := stepFinder(st); ok {
+						check = f.list
+					}
+					if st.AmbiguousOutcome {
+						st.UnknownOutcome = true
+						if stepMissing(job, st, ambiguousStepDetail(), check, clierrors.CodeAPIError) {
+							return
+						}
+						continue
+					}
+					if networkCreate(st.Tool) {
+						read := everySendIsAChange[st.Tool].read
+						st.Detail = i18n.Tf("An earlier request may still take effect. Check %s. If another send is needed, use %s directly and ask the person for fresh approval.",
+							"Предыдущий запрос ещё может вступить в силу. Проверьте %s. Если нужна повторная отправка, вызовите %s напрямую и запросите новое согласие человека.", read, st.Tool)
+						failStep(job, st, clierrors.ReasonInterrupted, st.Detail)
+						return
+					}
+					if stepMissing(job, st, i18n.T("creation not yet confirmed", "создание ещё не подтверждено"), check, clierrors.CodeNotFound) {
+						return
+					}
+					continue
+				}
 				resumed := st.Interrupted
 				if st.Interrupted {
 					// The previous create was cut off and may have reached the
@@ -644,6 +1259,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					}
 					st.Interrupted = false
 					if id != "" {
+						st.AmbiguousOutcome = false
 						if st.Tool == "provision" && state != "" {
 							s.adoptVM(ctx, job, st, id, state)
 							if job.Failed() {
@@ -654,6 +1270,11 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						}
 						st.Detail = "adopted after an interrupted create"
 						progress = true
+						continue
+					}
+					if st.AmbiguousOutcome {
+						st.UnknownOutcome = true
+						st.Detail = ambiguousStepDetail()
 						continue
 					}
 				}
@@ -690,12 +1311,26 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// conclusion 216, У2).
 					args["vm_id"] = st.ResourceID
 				}
-				stepCtx := ctx
+				hadPossibleCreate := st.MayHaveCreated()
+				tracker := &stepExecTracker{}
+				stepCtx := context.WithValue(ctx, stepExecKey{}, tracker)
+				stepCtx = httpretry.CountWrites(stepCtx, func() (bool, error) {
+					st.WriteSent = true
+					if err := httpretry.NoteWrite(ctx); err != nil {
+						return false, err
+					}
+					return true, nil
+				})
 				source := stackAccessSource{job: job, step: st, restricted: s.projectBound}
 				if st.Tool == "provision" {
-					stepCtx = context.WithValue(ctx, stackAccessKey{}, &source)
+					stepCtx = context.WithValue(stepCtx, stackAccessKey{}, &source)
 				}
 				res, err := s.callTool(stepCtx, st.Tool, args)
+				if tracker.intentID != "" && networkCreate(st.Tool) {
+					st.IntentID = tracker.intentID
+				}
+				writes, _ := httpretry.Writes(stepCtx)
+				preWriteFail := tracker.usedGate && !tracker.executed && writes == 0
 				noVM := source.bound && !source.unknown && createdID(st.Tool, res) == ""
 				if st.Tool == "provision" {
 					path := firstStr(res, "access_file")
@@ -723,28 +1358,57 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					return
 				}
 				if st.Tool == "snat_create" && stringArg(res, "existing_id") != "" {
+					if writes > 0 {
+						st.WriteSent = true
+						st.UnknownOutcome = true
+						st.Attempts++
+					}
 					failStep(job, st, clierrors.CodeUsage, i18n.T("A gateway already exists. Check snat_list before changing it.", "Шлюз уже существует. Проверьте snat_list перед изменением."))
 					return
 				}
 				if err != nil && ctx.Err() != nil {
 					// Cancelled mid-create: not a failed attempt. Keep the id
 					// the tool reported (provision names the VM it made).
-					st.Interrupted = !noVM
+					st.Interrupted = !noVM && !preWriteFail
 					st.ResourceID = createdID(st.Tool, res)
 					st.Detail = "interrupted: " + err.Error()
 					return
 				}
 				if err != nil {
-					st.Attempts++
 					st.Detail = err.Error()
 					// The class of the refusal, as its tool answered it, for
 					// the branches below that end the step on it (G140-5).
 					reason, _ := res["reason"].(string)
+					if preWriteFail {
+						// Failed inside the tool's read-only planner before any
+						// write left the client (e.g. 408 on pg ListVersions):
+						// nothing was created, so never adopt a same-named
+						// resource and keep MayHaveCreated false.
+						st.ReadAttempts++
+						if !st.WriteSent && !st.Interrupted && st.ResourceID == "" {
+							st.StartedAt = time.Time{}
+						}
+						if ex := firstStr(res, "existing_id"); ex != "" && !resumed {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s — rename it in the manifest, or remove the existing one (%s); "+
+								"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), ex))
+							return
+						}
+						if !resumed && st.ReadAttempts == 1 && createRefused(res, err) {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s", st.Key, err.Error()))
+							return
+						}
+						if st.ReadAttempts >= maxStepAttempts {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.ReadAttempts))
+							return
+						}
+						continue
+					}
 					// The tool named what it made although the call failed
 					// (provision: a VM in error_creating or not active in
 					// time). It exists and is billed: record it for
 					// stack_destroy and stop — a retry would create another.
 					if id := createdID(st.Tool, res); id != "" {
+						st.Attempts++
 						st.ResourceID = id
 						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s kept for stack_destroy)", st.Key, err.Error(), quoteCloud(id)))
 						return
@@ -769,13 +1433,16 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					switch {
 					case st.ResourceID == "":
 					case reason == clierrors.CodeVMNotFound:
+						st.Attempts++
 						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step is gone; no new one was made)", st.Key, err.Error(), quoteCloud(st.ResourceID)))
 						return
 					case reason == clierrors.CodeNotFound:
+						st.Attempts++
 						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step kept for stack_destroy; no new one was made)", st.Key, err.Error(), quoteCloud(st.ResourceID)))
 						return
 					}
-					if ex := firstStr(res, "existing_id"); ex != "" && !resumed {
+					if ex := firstStr(res, "existing_id"); ex != "" && !resumed && !hadPossibleCreate {
+						st.RefusedAttempts++
 						failStep(job, st, reason, fmt.Sprintf("%s: %s — rename it in the manifest, or remove the existing one (%s); "+
 							"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), quoteCloud(ex)))
 						return
@@ -784,18 +1451,37 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// wrong (USAGE), names what is not there (NOT_FOUND), or
 					// got a 4xx — and nothing was made: a retry meets the same
 					// refusal, and a resource of the step's name is not the
-					// step's (G130-04, G130-24; D41). Only on the first try:
-					// a refusal after an attempt whose answer was lost may be
-					// that attempt's own resource, found by name below.
-					if !resumed && st.Attempts == 1 && createRefused(res, err) {
+					// step's (G130-04, G130-24; D41). RefusedAttempts stays
+					// separate from Attempts so MayHaveCreated remains false.
+					if !resumed && !hadPossibleCreate && createRefused(res, err) {
+						st.RefusedAttempts++
 						failStep(job, st, reason, fmt.Sprintf("%s: %s", st.Key, err.Error()))
 						return
 					}
-					// Reconcile before retrying: a create can fail the RESPONSE yet
-					// succeed server-side (e.g. 504 gateway timeout after the backend
-					// applied it). If the resource now exists by name, ADOPT it — never
-					// blindly retry a create (that would double-provision).
+					// 429 Too Many Requests is a definite server refusal (nothing
+					// created) that remains retryable on later cranks without
+					// adopting any unrelated resource by name or marking
+					// MayHaveCreated true.
+					if apiStatus(err) == http.StatusTooManyRequests || reason == clierrors.CodeAPIRateLimited || (tracker.usedGate && writes == 0) {
+						st.RefusedAttempts++
+						if st.RefusedAttempts >= maxStepAttempts {
+							failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.RefusedAttempts))
+							return
+						}
+						continue
+					}
+					st.Attempts++
+					if tracker.ambiguous && st.ResourceID == "" {
+						st.AmbiguousOutcome = true
+					}
+					// Reconcile before holding: a create can fail the RESPONSE yet
+					// succeed server-side (e.g. 408 or 504 after the backend
+					// applied it). If the resource now exists uniquely by name,
+					// ADOPT it — never blindly retry a create (that would
+					// double-provision).
 					if id, state := s.findStepResource(ctx, st); id != "" {
+						st.UnknownOutcome = false
+						st.AmbiguousOutcome = false
 						if st.Tool == "provision" {
 							s.adoptVM(ctx, job, st, id, state)
 							if job.Failed() {
@@ -807,12 +1493,20 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						progress = true
 						continue
 					}
-					// Genuinely not created → retry on a later crank, bounded.
-					if st.Attempts >= maxStepAttempts {
-						failStep(job, st, reason, fmt.Sprintf("%s: %s (after %d attempts)", st.Key, err.Error(), st.Attempts))
+					// The write may have been accepted while the list lags.
+					// Record UnknownOutcome for both regular and network steps so
+					// later cranks only reconcile (never re-POST) and stack_destroy
+					// never prematurely marks the job destroyed.
+					st.WriteSent = true
+					st.UnknownOutcome = true
+					if st.AmbiguousOutcome {
+						st.Detail = ambiguousStepDetail()
+					}
+					if _, findable := stepFinder(st); !findable && st.Tool != "provision" {
+						failStep(job, st, reason, fmt.Sprintf("%s: %s (create request was sent with unknown outcome; check the cloud before retrying)", st.Key, err.Error()))
 						return
 					}
-					continue // stay pending, no progress → retried next stack_status crank
+					continue
 				}
 				if st.Tool == "provision" && firstStr(res, "status") == "creating" {
 					// The VM is made and still coming up when the call's
@@ -874,15 +1568,19 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 
 // createRefused reports a step create the cloud refused on purpose: its
 // answer's reason is USAGE, NOT_FOUND or CONFIG_INVALID, or the error
-// carries a 4xx status other than 429 (lostCreate draws the same line,
-// D42). A lost answer — no status, a 5xx, 429 — is not one.
+// carries a 4xx status other than 408 and 429. Unlike lostCreate (which
+// via intent.DefiniteRefusal treats 429 as a definite refusal and 408 as
+// an unknown outcome, D42), a stack step excludes 429 as well so
+// rate-limited creates can be retried. No status, 408, 429, or 5xx is
+// not a refusal here.
 func createRefused(res map[string]any, err error) bool {
 	switch reason, _ := res["reason"].(string); reason {
-	case clierrors.CodeUsage, clierrors.CodeNotFound, clierrors.CodeConfigInvalid:
+	case clierrors.CodeUsage, clierrors.CodeNotFound, clierrors.CodeConfigInvalid,
+		clierrors.CodeAuthFailed, clierrors.CodeAuthExpired:
 		return true
 	}
 	st := apiStatus(err)
-	return st >= 400 && st < 500 && st != http.StatusTooManyRequests
+	return definiteRefusal(err) && st != http.StatusTooManyRequests
 }
 
 func firstStr(m map[string]any, keys ...string) string {
@@ -939,6 +1637,44 @@ func unknownManifestFields(unknown []unknownField) string {
 		fields)
 }
 
+// manifestDecodeError turns a JSON decoding error on a stack manifest into a
+// localized USAGE error naming only the field path and expected type, without
+// echoing caller numbers or raw English decoder text.
+func manifestDecodeError(err error) error {
+	hint := i18n.T("Fix the field type in the manifest and try again.", "Исправьте тип поля в манифесте и повторите попытку.")
+	var ute *json.UnmarshalTypeError
+	if errors.As(err, &ute) {
+		path := "manifest"
+		if ute.Field != "" {
+			path += "." + ute.Field
+		}
+		var msg string
+		if ute.Type != nil {
+			switch ute.Type.Kind() {
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+				reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+				msg = i18n.Tf("invalid manifest: %s must be an integer", "неверный манифест: %s должно быть целым числом", path)
+			case reflect.Float32, reflect.Float64:
+				msg = i18n.Tf("invalid manifest: %s must be a number", "неверный манифест: %s должно быть числом", path)
+			case reflect.Bool:
+				msg = i18n.Tf("invalid manifest: %s must be a boolean", "неверный манифест: %s должно быть логическим значением", path)
+			case reflect.String:
+				msg = i18n.Tf("invalid manifest: %s must be a string", "неверный манифест: %s должно быть строкой", path)
+			case reflect.Slice, reflect.Array:
+				msg = i18n.Tf("invalid manifest: %s must be a list", "неверный манифест: %s должно быть списком", path)
+			case reflect.Struct, reflect.Pointer, reflect.Map:
+				msg = i18n.Tf("invalid manifest: %s must be an object", "неверный манифест: %s должно быть объектом", path)
+			default:
+				msg = i18n.Tf("invalid manifest: %s has an invalid value type", "неверный манифест: у %s неверный тип значения", path)
+			}
+		} else {
+			msg = i18n.Tf("invalid manifest: %s has an invalid value type", "неверный манифест: у %s неверный тип значения", path)
+		}
+		return clierrors.New(clierrors.CodeUsage, msg, hint)
+	}
+	return clierrors.New(clierrors.CodeUsage, i18n.T("invalid manifest", "неверный манифест"), hint)
+}
+
 func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (string, bool) {
 	raw, ok := args["manifest"]
 	if !ok {
@@ -949,20 +1685,27 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	if unknown := unknownFields(raw, reflect.TypeOf(stack.Manifest{}), "manifest"); len(unknown) > 0 {
 		return unknownManifestFields(unknown), true
 	}
+	// Reject conflicting case-variants of the same logical field (e.g. "kafka"
+	// and "Kafka") before decoding and normalize keys to their canonical JSON
+	// names so presence checks, decoding and value validation share one input.
+	canon, err := canonicalizeManifest(raw, reflect.TypeOf(stack.Manifest{}), "manifest")
+	if err != nil {
+		return errResult(err), true
+	}
 	// A scope field of the manifest given empty is refused here, at the
 	// plan: decoded, it reads as «not set» and the step would work in the
 	// zone or the project of the profile (D100) — or stop a stack half
 	// made.
-	if path := emptyScopeField(raw, "manifest"); path != "" {
+	if path := emptyScopeField(canon, "manifest"); path != "" {
 		return errResult(clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%s is empty; nothing was planned", "%s пустой; план не создан", path),
 			i18n.Tf("Give %s a value or drop the field: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите поле: пустое значение не читается как «не задано».", path))), true
 	}
-	b, _ := json.Marshal(raw)
+	b, _ := json.Marshal(canon)
 	var m stack.Manifest
 	if err := json.Unmarshal(b, &m); err != nil {
-		return errResult(fmt.Errorf(i18n.T("invalid manifest: %w", "неверный манифест: %w"), err)), true
+		return errResult(manifestDecodeError(err)), true
 	}
 	if m.Name == "" {
 		return usageT("manifest.name is required", "нужен manifest.name"), true
@@ -977,6 +1720,11 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 				"manifest.dns.target=lb направляет запись на балансировщик, но manifest.nlb.external не задан: у балансировщика не будет внешнего адреса, и запись укажет на адрес, недоступный из интернета; план не создан"),
 			i18n.T("Set manifest.nlb.external: true, or give manifest.dns.target an address.",
 				"Задайте manifest.nlb.external: true или укажите адрес в manifest.dns.target."))), true
+	}
+	if canonMap, _ := canon.(map[string]any); canonMap != nil {
+		if err := validateStackManifest(canonMap); err != nil {
+			return errResult(err), true
+		}
 	}
 	if m.VM != nil {
 		if err := s.checkStackVMKeys(ctx, nil); err != nil {
@@ -996,33 +1744,6 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 	var vmNote map[string]any
 	if m.VM != nil {
 		if vmNote, err = s.normalizeStackVM(ctx, m.VM, flavor); err != nil {
-			return errResult(err), true
-		}
-	}
-	// Redis shape and Kafka brokers fail at plan time, like the VM: a stack
-	// with redis.replicas=3 (the old documented default) used to plan and
-	// then stop at the redis step with vpc, pg, kafka and k8s already live
-	// (Grok review of PR #89).
-	if r := m.Redis; r != nil {
-		ra := map[string]any{}
-		if r.Type != "" {
-			ra["type"] = r.Type
-		}
-		if r.Shards != 0 {
-			ra["shards"] = r.Shards
-		}
-		if r.Replicas != 0 {
-			ra["replicas"] = r.Replicas
-		}
-		if _, _, _, err := redisShape(ra); err != nil {
-			return usageResult(fmt.Errorf("manifest.redis: %w", err)), true
-		}
-	}
-	if m.Kafka != nil && m.Kafka.Brokers < 0 {
-		return usageT("manifest.kafka.brokers %d: must be 1 or more (or omitted)", "manifest.kafka.brokers %d: нужно 1 или больше (или не указывать)", m.Kafka.Brokers), true
-	}
-	if m.K8s != nil && m.K8s.MasterCount != 0 {
-		if err := k8sArgsError(map[string]any{"master_count": m.K8s.MasterCount}); err != nil {
 			return errResult(err), true
 		}
 	}
@@ -1077,6 +1798,45 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		out["existing_jobs"] = orphans
 	}
 	return toJSON(out), false
+}
+
+// validateStackManifest checks numeric minimums and shape rules on the
+// canonicalized manifest map before normalization, cloud reads or job
+// persistence, reusing the shared tool validators so explicitly passed
+// non-positive or invalid values (including 0) are rejected with USAGE while
+// omitted fields keep their defaults.
+func validateStackManifest(canon map[string]any) error {
+	section := func(name string) map[string]any {
+		s, _ := canon[name].(map[string]any)
+		return s
+	}
+	if sec := section("postgres"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.postgres", sec, "cpu", "ram", "storage_gb"); err != nil {
+			return err
+		}
+	}
+	if sec := section("kafka"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.kafka", sec, "cpu", "ram", "storage_gib", "brokers"); err != nil {
+			return err
+		}
+	}
+	if sec := section("redis"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.redis", sec, "cpu", "ram", "storage_gb", "shards"); err != nil {
+			return err
+		}
+		if _, _, _, err := redisShape(sec); err != nil {
+			return clierrors.New(clierrors.CodeUsage, fmt.Sprintf("manifest.redis: %s", err.Error()), "")
+		}
+	}
+	if sec := section("k8s"); sec != nil {
+		if err := checkPositiveIntArgsAt("manifest.k8s", sec, "cpu", "ram_gb"); err != nil {
+			return err
+		}
+		if err := checkK8sMasterCount(sec); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // stackKinds are the kinds of the resources the steps of a stack create,
@@ -1419,7 +2179,7 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		if s.projectBound {
 			ctx = withCallProject(ctx, job.ProjectID)
 		}
-		create, finish, failed, steps := s.stackSteps(job)
+		create, finish, reconcile, failed, steps := s.stackSteps(job)
 		will := map[string]any{"will_create": create}
 		keys := []string{"will_create"}
 		var warnings []string
@@ -1428,6 +2188,12 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 			keys = append(keys, "will_finish")
 			warnings = append(warnings, i18n.Tf("%d step(s) of will_finish are made already: the consent waits for them or finishes them and creates nothing there; steps_cost prices will_create only",
 				"уже сделано шагов will_finish: %d — согласие их дожидается или довершает и ничего там не создаёт; steps_cost — цена только will_create", len(finish)))
+		}
+		if len(reconcile) > 0 {
+			will["will_reconcile"] = reconcile
+			keys = append(keys, "will_reconcile")
+			warnings = append(warnings, i18n.Tf("%d step(s) of will_reconcile already sent a create with an unknown outcome: the consent only reconciles them by reading the cloud and sends no new create; steps_cost prices will_create only",
+				"шагов will_reconcile с уже отправленным созданием и неизвестным исходом: %d — согласие только сверит их чтением облака без повторного создания; steps_cost — цена только will_create", len(reconcile)))
 		}
 		if len(failed) > 0 {
 			will["failed_steps"] = failed
@@ -1594,7 +2360,7 @@ func stepMade(st *stack.Step) bool {
 // tool) is named, its value is not (CLAUDE.md §4); nor is the value of
 // stack.HiddenArgs, which the job file does not keep either: the question
 // gives its size.
-func (s *Registry) stackSteps(job *stack.Job) (create, finish, failed []map[string]any, steps []*stack.Step) {
+func (s *Registry) stackSteps(job *stack.Job) (create, finish, reconcile, failed []map[string]any, steps []*stack.Step) {
 	create, finish = []map[string]any{}, []map[string]any{}
 	for _, st := range job.Steps {
 		switch {
@@ -1605,7 +2371,30 @@ func (s *Registry) stackSteps(job *stack.Job) (create, finish, failed []map[stri
 			if st.ResourceID != "" {
 				row["resource_id"] = st.ResourceID
 			}
+			if st.UnknownOutcome {
+				row["unknown_outcome"] = true
+			}
+			if st.AmbiguousOutcome {
+				row["ambiguous_outcome"] = true
+			}
 			failed = append(failed, row)
+			continue
+		case st.AmbiguousOutcome || st.UnknownOutcome:
+			state := "unknown_outcome"
+			if st.AmbiguousOutcome {
+				state = "ambiguous_outcome"
+			}
+			row := map[string]any{"step": st.Key, "tool": st.Tool, "state": state}
+			if st.ResourceID != "" {
+				row["resource_id"] = st.ResourceID
+			}
+			if st.AmbiguousOutcome {
+				row["ambiguous_outcome"] = true
+			}
+			if f, ok := stepFinder(st); ok {
+				row["name"] = f.name
+			}
+			reconcile = append(reconcile, row)
 			continue
 		case stepMade(st):
 			finish = append(finish, map[string]any{"step": st.Key, "tool": st.Tool, "resource_id": st.ResourceID, "state": st.Status})
@@ -1631,7 +2420,7 @@ func (s *Registry) stackSteps(job *stack.Job) (create, finish, failed []map[stri
 		create = append(create, row)
 		steps = append(steps, st)
 	}
-	return create, finish, failed, steps
+	return create, finish, reconcile, failed, steps
 }
 
 // A missing or unreadable job and a job outside the allowed projects have
@@ -1981,24 +2770,58 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// confirmed=true answers as the preview: the CLI's --yes stops at the
 		// preview's already_destroyed, MCP gets here (TestParity_YesEqualsConfirmed).
 		if job.Destroyed() {
+			s.settleDestroyedNetworkIntents(ctx, job)
 			return alreadyDestroyed(id), false
 		}
 		// Reconcile ids from the STEPS before teardown: a resource created but not yet
 		// "done" (e.g. a k8s cluster still PROVISIONING) has its id on the step, not in
 		// Outputs — without this, destroying mid-deploy would ORPHAN it. Also resolve
 		// by-name for async resources whose op hadn't completed.
+		var unresolved []string
+		unresolvedAmbiguous := map[string]bool{}
+		alreadyConfirmedDeleted := map[string]string{}
 		for _, st := range job.Steps {
 			if job.Outputs[st.Key] != "" {
 				continue
 			}
 			if st.ResourceID != "" {
 				job.Outputs[st.Key] = st.ResourceID
+				st.UnknownOutcome = false
+				st.AmbiguousOutcome = false
 			} else if st.MayHaveCreated() {
 				if id, _ := s.findStepResource(ctx, st); id != "" {
 					job.Outputs[st.Key] = id
+					st.ResourceID = id
+					st.UnknownOutcome = false
+					st.AmbiguousOutcome = false
+				} else if id, res := s.reconcileNetworkStepOutcome(ctx, job, st); res == networkStepCreated && id != "" {
+					job.Outputs[st.Key] = id
+					st.ResourceID = id
+					st.UnknownOutcome = false
+					st.AmbiguousOutcome = false
+				} else if res == networkStepConfirmedDeleted && id != "" {
+					job.Outputs[st.Key] = id
+					st.ResourceID = id
+					st.UnknownOutcome = false
+					st.AmbiguousOutcome = false
+					alreadyConfirmedDeleted[st.Key] = id
 				} else if st.VMRequest != "" && st.Interrupted {
 					err := clierrors.New(clierrors.CodeAPIError, i18n.T("cannot verify the VM of the interrupted request", "не удалось установить ВМ прерванного запроса"), i18n.T("Check the VM in the project and repeat stack_destroy.", "Проверьте ВМ в проекте и повторите удаление стека."))
 					return stackAccessError(err, s.compactJob(ctx, job)), true
+				} else if st.AmbiguousOutcome {
+					st.UnknownOutcome = true
+					st.Detail = ambiguousStepDetail()
+					unresolved = append(unresolved, st.Key)
+					unresolvedAmbiguous[st.Key] = true
+				} else {
+					pending, pendingBlocked := s.pendingNetworkIntents(ctx, job, st)
+					if st.UnknownOutcome || res == networkStepUnresolved || pendingBlocked || len(pending) > 0 {
+						st.UnknownOutcome = true
+						if st.IntentID == "" && !pendingBlocked && len(pending) == 1 {
+							st.IntentID = pending[0].ID
+						}
+						unresolved = append(unresolved, st.Key)
+					}
 				}
 			}
 		}
@@ -2013,8 +2836,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// (status "deleting" with an operation): Postgres takes ~5 min, so the
 		// answer must not read as if it were gone already (release audit, L-37).
 		var deleted, deleting, failed []string
+		confirmedDeleted := map[string]string{}
 		var vmDeletionUnverified bool
-		del := func(label, tool string, dargs map[string]any) {
+		del := func(label, tool string, dargs map[string]any, ref string) {
 			dargs["confirmed"] = true
 			res, e := s.callTool(ctx, tool, dargs)
 			status, _ := res["status"].(string)
@@ -2044,16 +2868,23 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					return
 				}
 				deleted = append(deleted, label+" (already gone)")
+				confirmedDeleted[label] = ref
 			case "deleting":
 				deleting = append(deleting, label)
 			default:
 				deleted = append(deleted, label)
+				confirmedDeleted[label] = ref
 			}
 		}
 		for _, tool := range stackTeardown {
 			for _, st := range job.Steps {
 				ref := job.Outputs[st.Key]
 				if st.Tool != tool || ref == "" {
+					continue
+				}
+				if confirmedID := alreadyConfirmedDeleted[st.Key]; confirmedID != "" {
+					deleted = append(deleted, st.Key+" (already gone)")
+					confirmedDeleted[st.Key] = confirmedID
 					continue
 				}
 				c := decls[tool].Created
@@ -2075,28 +2906,54 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				if dt.parent != "" {
 					dargs[dt.parent] = st.Args[dt.parent]
 				}
-				del(st.Key, c.delete, dargs)
+				del(st.Key, c.delete, dargs, ref)
 			}
 		}
-		// A job with a failed deletion, or one the cloud is still deleting,
-		// still holds resources: "destroyed" would hide it from the duplicate
-		// warning of stack_plan and read as gone (axis 3 of CLAUDE.md §6, D96).
-		// Calling stack_destroy again retries; what is gone already counts as
-		// deleted.
+		for _, key := range unresolved {
+			if unresolvedAmbiguous[key] {
+				failed = append(failed, key+": "+i18n.T(
+					"multiple live resources with the same name were observed (ambiguous ownership); automatic DELETE is disabled — inspect the cloud and reconcile manually",
+					"обнаружено несколько действующих ресурсов с этим именем (неоднозначная принадлежность); автоматическое удаление отключено — проверьте облако и выполните сверку вручную"))
+				continue
+			}
+			failed = append(failed, key+": "+i18n.T(
+				"create outcome is still unknown (the resource may appear later or cannot be uniquely identified); check the cloud and repeat stack_destroy",
+				"исход создания всё ещё неизвестен (ресурс может появиться позднее или не определяется однозначно); проверьте облако и повторите stack_destroy"))
+		}
+		// A job with a failed deletion, unresolved unknown-outcome create, or
+		// one the cloud is still deleting, still holds or may hold resources:
+		// "destroyed" would hide it from the duplicate warning of stack_plan
+		// and read as gone (axis 3 of CLAUDE.md §6, D96). Calling stack_destroy
+		// again retries; what is gone already counts as deleted.
 		job.Status, job.Deleting = stack.TeardownStatus(deleting), deleting
 		if len(failed) > 0 {
 			job.Status = "destroy_failed"
 		}
 		if e := stackStorageError(job.Save(), s.projectBound); e != nil {
 			failed = append(failed, "persist job: "+e.Error())
+		} else {
+			for _, st := range job.Steps {
+				if ref := confirmedDeleted[st.Key]; ref != "" && networkCreate(st.Tool) {
+					if err := s.settleNetworkStepIntent(ctx, job, st, ref); err != nil {
+						warnIntentCloseFailure(st.Key, err)
+					}
+				}
+			}
 		}
 		out := map[string]any{"status": job.Status, "deleted": deleted, "failed": failed}
+		if len(unresolved) > 0 {
+			out["unresolved"] = unresolved
+		}
 		if len(deleting) > 0 {
 			out["deleting"] = deleting
 			out["note"] = i18n.T("Deletion accepted; the resources in 'deleting' are still being removed by the cloud (minutes; Postgres ~5 min). Check them with pg_list, k8s_list, lb_list and the like before reusing their names.",
 				"Удаление принято; ресурсы из deleting облако ещё удаляет (минуты; Postgres — около 5 мин). Прежде чем занимать их имена, проверьте их через evo pg list, evo k8s list, evo lb list и подобные.")
 			// The same call checks them again and finishes what waits for
 			// them — a VM's floating IP and record (D69).
+			stackDestroyNext(out, id)
+		} else if len(unresolved) > 0 {
+			out["note"] = i18n.T("Some steps have an unknown create outcome and were kept unresolved so billable resources that appear later can still be deleted. Check the cloud and repeat stack_destroy.",
+				"У части шагов исход создания остаётся неизвестным; они сохранены незавершёнными, чтобы при появлении платного ресурса его можно было удалить. Проверьте облако и повторите stack_destroy.")
 			stackDestroyNext(out, id)
 		}
 		if len(failed) > 0 {
@@ -2106,7 +2963,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			// was not found, else API_ERROR — the same code and exit code
 			// (spec.md REQ-8, TestParity_ErrorReasonEqualsTool).
 			out["reason"] = clierrors.CodeAPIError
-			if low := strings.ToLower(toJSON(out)); !vmDeletionUnverified && (strings.Contains(low, "not found") || strings.Contains(low, "не найден")) {
+			if low := strings.ToLower(toJSON(out)); !vmDeletionUnverified && len(unresolved) == 0 && (strings.Contains(low, "not found") || strings.Contains(low, "не найден")) {
 				out["reason"] = clierrors.CodeNotFound
 			}
 		}
@@ -2115,6 +2972,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 	// Its resources were deleted by an earlier stack_destroy and none
 	// was still being deleted: nothing to ask about (D26, G130-31; D41).
 	if job.Destroyed() {
+		if c := callerOf(ctx); c == nil || !c.DryRun {
+			s.settleDestroyedNetworkIntents(ctx, job)
+		}
 		return answered(alreadyDestroyed(id), false), nil
 	}
 	// Deletions the cloud was still finishing: the question again, so
@@ -2144,6 +3004,12 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		row := map[string]any{"step": st.Key, "status": st.Status}
 		if rid != "" {
 			row["id"] = rid
+		}
+		if st.UnknownOutcome {
+			row["unknown_outcome"] = true
+		}
+		if st.AmbiguousOutcome {
+			row["ambiguous_outcome"] = true
 		}
 		if f, ok := stepFinder(st); ok {
 			row["name"] = f.name

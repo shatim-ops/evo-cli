@@ -265,7 +265,7 @@ func pickK8sFlavor(flavors []mk8s.Flavor, want string, cpu, ram int) (mk8s.Flavo
 	}
 	if best == nil {
 		return mk8s.Flavor{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("no k8s flavor without a GPU with cpu>=%d ram>=%d", "нет конфигурации k8s без GPU с cpu>=%d ram>=%d", cpu, ram), hint)
+			i18n.T("no k8s flavor without a GPU matches the requested cpu and ram_gb", "нет конфигурации k8s без GPU для запрошенных cpu и ram_gb"), hint)
 	}
 	return *best, nil
 }
@@ -1297,18 +1297,32 @@ func nodePoolName(args map[string]any) string {
 	return firstNonEmptyStr(stringArg(args, "name"), "nodepool-1")
 }
 
+// checkK8sMasterCount is the shared validator for Kubernetes control-plane
+// master_count used by both k8s_plan/k8s_create and stack_plan.
+func checkK8sMasterCount(args map[string]any) error {
+	v, ok := args["master_count"]
+	if !ok || v == nil {
+		return nil
+	}
+	switch n := intArg(args, "master_count", 0); n {
+	case 1, 3, 5:
+		return nil
+	default:
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("master_count must be 1, 3 or 5", "master_count должен быть 1, 3 или 5"),
+			i18n.T("1 — a zonal control plane; 3 or 5 — a highly available one.", "1 — зональные мастер-узлы; 3 или 5 — отказоустойчивые."))
+	}
+}
+
 // k8sArgsError checks the arguments of k8s_plan and k8s_create that need
 // no API, before the confirmation gate. master_count=2 used to become 1
 // with only a warning (release audit, L-27).
 func k8sArgsError(args map[string]any) error {
-	if _, ok := args["master_count"]; ok {
-		switch n := intArg(args, "master_count", 0); n {
-		case 1, 3, 5:
-		default:
-			return clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("master_count must be 1, 3 or 5, got %v", "master_count должен быть 1, 3 или 5, передано %v", args["master_count"]),
-				i18n.T("1 — a zonal control plane; 3 or 5 — a highly available one.", "1 — зональные мастер-узлы; 3 или 5 — отказоустойчивые."))
-		}
+	if err := checkPositiveIntArgs(args, "cpu", "ram_gb"); err != nil {
+		return err
+	}
+	if err := checkK8sMasterCount(args); err != nil {
+		return err
 	}
 	// The name the cluster gets, by the rule of the mk8s specification
 	// (QA-15): the API refused it only after the plan.
