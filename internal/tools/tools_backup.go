@@ -432,6 +432,11 @@ func numberOf(v any) float64 {
 	return f
 }
 
+func backupSourceNotBoth() error {
+	return usageErr("pass vm_id or disk_id, not both: one backup is of one resource",
+		"передайте vm_id или disk_id, не оба: копия — одного ресурса")
+}
+
 // planBackupCreate plans the backup of a VM or a disk (wave В5, D106). Before
 // the question: the source is read (not there: NOT_FOUND), and a backup of
 // it with the same name is the answer of a repeat — already_exists with its
@@ -453,7 +458,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	// an empty id.
 	switch vm, disk := stringArg(args, "vm_id"), stringArg(args, "disk_id"); {
 	case vm != "" && disk != "":
-		return answered(usageT("pass vm_id or disk_id, not both: one backup is of one resource", "передайте vm_id или disk_id, не оба: копия — одного ресурса"), true), nil
+		return answered(errResult(backupSourceNotBoth()), true), nil
 	case vm == "" && disk == "":
 		return answered(usageT("vm_id or disk_id is required: the resource to back up", "нужен vm_id или disk_id: ресурс, копию которого сделать"), true), nil
 	}

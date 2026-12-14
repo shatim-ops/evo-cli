@@ -39,6 +39,8 @@ type declSnap struct {
 	Project        bool       `json:"project,omitempty"`
 	RequiredOneOf  [][]string `json:"required_one_of,omitempty"`
 	TrimSelectors  []string   `json:"trim_selectors,omitempty"`
+	ExclusiveArgs  [][]string `json:"exclusive_args,omitempty"`
+	ArgAliases     [][]string `json:"arg_aliases,omitempty"`
 	ExclusiveFlags []string   `json:"exclusive_flags,omitempty"`
 	AlwaysListed   string     `json:"always_listed,omitempty"`
 	Sensitive      bool       `json:"sensitive,omitempty"`
@@ -98,6 +100,8 @@ func declsSnapshot() map[string]declSnap {
 			Project:        tl.Decl.Project,
 			RequiredOneOf:  tl.Decl.RequiredOneOf,
 			TrimSelectors:  tl.Decl.TrimSelectors,
+			ExclusiveArgs:  tl.Decl.ExclusiveArgs,
+			ArgAliases:     tl.Decl.ArgAliases,
 			ExclusiveFlags: tl.Decl.ExclusiveFlags,
 			AlwaysListed:   tl.Decl.AlwaysListed,
 			Sensitive:      tl.Decl.Sensitive,

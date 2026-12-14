@@ -41,38 +41,7 @@ const (
 // surface, Tab, release plan 1.5).
 // Closes by 1.10: moved from 1.8 by the owner's decision of 13.11 (#1590,
 // question 19; release plan 1.9, «Просроченные убывающие списки»).
-var refUncompleted = map[string]struct{ why, item string }{
-	"ar_operation operation_id":                 {why: refReturned},
-	"cert_operation operation_id":               {why: refReturned},
-	"dns_operation operation_id":                {why: refReturned},
-	"k8s_nodepool_delete nodepool_id":           {why: refParent},
-	"k8s_nodepool_get nodepool_id":              {why: refParent},
-	"k8s_nodepool_scale nodepool_id":            {why: refParent},
-	"sg_rule_delete rule_id":                    {why: refParent},
-	"k8s_operation operation_id":                {why: refReturned},
-	"kafka_operation operation_id":              {why: refReturned},
-	"lb_operation operation_id":                 {why: refReturned},
-	"pg_operation operation_id":                 {why: refReturned},
-	"redis_operation operation_id":              {why: refReturned},
-	"vpc_operation operation_id":                {why: refReturned},
-	"stack_apply job_id":                        {why: refReturned},
-	"stack_destroy job_id":                      {why: refReturned},
-	"stack_status job_id":                       {why: refReturned},
-	"deploy_apply plan_id":                      {why: refReturned},
-	"deploy_plan base_plan_id":                  {why: refReturned},
-	"cert_private_key version_id":               {why: refParent},
-	"dns_record_delete record_id":               {why: refParent},
-	"dns_record_get record_id":                  {why: refParent},
-	"vpc_route_delete route_id":                 {why: refParent},
-	"s3_get key":                                {why: refParent},
-	"s3_put key":                                {why: refParent},
-	"s3_rm key":                                 {why: refParent},
-	"secret_create kms_key_id":                  {why: refNoList},
-	"backup_list resource_id":                   {why: refTwoKinds},
-	"vpc_route_create next_hop_interface_id":    {why: refNoList},
-	"vpc_route_create next_hop_magic_router_id": {why: refNoList},
-	"vpc_route_create next_hop_vip_id":          {why: refNoList},
-}
+var refUncompleted = map[string]struct{ why, item string }{}
 
 // Release plan 1.5, Tab in the whole CLI: an argument that references a
 // resource or an entry of a catalogue is completed (completionOf: valueRefs,
