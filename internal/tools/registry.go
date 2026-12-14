@@ -411,7 +411,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 	hardBudget := isDelete || decls[name].ReserveTarget != nil
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
-			if raw, ok := args["project_id"].(string); ok {
+			if raw, ok := args["project_id"].(string); ok && !r.argRefused(name, "project_id", raw) {
 				if id := projectscope.Canonical(raw); id != raw {
 					args["project_id"] = id
 				}

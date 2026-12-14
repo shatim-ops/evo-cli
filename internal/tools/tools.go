@@ -50,13 +50,13 @@ func (s *Registry) registerTools() {
 	s.tools = []Tool{
 		{
 			Name:        "deploy",
-			Description: "Deploy the local compose project to a VM evo-<project_name> (billed on creation) with a public floating IP. It uploads the compose files over SSH and runs them. Ports open from cidr in the zone's shared security group. Works in evo's directory (MCP: server's). Updates ask too (compose_changed).",
+			Description: "Deploy the local compose project to a VM evo-<project_name> (billed on creation) with a public floating IP. Uploads the compose files over SSH, runs them. Ports open from cidr in the zone's shared security group. Works in evo's directory (MCP: server's). Updates ask too (compose_changed).",
 			InputSchema: objSchema(map[string]any{
 				"compose_file": strProp("Default: docker-compose.yml."),
 				"flavor":       strProp("Default: auto."),
 				"region":       strProp("Zone UUID."),
-				"project_id":   uuidProp("Project."),
-				"image_id":     uuidProp("Image."),
+				"project_id":   uuidProp("Project UUID."),
+				"image_id":     uuidProp("Image UUID."),
 				"image":        strProp("Ubuntu or Debian (no Astra/Alt/RED OS)."),
 				"disk_size":    atLeast(0, intProp("Boot GB (default 10 or min_disk).")),
 				"force":        boolProp("Redeploy unchanged files."),
@@ -67,8 +67,8 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP. " +
-				"Returns ssh/access_file for the owner, state_dir (key, state).",
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public IP; " +
+				"ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
 				"flavor":     strProp("smallest lowcost, not free-tier"),
@@ -80,10 +80,10 @@ func (s *Registry) registerTools() {
 					"description": "Fields"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "Ports"},
-				"cidr":         cidrProp("0.0.0.0/0 (SG)"),
+				"cidr":         cidrProp("Default 0.0.0.0/0 (internet, SG)"),
 				"disk_size":    atLeast(0, intProp("GB")),
 				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("No public IP"),
+				"no_public_ip": boolProp("Private VM"),
 				"confirmed":    confirmedProp(),
 				"wait":         boolProp(waitDesc),
 				continuedVMArg: uuidProp(continuedVMDesc),
@@ -970,14 +970,14 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name:        "redis_create",
-			Description: "Create a Managed Redis cluster. Unique name, all hosts in the subnet's zone. MASTER_REPLICA: three billed hosts per shard. STANDALONE: one. paid_unpriced: billable, no estimate. Rates: " + engine.TariffURL(engine.ResourceRedis),
+			Description: "Create a Managed Redis cluster. Unique name; all hosts in subnet's zone. MASTER_REPLICA: three billed hosts per shard. STANDALONE: 1. paid_unpriced: billable, no estimate. Rates: " + engine.TariffURL(engine.ResourceRedis),
 			InputSchema: objSchema(map[string]any{
 				"name":             strProp("Cluster name."),
-				"version_id":       uuidProp("Default: latest."),
-				"specification_id": uuidProp("Spec UUID or cpu + ram."),
+				"version_id":       uuidProp("Version UUID. Default: latest."),
+				"specification_id": uuidProp("Spec UUID or cpu+ram."),
 				"cpu":              intProp("vCPU with ram."),
-				"ram":              intProp("RAM in GB."),
-				"storage_gb":       atLeast(1, intProp("Disk GB (default: spec min).")),
+				"ram":              intProp("RAM GB."),
+				"storage_gb":       atLeast(1, intProp("Disk GB (default spec min).")),
 				"shards":           intProp("Shards, 1-8 (default 1)."),
 				"replicas":         intProp("Per shard without master (default 2; 0 for STANDALONE; redis_get counts master)."),
 				"type":             enumProp("Default: MASTER_REPLICA.", "MASTER_REPLICA", "STANDALONE"),
@@ -1116,12 +1116,12 @@ func (s *Registry) registerTools() {
 			Description: "Create an L4 TCP load balancer in front of a target group, billable: it forwards TCP and terminates no TLS (HTTPS ends on the VM). A listener on port to target_port with a TCP health check. Zone: zone, else subnet_id's, else the target group's VMs', else the configured region; none is refused.",
 			InputSchema: objSchema(map[string]any{
 				"name":            strProp("Name."),
-				"target_group_id": uuidProp("Target group."),
+				"target_group_id": uuidProp("Target group UUID."),
 				"port":            inRange(1, 65535, intProp("Listener port.")),
 				"target_port":     inRange(1, 65535, intProp("Default: port.")),
 				"hc_port":         inRange(1, 65535, intProp("Health check (default: target_port).")),
 				"external":        boolPropTrue("Allocate a public IP (default true); false: internal only."),
-				"vpc_id":          uuidProp("VPC (default: target group's)."),
+				"vpc_id":          uuidProp("VPC UUID (default: target group's)."),
 				"zone":            strProp("Zone name or UUID."),
 				"subnet_id":       strProp("Subnet UUID or name (default: the zone's main subnet of the VPC)."),
 				"confirmed":       confirmedProp(),
