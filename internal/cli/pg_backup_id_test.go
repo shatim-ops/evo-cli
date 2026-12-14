@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -14,8 +15,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -368,18 +371,27 @@ func TestPgBackupIdentity_D6_D13_D14_D35(t *testing.T) {
 						defer i18n.SetLang(i18n.Lang())
 						i18n.SetLang(lang)
 
+						var mu sync.Mutex
 						posted := false
+						repeatActive := false
 						repeatStatus := 0
+						repeatBody := ""
 						w.rt.extra = func(r *http.Request) (*http.Response, error) {
 							if r.URL.Host == "postgresql.api.cloud.ru" && r.URL.Path == path {
+								mu.Lock()
 								if r.Method == http.MethodPost {
 									posted = true
+									mu.Unlock()
 									return httpFault(200, `{"id":`+strconv.Quote(op)+`,"resource_id":"`+backupUUID+`"}`)(r)
 								}
-								if repeatStatus != 0 {
-									return httpFault(repeatStatus, `{"message":"Not Found"}`)(r)
+								if repeatActive {
+									st, body := repeatStatus, repeatBody
+									mu.Unlock()
+									return httpFault(st, body)(r)
 								}
-								if posted {
+								isPosted := posted
+								mu.Unlock()
+								if isPosted {
 									return httpFault(sc.afterStatus, sc.afterBody)(r)
 								}
 								return httpFault(200, `{"backups":[]}`)(r)
@@ -499,57 +511,172 @@ func TestPgBackupIdentity_D6_D13_D14_D35(t *testing.T) {
 						}
 						assertNoLeak(t, "made receipt", string(receiptBytes))
 
-						// Simulate restart and repeat with collection returning HTTP 404
-						// for both confirmed=false and confirmed=true (CLI JSON and MCP).
+						// Simulate restart and repeat across collection failures
+						// (empty list, HTTP 404, 403, 500) for both confirmed=false and confirmed=true (CLI JSON and MCP).
 						if !strings.HasPrefix(mode, "human") {
-							repeatStatus = http.StatusNotFound
-							for _, confirmed := range []bool{false, true} {
-								var repFields map[string]any
-								var repRaw string
-								if mode == "mcp" {
-									fresh := newROServers(t)
-									repArgs := map[string]any{"cluster_id": parityVM, "name": "nightly", "confirmed": confirmed}
-									repAns, _ := fresh.stdio(t, fresh.plain, "tools/call", map[string]any{
-										"name":      "pg_backup_create",
-										"arguments": repArgs,
-									})
-									if repAns.isErr {
-										t.Fatalf("MCP restart repeat confirmed=%v failed: %s", confirmed, repAns.text)
+							restartCases := []struct {
+								name   string
+								status int
+								body   string
+							}{
+								{name: "empty_list", status: http.StatusOK, body: `{"backups":[]}`},
+								{name: "http_404", status: http.StatusNotFound, body: `{"message":"Not Found"}`},
+								{name: "http_403", status: http.StatusForbidden, body: `{"message":"Forbidden"}`},
+								{name: "http_500", status: http.StatusInternalServerError, body: `{"message":"Internal Server Error"}`},
+							}
+							for _, rc := range restartCases {
+								mu.Lock()
+								repeatActive = true
+								repeatStatus = rc.status
+								repeatBody = rc.body
+								mu.Unlock()
+								for _, confirmed := range []bool{false, true} {
+									var repFields map[string]any
+									var repRaw string
+									if mode == "mcp" {
+										fresh := newROServers(t)
+										repArgs := map[string]any{"cluster_id": parityVM, "name": "nightly", "confirmed": confirmed}
+										repAns, _ := fresh.stdio(t, fresh.plain, "tools/call", map[string]any{
+											"name":      "pg_backup_create",
+											"arguments": repArgs,
+										})
+										if repAns.isErr {
+											t.Fatalf("MCP restart repeat %s confirmed=%v failed: %s", rc.name, confirmed, repAns.text)
+										}
+										repRaw = repAns.text
+										repFields = parseObject(repAns.text)
+									} else {
+										repArgs := []string{"pg", "backup-create", parityVM, "nightly", "--json"}
+										if confirmed {
+											repArgs = append(repArgs, "--yes")
+										}
+										repCode, repStdout, repStderr := runCLI(t, "", repArgs...)
+										if repCode != 0 {
+											t.Fatalf("CLI restart repeat %s confirmed=%v exit %d: %s%s", rc.name, confirmed, repCode, repStdout, repStderr)
+										}
+										assertNoLeak(t, mode+" repeat "+rc.name+" stderr", repStderr)
+										repRaw = repStdout
+										repFields = parseObject(repStdout)
 									}
-									repRaw = repAns.text
-									repFields = parseObject(repAns.text)
-								} else {
-									repArgs := []string{"pg", "backup-create", parityVM, "nightly", "--json"}
-									if confirmed {
-										repArgs = append(repArgs, "--yes")
+									assertNoLeak(t, mode+" repeat "+rc.name, repRaw)
+									if repFields["status"] != "waiting" || repFields["next_tool"] != "pg_backups" {
+										t.Fatalf("restart repeat %s confirmed=%v unexpected answer: %v", rc.name, confirmed, repFields)
 									}
-									repCode, repStdout, repStderr := runCLI(t, "", repArgs...)
-									if repCode != 0 {
-										t.Fatalf("CLI restart repeat confirmed=%v exit %d: %s%s", confirmed, repCode, repStdout, repStderr)
+									repNext, _ := repFields["next_args"].(map[string]any)
+									if repNext["cluster_id"] != parityVM {
+										t.Fatalf("restart repeat %s next_args=%v", rc.name, repNext)
 									}
-									assertNoLeak(t, mode+" repeat stderr", repStderr)
-									repRaw = repStdout
-									repFields = parseObject(repStdout)
-								}
-								assertNoLeak(t, mode+" repeat", repRaw)
-								if repFields["status"] != "waiting" || repFields["next_tool"] != "pg_backups" {
-									t.Fatalf("restart repeat confirmed=%v unexpected answer: %v", confirmed, repFields)
-								}
-								repNext, _ := repFields["next_args"].(map[string]any)
-								if repNext["cluster_id"] != parityVM {
-									t.Fatalf("restart repeat next_args=%v", repNext)
-								}
-								if _, hasConfirmed := repNext["confirmed"]; hasConfirmed {
-									t.Fatalf("restart repeat next_args carried confirmed: %v", repFields)
-								}
-								repeatOf, _ := repFields["repeat_of"].(map[string]any)
-								if repeatOf["id"] != backupUUID || repeatOf["operation_id"] != nil {
-									t.Fatalf("restart repeat repeat_of=%v", repeatOf)
-								}
-								if writes := w.rt.takeWrites(); len(writes) != 0 {
-									t.Fatalf("restart repeat confirmed=%v sent unexpected write: %v", confirmed, writes)
+									if _, hasConfirmed := repNext["confirmed"]; hasConfirmed {
+										t.Fatalf("restart repeat %s next_args carried confirmed: %v", rc.name, repFields)
+									}
+									if err := tools.CheckArgs(pgBackupsTool, maps.Clone(repNext)); err != nil {
+										t.Fatalf("restart repeat %s CheckArgs(pg_backups, %v) failed: %v", rc.name, repNext, err)
+									}
+									repeatOf, _ := repFields["repeat_of"].(map[string]any)
+									if repeatOf["id"] != backupUUID || repeatOf["operation_id"] != nil {
+										t.Fatalf("restart repeat %s repeat_of=%v", rc.name, repeatOf)
+									}
+									if writes := w.rt.takeWrites(); len(writes) != 0 {
+										t.Fatalf("restart repeat %s confirmed=%v sent unexpected write: %v", rc.name, confirmed, writes)
+									}
+									gotReceipts, gErr := filepath.Glob(filepath.Join(tools.MadeDir(w.dir), "*.json"))
+									if gErr != nil || len(gotReceipts) != 1 || gotReceipts[0] != receipts[0] {
+										t.Fatalf("restart repeat %s confirmed=%v changed receipt set: %v (%v)", rc.name, confirmed, gotReceipts, gErr)
+									}
+									gotBytes, rErr := os.ReadFile(gotReceipts[0])
+									if rErr != nil || !bytes.Equal(gotBytes, receiptBytes) {
+										t.Fatalf("restart repeat %s confirmed=%v mutated made receipt", rc.name, confirmed)
+									}
 								}
 							}
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("empty_operation_id_with_valid_resource_uuid_keeps_api_error", func(t *testing.T) {
+		const backupUUID = "33333333-3333-4333-8333-333333333333"
+		opCases := []struct {
+			name string
+			opID string
+		}{
+			{name: "empty", opID: ""},
+			{name: "whitespace", opID: " \t\n "},
+		}
+		for _, oc := range opCases {
+			t.Run(oc.name, func(t *testing.T) {
+				for _, mode := range modes {
+					t.Run(mode, func(t *testing.T) {
+						w := withParityWorld(t)
+						t.Setenv("EVO_NO_UPDATE_CHECK", "1")
+						t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+						t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
+						lang := i18n.EN
+						if strings.HasSuffix(mode, "ru") {
+							lang = i18n.RU
+						}
+						t.Setenv("EVO_LANG", lang)
+						defer i18n.SetLang(i18n.Lang())
+						i18n.SetLang(lang)
+
+						w.rt.extra = func(r *http.Request) (*http.Response, error) {
+							if r.URL.Host == "postgresql.api.cloud.ru" && r.URL.Path == path {
+								if r.Method == http.MethodPost {
+									return httpFault(200, `{"id":`+strconv.Quote(oc.opID)+`,"resource_id":"`+backupUUID+`"}`)(r)
+								}
+								return httpFault(200, `{"backups":[]}`)(r)
+							}
+							return nil, nil
+						}
+
+						wantErr := "the API answered no operation id"
+						if lang == i18n.RU {
+							wantErr = "в ответе API нет идентификатора (тип «operation»)"
+						}
+
+						if mode == "mcp" {
+							s := newROServers(t)
+							ans, _ := s.stdio(t, s.plain, "tools/call", map[string]any{
+								"name":      "pg_backup_create",
+								"arguments": map[string]any{"cluster_id": parityVM, "name": "nightly", "confirmed": true},
+							})
+							fields := parseObject(ans.text)
+							if !ans.isErr || fields["reason"] != clierrors.CodeAPIError || fields["status"] == "backing_up" {
+								t.Fatalf("MCP expected API_ERROR, got isErr=%v text=%s", ans.isErr, ans.text)
+							}
+							if errStr, _ := fields["error"].(string); !strings.Contains(errStr, "the API answered no operation id") {
+								t.Fatalf("MCP error=%q, want substring %q", errStr, "the API answered no operation id")
+							}
+						} else {
+							args := []string{"pg", "backup-create", parityVM, "nightly", "--yes"}
+							if strings.HasPrefix(mode, "json") {
+								args = append(args, "--json")
+							}
+							code, stdout, stderr := runCLI(t, "", args...)
+							if code != clierrors.ExitAPI {
+								t.Fatalf("CLI %s expected exit %d, got %d: stdout=%q stderr=%q", mode, clierrors.ExitAPI, code, stdout, stderr)
+							}
+							if strings.HasPrefix(mode, "json") {
+								c, reason, msg := cliJSONError(t, stderr)
+								if c != clierrors.ExitAPI || reason != clierrors.CodeAPIError || strings.TrimSpace(stdout) != "" {
+									t.Fatalf("CLI %s expected API_ERROR json error, got code=%d reason=%q msg=%q stdout=%q", mode, c, reason, msg, stdout)
+								}
+								if !strings.Contains(msg, "the API answered no operation id") {
+									t.Fatalf("CLI %s json error=%q, want substring %q", mode, msg, "the API answered no operation id")
+								}
+							} else if !strings.Contains(stderr, wantErr) {
+								t.Fatalf("CLI %s stderr=%q, want substring %q", mode, stderr, wantErr)
+							}
+						}
+
+						if writes := w.rt.takeWrites(); !slices.Equal(writes, []string{"POST postgresql.api.cloud.ru" + path}) {
+							t.Fatalf("expected 1 POST write, got %v", writes)
+						}
+						receipts, globErr := filepath.Glob(filepath.Join(tools.MadeDir(w.dir), "*.json"))
+						if globErr != nil || len(receipts) != 0 {
+							t.Fatalf("expected 0 made receipts on empty operation_id, got %v (%v)", receipts, globErr)
 						}
 					})
 				}

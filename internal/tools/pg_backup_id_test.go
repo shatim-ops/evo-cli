@@ -1370,39 +1370,109 @@ func TestPgBackupCreateControlCharOpWithValidResourceUUID(t *testing.T) {
 
 					receiptPath, receiptData := readReceipt(t, r)
 
-					// Restarted registry with HTTP 404 on collection read must return
-					// waiting for both confirmed=false and confirmed=true with 1 POST total.
+					// Restarted registry across collection failures (empty list, HTTP 404, 403, 500)
+					// must return waiting for both confirmed=false and confirmed=true with 1 POST total.
+					restartCases := []struct {
+						name       string
+						listStatus int
+					}{
+						{name: "empty_list", listStatus: 0},
+						{name: "http_404", listStatus: http.StatusNotFound},
+						{name: "http_403", listStatus: http.StatusForbidden},
+						{name: "http_500", listStatus: http.StatusInternalServerError},
+					}
 					root, _ := r.stateDir()
-					fresh := newReg(root)
-					w.mu.Lock()
-					w.after = nil
-					w.afterSeq = nil
-					w.afterStatusSeq = nil
-					w.listStatus = http.StatusNotFound
-					w.mu.Unlock()
+					for _, rc := range restartCases {
+						fresh := newReg(root)
+						w.mu.Lock()
+						w.after = nil
+						w.afterSeq = nil
+						w.afterStatusSeq = nil
+						w.listStatus = rc.listStatus
+						w.mu.Unlock()
 
-					for _, confirmed := range []bool{false, true} {
-						repArgs := maps.Clone(args)
-						repArgs["confirmed"] = confirmed
-						rm, repText, repErr := callNamed(t, fresh, "pg_backup_create", repArgs)
-						if repErr || w.posts != 1 || w.operationReads != 0 {
-							t.Fatalf("repeat confirmed=%v: err=%v posts=%d opReads=%d text=%s",
-								confirmed, repErr, w.posts, w.operationReads, repText)
+						for _, confirmed := range []bool{false, true} {
+							repArgs := maps.Clone(args)
+							repArgs["confirmed"] = confirmed
+							rm, repText, repErr := callNamed(t, fresh, "pg_backup_create", repArgs)
+							if repErr || w.posts != 1 || w.operationReads != 0 {
+								t.Fatalf("repeat %s confirmed=%v: err=%v posts=%d opReads=%d text=%s",
+									rc.name, confirmed, repErr, w.posts, w.operationReads, repText)
+							}
+							assertNoRawOpLeak(t, "repeat "+rc.name, repText)
+							if rm["status"] != "waiting" || rm["reason"] != nil {
+								t.Fatalf("repeat %s confirmed=%v: status=%v reason=%v text=%s",
+									rc.name, confirmed, rm["status"], rm["reason"], repText)
+							}
+							repeatOf, _ := rm["repeat_of"].(map[string]any)
+							if repeatOf["id"] != backupUUID || repeatOf["operation_id"] != nil {
+								t.Fatalf("repeat %s confirmed=%v repeat_of=%v: %s", rc.name, confirmed, repeatOf, repText)
+							}
+							verifyNextStep(t, fresh, rm, repText)
+							gotPath, gotData := readReceipt(t, fresh)
+							if gotPath != receiptPath || !bytes.Equal(gotData, receiptData) {
+								t.Fatalf("repeat %s confirmed=%v mutated made receipt", rc.name, confirmed)
+							}
 						}
-						assertNoRawOpLeak(t, "repeat", repText)
-						if rm["status"] != "waiting" || rm["reason"] != nil {
-							t.Fatalf("repeat confirmed=%v: status=%v reason=%v text=%s",
-								confirmed, rm["status"], rm["reason"], repText)
-						}
-						repeatOf, _ := rm["repeat_of"].(map[string]any)
-						if repeatOf["id"] != backupUUID || repeatOf["operation_id"] != nil {
-							t.Fatalf("repeat confirmed=%v repeat_of=%v: %s", confirmed, repeatOf, repText)
-						}
-						verifyNextStep(t, fresh, rm, repText)
-						gotPath, gotData := readReceipt(t, fresh)
-						if gotPath != receiptPath || !bytes.Equal(gotData, receiptData) {
-							t.Fatalf("repeat confirmed=%v mutated made receipt", confirmed)
-						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPgBackupCreateEmptyOpIDWithValidResourceUUID(t *testing.T) {
+	const backupUUID = "33333333-3333-4333-8333-333333333333"
+	opCases := []struct {
+		name string
+		opID string
+	}{
+		{name: "empty", opID: ""},
+		{name: "whitespace", opID: " \t\n "},
+	}
+
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	for _, oc := range opCases {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			for _, bound := range []bool{false, true} {
+				mode := "unrestricted"
+				if bound {
+					mode = "project_bound"
+				}
+				t.Run(oc.name+"_"+lang+"_"+mode, func(t *testing.T) {
+					faultToolsIsolate(t)
+					i18n.SetLang(lang)
+					w := &pgBackupWorld{
+						cluster:   faultPGCluster,
+						operation: oc.opID,
+						resource:  backupUUID,
+					}
+					r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
+					if bound {
+						r.SetProjectPolicy(projectscope.New([]string{raProject}))
+					}
+					args := map[string]any{"name": "nightly", "cluster_id": w.cluster, "confirmed": true}
+					m, text, failed := callNamed(t, r, "pg_backup_create", args)
+					if !failed || w.posts != 1 || w.operationReads != 0 || w.listReadsAfterPost != 1 {
+						t.Fatalf("expected API_ERROR failure: failed=%v posts=%d opReads=%d listReads=%d text=%s",
+							failed, w.posts, w.operationReads, w.listReadsAfterPost, text)
+					}
+					if m["reason"] != clierrors.CodeAPIError || m["status"] == "backing_up" {
+						t.Fatalf("unexpected result for empty operation_id: %s", text)
+					}
+					wantErr := "the API answered no operation id"
+					if lang == i18n.RU {
+						wantErr = "в ответе API нет идентификатора (тип «operation»)"
+					}
+					if errStr, _ := m["error"].(string); !strings.Contains(errStr, wantErr) {
+						t.Fatalf("lang=%s error=%q, want substring %q: %s", lang, errStr, wantErr, text)
+					}
+					root, _ := r.stateDir()
+					files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+					if err != nil || len(files) != 0 {
+						t.Fatalf("expected 0 made receipts on empty operation_id, got %v (%v)", files, err)
 					}
 				})
 			}

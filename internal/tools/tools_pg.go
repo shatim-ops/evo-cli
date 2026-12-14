@@ -1050,7 +1050,7 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 		validOpID, hasOpID := validCloudID(rawOpID)
 		resID, _ := validCloudID(rawResID)
 		resUUID, hasResUUID := validCloudUUID(rawResID)
-		hasAcceptedBackupID := hasResUUID && pgBackupID(resUUID, cid, validOpID) && !previous[strings.ToLower(resUUID)]
+		hasAcceptedBackupID := strings.TrimSpace(rawOpID) != "" && hasResUUID && pgBackupID(resUUID, cid, validOpID) && !previous[strings.ToLower(resUUID)]
 		readBackup := func(ctx context.Context) ([]map[string]any, error) {
 			items, err := list(ctx)
 			if err != nil {
