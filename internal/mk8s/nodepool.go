@@ -73,7 +73,7 @@ func (c *Client) CreateNodePool(ctx context.Context, req CreateNodePoolReq) (*Op
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -120,7 +120,7 @@ func (c *Client) GetNodePool(ctx context.Context, id string) (map[string]any, er
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -148,7 +148,7 @@ func (c *Client) ScaleNodePool(ctx context.Context, id string, count int) (*Oper
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -165,7 +165,7 @@ func (c *Client) DeleteNodePool(ctx context.Context, id string) (*Operation, err
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -190,7 +190,7 @@ func (c *Client) UpgradeNodePool(ctx context.Context, id, version string) (*Oper
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {

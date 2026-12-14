@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -168,7 +169,7 @@ func priceError(ctx context.Context, err error) error {
 	}
 	var se *provision.StatusError
 	if errors.As(err, &se) {
-		return fmt.Errorf("HTTP %d: %s", se.Status, apiMessage(se.Body))
+		return fmt.Errorf("HTTP %d: %s", se.Status, apiMessage(clierrors.SanitizeCloudBody(se.Body)))
 	}
 	return errors.New(clip(err.Error()))
 }

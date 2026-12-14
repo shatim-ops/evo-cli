@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -476,8 +477,23 @@ func safeUnknownCreateError(err error, secret bool) error {
 	if errors.Is(err, context.Canceled) {
 		code = clierrors.ReasonInterrupted
 	}
+	st := provision.HTTPStatus(err)
+	if st == http.StatusRequestTimeout {
+		return clierrors.Wrap(
+			code,
+			i18n.T(
+				"request timed out (HTTP 408): the VM creation outcome is unknown",
+				"истёк таймаут запроса (HTTP 408): результат создания ВМ неизвестен",
+			),
+			i18n.T(
+				"Request timed out (HTTP 408); the outcome is unknown. Check the VM list in Cloud.ru before retrying.",
+				"Истёк таймаут запроса (HTTP 408); исход операции неизвестен. Проверьте список ВМ в Cloud.ru перед повторным вызовом.",
+			),
+			&provision.StatusError{Status: st},
+		)
+	}
 	hint := i18n.T("Check the VM list before retrying.", "Проверьте список ВМ перед повторным вызовом.")
-	if st := provision.HTTPStatus(err); st != 0 {
+	if st != 0 {
 		hint += fmt.Sprintf(" (HTTP %d)", st)
 	}
 	return clierrors.New(code, i18n.T("the VM creation outcome is unknown", "результат создания ВМ неизвестен"), hint)

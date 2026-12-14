@@ -75,7 +75,7 @@ func (c *Client) do(ctx context.Context, path string, q url.Values) ([]byte, int
 // MaxPageSize is the largest limit the API takes.
 const MaxPageSize = 500
 
-func apiError(status int, body []byte) error {
+func (c *Client) apiError(status int, body []byte) error {
 	// Access to audit logs is opened by Cloud.ru support («Доступ к
 	// функциональности ограничен. Чтобы получать аудит-логи, обратитесь в
 	// техническую поддержку» — docs, «Получить аудит-логи»). The API then
@@ -99,22 +99,29 @@ func apiError(status int, body []byte) error {
 			i18n.T("Access to audit logs is enabled by Cloud.ru support: contact it (the key itself is valid if other commands work).",
 				"Доступ к аудит-логам включает поддержка Cloud.ru — обратитесь в неё (сам ключ в порядке, если другие команды работают)."))
 	}
-	var e struct {
-		Message string `json:"message"`
-		Error   string `json:"error"`
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil {
+			msg = e.Message
+			if msg == "" {
+				msg = e.Error
+			}
+		} else {
+			msg = ""
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(clean)
+		}
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = e.Error
-	}
-	if msg == "" {
-		msg = strings.TrimSpace(string(body))
-	}
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	return clierrors.Cloud("audit", status, msg)
+	return clierrors.CloudWithExtra("audit", status, msg, c.token)
 }
 
 // EventPage is one page of audit events plus the continuation token.
@@ -157,7 +164,7 @@ func (c *Client) List(ctx context.Context, opts ListOptions) (*EventPage, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, opts.PageToken != "", apiError); err != nil {
+	if err := pager.PageStatus(status, data, opts.PageToken != "", c.apiError); err != nil {
 		return nil, err
 	}
 	page := &EventPage{}

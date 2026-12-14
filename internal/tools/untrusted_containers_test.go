@@ -123,7 +123,7 @@ func TestUntrustedContainers_MarkedInEveryAnswer(t *testing.T) {
 	seen := map[string]int{}
 	for _, w := range worlds {
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w.api}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		cloud.Backoff = 1
 		r := raRegistry(t, w.api, cloud, nil)
 		r.SetCallBudget(containerBudget)

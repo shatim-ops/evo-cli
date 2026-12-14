@@ -15,13 +15,19 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+const (
+	testOIDCKey    = "mk8s-oidc-test-key"
+	testOIDCSecret = "mk8s-oidc-test-secret"
+	testOIDCToken  = "mk8s-oidc-test-token"
+)
+
 type recordTransport struct{ hosts []string }
 
 func (r *recordTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r.hosts = append(r.hosts, req.URL.Scheme+"://"+req.URL.Host)
 	return &http.Response{
 		StatusCode: 200,
-		Body:       io.NopCloser(strings.NewReader(`{"id_token":"t"}`)),
+		Body:       io.NopCloser(strings.NewReader(`{"id_token":"` + testOIDCToken + `"}`)),
 		Header:     http.Header{},
 		Request:    req,
 	}, nil
@@ -47,7 +53,7 @@ func TestFetchOIDCToken_OnlyTrustedIAMHosts(t *testing.T) {
 		"http://169.254.169.254/latest",
 	} {
 		rt.hosts = nil
-		if _, err := FetchOIDCToken(context.Background(), u, "k", "s"); err != nil {
+		if _, err := FetchOIDCToken(context.Background(), u, testOIDCKey, testOIDCSecret); err != nil {
 			t.Fatalf("%q: %v", u, err)
 		}
 		got := rt.hosts[0]
@@ -76,7 +82,7 @@ func TestFetchOIDCToken_RedirectDoesNotResendSecret(t *testing.T) {
 	oidcClient = &http.Client{Transport: rt, CheckRedirect: orig.CheckRedirect}
 	t.Cleanup(func() { oidcClient = orig })
 
-	_, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, "k", "s")
+	_, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, testOIDCKey, testOIDCSecret)
 	if len(rt.hosts) != 1 {
 		t.Fatalf("the request followed the redirect: %v", rt.hosts)
 	}
@@ -93,7 +99,7 @@ type statusTransport struct {
 
 func (s *statusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	s.calls++
-	code, body := 200, `{"id_token":"t"}`
+	code, body := 200, `{"id_token":"`+testOIDCToken+`"}`
 	if s.calls <= len(s.codes) {
 		code, body = s.codes[s.calls-1], "<html>Bad Gateway</html>"
 	}
@@ -122,8 +128,8 @@ func TestFetchOIDCToken_Retries5xx(t *testing.T) {
 	} {
 		rt := &statusTransport{codes: tc.codes}
 		oidcClient = &http.Client{Transport: rt, CheckRedirect: orig.CheckRedirect}
-		tok, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, "k", "s")
-		if rt.calls != tc.calls || (err == nil) != tc.ok || (tc.ok && tok != "t") {
+		tok, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, testOIDCKey, testOIDCSecret)
+		if rt.calls != tc.calls || (err == nil) != tc.ok || (tc.ok && tok != testOIDCToken) {
 			t.Errorf("%v: %d requests, token %q, err %v; want %d requests, ok=%v", tc.codes, rt.calls, tok, err, tc.calls, tc.ok)
 		}
 	}
@@ -164,7 +170,7 @@ func TestFetchOIDCToken_ErrorBodyNotLeaked(t *testing.T) {
 					Transport:     canaryBodyTransport{status: status, body: `{"error":"invalid_client","echo":"` + canary + `"}`},
 					CheckRedirect: orig.CheckRedirect,
 				}
-				_, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, "k", "s")
+				_, err := FetchOIDCToken(context.Background(), DefaultOIDCTokenURL, testOIDCKey, testOIDCSecret)
 				if err == nil {
 					t.Fatalf("HTTP %d: expected error, got nil", status)
 				}

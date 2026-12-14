@@ -139,7 +139,7 @@ func createRegistry(t *testing.T, w *createWorld) *Registry {
 func createRegistryIn(t *testing.T, w *createWorld, dir string) *Registry {
 	t.Helper()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	old := httpretry.DefaultBase
 	httpretry.DefaultBase = w
 	t.Cleanup(func() { httpretry.DefaultBase = old })
