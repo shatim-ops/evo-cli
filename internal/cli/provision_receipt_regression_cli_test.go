@@ -319,7 +319,7 @@ func TestPrivateVMDelete_ReleaseIPFalseSettlesOwnReceiptOnly_CLIAndMCP(t *testin
 					case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
-						_, _ = io.WriteString(rec, `{"items":[]}`)
+						_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 						return rec.Result(), nil
 					}
 				}
@@ -476,7 +476,7 @@ func TestProvisionPollGETDropTimeout_KeepsAcceptedIDReceipt_CLI(t *testing.T) {
 			case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
 				rec := httptest.NewRecorder()
 				rec.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(rec, `{"items":[]}`)
+				_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 				return rec.Result(), nil
 			}
 		}
@@ -730,27 +730,30 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 		publicVM           bool
 		fipOnlyOnInterface bool
 		releaseIP          bool
+		omitFIPTotal       bool
 		surface            surfaceMode
 		wantClosed         bool
 	}{
-		{"public provision accepted_id release_ip=false CLI JSON", "provision", true, true, false, false, surfCLIJSON, false},
-		{"public provision accepted_id release_ip=false CLI RU", "provision", true, true, false, false, surfCLIRU, false},
-		{"public provision accepted_id release_ip=false CLI EN", "provision", true, true, false, false, surfCLIEN, false},
-		{"public provision accepted_id release_ip=false MCP stdio", "provision", true, true, false, false, surfMCP, false},
-		{"public provision ID-less release_ip=false CLI JSON", "provision", false, true, false, false, surfCLIJSON, false},
-		{"public provision ID-less release_ip=false MCP stdio", "provision", false, true, false, false, surfMCP, false},
-		{"public provision interface-only FIP release_ip=false CLI JSON", "provision", true, true, true, false, surfCLIJSON, false},
-		{"public provision interface-only FIP release_ip=false MCP stdio", "provision", true, true, true, false, surfMCP, false},
-		{"public deploy release_ip=false CLI JSON", "deploy", true, true, false, false, surfCLIJSON, false},
-		{"public deploy release_ip=false MCP stdio", "deploy", true, true, false, false, surfMCP, false},
-		{"public deploy interface-only FIP release_ip=false CLI JSON", "deploy", true, true, true, false, surfCLIJSON, false},
-		{"public deploy interface-only FIP release_ip=false MCP stdio", "deploy", true, true, true, false, surfMCP, false},
-		{"private provision release_ip=false CLI JSON", "provision", true, false, false, false, surfCLIJSON, true},
-		{"private provision release_ip=false MCP stdio", "provision", true, false, false, false, surfMCP, true},
-		{"public provision release_ip=true CLI JSON", "provision", true, true, false, true, surfCLIJSON, true},
-		{"public provision release_ip=true MCP stdio", "provision", true, true, false, true, surfMCP, true},
-		{"public deploy release_ip=true CLI JSON", "deploy", true, true, false, true, surfCLIJSON, true},
-		{"public deploy release_ip=true MCP stdio", "deploy", true, true, false, true, surfMCP, true},
+		{"public provision accepted_id release_ip=false CLI JSON", "provision", true, true, false, false, false, surfCLIJSON, false},
+		{"public provision accepted_id release_ip=false CLI RU", "provision", true, true, false, false, false, surfCLIRU, false},
+		{"public provision accepted_id release_ip=false CLI EN", "provision", true, true, false, false, false, surfCLIEN, false},
+		{"public provision accepted_id release_ip=false MCP stdio", "provision", true, true, false, false, false, surfMCP, false},
+		{"public provision ID-less release_ip=false CLI JSON", "provision", false, true, false, false, false, surfCLIJSON, false},
+		{"public provision ID-less release_ip=false MCP stdio", "provision", false, true, false, false, false, surfMCP, false},
+		{"public provision interface-only FIP release_ip=false CLI JSON", "provision", true, true, true, false, false, surfCLIJSON, false},
+		{"public provision interface-only FIP release_ip=false MCP stdio", "provision", true, true, true, false, false, surfMCP, false},
+		{"public deploy release_ip=false CLI JSON", "deploy", true, true, false, false, false, surfCLIJSON, false},
+		{"public deploy release_ip=false MCP stdio", "deploy", true, true, false, false, false, surfMCP, false},
+		{"public deploy interface-only FIP release_ip=false CLI JSON", "deploy", true, true, true, false, false, surfCLIJSON, false},
+		{"public deploy interface-only FIP release_ip=false MCP stdio", "deploy", true, true, true, false, false, surfMCP, false},
+		{"private provision release_ip=false CLI JSON", "provision", true, false, false, false, false, surfCLIJSON, true},
+		{"private provision release_ip=false MCP stdio", "provision", true, false, false, false, false, surfMCP, true},
+		{"private provision missing FIP total CLI JSON", "provision", true, false, false, false, true, surfCLIJSON, false},
+		{"public provision release_ip=true CLI JSON", "provision", true, true, false, true, false, surfCLIJSON, true},
+		{"public provision release_ip=true MCP stdio", "provision", true, true, false, true, false, surfMCP, true},
+		{"public provision release_ip=true missing FIP total MCP stdio", "provision", true, true, false, true, true, surfMCP, false},
+		{"public deploy release_ip=true CLI JSON", "deploy", true, true, false, true, false, surfCLIJSON, true},
+		{"public deploy release_ip=true MCP stdio", "deploy", true, true, false, true, false, surfMCP, true},
 	}
 
 	for _, tc := range cases {
@@ -860,7 +863,11 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 						}
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
-						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+						payload := map[string]any{"items": items}
+						if !tc.omitFIPTotal {
+							payload["total"] = len(items)
+						}
+						_ = json.NewEncoder(rec).Encode(payload)
 						return rec.Result(), nil
 					case r.Method == http.MethodGet && p == "/api/v1/floating-ips/"+fipID:
 						mu.Lock()
@@ -976,7 +983,11 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 				}
 			}
 			if tc.publicVM && tc.releaseIP {
-				if gotFIPDeletes != 1 || gotFIPAlive {
+				if tc.omitFIPTotal {
+					if gotFIPDeletes != 0 || !gotFIPAlive {
+						t.Fatalf("incomplete floating-ips list must not delete floating IP: deletes=%d alive=%t", gotFIPDeletes, gotFIPAlive)
+					}
+				} else if gotFIPDeletes != 1 || gotFIPAlive {
 					t.Fatalf("release_ip=true must delete floating IP: deletes=%d alive=%t", gotFIPDeletes, gotFIPAlive)
 				}
 			}
@@ -988,7 +999,22 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 				}
 			} else {
 				assertReceiptPresent(t, dir, opened.ID)
-				if left := intent.Pending(dir); len(left) != 1 || left[0].ID != opened.ID {
+				left := intent.Pending(dir)
+				if tc.omitFIPTotal {
+					hasOpened := false
+					hasUnknownDestroy := false
+					for _, rec := range left {
+						if rec.ID == opened.ID {
+							hasOpened = true
+						}
+						if rec.Tool == "destroy" && rec.FloatingIPRetained && rec.RetainedFloatingIPUnknown {
+							hasUnknownDestroy = true
+						}
+					}
+					if len(left) != 2 || !hasOpened || !hasUnknownDestroy {
+						t.Fatalf("incomplete floating-ips list must keep both create receipt %s and unknown-retained destroy receipt, got %+v", opened.ID, left)
+					}
+				} else if len(left) != 1 || left[0].ID != opened.ID {
 					t.Fatalf("expected receipt %s to remain open, got %+v", opened.ID, left)
 				}
 			}

@@ -666,32 +666,65 @@ func ruleGroupMissingReply(resp *http.Response) bool {
 	return false
 }
 
-// A gateway field or repeated key makes the source or meaning of the
-// error ambiguous. Unmarshal alone would accept the last value.
-func computeRefusal(body []byte) (code json.RawMessage, message string, ok bool) {
+// parseRefusalFields decodes a single JSON error object once, rejecting
+// duplicate keys (including case-conflicting standard error keys) and
+// gateway error_msg fields.
+func parseRefusalFields(body []byte) (map[string]json.RawMessage, bool) {
 	object := singleRefusalObject(body)
 	if object == nil {
-		return nil, "", false
+		return nil, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(object))
 	_, _ = dec.Token() // singleRefusalObject already validated the object.
 	fields := map[string]json.RawMessage{}
+	seenLower := map[string]bool{}
 	for dec.More() {
-		key, _ := dec.Token()
-		name := key.(string)
-		if _, duplicate := fields[name]; duplicate || name == "error_msg" {
-			return nil, "", false
+		key, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		name, ok := key.(string)
+		if !ok {
+			return nil, false
+		}
+		lower := strings.ToLower(name)
+		if _, duplicate := fields[name]; duplicate || lower == "error_msg" {
+			return nil, false
+		}
+		switch lower {
+		case "code", "message", "detail":
+			if seenLower[lower] {
+				return nil, false
+			}
+			seenLower[lower] = true
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			return nil, "", false
+			return nil, false
 		}
 		fields[name] = value
+	}
+	return fields, true
+}
+
+// A gateway field or repeated key makes the source or meaning of the
+// error ambiguous. Unmarshal alone would accept the last value.
+func computeRefusal(body []byte) (code json.RawMessage, message string, ok bool) {
+	fields, parsed := parseRefusalFields(body)
+	if !parsed {
+		return nil, "", false
 	}
 	if json.Unmarshal(fields["message"], &message) != nil {
 		return nil, "", false
 	}
-	return fields["code"], strings.ToLower(strings.TrimSpace(message)), true
+	normMsg := strings.ToLower(strings.TrimSpace(message))
+	if rawDetail, hasDetail := fields["detail"]; hasDetail {
+		var detail string
+		if json.Unmarshal(rawDetail, &detail) != nil || strings.ToLower(strings.TrimSpace(detail)) != normMsg {
+			return nil, "", false
+		}
+	}
+	return fields["code"], normMsg, true
 }
 
 // Compute wraps some resource errors in a one-element array.
@@ -795,10 +828,13 @@ func (a *CloudRuAdapter) ListSecurityGroups(ctx context.Context, projectID strin
 }
 
 // ListFloatingIPs lists floating IPs via GET /api/v1/floating-ips.
+// When WithCompleteList(ctx) is set, every page must use the paginated
+// {items, total} envelope (listCompleteEnvelope) so a bare JSON array without
+// total metadata cannot pass as a proven complete project inventory.
 func (a *CloudRuAdapter) ListFloatingIPs(ctx context.Context, projectID string) ([]*FloatingIP, error) {
 	shape := listCompatible
 	if completeListRequested(ctx) {
-		shape = listComplete
+		shape = listCompleteEnvelope
 	}
 	return listProjectPages[FloatingIP](a, ctx, "/api/v1/floating-ips", projectID, shape)
 }

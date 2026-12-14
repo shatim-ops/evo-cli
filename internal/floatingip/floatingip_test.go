@@ -8,8 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -297,5 +301,194 @@ func TestApply_PreservesNewerReconciliation(t *testing.T) {
 		if len(disk.LostFloatingIPs) != 1 || !sameMark(disk.LostFloatingIPs[0], newer) {
 			t.Fatal("stale update changed the new request")
 		}
+	}
+}
+
+// Recovering an ID-less lost floating IP receipt in Release must require a
+// strictly verified complete project list ({items, total} envelope across all
+// pages). Incomplete/inconsistent pages, bare arrays, or ambiguous matches must
+// keep the receipt and send 0 DELETEs.
+func TestRelease_IDLessRecovery_StrictCompleteInventory(t *testing.T) {
+	const (
+		projID  = "11111111-1111-4111-8111-111111111111"
+		fipID   = "00000021-1111-4111-8111-000000000021"
+		fipID2  = "00000021-1111-4111-8111-000000000022"
+		otherID = "00000021-1111-4111-8111-000000000099"
+		attempt = "evo-fip-attempt-1"
+	)
+
+	matchRow := `{"id":"` + fipID + `","name":"fip-web-1","description":"` + attempt + `","ip_address":"203.0.113.10","state":"available"}`
+	matchRow2 := `{"id":"` + fipID2 + `","name":"fip-web-1","description":"` + attempt + `","ip_address":"203.0.113.12","state":"available"}`
+	otherRow := `{"id":"` + otherID + `","name":"other-fip","description":"other","ip_address":"203.0.113.99","state":"available"}`
+
+	cases := []struct {
+		name        string
+		markAttempt string
+		pages       []string
+		lastStatus  int
+		wantRelease bool
+	}{
+		{
+			name:        "short page without total keeps receipt",
+			markAttempt: attempt,
+			pages:       []string{`{"items":[` + matchRow + `]}`},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "inconsistent total across pages keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRow + `],"total":3,"offset":0}`,
+				`{"items":[` + otherRow + `],"total":2,"offset":1}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "incomplete page sequence (page 2 returns 404) keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRow + `],"total":2,"offset":0}`,
+				`{"message":"not found"}`,
+			},
+			lastStatus:  http.StatusNotFound,
+			wantRelease: false,
+		},
+		{
+			name:        "incomplete page sequence (page 2 empty before total) keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRow + `],"total":2,"offset":0}`,
+				`{"items":[],"total":2,"offset":1}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "ambiguous ID-less mark (two matching candidates in complete list) keeps receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + matchRow + `,` + matchRow2 + `],"total":2,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "ambiguous ID-less mark without attempt token keeps receipt",
+			markAttempt: "",
+			pages: []string{
+				`{"items":[` + matchRow + `],"total":1,"offset":0}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "bare JSON array rejected under strict complete inventory and keeps receipt",
+			markAttempt: attempt,
+			pages:       []string{`[` + matchRow + `]`},
+			lastStatus:  http.StatusOK,
+			wantRelease: false,
+		},
+		{
+			name:        "complete multi-page list with unique confirmed match releases and closes receipt",
+			markAttempt: attempt,
+			pages: []string{
+				`{"items":[` + otherRow + `],"total":2,"offset":0}`,
+				`{"items":[` + matchRow + `],"total":2,"offset":1}`,
+			},
+			lastStatus:  http.StatusOK,
+			wantRelease: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			listCalls := 0
+			deletedIDs := []string{}
+			fipAlive := true
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+					mu.Lock()
+					idx := listCalls
+					listCalls++
+					mu.Unlock()
+					if idx >= len(tc.pages) {
+						idx = len(tc.pages) - 1
+					}
+					if idx == len(tc.pages)-1 {
+						w.WriteHeader(tc.lastStatus)
+					}
+					_, _ = io.WriteString(w, tc.pages[idx])
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+					mu.Lock()
+					alive := fipAlive
+					mu.Unlock()
+					if !alive {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `[{"code":"floating_ip_not_found","message":"floating IP not found"}]`)
+						return
+					}
+					_, _ = io.WriteString(w, matchRow)
+				case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+					mu.Lock()
+					deletedIDs = append(deletedIDs, fipID)
+					fipAlive = false
+					mu.Unlock()
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected HTTP request: %s %s", r.Method, r.URL.String())
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+			adapter.SetToken("test-token")
+
+			sf := &state.File{}
+			Note(sf, state.LostFloatingIP{
+				Name:      "fip-web-1",
+				Attempt:   tc.markAttempt,
+				ProjectID: projID,
+				VMName:    "web",
+				VMID:      "vm-1",
+			})
+
+			released, _, err := Release(context.Background(), adapter, sf, projID, "web", "vm-1", "")
+			mu.Lock()
+			gotDeletes := slices.Clone(deletedIDs)
+			mu.Unlock()
+
+			if tc.wantRelease {
+				if err != nil || len(released) != 1 || released[0].ID != fipID {
+					t.Fatalf("expected release of %s, got released=%+v err=%v", fipID, released, err)
+				}
+				if !slices.Equal(gotDeletes, []string{fipID}) {
+					t.Fatalf("expected DELETE [%s], got %v", fipID, gotDeletes)
+				}
+				if len(sf.LostFloatingIPs) != 0 {
+					t.Fatalf("expected receipt closed after confirmed release, left=%+v", sf.LostFloatingIPs)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("expected error keeping receipt open, got nil (released=%+v)", released)
+			}
+			if len(released) != 0 {
+				t.Fatalf("expected 0 released marks, got %+v", released)
+			}
+			if len(gotDeletes) != 0 {
+				t.Fatalf("expected 0 DELETE requests on unverified/ambiguous list, got %v", gotDeletes)
+			}
+			if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].ID != "" {
+				t.Fatalf("expected ID-less receipt preserved on disk, got %+v", sf.LostFloatingIPs)
+			}
+		})
 	}
 }

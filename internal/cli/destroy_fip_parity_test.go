@@ -5,23 +5,30 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // End-to-end CLI JSON (evo destroy, evo vm delete) and MCP destroy parity test
@@ -992,6 +999,420 @@ func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T
 			}
 			if left := intent.Pending(dir); len(left) != 0 {
 				t.Fatalf("doctor must close destroy receipt once B is confirmed gone, left=%+v\n%s", left, docOut2)
+			}
+		})
+	}
+}
+
+const (
+	destroyCrashModeEnv = "EVO_TEST_DESTROY_CRASH_MODE"
+	destroyCrashURLEnv  = "EVO_TEST_DESTROY_CRASH_URL"
+	destroyCrashDirEnv  = "EVO_TEST_DESTROY_CRASH_DIR"
+	destroyCrashOutEnv  = "EVO_TEST_DESTROY_CRASH_OUT"
+
+	destroyCrashVMID = "00000019-3333-4333-8333-000000000019"
+	destroyCrashIfA  = "00000031-3333-4333-8333-000000000031"
+	destroyCrashIfB  = "00000032-3333-4333-8333-000000000032"
+	destroyCrashFIPA = "00000021-3333-4333-8333-000000000021"
+	destroyCrashFIPB = "00000022-3333-4333-8333-000000000022"
+	destroyCrashIPA  = "192.0.2.41"
+	destroyCrashIPB  = "192.0.2.42"
+)
+
+type destroyCrashResult struct {
+	Code   int    `json:"code"`
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+}
+
+func runDestroyCrashChild(t *testing.T, mode string) {
+	t.Helper()
+	dir := os.Getenv(destroyCrashDirEnv)
+	serverURL := os.Getenv(destroyCrashURLEnv)
+	outPath := os.Getenv(destroyCrashOutEnv)
+	if dir == "" || serverURL == "" {
+		t.Fatalf("missing child env: dir=%q url=%q", dir, serverURL)
+	}
+
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("CLOUDRU_CONFIG_DIR", dir)
+	t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+	t.Setenv("CLOUDRU_REGION", pvZone)
+	t.Setenv("CLOUDRU_IMAGE_ID", pvImage)
+	t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+	t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
+	t.Setenv("EVO_LANG", "en")
+	t.Chdir(dir)
+
+	serverHost := strings.TrimPrefix(serverURL, "http://")
+	oldBase := httpretry.DefaultBase
+	httpretry.DefaultBase = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == serverHost {
+			return http.DefaultTransport.RoundTrip(req)
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rec, `{}`)
+		return rec.Result(), nil
+	})
+	t.Cleanup(func() { httpretry.DefaultBase = oldBase })
+
+	oldIAM, oldCompute := auth.IAMEndpoint, tools.ComputeBaseURL
+	auth.IAMEndpoint, tools.ComputeBaseURL = serverURL+"/token", serverURL
+	t.Cleanup(func() { auth.IAMEndpoint, tools.ComputeBaseURL = oldIAM, oldCompute })
+
+	adapter := provision.NewCloudRuAdapter(&http.Client{}, serverURL)
+	adapter.Backoff = time.Millisecond
+	adapter.SetToken("fake-token")
+
+	oldEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		if o == nil {
+			o = map[string]any{}
+		}
+		e, err := buildEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		e.Auth = previewToken{}
+		e.Cloud = adapter
+		e.Deployer = parityDeployer{}
+		e.Probe = healthyProbe
+		e.Timings = engine.Timings{
+			DestroyPollInterval: 5 * time.Millisecond,
+			DestroyPollTimeout:  200 * time.Millisecond,
+			FIPRetryInterval:    5 * time.Millisecond,
+		}
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = oldEngine })
+
+	var args []string
+	switch mode {
+	case "destroy":
+		args = []string{"--json", "--yes", "destroy"}
+	case "vm_delete":
+		args = []string{"--json", "--yes", "vm", "delete", destroyCrashVMID}
+	case "doctor":
+		args = []string{"--json", "doctor"}
+	default:
+		t.Fatalf("unknown child mode %q", mode)
+	}
+
+	code, out, errOut := runCLI(t, "", args...)
+	if outPath != "" {
+		raw, err := json.Marshal(destroyCrashResult{Code: code, Stdout: out, Stderr: errOut})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// End-to-end OS subprocess test: process #1 deletes the VM and releases A,
+// then receives SIGKILL while blocked on the verifying GET of A (before
+// returning or writing any final receipt). Verifies that retained user FIP B is
+// already durably recorded before termination and preserved across independent
+// child processes (retry destroy and doctor) until B is confirmed absent.
+func TestDestroyScenario4_SubprocessCrashAfterAReleasePreservesB(t *testing.T) {
+	if mode := os.Getenv(destroyCrashModeEnv); mode != "" {
+		runDestroyCrashChild(t, mode)
+		return
+	}
+
+	for _, mode := range []string{"destroy", "vm_delete"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:           destroyCrashVMID,
+				VMID:         destroyCrashVMID,
+				VMName:       "app-vm",
+				ProjectID:    pvProject,
+				VMIP:         destroyCrashIPA,
+				FloatingIPID: destroyCrashFIPA,
+				Status:       "running",
+				CreatedAt:    time.Now().Add(-5 * time.Minute),
+				UpdatedAt:    time.Now().Add(-5 * time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			var mu sync.Mutex
+			vmAlive := true
+			fipAAlive := true
+			fipBAlive := true
+			blockGetA := true
+			var deletedFIPs []string
+			reachedGetA := make(chan struct{})
+			unblockGetA := make(chan struct{})
+			var reachedOnce, unblockOnce sync.Once
+			t.Cleanup(func() { unblockOnce.Do(func() { close(unblockGetA) }) })
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				p := r.URL.Path
+				switch {
+				case p == "/token":
+					_, _ = io.WriteString(w, `{"access_token":"fake-token","expires_in":3600}`)
+				case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+					mu.Lock()
+					alive, aAlive := vmAlive, fipAAlive
+					mu.Unlock()
+					items := []map[string]any{}
+					if alive {
+						ifaces := []map[string]any{
+							{"id": destroyCrashIfA, "name": "eth0", "type": "regular", "ip_address": "10.0.0.10", "primary": true, "state": "created"},
+							{"id": destroyCrashIfB, "name": "eth1", "type": "regular", "ip_address": "10.0.0.20", "primary": false, "state": "created",
+								"floating_ip": map[string]any{"id": destroyCrashFIPB, "name": "user-b", "ip_address": destroyCrashIPB, "state": "in_use"}},
+						}
+						if aAlive {
+							ifaces[0]["floating_ip"] = map[string]any{"id": destroyCrashFIPA, "name": "fip-app-vm-1", "ip_address": destroyCrashIPA, "state": "in_use"}
+						}
+						items = append(items, map[string]any{
+							"id": destroyCrashVMID, "name": "app-vm", "state": "active",
+							"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+							"interfaces":        ifaces,
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": len(items)})
+				case r.Method == http.MethodGet && p == "/api/v1/vms/"+destroyCrashVMID:
+					mu.Lock()
+					alive, aAlive := vmAlive, fipAAlive
+					mu.Unlock()
+					if !alive {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `{"code":5,"message":"resource not found"}`)
+						return
+					}
+					ifaces := []map[string]any{
+						{"id": destroyCrashIfA, "name": "eth0", "type": "regular", "ip_address": "10.0.0.10", "primary": true, "state": "created"},
+						{"id": destroyCrashIfB, "name": "eth1", "type": "regular", "ip_address": "10.0.0.20", "primary": false, "state": "created",
+							"floating_ip": map[string]any{"id": destroyCrashFIPB, "name": "user-b", "ip_address": destroyCrashIPB, "state": "in_use"}},
+					}
+					if aAlive {
+						ifaces[0]["floating_ip"] = map[string]any{"id": destroyCrashFIPA, "name": "fip-app-vm-1", "ip_address": destroyCrashIPA, "state": "in_use"}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": destroyCrashVMID, "name": "app-vm", "state": "active",
+						"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+						"interfaces":        ifaces,
+					})
+				case r.Method == http.MethodDelete && p == "/api/v1/vms/"+destroyCrashVMID:
+					mu.Lock()
+					vmAlive = false
+					mu.Unlock()
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+					mu.Lock()
+					aAlive, bAlive, alive := fipAAlive, fipBAlive, vmAlive
+					mu.Unlock()
+					items := []map[string]any{}
+					if aAlive {
+						items = append(items, map[string]any{
+							"id": destroyCrashFIPA, "name": "fip-app-vm-1", "ip_address": destroyCrashIPA, "state": "in_use",
+							"vm": map[string]any{"id": destroyCrashVMID, "name": "app-vm"},
+						})
+					}
+					if bAlive {
+						entryB := map[string]any{"id": destroyCrashFIPB, "name": "user-b", "ip_address": destroyCrashIPB, "state": "available"}
+						if alive {
+							entryB["state"] = "in_use"
+							entryB["interface"] = map[string]any{"id": destroyCrashIfB, "name": "eth1"}
+						}
+						items = append(items, entryB)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": len(items)})
+				case r.Method == http.MethodGet && p == "/api/v1/interfaces":
+					mu.Lock()
+					alive := vmAlive
+					mu.Unlock()
+					items := []map[string]any{}
+					if alive {
+						items = append(items,
+							map[string]any{"id": destroyCrashIfA, "name": "eth0", "vm": map[string]any{"id": destroyCrashVMID, "name": "app-vm"}, "security_groups": []any{}},
+							map[string]any{"id": destroyCrashIfB, "name": "eth1", "vm": map[string]any{"id": destroyCrashVMID, "name": "app-vm"}, "security_groups": []any{},
+								"floating_ip": map[string]any{"id": destroyCrashFIPB, "name": "user-b", "ip_address": destroyCrashIPB, "state": "in_use"}},
+						)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": len(items)})
+				case r.Method == http.MethodGet && p == "/api/v1/security-groups":
+					_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+				case r.Method == http.MethodGet && p == "/api/v1/floating-ips/"+destroyCrashFIPA:
+					mu.Lock()
+					aAlive, shouldBlock := fipAAlive, blockGetA
+					mu.Unlock()
+					if !aAlive && shouldBlock {
+						reachedOnce.Do(func() { close(reachedGetA) })
+						select {
+						case <-r.Context().Done():
+						case <-unblockGetA:
+						}
+						return
+					}
+					if !aAlive {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `{"detail":"Floating IP `+destroyCrashFIPA+` not found"}`)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": destroyCrashFIPA, "name": "fip-app-vm-1", "ip_address": destroyCrashIPA, "state": "available"})
+				case r.Method == http.MethodGet && p == "/api/v1/floating-ips/"+destroyCrashFIPB:
+					mu.Lock()
+					bAlive := fipBAlive
+					mu.Unlock()
+					if !bAlive {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = io.WriteString(w, `{"detail":"Floating IP `+destroyCrashFIPB+` not found"}`)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": destroyCrashFIPB, "name": "user-b", "ip_address": destroyCrashIPB, "state": "available"})
+				case r.Method == http.MethodDelete && strings.HasPrefix(p, "/api/v1/floating-ips/"):
+					id := strings.TrimPrefix(p, "/api/v1/floating-ips/")
+					mu.Lock()
+					deletedFIPs = append(deletedFIPs, id)
+					if id == destroyCrashFIPA {
+						fipAAlive = false
+					}
+					mu.Unlock()
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"detail":"unexpected path"}`)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			runChild := func(childMode string) destroyCrashResult {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				outPath := filepath.Join(t.TempDir(), childMode+".json")
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDestroyScenario4_SubprocessCrashAfterAReleasePreservesB$", "-test.count=1")
+				cmd.Env = append(os.Environ(),
+					destroyCrashModeEnv+"="+childMode,
+					destroyCrashURLEnv+"="+srv.URL,
+					destroyCrashDirEnv+"="+dir,
+					destroyCrashOutEnv+"="+outPath,
+				)
+				combined, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("child %s failed: %v\n%s", childMode, err, string(combined))
+				}
+				raw, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatalf("read child %s result: %v\n%s", childMode, err, string(combined))
+				}
+				var res destroyCrashResult
+				if err := json.Unmarshal(raw, &res); err != nil {
+					t.Fatalf("decode child %s result: %v\n%s", childMode, err, string(raw))
+				}
+				return res
+			}
+
+			// Process #1: start real child process and kill it abruptly (SIGKILL)
+			// after DELETE A has succeeded and while verifying GET A is in flight.
+			ctx1, cancel1 := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel1()
+			cmd1 := exec.CommandContext(ctx1, os.Args[0], "-test.run=^TestDestroyScenario4_SubprocessCrashAfterAReleasePreservesB$", "-test.count=1")
+			cmd1.Env = append(os.Environ(),
+				destroyCrashModeEnv+"="+mode,
+				destroyCrashURLEnv+"="+srv.URL,
+				destroyCrashDirEnv+"="+dir,
+			)
+			var child1Logs strings.Builder
+			cmd1.Stdout, cmd1.Stderr = &child1Logs, &child1Logs
+			if err := cmd1.Start(); err != nil {
+				t.Fatalf("start child 1: %v", err)
+			}
+			select {
+			case <-reachedGetA:
+			case <-time.After(30 * time.Second):
+				_ = cmd1.Process.Kill()
+				_ = cmd1.Wait()
+				t.Fatalf("child 1 did not reach verifying GET A after releasing A:\n%s", child1Logs.String())
+			}
+
+			intentDir := intent.Dir(dir)
+			// Before child 1 exits: retained B must already be durably persisted on disk.
+			pendingBeforeKill := intent.Pending(intentDir)
+			if !slices.ContainsFunc(pendingBeforeKill, func(in intent.Intent) bool {
+				return in.Tool == "destroy" && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, destroyCrashFIPB)
+			}) {
+				_ = cmd1.Process.Kill()
+				_ = cmd1.Wait()
+				t.Fatalf("before SIGKILL: destroy receipt must already record retained B (%s), got %+v", destroyCrashFIPB, pendingBeforeKill)
+			}
+
+			// Abruptly terminate OS process #1 (SIGKILL) — no graceful post-delete write possible.
+			if err := cmd1.Process.Kill(); err != nil {
+				t.Fatalf("kill child 1: %v", err)
+			}
+			if waitErr := cmd1.Wait(); waitErr == nil {
+				t.Fatalf("expected child 1 to terminate abnormally on SIGKILL")
+			}
+			unblockOnce.Do(func() { close(unblockGetA) })
+
+			mu.Lock()
+			gotDel1 := slices.Clone(deletedFIPs)
+			blockGetA = false
+			mu.Unlock()
+			if !slices.Equal(gotDel1, []string{destroyCrashFIPA}) {
+				t.Fatalf("after process 1 crash: deletedFIPs = %v, want [%s]", gotDel1, destroyCrashFIPA)
+			}
+			pendingAfterKill := intent.Pending(intentDir)
+			if !slices.ContainsFunc(pendingAfterKill, func(in intent.Intent) bool {
+				return in.Tool == "destroy" && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, destroyCrashFIPB)
+			}) {
+				t.Fatalf("after SIGKILL: destroy receipt must preserve retained B (%s), got %+v", destroyCrashFIPB, pendingAfterKill)
+			}
+
+			// Process #2: fresh independent OS child process retries destroy.
+			res2 := runChild(mode)
+			if res2.Code != 0 || !strings.Contains(res2.Stdout, `"cleanup_pending": true`) || !strings.Contains(res2.Stdout, destroyCrashFIPB) {
+				t.Fatalf("process 2 retry (%s) must preserve B (%s) with cleanup_pending=true: code=%d\nstdout: %s\nstderr: %s",
+					mode, destroyCrashFIPB, res2.Code, res2.Stdout, res2.Stderr)
+			}
+			if strings.Contains(res2.Stdout, "release not confirmed") || strings.Contains(res2.Stdout, "не подтверждено") {
+				t.Fatalf("process 2 must confirm A absence via GET 404 without unconfirmed-release warning:\n%s", res2.Stdout)
+			}
+			mu.Lock()
+			gotDel2 := slices.Clone(deletedFIPs)
+			mu.Unlock()
+			if !slices.Equal(gotDel2, []string{destroyCrashFIPA}) {
+				t.Fatalf("process 2 must send 0 extra FIP DELETEs (never B), got %v", gotDel2)
+			}
+
+			// Process #3: independent doctor subprocess while B still exists keeps receipt open.
+			doc1 := runChild("doctor")
+			if doc1.Code != 0 || !doctorHasPending(t, doc1.Stdout) || !strings.Contains(doc1.Stdout, destroyCrashFIPB) {
+				t.Fatalf("doctor subprocess while B exists must keep pending warning naming %s (code=%d):\nstdout: %s\nstderr: %s",
+					destroyCrashFIPB, doc1.Code, doc1.Stdout, doc1.Stderr)
+			}
+			if left := intent.Pending(intentDir); !slices.ContainsFunc(left, func(in intent.Intent) bool {
+				return in.Tool == "destroy" && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, destroyCrashFIPB)
+			}) {
+				t.Fatalf("doctor must keep destroy receipt with B (%s) open while B exists, left=%+v", destroyCrashFIPB, left)
+			}
+
+			// Process #4: once B is confirmed absent (GET 404), independent doctor closes receipt.
+			mu.Lock()
+			fipBAlive = false
+			mu.Unlock()
+			doc2 := runChild("doctor")
+			if doc2.Code != 0 {
+				t.Fatalf("doctor subprocess after B release failed (code=%d):\nstdout: %s\nstderr: %s", doc2.Code, doc2.Stdout, doc2.Stderr)
+			}
+			if left := intent.Pending(intentDir); len(left) != 0 {
+				t.Fatalf("doctor must close destroy receipt once B is confirmed gone, left=%+v\n%s", left, doc2.Stdout)
+			}
+			// Subsequent independent doctor subprocess sees no pending operations at all.
+			doc3 := runChild("doctor")
+			if doc3.Code != 0 || doctorHasPending(t, doc3.Stdout) {
+				t.Fatalf("doctor after receipt closure must report no pending operations (code=%d):\nstdout: %s\nstderr: %s", doc3.Code, doc3.Stdout, doc3.Stderr)
 			}
 		})
 	}

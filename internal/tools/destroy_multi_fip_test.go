@@ -5,17 +5,27 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -752,4 +762,208 @@ func TestDestroy_HeldAndNormalRetriesPreserveRetainedBThroughDoctor(t *testing.T
 			t.Fatalf("deletedFIPs = %v, want [%s] only (never %s)", deletedFIPs, fipA, fipB)
 		}
 	})
+}
+
+// Strict HTTP 404 classification matrix for floatingip.Gone, receipt retention,
+// and doctor settlement: only a complete, unambiguous confirmation that the
+// specific floating IP is absent allows settling the receipt.
+func TestDoctor_RetainedFloatingIP_Strict404Classification(t *testing.T) {
+	const (
+		projA    = "11111111-1111-4111-8111-111111111111"
+		vmID     = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa901"
+		fipB     = "cccccccc-cccc-4ccc-8ccc-ccccccccc902"
+		otherFIP = "cccccccc-cccc-4ccc-8ccc-ccccccccc999"
+	)
+
+	cases := []struct {
+		name         string
+		body         string
+		contentRange string
+		truncated    bool
+		wantGone     bool
+	}{
+		{
+			name:     "confirmed absence by specific service code",
+			body:     `[{"code":"floating_ip_not_found","message":"floating IP not found"}]`,
+			wantGone: true,
+		},
+		{
+			name:     "confirmed absence by detail with matching ID",
+			body:     `{"detail":"Floating IP ` + fipB + ` not found"}`,
+			wantGone: true,
+		},
+		{
+			name:     "generic 404 without resource identification (message)",
+			body:     `{"message":"resource not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "generic 404 without resource identification (detail)",
+			body:     `{"detail":"resource not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "generic 404 without resource identification (gateway Not Found)",
+			body:     `{"code":5,"message":"Not Found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "conflicting message and detail",
+			body:     `{"message":"floating IP not found","detail":"route not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "conflicting message and detail with service code",
+			body:     `{"code":"floating_ip_not_found","message":"floating IP not found","detail":"project not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "message naming a different floating IP ID",
+			body:     `{"detail":"Floating IP ` + otherFIP + ` not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "dependent object error (interface of floating IP)",
+			body:     `{"detail":"interface for floating IP ` + fipB + ` not found"}`,
+			wantGone: false,
+		},
+		{
+			name:     "dependent object error (floating IP attachment)",
+			body:     `{"message":"floating IP ` + fipB + ` interface not found"}`,
+			wantGone: false,
+		},
+		{
+			name:      "incomplete HTTP 404 response (truncated body)",
+			body:      `[{"code":"floating_ip_not_found","message":"floating IP not found"}]`,
+			truncated: true,
+			wantGone:  false,
+		},
+		{
+			name:         "incomplete HTTP 404 response (Content-Range)",
+			body:         `[{"code":"floating_ip_not_found","message":"floating IP not found"}]`,
+			contentRange: "bytes 0-10/100",
+			wantGone:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/token":
+					_, _ = io.WriteString(w, `{"access_token":"test-token","expires_in":3600}`)
+				case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/vms/"+vmID || r.URL.Path == "/api/v1.1/vms/"+vmID):
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"code":5,"message":"resource not found"}`)
+				case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms"):
+					_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+					if tc.contentRange != "" {
+						w.Header().Set("Content-Range", tc.contentRange)
+					}
+					if tc.truncated {
+						w.Header().Set("Content-Length", strconv.Itoa(len(tc.body)+1))
+					}
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, tc.body)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"detail":"unexpected path"}`)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			setDiagnosticProbe(t, reachableProbe())
+			oldIAM, oldCompute := auth.IAMEndpoint, ComputeBaseURL
+			t.Cleanup(func() { auth.IAMEndpoint, ComputeBaseURL = oldIAM, oldCompute })
+			auth.IAMEndpoint, ComputeBaseURL = srv.URL+"/token", srv.URL
+			prevBase := httpretry.DefaultBase
+			httpretry.DefaultBase = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == strings.TrimPrefix(srv.URL, "http://") {
+					return http.DefaultTransport.RoundTrip(req)
+				}
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{}`)
+				return rec.Result(), nil
+			})
+			t.Cleanup(func() { httpretry.DefaultBase = prevBase })
+
+			adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+			adapter.SetToken("test-token")
+
+			// 1. Verify floatingip.Gone directly.
+			gone, goneErr := floatingip.Gone(context.Background(), adapter, fipB)
+			if gone != tc.wantGone {
+				t.Fatalf("floatingip.Gone() = (%v, %v), want gone=%v", gone, goneErr, tc.wantGone)
+			}
+			if tc.wantGone && goneErr != nil {
+				t.Fatalf("floatingip.Gone() unexpected err=%v on confirmed absence", goneErr)
+			}
+			if !tc.wantGone && goneErr == nil {
+				t.Fatalf("floatingip.Gone() expected error on ambiguous/incomplete 404, got nil")
+			}
+
+			// 2. Verify doctor checkPending and full doctor handler + on-disk receipt.
+			root := t.TempDir()
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				return &engine.Engine{
+					Config:   config.Config{ProjectID: projA, Region: "z", ImageID: "img-1", KeyID: "k", Secret: "s"},
+					Auth:     staticToken{},
+					Cloud:    adapter,
+					Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+					StateDir: root,
+					Timings: engine.Timings{
+						DestroyPollInterval: 5 * time.Millisecond,
+						DestroyPollTimeout:  200 * time.Millisecond,
+					},
+				}, nil
+			})
+			r.SetStateDir(root)
+			eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(root)
+			rec, err := intent.Open(dir, intent.Intent{
+				Tool:                  "destroy",
+				Target:                "vm_id=" + vmID,
+				ProjectID:             projA,
+				Key:                   eng.Maker(),
+				KeyFingerprint:        makerFingerprint(eng),
+				PID:                   exitedPID(t),
+				StartedAt:             time.Now().Add(-5 * time.Minute),
+				Sent:                  true,
+				Ended:                 true,
+				FloatingIPRetained:    true,
+				RetainedFloatingIPIDs: []string{fipB},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			detail, settled, _ := r.checkPending(context.Background(), rec, eng, "")
+			if settled != tc.wantGone {
+				t.Fatalf("checkPending settled=%v (detail=%q), want %v", settled, detail, tc.wantGone)
+			}
+
+			docText, docErr := r.handlers["doctor"](context.Background(), map[string]any{})
+			if docErr {
+				t.Fatalf("doctor returned error: %s", docText)
+			}
+			left := intent.Pending(dir)
+			if tc.wantGone {
+				if len(left) != 0 {
+					t.Fatalf("confirmed absence must close receipt in doctor, left=%+v\ndoctor: %s", left, docText)
+				}
+			} else {
+				if len(left) != 1 || left[0].ID != rec.ID {
+					t.Fatalf("ambiguous/incomplete 404 must keep receipt %s open in doctor, left=%+v\ndoctor: %s", rec.ID, left, docText)
+				}
+				if !strings.Contains(docText, fipB) {
+					t.Fatalf("doctor output must continue warning about retained %s:\n%s", fipB, docText)
+				}
+			}
+		})
+	}
 }

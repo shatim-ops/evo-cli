@@ -4210,6 +4210,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if releaseIP && hasFIP {
 			ferr := identifyErr
 			if ferr == nil {
+				if alreadyGone && fipRec.Status != "destroying" {
+					fipRec.Status = "destroying"
+				}
 				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
 			}
 			if ferr != nil {

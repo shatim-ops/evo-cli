@@ -157,7 +157,7 @@ func Lookup(ctx context.Context, cloud provision.CloudAPI, projectID, name strin
 // Find is the address of the project with exactly that name that own
 // takes; nil when the list does not show exactly one match, or cannot be read.
 func Find(ctx context.Context, cloud provision.CloudAPI, projectID, name string, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
 		return nil
 	}
@@ -305,7 +305,7 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 	if len(marks) == 0 {
 		return nil, nil
 	}
-	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
 		fips = nil // not read: a mark not found asks, as one not listed
 	}
@@ -400,7 +400,7 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	var fips []*provision.FloatingIP
 	var listErr error
 	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return m.ID == "" }) {
-		fips, listErr = cloud.ListFloatingIPs(ctx, projectID)
+		fips, listErr = cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
 	}
 	err = listErr
 	for _, m := range marks {
