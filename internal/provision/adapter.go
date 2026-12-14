@@ -624,23 +624,34 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: computeRetry}
 	resp, err := client.Do(req)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), err)
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+			cause := err
+			if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) && !errors.Is(err, context.Canceled) {
+				cause = errors.Join(err, ctxErr)
+			}
+			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), cause)
 		}
-		var netErr net.Error
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
-			msg := i18n.T("cannot reach Cloud.ru API", "API Cloud.ru недоступен")
-			hint := clierrors.NetworkHint(err, i18n.T("The request timed out locally before a response arrived. Check your network connection and try again.",
-				"Истекло локальное время ожидания ответа. Проверьте подключение к сети и повторите."))
+		var timeout net.Error
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+			cause := err
+			if ctxErr := ctx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+				cause = errors.Join(err, ctxErr)
+			}
+			cleanPath, _, _ := strings.Cut(path, "?")
+			msg := i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", cleanPath)
+			hint := i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите")
 			if method == http.MethodDelete {
 				msg = i18n.T("delete request timed out locally waiting for Cloud.ru API response", "истекло локальное время ожидания ответа API Cloud.ru на запрос удаления")
 				hint = i18n.T("The delete request was sent and timed out locally before a response arrived; it may have already removed the resource. Check its state before retrying.",
 					"Запрос удаления был отправлен, но истекло локальное время ожидания ответа; ресурс уже мог быть удалён. Проверьте его состояние перед повтором.")
-			} else if method != http.MethodGet && method != http.MethodHead {
-				hint = i18n.T("The request timed out locally after it may have reached Cloud.ru: check the Cloud.ru console for a resource it created before retrying.",
-					"Истекло локальное время ожидания после возможной отправки запроса в Cloud.ru: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
+			} else if method != http.MethodGet {
+				msg = i18n.Tf("timed out calling %s", "истекло время ожидания ответа %s", cleanPath)
+				if method != http.MethodHead {
+					hint = i18n.T("The request may have reached Cloud.ru before the connection broke: check the Cloud.ru console for a resource it created before retrying.",
+						"Запрос мог дойти до Cloud.ru до обрыва соединения: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
+				}
 			}
-			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, msg, hint, err)
+			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, msg, hint, cause)
 		}
 		// An untrusted certificate stays untrusted; the request never left.
 		untrusted := clierrors.TLSUntrusted(err)
@@ -699,8 +710,12 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		} else {
 			resp.Body.Close()
 		}
-		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден: %s %s", method, path),
-			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), evidence)
+		cause := error(&StatusError{Status: resp.StatusCode})
+		if evidence != nil {
+			cause = errors.Join(evidence, cause)
+		}
+		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден — %s %s", method, path),
+			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), cause)
 
 	case resp.StatusCode == http.StatusGone && method == http.MethodGet && verifyMissing != nil:
 		if err := verifyMissing(req, resp); err != nil {

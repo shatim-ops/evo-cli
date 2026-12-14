@@ -19,7 +19,7 @@ func CheckBootDiskGB(gb int) error {
 		return nil
 	}
 	return clierrors.New(clierrors.CodeUsage,
-		i18n.Tf("boot disk size must be a positive number of GB, not %d", "размер загрузочного диска — положительное число ГБ, а не %d", gb),
+		i18n.T("boot disk size must be a positive number of GB", "размер загрузочного диска должен быть положительным числом ГБ"),
 		i18n.Tf("Pass the size in GB, or leave it out for the default %d GB.", "Укажите размер в ГБ или не задавайте его: по умолчанию %d ГБ.", DefaultBootDiskGB))
 }
 

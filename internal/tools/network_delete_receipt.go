@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -621,8 +622,11 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		}
 		receipts := r.deletionReceipts(ctx, create)
 		p, err := plan(ctx, args)
-		if err != nil || (len(receipts) == 0 && !standaloneAsync) {
+		if err != nil {
 			return p, err
+		}
+		if len(receipts) == 0 && !standaloneAsync {
+			return r.wrapSNATIntentSettlement(create, args, p), nil
 		}
 		async := receiptOperation(create) != ""
 		retireReceipt := func(target *networkDeletion) {
@@ -846,8 +850,96 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			}
 			return answer, failed
 		}
-		return p, nil
+		return r.wrapSNATIntentSettlement(create, args, p), nil
 	}
+}
+
+func (r *Registry) wrapSNATIntentSettlement(create string, args map[string]any, p *Plan) *Plan {
+	if create != "snat_create" || p == nil || p.Execute == nil {
+		return p
+	}
+	id := stringArg(args, decls["snat_delete"].Delete.arg)
+	if id == "" {
+		return p
+	}
+	orig := p.Execute
+	p.Execute = func(ctx context.Context) (string, bool) {
+		var eng *engine.Engine
+		var listed []map[string]any
+		if depth, _ := ctx.Value(journalDepthKey{}).(int); depth <= 1 {
+			if e, err := r.authedEngine(ctx, nil); err == nil && e != nil {
+				eng = e
+				listed, _ = gatewaysForDelete(ctx, eng)
+			}
+		}
+		answer, failed := orig(ctx)
+		if !failed && answerStatus(answer) == "deleted" {
+			r.settleDeletedSNATIntent(ctx, eng, id, listed)
+		}
+		return answer, failed
+	}
+	return p
+}
+
+// settleDeletedSNATIntent closes a unique open snat_create intent in the same
+// project whose full (name, zone, public_snat) key uniquely matched the just
+// deleted gateway ID, recording that ID in the journal so a stack job that
+// originated the create can finish teardown.
+func (r *Registry) settleDeletedSNATIntent(ctx context.Context, eng *engine.Engine, id string, listed []map[string]any) {
+	if depth, _ := ctx.Value(journalDepthKey{}).(int); depth > 1 {
+		return
+	}
+	root, ok := r.stateDir()
+	if !ok || eng == nil || id == "" || len(listed) == 0 {
+		return
+	}
+	project := projectscope.Canonical(eng.Config.ProjectID)
+	if project == "" || (r.projectBound && !r.admitRecordProject(project)) {
+		return
+	}
+	fingerprint := makerFingerprint(eng)
+	var matched []intent.Intent
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project
+		})
+		if err != nil {
+			return
+		}
+		for _, in := range records {
+			if in.Tool != "snat_create" || in.InFlight() || in.Held {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Ended {
+				continue
+			}
+			if in.Key == nil || in.Key.Other(eng.Maker()) {
+				continue
+			}
+			if (r.projectBound || in.KeyFingerprint != "") && !in.SameMaker(eng.Maker(), fingerprint) {
+				continue
+			}
+			if in.AcceptedID != "" && in.AcceptedID != id {
+				continue
+			}
+			zone, ok := strings.CutPrefix(canonicalNetworkTarget(in.Target), "availability_zone_id=")
+			if !ok || zone == "" || in.Name == "" {
+				continue
+			}
+			matches, err := matchingSNAT(listed, in.Name, zone)
+			if err != nil || len(matches) != 1 || stringArg(matches[0], "id") != id {
+				continue
+			}
+			matched = append(matched, in)
+		}
+	}
+	if len(matched) != 1 {
+		return
+	}
+	out := settledOutcome(matched[0], id)
+	out.Result = history.Deleted
+	intent.Close(matched[0], out)
+	forgetPending(ctx)
 }
 
 // Only the delete's own project is consulted. For a route or gateway the

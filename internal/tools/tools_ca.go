@@ -108,12 +108,12 @@ func caDeployReq(args map[string]any) (containerapp.CreateContainerReq, error) {
 	switch {
 	case port < 1 || port > 65535:
 		return containerapp.CreateContainerReq{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("port %d is out of range 1-65535", "порт %d вне диапазона 1–65535", port), i18n.T("The default is 8080.", "По умолчанию 8080."))
+			i18n.T("port is out of range 1-65535", "порт вне диапазона 1–65535"), i18n.T("The default is 8080.", "По умолчанию 8080."))
 	case port <= 1024 || slices.Contains(caReservedPorts, port):
 		// Ports up to 1024 used to switch the container to privileged mode
 		// (root) without a word in the preview; the platform reserves them.
 		return containerapp.CreateContainerReq{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("port %d is reserved by Container Apps", "порт %d занят Container Apps", port),
+			i18n.T("port is reserved by Container Apps", "порт занят Container Apps"),
 			i18n.T("Reserved: 1-1024, 8008, 8012, 8013, 8022, 8112, 9090, 9091, 9092. Pick another one, e.g. 8080 (the default); the app must listen on 0.0.0.0:$PORT.", "Заняты: 1–1024, 8008, 8012, 8013, 8022, 8112, 9090, 9091, 9092. Выберите другой, например 8080 (по умолчанию); приложение должно слушать 0.0.0.0:$PORT."))
 	}
 	public := true
@@ -125,7 +125,7 @@ func caDeployReq(args map[string]any) (containerapp.CreateContainerReq, error) {
 	maxI := intArg(args, "max_instances", 1)
 	if minI < 0 || maxI < 1 || minI > maxI {
 		return containerapp.CreateContainerReq{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("min_instances %d and max_instances %d: need 0 <= min_instances <= max_instances and max_instances >= 1", "min_instances %d и max_instances %d: нужно 0 <= min_instances <= max_instances и max_instances >= 1", minI, maxI),
+			i18n.T("min_instances and max_instances: need 0 <= min_instances <= max_instances and max_instances >= 1", "min_instances и max_instances: нужно 0 <= min_instances <= max_instances и max_instances >= 1"),
 			i18n.T("The defaults are 0 (scale to zero) and 1.", "По умолчанию 0 (масштабирование до нуля) и 1."))
 	}
 
