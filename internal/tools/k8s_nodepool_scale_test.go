@@ -222,7 +222,7 @@ func poolRegistryWaiting(t *testing.T, w *poolWorld, limit time.Duration) *Regis
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
-			Config:  config.Config{ProjectID: addonProject, KeyID: "k", Secret: "s"},
+			Config:  config.Config{ProjectID: addonProject, KeyID: "k", Secret: "fixture-k8s-secret"},
 			Auth:    staticToken{},
 			Printer: output.NewWithWriter(&buf, output.ModeText, false),
 			Timings: engine.Timings{VMPollInterval: time.Millisecond, VMPollTimeout: limit},

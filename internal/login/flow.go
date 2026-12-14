@@ -327,6 +327,8 @@ func (s *session) exchange(ctx context.Context, code string) error {
 	if err != nil {
 		return at(stepIDToken, err)
 	}
+	clierrors.RegisterProcessSecret(tok.AccessToken)
+	clierrors.RegisterProcessSecret(tok.IDToken)
 	s.human, s.who = tok.AccessToken, who
 	s.admin = iamadmin.New(humanToken(s.human), s.cfg.AdminBase)
 	return nil
@@ -1299,6 +1301,7 @@ func (s *session) undoRoleExtension(ctx context.Context, p project, sa, permID s
 
 // checkKey exchanges the new key for a token as every later command will.
 func (s *session) checkKey(ctx context.Context, key iamadmin.NewKey) error {
+	clierrors.PinProcessSecret(key.Secret)
 	body, _ := json.Marshal(map[string]string{"keyId": key.KeyID, "secret": key.Secret})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.KeyToken, strings.NewReader(string(body)))
 	if err != nil {

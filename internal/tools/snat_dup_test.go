@@ -44,7 +44,7 @@ func (a *natAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestSnatCreate_TakenNameRefusedNoSecondGateway(t *testing.T) {
 	api := &natAPI{}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	for _, confirmed := range []bool{false, true} {
 		m, text, isErr := callNamed(t, r, "snat_create", map[string]any{
@@ -77,7 +77,7 @@ func (a *natZoneAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestSnatCreate_PreviewNamesTheZone(t *testing.T) {
 	api := &natZoneAPI{}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	m, text, _ := callNamed(t, r, "snat_create", map[string]any{"name": "evo-new", "availability_zone_id": "00000000-0000-4000-8000-0000000000a1"})
 	p, _ := m["preview"].(map[string]any)

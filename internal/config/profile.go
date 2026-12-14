@@ -443,6 +443,10 @@ func LoadProfile(name string) (Profile, Credentials, bool, error) {
 	}
 	p, ok1 := s.Profiles[name]
 	cr, ok2 := c.Profiles[name]
+	clerrors.PinProcessSecret(cr.Secret)
+	if cr.S3 != nil {
+		clerrors.PinProcessSecret(cr.S3.SecretKey)
+	}
 	return p, cr, ok1 || ok2, nil
 }
 

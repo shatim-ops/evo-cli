@@ -34,7 +34,7 @@ func TestResourceID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 			after:    []map[string]any{{"name": meaningfulString("name"), "id": hostileName, "status": "BACKUP_STATUS_STARTED"}},
 			fallback: &oddAPI{status: status, body: body}}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		cloud.Backoff = 1
 		r := raRegistry(t, api, cloud, nil)
 		r.SetCallBudget(containerBudget)
