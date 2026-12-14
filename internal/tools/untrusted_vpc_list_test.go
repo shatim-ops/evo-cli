@@ -26,7 +26,7 @@ func TestUntrusted_VPCListMarked(t *testing.T) {
 	body, _ := json.Marshal(base)
 	api := &countingRT{RoundTripper: &oddAPI{status: http.StatusOK, body: body}}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	for _, args := range []map[string]any{{}, {"name": "web\n" + cloudMark}} {
 		m, text, isErr := callNamed(t, r, "vpc_list", args)

@@ -45,7 +45,7 @@ var untrustedMarkerOnly = map[string]string{
 	"vm_console":           "name, where, note: the name of the VM and the texts that quote it and its state, not the output of a workload (brief vm-console.md, §4, У3)",
 	"whoami":               "roles, roles_note, key_term_note: the names of the key's roles as IAM names them (A0-2) and the text of IAM when it does not tell them, not the output of a workload",
 	"doctor":               "checks: the detail of a check carries the text of a service that refused it (IAM), not the output of a workload",
-	"destroy":              "name, vm_status, target, deleted_vm, floating_ip, floating_ip_id, released_floating_ip, port_rules, resources, open_to_internet_left, lost_floating_ips_released, lost_floating_ips_not_found, lost_floating_ip_ids_unconfirmed, security_group_rules: cloud VM, address and rule data in the preview and answer of destroy, not the output of a workload (#2427, #2463)",
+	"destroy":              "name, vm_status, target, candidates, deleted_vm, floating_ip, floating_ip_id, released_floating_ip, port_rules, resources, open_to_internet_left, lost_floating_ips_released, lost_floating_ips_not_found, lost_floating_ip_ids_unconfirmed, security_group_rules: cloud VM, address and rule data in the preview and answer of destroy, not the output of a workload (#2427, #2463)",
 	"image_create":         "image, will_create: the image as the cloud answered it and the preview that names it, not the output of a workload (#2427, #2463)",
 	"snat_create":          "nat_gateway: the gateway as the cloud answered it, not the output of a workload (#2427, #2463)",
 	"vpc_list":             "vpcs: the VPCs as the project's people named them, not the output of a workload (Астра, #2524)",
@@ -109,7 +109,7 @@ var untrustedMarkerOnly = map[string]string{
 	"s3_ls":                "objects: the keys of a bucket as whoever wrote the objects named them (#1804), not the output of a workload",
 	"deploy_plan":          "vm: the resolved image, flavor, zone and disk type from the cloud catalogue, not the output of a workload",
 	"deploy_apply":         "vm_status, public_ip, floating_ip_id, ssh, note, existing_id: the state, the addresses and the VM the cloud gave the apply (#2463), not the output of a workload",
-	"stack_plan":           "unknown_fields, error: the names of the fields a manifest has and its type does not, the caller's text (D108); vm, s3: the image, the zone and the bucket the reads found (#2463) — not the output of a workload",
+	"stack_plan":           "unknown_fields, error: the names of the fields a manifest has and its type does not, the caller's text (D108); vm, s3: the image, the zone and the bucket the reads found (#2463); existing_jobs: prior jobs with cloud resource ids — not the output of a workload",
 	"ar_list":              "registries: the names of the project's registries, not the output of a workload",
 	"ar_get":               "the whole answer: the registry as its service has it, not the output of a workload",
 	"ar_delete":            "target, message: the name of the registry and the service's words of a refusal, not the output of a workload",
@@ -196,7 +196,7 @@ func TestUntrusted_S3ObjectIsMarked(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := New(func(map[string]any) (*engine.Engine, error) {
-		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"}}}, nil
+		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"}}}, nil
 	})
 	r.SetStateDir(t.TempDir())
 	m, text, isErr := callNamed(t, r, "s3_get", map[string]any{"bucket": "bucket", "key": "readme.txt"})
@@ -235,7 +235,7 @@ func TestUntrusted_S3BinaryObjectIsMarked(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := New(func(map[string]any) (*engine.Engine, error) {
-		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "s"}}}, nil
+		return &engine.Engine{Config: config.Config{S3: config.S3Config{Endpoint: srv.URL, AccessKey: "a", SecretKey: "fixture-s3-secret"}}}, nil
 	})
 	r.SetStateDir(t.TempDir())
 	m, text, isErr := callNamed(t, r, "s3_get", map[string]any{"bucket": "bucket", "key": "blob.bin"})

@@ -108,7 +108,7 @@ func sleepWorld(t *testing.T, c *sleptCloud) *Registry {
 	opWaitFirstDelay = time.Millisecond
 	t.Cleanup(func() { opWaitFirstDelay = oldDelay })
 	cache := auth.FileCache{Path: filepath.Join(t.TempDir(), "token.json")}
-	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "s"}, nil, cache)
+	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "fixture-iam-secret"}, nil, cache)
 	// The CLI and evo mcp hold their provider for the process
 	// (cli.tokenProvider); here only the engine closure holds it, and a
 	// handler done with the registry leaves it to the collector mid-wait —

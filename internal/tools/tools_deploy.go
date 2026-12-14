@@ -120,7 +120,10 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			return errResult(err), true
 		}
 	}
-	eng, err := s.authedEngine(ctx, nil)
+	// Resolve local engine first (0 HTTP): enforces D48 ProjectRequired before
+	// ssh_key validation and lets base_plan_id + ssh_key be checked locally
+	// before acquiring an IAM token (D134).
+	eng, err := s.localEngine(ctx, nil)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -194,6 +197,10 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			return usageResult(err), true
 		}
 		params.Meta = meta
+	}
+
+	if err := authorize(ctx, eng); err != nil {
+		return errResult(err), true
 	}
 
 	// Keep the caller's own SourceParams separate from the server's local
@@ -446,6 +453,13 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 		if !slices.Contains(filled.Sensitive, f) {
 			filled.Sensitive = append(filled.Sensitive, f)
 		}
+	}
+
+	// Reject a saved plan carrying an explicit legacy DSA (ssh-dss) key or an
+	// invalid/non-canonical explicit public SSH key before selecting password
+	// access or asking for consent, uniformly across CLI, stdio MCP, and HTTP MCP (D134).
+	if err := validateSavedPlanKeys(eng, plan); err != nil {
+		return noPassword, filled, false, err
 	}
 
 	// Verified owner SSH key: requires verified image schema, explicit origin,
@@ -862,7 +876,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					if s.projectBound {
 						rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
 					}
-					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, res.VMID, rerr)
+					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, quoteCloud(res.VMID), rerr)
 				}
 			}
 			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
@@ -894,7 +908,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			}
 			return errAnswer(fmt.Errorf("VM %s was created, but the state file could not be saved (%w); "+
 				"it is running and billed — call deploy_apply again with the same plan_id once the state is writable, "+
-				"whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person", res.VMID, err, res.VMID), fields), true
+				"whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person", quoteCloud(res.VMID), err, quoteCloud(res.VMID)), fields), true
 		}
 	}
 	// The plan stays until the VM runs: a timeout or a VM still creating
@@ -920,21 +934,21 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	case "error":
 		deployplan.Delete(eng.StateDir, planID)
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s is in an error state — %s", "ВМ %s в состоянии ошибки — %s", res.VMID, res.Note),
-			i18n.Tf("Whether to delete it (destroy vm_id %s) — ask the person; then run deploy_plan again (in another zone if it repeats).", "Удалять ли её (destroy vm_id %s) — спросите человека; затем снова выполните deploy_plan (при повторе — в другой зоне).", res.VMID)),
+			i18n.Tf("VM %s is in an error state — %s", "ВМ %s в состоянии ошибки — %s", quoteCloud(res.VMID), res.Note),
+			i18n.Tf("Whether to delete it (destroy vm_id %s) — ask the person; then run deploy_plan again (in another zone if it repeats).", "Удалять ли её (destroy vm_id %s) — спросите человека; затем снова выполните deploy_plan (при повторе — в другой зоне).", quoteCloud(res.VMID))),
 			access.fields(map[string]any{"vm_id": res.VMID})), true
 	case "timeout":
 		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
-		hint := fmt.Sprintf("Call deploy_apply again with the same plan_id %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; whether to delete it instead (destroy vm_id %s) — ask the person.", planID, res.VMID)
+		hint := fmt.Sprintf("Call deploy_apply again with the same plan_id %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; whether to delete it instead (destroy vm_id %s) — ask the person.", planID, quoteCloud(res.VMID))
 		hint += access.note()
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", res.VMID, res.Note), hint), fields), true
+			i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", quoteCloud(res.VMID), res.Note), hint), fields), true
 	default:
 		// An adopted VM that is stopped (or stopping, shut off, …) does not
 		// start by itself: retrying the plan would answer the same.
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			fmt.Sprintf("VM %s is %s: %s", res.VMID, quoteCloud(res.Status), res.Note),
-			fmt.Sprintf("Ask the user to start it in the Cloud.ru console, then call deploy_apply again with the same plan_id %s; whether to delete it instead (destroy vm_id %s) — ask the person. Retrying before it runs answers the same.", planID, res.VMID)),
+			fmt.Sprintf("VM %s is %s: %s", quoteCloud(res.VMID), quoteCloud(res.Status), res.Note),
+			fmt.Sprintf("Ask the user to start it in the Cloud.ru console, then call deploy_apply again with the same plan_id %s; whether to delete it instead (destroy vm_id %s) — ask the person. Retrying before it runs answers the same.", planID, quoteCloud(res.VMID))),
 			access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})), true
 	}
 
@@ -1026,11 +1040,15 @@ func userKeyNames(keys []string) []any {
 // comment and the options are text of .evo/user_authorized_keys, which may
 // have come with a repository someone else wrote: quoted as data, as text
 // from the cloud is (quoteCloud; «Риск», conclusion 92). An entry that does
-// not parse is quoted whole.
+// not parse is never quoted raw, to avoid leaking unparsed key material or
+// comments.
 func keyName(entry string) string {
+	if images.ContainsUnsupportedDSAKey(entry, true) {
+		return i18n.T("unsupported ssh-dss (DSA) key", "неподдерживаемый ключ ssh-dss (DSA)")
+	}
 	pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(entry))
 	if err != nil {
-		return quoteCloud(entry)
+		return i18n.T("unrecognized SSH public key", "нераспознанный публичный SSH-ключ")
 	}
 	parts := []string{pub.Type(), ssh.FingerprintSHA256(pub)}
 	if comment != "" {
@@ -1040,6 +1058,133 @@ func keyName(entry string) string {
 		parts = append(parts, "options "+quoteCloud(strings.Join(options, ",")))
 	}
 	return strings.Join(parts, " ")
+}
+
+func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
+	if plan == nil {
+		return nil
+	}
+	isEngineDeployKey := func(val string) bool {
+		return eng != nil && eng.SSHPubKey != "" && val == eng.SSHPubKey && !plan.CallerSSHKey && !plan.CallerMetaKey
+	}
+	checkKey := func(val string) error {
+		if val == "" {
+			return nil
+		}
+		if images.ContainsUnsupportedDSAKey(val, true) {
+			return errPlanUnsupportedDSAKey(plan.PlanID)
+		}
+		if isEngineDeployKey(val) {
+			return nil
+		}
+		if _, err := deployplan.ParseOwnerPublicKey(val); err != nil {
+			return errPlanInvalidSSHKey(plan.PlanID)
+		}
+		return nil
+	}
+
+	if err := checkKey(plan.PublicKey); err != nil {
+		return err
+	}
+
+	if plan.MetaSchemaVerified {
+		checked := make(map[string]bool, len(plan.SSHKeyFields))
+		for _, kf := range plan.SSHKeyFields {
+			checked[kf] = true
+			if err := checkKey(plan.MetaStatic[kf]); err != nil {
+				return err
+			}
+		}
+		if plan.SSHKeyFieldsComplete {
+			return nil
+		}
+		// Earlier planner versions could set MetaSchemaVerified and CallerMetaKey
+		// while leaving SSHKeyFields empty or incomplete for key-named fields
+		// declared with non-"text" field types (such as "string" or "email").
+		// When SSHKeyFieldsComplete is false, also check well-known key field
+		// names (never plain text fields like description).
+		keyNames := make([]string, 0, len(plan.MetaStatic))
+		for k := range plan.MetaStatic {
+			if !checked[k] && images.IsKeyMetadataFieldName(k) {
+				keyNames = append(keyNames, k)
+			}
+		}
+		slices.Sort(keyNames)
+		for _, k := range keyNames {
+			v := plan.MetaStatic[k]
+			if v == "" {
+				continue
+			}
+			if images.ContainsUnsupportedDSAKey(v, true) {
+				return errPlanUnsupportedDSAKey(plan.PlanID)
+			}
+			if plan.CallerMetaKey {
+				if err := checkKey(v); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	checked := make(map[string]bool, len(plan.SSHKeyFields)+3)
+	for _, kf := range plan.SSHKeyFields {
+		checked[kf] = true
+		if err := checkKey(plan.MetaStatic[kf]); err != nil {
+			return err
+		}
+	}
+
+	keys := make([]string, 0, len(plan.MetaStatic))
+	for k := range plan.MetaStatic {
+		if !checked[k] {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if !images.IsKeyMetadataFieldName(k) {
+			continue
+		}
+		checked[k] = true
+		if err := checkKey(plan.MetaStatic[k]); err != nil {
+			return err
+		}
+	}
+	for _, k := range keys {
+		if checked[k] {
+			continue
+		}
+		v := plan.MetaStatic[k]
+		if v == "" {
+			continue
+		}
+		if images.ContainsUnsupportedDSAKey(v, true) {
+			return errPlanUnsupportedDSAKey(plan.PlanID)
+		}
+		if images.LooksLikeSSHPublicKey(v) {
+			if err := checkKey(v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func errPlanUnsupportedDSAKey(planID string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("plan %s uses unsupported SSH key algorithm ssh-dss (DSA)",
+			"план %s использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", planID),
+		i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or use an RSA/ECDSA OpenSSH .pub key, then run deploy_plan (evo deploy plan) again and apply the new plan.",
+			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или используйте публичный ключ RSA или ECDSA из файла .pub, затем заново выполните deploy_plan (evo deploy plan) и примените новый план."))
+}
+
+func errPlanInvalidSSHKey(planID string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("plan %s contains an invalid or unsupported public SSH key",
+			"план %s содержит некорректный или неподдерживаемый публичный SSH-ключ", planID),
+		i18n.T("Supply a valid Ed25519, RSA, or ECDSA OpenSSH .pub key (DSA/ssh-dss is not supported), then run deploy_plan (evo deploy plan) again and apply the new plan.",
+			"Укажите корректный публичный SSH-ключ OpenSSH формата Ed25519, RSA или ECDSA из файла .pub (DSA/ssh-dss не поддерживается), затем заново выполните deploy_plan (evo deploy plan) и примените новый план."))
 }
 
 func mergeStrings(a, b []string) []string {

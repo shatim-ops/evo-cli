@@ -115,7 +115,7 @@ func budgetComputeRegistry(t *testing.T, cloud *faultCloud, dir string, timings 
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: faultProject, Region: faultZone, ImageID: faultImage,
-				Flavor: "low-1-1", DiskSize: 10, KeyID: "k", Secret: "s"},
+				Flavor: "low-1-1", DiskSize: 10, KeyID: "k", Secret: "fixture-budget-secret"},
 			Auth:      staticToken{},
 			Cloud:     cloud,
 			Printer:   output.NewWithWriter(&buf, output.ModeText, false),
@@ -166,7 +166,7 @@ func budgetAPIRegistry(t *testing.T, a *faultAPI) *Registry {
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
-			Config:   config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s"},
+			Config:   config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "fixture-budget-secret"},
 			Auth:     staticToken{},
 			Cloud:    cloud,
 			Printer:  output.NewWithWriter(&buf, output.ModeText, false),

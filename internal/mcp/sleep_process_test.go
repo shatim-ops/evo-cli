@@ -61,7 +61,7 @@ func TestSleepChild(t *testing.T) {
 		t.Skip("the child of TestStdio_CallSurvivesTheProcessStopped")
 	}
 	httpretry.DefaultBase = toCloud{addr: addr}
-	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "s"}, nil, auth.FileCache{Path: filepath.Join(t.TempDir(), "token.json")})
+	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "fixture-iam-secret"}, nil, auth.FileCache{Path: filepath.Join(t.TempDir(), "token.json")})
 	// Held for the test, as cli.tokenProvider holds it for the process:
 	// the renewal of a refused token finds live providers only (weak).
 	t.Cleanup(func() { runtime.KeepAlive(p) })

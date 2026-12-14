@@ -220,7 +220,7 @@ func raRegistry(tb testing.TB, api http.RoundTripper, cloud provision.CloudAPI, 
 	tb.Cleanup(func() { httpretry.DefaultBase = old })
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
-		c := config.Config{ProjectID: raProject, KeyID: "k", Secret: "s"}
+		c := config.Config{ProjectID: raProject, KeyID: "k", Secret: "fixture-ra-secret"}
 		if cfg != nil {
 			cfg(&c)
 		}
@@ -813,7 +813,7 @@ func TestK8s_NotesInCLIWords(t *testing.T) {
 			[]string{"evo k8s create", "--yes", "evo k8s get", "evo k8s add-nodepool"}},
 		{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "confirmed": true},
 			[]string{"k8s_get", "k8s_kubeconfig"},
-			[]string{"evo k8s get " + raCluster, "evo k8s kubeconfig " + raCluster}},
+			[]string{"evo k8s get '" + raCluster + "'", "evo k8s kubeconfig '" + raCluster + "'"}},
 		{"k8s_add_nodepool", map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1", "confirmed": true},
 			[]string{"k8s_nodepools"},
 			[]string{"evo k8s nodepools " + raCluster}},
@@ -859,7 +859,7 @@ func TestK8s_NotesInCLIWords(t *testing.T) {
 }
 
 // raS3 gives the configuration S3 keys: a manifest's bucket is looked up.
-func raS3(c *config.Config) { c.S3 = config.S3Config{AccessKey: "a", SecretKey: "s"} }
+func raS3(c *config.Config) { c.S3 = config.S3Config{AccessKey: "a", SecretKey: "fixture-s3-secret"} }
 
 // D19 for stacks: an s3 object of the manifest with a bucket name S3 cannot
 // take ("../x") passed stack_plan; stack_apply then created the VM and the

@@ -50,7 +50,7 @@ func TestUntrusted_EveryToolMarksTheAlwaysFields(t *testing.T) {
 	faultToolsIsolate(t)
 	api := &oddAPI{status: http.StatusOK, body: hostileBody()}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	seen := 0
 	for _, tl := range r.Tools() {

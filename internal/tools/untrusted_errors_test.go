@@ -80,7 +80,7 @@ func TestUntrustedNames_OneLineInErrorsOfABrokenRead(t *testing.T) {
 			for _, args := range []map[string]any{requiredArgs(tl), withFlags(tl, requiredArgs(tl))} {
 				api := &brokenAfterAPI{body: body, from: from}
 				cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-				cloud.SetToken("t")
+				cloud.SetToken("fixture-test-token")
 				cloud.Backoff = 1
 				r := raRegistry(t, api, cloud, nil)
 				m, text, _ := callNamed(t, r, tl.Name, args)

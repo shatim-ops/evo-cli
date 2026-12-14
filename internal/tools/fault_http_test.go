@@ -518,7 +518,7 @@ func faultAPIRegistry(t *testing.T, a *faultAPI) *Registry {
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
-			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
+			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "fixture-fault-secret",
 				S3: config.S3Config{AccessKey: "fault-access", SecretKey: "fault-secret"}},
 			Auth:     staticToken{},
 			Cloud:    cloud,

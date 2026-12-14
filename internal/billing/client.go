@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -97,16 +98,18 @@ func (c *Client) get(ctx context.Context, u string) ([]byte, int, error) {
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return clierrors.Cloud("billing", status, msg)
+	return clierrors.CloudWithExtra("billing", status, msg, c.token)
 }
 
 // ErrNoAgreement is the error of a consumption call with neither an
@@ -137,7 +140,7 @@ func ErrBalanceNoAgreement() error {
 // role that may read this filter, as the audit client does for its 403.
 func (c *Client) consumptionError(status int, body []byte) error {
 	if status != http.StatusForbidden {
-		return apiError(status, body)
+		return c.apiError(status, body)
 	}
 	if c.agreementID == "" {
 		return clierrors.CloudNote(clierrors.CodeAPIError, "billing", status,
@@ -148,7 +151,7 @@ func (c *Client) consumptionError(status int, body []byte) error {
 	}
 	return clierrors.CloudNote(clierrors.CodeAPIError, "billing", status,
 		i18n.Tf("no access to the consumption of agreement %s: the key's role lacks it",
-			"нет доступа к потреблению договора %s: у роли ключа нет прав", c.agreementID),
+			"нет доступа к потреблению договора %s: у роли ключа нет прав", strconv.Quote(c.agreementID)),
 		i18n.T("Consumption of an agreement is read by the organization administrator (platform.customer.admin) or the cost administrator (platform.customer.expense-admin); a project administrator reads its project: unset CLOUDRU_AGREEMENT_ID, "+DocAPIStart+".",
 			"Потребление договора доступно администратору организации (platform.customer.admin) и администратору затрат (platform.customer.expense-admin); администратору проекта — потребление проекта: уберите CLOUDRU_AGREEMENT_ID, "+DocAPIStart+"."))
 }
@@ -164,7 +167,7 @@ func (c *Client) Balance(ctx context.Context) (map[string]any, error) {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {

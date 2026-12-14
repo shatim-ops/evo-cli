@@ -182,7 +182,7 @@ func (c *Client) walk(ctx context.Context, path string, query func() url.Values,
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(st, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(st, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		return page(data)
@@ -239,7 +239,7 @@ func (c *Client) CreateClusterAddon(ctx context.Context, req CreateClusterAddonR
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var r struct {
 		ID         string          `json:"id"`
@@ -273,7 +273,7 @@ func (c *Client) CreateClusterAddon(ctx context.Context, req CreateClusterAddonR
 	if r.Done != nil || r.ResourceID != "" || (r.Status == "" && r.ClusterID == "" && r.AppVersion == "" && r.Name == "") {
 		res := &ClusterAddonResult{OperationID: r.ID, ID: r.ResourceID, Done: r.Done != nil && *r.Done}
 		if len(r.Error) > 0 && string(r.Error) != "null" {
-			return res, fmt.Errorf("mk8s operation %s failed: %s", r.ID, r.Error)
+			return res, fmt.Errorf("mk8s operation %s failed: %s", strconv.Quote(r.ID), r.Error)
 		}
 		return res, nil
 	}

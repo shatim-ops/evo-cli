@@ -181,11 +181,11 @@ func classWorldRegistry(t *testing.T, api http.RoundTripper, cloud provision.Clo
 			Config: config.Config{
 				ProjectID:   raProject,
 				KeyID:       "k",
-				Secret:      "s",
+				Secret:      "fixture-untrusted-secret",
 				Region:      zone,
 				Image:       "ubuntu-22.04",
 				ComposeFile: compose,
-				S3:          config.S3Config{Endpoint: "https://s3.example.invalid", AccessKey: "a", SecretKey: "s", Region: "ru-central-1"},
+				S3:          config.S3Config{Endpoint: "https://s3.example.invalid", AccessKey: "a", SecretKey: "fixture-s3-secret", Region: "ru-central-1"},
 			},
 			Auth:     staticToken{},
 			Cloud:    cloud,
@@ -315,7 +315,7 @@ func TestUntrustedClass_CloudValueMarkedOrQuoted(t *testing.T) {
 		for _, status := range []int{http.StatusOK, http.StatusUnprocessableEntity} {
 			api := &countingRT{RoundTripper: &oddAPI{status: status, body: w.body}}
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-			cloud.SetToken("t")
+			cloud.SetToken("fixture-test-token")
 			cloud.Backoff = 1
 			r, stateDir := classWorldRegistry(t, api, cloud, w.zone, status != http.StatusOK)
 			for _, tl := range r.Tools() {
@@ -503,7 +503,7 @@ func TestUntrustedClass_VariantV_OnlyInMarkedDataAndCatchesProseMutation(t *test
 	body := mustJSON(t, keepIDs(hostileEverywhere(base, ""), ""))
 	api := &countingRT{RoundTripper: &oddAPI{status: http.StatusOK, body: body}}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	cloud.Backoff = 1
 	r, _ := classWorldRegistry(t, api, cloud, id, false)
 
