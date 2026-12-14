@@ -209,26 +209,34 @@ func idAcceptsName(tool, arg string) bool {
 // references declared by idAcceptsName and idWithoutFormat.
 func TestArgs_IDsDeclareTheirFormat(t *testing.T) {
 	seen := map[string]bool{}
-	for _, tl := range New(nil).Tools() {
-		props, _ := tl.InputSchema["properties"].(map[string]any)
-		for arg, pv := range props {
-			p, _ := pv.(map[string]any)
-			if typ, _ := p["type"].(string); typ != "string" || (arg != "id" && !strings.HasSuffix(arg, "_id")) {
-				continue
-			}
-			key := tl.Name + "." + arg
-			if idAcceptsName(tl.Name, arg) {
-				if p["format"] == "uuid" {
-					t.Errorf("%s: declared to accept a name, must not set format:uuid", key)
+	for _, bound := range []bool{false, true} {
+		mode := "unrestricted"
+		r := New(nil)
+		if bound {
+			mode = "project-bound"
+			r.SetProjectBound()
+		}
+		for _, tl := range r.Tools() {
+			props, _ := tl.InputSchema["properties"].(map[string]any)
+			for arg, pv := range props {
+				p, _ := pv.(map[string]any)
+				if typ, _ := p["type"].(string); typ != "string" || (arg != "id" && !strings.HasSuffix(arg, "_id")) {
+					continue
 				}
-				continue
-			}
-			if p["format"] != nil {
-				continue
-			}
-			seen[key] = true
-			if idWithoutFormat[key] == "" {
-				t.Errorf("%s: an id with no format in the schema — uuidProp, so CheckArgs refuses another form before the call", key)
+				key := tl.Name + "." + arg
+				if idAcceptsName(tl.Name, arg) {
+					if p["format"] == "uuid" {
+						t.Errorf("%s (%s): declared to accept a name, must not set format:uuid", key, mode)
+					}
+					continue
+				}
+				if p["format"] != nil {
+					continue
+				}
+				seen[key] = true
+				if idWithoutFormat[key] == "" {
+					t.Errorf("%s (%s): an id with no format in the schema — uuidProp, so CheckArgs refuses another form before the call", key, mode)
+				}
 			}
 		}
 	}

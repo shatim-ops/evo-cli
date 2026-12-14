@@ -631,7 +631,7 @@ func (r *Registry) SetProjectBound() {
 		t := &r.tools[i]
 		if t.Name == "stack_plan" {
 			props := t.InputSchema["properties"].(map[string]any)
-			props["project_id"] = withMinLength(strProp("Allowed project UUID for this stack. Defaults to the current project."))
+			props["project_id"] = withMinLength(uuidProp("Allowed project UUID for this stack. Defaults to the current project."))
 			t.Decl.IDArgs = append(slices.Clone(decls[t.Name].IDArgs), idArg{name: "project_id", why: whyProjectArg})
 		}
 		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {

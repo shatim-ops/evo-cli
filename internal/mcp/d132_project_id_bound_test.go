@@ -68,6 +68,7 @@ func TestD132_MCP_AllowProjectValidatesProjectIDBeforeCanonical(t *testing.T) {
 	policy := projectscope.New([]string{allowedID})
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv(config.EnvConfigDir, dir)
 
 	rt := &recordingFailRT{}
@@ -133,6 +134,7 @@ func TestD132_MCP_AllowProjectValidatesProjectIDBeforeCanonical(t *testing.T) {
 		{"history", map[string]any{}, true},
 		{"billing_consumption", map[string]any{"start": "2026-01-01"}, true},
 		{"billing_finops", map[string]any{}, true},
+		{"stack_plan", map[string]any{"manifest": map[string]any{"name": "example"}}, true},
 	}
 
 	invalidValues := []struct {
