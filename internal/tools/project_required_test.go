@@ -70,8 +70,13 @@ func fullArgs(tl Tool) map[string]any {
 		switch pm["type"] {
 		case "string":
 			args[k] = id
-			if pm["format"] == "cidr" {
+			switch pm["format"] {
+			case "cidr":
 				args[k] = "10.0.0.0/16"
+			case "plan-id":
+				args[k] = "plan-0123456789ab"
+			case "stack-job-id":
+				args[k] = "stk-0123456789"
 			}
 		case "integer", "number":
 			args[k] = float64(1)

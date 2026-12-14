@@ -442,7 +442,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 	hardBudget := isDelete || (decls[name].ReserveTarget != nil && decls[name].Irreversible)
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
-			if raw, ok := args["project_id"].(string); ok {
+			if raw, ok := args["project_id"].(string); ok && !r.argRefused(name, "project_id", raw) {
 				if id := projectscope.Canonical(raw); id != raw {
 					args["project_id"] = id
 				}
@@ -573,7 +573,7 @@ func (r *Registry) uncheckedTool(t Tool, h Handler) {
 			return inner(ctx, args)
 		}
 	}
-	r.unchecked[t.Name] = checkedVMGetSelector(t.Name, checkedCreateName(t.Name, next))
+	r.unchecked[t.Name] = checkedVMGetSelector(t.Name, checkedCreateName(t.Name, checkedExclusiveArgs(t.Name, next)))
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline
@@ -663,7 +663,7 @@ func (r *Registry) SetProjectBound() {
 		t := &r.tools[i]
 		if t.Name == "stack_plan" {
 			props := t.InputSchema["properties"].(map[string]any)
-			props["project_id"] = withMinLength(strProp("Allowed project UUID for this stack. Defaults to the current project."))
+			props["project_id"] = withMinLength(uuidProp("Allowed project UUID for this stack. Defaults to the current project."))
 			t.Decl.IDArgs = append(slices.Clone(decls[t.Name].IDArgs), idArg{name: "project_id", why: whyProjectArg})
 		}
 		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {
