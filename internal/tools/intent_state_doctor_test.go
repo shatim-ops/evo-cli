@@ -42,92 +42,109 @@ func TestIntentState_DoctorBackupByNameRequiresTargetAndCreatedState(t *testing.
 	for _, tc := range []struct {
 		name        string
 		target      string
-		listReply   string
-		wantStatus  string
-		wantPending int
-		wantFound   bool
+		listReply      string
+		wantStatus     string
+		wantPending    int
+		wantFound      bool
+		wantDetailSub  string
+		forbidUsableID bool
 	}{
 		{
-			name:        "other disk with same backup name stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-other","name":"daily","resource_id":"` + diskB + `","resource_type":"disk","state":"created"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "other disk with same backup name stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333301","name":"daily","resource_id":"` + diskB + `","resource_type":"disk","state":"created"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
-			name:        "wrong resource_type with same id stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-vm","name":"daily","resource_id":"` + diskA + `","resource_type":"virtual_machine","state":"created"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "wrong resource_type with same id stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333302","name":"daily","resource_id":"` + diskA + `","resource_type":"virtual_machine","state":"created"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
-			name:        "missing resource_type with same id stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-no-type","name":"daily","resource_id":"` + diskA + `","state":"created"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "missing resource_type with same id stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333303","name":"daily","resource_id":"` + diskA + `","state":"created"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
-			name:        "null resource_type with same id stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-null-type","name":"daily","resource_id":"` + diskA + `","resource_type":null,"state":"created"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "null resource_type with same id stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333304","name":"daily","resource_id":"` + diskA + `","resource_type":null,"state":"created"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
-			name:        "empty resource_type with same id stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-empty-type","name":"daily","resource_id":"` + diskA + `","resource_type":"","state":"created"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "empty resource_type with same id stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333305","name":"daily","resource_id":"` + diskA + `","resource_type":"","state":"created"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
-			name:        "missing resource_id stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-no-src","name":"daily","resource_type":"disk","state":"created"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "missing resource_id stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333306","name":"daily","resource_type":"disk","state":"created"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
-			name:        "same disk in creating state stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-creating","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"creating"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "same disk in creating state stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333307","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"creating"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			wantDetailSub:  "creating",
+			forbidUsableID: true,
 		},
 		{
-			name:        "same disk in updating state stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-updating","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"updating"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "same disk in updating state stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333308","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"updating"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			wantDetailSub:  "updating",
+			forbidUsableID: true,
 		},
 		{
-			name:        "same disk in error state stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-err","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"error"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "same disk in error state stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333309","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"error"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			wantDetailSub:  "error",
+			forbidUsableID: true,
 		},
 		{
-			name:        "same disk in error_creating state stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-err","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"error_creating"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "same disk in error_creating state stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333310","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"error_creating"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			wantDetailSub:  "error_creating",
+			forbidUsableID: true,
 		},
 		{
-			name:        "same disk deleted stays open",
-			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-del","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"deleted"}]}`,
-			wantStatus:  CheckWarn,
-			wantPending: 1,
+			name:           "same disk deleted stays open",
+			target:         "disk_id=" + diskA,
+			listReply:      `{"backups":[{"id":"33333333-3333-4333-8333-333333333311","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"deleted"}]}`,
+			wantStatus:     CheckWarn,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
 			name:        "same disk with resource_type disk created closes intent and logs backup id",
 			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-other","name":"daily","resource_id":"` + diskB + `","resource_type":"disk","state":"created"},{"id":"` + bkMine + `","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"created"}]}`,
+			listReply:   `{"backups":[{"id":"33333333-3333-4333-8333-333333333312","name":"daily","resource_id":"` + diskB + `","resource_type":"disk","state":"created"},{"id":"` + bkMine + `","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"created"}]}`,
 			wantStatus:  CheckOK,
 			wantPending: 0,
 			wantFound:   true,
@@ -143,6 +160,12 @@ func TestIntentState_DoctorBackupByNameRequiresTargetAndCreatedState(t *testing.
 			check := doctorCheckWithList(t, r, "backup_list", tc.listReply)
 			if check.Status != tc.wantStatus {
 				t.Errorf("doctor status = %v, want %v (%+v)", check.Status, tc.wantStatus, check)
+			}
+			if tc.forbidUsableID && strings.Contains(strings.ToLower(check.Detail), "usable backup id") {
+				t.Errorf("doctor failed on backup ID instead of state/source check: %+v", check)
+			}
+			if tc.wantDetailSub != "" && !strings.Contains(check.Detail, tc.wantDetailSub) {
+				t.Errorf("doctor detail = %q, want substring %q", check.Detail, tc.wantDetailSub)
 			}
 			if got := len(intent.Pending(dir)); got != tc.wantPending {
 				t.Errorf("pending intents = %d, want %d", got, tc.wantPending)

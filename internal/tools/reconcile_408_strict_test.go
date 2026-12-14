@@ -31,6 +31,9 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 	const diskUUIDUpper = "11111111-2222-4333-8444-5555555555AA"
 	const diskUUIDLower = "11111111-2222-4333-8444-5555555555aa"
 	const bkOK = "22222222-2222-4333-8444-555555555501"
+	const bkCand1 = "22222222-2222-4333-8444-555555555511"
+	const bkCand2 = "22222222-2222-4333-8444-555555555512"
+	const bkVM = "22222222-2222-4333-8444-555555555513"
 
 	cases := []struct {
 		name        string
@@ -42,23 +45,23 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 		{
 			name: "two matching candidates leave intent open",
 			afterList: `{"items":[` +
-				`{"id":"bk-1","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}},` +
-				`{"id":"bk-2","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}` +
+				`{"id":"` + bkCand1 + `","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}},` +
+				`{"id":"` + bkCand2 + `","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}` +
 				`],"total":2}`,
 			wantErr:     true,
 			wantPending: 1,
 		},
 		{
 			name:        "wrong resource_type leaves intent open",
-			afterList:   `{"items":[{"id":"bk-vm","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"virtual_machine"}}],"total":1}`,
+			afterList:   `{"items":[{"id":"` + bkVM + `","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"virtual_machine"}}],"total":1}`,
 			wantErr:     true,
 			wantPending: 1,
 		},
 		{
 			name: "exact match plus unknown-source same-name row leaves intent open",
 			afterList: `{"items":[` +
-				`{"id":"bk-1","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}},` +
-				`{"id":"bk-2","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `"}}` +
+				`{"id":"` + bkCand1 + `","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}},` +
+				`{"id":"` + bkCand2 + `","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `"}}` +
 				`],"total":2}`,
 			wantErr:     true,
 			wantPending: 1,
@@ -410,30 +413,36 @@ func TestDoctor_BackupCreate_IncompleteEvidenceAndUUIDCase(t *testing.T) {
 	const diskUUIDUpper = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
 	const diskUUIDLower = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	const bkUUIDOK = "22222222-2222-4333-8444-555555555502"
+	const bkUUID1 = "22222222-2222-4333-8444-555555555521"
+	const bkUUID2 = "22222222-2222-4333-8444-555555555522"
+	const bkUUIDCase = "22222222-2222-4333-8444-555555555523"
 
 	cases := []struct {
-		name        string
-		target      string
-		backups     []any
-		wantPending int
+		name           string
+		target         string
+		backups        []any
+		wantPending    int
+		forbidUsableID bool
 	}{
 		{
 			name:   "exact match plus row missing resource_type stays open",
 			target: "disk_id=" + diskUUIDLower,
 			backups: []any{
-				map[string]any{"id": "bk-1", "name": "daily", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
-				map[string]any{"id": "bk-2", "name": "daily", "state": "created", "resource_id": diskUUIDLower},
+				map[string]any{"id": bkUUID1, "name": "daily", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
+				map[string]any{"id": bkUUID2, "name": "daily", "state": "created", "resource_id": diskUUIDLower},
 			},
-			wantPending: 1,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
 			name:   "exact match plus row missing resource_id stays open",
 			target: "disk_id=" + diskUUIDLower,
 			backups: []any{
-				map[string]any{"id": "bk-1", "name": "daily", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
-				map[string]any{"id": "bk-2", "name": "daily", "state": "created", "resource_type": "disk"},
+				map[string]any{"id": bkUUID1, "name": "daily", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
+				map[string]any{"id": bkUUID2, "name": "daily", "state": "created", "resource_type": "disk"},
 			},
-			wantPending: 1,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 		{
 			name:   "whitespace-only backup id stays open",
@@ -455,9 +464,10 @@ func TestDoctor_BackupCreate_IncompleteEvidenceAndUUIDCase(t *testing.T) {
 			name:   "non-UUID identifier stays case-sensitive",
 			target: "disk_id=Disk-ABC",
 			backups: []any{
-				map[string]any{"id": "bk-nonuuid", "name": "daily", "state": "created", "resource_id": "disk-abc", "resource_type": "disk"},
+				map[string]any{"id": bkUUIDCase, "name": "daily", "state": "created", "resource_id": "disk-abc", "resource_type": "disk"},
 			},
-			wantPending: 1,
+			wantPending:    1,
+			forbidUsableID: true,
 		},
 	}
 
@@ -474,7 +484,10 @@ func TestDoctor_BackupCreate_IncompleteEvidenceAndUUIDCase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = doctorCheckWithList(t, r, "backup_list", string(bJSON))
+			check := doctorCheckWithList(t, r, "backup_list", string(bJSON))
+			if tc.forbidUsableID && strings.Contains(strings.ToLower(check.Detail), "usable backup id") {
+				t.Errorf("doctor failed on backup ID instead of source/uniqueness check: %+v", check)
+			}
 			pending := intent.Pending(dir)
 			if len(pending) != tc.wantPending {
 				t.Errorf("pending intents = %d, want %d", len(pending), tc.wantPending)
