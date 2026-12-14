@@ -17,6 +17,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 func TestVMTasksRateLimitedKeepsHint(t *testing.T) {
@@ -74,6 +75,60 @@ func TestVMTasksRateLimitedKeepsHint(t *testing.T) {
 		err := vmTasksError(clierrors.New(clierrors.CodeAPIRateLimited, secret, ""))
 		check(t, err, 0)
 	})
+}
+
+func TestVMTasksHTTP408PreservesTimeoutHint(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	const secret = "private-408-task-identity"
+	for _, tc := range []struct {
+		lang        string
+		wantMsgSub  []string
+		wantHintSub string
+		forbid      []string
+	}{
+		{lang: i18n.EN, wantMsgSub: []string{"timed out", "408"}, wantHintSub: "outcome is unknown", forbid: []string{"refused", "rejected", "отклонил запрос", "Отказ"}},
+		{lang: i18n.RU, wantMsgSub: []string{"таймаут", "408"}, wantHintSub: "исход операции неизвестен", forbid: []string{"отклонил запрос", "Отказ", "refused", "rejected"}},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusRequestTimeout)
+				fmt.Fprintf(w, `{"message":%q}`, secret)
+			})
+			defer srv.Close()
+
+			page, err := adapter.VMTasks(t.Context(), "proj-1", "00000000-0000-4000-8000-000000000001", 0, 100)
+			if page != nil || err == nil {
+				t.Fatalf("page=%v err=%v, want 408 error", page, err)
+			}
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) {
+				t.Fatalf("expected *CLIError, got %T (%v)", err, err)
+			}
+			if HTTPStatus(err) != http.StatusRequestTimeout {
+				t.Errorf("HTTPStatus = %d, want 408", HTTPStatus(err))
+			}
+			for _, sub := range tc.wantMsgSub {
+				if !strings.Contains(strings.ToLower(ce.Message), strings.ToLower(sub)) {
+					t.Errorf("Message = %q, want substring %q", ce.Message, sub)
+				}
+			}
+			if ce.Hint != clierrors.RequestTimeoutHint() || !strings.Contains(ce.Hint, tc.wantHintSub) {
+				t.Errorf("Hint = %q, want %q", ce.Hint, clierrors.RequestTimeoutHint())
+			}
+			full := ce.Message + "\n" + ce.Hint + "\n" + err.Error()
+			if strings.Contains(full, secret) {
+				t.Errorf("408 vmTasksError leaked body %q in:\n%s", secret, full)
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(full, bad) {
+					t.Errorf("408 vmTasksError must not contain %q in:\n%s", bad, full)
+				}
+			}
+		})
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

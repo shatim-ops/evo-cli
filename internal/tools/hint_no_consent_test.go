@@ -121,7 +121,7 @@ func TestHintAndNextArgs_NoReadyConsent(t *testing.T) {
 	for _, status := range []int{http.StatusOK, http.StatusUnprocessableEntity, http.StatusNotFound} {
 		api := &oddAPI{status: status, body: body}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		cloud.Backoff = 1
 		r, stateDir := classWorldRegistry(t, api, cloud, "00000000-0000-4000-8000-0000000000f1", status != http.StatusOK)
 		for _, tl := range r.Tools() {

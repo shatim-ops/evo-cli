@@ -42,7 +42,7 @@ func waitingRegistry(t *testing.T, api http.RoundTripper) *Registry {
 	httpretry.DefaultBase = api
 	t.Cleanup(func() { httpretry.DefaultBase = old })
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{Config: config.Config{ProjectID: raProject, KeyID: "k", Secret: "s"}, Auth: staticToken{}, Cloud: cloud,

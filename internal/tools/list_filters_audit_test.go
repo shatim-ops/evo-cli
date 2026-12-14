@@ -26,7 +26,7 @@ func filterRegistry(t *testing.T) *Registry {
 	t.Setenv("USERPROFILE", home)
 	api := newEveryArrayAPI(t)
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	return raRegistry(t, api, cloud, nil)
 }
 

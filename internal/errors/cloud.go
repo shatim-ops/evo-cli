@@ -6,6 +6,7 @@ package errors
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -23,17 +24,32 @@ type CloudError struct {
 
 // Error renders the cloud response in the active CLI language.
 func (e *CloudError) Error() string {
-	if strings.TrimSpace(e.Body) == "" {
+	body := SanitizeCloudBody(e.Body)
+	if e.Status == http.StatusRequestTimeout {
+		if strings.TrimSpace(body) == "" {
+			return i18n.Tf(
+				"%s API %d: request timed out",
+				"Истёк таймаут запроса (%s API %d).",
+				e.Service, e.Status,
+			)
+		}
+		return i18n.Tf(
+			"%s API %d (request timed out): %s",
+			"Истёк таймаут запроса (%s API %d). Ответ облака: «%s»",
+			e.Service, e.Status, body,
+		)
+	}
+	if strings.TrimSpace(body) == "" {
 		return i18n.Tf(
 			"%s API %d: %s",
 			"Cloud.ru отклонил запрос (%s API %d).%s",
-			e.Service, e.Status, i18n.T(e.Body, ""),
+			e.Service, e.Status, i18n.T(body, ""),
 		)
 	}
 	return i18n.Tf(
 		"%s API %d: %s",
 		"Cloud.ru отклонил запрос (%s API %d). Ответ облака: «%s»",
-		e.Service, e.Status, e.Body,
+		e.Service, e.Status, body,
 	)
 }
 
@@ -42,8 +58,16 @@ func (e *CloudError) Error() string {
 // mapped code and hint wrapping the *CloudError; otherwise it returns the
 // *CloudError itself.
 func Cloud(service string, status int, body string) error {
-	ce := &CloudError{Service: service, Status: status, Body: body}
-	if code, hint, ok := matchCloudKnown(service, status, body); ok {
+	return CloudWithExtra(service, status, body)
+}
+
+// CloudWithExtra is like Cloud, additionally masking any caller-supplied
+// active secrets (such as the client's current bearer token or secret key)
+// regardless of global registry eviction.
+func CloudWithExtra(service string, status int, body string, extraSecrets ...string) error {
+	clean := SanitizeCloudBodyWithExtra(body, extraSecrets...)
+	ce := &CloudError{Service: service, Status: status, Body: clean}
+	if code, hint, ok := matchCloudKnown(service, status, clean); ok {
 		return Wrap(code, ce.Error(), hint, ce)
 	}
 	return ce
