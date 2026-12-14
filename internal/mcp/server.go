@@ -800,6 +800,15 @@ const approvalNote = "Stop here. Show this preview to the user and ask for expli
 	"Call again with confirmed=true only after the user approved this action in the conversation; never decide it yourself. " +
 	"An empty list immediately after an interrupted request does not prove that the cloud rejected it. Never pass retry_confirmation without fresh, explicit user approval for one additional send."
 
+// approvalNoteDeployPreview goes into a deploy confirmation_required answer
+// that carries a one-use preview_token: confirming deploy requires both
+// confirmed=true and the returned preview_token so a caller following the
+// preview instruction does not trigger a spurious target_changed_since_consent
+// refusal when parameters are unchanged.
+const approvalNoteDeployPreview = "Stop here. Show this preview to the user and ask for explicit approval. " +
+	"Call again with confirmed=true and the returned preview_token only after the user approved this action in the conversation; never decide it yourself. " +
+	"An empty list immediately after an interrupted request does not prove that the cloud rejected it. Never pass retry_confirmation without fresh, explicit user approval for one additional send."
+
 // approvalNoteDestroyTarget goes into an untargeted destroy preview over MCP
 // when a deployment VM is recorded in the server's folder: H15 rejects
 // confirmed=true without an explicit target with USAGE, so the preview directs
@@ -841,6 +850,8 @@ func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 	}
 	note := approvalNote
 	switch {
+	case tool == "deploy" && hasPreviewToken(obj):
+		note = approvalNoteDeployPreview
 	case isUntargetedDestroy(tool, args) && hasPreviewVMTarget(obj):
 		note = approvalNoteDestroyTarget
 	case isNamedDestroy(tool, args) && hasPreviewTargetID(obj):
@@ -852,6 +863,11 @@ func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 		return text
 	}
 	return string(b)
+}
+
+func hasPreviewToken(obj map[string]any) bool {
+	tok, _ := obj["preview_token"].(string)
+	return strings.TrimSpace(tok) != ""
 }
 
 func isUntargetedDestroy(tool string, args map[string]any) bool {

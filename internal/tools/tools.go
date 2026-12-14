@@ -52,7 +52,7 @@ func (s *Registry) registerTools() {
 	s.tools = []Tool{
 		{
 			Name:        "deploy",
-			Description: "Deploy the local compose project to a VM evo-<project_name> (billed) with public IP; uploads the compose files over SSH. Ports open from cidr in the zone's shared security group. Works in evo's directory (MCP: server's). Updates ask (compose_changed).",
+			Description: "Deploy the local compose project to a VM evo-<project_name> (billed) with public IP; uploads the compose files over SSH. Ports open from cidr in the zone's shared security group. Works in evo's directory (MCP: server's). Updates ask (compose_changed). Pass preview_token.",
 			InputSchema: objSchema(map[string]any{
 				"compose_file":  strProp("docker-compose.yml"),
 				"flavor":        strProp("'auto'"),
@@ -64,7 +64,7 @@ func (s *Registry) registerTools() {
 				"force":         boolProp("Redeploy"),
 				"cidr":          cidrProp(portsCidrDesc),
 				"compose_hash":  strProp("Hash"),
-				"preview_token": strProp("One-use preview token"),
+				"preview_token": strProp("Pass with confirmed=true"),
 				"confirmed":     confirmedProp(),
 			}),
 		},

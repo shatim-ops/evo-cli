@@ -587,3 +587,141 @@ func TestMCPDeploy_NetworkChangesRequireFreshConsent(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPDeploy_InitialApprovalHintMentionsPreviewTokenAndConfirmsOnFirstTry(t *testing.T) {
+	const (
+		zoneID  = "00000000-0000-4000-8000-000000000002"
+		imageID = "00000000-0000-4000-8000-0000000000a1"
+		subnetA = "00000000-0000-4000-8000-0000000000b1"
+		sgA     = "00000000-0000-4000-8000-0000000000c1"
+	)
+
+	for _, bound := range []bool{false, true} {
+		mode := "unrestricted"
+		if bound {
+			mode = "allow_project"
+		}
+		t.Run(mode+"/create", func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv(config.EnvConfigDir, filepath.Join(dir, "cfg"))
+			composePath := filepath.Join(dir, "docker-compose.yml")
+			if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cloud := &deployNetworkCloud{
+				subnets: []*provision.Subnet{{ID: subnetA, Name: "default", AvailabilityZoneID: zoneID}},
+				sgs:     []*provision.SecurityGroup{{ID: sgA, Name: "default", Default: true, AvailabilityZoneID: zoneID}},
+			}
+			policy := projectscope.New([]string{stateEast})
+			srv := New(func(over map[string]any) (*engine.Engine, error) {
+				project, _ := over["ProjectID"].(string)
+				if project == "" {
+					project = stateEast
+				}
+				if bound && !policy.Allows(project) {
+					return nil, tools.ErrProjectNotAllowed
+				}
+				cfg := config.Config{
+					ProjectID:   project,
+					Region:      zoneID,
+					ImageID:     imageID,
+					Flavor:      "lowcost10-1-1",
+					ComposeFile: composePath,
+					ProjectName: "app",
+					KeyID:       "fixture-key",
+					Secret:      "fixture-secret",
+				}
+				return &engine.Engine{
+					Config:       cfg,
+					StateDir:     dir,
+					Cloud:        cloud,
+					Auth:         breakToken{},
+					Deployer:     cloud,
+					Stages:       cloud,
+					SSHKeyLoader: func() ([]byte, string, error) { return []byte("k"), "ssh-ed25519 AAAA", nil },
+					SSHDial:      func(context.Context, string) error { return nil },
+				}, nil
+			}, "test")
+			srv.SetStateDir(dir)
+			if bound {
+				srv.SetProjectPolicy(policy)
+			}
+
+			h := NewHTTPHandler(srv, HTTPOptions{BearerToken: testToken})
+			ts := httptest.NewServer(h)
+			defer ts.Close()
+			defer h.Close()
+
+			sid := httpInitSession(t, ts)
+			prev, prevErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast})
+			tok, _ := prev["preview_token"].(string)
+			approval, _ := prev["approval"].(string)
+			if !prevErr || prev["status"] != "confirmation_required" || tok == "" {
+				t.Fatalf("initial preview = %v (err=%t), want confirmation_required with preview_token", prev, prevErr)
+			}
+			if !strings.Contains(approval, "confirmed=true") || !strings.Contains(approval, "preview_token") {
+				t.Fatalf("initial deploy approval = %q, want both confirmed=true and preview_token", approval)
+			}
+			if approval != approvalNoteDeployPreview {
+				t.Fatalf("initial deploy approval = %q, want approvalNoteDeployPreview", approval)
+			}
+
+			// Repeat with unchanged params + confirmed=true + returned preview_token:
+			// consent must pass on the first attempt without target_changed_since_consent.
+			okAns, okErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{
+				"project_id":    stateEast,
+				"confirmed":     true,
+				"preview_token": tok,
+			})
+			if okErr || okAns["status"] != "ok" || okAns["target_changed_since_consent"] != nil {
+				t.Fatalf("confirmed deploy = %v (err=%t), want status=ok on first try", okAns, okErr)
+			}
+			cloud.mu.Lock()
+			fipAfter, vmAfter := cloud.fipCreates, cloud.vmCreates
+			cloud.mu.Unlock()
+			if fipAfter != 1 || vmAfter != 1 {
+				t.Fatalf("confirmed deploy creates = (fip=%d, vm=%d), want (1, 1)", fipAfter, vmAfter)
+			}
+		})
+
+		t.Run(mode+"/update", func(t *testing.T) {
+			w := deploymentWorld(t, bound)
+			rec := localVM("vm-u1", stateEast)
+			rec.ComposePath = w.file
+			w.save(rec)
+
+			h := NewHTTPHandler(w.server, HTTPOptions{BearerToken: testToken})
+			ts := httptest.NewServer(h)
+			defer ts.Close()
+			defer h.Close()
+
+			sid := httpInitSession(t, ts)
+			prev, prevErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{"project_id": stateEast})
+			tok, _ := prev["preview_token"].(string)
+			approval, _ := prev["approval"].(string)
+			if !prevErr || prev["status"] != "confirmation_required" || tok == "" {
+				t.Fatalf("initial update preview = %v (err=%t), want confirmation_required with preview_token", prev, prevErr)
+			}
+			if !strings.Contains(approval, "confirmed=true") || !strings.Contains(approval, "preview_token") {
+				t.Fatalf("initial update deploy approval = %q, want both confirmed=true and preview_token", approval)
+			}
+			if approval != approvalNoteDeployPreview {
+				t.Fatalf("initial update deploy approval = %q, want approvalNoteDeployPreview", approval)
+			}
+
+			okAns, okErr := httpSessionToolCall(t, ts, sid, "deploy", map[string]any{
+				"project_id":    stateEast,
+				"confirmed":     true,
+				"preview_token": tok,
+			})
+			if okErr || okAns["status"] != "ok" || okAns["target_changed_since_consent"] != nil {
+				t.Fatalf("confirmed update deploy = %v (err=%t), want status=ok on first try", okAns, okErr)
+			}
+			if got := len(w.backends[stateEast].connections); got == 0 {
+				t.Fatalf("confirmed update deploy connections = %d, want > 0", got)
+			}
+		})
+	}
+}

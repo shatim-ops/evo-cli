@@ -156,6 +156,14 @@ func TestDeploy_CreateRequestUsesNamesAndZoneNetwork(t *testing.T) {
 	}
 }
 
+func resolveNetworkForTest(ctx context.Context, eng *Engine, projectID, zoneRef string) (vmNetwork, error) {
+	n, err := eng.selectNetwork(ctx, projectID, zoneRef)
+	if err == nil {
+		n.warnGroupRules(ctx, eng)
+	}
+	return n, err
+}
+
 func TestResolveNetwork_NoSubnetInZone(t *testing.T) {
 	cloud := &mockCloudAPI{
 		listAvailabilityZonesFn: func(context.Context) ([]*provision.AvailabilityZone, error) {
@@ -166,7 +174,7 @@ func TestResolveNetwork_NoSubnetInZone(t *testing.T) {
 		},
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
-	if _, err := eng.resolveNetwork(context.Background(), "p", "z3"); err == nil {
+	if _, err := resolveNetworkForTest(context.Background(), eng, "p", "z3"); err == nil {
 		t.Fatal("want an error when no subnet matches the zone, a VM in another zone's subnet does not boot")
 	}
 }
@@ -185,7 +193,7 @@ func TestResolveNetwork_ClosedZone(t *testing.T) {
 		},
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
-	_, err := eng.resolveNetwork(context.Background(), "p", "z1")
+	_, err := resolveNetworkForTest(context.Background(), eng, "p", "z1")
 	var ce *clerrors.CLIError
 	if !errors.As(err, &ce) || ce.Code != clerrors.CodeConfigInvalid || !strings.Contains(ce.Hint, "ru.AZ-2") {
 		t.Errorf("err = %v", err)
@@ -208,7 +216,7 @@ func TestResolveNetwork_ZoneByName(t *testing.T) {
 		},
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
-	n, err := eng.resolveNetwork(context.Background(), "p", "ru.AZ-2")
+	n, err := resolveNetworkForTest(context.Background(), eng, "p", "ru.AZ-2")
 	if err != nil || n.ZoneID != "z2" || n.ZoneName != "ru.AZ-2" || n.SubnetID != "sn-2" || n.SecurityGroupID != "sg-2" {
 		t.Errorf("network %+v, err %v", n, err)
 	}
@@ -236,7 +244,7 @@ func TestResolveNetwork_SubnetDefaultAndDNSWarning(t *testing.T) {
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
 	var buf bytes.Buffer
 	eng.Printer = output.NewWithWriter(&buf, output.ModePlain, false)
-	n, err := eng.resolveNetwork(context.Background(), "p", "z2")
+	n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
 	if err != nil || n.SubnetID != "sn-main" {
 		t.Fatalf("subnet = %q, %v; want the zone's main subnet", n.SubnetID, err)
 	}
@@ -282,7 +290,7 @@ func TestResolveNetwork_GroupRulesWarning(t *testing.T) {
 				eng, _ := newTestEngine(t, cloud, newMockDeployer())
 				var buf bytes.Buffer
 				eng.Printer = output.NewWithWriter(&buf, output.ModePlain, false)
-				if _, err := eng.resolveNetwork(context.Background(), "p", "z2"); err != nil {
+				if _, err := resolveNetworkForTest(context.Background(), eng, "p", "z2"); err != nil {
 					t.Fatal(err)
 				}
 				out := buf.String()
@@ -363,7 +371,7 @@ func TestResolveNetwork_MultipleSecurityGroupsQuotesNames(t *testing.T) {
 			eng, _ := newTestEngine(t, cloud, newMockDeployer())
 			var buf bytes.Buffer
 			eng.Printer = output.NewWithWriter(&buf, output.ModePlain, false)
-			n, err := eng.resolveNetwork(context.Background(), "p", "z2")
+			n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -448,7 +456,7 @@ func TestResolveNetwork_SecurityGroupChoice(t *testing.T) {
 			}
 			eng, _ := newTestEngine(t, cloud, newMockDeployer())
 			eng.Config.SecurityGroup = tc.configured
-			n, err := eng.resolveNetwork(context.Background(), "p", "z2")
+			n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("want an error, got group %s", n.SecurityGroupID)
@@ -491,7 +499,7 @@ func TestResolveNetwork_SecurityGroupFromProjectFile(t *testing.T) {
 	}
 	eng, _ := newTestEngine(t, cloud, newMockDeployer())
 	eng.Config.SecurityGroup = cfg.SecurityGroup
-	n, err := eng.resolveNetwork(context.Background(), "p", "z2")
+	n, err := resolveNetworkForTest(context.Background(), eng, "p", "z2")
 	if err != nil || n.SecurityGroupID != "sg-web" {
 		t.Fatalf("group = %q, %v; want sg-web from .evo.yaml", n.SecurityGroupID, err)
 	}
