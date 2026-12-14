@@ -339,11 +339,15 @@ func MarkCutSend(in Intent, at time.Time) {
 	_ = write(in)
 }
 
-// MarkFloatingIPRetained records on a held delete intent that a retained
-// floating IP was observed before the VM finished disappearing.
-func MarkFloatingIPRetained(in Intent) {
+// MarkFloatingIPRetained durably records on a delete intent that a retained
+// floating IP was observed before VM deletion. An error means the marker was
+// not written and the caller must not proceed with VM deletion.
+func MarkFloatingIPRetained(in Intent) error {
 	in.FloatingIPRetained = true
-	_ = write(in)
+	if err := write(in); err != nil {
+		return notWritten(in.Dir, err)
+	}
+	return nil
 }
 
 // End marks the record in as a call that returned with its outcome not
@@ -651,7 +655,7 @@ func readReceipt(file, id string) (Intent, error) {
 	if err := json.Unmarshal(data, &in); err != nil {
 		return in, err
 	}
-	if in.ID != id {
+	if in.ID != id || strings.TrimSpace(in.Tool) == "" {
 		return in, os.ErrInvalid
 	}
 	return in, nil

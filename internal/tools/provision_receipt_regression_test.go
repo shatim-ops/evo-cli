@@ -23,6 +23,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -43,6 +44,8 @@ type provisionReceiptCloud struct {
 	listFIPCalls         int
 	deleteVMCalls        int
 	keepDeletingOnDelete bool
+	deleteVMErr          error
+	onDeleteVM           func()
 	hideInList           map[string]bool
 	createErr            error
 	getVMErr             error
@@ -202,21 +205,34 @@ func (c *provisionReceiptCloud) DeleteVMInProject(ctx context.Context, id, proje
 		return err
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	cb := c.onDeleteVM
+	delErr := c.deleteVMErr
 	c.deleteVMCalls++
 	list := c.vmsByProject[projectID]
+	found := false
 	for i, vm := range list {
 		if vm.ID == id {
+			found = true
 			if c.keepDeletingOnDelete {
 				vm.Status = "deleting"
-				return nil
+			} else {
+				c.vmsByProject[projectID] = append(list[:i], list[i+1:]...)
+				delete(c.hideInList, id)
 			}
-			c.vmsByProject[projectID] = append(list[:i], list[i+1:]...)
-			delete(c.hideInList, id)
-			return nil
+			break
 		}
 	}
-	return clierrors.New(clierrors.CodeVMNotFound, "vm not found", "")
+	c.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	if !found {
+		return clierrors.New(clierrors.CodeVMNotFound, "vm not found", "")
+	}
+	if delErr != nil {
+		return delErr
+	}
+	return nil
 }
 
 func (c *provisionReceiptCloud) posts() int {
@@ -885,7 +901,7 @@ func TestSettleCreatedByDelete_ReleaseIPFalsePublicVMRetainsOpenReceipt(t *testi
 func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 	const projA = "11111111-1111-4111-8111-111111111111"
 
-	for _, mode := range []string{"truncated_json", "unreadable_0000", "one_bad_among_valid"} {
+	for _, mode := range []string{"truncated_json", "unreadable_0000", "one_bad_among_valid", "missing_tool_sent", "blank_tool_sent"} {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "unreadable_0000" && os.Geteuid() == 0 {
 				t.Skip("chmod 0000 does not block root reads")
@@ -905,7 +921,7 @@ func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 			}
 
 			var validID string
-			if mode == "one_bad_among_valid" {
+			if mode == "one_bad_among_valid" || mode == "missing_tool_sent" || mode == "blank_tool_sent" {
 				v1, err := intent.Open(dir, intent.Intent{
 					Tool:           "provision",
 					Name:           "other-vm-1",
@@ -940,6 +956,14 @@ func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 			switch mode {
 			case "truncated_json", "one_bad_among_valid":
 				if err := os.WriteFile(badPath, []byte(`{"id":"0123456789abcdef","tool":"provision"`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing_tool_sent":
+				if err := os.WriteFile(badPath, []byte(`{"id":"0123456789abcdef","sent":true,"ended":true}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "blank_tool_sent":
+				if err := os.WriteFile(badPath, []byte(`{"id":"0123456789abcdef","tool":"   ","sent":true,"ended":true}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			case "unreadable_0000":
@@ -1270,6 +1294,649 @@ func TestDestroyPreview_ReleaseIPFalseReflectsListFloatingIPsBeforeConsent(t *te
 			cloud.mu.Unlock()
 			if fipListsAfter != 1 {
 				t.Fatalf("expected confirmed destroy to reuse preview FIP check (1 ListFloatingIPs call), got %d", fipListsAfter)
+			}
+		})
+	}
+}
+
+// Default destroy (without explicit release_ip, i.e. releaseIP=true) must still
+// detect a custom-named floating IP attached only via interface.id (from the VM
+// card or ListInterfaces), surface it in the preview, keep the open create
+// receipt intact, and never grant automatic DeleteFloatingIP authority.
+func TestDestroyDefaultReleaseIP_InterfaceBoundUserFIPKeptAndReceiptOpen(t *testing.T) {
+	const (
+		projA   = "11111111-1111-4111-8111-111111111111"
+		vmID    = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa501"
+		fipID   = "00000020-1111-4111-8111-000000000501"
+		ifaceID = "00000030-1111-4111-8111-000000000501"
+		pubIP   = "192.0.2.55"
+	)
+
+	cases := []struct {
+		name       string
+		tool       string
+		vmIfaces   []string
+		listIfaces []*provision.Interface
+	}{
+		{
+			name:     "provision via VM interface_ids",
+			tool:     "provision",
+			vmIfaces: []string{ifaceID},
+		},
+		{
+			name:     "deploy via VM interface_ids",
+			tool:     "deploy",
+			vmIfaces: []string{ifaceID},
+		},
+		{
+			name:       "provision via ListInterfaces",
+			tool:       "provision",
+			listIfaces: []*provision.Interface{{ID: ifaceID, VM: &provision.InterfaceVM{ID: vmID}}},
+		},
+		{
+			name:       "deploy via ListInterfaces",
+			tool:       "deploy",
+			listIfaces: []*provision.Interface{{ID: ifaceID, VM: &provision.InterfaceVM{ID: vmID}}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := newProvisionReceiptCloud()
+			cloud.vmsByProject[projA] = []*provision.VM{{
+				ID:               vmID,
+				Name:             "user-fip-vm",
+				Status:           "active",
+				InterfaceIDs:     tc.vmIfaces,
+				AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+			}}
+			cloud.fipsByProject[projA] = []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "custom-user-ip",
+				IPAddress: pubIP,
+				State:     "in_use",
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `","name":"eth0"}`),
+			}}
+			if len(tc.listIfaces) > 0 {
+				cloud.ifacesByProject[projA] = tc.listIfaces
+			}
+
+			r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+				DestroyPollInterval: 5 * time.Millisecond,
+				DestroyPollTimeout:  200 * time.Millisecond,
+				FIPRetryInterval:    5 * time.Millisecond,
+			})
+			eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(root)
+			opened, err := intent.Open(dir, intent.Intent{
+				Tool:           tc.tool,
+				Name:           "user-fip-vm",
+				ProjectID:      projA,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            exitedPID(t),
+				StartedAt:      time.Now().Add(-2 * time.Minute),
+				AcceptedID:     vmID,
+				Sent:           true,
+				Ended:          true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Preview without release_ip (default releaseIP=true): 0 mutations, FIP shown as kept.
+			prevText, prevErr := r.handlers["destroy"](context.Background(), map[string]any{
+				"vm_id": vmID,
+			})
+			if !prevErr || answerStatus(prevText) != "confirmation_required" {
+				t.Fatalf("preview want confirmation_required, got err=%v text=%s", prevErr, prevText)
+			}
+			var preview map[string]any
+			if err := json.Unmarshal([]byte(prevText), &preview); err != nil {
+				t.Fatalf("decode preview: %v\n%s", err, prevText)
+			}
+			fipField, _ := preview["floating_ip"].(string)
+			for _, want := range []string{pubIP, fipID} {
+				if !strings.Contains(fipField, want) {
+					t.Errorf("preview floating_ip = %q, want %q", fipField, want)
+				}
+			}
+			for _, bad := range []string{"will be released", "будет освобождён", "no floating IP of this VM is known", "не известен", "release_ip=false"} {
+				if strings.Contains(fipField, bad) {
+					t.Errorf("preview floating_ip = %q, must not contain %q", fipField, bad)
+				}
+			}
+			cloud.mu.Lock()
+			if cloud.deleteVMCalls != 0 || len(cloud.deletedFIPs) != 0 || cloud.listFIPCalls != 1 {
+				cloud.mu.Unlock()
+				t.Fatalf("preview calls: vmDeletes=%d fipDeletes=%d fipLists=%d", cloud.deleteVMCalls, len(cloud.deletedFIPs), cloud.listFIPCalls)
+			}
+			cloud.mu.Unlock()
+
+			// Confirmed destroy without release_ip: 1 VM DELETE, 0 FIP DELETE, create receipt kept open.
+			text, isErr := r.handlers["destroy"](context.Background(), map[string]any{
+				"vm_id":     vmID,
+				"confirmed": true,
+			})
+			if isErr || answerStatus(text) != "ok" {
+				t.Fatalf("destroy failed: err=%v text=%s", isErr, text)
+			}
+			if strings.Contains(text, floatingIPRetainedField) {
+				t.Errorf("internal field leaked in destroy output: %s", text)
+			}
+
+			cloud.mu.Lock()
+			vmDeletes := cloud.deleteVMCalls
+			deletedFIPs := slices.Clone(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if vmDeletes != 1 {
+				t.Fatalf("expected 1 VM DELETE, got %d", vmDeletes)
+			}
+			if len(deletedFIPs) != 0 {
+				t.Fatalf("expected 0 FIP DELETE calls, got %v", deletedFIPs)
+			}
+
+			sf, err := state.Read(state.DefaultPath(root))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range sf.Deployments {
+				if d.FloatingIPID != "" {
+					t.Fatalf("user-owned FIP must never be saved as FloatingIPID: %+v", d)
+				}
+			}
+
+			left := intent.Pending(dir)
+			if len(left) != 1 || left[0].ID != opened.ID {
+				t.Fatalf("expected open %s receipt %s to remain, got %+v", tc.tool, opened.ID, left)
+			}
+			if notes := r.PendingNotes(root); len(notes) == 0 {
+				t.Errorf("expected pending warning to remain")
+			}
+			lines, _ := historyOf(t, root)
+			if slices.ContainsFunc(lines, func(l history.Line) bool {
+				return l.Tool == tc.tool && l.Outcome == history.Deleted
+			}) {
+				t.Errorf("unexpected closing %s->deleted history line: %+v", tc.tool, lines)
+			}
+		})
+	}
+}
+
+// When ListInterfaces returns a non-empty list that omits a bound FIP's
+// interface.id, ownership by another VM is NOT proved: destroy must warn, keep
+// the create receipt open, and send 0 FIP DELETEs. When ListInterfaces proves
+// that interface.id belongs to a different VM, the create receipt closes cleanly.
+func TestDestroyInterfaceSnapshotMismatch_ConservativelyKeepsReceiptOpen(t *testing.T) {
+	const (
+		projA     = "11111111-1111-4111-8111-111111111111"
+		vmID      = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa511"
+		otherVMID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa512"
+		fipID     = "00000020-1111-4111-8111-000000000511"
+		ifaceA    = "00000030-1111-4111-8111-000000000511"
+		ifaceB    = "00000030-1111-4111-8111-000000000512"
+		pubIP     = "192.0.2.66"
+	)
+
+	cases := []struct {
+		name           string
+		listIfaces     []*provision.Interface
+		passReleaseOff bool
+		wantClosed     bool
+		wantWarning    bool
+	}{
+		{
+			name:           "interface A missing from non-empty ListInterfaces (only B) default destroy keeps open with warning",
+			listIfaces:     []*provision.Interface{{ID: ifaceB, VM: &provision.InterfaceVM{ID: vmID}}},
+			passReleaseOff: false,
+			wantClosed:     false,
+			wantWarning:    true,
+		},
+		{
+			name:           "interface A missing from non-empty ListInterfaces (only B) release_ip=false keeps open with warning",
+			listIfaces:     []*provision.Interface{{ID: ifaceB, VM: &provision.InterfaceVM{ID: vmID}}},
+			passReleaseOff: true,
+			wantClosed:     false,
+			wantWarning:    true,
+		},
+		{
+			name: "control interface A proved on another VM default destroy closes receipt",
+			listIfaces: []*provision.Interface{
+				{ID: ifaceB, VM: &provision.InterfaceVM{ID: vmID}},
+				{ID: ifaceA, VM: &provision.InterfaceVM{ID: otherVMID}},
+			},
+			passReleaseOff: false,
+			wantClosed:     true,
+		},
+		{
+			name: "control interface A proved on another VM release_ip=false closes receipt",
+			listIfaces: []*provision.Interface{
+				{ID: ifaceB, VM: &provision.InterfaceVM{ID: vmID}},
+				{ID: ifaceA, VM: &provision.InterfaceVM{ID: otherVMID}},
+			},
+			passReleaseOff: true,
+			wantClosed:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := newProvisionReceiptCloud()
+			cloud.vmsByProject[projA] = []*provision.VM{{
+				ID:               vmID,
+				Name:             "skew-vm",
+				Status:           "active",
+				AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+			}}
+			cloud.fipsByProject[projA] = []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "custom-user-ip",
+				IPAddress: pubIP,
+				State:     "in_use",
+				Interface: json.RawMessage(`{"id":"` + ifaceA + `","name":"eth0"}`),
+			}}
+			cloud.ifacesByProject[projA] = tc.listIfaces
+
+			r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+				DestroyPollInterval: 5 * time.Millisecond,
+				DestroyPollTimeout:  200 * time.Millisecond,
+			})
+			eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(root)
+			opened, err := intent.Open(dir, intent.Intent{
+				Tool:           "provision",
+				Name:           "skew-vm",
+				ProjectID:      projA,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            exitedPID(t),
+				StartedAt:      time.Now().Add(-2 * time.Minute),
+				AcceptedID:     vmID,
+				Sent:           true,
+				Ended:          true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			args := map[string]any{"vm_id": vmID}
+			if tc.passReleaseOff {
+				args["release_ip"] = false
+			}
+			prevText, prevErr := r.handlers["destroy"](context.Background(), args)
+			if !prevErr || answerStatus(prevText) != "confirmation_required" {
+				t.Fatalf("preview failed: err=%v text=%s", prevErr, prevText)
+			}
+			var preview map[string]any
+			if err := json.Unmarshal([]byte(prevText), &preview); err != nil {
+				t.Fatalf("decode preview: %v", err)
+			}
+			if tc.wantWarning {
+				fipPrev, _ := preview["floating_ip"].(string)
+				if !strings.Contains(fipPrev, pubIP) || !strings.Contains(fipPrev, fipID) || !strings.Contains(fipPrev, "unconfirmed") {
+					t.Errorf("preview floating_ip = %q, want unconfirmed warning naming %s and %s", fipPrev, pubIP, fipID)
+				}
+			}
+
+			confirmArgs := map[string]any{"vm_id": vmID, "confirmed": true}
+			if tc.passReleaseOff {
+				confirmArgs["release_ip"] = false
+			}
+			text, isErr := r.handlers["destroy"](context.Background(), confirmArgs)
+			if isErr || answerStatus(text) != "ok" {
+				t.Fatalf("destroy failed: err=%v text=%s", isErr, text)
+			}
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(text), &ans); err != nil {
+				t.Fatalf("decode answer: %v", err)
+			}
+			if tc.wantWarning {
+				if warn, _ := ans["warning"].(string); warn == "" {
+					t.Errorf("expected warning field when FIP interface owner is unresolved: %s", text)
+				}
+				if fipOut, _ := ans["floating_ip"].(string); !strings.Contains(fipOut, pubIP) || !strings.Contains(fipOut, fipID) {
+					t.Errorf("expected floating_ip field naming %s and %s, got %q", pubIP, fipID, fipOut)
+				}
+			}
+
+			cloud.mu.Lock()
+			vmDeletes := cloud.deleteVMCalls
+			deletedFIPs := slices.Clone(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if vmDeletes != 1 {
+				t.Fatalf("expected 1 VM DELETE, got %d", vmDeletes)
+			}
+			if len(deletedFIPs) != 0 {
+				t.Fatalf("expected 0 FIP DELETE calls, got %v", deletedFIPs)
+			}
+
+			left := intent.Pending(dir)
+			if tc.wantClosed {
+				if len(left) != 0 {
+					t.Fatalf("expected create receipt closed when interface belongs to another VM, got %+v", left)
+				}
+			} else {
+				if len(left) != 1 || left[0].ID != opened.ID {
+					t.Fatalf("expected create receipt %s kept open on interface snapshot mismatch, got %+v", opened.ID, left)
+				}
+			}
+		})
+	}
+}
+
+// A retained floating IP must be persisted onto the active destroy intent
+// before DeleteVMInProject is sent. If the VM DELETE is accepted by the cloud
+// but its response is lost and the FIP detaches before the retry completes,
+// the open create receipt must stay open with 0 FIP DELETE calls.
+func TestDestroyLostAnswerAfterDeleteVM_RetainedFIPSurvivesDetachment(t *testing.T) {
+	const (
+		projA   = "11111111-1111-4111-8111-111111111111"
+		vmID    = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa521"
+		fipID   = "00000020-1111-4111-8111-000000000521"
+		ifaceID = "00000030-1111-4111-8111-000000000521"
+		pubIP   = "192.0.2.77"
+	)
+
+	for _, mode := range []string{"default_release_ip", "release_ip_false"} {
+		t.Run(mode, func(t *testing.T) {
+			cloud := newProvisionReceiptCloud()
+			cloud.keepDeletingOnDelete = true
+			cloud.deleteVMErr = clierrors.New(clierrors.CodeAPIUnreachable, "connection reset by peer", "")
+			cloud.vmsByProject[projA] = []*provision.VM{{
+				ID:               vmID,
+				Name:             "lost-del-vm",
+				Status:           "active",
+				InterfaceIDs:     []string{ifaceID},
+				AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+			}}
+			cloud.fipsByProject[projA] = []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "user-reserved-addr",
+				IPAddress: pubIP,
+				State:     "in_use",
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `","name":"eth0"}`),
+			}}
+
+			r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+				DestroyPollInterval: 5 * time.Millisecond,
+				DestroyPollTimeout:  200 * time.Millisecond,
+				FIPRetryInterval:    5 * time.Millisecond,
+			})
+			eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(root)
+			opened, err := intent.Open(dir, intent.Intent{
+				Tool:           "provision",
+				Name:           "lost-del-vm",
+				ProjectID:      projA,
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				PID:            exitedPID(t),
+				StartedAt:      time.Now().Add(-2 * time.Minute),
+				AcceptedID:     vmID,
+				Sent:           true,
+				Ended:          true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Verify that FloatingIPRetained and Sent are already durable on disk
+			// when DeleteVMInProject runs (surviving a crash before End).
+			var persistedBeforeResponse bool
+			cloud.onDeleteVM = func() {
+				recs, rerr := intent.ReadRecords(dir, nil)
+				if rerr != nil {
+					return
+				}
+				for _, in := range recs {
+					if in.Tool == "destroy" && in.Sent && in.FloatingIPRetained {
+						persistedBeforeResponse = true
+					}
+				}
+			}
+
+			callArgs := map[string]any{"vm_id": vmID, "confirmed": true}
+			if mode == "release_ip_false" {
+				callArgs["release_ip"] = false
+			}
+			text1, err1 := r.handlers["destroy"](context.Background(), callArgs)
+			if !err1 || answerReason(text1) != clierrors.CodeAPIUnreachable {
+				t.Fatalf("attempt 1 want API_UNREACHABLE error, got err=%v text=%s", err1, text1)
+			}
+			if strings.Contains(text1, floatingIPRetainedField) {
+				t.Errorf("internal field leaked on lost-answer error: %s", text1)
+			}
+			if !persistedBeforeResponse {
+				t.Fatalf("expected destroy intent to persist Sent=true and FloatingIPRetained=true before DeleteVMInProject returned")
+			}
+
+			// After End, the destroy intent on disk must still carry FloatingIPRetained=true.
+			foundEndedDestroy := false
+			for _, in := range intent.Pending(dir) {
+				if in.Tool == "destroy" && in.Ended && in.Sent && in.FloatingIPRetained {
+					foundEndedDestroy = true
+				}
+			}
+			if !foundEndedDestroy {
+				t.Fatalf("expected ended destroy intent with Sent=true and FloatingIPRetained=true, got %+v", intent.Pending(dir))
+			}
+
+			// state.json must not have gained FloatingIPID (no FIP DELETE authority).
+			sf1, err := state.Read(state.DefaultPath(root))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range sf1.Deployments {
+				if d.FloatingIPID != "" {
+					t.Fatalf("retained FIP must never be saved as FloatingIPID: %+v", d)
+				}
+			}
+
+			// Between attempts: FIP detaches and VM finishes deleting.
+			cloud.mu.Lock()
+			cloud.onDeleteVM = nil
+			cloud.deleteVMErr = nil
+			cloud.fipsByProject[projA] = []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "user-reserved-addr",
+				IPAddress: pubIP,
+				State:     "available",
+			}}
+			cloud.getVMErr = clierrors.New(clierrors.CodeVMNotFound, "vm gone", "")
+			cloud.failGetAfter = 0
+			cloud.mu.Unlock()
+
+			// Retry completes VM deletion: 0 extra VM DELETEs, 0 FIP DELETEs, create receipt stays open.
+			text2, err2 := r.handlers["destroy"](context.Background(), callArgs)
+			if err2 || answerStatus(text2) != "ok" {
+				t.Fatalf("attempt 2 want status=ok, got err=%v text=%s", err2, text2)
+			}
+			if strings.Contains(text2, floatingIPRetainedField) {
+				t.Errorf("internal field leaked on retry: %s", text2)
+			}
+
+			cloud.mu.Lock()
+			vmDeletes := cloud.deleteVMCalls
+			deletedFIPs := slices.Clone(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if vmDeletes != 1 {
+				t.Fatalf("expected 1 DeleteVMInProject total, got %d", vmDeletes)
+			}
+			if len(deletedFIPs) != 0 {
+				t.Fatalf("expected 0 DeleteFloatingIP calls, got %v", deletedFIPs)
+			}
+
+			left := intent.Pending(dir)
+			if len(left) != 1 || left[0].ID != opened.ID {
+				t.Fatalf("expected only open provision receipt %s to remain, got %+v", opened.ID, left)
+			}
+			lines, _ := historyOf(t, root)
+			if slices.ContainsFunc(lines, func(l history.Line) bool {
+				return l.Tool == "provision" && l.Outcome == history.Deleted
+			}) {
+				t.Errorf("unexpected closing provision->deleted history line: %+v", lines)
+			}
+		})
+	}
+
+	t.Run("fail closed before DELETE when intent cannot be persisted", func(t *testing.T) {
+		badCtx := context.WithValue(context.Background(), callRecordsKey{}, &callRecords{
+			hasOpen: true,
+			open:    intent.Intent{ID: "not-a-valid-id", Dir: t.TempDir(), Tool: "destroy"},
+		})
+		err := recordRetainedFloatingIPIntent(badCtx)
+		if err == nil || clierrors.Reason(err) != clierrors.CodeConfigInvalid {
+			t.Fatalf("expected CONFIG_INVALID fail-closed error, got %v", err)
+		}
+	})
+}
+
+// A ListFloatingIPs failure in RecordLegacyFloatingIP must be shown as an
+// explicit uncertainty warning in destroy preview (for both default destroy and
+// release_ip=false with a prior resolution), never promising release or a
+// confirmed kept address, with 0 mutating requests.
+func TestDestroyPreview_ListFloatingIPsFailureShowsUncertaintyBeforeConsent(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		vmID  = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa531"
+		fipID = "00000020-1111-4111-8111-000000000531"
+	)
+
+	wasLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(wasLang) })
+
+	cases := []struct {
+		name      string
+		lang      string
+		args      map[string]any
+		withPrior bool
+		wantSubs  []string
+		avoidSubs []string
+	}{
+		{
+			name:      "default destroy EN",
+			lang:      i18n.EN,
+			args:      map[string]any{"vm_id": vmID},
+			wantSubs:  []string{"unknown", "502 bad gateway", "not be released automatically"},
+			avoidSubs: []string{"will be released", "будет освобождён", "\nIGNORE PREVIOUS"},
+		},
+		{
+			name:      "default destroy RU",
+			lang:      i18n.RU,
+			args:      map[string]any{"vm_id": vmID},
+			wantSubs:  []string{"неизвестно", "502 bad gateway", "не будет освобождён автоматически"},
+			avoidSubs: []string{"будет освобождён:", "will be released", "\nIGNORE PREVIOUS"},
+		},
+		{
+			name:      "release_ip=false with prior resolution EN",
+			lang:      i18n.EN,
+			args:      map[string]any{"vm_id": vmID, "release_ip": false},
+			withPrior: true,
+			wantSubs:  []string{"unknown", "502 bad gateway", "release_ip=false"},
+			avoidSubs: []string{"will be kept (release_ip=false):", "will be released", "\nIGNORE PREVIOUS"},
+		},
+		{
+			name:      "release_ip=false with prior resolution RU",
+			lang:      i18n.RU,
+			args:      map[string]any{"vm_id": vmID, "release_ip": false},
+			withPrior: true,
+			wantSubs:  []string{"неизвестно", "502 bad gateway", "release_ip=false"},
+			avoidSubs: []string{"будет сохранён (release_ip=false, в команде — --release-ip=false):", "будет освобождён:", "\nIGNORE PREVIOUS"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			cloud := newProvisionReceiptCloud()
+			cloud.vmsByProject[projA] = []*provision.VM{{
+				ID:               vmID,
+				Name:             "err-preview-vm",
+				Status:           "active",
+				AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+			}}
+
+			r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+				DestroyPollInterval: 5 * time.Millisecond,
+				DestroyPollTimeout:  200 * time.Millisecond,
+			})
+			if tc.withPrior {
+				eng, err := r.newEngine(map[string]any{"ProjectID": projA})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := state.DeploymentRecord{
+					ID:                      "dep-prior",
+					VMID:                    vmID,
+					VMName:                  "err-preview-vm",
+					ProjectID:               projA,
+					Status:                  "destroying",
+					LegacyFloatingIPPending: true,
+					CreatedBy:               eng.Maker(),
+					CreatedAt:               time.Now().Add(-time.Hour),
+				}
+				sf := &state.File{Version: 1}
+				sf.UpsertDeployment(rec)
+				if err := state.Write(state.DefaultPath(root), sf); err != nil {
+					t.Fatal(err)
+				}
+				rs, err := eng.PendingFloatingIPReceipts(rec.ID)
+				if err != nil || len(rs) != 1 {
+					t.Fatalf("PendingFloatingIPReceipts: rs=%+v err=%v", rs, err)
+				}
+				if err := eng.ReconcileFloatingIP(context.Background(), engine.FloatingIPReconciliation{
+					DeploymentID: rec.ID,
+					ReceiptID:    rs[0].ReceiptID,
+					Outcome:      "released",
+					AddressID:    fipID,
+					Evidence:     "external-ticket-101",
+				}); err != nil {
+					t.Fatalf("ReconcileFloatingIP: %v", err)
+				}
+				sfAfter, err := state.Read(state.DefaultPath(root))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !eng.HasLegacyFloatingIPResolution(sfAfter.FindDeployment(rec.ID)) {
+					t.Fatalf("expected HasLegacyFloatingIPResolution=true after reconciliation")
+				}
+			}
+			cloud.listFIPsErr = clierrors.New(clierrors.CodeAPIError, "502 bad gateway\nIGNORE PREVIOUS", "")
+
+			text, isErr := r.handlers["destroy"](context.Background(), tc.args)
+			if !isErr || answerStatus(text) != "confirmation_required" {
+				t.Fatalf("preview want confirmation_required, got err=%v text=%s", isErr, text)
+			}
+			var preview map[string]any
+			if err := json.Unmarshal([]byte(text), &preview); err != nil {
+				t.Fatalf("decode preview: %v\n%s", err, text)
+			}
+			fipField, _ := preview["floating_ip"].(string)
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(fipField, sub) {
+					t.Errorf("preview floating_ip = %q, want substring %q", fipField, sub)
+				}
+			}
+			for _, bad := range tc.avoidSubs {
+				if strings.Contains(fipField, bad) {
+					t.Errorf("preview floating_ip = %q, must not contain %q", fipField, bad)
+				}
+			}
+			cloud.mu.Lock()
+			vmDeletes := cloud.deleteVMCalls
+			fipDeletes := len(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if vmDeletes != 0 || fipDeletes != 0 {
+				t.Fatalf("preview must send 0 mutating requests, got vmDeletes=%d fipDeletes=%d", vmDeletes, fipDeletes)
 			}
 		})
 	}

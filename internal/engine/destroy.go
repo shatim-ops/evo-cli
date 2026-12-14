@@ -742,7 +742,16 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 		return nil
 	}
 	fips, err := e.Cloud.ListFloatingIPs(ctx, e.projectOf(rec))
-	if err != nil {
+	return e.RecordLegacyFloatingIPFromList(rec, vm, fips, err, lost...)
+}
+
+// RecordLegacyFloatingIPFromList resolves an old receipt against an already
+// fetched ListFloatingIPs result, allowing callers to reuse one snapshot.
+func (e *Engine) RecordLegacyFloatingIPFromList(rec *state.DeploymentRecord, vm *provision.VM, fips []*provision.FloatingIP, listErr error, lost ...state.LostFloatingIP) error {
+	if rec.FloatingIPID != "" || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
+		return nil
+	}
+	if listErr != nil {
 		return clerrors.Wrap(clerrors.CodeAPIError,
 			i18n.T("Could not check the recorded floating IP. It may still be billed.",
 				"Не удалось проверить записанный floating IP. Он может оставаться платным."), "", errFloatingIPReleaseUnconfirmed)

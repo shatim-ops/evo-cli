@@ -3760,6 +3760,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
 	keptFIPUnconfirmed := false
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
+	var cachedFIPs []*provision.FloatingIP
+	var cachedFIPErr error
+	fipsLoaded := false
+	listFIPs := func() ([]*provision.FloatingIP, error) {
+		if !fipsLoaded {
+			cachedFIPs, cachedFIPErr = eng.Cloud.ListFloatingIPs(ctx, projectID)
+			fipsLoaded = true
+		}
+		return cachedFIPs, cachedFIPErr
+	}
 	// The saved address, including its absence, is part of the receipt ID.
 	if fipRec.VMIP == "" && !hasPriorIPDecision {
 		addr := firstNonEmptyStr(target.FloatingIP, target.PublicIP)
@@ -3768,7 +3778,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		// release_ip=true was asked for (release QA, B-lifecycle 5).
 		if addr != "" && !recordedHere && !explicitRelease && releaseIP {
 			evoMade := false
-			fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
+			fips, e := listFIPs()
 			for _, f := range fips {
 				if f.IPAddress == addr && provision.IsEvoFIPOf(f.Name, target.ID, target.Name) {
 					evoMade = true
@@ -3796,7 +3806,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts {
 		// The preview must not modify the snapshot used for the locked check.
 		fipRec.FloatingIPResolutions = slices.Clone(fipRec.FloatingIPResolutions)
-		identifyErr = eng.RecordLegacyFloatingIP(ctx, &fipRec, target, trackedRequests...)
+		if fipRec.FloatingIPID == "" && (fipRec.VMID != "" || fipRec.VMIP != "" || fipRec.LegacyFloatingIPPending) {
+			fips, lerr := listFIPs()
+			identifyErr = eng.RecordLegacyFloatingIPFromList(&fipRec, target, fips, lerr, trackedRequests...)
+		}
 		if matchedRecords > 1 && (fipRec.LegacyFloatingIPPending || missingAddressID && fipRec.FloatingIPID != "") {
 			return nil, ambiguousCleanupTarget()
 		}
@@ -3804,15 +3817,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	hasFIP := !onlyRuleReceipts && (fipRec.FloatingIPID != "" || fipRec.VMIP != "" || identifyErr != nil)
 	priorRetainedFIP := !onlyRuleReceipts && s.hasRetainedFIPDestroyIntent(ctx, projectID, target.ID, target.Name, eng)
 	var retainedCheck retainedFIPCheck
-	if !releaseIP && keptFIP == "" && !onlyRuleReceipts && !alreadyGone &&
+	if keptFIP == "" && !onlyRuleReceipts && !alreadyGone &&
 		fipRec.FloatingIPID == "" && target.FloatingIP == "" && target.PublicIP == "" &&
 		!engine.RecordedExternalIP(fipRec.VMIP) && identifyErr == nil {
-		retainedCheck = findRetainedFloatingIP(ctx, eng.Cloud, projectID, target)
+		retainedCheck = findRetainedFloatingIP(ctx, eng.Cloud, projectID, target, listFIPs)
 	}
 
-	preview := destroyTargetPreview(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
-	if !releaseIP && keptFIP == "" && !onlyRuleReceipts {
-		applyRetainedFIPPreview(preview, retainedCheck, priorRetainedFIP, hasFIP)
+	identifyPreviewErr := identifyErr
+	if identifyErr != nil && cachedFIPErr != nil {
+		identifyPreviewErr = cachedFIPErr
+	}
+	preview := destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, identifyPreviewErr, rulesPlanned)
+	if keptFIP == "" && !onlyRuleReceipts && identifyErr == nil {
+		applyRetainedFIPPreview(preview, releaseIP, retainedCheck, priorRetainedFIP, hasFIP)
 	}
 	previewMsg := destroyTargetMessage(alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
@@ -3877,17 +3894,21 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			eng.Printer = pp
 		}
 
-		// Record whether this delete intentionally leaves a floating IP behind
-		// (non-evo address kept by default, or release_ip=false on a VM with
-		// an external floating IP) before DeleteVM detaches it, so open create
-		// receipts are not settled as fully cleaned up. Reuse the check already
-		// performed before the preview and any retained-FIP marker from an
-		// earlier incomplete delete of this VM.
-		retainedFIP := keptFIP != ""
-		if !retainedFIP && !releaseIP && !onlyRuleReceipts {
-			retainedFIP = fipRec.FloatingIPID != "" || target.FloatingIP != "" || target.PublicIP != "" ||
-				engine.RecordedExternalIP(fipRec.VMIP) || identifyErr != nil ||
-				retainedCheck.retained || priorRetainedFIP
+		// Record whether this delete leaves a floating IP behind (non-evo
+		// address kept by default, interface-bound user address, unconfirmed
+		// binding/check, or release_ip=false on a VM with an external floating
+		// IP) before DeleteVM detaches it, so open create receipts are not
+		// settled as fully cleaned up. Reuse the check already performed before
+		// the preview and any retained-FIP marker from an earlier incomplete
+		// delete of this VM.
+		retainedFIP := keptFIP != "" || retainedCheck.retained
+		if !retainedFIP && !onlyRuleReceipts {
+			if !releaseIP {
+				retainedFIP = fipRec.FloatingIPID != "" || target.FloatingIP != "" || target.PublicIP != "" ||
+					engine.RecordedExternalIP(fipRec.VMIP) || identifyErr != nil || priorRetainedFIP
+			} else if identifyErr != nil || (priorRetainedFIP && fipRec.FloatingIPID == "" && len(trackedRequests) == 0) {
+				retainedFIP = true
+			}
 		}
 
 		deleteVM := func() error {
@@ -3927,12 +3948,20 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				// 409 (OPS-18), and the wait below is what the repeat is for.
 				return nil
 			}
+			if retainedFIP {
+				if err := recordRetainedFloatingIPIntent(ctx); err != nil {
+					return err
+				}
+			}
 			return eng.Cloud.DeleteVMInProject(ctx, target.ID, projectID)
 		}
 		if err := deleteVM(); err != nil {
 			fields := map[string]any{"vm_id": target.ID, "cleanup_pending": true}
 			if fipRec.FloatingIPID != "" {
 				fields["floating_ip_id"] = fipRec.FloatingIPID
+			}
+			if retainedFIP {
+				fields[floatingIPRetainedField] = true
 			}
 			var gone *clierrors.CLIError
 			if stderrors.As(err, &gone) && gone.Code == clierrors.CodeVMNotFound {
@@ -3997,9 +4026,30 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			keptFIPDetail = i18n.Tf("kept: %s — %s", "сохранён: %s — %s", keptFIP, keptWhy)
 			msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
 				"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
+		} else if retainedCheck.bound != nil && releaseIP {
+			keptFIPDetail = i18n.Tf("kept: %s — %s", "сохранён: %s — %s", addrLabel(retainedCheck.bound.IPAddress, retainedCheck.bound.ID), keptWhy)
+			msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
+				"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
+		} else if retainedCheck.candidate != nil {
+			keptFIPDetail = i18n.T("may remain (VM binding unconfirmed): ", "возможно, остался (привязка к ВМ не подтверждена): ") +
+				addrLabel(retainedCheck.candidate.IPAddress, retainedCheck.candidate.ID)
+		} else if retainedCheck.err != nil {
+			keptFIPDetail = i18n.Tf("unconfirmed: could not check floating IPs (%s)",
+				"не подтверждено: не удалось проверить floating IP (%s)", quoteCloud(retainedCheck.err.Error()))
 		}
 		fipLeft := false
 		var warnings []string
+		if keptFIP == "" && retainedCheck.candidate != nil {
+			warnings = append(warnings, i18n.T("a floating IP in this project has an unconfirmed VM binding and may remain billed (see floating_ip)",
+				"у floating IP в этом проекте не подтверждена привязка к ВМ; он может остаться платным (см. floating_ip)"))
+			msg += i18n.T("; WARNING: floating IP binding could not be confirmed (see floating_ip and warning)",
+				"; ВНИМАНИЕ: привязку floating IP не удалось подтвердить (см. floating_ip и warning)")
+		} else if keptFIP == "" && retainedCheck.err != nil {
+			warnings = append(warnings, i18n.T("could not check floating IPs before VM deletion; an address may remain billed (see floating_ip)",
+				"не удалось проверить floating IP до удаления ВМ; адрес может остаться платным (см. floating_ip)"))
+			msg += i18n.T("; WARNING: could not check floating IPs (see floating_ip and warning)",
+				"; ВНИМАНИЕ: не удалось проверить floating IP (см. floating_ip и warning)")
+		}
 		if !releaseIP && fipRec.LegacyFloatingIPPending && identifyErr != nil {
 			// Keeping an address does not settle a contradicted local decision.
 			warnings = append(warnings, identifyErr.Error())
@@ -4218,13 +4268,14 @@ type retainedFIPCheck struct {
 }
 
 // findRetainedFloatingIP inspects the project's floating IPs before VM
-// deletion when release_ip=false and the VM card/state did not already name an
-// external floating IP. It matches direct VM bindings, VM network interface
-// bindings, and unconfirmed candidates (such as evo-named addresses or
-// interface-only bindings whose owner cannot be disproved). Any read error
-// fails closed without authorizing floating IP deletion.
-func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, projectID string, target *provision.VM) retainedFIPCheck {
-	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+// deletion when the primary lookup did not already establish the address's
+// fate. It matches direct VM bindings, VM network interface bindings, and
+// unconfirmed candidates (such as evo-named addresses or bound addresses whose
+// owning VM cannot be disproved). Only an explicit binding to a different VM
+// (in floating IP vm or in ListInterfaces) excludes a bound candidate. Any
+// read error fails closed without authorizing floating IP deletion.
+func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, projectID string, target *provision.VM, listFIPs func() ([]*provision.FloatingIP, error)) retainedFIPCheck {
+	fips, err := listFIPs()
 	if err != nil {
 		return retainedFIPCheck{retained: true, err: err}
 	}
@@ -4242,8 +4293,6 @@ func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, proje
 	vmIfaceIDs := slices.Clone(target.InterfaceIDs)
 	otherIfaceIDs := map[string]bool{}
 	var ifaceFIP *provision.IfaceFloatingIP
-	ifaceUnknown := false
-	ifacesListed := false
 	needIfaces := false
 	initialIDs := append([]string{target.ID}, vmIfaceIDs...)
 	for _, f := range live {
@@ -4254,16 +4303,9 @@ func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, proje
 	}
 	if needIfaces {
 		ifaces, ifErr := cloud.ListInterfaces(ctx, projectID)
-		if ifErr != nil {
-			ifaceUnknown = true
-		} else {
-			ifacesListed = len(ifaces) > 0
+		if ifErr == nil {
 			for _, in := range ifaces {
-				if in == nil {
-					continue
-				}
-				if in.VMUnknown {
-					ifaceUnknown = true
+				if in == nil || in.VMUnknown {
 					continue
 				}
 				if in.VM == nil || strings.TrimSpace(in.VM.ID) == "" {
@@ -4291,10 +4333,6 @@ func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, proje
 		if f.BoundToOtherVM(target.ID) {
 			continue
 		}
-		fIfID := strings.ToLower(f.BoundInterfaceID())
-		if fIfID != "" && otherIfaceIDs[fIfID] {
-			continue
-		}
 		boundToTarget := f.BoundToAny(ownIDs...)
 		if !boundToTarget && ifaceFIP != nil {
 			if (ifaceFIP.ID != "" && strings.EqualFold(f.ID, ifaceFIP.ID)) ||
@@ -4309,6 +4347,10 @@ func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, proje
 			}
 			continue
 		}
+		fIfID := strings.ToLower(f.BoundInterfaceID())
+		if fIfID != "" && otherIfaceIDs[fIfID] {
+			continue
+		}
 		if provision.IsEvoFIPOf(f.Name, target.ID, target.Name) {
 			if candidate == nil {
 				cp := *f
@@ -4316,7 +4358,11 @@ func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, proje
 			}
 			continue
 		}
-		if f.Bound() && f.BoundVMID() == "" && (ifaceUnknown || (len(vmIfaceIDs) == 0 && !ifacesListed)) {
+		// Any remaining bound FIP without a resolved VM owner (for example,
+		// ListInterfaces failed, returned VMUnknown, omitted interface.id, or
+		// carried no VM on that interface) cannot be disproved as belonging to
+		// this VM.
+		if f.Bound() && f.BoundVMID() == "" {
 			if candidate == nil {
 				cp := *f
 				candidate = &cp
@@ -4343,25 +4389,45 @@ func findRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, proje
 	return retainedFIPCheck{}
 }
 
-func applyRetainedFIPPreview(preview map[string]any, check retainedFIPCheck, priorRetained, hasFIP bool) {
+func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check retainedFIPCheck, priorRetained, hasFIP bool) {
 	switch {
 	case check.bound != nil:
-		preview["floating_ip"] = i18n.T("will be kept (release_ip=false): ",
-			"будет сохранён (release_ip=false, в команде — --release-ip=false): ") + addrLabel(check.bound.IPAddress, check.bound.ID)
+		if releaseIP {
+			preview["floating_ip"] = i18n.T("will be kept (not released automatically): ",
+				"будет сохранён (не освобождается автоматически): ") + addrLabel(check.bound.IPAddress, check.bound.ID)
+		} else {
+			preview["floating_ip"] = i18n.T("will be kept (release_ip=false): ",
+				"будет сохранён (release_ip=false, в команде — --release-ip=false): ") + addrLabel(check.bound.IPAddress, check.bound.ID)
+		}
 		if tgt, _ := preview["target"].(map[string]any); tgt != nil && check.bound.IPAddress != "" {
 			if curIP, _ := tgt["public_ip"].(string); curIP == "" || !engine.RecordedExternalIP(curIP) {
 				tgt["public_ip"] = check.bound.IPAddress
 			}
 		}
 	case check.candidate != nil:
-		preview["floating_ip"] = i18n.T("may be kept (release_ip=false, VM binding unconfirmed): ",
-			"возможно, будет сохранён (release_ip=false, в команде — --release-ip=false; привязка к ВМ не подтверждена): ") + addrLabel(check.candidate.IPAddress, check.candidate.ID)
+		if releaseIP {
+			preview["floating_ip"] = i18n.T("may remain (VM binding unconfirmed; not released automatically): ",
+				"возможно, останется (привязка к ВМ не подтверждена; не освобождается автоматически): ") + addrLabel(check.candidate.IPAddress, check.candidate.ID)
+		} else {
+			preview["floating_ip"] = i18n.T("may be kept (release_ip=false, VM binding unconfirmed): ",
+				"возможно, будет сохранён (release_ip=false, в команде — --release-ip=false; привязка к ВМ не подтверждена): ") + addrLabel(check.candidate.IPAddress, check.candidate.ID)
+		}
 	case check.err != nil:
-		preview["floating_ip"] = i18n.Tf("unknown: could not check floating IPs (%s); if this VM has one, it will be kept (release_ip=false)",
-			"неизвестно: не удалось проверить floating IP (%s); если у ВМ есть адрес, он будет сохранён (release_ip=false, в команде — --release-ip=false)", quoteCloud(check.err.Error()))
+		if releaseIP {
+			preview["floating_ip"] = i18n.Tf("unknown: could not check floating IPs (%s); if this VM has one, it will not be released automatically and may remain billed",
+				"неизвестно: не удалось проверить floating IP (%s); если у ВМ есть адрес, он не будет освобождён автоматически и может остаться платным", quoteCloud(check.err.Error()))
+		} else {
+			preview["floating_ip"] = i18n.Tf("unknown: could not check floating IPs (%s); if this VM has one, it will be kept (release_ip=false)",
+				"неизвестно: не удалось проверить floating IP (%s); если у ВМ есть адрес, он будет сохранён (release_ip=false, в команде — --release-ip=false)", quoteCloud(check.err.Error()))
+		}
 	case priorRetained && !hasFIP:
-		preview["floating_ip"] = i18n.T("will be kept (release_ip=false): observed on earlier delete attempt",
-			"будет сохранён (release_ip=false, в команде — --release-ip=false): обнаружен на предыдущей попытке удаления")
+		if releaseIP {
+			preview["floating_ip"] = i18n.T("may remain: floating IP observed on earlier delete attempt (not released automatically)",
+				"возможно, останется: floating IP обнаружен на предыдущей попытке удаления (не освобождается автоматически)")
+		} else {
+			preview["floating_ip"] = i18n.T("will be kept (release_ip=false): observed on earlier delete attempt",
+				"будет сохранён (release_ip=false, в команде — --release-ip=false): обнаружен на предыдущей попытке удаления")
+		}
 	}
 }
 
@@ -4564,6 +4630,11 @@ func destroyTargetMessage(alreadyGone bool, extra ...string) string {
 // which VM goes, not only an instruction.
 func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
 	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, rules []sgrules.Planned) map[string]any {
+	return destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, releaseIP, hasFIP, fipRec, keptFIP, keptWhy, nil, rules)
+}
+
+func destroyTargetPreviewWithIdentifyErr(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
+	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, identifyErr error, rules []sgrules.Planned) map[string]any {
 	tgt := map[string]any{"id": target.ID, "name": target.Name, "zone": vmZone(target), "status": target.Status,
 		"public_ip": firstNonEmptyStr(target.FloatingIP, target.PublicIP, fipRec.VMIP)}
 	if !target.CreatedAt.IsZero() {
@@ -4575,6 +4646,14 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	case keptFIP != "":
 		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
 			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)
+	case identifyErr != nil:
+		if releaseIP {
+			fip = i18n.Tf("unknown: could not verify floating IP (%s); it will not be released automatically and may remain billed",
+				"неизвестно: не удалось проверить floating IP (%s); адрес не будет освобождён автоматически и может остаться платным", quoteCloud(identifyErr.Error()))
+		} else {
+			fip = i18n.Tf("unknown: could not verify floating IP (%s); if this VM has one, it will be kept (release_ip=false) and may remain billed",
+				"неизвестно: не удалось проверить floating IP (%s); если у ВМ есть адрес, он будет сохранён (release_ip=false, в команде — --release-ip=false) и может остаться платным", quoteCloud(identifyErr.Error()))
+		}
 	case hasFIP && releaseIP:
 		// Future tense: the preview is before consent; "released:" read as
 		// already done (G130-36). The answer after confirmed=true still says

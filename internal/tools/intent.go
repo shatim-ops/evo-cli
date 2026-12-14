@@ -142,6 +142,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.ProjectID = firstNonEmptyStr(rec.ProjectID, own.open.ProjectID)
 			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
 			rec.Sent = rec.Sent || own.open.Sent
+			rec.FloatingIPRetained = rec.FloatingIPRetained || own.open.FloatingIPRetained
 		}
 		if eng != nil {
 			if pm := pinnedMaker(ctx, eng); pm != nil && pm.ServiceAccountID != "" {
@@ -956,6 +957,26 @@ func noteIntentProject(ctx context.Context, projectID string) {
 	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ProjectID == "" {
 		own.open.ProjectID = p
 	}
+}
+
+// recordRetainedFloatingIPIntent durably records FloatingIPRetained on the
+// active delete intent before VM deletion goes out, failing closed if the
+// receipt cannot be updated. Updating own.open in place ensures a subsequent
+// markSent write preserves the marker alongside Sent=true.
+func recordRetainedFloatingIPIntent(ctx context.Context) error {
+	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
+	if !ok || own == nil || !own.hasOpen {
+		return nil
+	}
+	if own.open.FloatingIPRetained {
+		return nil
+	}
+	if err := intent.MarkFloatingIPRetained(own.open); err != nil {
+		return err
+	}
+	own.open.FloatingIPRetained = true
+	forgetPending(ctx)
+	return nil
 }
 
 // recordAcceptedDeployVM persists AcceptedID atomically onto the open deploy
@@ -1820,9 +1841,10 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 // that has its outcome leaves the record as it was.
 func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
 	if answerFloatingIPRetained(answer) && !held.FloatingIPRetained {
-		intent.MarkFloatingIPRetained(held)
-		held.FloatingIPRetained = true
-		forgetPending(ctx)
+		if intent.MarkFloatingIPRetained(held) == nil {
+			held.FloatingIPRetained = true
+			forgetPending(ctx)
+		}
 	}
 	if callerErr(ctx) == nil && !answerOutcomeUnknown(answer) {
 		return

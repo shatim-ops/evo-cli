@@ -74,7 +74,7 @@ func TestReceiptOwner(t *testing.T) {
 	case "linux", "darwin", "windows":
 		t.Run("legacy receipt predates the live process", func(t *testing.T) {
 			legacyDir := t.TempDir()
-			in := Intent{Dir: legacyDir, ID: id, Machine: thisMachine(), PID: child.Process.Pid,
+			in := Intent{Dir: legacyDir, ID: id, Tool: "vm_reboot", Machine: thisMachine(), PID: child.Process.Pid,
 				Counts: true, StartedAt: time.Now().Add(-time.Hour)}
 			for _, sent := range []bool{false, true} {
 				in.Sent = sent
@@ -163,7 +163,7 @@ func TestProcessLookupError(t *testing.T) {
 
 func TestLegacyReceiptWithLivePID(t *testing.T) {
 	dir := t.TempDir()
-	in := Intent{Dir: dir, ID: "0123456789abcdef", PID: os.Getppid(), Machine: thisMachine(), Counts: true}
+	in := Intent{Dir: dir, ID: "0123456789abcdef", Tool: "vm_reboot", PID: os.Getppid(), Machine: thisMachine(), Counts: true}
 	for _, tt := range []struct {
 		name   string
 		start  time.Time
@@ -199,7 +199,7 @@ func TestPendingWithConcurrentReadersOfAbandonedLock(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := Dir(t.TempDir())
-			in, err := Open(dir, Intent{PID: pid, Machine: tc.machine, Counts: true, Sent: tc.sent})
+			in, err := Open(dir, Intent{Tool: "vm_reboot", PID: pid, Machine: tc.machine, Counts: true, Sent: tc.sent})
 			if err != nil {
 				t.Fatal(err)
 			}
