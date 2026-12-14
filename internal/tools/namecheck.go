@@ -56,18 +56,50 @@ func takenName(items []map[string]any, name string) (id, status string, ok bool)
 	return "", "", false
 }
 
+// rowStatus reads a list row's lifecycle status from either status or state.
+func rowStatus(row map[string]any) string {
+	return firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+}
+
 // uniqueLiveName checks a collection already scoped to the parent and kind.
 // A row without an ID or a second live match cannot identify a resource.
 func uniqueLiveName(items []map[string]any, name string) (map[string]any, error) {
+	return uniqueLiveMatch(items, name, true)
+}
+
+// ambiguousMatchError marks a list reconciliation failure caused by two or
+// more live candidates matching the same target name while preserving the
+// underlying localized error text and CLIError code.
+type ambiguousMatchError struct{ err error }
+
+func (e ambiguousMatchError) Error() string { return e.err.Error() }
+func (e ambiguousMatchError) Unwrap() error { return e.err }
+
+func isAmbiguousMatch(err error) bool {
+	var ae ambiguousMatchError
+	return stderrors.As(err, &ae)
+}
+
+// uniqueLiveMatch finds the single non-gone resource named name in items.
+// When requireID is true (server-assigned identities), any matching row
+// without a non-empty id or a second live match fails reconciliation.
+func uniqueLiveMatch(items []map[string]any, name string, requireID bool) (map[string]any, error) {
 	var match map[string]any
+	var missingID bool
 	for _, row := range items {
-		if stringArg(row, "name") != name || statusGone(madeState(row)) {
+		if stringArg(row, "name") != name || statusGone(rowStatus(row)) {
 			continue
 		}
-		if strings.TrimSpace(stringArg(row, "id")) == "" || match != nil {
-			return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
+		if match != nil {
+			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
+		}
+		if requireID && strings.TrimSpace(stringArg(row, "id")) == "" {
+			missingID = true
 		}
 		match = row
+	}
+	if missingID {
+		return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
 	}
 	return match, nil
 }
@@ -173,9 +205,9 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	}
 	statusCode := apiStatus(createErr)
 	network := networkCreate(tool)
-	declined := statusCode >= 400 && statusCode < 500
+	declined := intent.DefiniteRefusal(statusCode)
 	if network {
-		declined = intent.DefiniteRefusal(statusCode) || clierrors.Reason(createErr) == clierrors.CodeNotFound
+		declined = declined || clierrors.Reason(createErr) == clierrors.CodeNotFound
 	}
 	if declined {
 		return errResult(createErr), true
@@ -184,12 +216,19 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	var id, status string
 	var ok bool
 	if err == nil {
-		if network {
-			var match map[string]any
-			match, err = uniqueLiveName(items, name)
-			id, status, ok = stringArg(match, "id"), madeState(match), match != nil
-		} else {
-			id, status, ok = takenName(items, name)
+		var match map[string]any
+		match, err = uniqueLiveMatch(items, name, c.arg == "")
+		if isAmbiguousMatch(err) {
+			noteStepAmbiguous(ctx)
+		}
+		if err == nil && match != nil {
+			id = stringArg(match, "id")
+			if network {
+				status = madeState(match)
+			} else {
+				status = rowStatus(match)
+			}
+			ok = true
 		}
 	}
 	if tool == "dns_record_create" && (err != nil || !ok) {
@@ -247,8 +286,8 @@ func needSpecResult(specsTool, specID string, cpu, ram int, fields map[string]an
 		msg = i18n.Tf("specification_id %q is not one of available_specifications",
 			"specification_id %q нет среди available_specifications", specID)
 	case cpu > 0 && ram > 0:
-		msg = i18n.Tf("no specification with cpu=%d and ram=%d; pick one of available_specifications",
-			"нет конфигурации с cpu=%d и ram=%d; выберите одну из available_specifications", cpu, ram)
+		msg = i18n.T("no specification matches the requested cpu and ram; pick one of available_specifications",
+			"нет конфигурации с указанными cpu и ram; выберите одну из available_specifications")
 	}
 	fields["status"] = "need_specification"
 	return errAnswer(clierrors.New(clierrors.CodeUsage, msg,

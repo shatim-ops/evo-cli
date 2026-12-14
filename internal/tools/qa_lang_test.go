@@ -846,22 +846,37 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 // from several goroutines). It returns the number of calls.
 func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check func(c langCall, m map[string]any)) int {
 	rt := &contractRT{kind: kind}
-	reg := contractRegCfg(t, rt, edit)
+	world := newContractWorld(t, rt)
+	const workers = 16
+	regs := make([]*Registry, workers)
+	recordDirs := make([]string, workers)
+	for w := 0; w < workers; w++ {
+		regs[w], recordDirs[w] = world.newReg(t, edit)
+	}
 	var calls []langCall
-	for _, tl := range reg.Tools() {
+	for _, tl := range regs[0].Tools() {
 		for _, a := range langArgSets(tl) {
 			calls = append(calls, langCall{tl.Name, a})
 		}
 	}
 	ch := make(chan langCall)
 	var wg sync.WaitGroup
-	for w := 0; w < 16; w++ {
+	for w := 0; w < workers; w++ {
+		workerReg, recordsDir := regs[w], recordDirs[w]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			dirty := false
 			for c := range ch {
-				tl, _ := reg.Lookup(c.tool)
-				text, _, pan := contractCall(tl, c.args, 150*time.Millisecond)
+				tl, _ := workerReg.Lookup(c.tool)
+				if dirty {
+					forgetContractRecordsIn(recordsDir)
+					dirty = false
+				}
+				text, _, pan := contractCallIn("", tl, c.args, 150*time.Millisecond)
+				if takesConsent(tl) {
+					dirty = true
+				}
 				if pan != "" {
 					continue
 				}
