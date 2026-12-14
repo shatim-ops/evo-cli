@@ -176,14 +176,35 @@ func certNameTaken(ctx context.Context, cli *certmanager.Client, name string) (l
 	return list, taken
 }
 
-func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Plan, error) {
+func certRenewID(args map[string]any) (string, error) {
 	rawID := stringArg(args, "certificate_id")
 	if rawID == "" {
-		return answered(usageT("'certificate_id' is required", "нужен 'certificate_id'"), true), nil
+		return "", usageErr("'certificate_id' is required", "нужен 'certificate_id'")
 	}
 	id, ok := validCloudID(rawID)
 	if !ok {
-		return answered(usageT("'certificate_id' must be a valid certificate ID", "'certificate_id' должен быть корректным ID сертификата"), true), nil
+		return "", usageErr("'certificate_id' must be a valid certificate ID", "'certificate_id' должен быть корректным ID сертификата")
+	}
+	return id, nil
+}
+
+func validateCertRenewArgs(args map[string]any) error {
+	_, err := certRenewID(args)
+	return err
+}
+
+func certRenewIDs(args map[string]any) []string {
+	id, err := certRenewID(args)
+	if err != nil {
+		return nil
+	}
+	return []string{id}
+}
+
+func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Plan, error) {
+	id, err := certRenewID(args)
+	if err != nil {
+		return answered(errResult(err), true), nil
 	}
 	preview := map[string]any{
 		"message": i18n.Tf("cert_renew will trigger Let's Encrypt renewal of certificate %q.",

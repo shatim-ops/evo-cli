@@ -1102,7 +1102,7 @@ func TestCertOperation_ProjectBoundWhitespaceAndRestartRecovery(t *testing.T) {
 }
 
 // ca_deploy receiving HTTP 200 with done=true and error must return an error
-// and leave zero made/ files so a valid retry is not blocked.
+// (D136) and leave zero made/ files so a valid retry is not blocked.
 func TestCaDeploy_TerminalOperationFailureLeavesNoMadeReceipt(t *testing.T) {
 	faultToolsIsolate(t)
 	var posts atomic.Int32
@@ -1124,10 +1124,10 @@ func TestCaDeploy_TerminalOperationFailureLeavesNoMadeReceipt(t *testing.T) {
 	args := map[string]any{"name": "web-app", "image": "nginx:1.27", "confirmed": true}
 	m, text, isErr := callNamed(t, r, "ca_deploy", args)
 	if !isErr {
-		t.Fatalf("ca_deploy terminal op error returned isErr=false: %s", text)
+		t.Fatalf("D136: ca_deploy terminal op error returned isErr=false: %s", text)
 	}
 	if madeFiles(t, r) != 0 {
-		t.Fatalf("ca_deploy terminal op error wrote %d made/ files, want 0", madeFiles(t, r))
+		t.Fatalf("D136: ca_deploy terminal op error wrote %d made/ files, want 0", madeFiles(t, r))
 	}
 	if m[apiRefusedField] != nil {
 		t.Fatalf("internal _api_refused leaked into response: %s", text)

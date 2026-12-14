@@ -29,6 +29,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -2583,27 +2584,63 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 		})
 
 		t.Run("invalid_certificate_id_rejected_before_http", func(t *testing.T) {
-			for _, badID := range invalidIDs {
-				for _, confirmed := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%q_confirmed_%v", badID, confirmed), func(t *testing.T) {
-						faultToolsIsolate(t)
-						f := &apiFake{}
-						r := apiFakeRegistry(t, f)
-						m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
-							"certificate_id": badID, "confirmed": confirmed,
-						})
-						if !isErr || m["reason"] != "USAGE" {
-							t.Fatalf("cert_renew(certificate_id=%q, confirmed=%v): want USAGE error, got isErr=%v text=%s", badID, confirmed, isErr, text)
+			for _, mode := range []string{"unrestricted", "project_bound"} {
+				t.Run(mode, func(t *testing.T) {
+					for _, badID := range invalidIDs {
+						for _, confirmed := range []bool{false, true} {
+							t.Run(fmt.Sprintf("%q_confirmed_%v", badID, confirmed), func(t *testing.T) {
+								faultToolsIsolate(t)
+								f := &apiFake{}
+								r := apiFakeRegistry(t, f)
+								if mode == "project_bound" {
+									r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+								}
+								m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
+									"certificate_id": badID, "confirmed": confirmed,
+								})
+								if !isErr || m["reason"] != "USAGE" {
+									t.Fatalf("cert_renew(%s, certificate_id=%q, confirmed=%v): want USAGE error, got isErr=%v text=%s", mode, badID, confirmed, isErr, text)
+								}
+								if f.count() != 0 {
+									t.Fatalf("cert_renew(%s, certificate_id=%q, confirmed=%v) made HTTP requests before refusal: %v", mode, badID, confirmed, f.calls)
+								}
+								if m["status"] == "confirmation_required" || m["next_tool"] != nil || m["next_args"] != nil {
+									t.Fatalf("cert_renew(%s, certificate_id=%q, confirmed=%v) returned preview or next step: %s", mode, badID, confirmed, text)
+								}
+							})
 						}
-						if f.count() != 0 {
-							t.Fatalf("cert_renew(certificate_id=%q, confirmed=%v) made HTTP requests before refusal: %v", badID, confirmed, f.calls)
-						}
-						if m["status"] == "confirmation_required" || m["next_tool"] != nil || m["next_args"] != nil {
-							t.Fatalf("cert_renew(certificate_id=%q, confirmed=%v) returned preview or next step: %s", badID, confirmed, text)
-						}
-					})
-				}
+					}
+				})
 			}
+		})
+
+		t.Run("project_bound_normalizes_valid_certificate_id_consistently", func(t *testing.T) {
+			faultToolsIsolate(t)
+			var gets, renews []string
+			r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate/cert-opaque-1":
+					gets = append(gets, req.URL.Path)
+					fmt.Fprintf(w, `{"id":"cert-opaque-1","projectId":%q}`, dbaasProject)
+					return true
+				case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/cert-opaque-1:renew":
+					renews = append(renews, req.URL.Path)
+					fmt.Fprintf(w, `{"id":"null","done":false}`)
+					return true
+				}
+				return false
+			}})
+			r.SetProjectPolicy(projectscope.New([]string{dbaasProject}))
+			m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
+				"certificate_id": "  cert-opaque-1  ", "confirmed": true,
+			})
+			if isErr {
+				t.Fatalf("project-bound cert_renew padded ID failed: %s", text)
+			}
+			if len(gets) != 1 || len(renews) != 1 {
+				t.Fatalf("expected 1 normalized ownership GET and 1 normalized renew POST, got gets=%v renews=%v", gets, renews)
+			}
+			assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_versions", "certificate_id", "cert-opaque-1", false)
 		})
 	})
 

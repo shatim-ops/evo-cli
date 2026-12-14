@@ -1758,12 +1758,13 @@ func TestS3_NonXML404LongBody_Preserves404APIErrorAcrossSurfaces(t *testing.T) {
 }
 
 // TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfaces
-// covers ca_deploy HTTP 200 op.Error handling across CLI RU, CLI EN, CLI --json,
-// and MCP stdio: untrusted op.Error.Message/Details (including Bearer tokens,
-// env secrets, secret=/token=/password= pairs, and nested JSON credentials) are
-// excluded from user-facing errors, missing messages never print "<nil>", and
-// missing/blank/placeholder operation IDs omit empty operation clauses, while
-// control HTTP 403/500 responses continue masking reflected secrets.
+// covers D136 ca_deploy HTTP 200 op.Error handling across CLI RU, CLI EN, CLI
+// --json, and MCP stdio: untrusted op.Error.Message/Details (including Bearer
+// tokens, env secrets, secret=/token=/password= pairs, and nested JSON
+// credentials) are excluded from user-facing errors, missing messages never
+// print "<nil>", and missing/blank/placeholder operation IDs omit empty
+// operation clauses, while control HTTP 403/500 responses continue masking
+// reflected secrets.
 func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfaces(t *testing.T) {
 	const (
 		bearerMarker = "SYNTH-CA200-BEARER-112233"

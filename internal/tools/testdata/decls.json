@@ -177,8 +177,9 @@
     "untrusted": "{fields:[] whole:true own:[key_format] workload:false deep:false}"
   },
   "cert_renew": {
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.validateCertRenewArgs",
     "id_args": [
-      "certificate_id why=\"\" target=true ids=false kind={what:\"certificate\" byName:false list:\"cert_list\" check:true project:true card:true}"
+      "certificate_id why=\"\" target=true ids=true kind={what:\"certificate\" byName:false list:\"cert_list\" check:true project:true card:true}"
     ]
   },
   "cert_usage": {
