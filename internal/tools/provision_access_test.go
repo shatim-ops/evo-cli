@@ -371,9 +371,10 @@ func TestProvision_RejectsInvalidOwnerKeyBeforeConsent(t *testing.T) {
 	const marker = "invalid-owner-key-fixture"
 	for _, mode := range []VMAccessMode{VMAccessHTTP, VMAccessLocal, VMAccessPersonal} {
 		for name, key := range map[string]string{
-			"malformed":          "ssh-ed25519 " + marker,
-			"two lines":          provisionOwnerKey + "\n" + marker,
-			"authorized options": "restrict " + provisionOwnerKey + " " + marker,
+			"malformed":             "ssh-ed25519 " + marker,
+			"two lines":             provisionOwnerKey + "\n" + marker,
+			"unclosed option quote": `"unclosed ` + provisionOwnerKey + " " + marker,
+			"dsa with options":      "restrict " + testValidDSAKey(marker),
 		} {
 			for _, confirmed := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%v/%s/confirmed=%t", mode, name, confirmed), func(t *testing.T) {
@@ -391,6 +392,18 @@ func TestProvision_RejectsInvalidOwnerKeyBeforeConsent(t *testing.T) {
 				})
 			}
 		}
+		t.Run(fmt.Sprintf("%v/modern_with_restrict_option", mode), func(t *testing.T) {
+			privateVMConfig(t)
+			cloud := &vmAccessCloud{progressCloud: progressCloud{fields: keyImageFields}}
+			r, _ := fastRegistry(t, cloud, provisionCfg)
+			key := "restrict " + provisionOwnerKey + " " + marker
+			args := map[string]any{"name": "web", "confirmed": false, "image_metadata": map[string]any{"public_key": key}}
+			text, failed := r.handlers["provision"](WithVMAccessMode(context.Background(), mode), args)
+			res := answerOf(t, text)
+			if !failed || res["status"] != "confirmation_required" || cloud.creates != 0 {
+				t.Fatalf("modern key with restrict option: refused %t, status %v, reason %v, creates %d", failed, res["status"], res["reason"], cloud.creates)
+			}
+		})
 	}
 }
 
