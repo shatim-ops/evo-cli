@@ -81,24 +81,45 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 			return taken, true
 		}
 		op, err := cli.IssueLetsEncrypt(ctx, name, stringArg(args, "description"), dnsNames)
-		opID, ok := validCloudID(stringArg(op, "id"))
-		if err != nil || !ok {
-			if err == nil {
-				err = noID("operation")
-			}
+		rawOpID := stringArg(op, "id")
+		if err != nil {
 			return lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), err))
 		}
-		op["id"] = opID
-		// Async: return the operation; the caller polls cert_operation until done.
-		out := map[string]any{"status": "issuing", "note": i18n.T("Let's Encrypt issuance is async — poll cert_operation with this operation id until done=true. Domains must have delegated zones in Evolution DNS.",
-			"Сертификат Let's Encrypt выпускается асинхронно — опрашивайте evo cert operation с id этой операции до done=true. Зоны доменов должны быть делегированы в Evolution DNS."), "operation": op}
-		nextStep(out, "cert_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		if _, ok := validCloudID(rawOpID); !ok {
+			return lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), noID("operation")))
+		}
 		// The operation does not name the certificate; the list does, at once
 		// (fault matrix, process audit 1.2.1).
+		var certID string
 		if items, err := list(ctx); err == nil {
 			if id, _, ok := takenName(items, name); ok {
-				out["certificate_id"] = id
+				certID = id
 			}
+		}
+		if opID, ok := validCloudUUID(rawOpID); ok {
+			op["id"] = opID
+			// Async: return the operation; the caller polls cert_operation until done.
+			out := map[string]any{"status": "issuing", "note": i18n.T("Let's Encrypt issuance is async — poll cert_operation with this operation id until done=true. Domains must have delegated zones in Evolution DNS.",
+				"Сертификат Let's Encrypt выпускается асинхронно — опрашивайте evo cert operation с id этой операции до done=true. Зоны доменов должны быть делегированы в Evolution DNS."), "operation": op}
+			nextStep(out, "cert_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+			if certID != "" {
+				out["certificate_id"] = certID
+			}
+			return toJSON(out), false
+		}
+		// A non-UUID operation ID cannot satisfy cert_operation's UUID schema;
+		// clear the unusable operation.id and fall back to a callable read.
+		delete(op, "id")
+		out := map[string]any{"status": "issuing", "note": i18n.T("Let's Encrypt issuance is async — check certificate progress with cert_get or cert_list until it is active. Domains must have delegated zones in Evolution DNS.",
+			"Сертификат Let's Encrypt выпускается асинхронно — проверяйте состояние сертификата через cert_get или cert_list до готовности. Зоны доменов должны быть делегированы в Evolution DNS."), "operation": op}
+		if certID != "" {
+			out["certificate_id"] = certID
+		}
+		if uid, ok := validCloudUUID(certID); ok {
+			nextStep(out, "cert_get", map[string]any{"id": uid})
+			cloudText(out, "next_args")
+		} else {
+			nextStep(out, "cert_list", map[string]any{"name": name})
 		}
 		return toJSON(out), false
 	}}, nil
@@ -181,8 +202,8 @@ func certRenewID(args map[string]any) (string, error) {
 	if rawID == "" {
 		return "", usageErr("'certificate_id' is required", "нужен 'certificate_id'")
 	}
-	id, ok := validCloudID(rawID)
-	if !ok {
+	id, ok := validCloudUUID(rawID)
+	if !ok || id != rawID {
 		return "", usageErr("'certificate_id' must be a valid certificate ID", "'certificate_id' должен быть корректным ID сертификата")
 	}
 	return id, nil
@@ -212,18 +233,14 @@ func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Pla
 			return errResult(err), true
 		}
 		out := map[string]any{"status": "renewing", "operation": op}
-		if opID, ok := validCloudID(stringArg(op, "id")); ok {
+		if opID, ok := validCloudUUID(stringArg(op, "id")); ok {
 			op["id"] = opID
 			nextStep(out, "cert_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 		} else {
 			if op != nil {
 				delete(op, "id")
 			}
-			if uid, ok := validCloudUUID(id); ok {
-				nextStep(out, "cert_get", map[string]any{"id": uid})
-			} else {
-				nextStep(out, "cert_versions", map[string]any{"certificate_id": id})
-			}
+			nextStep(out, "cert_get", map[string]any{"id": id})
 		}
 		return toJSON(out), false
 	}}, nil

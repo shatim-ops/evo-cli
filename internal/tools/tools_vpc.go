@@ -333,9 +333,10 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		if err != nil {
 			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
 		}
-		opID, _ := validCloudID(op.ID)
+		opID, _ := validCloudUUID(op.ID)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: opID}
+			diagOpID, _ := validCloudID(op.ID)
+			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: diagOpID}
 			return deleteOperationRefused(ctx, watch, msg, code)
 		}
 		p.deleteDone = opID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)

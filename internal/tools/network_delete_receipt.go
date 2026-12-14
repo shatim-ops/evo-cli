@@ -407,7 +407,7 @@ func (r *Registry) standaloneDeleteScope(ctx context.Context, args map[string]an
 }
 
 func (r *Registry) newStandaloneDeleteReceipt(eng *engine.Engine, projectID, create, target, id, sender, op string) madeCall {
-	cleanOp, _ := validCloudID(op)
+	cleanOp, _ := validCloudUUID(op)
 	mc := madeCall{
 		Tool:            create,
 		Target:          target,
@@ -708,7 +708,7 @@ func deleteSucceededAnswer(mc madeCall, id string) string {
 			"Предыдущая операция удаления этого маршрута уже завершилась успешно; список маршрутов может ещё отставать, поэтому повторный DELETE не отправлен.",
 		),
 	}
-	if op, ok := validCloudID(mc.DeleteOperation); ok {
+	if op, ok := validCloudUUID(mc.DeleteOperation); ok {
 		out["operation_id"] = op
 	}
 	return toJSON(out)
@@ -858,7 +858,7 @@ func (r *Registry) clearStandaloneDelete(ctx context.Context, eng *engine.Engine
 		_ = lock.Close()
 		return nil, false
 	}
-	if strings.TrimSpace(mc.DeleteOperation) == "" {
+	if _, hasUUIDOp := validCloudUUID(mc.DeleteOperation); !hasUUIDOp {
 		if standaloneSenderActive(intent.Dir(root), mc.DeleteSender) {
 			r.standaloneDeleteMu.Unlock()
 			_ = lock.Close()
@@ -944,9 +944,10 @@ func (r *Registry) snapshotStandaloneRouteDeletes(ctx context.Context, vpcID str
 		}
 		// Never retire an active in-flight sender or an operation-tracked
 		// receipt whose operation has not succeeded yet.
+		_, hasUUIDOp := validCloudUUID(mc.DeleteOperation)
 		retireable := mc.DeleteSender == deleteSucceededMarker ||
-			(strings.TrimSpace(mc.DeleteOperation) == "" &&
-				mc.DeleteSender != "" &&
+			(!hasUUIDOp &&
+				(mc.DeleteSender != "" || strings.TrimSpace(mc.DeleteOperation) != "") &&
 				!standaloneSenderActive(intent.Dir(root), mc.DeleteSender))
 		if !retireable {
 			continue
@@ -1061,7 +1062,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 				}
 				if d := match(ctx, true); d != nil {
-					if strings.TrimSpace(d.made.DeleteOperation) != "" {
+					if _, hasUUIDOp := validCloudUUID(d.made.DeleteOperation); hasUUIDOp {
 						if !d.made.deleting(d.eng) {
 							return p, nil
 						}
@@ -1156,7 +1157,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							unlockAcquire()
 							return deleteSucceededAnswer(mc, id), false
 						}
-						if strings.TrimSpace(mc.DeleteOperation) == "" {
+						if _, hasUUIDOp := validCloudUUID(mc.DeleteOperation); !hasUUIDOp {
 							unlockAcquire()
 							return deleteProgress(mc, id, "deleting"), false
 						}
@@ -1420,7 +1421,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), standaloneReceiptUpdateTimeout)
 				defer cancel()
 				st := answerStatus(answer)
-				op := strings.TrimSpace(answerOperationID(answer))
+				op, _ := validCloudUUID(answerOperationID(answer))
 				n, counted := httpretry.Writes(ctx)
 				definitelyUnsent := counted && n == writesBefore
 				var receiptErr error
@@ -1552,16 +1553,16 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 				}
 				if receiptErr != nil {
 					vpcID := strings.TrimPrefix(standaloneTarget, "vpc_id=")
-					if savedOp != "" {
+					if opID, ok := validCloudUUID(savedOp); ok {
 						extra := map[string]any{
 							"status":       "deleting",
 							"route_id":     id,
-							"operation_id": savedOp,
+							"operation_id": opID,
 							"warning": i18n.T(
 								"The deletion was accepted with operation_id, but the local delete receipt could not be updated. Poll vpc_operation to confirm its outcome.",
 								"Удаление принято с operation_id, но обновить локальную квитанцию удаления не удалось. Опрашивайте vpc_operation, чтобы узнать исход."),
 						}
-						nextStep(extra, receiptOperation(create), map[string]any{"operation_id": savedOp, "wait_seconds": opWaitMaxSeconds})
+						nextStep(extra, receiptOperation(create), map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 						return errAnswer(fmt.Errorf(i18n.T("save delete receipt after DELETE: %w", "сохранение квитанции удаления после DELETE: %w"), receiptErr), extra), true
 					}
 					extra := map[string]any{
@@ -1616,7 +1617,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), engine.PreviewLookupTimeout)
 			defer cancel()
 			st := answerStatus(answer)
-			if op := strings.TrimSpace(answerOperationID(answer)); async && op != "" && (failed || st == "deleting" && !p.deleteDone) {
+			if op, ok := validCloudUUID(answerOperationID(answer)); async && ok && (failed || st == "deleting" && !p.deleteDone) {
 				d.bindDelete(ctx, id, op)
 				if r.projectBound {
 					r.ops.rememberOwner(groupOf(tool), op, d.made.operationOwner())
@@ -1760,7 +1761,8 @@ const (
 )
 
 func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteOperationState {
-	if mc.DeleteOperation == "" || mc.DeleteOperation == mc.OperationID {
+	opID, ok := validCloudUUID(mc.DeleteOperation)
+	if !ok || opID == strings.TrimSpace(mc.OperationID) {
 		return deleteUnreadable
 	}
 	ctx, cancel := context.WithTimeout(httpretry.Once(withCallProject(ctx, mc.ProjectID)), goingOnLimit)
@@ -1780,7 +1782,7 @@ func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteO
 	if !ok {
 		return deleteUnreadable
 	}
-	read, bad := op.Handler(context.WithValue(ctx, deleteReceiptRead{}, true), map[string]any{"operation_id": mc.DeleteOperation})
+	read, bad := op.Handler(context.WithValue(ctx, deleteReceiptRead{}, true), map[string]any{"operation_id": opID})
 	if bad {
 		if madeNotFound(read) {
 			return deleteMissing
@@ -1788,7 +1790,7 @@ func (r *Registry) readDeleteOperation(ctx context.Context, mc madeCall) deleteO
 		return deleteUnreadable
 	}
 	var result map[string]any
-	if json.Unmarshal([]byte(read), &result) != nil || stringArg(result, "id") != mc.DeleteOperation {
+	if json.Unmarshal([]byte(read), &result) != nil || stringArg(result, "id") != opID {
 		return deleteUnreadable
 	}
 	resource := firstNonEmptyStr(stringArg(result, "resource_id"), stringArg(result, "resourceId"))
@@ -1837,7 +1839,7 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 	}
 	if complete && listedID == "" {
 		gone := state == deleteSucceeded
-		if mc.DeleteOperation == "" && d.finishedDeleteSend(ctx) {
+		if _, hasUUIDOp := validCloudUUID(mc.DeleteOperation); !hasUUIDOp && d.finishedDeleteSend(ctx) {
 			// A list miss by name is insufficient. Verify the signed ID
 			// and parent while the create still holds the target lock.
 			read, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
@@ -1869,7 +1871,7 @@ func deleteProgress(mc madeCall, listedID, status string) string {
 	if listedID != "" && listedID == mc.ID {
 		out["existing_id"] = listedID
 	}
-	if op, ok := validCloudID(mc.DeleteOperation); ok {
+	if op, ok := validCloudUUID(mc.DeleteOperation); ok {
 		out["operation_id"] = op
 		nextStep(out, receiptOperation(mc.Tool), map[string]any{"operation_id": op, "wait_seconds": opWaitMaxSeconds})
 	} else if mc.Tool == "dns_record_create" {

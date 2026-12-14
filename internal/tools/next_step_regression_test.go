@@ -47,7 +47,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		if isErr {
 			t.Fatalf("ca_deploy returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "ca_deploy", m, text, "deploying", "ca_get", "name", "web-app", false)
+		assertNextStepAnswer(t, r, "ca_deploy", m, text, "deploying", "ca_get", "name", "web-app", false)
 		if opID, _ := m["operation_id"].(string); opID == "" {
 			t.Fatalf("ca_deploy missing operation_id: %s", text)
 		}
@@ -61,7 +61,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		if isErr {
 			t.Fatalf("cert_issue_le returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "cert_issue_le", m, text, "issuing", "cert_operation", "operation_id", "", true)
+		assertNextStepAnswer(t, r, "cert_issue_le", m, text, "issuing", "cert_operation", "operation_id", "", true)
 	})
 
 	t.Run("cert_renew", func(t *testing.T) {
@@ -80,7 +80,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		if isErr {
 			t.Fatalf("cert_renew returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_operation", "operation_id", opID, true)
+		assertNextStepAnswer(t, r, "cert_renew", m, text, "renewing", "cert_operation", "operation_id", opID, true)
 	})
 
 	t.Run("cert_renew_no_operation_id_fallback", func(t *testing.T) {
@@ -98,7 +98,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		if isErr {
 			t.Fatalf("cert_renew returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
+		assertNextStepAnswer(t, r, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
 	})
 
 	t.Run("image_create", func(t *testing.T) {
@@ -109,7 +109,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		if isErr {
 			t.Fatalf("image_create returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "image_create", m, text, "building", "image_get", "image_id", "", true)
+		assertNextStepAnswer(t, r, "image_create", m, text, "building", "image_get", "image_id", "", true)
 	})
 
 	t.Run("vpc_route_delete", func(t *testing.T) {
@@ -135,7 +135,7 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		if isErr {
 			t.Fatalf("vpc_route_delete returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
 	})
 
 	t.Run("vpc_route_delete_no_operation_id_fallback", func(t *testing.T) {
@@ -160,11 +160,11 @@ func TestNextStep_GoingOnToolsClosed(t *testing.T) {
 		if isErr {
 			t.Fatalf("vpc_route_delete returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 	})
 }
 
-func assertNextStepAnswer(t *testing.T, tool string, m map[string]any, text, wantStatus, wantNextTool, wantArgKey, wantArgVal string, wantUntrusted bool) {
+func assertNextStepAnswer(t *testing.T, r *Registry, tool string, m map[string]any, text, wantStatus, wantNextTool, wantArgKey, wantArgVal string, wantUntrusted bool) {
 	t.Helper()
 	if got := m["status"]; got != wantStatus {
 		t.Fatalf("%s status = %v, want %q\n%s", tool, got, wantStatus, text)
@@ -185,6 +185,19 @@ func assertNextStepAnswer(t *testing.T, tool string, m map[string]any, text, wan
 	}
 	if wantArgVal != "" && gotVal != wantArgVal {
 		t.Errorf("%s next_args[%q] = %q, want %q", tool, wantArgKey, gotVal, wantArgVal)
+	}
+	if r == nil {
+		t.Fatalf("%s assertNextStepAnswer requires a non-nil registry", tool)
+	}
+	target, found := r.Lookup(wantNextTool)
+	if !found {
+		t.Fatalf("%s next_tool %q not found in registry", tool, wantNextTool)
+	}
+	if target.Mutating {
+		t.Errorf("%s next_tool %q must not be mutating", tool, wantNextTool)
+	}
+	if err := CheckArgs(target, maps.Clone(nextArgs)); err != nil {
+		t.Errorf("%s next_args %v failed CheckArgs(%s): %v\n%s", tool, nextArgs, wantNextTool, err, text)
 	}
 	if wantUntrusted {
 		untrusted := stringList(m["_untrusted"])
@@ -231,7 +244,7 @@ func TestNextStep_LostCreateEmptyPostIncludesNextStep(t *testing.T) {
 		if isErr {
 			t.Fatalf("ca_deploy lostCreate returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "ca_deploy", m, text, "creating", "ca_get", "name", "web-app", false)
+		assertNextStepAnswer(t, r, "ca_deploy", m, text, "creating", "ca_get", "name", "web-app", false)
 		if !slices.Contains(stringList(m["_untrusted"]), "resource_status") {
 			t.Errorf("ca_deploy _untrusted missing resource_status: %s", text)
 		}
@@ -291,7 +304,7 @@ func TestNextStep_LostCreateEmptyPostIncludesNextStep(t *testing.T) {
 		if isErr {
 			t.Fatalf("cert_issue_le lostCreate returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "cert_issue_le", m, text, "creating", "cert_get", "id", certID, true)
+		assertNextStepAnswer(t, r, "cert_issue_le", m, text, "creating", "cert_get", "id", certID, true)
 		if !slices.Contains(stringList(m["_untrusted"]), "resource_status") {
 			t.Errorf("cert_issue_le _untrusted missing resource_status: %s", text)
 		}
@@ -325,7 +338,7 @@ func TestNextStep_LostCreateEmptyPostIncludesNextStep(t *testing.T) {
 		if isErr {
 			t.Fatalf("image_create lostCreate returned error: %s", text)
 		}
-		assertNextStepAnswer(t, "image_create", m, text, "creating", "image_get", "image_id", imgID, true)
+		assertNextStepAnswer(t, r, "image_create", m, text, "creating", "image_get", "image_id", imgID, true)
 		if !slices.Contains(stringList(m["_untrusted"]), "resource_status") {
 			t.Errorf("image_create _untrusted missing resource_status: %s", text)
 		}
@@ -394,7 +407,7 @@ func TestNextStep_ImageCreateBlankIDDoesNotEmitBrokenImageGet(t *testing.T) {
 		if isErr {
 			t.Fatalf("expected recovered creating answer, got error: %s", text)
 		}
-		assertNextStepAnswer(t, "image_create", m, text, "creating", "image_get", "image_id", realID, true)
+		assertNextStepAnswer(t, r, "image_create", m, text, "creating", "image_get", "image_id", realID, true)
 	})
 }
 
@@ -456,7 +469,7 @@ func TestImageCreate_RepeatUsesImageListAndNeverRunsImageGet(t *testing.T) {
 		if isErr {
 			t.Fatalf("first image_create failed: %s", text)
 		}
-		assertNextStepAnswer(t, "image_create", m, text, "building", "image_get", "image_id", imgID, true)
+		assertNextStepAnswer(t, r, "image_create", m, text, "building", "image_get", "image_id", imgID, true)
 		if api.posts != 1 {
 			t.Fatalf("first call sent %d POSTs, want 1", api.posts)
 		}
@@ -615,7 +628,7 @@ func TestCertIssueLE_LostCreateRepeatUsesCertListWithoutContradiction(t *testing
 	if isErr {
 		t.Fatalf("first cert_issue_le lostCreate failed: %s", text)
 	}
-	assertNextStepAnswer(t, "cert_issue_le", m, text, "creating", "cert_get", "id", certID, true)
+	assertNextStepAnswer(t, r, "cert_issue_le", m, text, "creating", "cert_get", "id", certID, true)
 	if api.posts != 1 {
 		t.Fatalf("first call sent %d POSTs, want 1", api.posts)
 	}
@@ -724,7 +737,7 @@ func TestVpcRouteDelete_WhitespaceOperationIDRepeatUsesVpcRoutes(t *testing.T) {
 		if opID, _ := m["operation_id"].(string); strings.TrimSpace(opID) != "" || opID != "" {
 			t.Errorf("attempt %d: unexpected operation_id %q\n%s", attempt, opID, text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 	}
 
 	// Once the route disappears from vpc_routes, another delete retires the
@@ -762,7 +775,7 @@ func TestCaDeploy_NormalCreateRepeatUsesCaListAndSendsOnePost(t *testing.T) {
 	if isErr {
 		t.Fatalf("first ca_deploy failed: %s", text)
 	}
-	assertNextStepAnswer(t, "ca_deploy", m, text, "deploying", "ca_get", "name", "web-app", false)
+	assertNextStepAnswer(t, r, "ca_deploy", m, text, "deploying", "ca_get", "name", "web-app", false)
 	if posts != 1 || madeFiles(t, r) != 1 {
 		t.Fatalf("after first ca_deploy: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
 	}
@@ -825,7 +838,7 @@ func TestImageCreate_PublicImageSameNameDoesNotCloseReceiptOrDoublePost(t *testi
 	if isErr {
 		t.Fatalf("first image_create failed: %s", text)
 	}
-	assertNextStepAnswer(t, "image_create", m, text, "building", "image_get", "image_id", privateID, true)
+	assertNextStepAnswer(t, r, "image_create", m, text, "building", "image_get", "image_id", privateID, true)
 	if posts != 1 || madeFiles(t, r) != 1 {
 		t.Fatalf("after first image_create: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
 	}
@@ -907,7 +920,7 @@ func TestK8sAddNodePool_LostCreateRepeatUsesK8sNodepoolsWithClusterID(t *testing
 	if isErr {
 		t.Fatalf("first k8s_add_nodepool lostCreate failed: %s", text)
 	}
-	assertNextStepAnswer(t, "k8s_add_nodepool", m, text, "creating", "k8s_nodepool_get", "nodepool_id", npID, true)
+	assertNextStepAnswer(t, r, "k8s_add_nodepool", m, text, "creating", "k8s_nodepool_get", "nodepool_id", npID, true)
 	if posts != 1 || madeFiles(t, r) != 1 {
 		t.Fatalf("after first k8s_add_nodepool: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
 	}
@@ -935,7 +948,7 @@ func TestK8sAddNodePool_LostCreateRepeatUsesK8sNodepoolsWithClusterID(t *testing
 		if m["status"] != "waiting" {
 			t.Errorf("repeat confirmed=%v status = %v, want waiting\n%s", confirmed, m["status"], text)
 		}
-		assertNextStepAnswer(t, "k8s_add_nodepool", m, text, "waiting", "k8s_nodepools", "cluster_id", faultK8sCluster, false)
+		assertNextStepAnswer(t, r, "k8s_add_nodepool", m, text, "waiting", "k8s_nodepools", "cluster_id", faultK8sCluster, false)
 	}
 
 	// Once k8s_nodepools lists the node pool again, the repeat answers directly
@@ -999,7 +1012,7 @@ func TestVpcRouteDelete_WhitespaceOperationIDWithoutCreateReceiptRepeat(t *testi
 		if opID, _ := m["operation_id"].(string); strings.TrimSpace(opID) != "" || opID != "" {
 			t.Errorf("attempt %d: unexpected operation_id %q\n%s", attempt, opID, text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 	}
 
 	// Once the route disappears from vpc_routes, another delete retires the
@@ -1054,7 +1067,7 @@ func TestCADeploy_RepeatWhileListedDeployingSendsOnePost(t *testing.T) {
 	if isErr {
 		t.Fatalf("first ca_deploy failed: %s", text)
 	}
-	assertNextStepAnswer(t, "ca_deploy", m, text, "creating", "ca_get", "name", "web-app", false)
+	assertNextStepAnswer(t, r, "ca_deploy", m, text, "creating", "ca_get", "name", "web-app", false)
 	if posts != 1 || madeFiles(t, r) != 1 {
 		t.Fatalf("after first ca_deploy: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
 	}
@@ -1077,7 +1090,7 @@ func TestCADeploy_RepeatWhileListedDeployingSendsOnePost(t *testing.T) {
 	if m["existing_id"] != "ca-1" || m["resource_status"] != "DEPLOYING" {
 		t.Errorf("repeat should return existing_id=ca-1 and resource_status=DEPLOYING, got: %s", text)
 	}
-	assertNextStepAnswer(t, "ca_deploy", m, text, "waiting", "ca_get", "name", "web-app", false)
+	assertNextStepAnswer(t, r, "ca_deploy", m, text, "waiting", "ca_get", "name", "web-app", false)
 	untrusted := stringList(m["_untrusted"])
 	for _, field := range []string{"existing_id", "resource_status", "repeat_of"} {
 		if !slices.Contains(untrusted, field) {
@@ -1138,7 +1151,7 @@ func TestImageCreate_EmptyTypeInProjectListSendsOnePost(t *testing.T) {
 	if isErr {
 		t.Fatalf("first image_create failed: %s", text)
 	}
-	assertNextStepAnswer(t, "image_create", m, text, "building", "image_get", "image_id", imgID, true)
+	assertNextStepAnswer(t, r, "image_create", m, text, "building", "image_get", "image_id", imgID, true)
 	if posts != 1 || madeFiles(t, r) != 1 {
 		t.Fatalf("after first image_create: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
 	}
@@ -1209,7 +1222,7 @@ func TestK8sAddNodepool_RepeatDoesNotRequeryOrDoublePostOnEmptySecondGet(t *test
 	if isErr {
 		t.Fatalf("first k8s_add_nodepool failed: %s", text)
 	}
-	assertNextStepAnswer(t, "k8s_add_nodepool", m, text, "creating", "k8s_nodepool_get", "nodepool_id", npID, true)
+	assertNextStepAnswer(t, r, "k8s_add_nodepool", m, text, "creating", "k8s_nodepool_get", "nodepool_id", npID, true)
 	if posts != 1 || madeFiles(t, r) != 1 {
 		t.Fatalf("after first k8s_add_nodepool: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
 	}
@@ -1306,7 +1319,7 @@ func TestVpcRouteDelete_EmptyConfigProjectIDResolvesParentProject(t *testing.T) 
 		if gotDeletes != 1 {
 			t.Fatalf("attempt %d: sent %d DELETEs, want strictly 1\n%s", attempt, gotDeletes, text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 	}
 
 	// Once the route disappears, already_deleted cleans up the standalone receipt.
@@ -1400,7 +1413,7 @@ func TestVpcRouteDelete_ConcurrentDelayedRepeatSendsOneDelete(t *testing.T) {
 		if err := json.Unmarshal([]byte(res.text), &m); err != nil {
 			t.Fatalf("%s invalid JSON: %v\n%s", label, err, res.text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, res.text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, res.text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 	}
 
 	// A third sequential call after the delayed first DELETE completes still
@@ -1411,7 +1424,7 @@ func TestVpcRouteDelete_ConcurrentDelayedRepeatSendsOneDelete(t *testing.T) {
 	if isErr || deletes.Load() != 1 {
 		t.Fatalf("post-completion repeat: isErr=%v deletes=%d\n%s", isErr, deletes.Load(), text)
 	}
-	assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+	assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 }
 
 // TestImageCreate_RepeatDoesNotRequeryOrDoublePostOnEmptySecondGet verifies
@@ -1598,7 +1611,7 @@ func TestCertIssueLE_IssuingWithoutCertificateIDSavesReceiptAndSendsOnePost(t *t
 	if isErr {
 		t.Fatalf("first cert_issue_le failed: %s", text)
 	}
-	assertNextStepAnswer(t, "cert_issue_le", m, text, "issuing", "cert_operation", "operation_id", opID, true)
+	assertNextStepAnswer(t, r, "cert_issue_le", m, text, "issuing", "cert_operation", "operation_id", opID, true)
 	if m["certificate_id"] != nil {
 		t.Fatalf("expected empty certificate_id when list was empty, got: %s", text)
 	}
@@ -1618,7 +1631,7 @@ func TestCertIssueLE_IssuingWithoutCertificateIDSavesReceiptAndSendsOnePost(t *t
 	if rep, _ := m["repeat_of"].(map[string]any); rep["operation_id"] != opID {
 		t.Errorf("repeat_of missing operation_id=%s: %s", opID, text)
 	}
-	assertNextStepAnswer(t, "cert_issue_le", m, text, "waiting", "cert_operation", "operation_id", opID, true)
+	assertNextStepAnswer(t, r, "cert_issue_le", m, text, "waiting", "cert_operation", "operation_id", opID, true)
 
 	// Once cert_list lists the certificate, repeat answers directly with existing_id.
 	mu.Lock()
@@ -1863,15 +1876,16 @@ func TestVpcRouteDelete_ConcurrentMultipleRegistriesSendOneDelete(t *testing.T) 
 	if got := deletes.Load(); got != 1 {
 		t.Fatalf("%d independent Registries sent %d DELETEs, want strictly 1", workers, got)
 	}
-	for i, r := range results {
-		if r.isErr {
-			t.Fatalf("registry %d failed: %s", i, r.text)
+	checkReg := newReg()
+	for i, res := range results {
+		if res.isErr {
+			t.Fatalf("registry %d failed: %s", i, res.text)
 		}
 		var m map[string]any
-		if err := json.Unmarshal([]byte(r.text), &m); err != nil {
-			t.Fatalf("registry %d invalid JSON: %v\n%s", i, err, r.text)
+		if err := json.Unmarshal([]byte(res.text), &m); err != nil {
+			t.Fatalf("registry %d invalid JSON: %v\n%s", i, err, res.text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, r.text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+		assertNextStepAnswer(t, checkReg, "vpc_route_delete", m, res.text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 	}
 }
 
@@ -2072,7 +2086,7 @@ func TestNextStep_LostCreatePrivateDNSZoneKeepsPrivateTypeInNextArgs(t *testing.
 	if isErr {
 		t.Fatalf("dns_zone_create private lostCreate failed: %s", text)
 	}
-	assertNextStepAnswer(t, "dns_zone_create", m, text, "creating", "dns_zone_get", "id", zoneID, true)
+	assertNextStepAnswer(t, r, "dns_zone_create", m, text, "creating", "dns_zone_get", "id", zoneID, true)
 	nextArgs, _ := m["next_args"].(map[string]any)
 	if nextArgs["type"] != "private" {
 		t.Fatalf("private dns_zone_create lostCreate next_args missing type=private: %v\n%s", nextArgs, text)
@@ -2140,7 +2154,7 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 		if m["operation_id"] != opID {
 			t.Fatalf("first call operation_id = %v, want %q\n%s", m["operation_id"], opID, text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
 		files, _ := filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
 		if len(files) != 1 {
 			t.Fatalf("expected 1 standalone delete receipt in deleting/, got %v", files)
@@ -2160,7 +2174,7 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 		if m["operation_id"] != opID {
 			t.Fatalf("repeat call operation_id = %v, want %q\n%s", m["operation_id"], opID, text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
 		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
 		if len(files) != 1 {
 			t.Fatalf("standalone delete receipt disappeared while operation still pending: %v", files)
@@ -2276,7 +2290,7 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 		if isErr || deletes != 2 || m["operation_id"] != op2 {
 			t.Fatalf("retry after vpc_operation refusal: isErr=%v deletes=%d op=%v\n%s", isErr, deletes, m["operation_id"], text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", op2, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", op2, true)
 
 		// Operation 2 fails -> direct repeat vpc_route_delete detects refusal,
 		// retires the old receipt, and sends a fresh DELETE (op3).
@@ -2287,7 +2301,7 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 		if isErr || deletes != 3 || m["operation_id"] != op3 {
 			t.Fatalf("direct retry after op2 refusal: isErr=%v deletes=%d op=%v\n%s", isErr, deletes, m["operation_id"], text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", op3, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", op3, true)
 	})
 
 	t.Run("already_deleted_while_operation_pending_keeps_receipt_and_returns_deleting", func(t *testing.T) {
@@ -2352,7 +2366,7 @@ func TestVpcRouteDelete_StandaloneOperationReceiptLifecycle(t *testing.T) {
 		if m["operation_id"] != opID {
 			t.Fatalf("already_deleted while op pending operation_id = %v, want %q\n%s", m["operation_id"], opID, text)
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
+		assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_operation", "operation_id", opID, true)
 		files, _ = filepath.Glob(filepath.Join(networkDeleteDir(root), "*.json"))
 		if len(files) != 1 {
 			t.Fatalf("already_deleted prematurely removed standalone receipt while op pending: %v", files)
@@ -2514,8 +2528,9 @@ func TestNextStep_LostCreateAllCallersProduceValidNextStep(t *testing.T) {
 // reject placeholder/blank/control-char IDs ("<nil>", "null", "nil",
 // "undefined", "   ", control chars) before publishing next_args or top-level
 // operation_id/image_id, validate UUID format for image_create -> image_get,
-// and still accept valid non-UUID operation_id strings (such as "op-123") for
-// cert_operation and vpc_operation.
+// and require UUID operation_id for cert_operation and vpc_operation (falling
+// back to callable read tools that pass CheckArgs for non-UUID operation IDs
+// such as "op-123").
 func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 	invalidIDs := []string{"<nil>", "null", "NULL", "nil", "undefined", "   ", "op\n1"}
 
@@ -2567,7 +2582,7 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 				if isErr {
 					t.Fatalf("cert_renew(%q) returned error: %s", badID, text)
 				}
-				assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
+				assertNextStepAnswer(t, r, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
 				if opObj, _ := m["operation"].(map[string]any); opObj["id"] != nil {
 					t.Fatalf("cert_renew(%q) kept bogus operation.id=%v: %s", badID, opObj["id"], text)
 				}
@@ -2636,7 +2651,7 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 			if len(gets) != 1 || len(renews) != 1 {
 				t.Fatalf("expected 1 ownership GET and 1 renew POST, got gets=%v renews=%v", gets, renews)
 			}
-			assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
+			assertNextStepAnswer(t, r, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
 			tl, _ := r.Lookup("cert_get")
 			if err := CheckArgs(tl, maps.Clone(m["next_args"].(map[string]any))); err != nil {
 				t.Fatalf("project-bound cert_renew next_args fail cert_get CheckArgs: %v", err)
@@ -2668,7 +2683,7 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 				if isErr {
 					t.Fatalf("vpc_route_delete(%q) returned error: %s", badID, text)
 				}
-				assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+				assertNextStepAnswer(t, r, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
 				if opID, _ := m["operation_id"].(string); opID != "" {
 					t.Fatalf("vpc_route_delete(%q) kept operation_id=%q: %s", badID, opID, text)
 				}
@@ -2772,7 +2787,7 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 				if m["next_tool"] == "image_get" {
 					t.Fatalf("image_create(%q) must not emit image_get with non-UUID id: %s", nonUUID, text)
 				}
-				assertNextStepAnswer(t, "image_create", m, text, "creating", "image_list", "query", "app-img", false)
+				assertNextStepAnswer(t, r, "image_create", m, text, "creating", "image_list", "query", "app-img", false)
 				tl, _ := r.Lookup("image_list")
 				nextArgs := maps.Clone(m["next_args"].(map[string]any))
 				if err := CheckArgs(tl, nextArgs); err != nil {
@@ -2787,52 +2802,564 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 		}
 	})
 
-	t.Run("valid_non_uuid_operation_id_remains_accepted_for_cert_and_vpc", func(t *testing.T) {
-		const opID = "op-123"
-		faultToolsIsolate(t)
+	t.Run("cert_and_vpc_operation_id_uuid_contract_and_callable_fallbacks", func(t *testing.T) {
+		const (
+			certUUID   = "00000000-0000-4000-8000-00000000c111"
+			issueOpID  = "00000000-0000-4000-8000-00000000c222"
+			renewOpID  = "00000000-0000-4000-8000-00000000c333"
+			deleteOpID = "00000000-0000-4000-8000-00000000d444"
+		)
 		routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
-		r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
-			switch {
-			case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
-				io.WriteString(w, `{"items":[]}`)
-			case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
-				fmt.Fprintf(w, `{"id":%q,"done":false}`, opID)
-			case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/"+resMine+":renew":
-				fmt.Fprintf(w, `{"id":%q,"done":false}`, opID)
-			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
-				fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
-			case req.Method == http.MethodGet && req.URL.Path == routeList:
-				fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"198.51.100.0/24"}]}`, resMine)
-			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
-				fmt.Fprintf(w, `{"id":%q,"done":false}`, opID)
-			default:
-				return false
+
+		newReg := func(t *testing.T, stateDir string, bound bool, api http.RoundTripper) *Registry {
+			t.Helper()
+			r := asyncReceiptRegistry(t, stateDir, raProject, "key-uuid", "secret-uuid", api)
+			if bound {
+				r.SetProjectBound()
+				r.projects = projectscope.New([]string{raProject})
 			}
-			return true
-		}})
-
-		m1, text1, err1 := callNamed(t, r, "cert_issue_le", map[string]any{
-			"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true,
-		})
-		if err1 {
-			t.Fatalf("cert_issue_le(%q) failed: %s", opID, text1)
+			return r
 		}
-		assertNextStepAnswer(t, "cert_issue_le", m1, text1, "issuing", "cert_operation", "operation_id", opID, true)
 
-		m2, text2, err2 := callNamed(t, r, "cert_renew", map[string]any{
-			"certificate_id": resMine, "confirmed": true,
-		})
-		if err2 {
-			t.Fatalf("cert_renew(%q) failed: %s", opID, text2)
+		invokeNextStep := func(t *testing.T, r *Registry, sourceTool string, m map[string]any) {
+			t.Helper()
+			nextTool, _ := m["next_tool"].(string)
+			nextArgs, _ := m["next_args"].(map[string]any)
+			followMap, followText, followErr := callNamed(t, r, nextTool, maps.Clone(nextArgs))
+			if followErr {
+				t.Fatalf("%s -> %s(%v) failed (reason=%v): %s", sourceTool, nextTool, nextArgs, followMap["reason"], followText)
+			}
 		}
-		assertNextStepAnswer(t, "cert_renew", m2, text2, "renewing", "cert_operation", "operation_id", opID, true)
 
-		m3, text3, err3 := callNamed(t, r, "vpc_route_delete", map[string]any{
-			"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
-		})
-		if err3 {
-			t.Fatalf("vpc_route_delete(%q) failed: %s", opID, text3)
+		for _, bound := range []bool{false, true} {
+			mode := "unrestricted"
+			if bound {
+				mode = "project_bound"
+			}
+			t.Run(mode, func(t *testing.T) {
+				// 1 & 2. Valid UUID and whitespace-padded UUID operation IDs across all 3 tools.
+				for _, tc := range []struct {
+					name      string
+					issueRaw  string
+					renewRaw  string
+					deleteRaw string
+				}{
+					{"valid_uuid", issueOpID, renewOpID, deleteOpID},
+					{"padded_uuid", "  " + issueOpID + "  ", "  " + renewOpID + "  ", "  " + deleteOpID + "  "},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						var issuePosts, renewPosts, routeDeletes atomic.Int32
+						api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							rec := httptest.NewRecorder()
+							rec.Header().Set("Content-Type", "application/json")
+							switch {
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
+								io.WriteString(rec, `{"certificates":[]}`)
+							case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
+								issuePosts.Add(1)
+								fmt.Fprintf(rec, `{"id":%q,"done":false}`, tc.issueRaw)
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/operation/"+issueOpID:
+								fmt.Fprintf(rec, `{"id":%q,"done":true}`, issueOpID)
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate/"+resMine:
+								fmt.Fprintf(rec, `{"id":%q,"projectId":%q,"name":"existing-cert"}`, resMine, raProject)
+							case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/"+resMine+":renew":
+								renewPosts.Add(1)
+								fmt.Fprintf(rec, `{"id":%q,"done":false}`, tc.renewRaw)
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/operation/"+renewOpID:
+								fmt.Fprintf(rec, `{"id":%q,"done":true}`, renewOpID)
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+								fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+							case req.Method == http.MethodGet && req.URL.Path == routeList:
+								fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"198.51.100.0/24"}]}`, resMine)
+							case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+								routeDeletes.Add(1)
+								fmt.Fprintf(rec, `{"id":%q,"done":false,"resourceId":%q}`, tc.deleteRaw, resMine)
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/operations/"+deleteOpID:
+								fmt.Fprintf(rec, `{"id":%q,"done":true,"resourceId":%q}`, deleteOpID, resMine)
+							default:
+								http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+							}
+							return rec.Result(), nil
+						})
+						r := newReg(t, t.TempDir(), bound, api)
+
+						m1, text1, err1 := callNamed(t, r, "cert_issue_le", map[string]any{
+							"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true,
+						})
+						if err1 {
+							t.Fatalf("cert_issue_le(%s) failed: %s", tc.name, text1)
+						}
+						assertNextStepAnswer(t, r, "cert_issue_le", m1, text1, "issuing", "cert_operation", "operation_id", issueOpID, true)
+						if opObj, _ := m1["operation"].(map[string]any); opObj["id"] != issueOpID {
+							t.Errorf("cert_issue_le(%s) operation.id = %v, want %q", tc.name, opObj["id"], issueOpID)
+						}
+						invokeNextStep(t, r, "cert_issue_le", m1)
+						if issuePosts.Load() != 1 {
+							t.Fatalf("cert_issue_le(%s) sent %d POSTs, want 1", tc.name, issuePosts.Load())
+						}
+
+						m2, text2, err2 := callNamed(t, r, "cert_renew", map[string]any{
+							"certificate_id": resMine, "confirmed": true,
+						})
+						if err2 {
+							t.Fatalf("cert_renew(%s) failed: %s", tc.name, text2)
+						}
+						assertNextStepAnswer(t, r, "cert_renew", m2, text2, "renewing", "cert_operation", "operation_id", renewOpID, true)
+						if opObj, _ := m2["operation"].(map[string]any); opObj["id"] != renewOpID {
+							t.Errorf("cert_renew(%s) operation.id = %v, want %q", tc.name, opObj["id"], renewOpID)
+						}
+						invokeNextStep(t, r, "cert_renew", m2)
+						if renewPosts.Load() != 1 {
+							t.Fatalf("cert_renew(%s) sent %d POSTs, want 1", tc.name, renewPosts.Load())
+						}
+
+						m3, text3, err3 := callNamed(t, r, "vpc_route_delete", map[string]any{
+							"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+						})
+						if err3 {
+							t.Fatalf("vpc_route_delete(%s) failed: %s", tc.name, text3)
+						}
+						assertNextStepAnswer(t, r, "vpc_route_delete", m3, text3, "deleting", "vpc_operation", "operation_id", deleteOpID, true)
+						if m3["operation_id"] != deleteOpID {
+							t.Errorf("vpc_route_delete(%s) operation_id = %v, want %q", tc.name, m3["operation_id"], deleteOpID)
+						}
+						invokeNextStep(t, r, "vpc_route_delete", m3)
+						if routeDeletes.Load() != 1 {
+							t.Fatalf("vpc_route_delete(%s) sent %d DELETEs, want 1", tc.name, routeDeletes.Load())
+						}
+					})
+				}
+
+				// 3. Non-UUID ("op-123"), empty, and placeholder operation IDs:
+				// never emit cert_operation/vpc_operation; emit callable fallback reads with 0 extra writes.
+				t.Run("non_uuid_op_123_falls_back_to_callable_reads_and_blocks_repeat_writes", func(t *testing.T) {
+					const nonUUIDOp = "op-123"
+					for _, listMode := range []string{"unlisted", "listed_uuid_cert", "listed_non_uuid_cert"} {
+						t.Run("cert_issue_le_"+listMode, func(t *testing.T) {
+							var mu sync.Mutex
+							posts := 0
+							opGets := 0
+							posted := false
+							showListed := true
+							api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+								rec := httptest.NewRecorder()
+								rec.Header().Set("Content-Type", "application/json")
+								mu.Lock()
+								defer mu.Unlock()
+								switch {
+								case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
+									if posted && showListed {
+										switch listMode {
+										case "listed_uuid_cert":
+											fmt.Fprintf(rec, `{"certificates":[{"id":%q,"name":"site-cert","status":"PENDING"}]}`, certUUID)
+										case "listed_non_uuid_cert":
+											io.WriteString(rec, `{"certificates":[{"id":"cert-opaque-1","name":"site-cert","status":"PENDING"}]}`)
+										default:
+											io.WriteString(rec, `{"certificates":[]}`)
+										}
+									} else {
+										io.WriteString(rec, `{"certificates":[]}`)
+									}
+								case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate/"+certUUID:
+									fmt.Fprintf(rec, `{"id":%q,"projectId":%q,"name":"site-cert","status":"PENDING"}`, certUUID, raProject)
+								case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
+									posts++
+									posted = true
+									fmt.Fprintf(rec, `{"id":%q,"done":false}`, nonUUIDOp)
+								case strings.HasPrefix(req.URL.Path, "/v1/operation/"):
+									opGets++
+									http.Error(rec, `{"message":"unexpected operation poll"}`, http.StatusBadRequest)
+								default:
+									http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+								}
+								return rec.Result(), nil
+							})
+
+							stateDir := t.TempDir()
+							r1 := newReg(t, stateDir, bound, api)
+							args := map[string]any{"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true}
+							m, text, isErr := callNamed(t, r1, "cert_issue_le", args)
+							if isErr {
+								t.Fatalf("cert_issue_le(%s) failed: %s", listMode, text)
+							}
+							if opObj, _ := m["operation"].(map[string]any); opObj["id"] != nil {
+								t.Fatalf("cert_issue_le(%s) leaked non-UUID operation.id=%v: %s", listMode, opObj["id"], text)
+							}
+							if strings.Contains(text, nonUUIDOp) {
+								t.Fatalf("cert_issue_le(%s) leaked %q in answer: %s", listMode, nonUUIDOp, text)
+							}
+							if listMode == "listed_uuid_cert" {
+								assertNextStepAnswer(t, r1, "cert_issue_le", m, text, "issuing", "cert_get", "id", certUUID, true)
+							} else {
+								assertNextStepAnswer(t, r1, "cert_issue_le", m, text, "issuing", "cert_list", "name", "site-cert", false)
+							}
+							invokeNextStep(t, r1, "cert_issue_le", m)
+							if posts != 1 || opGets != 0 || madeFiles(t, r1) != 1 {
+								t.Fatalf("after first call + next_step: posts=%d opGets=%d madeFiles=%d", posts, opGets, madeFiles(t, r1))
+							}
+
+							// Simulate restart + empty list: confirmed repeat must send 0 extra POSTs
+							// and return a callable cert_list next step.
+							mu.Lock()
+							showListed = false
+							mu.Unlock()
+							r2 := newReg(t, stateDir, bound, api)
+							repMap, repText, repErr := callNamed(t, r2, "cert_issue_le", args)
+							if repErr {
+								t.Fatalf("restarted repeat cert_issue_le(%s) failed: %s", listMode, repText)
+							}
+							assertNextStepAnswer(t, r2, "cert_issue_le", repMap, repText, "waiting", "cert_list", "name", "site-cert", false)
+							invokeNextStep(t, r2, "cert_issue_le", repMap)
+							if posts != 1 || opGets != 0 {
+								t.Fatalf("restarted repeat(%s): posts=%d opGets=%d, want 1 and 0", listMode, posts, opGets)
+							}
+						})
+					}
+
+					t.Run("cert_renew_op_123_and_empty_fall_back_to_cert_get", func(t *testing.T) {
+						for _, rawOp := range []string{nonUUIDOp, "", "null"} {
+							t.Run(fmt.Sprintf("%q", rawOp), func(t *testing.T) {
+								var posts, opGets atomic.Int32
+								api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+									rec := httptest.NewRecorder()
+									rec.Header().Set("Content-Type", "application/json")
+									switch {
+									case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate/"+resMine:
+										fmt.Fprintf(rec, `{"id":%q,"projectId":%q,"name":"existing-cert","status":"ACTIVE"}`, resMine, raProject)
+									case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/"+resMine+":renew":
+										posts.Add(1)
+										fmt.Fprintf(rec, `{"id":%q,"done":false}`, rawOp)
+									case strings.HasPrefix(req.URL.Path, "/v1/operation/"):
+										opGets.Add(1)
+										http.Error(rec, `{"message":"unexpected operation poll"}`, http.StatusBadRequest)
+									default:
+										http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+									}
+									return rec.Result(), nil
+								})
+								r := newReg(t, t.TempDir(), bound, api)
+								m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
+									"certificate_id": resMine, "confirmed": true,
+								})
+								if isErr {
+									t.Fatalf("cert_renew(%q) failed: %s", rawOp, text)
+								}
+								if opObj, _ := m["operation"].(map[string]any); opObj["id"] != nil {
+									t.Fatalf("cert_renew(%q) kept non-UUID operation.id=%v: %s", rawOp, opObj["id"], text)
+								}
+								assertNextStepAnswer(t, r, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
+								invokeNextStep(t, r, "cert_renew", m)
+								if posts.Load() != 1 || opGets.Load() != 0 {
+									t.Fatalf("cert_renew(%q): posts=%d opGets=%d, want 1 and 0", rawOp, posts.Load(), opGets.Load())
+								}
+							})
+						}
+					})
+
+					t.Run("vpc_route_delete_op_123_and_empty_fall_back_to_vpc_routes_across_restart", func(t *testing.T) {
+						for _, rawOp := range []string{nonUUIDOp, "", "null"} {
+							t.Run(fmt.Sprintf("%q", rawOp), func(t *testing.T) {
+								var mu sync.Mutex
+								deletes := 0
+								opGets := 0
+								visible := true
+								api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+									rec := httptest.NewRecorder()
+									rec.Header().Set("Content-Type", "application/json")
+									mu.Lock()
+									defer mu.Unlock()
+									switch {
+									case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+										fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+									case req.Method == http.MethodGet && req.URL.Path == routeList:
+										if visible {
+											fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"198.51.100.0/24"}]}`, resMine)
+										} else {
+											io.WriteString(rec, `{"routes":[]}`)
+										}
+									case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+										deletes++
+										fmt.Fprintf(rec, `{"id":%q,"done":false}`, rawOp)
+									case strings.HasPrefix(req.URL.Path, "/v1/vpcs/operations/"):
+										opGets++
+										http.Error(rec, `{"message":"unexpected operation poll"}`, http.StatusBadRequest)
+									default:
+										http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+									}
+									return rec.Result(), nil
+								})
+								stateDir := t.TempDir()
+								delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+								r1 := newReg(t, stateDir, bound, api)
+								m1, text1, err1 := callNamed(t, r1, "vpc_route_delete", delArgs)
+								if err1 {
+									t.Fatalf("vpc_route_delete(%q) failed: %s", rawOp, text1)
+								}
+								if opID, _ := m1["operation_id"].(string); opID != "" {
+									t.Fatalf("vpc_route_delete(%q) leaked operation_id=%q: %s", rawOp, opID, text1)
+								}
+								assertNextStepAnswer(t, r1, "vpc_route_delete", m1, text1, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+								invokeNextStep(t, r1, "vpc_route_delete", m1)
+								if deletes != 1 || opGets != 0 {
+									t.Fatalf("after first call + next_step: deletes=%d opGets=%d, want 1 and 0", deletes, opGets)
+								}
+
+								// Restarted registry repeat while route is still listed: 0 extra DELETEs.
+								r2 := newReg(t, stateDir, bound, api)
+								m2, text2, err2 := callNamed(t, r2, "vpc_route_delete", delArgs)
+								if err2 {
+									t.Fatalf("restarted repeat vpc_route_delete(%q) failed: %s", rawOp, text2)
+								}
+								if opID, _ := m2["operation_id"].(string); opID != "" {
+									t.Fatalf("restarted repeat vpc_route_delete(%q) leaked operation_id=%q: %s", rawOp, opID, text2)
+								}
+								assertNextStepAnswer(t, r2, "vpc_route_delete", m2, text2, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+								invokeNextStep(t, r2, "vpc_route_delete", m2)
+								if deletes != 1 || opGets != 0 {
+									t.Fatalf("restarted repeat(%q): deletes=%d opGets=%d, want 1 and 0", rawOp, deletes, opGets)
+								}
+
+								// Once route disappears, repeat sends 0 extra DELETEs.
+								// Unrestricted returns already_deleted; project_bound returns NOT_FOUND.
+								mu.Lock()
+								visible = false
+								mu.Unlock()
+								m3, text3, err3 := callNamed(t, r2, "vpc_route_delete", delArgs)
+								if bound {
+									if !err3 || m3["reason"] != "NOT_FOUND" || deletes != 1 || opGets != 0 {
+										t.Fatalf("project_bound after route gone(%q): err=%v reason=%v deletes=%d opGets=%d\n%s", rawOp, err3, m3["reason"], deletes, opGets, text3)
+									}
+									// Fresh empty vpc_routes retires the standalone receipt in project_bound mode too.
+									if _, listText, listErr := callNamed(t, r2, "vpc_routes", map[string]any{"vpc_id": faultVPC}); listErr {
+										t.Fatalf("vpc_routes after route gone(%q) failed: %s", rawOp, listText)
+									}
+								} else if err3 || m3["status"] != "already_deleted" || deletes != 1 || opGets != 0 {
+									t.Fatalf("after route gone(%q): err=%v status=%v deletes=%d opGets=%d\n%s", rawOp, err3, m3["status"], deletes, opGets, text3)
+								}
+								left, _ := filepath.Glob(filepath.Join(networkDeleteDir(stateDir), "*.json"))
+								if len(left) != 0 {
+									t.Fatalf("standalone receipt stayed after route gone(%q): %v", rawOp, left)
+								}
+							})
+						}
+					})
+				})
+
+				// 4. Legacy receipts on disk with non-UUID operation_id ("op-123")
+				// must never poll *_operation with "op-123", must emit callable
+				// fallbacks passing CheckArgs, and must block duplicate writes.
+				t.Run("legacy_non_uuid_receipts_fall_back_safely_with_zero_writes", func(t *testing.T) {
+					const legacyOp = "op-123"
+
+					t.Run("cert_issue_le_legacy_made_receipt", func(t *testing.T) {
+						var posts, opGets atomic.Int32
+						api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							rec := httptest.NewRecorder()
+							rec.Header().Set("Content-Type", "application/json")
+							switch {
+							case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
+								io.WriteString(rec, `{"certificates":[]}`)
+							case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
+								posts.Add(1)
+								fmt.Fprintf(rec, `{"id":%q,"done":false}`, issueOpID)
+							case strings.HasPrefix(req.URL.Path, "/v1/operation/"):
+								opGets.Add(1)
+								http.Error(rec, `{"message":"unexpected operation poll"}`, http.StatusBadRequest)
+							default:
+								http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+							}
+							return rec.Result(), nil
+						})
+						stateDir := t.TempDir()
+						r := newReg(t, stateDir, bound, api)
+						args := map[string]any{"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true}
+						resource, target, err := r.resourceOf(context.Background(), "cert_issue_le", args)
+						if err != nil {
+							t.Fatal(err)
+						}
+						eng, err := r.engineOfCall(args)
+						if err != nil {
+							t.Fatal(err)
+						}
+						mc := madeCall{
+							Tool:           "cert_issue_le",
+							Name:           resource,
+							Target:         target,
+							ProjectID:      raProject,
+							Key:            eng.Maker(),
+							KeyFingerprint: makerFingerprint(eng),
+							OperationID:    legacyOp,
+							Next:           "cert_operation",
+							NextArgs:       map[string]any{"operation_id": legacyOp, "wait_seconds": opWaitMaxSeconds},
+							StartedAt:      clock.Now().UTC(),
+						}
+						mc.OperationMAC = mc.operationMAC(eng)
+						dir := MadeDir(stateDir)
+						if err := os.MkdirAll(dir, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						key := madeKey("cert_issue_le", r.canonArgs("cert_issue_le", args), resource, target)
+						if bound {
+							key = projectMadeKey(key, raProject)
+						}
+						raw, _ := json.Marshal(mc)
+						if err := os.WriteFile(filepath.Join(dir, key), raw, 0o600); err != nil {
+							t.Fatal(err)
+						}
+
+						m, text, isErr := callNamed(t, r, "cert_issue_le", args)
+						if isErr {
+							t.Fatalf("legacy cert_issue_le receipt repeat failed: %s", text)
+						}
+						assertNextStepAnswer(t, r, "cert_issue_le", m, text, "waiting", "cert_list", "name", "site-cert", false)
+						if strings.Contains(text, legacyOp) {
+							t.Fatalf("legacy cert_issue_le receipt leaked %q: %s", legacyOp, text)
+						}
+						invokeNextStep(t, r, "cert_issue_le", m)
+						if posts.Load() != 0 || opGets.Load() != 0 {
+							t.Fatalf("legacy cert_issue_le receipt: posts=%d opGets=%d, want 0 and 0", posts.Load(), opGets.Load())
+						}
+					})
+
+					t.Run("vpc_route_delete_legacy_standalone_and_made_receipts", func(t *testing.T) {
+						for _, kind := range []string{"standalone", "made"} {
+							t.Run(kind, func(t *testing.T) {
+								var mu sync.Mutex
+								deletes := 0
+								opGets := 0
+								visible := true
+								api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+									rec := httptest.NewRecorder()
+									rec.Header().Set("Content-Type", "application/json")
+									mu.Lock()
+									defer mu.Unlock()
+									switch {
+									case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+										fmt.Fprintf(rec, `{"id":%q,"projectId":%q}`, faultVPC, raProject)
+									case req.Method == http.MethodGet && req.URL.Path == routeList:
+										if visible {
+											fmt.Fprintf(rec, `{"routes":[{"id":%q,"subnet":"198.51.100.0/24"}]}`, resMine)
+										} else {
+											io.WriteString(rec, `{"routes":[]}`)
+										}
+									case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+										deletes++
+										fmt.Fprintf(rec, `{"id":%q,"done":false}`, deleteOpID)
+									case strings.HasPrefix(req.URL.Path, "/v1/vpcs/operations/"):
+										opGets++
+										http.Error(rec, `{"message":"unexpected operation poll"}`, http.StatusBadRequest)
+									default:
+										http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+									}
+									return rec.Result(), nil
+								})
+								stateDir := t.TempDir()
+								r := newReg(t, stateDir, bound, api)
+								delArgs := map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": true}
+								eng, err := r.engineOfCall(delArgs)
+								if err != nil {
+									t.Fatal(err)
+								}
+								target := "vpc_id=" + projectscope.Canonical(faultVPC)
+								if kind == "standalone" {
+									mc := madeCall{
+										Tool:            "vpc_route_create",
+										Target:          target,
+										ProjectID:       raProject,
+										Key:             eng.Maker(),
+										KeyFingerprint:  makerFingerprint(eng),
+										ID:              resMine,
+										DeleteOperation: legacyOp,
+										DeleteStartedAt: clock.Now().UnixNano(),
+									}
+									mc.DeleteMAC = mc.deleteMAC(eng)
+									dir := networkDeleteDir(stateDir)
+									if err := os.MkdirAll(dir, 0o700); err != nil {
+										t.Fatal(err)
+									}
+									fileKey := standaloneDeleteKey("vpc_route_create", raProject, target, resMine)
+									raw, _ := json.Marshal(mc)
+									if err := os.WriteFile(filepath.Join(dir, fileKey), raw, 0o600); err != nil {
+										t.Fatal(err)
+									}
+								} else {
+									mc := madeCall{
+										Tool:            "vpc_route_create",
+										Name:            "198.51.100.0/24",
+										Target:          target,
+										ProjectID:       raProject,
+										Key:             eng.Maker(),
+										KeyFingerprint:  makerFingerprint(eng),
+										ID:              resMine,
+										OperationID:     receiptOperationID,
+										Next:            "vpc_operation",
+										NextArgs:        map[string]any{"operation_id": receiptOperationID, "wait_seconds": opWaitMaxSeconds},
+										StartedAt:       clock.Now().UTC(),
+										DeleteOperation: legacyOp,
+										DeleteStartedAt: clock.Now().UnixNano(),
+									}
+									mc.OperationMAC = mc.operationMAC(eng)
+									mc.DeleteMAC = mc.deleteMAC(eng)
+									dir := MadeDir(stateDir)
+									if err := os.MkdirAll(dir, 0o700); err != nil {
+										t.Fatal(err)
+									}
+									raw, _ := json.Marshal(mc)
+									if err := os.WriteFile(filepath.Join(dir, networkMadeKey(mc)), raw, 0o600); err != nil {
+										t.Fatal(err)
+									}
+								}
+
+								// While route is still listed: blocks duplicate DELETE, falls back to vpc_routes.
+								m1, text1, err1 := callNamed(t, r, "vpc_route_delete", delArgs)
+								if err1 {
+									t.Fatalf("legacy %s vpc_route_delete repeat failed: %s", kind, text1)
+								}
+								if opID, _ := m1["operation_id"].(string); opID != "" {
+									t.Fatalf("legacy %s repeat leaked operation_id=%q: %s", kind, opID, text1)
+								}
+								assertNextStepAnswer(t, r, "vpc_route_delete", m1, text1, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+								invokeNextStep(t, r, "vpc_route_delete", m1)
+								if deletes != 0 || opGets != 0 {
+									t.Fatalf("legacy %s repeat while listed: deletes=%d opGets=%d, want 0 and 0", kind, deletes, opGets)
+								}
+
+								// Once route disappears from vpc_routes: sends 0 extra DELETEs and retires legacy receipt.
+								mu.Lock()
+								visible = false
+								mu.Unlock()
+								m2, text2, err2 := callNamed(t, r, "vpc_route_delete", delArgs)
+								if bound {
+									if !err2 || m2["reason"] != "NOT_FOUND" || deletes != 0 || opGets != 0 {
+										t.Fatalf("legacy %s project_bound after route gone: err=%v reason=%v deletes=%d opGets=%d\n%s", kind, err2, m2["reason"], deletes, opGets, text2)
+									}
+									if kind == "standalone" {
+										if _, listText, listErr := callNamed(t, r, "vpc_routes", map[string]any{"vpc_id": faultVPC}); listErr {
+											t.Fatalf("legacy %s vpc_routes failed: %s", kind, listText)
+										}
+										left, _ := filepath.Glob(filepath.Join(networkDeleteDir(stateDir), "*.json"))
+										if len(left) != 0 {
+											t.Fatalf("legacy standalone receipt stayed after empty vpc_routes: %v", left)
+										}
+									}
+								} else {
+									if err2 || m2["status"] != "already_deleted" || deletes != 0 || opGets != 0 {
+										t.Fatalf("legacy %s after route gone: err=%v status=%v deletes=%d opGets=%d\n%s", kind, err2, m2["status"], deletes, opGets, text2)
+									}
+									if kind == "standalone" {
+										left, _ := filepath.Glob(filepath.Join(networkDeleteDir(stateDir), "*.json"))
+										if len(left) != 0 {
+											t.Fatalf("legacy standalone receipt stayed after already_deleted: %v", left)
+										}
+									} else if madeFiles(t, r) != 0 {
+										t.Fatalf("legacy made receipt stayed after already_deleted: %d", madeFiles(t, r))
+									}
+								}
+							})
+						}
+					})
+				})
+			})
 		}
-		assertNextStepAnswer(t, "vpc_route_delete", m3, text3, "deleting", "vpc_operation", "operation_id", opID, true)
 	})
 }
