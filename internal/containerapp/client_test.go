@@ -270,3 +270,59 @@ func TestContainerList_RejectsIncompleteContinuation(t *testing.T) {
 		})
 	}
 }
+
+func TestContainerList_PageShapesAndContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pages []string
+		stat2 int
+		want  int // -1 means API_ERROR
+	}{
+		{"omitted field", []string{`{}`}, http.StatusOK, 0},
+		{"empty array", []string{`{"data":[]}`}, http.StatusOK, 0},
+		{"null array", []string{`{"data":null}`}, http.StatusOK, -1},
+		{"null element", []string{`{"data":[null]}`}, http.StatusOK, -1},
+		{"null body", []string{`null`}, http.StatusOK, -1},
+		{"null cursor", []string{`{"data":[],"nextPageToken":null}`}, http.StatusOK, -1},
+		{"valid two pages", []string{
+			`{"data":[{"id":"a1","name":"first"}],"nextPageToken":"p2"}`,
+			`{"data":[{"id":"a2","name":"second"}]}`,
+		}, http.StatusOK, 2},
+		{"broken second page 206", []string{
+			`{"data":[{"id":"a1","name":"first"}],"nextPageToken":"p2"}`,
+			`{"data":[]}`,
+		}, http.StatusPartialContent, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reads++
+				if reads == 2 {
+					if tok := r.URL.Query().Get("pageToken"); tok != "p2" {
+						t.Errorf("second page token = %q, want p2", tok)
+					}
+					w.WriteHeader(tc.stat2)
+				}
+				_, _ = io.WriteString(w, tc.pages[reads-1])
+			}))
+			defer srv.Close()
+
+			got, err := New("tok", "p", srv.URL).List(context.Background())
+			if reads != len(tc.pages) {
+				t.Errorf("reads = %d, want %d", reads, len(tc.pages))
+			}
+			if tc.want < 0 {
+				if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("got=%v err=%v, want nil and API_ERROR", got, err)
+				}
+				return
+			}
+			if err != nil || len(got) != tc.want {
+				t.Fatalf("got=%v err=%v, want %d", got, err, tc.want)
+			}
+			if tc.want == 2 && got[1]["id"] != "a2" {
+				t.Errorf("second container = %v, want a2", got[1])
+			}
+		})
+	}
+}
