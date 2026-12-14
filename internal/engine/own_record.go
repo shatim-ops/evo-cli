@@ -27,39 +27,42 @@ import (
 // Any other failed read refuses: a delete after a check that did not run
 // would take the VM D73 guards.
 func (e *Engine) AdoptedRecord(ctx context.Context, rec state.DeploymentRecord) error {
-	_, _, err := e.checkedRecord(ctx, rec)
+	_, _, _, err := e.checkedRecord(ctx, rec)
 	return err
 }
 
 // checkedRecord is AdoptedRecord with what its read gave, for the
 // provenance of the preview (ProvenanceOf): the VM it read, nil when it
-// read none, and the error of a read it let pass (a key the cloud refuses;
-// a VM the cloud no longer has is no error: the record still names it).
-func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, passed, err error) {
+// read none, whether GetVM confirmed the VM is already gone (404), and the
+// error of a read it let pass (a key the cloud refuses; a VM the cloud no
+// longer has is no error: the record still names it).
+func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, vmGone bool, passed, err error) {
 	// A record another key made is read whatever its age: its 404 is no
 	// proof the VM is gone (L3, «Риск» 43).
 	other := rec.CreatedBy.Other(e.Maker())
 	if rec.VMID == "" || (rec.CreatedAt.IsZero() && !other) || e.Auth == nil || e.Cloud == nil {
-		return nil, nil, nil
+		return nil, false, nil, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	tok, err := e.Auth.Token(cctx)
 	if err != nil {
-		return nil, passedRead(err), uncheckedRecord(rec, err)
+		return nil, false, passedRead(err), uncheckedRecord(rec, err)
 	}
 	e.Cloud.SetToken(tok.Value)
 	vm, err = e.Cloud.GetVM(cctx, rec.VMID)
 	if err != nil {
-		if r := clerrors.Reason(err); other && (r == clerrors.CodeVMNotFound || r == clerrors.CodeNotFound) {
-			return nil, nil, e.NotVisibleToThisKey(rec)
+		r := clerrors.Reason(err)
+		gone := r == clerrors.CodeVMNotFound || r == clerrors.CodeNotFound
+		if other && gone {
+			return nil, false, nil, e.NotVisibleToThisKey(rec)
 		}
-		return nil, passedRead(err), uncheckedRecord(rec, err)
+		return nil, gone, passedRead(err), uncheckedRecord(rec, err)
 	}
 	if rec.CreatedAt.IsZero() {
-		return vm, nil, nil
+		return vm, false, nil, nil
 	}
-	return vm, nil, AdoptedVM(rec, vm)
+	return vm, false, nil, AdoptedVM(rec, vm)
 }
 
 // passedRead is err when uncheckedRecord lets it pass for a key the cloud

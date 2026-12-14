@@ -327,7 +327,16 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// У7).
 		var end func(string, ...bool)
 		if held, goesOn := r.goesOn(ctx, t.Name, args); goesOn {
-			end = func(answer string, _ ...bool) { cutSendOf(ctx, held, answer) }
+			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
+				own.held, own.hasHeld = held, true
+			}
+			end = func(answer string, _ ...bool) {
+				cur := held
+				if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil && own.hasHeld && own.held.ID == held.ID {
+					cur = own.held
+				}
+				cutSendOf(ctx, cur, answer)
+			}
 		} else {
 			var err error
 			if end, err = r.beginIntent(ctx, t.Name, args); err != nil {

@@ -837,11 +837,33 @@ func TestSettleCreatedByDelete_HeldDestroyContinuation(t *testing.T) {
 
 type destroyLiveTestCloud struct {
 	goneCloud
-	deleteErr    error
-	deletedRules []string
+	deleteErr     error
+	deletedRules  []string
+	deleteVMCalls int
+	deletedFIPs   []string
+	vm            *provision.VM
+	vmDeleted     bool
+	fips          []*provision.FloatingIP
+	interfaces    []*provision.Interface
+	onDeleteVM    func()
+}
+
+func (c *destroyLiveTestCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if c.vm != nil && c.vm.ID == id && !c.vmDeleted {
+		cp := *c.vm
+		return &cp, nil
+	}
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "vm not found", "")
 }
 
 func (c *destroyLiveTestCloud) DeleteVMInProject(context.Context, string, string) error {
+	c.deleteVMCalls++
+	if c.onDeleteVM != nil {
+		c.onDeleteVM()
+	}
+	if c.deleteErr == nil {
+		c.vmDeleted = true
+	}
 	return c.deleteErr
 }
 
@@ -854,8 +876,17 @@ func (*destroyLiveTestCloud) ListSecurityGroups(context.Context, string) ([]*pro
 	return nil, nil
 }
 
-func (*destroyLiveTestCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
-	return nil, nil
+func (c *destroyLiveTestCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return c.fips, nil
+}
+
+func (c *destroyLiveTestCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	return c.interfaces, nil
+}
+
+func (c *destroyLiveTestCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
+	c.deletedFIPs = append(c.deletedFIPs, id)
+	return nil
 }
 
 // Regression test for CLI 'evo destroy' (destroyLive):
@@ -983,6 +1014,178 @@ func TestDestroyLive_AlreadyGoneAndRulesOnlyKeepOpenCreate(t *testing.T) {
 			closed := !slices.ContainsFunc(intent.Pending(dir), func(p intent.Intent) bool { return p.ID == opened.ID })
 			if closed != tc.wantClosed {
 				t.Fatalf("closed = %v, want %v; answer = %s; pending = %+v", closed, tc.wantClosed, text, intent.Pending(dir))
+			}
+		})
+	}
+}
+
+// Regression test for local CLI 'evo destroy' (destroyLive): when state.json
+// has no FloatingIPID (and empty or private VMIP) while a user-owned floating
+// IP is attached to the VM only via interface.id, local destroy must warn
+// before consent, persist FloatingIPRetained before DeleteVMInProject, send
+// 1 VM DELETE and 0 FIP DELETEs, report incomplete cleanup, keep the open
+// create receipt, and emit no closing create->deleted history line.
+func TestDestroyLive_RetainedUserFloatingIPViaInterface(t *testing.T) {
+	const (
+		vmMine  = "00000000-0000-4000-8000-000000000802"
+		fipID   = "00000020-0000-4000-8000-000000000802"
+		ifaceID = "00000030-0000-4000-8000-000000000802"
+		pubIP   = "198.51.100.82"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		stateVMIP string
+	}{
+		{name: "empty state VMIP", stateVMIP: ""},
+		{name: "private state VMIP", stateVMIP: "10.0.0.5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t0 := time.Date(2026, 11, 20, 16, 0, 0, 0, time.UTC)
+			now := t0
+			oldClock := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = oldClock })
+
+			cloud := &destroyLiveTestCloud{
+				vm: &provision.VM{
+					ID:           vmMine,
+					Name:         "evo-app",
+					Status:       "active",
+					InterfaceIDs: []string{ifaceID},
+					CreatedAt:    t0,
+				},
+				fips: []*provision.FloatingIP{{
+					ID:        fipID,
+					Name:      "user-reserved-fip",
+					IPAddress: pubIP,
+					State:     "in_use",
+					Interface: json.RawMessage(`{"id":"` + ifaceID + `","name":"eth0"}`),
+				}},
+				interfaces: []*provision.Interface{{
+					ID: ifaceID,
+					VM: &provision.InterfaceVM{ID: vmMine, Name: "evo-app"},
+				}},
+			}
+			cfg := config.Config{
+				ProjectID: "p", KeyID: "k-1", Secret: "s",
+				S3: config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "s3-ak-1", SecretKey: "s3-sk-1"},
+			}
+			r, root := targetRegistryWith(t, cloud, cfg)
+			dir := intent.Dir(root)
+
+			sf := &state.File{
+				Version: 1,
+				Deployments: []state.DeploymentRecord{{
+					ID:        "dep-1",
+					ProjectID: "p",
+					VMID:      vmMine,
+					VMName:    "evo-app",
+					VMIP:      tc.stateVMIP,
+					Status:    "running",
+					CreatedAt: t0,
+				}},
+			}
+			if err := state.Write(state.DefaultPath(root), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			eng, _ := r.newEngine(nil)
+			opened, err := intent.Open(dir, intent.Intent{
+				Tool:           "deploy",
+				ProjectID:      "p",
+				Key:            eng.Maker(),
+				KeyFingerprint: makerFingerprint(eng),
+				AcceptedID:     vmMine,
+				PID:            exitedPID(t),
+				StartedAt:      t0,
+				Ended:          true,
+				Sent:           true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var persistedBeforeDelete bool
+			cloud.onDeleteVM = func() {
+				recs, rerr := intent.ReadRecords(dir, nil)
+				if rerr != nil {
+					return
+				}
+				for _, in := range recs {
+					if in.Tool == "destroy" && in.FloatingIPRetained {
+						persistedBeforeDelete = true
+					}
+				}
+			}
+
+			now = t0.Add(time.Minute)
+			var out bytes.Buffer
+			var previewText string
+			var previewLines []string
+			ctx := WithCaller(context.Background(), &Caller{
+				Printer: output.NewWithWriter(&out, output.ModePlain, false),
+				Gate: func(_ context.Context, detail string, p *confirm.Preview) (bool, error) {
+					previewText = detail
+					if p != nil {
+						previewLines = slices.Clone(p.Lines)
+					}
+					return true, nil
+				},
+			})
+
+			text, failed := r.handlers["destroy"](ctx, map[string]any{})
+			if failed {
+				t.Fatalf("evo destroy failed: %s", text)
+			}
+
+			joinedPreview := strings.Join(previewLines, "\n")
+			if !strings.Contains(joinedPreview, pubIP) || !strings.Contains(joinedPreview, fipID) {
+				t.Errorf("preview before consent must warn about retained user FIP %s (%s), got lines:\n%s\ndetail:\n%s", pubIP, fipID, joinedPreview, previewText)
+			}
+			if strings.Contains(joinedPreview, "release floating IP") || strings.Contains(joinedPreview, "освободить floating IP") {
+				t.Errorf("preview must not promise releasing floating IP:\n%s", joinedPreview)
+			}
+			if !persistedBeforeDelete {
+				t.Errorf("expected destroy intent to persist FloatingIPRetained=true before DeleteVMInProject")
+			}
+			if cloud.deleteVMCalls != 1 {
+				t.Fatalf("expected 1 VM DELETE, got %d", cloud.deleteVMCalls)
+			}
+			if len(cloud.deletedFIPs) != 0 {
+				t.Fatalf("expected 0 FIP DELETE calls for user FIP, got %v", cloud.deletedFIPs)
+			}
+
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(text), &ans); err != nil {
+				t.Fatalf("decode destroy answer: %v\n%s", err, text)
+			}
+			if ans["status"] != "partial" || ans["cleanup_pending"] != true {
+				t.Errorf("want status=partial and cleanup_pending=true, got %s", text)
+			}
+			if _, leaked := ans[floatingIPRetainedField]; leaked {
+				t.Errorf("internal field %s leaked in answer: %s", floatingIPRetainedField, text)
+			}
+
+			sfAfter, err := state.Read(state.DefaultPath(root))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range sfAfter.Deployments {
+				if d.FloatingIPID != "" {
+					t.Errorf("retained user FIP must never be saved as FloatingIPID: %+v", d)
+				}
+			}
+
+			left := intent.Pending(dir)
+			if !slices.ContainsFunc(left, func(p intent.Intent) bool { return p.ID == opened.ID }) {
+				t.Fatalf("expected open deploy receipt %s to stay open, got %+v", opened.ID, left)
+			}
+			lines, _ := historyOf(t, root)
+			if slices.ContainsFunc(lines, func(l history.Line) bool {
+				return l.Tool == "deploy" && l.Outcome == history.Deleted
+			}) {
+				t.Errorf("unexpected closing deploy->deleted history line: %+v", lines)
 			}
 		})
 	}

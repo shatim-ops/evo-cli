@@ -960,21 +960,31 @@ func noteIntentProject(ctx context.Context, projectID string) {
 }
 
 // recordRetainedFloatingIPIntent durably records FloatingIPRetained on the
-// active delete intent before VM deletion goes out, failing closed if the
-// receipt cannot be updated. Updating own.open in place ensures a subsequent
-// markSent write preserves the marker alongside Sent=true.
+// active delete intent (either newly opened or a continued Held record) before
+// VM deletion goes out, failing closed if the receipt cannot be updated.
+// Updating the active record in place ensures subsequent markSent or cutSendOf
+// writes preserve the marker alongside original metadata (such as StartedAt).
 func recordRetainedFloatingIPIntent(ctx context.Context) error {
 	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
-	if !ok || own == nil || !own.hasOpen {
+	if !ok || own == nil {
 		return nil
 	}
-	if own.open.FloatingIPRetained {
+	var active *intent.Intent
+	switch {
+	case own.hasOpen:
+		active = &own.open
+	case own.hasHeld:
+		active = &own.held
+	default:
 		return nil
 	}
-	if err := intent.MarkFloatingIPRetained(own.open); err != nil {
+	if active.FloatingIPRetained {
+		return nil
+	}
+	if err := intent.MarkFloatingIPRetained(*active); err != nil {
 		return err
 	}
-	own.open.FloatingIPRetained = true
+	active.FloatingIPRetained = true
 	forgetPending(ctx)
 	return nil
 }

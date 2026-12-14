@@ -37,6 +37,12 @@ type DestroyOptions struct {
 	// confirm.Ask: the destroy tool sets it for 'evo destroy', which shows
 	// the preview with the tool's answer as its details (spec REQ-4).
 	Gate func(ctx context.Context, p confirm.Preview) (bool, error)
+	// HasPriorRetainedFIP, when set, reports whether an earlier incomplete
+	// delete intent for this VM already observed a retained floating IP.
+	HasPriorRetainedFIP func(projectID, vmID, vmName string) bool
+	// BeforeDeleteVM, when set, runs after floating IP checks and before
+	// VM deletion is sent. Returning an error aborts before DELETE.
+	BeforeDeleteVM func(ctx context.Context, retainedFIP bool) error
 }
 
 type DestroyResult struct {
@@ -47,6 +53,7 @@ type DestroyResult struct {
 	VMAlreadyDeleted         bool
 	RulesOnly                bool
 	FloatingIPID             string
+	FloatingIPRetained       bool
 	UnconfirmedFloatingIPIDs []string
 	CleanupPending           bool
 	RuleCleanupPending       bool
@@ -90,15 +97,16 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 		return confirm.Preview{}, false, nil
 	}
 	// A VM evo did not make is refused before the question (D73).
-	vm, passed, err := e.checkedRecord(ctx, *active)
+	vm, vmGone, passed, err := e.checkedRecord(ctx, *active)
 	if err != nil {
 		return confirm.Preview{}, false, err
 	}
-	shown := e.withNames(ctx, *active, nil, true)
+	shown := e.withNames(ctx, *active, vm, true)
 	labeled, uncheckedErr := e.labeledRules(ctx, sf, active)
 	_, pendingErr := e.retryRuleScans(ctx, sf, pending)
 	uncheckedErr = stderrors.Join(uncheckedErr, pendingErr)
-	return destroyPreview(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed), true, nil
+	retained, priorRetained := e.previewRetainedFloatingIP(ctx, sf, active, vm, vmGone, shown.VMName, nil)
+	return destroyPreviewWithRetained(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, retained, priorRetained), true, nil
 }
 
 // Destroy tears down the active deployment.
@@ -138,7 +146,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 
 	// A VM evo did not make is refused before the question (D73).
-	vm, passed, err := e.checkedRecord(ctx, *active)
+	vm, vmGone, passed, err := e.checkedRecord(ctx, *active)
 	if err != nil {
 		return err
 	}
@@ -146,7 +154,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	e.Printer.Step(1, 3, i18n.T("Reading deployment info...", "Чтение сведений о развёртывании..."))
 	// The names, not only the UUIDs: with several VMs the person approving
 	// must see which one goes (first real run, v1.0.1).
-	shown := e.withNames(ctx, *active, nil, true)
+	shown := e.withNames(ctx, *active, vm, true)
 	e.Printer.StepDone(destroyTarget(&shown))
 
 	// Without a terminal nobody can answer: confirm.Ask fails with exit code 3
@@ -154,7 +162,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	labeled, activeScanErr := e.labeledRules(ctx, stateFile, active)
 	completedScans, pendingErr := e.retryRuleScans(ctx, stateFile, pending)
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
-	proceed, err := e.destroyGate(ctx, opts, destroyPreview(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed))
+	previewRetained, previewPriorRetained := e.previewRetainedFloatingIP(ctx, stateFile, active, vm, vmGone, shown.VMName, opts.HasPriorRetainedFIP)
+	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithRetained(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, previewRetained, previewPriorRetained))
 	if err != nil {
 		return err
 	}
@@ -194,9 +203,29 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	e.Printer.Step(3, 3, i18n.T("Deleting VM, floating IP and port rules...", "Удаление ВМ, floating IP и правил портов..."))
 	// Older receipts may lack the address ID. Capture a proven binding while
 	// the VM still exists, and persist it before deletion detaches the IP.
-	fipErr := e.RecordLegacyFloatingIP(ctx, active, vm, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
+	// Also check for any retained floating IP (such as a user-owned address
+	// attached via an interface) without granting authority to delete it.
+	var fipErr error
+	var retainedCheck RetainedFloatingIPCheck
+	lost := floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)
+	priorRetained := opts.HasPriorRetainedFIP != nil && active.VMID != "" &&
+		opts.HasPriorRetainedFIP(e.projectOf(active), active.VMID, firstNonEmpty(active.VMName, shown.VMName))
+	if active.FloatingIPID == "" && (active.VMID != "" || active.VMIP != "" || active.LegacyFloatingIPPending) {
+		fips, listErr := e.Cloud.ListFloatingIPs(ctx, e.projectOf(active))
+		fipErr = e.RecordLegacyFloatingIPFromList(active, vm, fips, listErr, lost...)
+		if !vmGone && active.FloatingIPID == "" && fipErr == nil && active.VMID != "" {
+			retainedCheck = FindRetainedFloatingIP(ctx, e.Cloud, e.projectOf(active), localTargetVM(active, vm, shown.VMName), func() ([]*provision.FloatingIP, error) {
+				return fips, listErr
+			}, func(name string) bool {
+				return e.ReconciledUnboundFloatingIP(active, lost, name)
+			})
+		}
+	}
+	retainedFIP := retainedCheck.Retained || (active.FloatingIPID == "" && fipErr != nil) ||
+		(priorRetained && active.FloatingIPID == "" && len(lost) == 0)
 	if opts.Result != nil {
 		opts.Result.FloatingIPID = active.FloatingIPID
+		opts.Result.FloatingIPRetained = retainedFIP
 	}
 	// Persist the labelled IDs with the target while the approval is current.
 	// A retry can reconcile them even if discovery omits a deleting rule.
@@ -210,6 +239,14 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	stateFile.UpsertDeployment(*active)
 	if err := state.Write(statePath, stateFile); err != nil {
 		return err
+	}
+	if active.VMID != "" && opts.BeforeDeleteVM != nil {
+		if err := opts.BeforeDeleteVM(ctx, retainedFIP); err != nil {
+			active.Status = prevStatus
+			stateFile.UpsertDeployment(*active)
+			_ = state.Write(statePath, stateFile)
+			return err
+		}
 	}
 
 	if active.VMID == "" {
@@ -369,7 +406,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 
 	unconfirmedIDs := floatingip.ReceiptIDs(remaining)
-	cleanupPending := ipPending || extraErr != nil || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0
+	cleanupPending := ipPending || extraErr != nil || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0 || retainedFIP
 	status := "destroyed"
 	if cleanupPending {
 		status = "partial"
@@ -377,8 +414,28 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	if opts.Result != nil {
 		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
+		opts.Result.FloatingIPRetained = retainedFIP
 		opts.Result.UnconfirmedFloatingIPIDs = unconfirmedIDs
 		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
+	}
+
+	var retainedNotice string
+	switch {
+	case retainedCheck.Bound != nil:
+		retainedNotice = i18n.Tf("floating IP %s was kept (not released automatically; may remain billed)",
+			"floating IP %s сохранён (не освобождается автоматически; может оставаться платным)",
+			fipLabel(retainedCheck.Bound.IPAddress, retainedCheck.Bound.ID))
+	case retainedCheck.Candidate != nil:
+		retainedNotice = i18n.Tf("floating IP %s may remain (VM binding unconfirmed; not released automatically)",
+			"floating IP %s может остаться (привязка к ВМ не подтверждена; не освобождается автоматически)",
+			fipLabel(retainedCheck.Candidate.IPAddress, retainedCheck.Candidate.ID))
+	case retainedCheck.Err != nil:
+		retainedNotice = i18n.Tf("could not check floating IPs (%s); an address may remain billed",
+			"не удалось проверить floating IP (%s); адрес может оставаться платным",
+			PreviewText(retainedCheck.Err.Error()))
+	case retainedFIP && !ipPending:
+		retainedNotice = i18n.T("a floating IP observed on an earlier delete attempt may remain billed",
+			"floating IP, обнаруженный на предыдущей попытке удаления, может оставаться платным")
 	}
 
 	if e.Printer.IsJSON() {
@@ -389,6 +446,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		if ipPending {
 			out["floating_ip_unconfirmed"] = fipID
 			out["floating_ip_warning"] = fipErr.Error()
+		}
+		if retainedNotice != "" {
+			out["floating_ip"] = retainedNotice
 		}
 		if len(rules.Failed) > 0 {
 			out["hint"] = sgrules.RuleRetryHint()
@@ -425,6 +485,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 	if ipPending {
 		e.Printer.Warning(fipErr.Error())
+	}
+	if retainedNotice != "" {
+		e.Printer.Warning(retainedNotice)
 	}
 	if addressHint != "" {
 		e.Printer.Warning(addressHint)
@@ -704,6 +767,7 @@ func (e *Engine) finishPendingRules(ctx context.Context, opts DestroyOptions, st
 func (e *Engine) printDestroyJSON(out map[string]any) error {
 	var untrusted []string
 	for _, field := range []string{
+		"floating_ip",
 		"floating_ip_unconfirmed",
 		"floating_ip_warning",
 		"lost_floating_ip_ids_unconfirmed",
@@ -811,13 +875,13 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 		// on the VM. Never rewrite that receipt's identity with a live value.
 		fromDecision := resolution != nil && ((resolution.AddressID != "" && resolution.AddressID == f.ID) ||
 			(vm != nil && vm.ID == rec.VMID && vm.FloatingIP != "" && vm.FloatingIP == f.IPAddress))
-		if !fromDecision && !(rec.VMIP != "" && f.IPAddress == rec.VMIP) && !provision.IsEvoFIPOf(f.Name, rec.VMID, vmName) {
+		if !fromDecision && !(recordedExternalIP(rec.VMIP) && f.IPAddress == rec.VMIP) && !provision.IsEvoFIPOf(f.Name, rec.VMID, vmName) {
 			continue
 		}
 		// A name-only candidate of an explicitly tracked create belongs to
 		// that receipt. Counting its unbound namesake once again here
 		// would manufacture a second receipt after reconciliation.
-		if rec.VMIP != "" || !nameOfLostRequest(rec, lost, f.Name) {
+		if recordedExternalIP(rec.VMIP) || !nameOfLostRequest(rec, lost, f.Name) {
 			matched = true
 		}
 		var bound struct{ ID string }
@@ -842,6 +906,239 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 // IP rather than empty or a private/non-routable VM address.
 func RecordedExternalIP(address string) bool {
 	return recordedExternalIP(address)
+}
+
+// RetainedFloatingIPCheck describes a floating IP that may remain billed after
+// VM deletion when primary resolution did not authorize automatic release.
+// Detection never grants authority to DELETE the address.
+type RetainedFloatingIPCheck struct {
+	Retained  bool
+	Bound     *provision.FloatingIP
+	Candidate *provision.FloatingIP
+	Err       error
+}
+
+// FindRetainedFloatingIP inspects the project's floating IPs before VM
+// deletion when primary resolution did not already establish the address's
+// fate. It matches direct VM bindings, VM network interface bindings, live
+// external VM addresses, and unconfirmed candidates (such as evo-named
+// addresses or bound addresses whose owning VM cannot be disproved). Only an
+// explicit binding to a different VM (in floating IP vm or in ListInterfaces)
+// excludes a bound candidate. Any read error fails closed without authorizing
+// floating IP deletion.
+func FindRetainedFloatingIP(ctx context.Context, cloud provision.CloudAPI, projectID string, target *provision.VM, listFIPs func() ([]*provision.FloatingIP, error), ignoreUnbound ...func(name string) bool) RetainedFloatingIPCheck {
+	fips, err := listFIPs()
+	if err != nil {
+		return RetainedFloatingIPCheck{Retained: true, Err: err}
+	}
+	var targetID, targetName string
+	var vmIfaceIDs []string
+	var liveExternalIP string
+	if target != nil {
+		targetID = target.ID
+		targetName = target.Name
+		vmIfaceIDs = slices.Clone(target.InterfaceIDs)
+		if addr := firstNonEmpty(target.FloatingIP, target.PublicIP); recordedExternalIP(addr) {
+			liveExternalIP = addr
+		}
+	}
+	var live []*provision.FloatingIP
+	for _, f := range fips {
+		if f == nil || f.OnNATGateway() {
+			continue
+		}
+		live = append(live, f)
+	}
+	if len(live) == 0 {
+		if liveExternalIP != "" {
+			return RetainedFloatingIPCheck{
+				Retained: true,
+				Bound:    &provision.FloatingIP{IPAddress: liveExternalIP},
+			}
+		}
+		return RetainedFloatingIPCheck{}
+	}
+
+	otherIfaceIDs := map[string]bool{}
+	var ifaceFIP *provision.IfaceFloatingIP
+	needIfaces := false
+	initialIDs := append([]string{targetID}, vmIfaceIDs...)
+	for _, f := range live {
+		if f.BoundToOtherVM(targetID) {
+			continue
+		}
+		if f.BoundToAny(initialIDs...) || (liveExternalIP != "" && f.IPAddress == liveExternalIP) {
+			continue
+		}
+		needIfaces = true
+		break
+	}
+	if needIfaces && cloud != nil {
+		ifaces, ifErr := cloud.ListInterfaces(ctx, projectID)
+		if ifErr == nil {
+			for _, in := range ifaces {
+				if in == nil || in.VMUnknown {
+					continue
+				}
+				if in.VM == nil || strings.TrimSpace(in.VM.ID) == "" {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(in.VM.ID), strings.TrimSpace(targetID)) {
+					if id := strings.TrimSpace(in.ID); id != "" && !slices.Contains(vmIfaceIDs, id) {
+						vmIfaceIDs = append(vmIfaceIDs, id)
+					}
+					if ifaceFIP == nil && in.FloatingIP != nil && (in.FloatingIP.ID != "" || in.FloatingIP.IPAddress != "") {
+						cp := *in.FloatingIP
+						ifaceFIP = &cp
+					}
+				} else if id := strings.ToLower(strings.TrimSpace(in.ID)); id != "" {
+					otherIfaceIDs[id] = true
+				}
+			}
+		}
+	}
+
+	ownIDs := append([]string{targetID}, vmIfaceIDs...)
+	var bound *provision.FloatingIP
+	var candidate *provision.FloatingIP
+	for _, f := range live {
+		if f.BoundToOtherVM(targetID) {
+			continue
+		}
+		boundToTarget := f.BoundToAny(ownIDs...)
+		if !boundToTarget && liveExternalIP != "" && f.IPAddress == liveExternalIP {
+			boundToTarget = true
+		}
+		if !boundToTarget && ifaceFIP != nil {
+			if (ifaceFIP.ID != "" && strings.EqualFold(f.ID, ifaceFIP.ID)) ||
+				(ifaceFIP.IPAddress != "" && f.IPAddress == ifaceFIP.IPAddress) {
+				boundToTarget = true
+			}
+		}
+		if boundToTarget {
+			if bound == nil {
+				cp := *f
+				bound = &cp
+			}
+			continue
+		}
+		fIfID := strings.ToLower(f.BoundInterfaceID())
+		if fIfID != "" && otherIfaceIDs[fIfID] {
+			continue
+		}
+		if provision.IsEvoFIPOf(f.Name, targetID, targetName) {
+			if !f.Bound() && len(ignoreUnbound) > 0 && ignoreUnbound[0] != nil && ignoreUnbound[0](f.Name) {
+				continue
+			}
+			if candidate == nil {
+				cp := *f
+				candidate = &cp
+			}
+			continue
+		}
+		// Any remaining bound FIP without a resolved VM owner (for example,
+		// ListInterfaces failed, returned VMUnknown, omitted interface.id, or
+		// carried no VM on that interface) cannot be disproved as belonging to
+		// this VM.
+		if f.Bound() && f.BoundVMID() == "" {
+			if candidate == nil {
+				cp := *f
+				candidate = &cp
+			}
+		}
+	}
+	if bound != nil {
+		return RetainedFloatingIPCheck{Retained: true, Bound: bound}
+	}
+	if ifaceFIP != nil {
+		return RetainedFloatingIPCheck{
+			Retained: true,
+			Bound: &provision.FloatingIP{
+				ID:        ifaceFIP.ID,
+				Name:      ifaceFIP.Name,
+				IPAddress: ifaceFIP.IPAddress,
+				State:     ifaceFIP.State,
+			},
+		}
+	}
+	if liveExternalIP != "" {
+		return RetainedFloatingIPCheck{
+			Retained: true,
+			Bound:    &provision.FloatingIP{IPAddress: liveExternalIP},
+		}
+	}
+	if candidate != nil {
+		return RetainedFloatingIPCheck{Retained: true, Candidate: candidate}
+	}
+	return RetainedFloatingIPCheck{}
+}
+
+func localTargetVM(rec *state.DeploymentRecord, vm *provision.VM, vmName string) *provision.VM {
+	if vm != nil {
+		return vm
+	}
+	if rec == nil || rec.VMID == "" {
+		return nil
+	}
+	return &provision.VM{ID: rec.VMID, Name: firstNonEmpty(rec.VMName, vmName)}
+}
+
+func (e *Engine) previewRetainedFloatingIP(ctx context.Context, sf *state.File, active *state.DeploymentRecord, vm *provision.VM, vmGone bool, vmName string, hasPrior func(string, string, string) bool) (RetainedFloatingIPCheck, bool) {
+	if active == nil || active.FloatingIPID != "" {
+		return RetainedFloatingIPCheck{}, false
+	}
+	prior := hasPrior != nil && active.VMID != "" && hasPrior(e.projectOf(active), active.VMID, firstNonEmpty(active.VMName, vmName))
+	if e.Cloud == nil || active.VMID == "" {
+		return RetainedFloatingIPCheck{Retained: prior}, prior
+	}
+	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	if e.Auth != nil {
+		tok, err := e.Auth.Token(cctx)
+		if err != nil {
+			return RetainedFloatingIPCheck{Retained: prior}, prior
+		}
+		e.Cloud.SetToken(tok.Value)
+	}
+	fips, listErr := e.Cloud.ListFloatingIPs(cctx, e.projectOf(active))
+	probe := *active
+	probe.FloatingIPResolutions = slices.Clone(active.FloatingIPResolutions)
+	lost := floatingip.Of(sf, e.projectOf(active), active.VMName, active.VMID)
+	probeErr := e.RecordLegacyFloatingIPFromList(&probe, vm, fips, listErr, lost...)
+	if probe.FloatingIPID != "" {
+		return RetainedFloatingIPCheck{}, false
+	}
+	if probeErr != nil {
+		if listErr != nil {
+			return RetainedFloatingIPCheck{Retained: true, Err: listErr}, prior
+		}
+		return RetainedFloatingIPCheck{Retained: true, Err: probeErr}, prior
+	}
+	if vmGone {
+		return RetainedFloatingIPCheck{Retained: prior && len(lost) == 0}, prior
+	}
+	check := FindRetainedFloatingIP(cctx, e.Cloud, e.projectOf(active), localTargetVM(active, vm, vmName), func() ([]*provision.FloatingIP, error) {
+		return fips, listErr
+	}, func(name string) bool {
+		return e.ReconciledUnboundFloatingIP(active, lost, name)
+	})
+	if !check.Retained && prior && len(lost) == 0 {
+		check.Retained = true
+	}
+	return check, prior
+}
+
+// ReconciledUnboundFloatingIP reports whether an unbound floating IP with name
+// is already accounted for by an explicit lost-request entry or a non-contradicted
+// reconciliation on rec.
+func (e *Engine) ReconciledUnboundFloatingIP(rec *state.DeploymentRecord, lost []state.LostFloatingIP, name string) bool {
+	if rec == nil {
+		return false
+	}
+	if r := legacyIPResolution(e.projectOf(rec), rec); r != nil && !r.Contradicted {
+		return true
+	}
+	return nameOfLostRequest(rec, lost, name)
 }
 
 // A private-only VM may have its private address in VMIP. Emptiness or a

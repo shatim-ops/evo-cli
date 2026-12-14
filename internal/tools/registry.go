@@ -283,6 +283,12 @@ type callRecords struct {
 	// open is the record the call opened (beginIntent), with hasOpen.
 	open    intent.Intent
 	hasOpen bool
+	// held is the existing Held record this call continues (goesOn), with hasHeld.
+	// Updated in place when durability markers (such as FloatingIPRetained) are
+	// persisted before a retry write so cutSendOf never overwrites the file with
+	// a stale copy.
+	held    intent.Intent
+	hasHeld bool
 	// retireOnSend holds superseded open receipts approved by an explicit
 	// retry_confirmation decision; they close only once the approved retry
 	// completes without error (never on HTTP 4xx/5xx refusal or lost reply).
