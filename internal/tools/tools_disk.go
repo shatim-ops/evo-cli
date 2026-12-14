@@ -81,7 +81,7 @@ func (s *Registry) listedVM(ctx context.Context, tool, ref, projectID string) (*
 	case len(found) > 1 && strict:
 		ids := make([]string, len(found))
 		for i, v := range found {
-			ids[i] = v.ID
+			ids[i] = quoteCloud(v.ID)
 		}
 		return nil, clierrors.New(clierrors.CodeUsage,
 			i18n.Tf("%d VMs of the project are named %q: %s", "в проекте %d ВМ с именем %q: %s", len(found), ref, strings.Join(ids, ", ")),
@@ -212,7 +212,9 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 
 	// A name taken before the call: refused before the question, so a lost
 	// answer's disk found by the name is the call's own (D49).
-	list := func(ctx context.Context) ([]map[string]any, error) { return eng.Cloud.ListDisks(ctx, pid) }
+	list := func(ctx context.Context) ([]map[string]any, error) {
+		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
+	}
 	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, "disk_list"); refused {
 		return answered(ans, true), nil
 	}
@@ -401,7 +403,7 @@ type diskAtLimit struct {
 }
 
 func (e *diskAtLimit) Error() string {
-	return i18n.Tf("the disk is %s at the time limit of the call", "диск в состоянии %s на момент истечения лимита вызова", e.state)
+	return i18n.Tf("the disk is %s at the time limit of the call", "диск в состоянии %s на момент истечения лимита вызова", quoteCloud(e.state))
 }
 
 // diskAtLimitAnswer is the answer of tool whose wait for disk diskID the

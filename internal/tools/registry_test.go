@@ -127,7 +127,7 @@ func TestRegistry_WrapReachesInProcessCalls(t *testing.T) {
 	if !ok {
 		t.Fatal("Wrap: tool not found")
 	}
-	if _, err := r.callTool(context.Background(), "cert_private_key", map[string]any{"certificate_id": "c", "confirmed": true}); err == nil || !strings.Contains(err.Error(), "blocked by policy") {
+	if _, err := r.callTool(context.Background(), "cert_private_key", map[string]any{"certificate_id": "00000000-0000-4000-8000-000000000001", "confirmed": true}); err == nil || !strings.Contains(err.Error(), "blocked by policy") {
 		t.Errorf("in-process call bypassed the wrapper: %v", err)
 	}
 	tl, _ := r.Lookup("cert_private_key")

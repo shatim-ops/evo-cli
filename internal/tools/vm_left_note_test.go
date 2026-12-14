@@ -57,14 +57,15 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 	cause := errors.New("disk full")
 
 	cases := []struct {
-		name      string
-		render    func(vmID string) string
-		ruWant    []string
-		enWant    []string
-		ruDeny    []string
-		badRuWant []string
-		badEnWant []string
-		badPrefix []string
+		name           string
+		render         func(vmID string) string
+		ruWant         []string
+		enWant         []string
+		ruDeny         []string
+		badRuWant      []string
+		badEnWant      []string
+		badPrefix      []string
+		ruShellQuoteID bool
 	}{
 		{
 			name:      "vmLeftNoteCreating",
@@ -91,21 +92,20 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			},
 		},
 		{
-			name:      "provisionTimeoutMsgMCP",
-			render:    func(id string) string { return provisionTimeoutMsg(false, id, 5*time.Minute, "", "") },
-			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "Спросите человека"},
-			enWant:    []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
-			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
-			badRuWant: []string{"спросите человека"},
-			badEnWant: []string{"ask the person"},
-			badPrefix: []string{
-				"evo vm get ", "evo vm delete ", "destroy vm_id ",
-			},
+			name:           "provisionTimeoutMsgMCP",
+			render:         func(id string) string { return provisionTimeoutMsg(false, id, 5*time.Minute, "", "") },
+			ruWant:         []string{"evo vm get", "evo vm delete '" + validID + "'", "Спросите человека"},
+			enWant:         []string{"vm_get", "destroy vm_id " + validID, "ask the person"},
+			ruDeny:         []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant:      []string{"спросите человека"},
+			badEnWant:      []string{"ask the person"},
+			badPrefix:      []string{"evo vm get ", "evo vm delete ", "destroy vm_id "},
+			ruShellQuoteID: true,
 		},
 		{
 			name:      "provisionTimeoutMsgCLI",
 			render:    func(id string) string { return provisionTimeoutMsg(true, id, 5*time.Minute, "", "") },
-			ruWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "Спросите человека"},
+			ruWant:    []string{"evo vm get " + validID, "evo vm delete '" + validID + "'", "Спросите человека"},
 			enWant:    []string{"evo vm get " + validID, "evo vm delete " + validID, "ask the person"},
 			ruDeny:    []string{"vm_get", "vm_list", "destroy vm_id", "%!(EXTRA"},
 			badRuWant: []string{"спросите человека"},
@@ -115,16 +115,15 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 			},
 		},
 		{
-			name:      "provisionFailedMsgMCP",
-			render:    func(id string) string { return provisionFailedMsg(false, id, "error_creating", "", "") },
-			ruWant:    []string{"оплачивается", "evo vm get " + validID, "evo vm delete " + validID, "спросите человека"},
-			enWant:    []string{"billed", "destroy vm_id " + validID, "ask the person"},
-			ruDeny:    []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
-			badRuWant: []string{"оплачивается", "спросите человека"},
-			badEnWant: []string{"billed", "ask the person"},
-			badPrefix: []string{
-				"evo vm get ", "evo vm delete ", "destroy vm_id ",
-			},
+			name:           "provisionFailedMsgMCP",
+			render:         func(id string) string { return provisionFailedMsg(false, id, "error_creating", "", "") },
+			ruWant:         []string{"оплачивается", "evo vm delete '" + validID + "'", "спросите человека"},
+			enWant:         []string{"billed", "destroy vm_id " + validID, "ask the person"},
+			ruDeny:         []string{"vm_get", "destroy vm_id", "%!(EXTRA"},
+			badRuWant:      []string{"оплачивается", "спросите человека"},
+			badEnWant:      []string{"billed", "ask the person"},
+			badPrefix:      []string{"evo vm get ", "evo vm delete ", "destroy vm_id "},
+			ruShellQuoteID: true,
 		},
 		{
 			name:      "provisionFailedMsgCLI",
@@ -341,19 +340,43 @@ func TestVMLeftHints_CLICommandsAndNonUUIDGuard(t *testing.T) {
 				i18n.SetLang(lang)
 				for _, bad := range badIDs {
 					out := tc.render(bad)
-					if !strings.Contains(out, "evo vm list") {
-						t.Errorf("%s non-UUID %q missing neutral evo vm list hint: %s", lang, bad, out)
-					}
 					quoted := strconv.Quote(bad)
 					if !strings.Contains(out, quoted) {
 						t.Errorf("%s non-UUID %q not quoted with quoteCloud: %s", lang, bad, out)
 					}
-					if strings.Contains(strings.ReplaceAll(out, quoted, ""), bad) {
-						t.Errorf("%s non-UUID %q appears unquoted in output: %s", lang, bad, out)
-					}
-					for _, pref := range tc.badPrefix {
-						if strings.Contains(out, pref) {
-							t.Errorf("%s non-UUID %q must not emit command %q: %s", lang, bad, pref, out)
+					if tc.ruShellQuoteID && lang == i18n.RU {
+						if q, ok := shellQuoteCLI(bad); ok {
+							if !strings.Contains(out, "evo vm delete "+q) {
+								t.Errorf("RU non-UUID %q missing single-quoted delete command %q: %s", bad, "evo vm delete "+q, out)
+							}
+							stripped := strings.ReplaceAll(strings.ReplaceAll(out, quoted, ""), q, "")
+							if strings.Contains(stripped, bad) {
+								t.Errorf("RU non-UUID %q appears unquoted in output: %s", bad, out)
+							}
+						} else {
+							if !strings.Contains(out, "evo vm list") {
+								t.Errorf("RU unsafe ID %q missing evo vm list hint: %s", bad, out)
+							}
+							if strings.Contains(strings.ReplaceAll(out, quoted, ""), bad) {
+								t.Errorf("RU unsafe ID %q appears unquoted in output: %s", bad, out)
+							}
+							for _, pref := range tc.badPrefix {
+								if strings.Contains(out, pref) {
+									t.Errorf("RU unsafe ID %q must not emit command %q: %s", bad, pref, out)
+								}
+							}
+						}
+					} else {
+						if !strings.Contains(out, "evo vm list") {
+							t.Errorf("%s non-UUID %q missing neutral evo vm list hint: %s", lang, bad, out)
+						}
+						if strings.Contains(strings.ReplaceAll(out, quoted, ""), bad) {
+							t.Errorf("%s non-UUID %q appears unquoted in output: %s", lang, bad, out)
+						}
+						for _, pref := range tc.badPrefix {
+							if strings.Contains(out, pref) {
+								t.Errorf("%s non-UUID %q must not emit command %q: %s", lang, bad, pref, out)
+							}
 						}
 					}
 					lower := strings.ToLower(out)

@@ -223,7 +223,7 @@ func TestAudit_DestroyPreviewNamesTarget(t *testing.T) {
 		if tgt["id"] != "0000a1a1-0000-4000-8000-000000000001" || tgt["name"] != "web" || tgt["zone"] != "ru.AZ-2" || tgt["status"] != "running" || tgt["public_ip"] != "203.0.113.5" {
 			t.Errorf("%v: target = %v", args, tgt)
 		}
-		if f, _ := m["floating_ip"].(string); !strings.Contains(f, "will be released") || !strings.Contains(f, "203.0.113.5 (fip-1)") {
+		if f, _ := m["floating_ip"].(string); !strings.Contains(f, "will be released") || !strings.Contains(f, `203.0.113.5 ("fip-1")`) {
 			t.Errorf("%v: floating_ip = %q", args, f)
 		}
 		if f, _ := m["floating_ip"].(string); strings.Contains(f, "released:") && !strings.Contains(f, "will be released:") {
@@ -276,7 +276,8 @@ func TestAudit_DestroyAmbiguousName(t *testing.T) {
 	r, _ := targetRegistry(t, cloud)
 	for _, confirmed := range []bool{false, true} {
 		m, text, isErr := callNamed(t, r, "destroy", map[string]any{"name": "web", "confirmed": confirmed})
-		if !isErr || m["reason"] != "USAGE" || !strings.Contains(text, "0000a1a1-0000-4000-8000-00000000000a (zone ru.AZ-1)") || !strings.Contains(text, "0000a1a1-0000-4000-8000-00000000000b (zone ru.AZ-2)") {
+		errText, _ := m["error"].(string)
+		if !isErr || m["reason"] != "USAGE" || !strings.Contains(errText, `"0000a1a1-0000-4000-8000-00000000000a" (zone "ru.AZ-1")`) || !strings.Contains(errText, `"0000a1a1-0000-4000-8000-00000000000b" (zone "ru.AZ-2")`) {
 			t.Fatalf("confirmed=%v: %s", confirmed, text)
 		}
 		if c, _ := m["candidates"].([]any); len(c) != 2 {
@@ -514,7 +515,7 @@ func (c *diskCloud) state() string {
 }
 func (c *diskCloud) ListDisks(context.Context, string) ([]map[string]any, error) {
 	c.lists++
-	return []map[string]any{{"id": "00000000-0000-4000-8000-0000000000d0", "state": "available"}, {"id": c.made(), "state": c.state()}}, nil
+	return []map[string]any{{"id": "00000000-0000-4000-8000-0000000000d0", "name": "other", "state": "available"}, {"id": c.made(), "name": "made", "state": c.state()}}, nil
 }
 func (c *diskCloud) AttachDisk(context.Context, string, string, string) (map[string]any, error) {
 	if c.attachErr != nil {

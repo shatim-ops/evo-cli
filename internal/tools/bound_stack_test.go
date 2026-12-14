@@ -16,13 +16,17 @@ import (
 )
 
 func TestStackPlanProjectArgument(t *testing.T) {
+	const (
+		first  = "11111111-1111-4111-8111-000000000001"
+		second = "22222222-2222-4222-8222-000000000002"
+	)
 	r := New(nil)
 	plan, _ := r.Lookup("stack_plan")
-	args := map[string]any{"manifest": map[string]any{"name": "example"}, "project_id": "second"}
+	args := map[string]any{"manifest": map[string]any{"name": "example"}, "project_id": second}
 	if err := CheckArgs(plan, args); err == nil {
 		t.Fatal("unrestricted stack_plan accepted a project override")
 	}
-	r.SetProjectPolicy(projectscope.New([]string{"first", "second"}))
+	r.SetProjectPolicy(projectscope.New([]string{first, second}))
 	plan, _ = r.Lookup("stack_plan")
 	if err := CheckArgs(plan, args); err != nil {
 		t.Fatalf("explicit project: %v", err)
@@ -30,6 +34,10 @@ func TestStackPlanProjectArgument(t *testing.T) {
 	args["project_id"] = " "
 	if err := CheckArgs(plan, args); err == nil {
 		t.Fatal("empty explicit project accepted")
+	}
+	args["project_id"] = "second"
+	if err := CheckArgs(plan, args); err == nil {
+		t.Fatal("non-UUID explicit project accepted")
 	}
 }
 

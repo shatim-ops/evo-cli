@@ -133,5 +133,39 @@ func TestQA4_SchemaHasNoTopLevelComposition(t *testing.T) {
 				}
 			}
 		}
+		for _, set := range tl.Decl.ExclusiveArgs {
+			if len(set) < 2 {
+				t.Errorf("%s: exclusive_args set %v", tl.Name, set)
+			}
+			for _, a := range set {
+				if _, ok := props[a]; !ok {
+					t.Errorf("%s: exclusive_args %q is not a property", tl.Name, a)
+				}
+			}
+		}
+		for _, alias := range tl.Decl.ArgAliases {
+			if len(alias) < 2 {
+				t.Errorf("%s: arg_aliases set %v", tl.Name, alias)
+			}
+			found := false
+			for _, set := range tl.Decl.RequiredOneOf {
+				if len(set) == len(alias) {
+					match := true
+					for i := range set {
+						if set[i] != alias[i] {
+							match = false
+							break
+						}
+					}
+					if match {
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				t.Errorf("%s: arg_aliases %v is not declared in RequiredOneOf", tl.Name, alias)
+			}
+		}
 	}
 }

@@ -426,7 +426,7 @@ func stepMissing(job *stack.Job, st *stack.Step, why, check, reason string) bool
 		"%s: resource %s of the step %s: %s, %d times since %s; no new one was made. "+
 			"Whether it is there, %s tells; stack_destroy of this job removes what the job made by id, and one that is not there any more is not an error to it — whether to remove it, ask the person; "+
 			"a new plan with the same names is refused while that resource is there",
-		st.Key, st.ResourceID, what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
+		st.Key, quoteCloud(st.ResourceID), what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
 	return true
 }
 
@@ -457,7 +457,7 @@ func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (found, ok bool
 	if len(reads) == 0 {
 		return false, false, "", ""
 	}
-	check = reads[0].tool + " " + reads[0].arg + "=" + st.ResourceID
+	check = reads[0].tool + " " + reads[0].arg + "=" + quoteCloud(st.ResourceID)
 	for _, r := range reads {
 		res, err := s.callTool(ctx, r.tool, map[string]any{r.arg: st.ResourceID})
 		if err == nil {
@@ -595,7 +595,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 							if reason == "" {
 								reason = clierrors.CodeAPIError
 							}
-							check := fmt.Sprintf("%s %s=%s", st.StatusTool, st.StatusArg, st.ResourceID)
+							check := fmt.Sprintf("%s %s=%s", st.StatusTool, st.StatusArg, quoteCloud(st.ResourceID))
 							if stepMissing(job, st, st.StatusTool+" answers "+reason, check, reason) {
 								return
 							}
@@ -617,7 +617,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 								failStep(job, st, clierrors.CodeAPIError, fmt.Sprintf("%s: cluster reached terminal status %s", st.Key, quoteCloud(status)))
 								return
 							default:
-								st.Detail = "status=" + status
+								st.Detail = "status=" + quoteCloud(status)
 							}
 						}
 					}
@@ -769,15 +769,15 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					switch {
 					case st.ResourceID == "":
 					case reason == clierrors.CodeVMNotFound:
-						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step is gone; no new one was made)", st.Key, err.Error(), st.ResourceID))
+						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step is gone; no new one was made)", st.Key, err.Error(), quoteCloud(st.ResourceID)))
 						return
 					case reason == clierrors.CodeNotFound:
-						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step kept for stack_destroy; no new one was made)", st.Key, err.Error(), st.ResourceID))
+						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step kept for stack_destroy; no new one was made)", st.Key, err.Error(), quoteCloud(st.ResourceID)))
 						return
 					}
 					if ex := firstStr(res, "existing_id"); ex != "" && !resumed {
 						failStep(job, st, reason, fmt.Sprintf("%s: %s — rename it in the manifest, or remove the existing one (%s); "+
-							"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), ex))
+							"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), quoteCloud(ex)))
 						return
 					}
 					// The cloud refused the create on purpose — the call is
@@ -821,7 +821,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// crank repeats provision, which adopts the VM and
 					// finishes it. No attempt is used.
 					st.ResourceID = firstStr(res, "vm_id")
-					st.Detail = fmt.Sprintf("VM %s is %s; the next stack_status finishes it", st.ResourceID, firstStr(res, "vm_status"))
+					st.Detail = fmt.Sprintf("VM %s is %s; the next stack_status finishes it", quoteCloud(st.ResourceID), quoteCloud(firstStr(res, "vm_status")))
 					continue
 				}
 				if st.ReadyKind == "" {
@@ -977,6 +977,11 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 				"manifest.dns.target=lb направляет запись на балансировщик, но manifest.nlb.external не задан: у балансировщика не будет внешнего адреса, и запись укажет на адрес, недоступный из интернета; план не создан"),
 			i18n.T("Set manifest.nlb.external: true, or give manifest.dns.target an address.",
 				"Задайте manifest.nlb.external: true или укажите адрес в manifest.dns.target."))), true
+	}
+	if m.VM != nil {
+		if err := s.checkStackVMKeys(ctx, nil); err != nil {
+			return errResult(err), true
+		}
 	}
 	// Validate + normalize the manifest BEFORE planning, so a malformed field
 	// fails fast at plan time (nothing created) instead of wedging the stack in
@@ -1372,7 +1377,7 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 		}
 		// An object already at the key is not the stack's: its s3 step
 		// would overwrite it and stack_destroy delete it (G130-03, D41).
-		objs, err := cli.ListObjects(ctx, m.S3[i].Bucket, m.S3[i].Key, 0)
+		objs, err := cli.ListAllObjects(ctx, m.S3[i].Bucket, m.S3[i].Key)
 		if err != nil {
 			return nil, nil, fmt.Errorf(i18n.T("s3[%d]: list objects: %w", "s3[%d]: список объектов: %w"), i, err)
 		}
@@ -1404,6 +1409,9 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 	}
 	if admitted, ok := ctx.Value(admittedJobKey{}).(*stack.Job); ok && !reflect.DeepEqual(admitted, job) {
 		return nil, unavailableJob()
+	}
+	if err := s.checkStackJobVMKeys(ctx, job); err != nil {
+		return nil, err
 	}
 	// The preview is built for the question only: its price reads what a
 	// consented call does not need.
@@ -1465,6 +1473,9 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		if err != nil {
 			return errResult(err), true
 		}
+		if err := s.checkStackJobVMKeys(ctx, job); err != nil {
+			return errResult(err), true
+		}
 		// Done before this call: the call creates nothing, and its answer
 		// says so, as the question does — a call sent with confirmed at
 		// once never sees the question («Риск», conclusion 139).
@@ -1482,6 +1493,58 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 			fmt.Sprintf("Асинхронно — следите через evo stack status %q, пока не будет status=done. Каждый опрос продвигает развёртывание.", job.ID))
 		return toJSON(out), job.Failed()
 	}}, nil
+}
+
+// checkStackVMKeys validates local user SSH keys (and any explicit VM
+// image_metadata keys carried on a saved provision step) before stack_plan
+// makes cloud/IAM requests or persists a job, and before stack_apply asks for
+// consent or starts executing steps (D15, D134).
+func (s *Registry) checkStackVMKeys(ctx context.Context, stepArgs map[string]any) error {
+	if err := engine.CheckUserAuthorizedKeys(s.stackVMStateDir(ctx)); err != nil {
+		return err
+	}
+	if len(stepArgs) > 0 {
+		if _, hasMeta := stepArgs["image_metadata"]; hasMeta {
+			metaValues, err := metadataArg(stepArgs, "image_metadata")
+			if err != nil {
+				return clierrors.Wrap(clierrors.CodeUsage, err.Error(), "", err)
+			}
+			if err := images.RejectUnsupportedDSAValues(metaValues); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkStackJobVMKeys checks SSH keys for any pending VM step of job before
+// stack_apply asks for consent or advances the job (D15, D134).
+func (s *Registry) checkStackJobVMKeys(ctx context.Context, job *stack.Job) error {
+	if job == nil {
+		return nil
+	}
+	if s.projectBound && job.ProjectID != "" {
+		ctx = withCallProject(ctx, job.ProjectID)
+	}
+	for _, st := range job.Steps {
+		if st == nil || st.Tool != "provision" || st.Status == "done" || st.Status == "error" {
+			continue
+		}
+		if err := s.checkStackVMKeys(ctx, st.Args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Registry) stackVMStateDir(ctx context.Context) string {
+	if s.newEngine != nil {
+		if eng, err := s.engineFor(ctx, nil); err == nil && eng != nil && eng.StateDir != "" {
+			return eng.StateDir
+		}
+	}
+	dir, _ := s.stateDir()
+	return dir
 }
 
 // secretNotShown stands for the value of a secret in the question.

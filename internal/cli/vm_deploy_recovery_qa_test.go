@@ -140,7 +140,7 @@ func TestProvision_CLIAndMCP_ErrorRecoveryParity(t *testing.T) {
 			pollTimeout: 15 * time.Millisecond,
 			wantCode:    clerrors.ExitGeneral,
 			wantReason:  clerrors.CodeVMProvisionFailed,
-			cliRUWant:   []string{"оплачивается", "evo vm get " + validUUID, "evo vm delete " + validUUID, "Спросите человека"},
+			cliRUWant:   []string{"оплачивается", "evo vm get " + validUUID, "evo vm delete '" + validUUID + "'", "Спросите человека"},
 			cliENWant:   []string{"billed", "evo vm get " + validUUID, "evo vm delete " + validUUID, "ask the person"},
 			cliJSONWant: []string{"billed", "evo vm get " + validUUID, "evo vm delete " + validUUID, "ask the person"},
 			cliDeny:     []string{"vm_get", "vm_list", "destroy vm_id"},

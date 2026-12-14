@@ -170,6 +170,13 @@ func targetSpecs(args map[string]any) []map[string]any {
 	return specs
 }
 
+func tgTargetNotBoth() error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.T("pass vm_id or targets, not both", "укажите vm_id или targets, не оба"),
+		i18n.T("vm_id is one target; targets is an array of {id[, interface_id]} for several.",
+			"vm_id — одна цель; targets — массив {id[, interface_id]} для нескольких."))
+}
+
 // tgTargetArgs checks the targets of tg_create before the cloud: vm_id or
 // targets, not both (the description offers one or the other; both were
 // merged without a word), and no id of only spaces — " " was sent as a VM
@@ -180,10 +187,7 @@ func tgTargetArgs(args map[string]any) error {
 	}
 	raw, _ := args["targets"].([]any)
 	if len(raw) > 0 && stringArg(args, "vm_id") != "" {
-		return clierrors.New(clierrors.CodeUsage,
-			i18n.T("pass vm_id or targets, not both", "укажите vm_id или targets, не оба"),
-			i18n.T("vm_id is one target; targets is an array of {id[, interface_id]} for several.",
-				"vm_id — одна цель; targets — массив {id[, interface_id]} для нескольких."))
+		return tgTargetNotBoth()
 	}
 	for i, t := range raw {
 		m, _ := t.(map[string]any)

@@ -182,14 +182,50 @@ func Named(what string, err error) error {
 // them by it.
 var errIncomplete = i18n.Err("the list is not complete", "список не полон")
 
+// IsIncomplete reports whether err came from an incomplete or broken page
+// sequence produced by this package.
+func IsIncomplete(err error) bool {
+	return stderrors.Is(err, errIncomplete)
+}
+
 // Incomplete is the error of a list read only in part: API_ERROR, as
 // billing answered a broken page sequence before (QA-2).
 func Incomplete(why string) *clierrors.CLIError {
+	return IncompleteWithCause(why, nil)
+}
+
+type incompleteCause struct {
+	cause error
+}
+
+func (e incompleteCause) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return errIncomplete.Error()
+}
+
+func (e incompleteCause) Unwrap() []error {
+	if e.cause == nil {
+		return []error{errIncomplete}
+	}
+	return []error{errIncomplete, e.cause}
+}
+
+// IncompleteWithCause is Incomplete with an additional underlying cause in its
+// unwrap chain (for example, a structured *clierrors.CloudError keeping the
+// HTTP status for request-ID diagnostics while preserving CodeAPIError and
+// IsIncomplete).
+func IncompleteWithCause(why string, cause error) *clierrors.CLIError {
+	inner := error(errIncomplete)
+	if cause != nil {
+		inner = incompleteCause{cause: cause}
+	}
 	return clierrors.Wrap(clierrors.CodeAPIError,
 		i18n.Tf("the list is not complete: %s", "список не полон: %s", why),
 		i18n.T("Cloud.ru answered a broken page sequence, and evo does not act on a part of a list. Retry later; if it repeats, report it to Cloud.ru support.",
 			"Cloud.ru вернул сломанную последовательность страниц, а по части списка evo не действует. Повторите позже; если повторится — сообщите в поддержку Cloud.ru."),
-		errIncomplete)
+		inner)
 }
 
 // RepeatedToken: the answer names a page token already followed.

@@ -535,6 +535,9 @@ func lostCreateFoundError(vmID string, err error, secret bool) error {
 	return clierrors.New(code, msg, hint)
 }
 
+// isUUID reports whether s is a canonical UUID string.
+func isUUID(s string) bool { return projectscope.IsUUID(s) }
+
 // finishApply waits for the VM to run, then gives it its floating IP, waits
 // for SSH and opens the plan's ports — for a VM just created and for one a
 // retry adopts. note goes first in the answer's note.
@@ -548,16 +551,17 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 			VMID: vm.ID, Status: "interrupted", PublicIP: ip, FloatingIPID: fipID,
 			ElapsedSec: int(clock.Since(start).Seconds()),
 		}
-		if projectscope.IsUUID(vm.ID) {
+		vmID := vm.ID
+		if isUUID(vmID) {
 			return res, fmt.Errorf(i18n.T(
 				"VM %s was created, but deploy_apply was interrupted; it is still running — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy) — ask the person: %w",
 				"ВМ %[1]s создана, но выполнение evo deploy apply было прервано; ВМ продолжает работать — повторите evo deploy apply с тем же plan_id для завершения (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
-				vm.ID, ctx.Err())
+				vmID, ctx.Err())
 		}
 		return res, fmt.Errorf(i18n.T(
 			"VM %s was created, but deploy_apply was interrupted; it is still billed, and its ID is not a valid UUID — check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM: %w",
 			"ВМ %s создана, но выполнение evo deploy apply было прервано; ВМ оплачивается, но её ID не имеет формата UUID — сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ: %w"),
-			strconv.Quote(vm.ID), ctx.Err())
+			strconv.Quote(vmID), ctx.Err())
 	}
 
 	// --- Poll until running ---

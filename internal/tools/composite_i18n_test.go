@@ -218,7 +218,7 @@ func TestUserKeys_RejectedReasonsRespectD6(t *testing.T) {
 		t.Fatalf("RU describeUserKeys count = %d, want 4: %v", len(shownRU), shownRU)
 	}
 	ruJoined := fmt.Sprint(shownRU)
-	for _, want := range []string{"ЗАКРЫТЫЙ ключ", "не является открытым ключом", "некорректный открытый ключ ssh-rsa", "не является записью authorized_keys", "не отправлено на ВМ"} {
+	for _, want := range []string{"ПРИВАТНЫЙ ключ", "не публичный ключ", "некорректный публичный ключ ssh-rsa", "не запись authorized_keys", "на ВМ не отправляется"} {
 		if !strings.Contains(ruJoined, want) {
 			t.Errorf("RU describeUserKeys missing %q: %s", want, ruJoined)
 		}

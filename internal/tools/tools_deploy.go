@@ -120,7 +120,10 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			return errResult(err), true
 		}
 	}
-	eng, err := s.authedEngine(ctx, nil)
+	// Resolve local engine first (0 HTTP): enforces D48 ProjectRequired before
+	// ssh_key validation and lets base_plan_id + ssh_key be checked locally
+	// before acquiring an IAM token (D134).
+	eng, err := s.localEngine(ctx, nil)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -194,6 +197,10 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			return usageResult(err), true
 		}
 		params.Meta = meta
+	}
+
+	if err := authorize(ctx, eng); err != nil {
+		return errResult(err), true
 	}
 
 	// Keep the caller's own SourceParams separate from the server's local
@@ -446,6 +453,13 @@ func deployPlanDelivery(ctx context.Context, eng *engine.Engine, plan *deploypla
 		if !slices.Contains(filled.Sensitive, f) {
 			filled.Sensitive = append(filled.Sensitive, f)
 		}
+	}
+
+	// Reject a saved plan carrying an explicit legacy DSA (ssh-dss) key or an
+	// invalid/non-canonical explicit public SSH key before selecting password
+	// access or asking for consent, uniformly across CLI, stdio MCP, and HTTP MCP (D134).
+	if err := validateSavedPlanKeys(eng, plan); err != nil {
+		return noPassword, filled, false, err
 	}
 
 	// Verified owner SSH key: requires verified image schema, explicit origin,
@@ -875,7 +889,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					if s.projectBound {
 						rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
 					}
-					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, res.VMID, rerr)
+					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, quoteCloud(res.VMID), rerr)
 				}
 			}
 			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
@@ -1038,11 +1052,15 @@ func userKeyNames(keys []string) []any {
 // comment and the options are text of .evo/user_authorized_keys, which may
 // have come with a repository someone else wrote: quoted as data, as text
 // from the cloud is (quoteCloud; «Риск», conclusion 92). An entry that does
-// not parse is quoted whole.
+// not parse is never quoted raw, to avoid leaking unparsed key material or
+// comments.
 func keyName(entry string) string {
+	if images.ContainsUnsupportedDSAKey(entry, true) {
+		return i18n.T("unsupported ssh-dss (DSA) key", "неподдерживаемый ключ ssh-dss (DSA)")
+	}
 	pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(entry))
 	if err != nil {
-		return quoteCloud(entry)
+		return i18n.T("unrecognized SSH public key", "нераспознанный публичный SSH-ключ")
 	}
 	parts := []string{pub.Type(), ssh.FingerprintSHA256(pub)}
 	if comment != "" {
@@ -1052,6 +1070,133 @@ func keyName(entry string) string {
 		parts = append(parts, "options "+quoteCloud(strings.Join(options, ",")))
 	}
 	return strings.Join(parts, " ")
+}
+
+func validateSavedPlanKeys(eng *engine.Engine, plan *deployplan.Plan) error {
+	if plan == nil {
+		return nil
+	}
+	isEngineDeployKey := func(val string) bool {
+		return eng != nil && eng.SSHPubKey != "" && val == eng.SSHPubKey && !plan.CallerSSHKey && !plan.CallerMetaKey
+	}
+	checkKey := func(val string) error {
+		if val == "" {
+			return nil
+		}
+		if images.ContainsUnsupportedDSAKey(val, true) {
+			return errPlanUnsupportedDSAKey(plan.PlanID)
+		}
+		if isEngineDeployKey(val) {
+			return nil
+		}
+		if _, err := deployplan.ParseOwnerPublicKey(val); err != nil {
+			return errPlanInvalidSSHKey(plan.PlanID)
+		}
+		return nil
+	}
+
+	if err := checkKey(plan.PublicKey); err != nil {
+		return err
+	}
+
+	if plan.MetaSchemaVerified {
+		checked := make(map[string]bool, len(plan.SSHKeyFields))
+		for _, kf := range plan.SSHKeyFields {
+			checked[kf] = true
+			if err := checkKey(plan.MetaStatic[kf]); err != nil {
+				return err
+			}
+		}
+		if plan.SSHKeyFieldsComplete {
+			return nil
+		}
+		// Earlier planner versions could set MetaSchemaVerified and CallerMetaKey
+		// while leaving SSHKeyFields empty or incomplete for key-named fields
+		// declared with non-"text" field types (such as "string" or "email").
+		// When SSHKeyFieldsComplete is false, also check well-known key field
+		// names (never plain text fields like description).
+		keyNames := make([]string, 0, len(plan.MetaStatic))
+		for k := range plan.MetaStatic {
+			if !checked[k] && images.IsKeyMetadataFieldName(k) {
+				keyNames = append(keyNames, k)
+			}
+		}
+		slices.Sort(keyNames)
+		for _, k := range keyNames {
+			v := plan.MetaStatic[k]
+			if v == "" {
+				continue
+			}
+			if images.ContainsUnsupportedDSAKey(v, true) {
+				return errPlanUnsupportedDSAKey(plan.PlanID)
+			}
+			if plan.CallerMetaKey {
+				if err := checkKey(v); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	checked := make(map[string]bool, len(plan.SSHKeyFields)+3)
+	for _, kf := range plan.SSHKeyFields {
+		checked[kf] = true
+		if err := checkKey(plan.MetaStatic[kf]); err != nil {
+			return err
+		}
+	}
+
+	keys := make([]string, 0, len(plan.MetaStatic))
+	for k := range plan.MetaStatic {
+		if !checked[k] {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if !images.IsKeyMetadataFieldName(k) {
+			continue
+		}
+		checked[k] = true
+		if err := checkKey(plan.MetaStatic[k]); err != nil {
+			return err
+		}
+	}
+	for _, k := range keys {
+		if checked[k] {
+			continue
+		}
+		v := plan.MetaStatic[k]
+		if v == "" {
+			continue
+		}
+		if images.ContainsUnsupportedDSAKey(v, true) {
+			return errPlanUnsupportedDSAKey(plan.PlanID)
+		}
+		if images.LooksLikeSSHPublicKey(v) {
+			if err := checkKey(v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func errPlanUnsupportedDSAKey(planID string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("plan %s uses unsupported SSH key algorithm ssh-dss (DSA)",
+			"план %s использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)", planID),
+		i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or use an RSA/ECDSA OpenSSH .pub key, then run deploy_plan (evo deploy plan) again and apply the new plan.",
+			"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или используйте публичный ключ RSA или ECDSA из файла .pub, затем заново выполните deploy_plan (evo deploy plan) и примените новый план."))
+}
+
+func errPlanInvalidSSHKey(planID string) error {
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.Tf("plan %s contains an invalid or unsupported public SSH key",
+			"план %s содержит некорректный или неподдерживаемый публичный SSH-ключ", planID),
+		i18n.T("Supply a valid Ed25519, RSA, or ECDSA OpenSSH .pub key (DSA/ssh-dss is not supported), then run deploy_plan (evo deploy plan) again and apply the new plan.",
+			"Укажите корректный публичный SSH-ключ OpenSSH формата Ed25519, RSA или ECDSA из файла .pub (DSA/ssh-dss не поддерживается), затем заново выполните deploy_plan (evo deploy plan) и примените новый план."))
 }
 
 func mergeStrings(a, b []string) []string {
@@ -1248,7 +1393,7 @@ func (s *Registry) handleListSecurityGroups(ctx context.Context, args map[string
 			item["availability_zone_name"] = g.AvailabilityZoneName
 		}
 		if withRules {
-			rules, err := eng.Cloud.ListSecurityGroupRules(ctx, g.ID)
+			rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, g.ID)
 			if err != nil {
 				return errResult(fmt.Errorf(i18n.T("rules of security group %s: %w", "правила группы безопасности %s: %w"), quoteCloud(g.Name), err)), true
 			}
@@ -1286,10 +1431,13 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	// The group list carries no rules: read them, as deploy does. A port
-	// is open already when a rule lets it in from cidr or wider, of the
-	// protocol (release audit, L-25) — one rule with deploy (D52).
-	rules, _ := eng.Cloud.ListSecurityGroupRules(ctx, target.ID)
+	// The group list carries no rules: read them completely before planning,
+	// so overlapping or partial pages cannot hide existing rules (such as a
+	// group-only restriction) and trigger unintended CIDR writes.
+	rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, target.ID)
+	if err != nil {
+		return nil, err
+	}
 	willOpen, alreadyOpen, wider := []string{}, []string{}, []string{}
 	// Ports a rule lets in only from another security group: not open to
 	// cidr, and no rule is added for them (sgrules.GroupsOnly) — named
@@ -1312,7 +1460,10 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	// Who the rules act on, and the rule of D105: the whole internet on a
 	// shared group needs the person's word — refused before the question,
 	// with or without the consent. Only when a rule would be added.
-	use := sgGroupUse(ctx, eng, target)
+	use, err := sgGroupUse(ctx, eng, target)
+	if err != nil {
+		return nil, err
+	}
 	if len(willOpen) > 0 {
 		if err := internetOnSharedGroup(target, use, portsWords(willOpen, proto), cidr, boolArg(args, allowInternetArg, false)); err != nil {
 			return nil, err
@@ -1369,8 +1520,11 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
-		var opened, skipped, skippedWider, failed []string
+		var opened, pendingPorts, skipped, skippedWider, failed []string
 		created := []portRuleChange{}
+		var pending []portRuleChange
+		var missingID, unconfirmedState, idConflict bool
+		seenIDCount := map[string]int{}
 		// Why each port failed: the answer said status ok with failed ports and
 		// no reason, exit 0, when every rule was refused (QA 20.10, QA-3).
 		failures := map[string]string{}
@@ -1397,19 +1551,112 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 				RemoteIPPrefix: cidr,
 				Description:    "opened via open_ports",
 			}
-			if made, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule); e != nil {
+			made, e := eng.Cloud.AddSecurityGroupRule(ctx, target.ID, eng.Config.ProjectID, rule)
+			if e != nil {
 				failed = append(failed, strconv.Itoa(p))
 				failures[strconv.Itoa(p)] = e.Error()
 				if firstErr == nil {
 					firstErr = fmt.Errorf(i18n.T("open port %d: %w", "открытие порта %d: %w"), p, e)
 				}
-			} else {
-				opened = append(opened, strconv.Itoa(p))
-				if made != nil && made.ID != "" {
-					created = append(created, portRuleChange{ID: made.ID, Port: p})
+				continue
+			}
+			state, id := "", ""
+			if made != nil {
+				state = strings.TrimSpace(made.State)
+				if made.ID != "" && strings.TrimSpace(made.ID) == made.ID {
+					id = made.ID
 				}
+			}
+			switch {
+			case sgRuleFailed(state) || engine.DeletingState(state):
+				e := sgRuleStateError(target.Name, state)
+				failed = append(failed, strconv.Itoa(p))
+				failures[strconv.Itoa(p)] = e.Error()
+				if firstErr == nil {
+					firstErr = fmt.Errorf(i18n.T("open port %d: %w", "открытие порта %d: %w"), p, e)
+				}
+			case state == "created":
 				// Open now: the port is not opened a second time (R4-19).
 				openedHere[p] = true
+				opened = append(opened, strconv.Itoa(p))
+				if id != "" {
+					seenIDCount[strings.ToLower(id)]++
+					created = append(created, portRuleChange{ID: id, Port: p})
+				} else {
+					missingID = true
+				}
+			case state == "" && id == "":
+				openedHere[p] = true
+				opened = append(opened, strconv.Itoa(p))
+				missingID = true
+			default:
+				// Non-terminal state (e.g. "creating") or usable ID with empty state:
+				// confirm by reading the group before reporting the rule as created.
+				openedHere[p] = true
+				if id != "" {
+					seenIDCount[strings.ToLower(id)]++
+					pending = append(pending, portRuleChange{ID: id, Port: p})
+				} else {
+					pendingPorts = append(pendingPorts, strconv.Itoa(p))
+					unconfirmedState = true
+				}
+			}
+		}
+		if len(created) > 0 {
+			keptCreated := make([]portRuleChange, 0, len(created))
+			conflictedPorts := map[string]bool{}
+			for _, c := range created {
+				if seenIDCount[strings.ToLower(c.ID)] > 1 {
+					idConflict = true
+					portStr := strconv.Itoa(c.Port)
+					conflictedPorts[portStr] = true
+					pendingPorts = append(pendingPorts, portStr)
+					continue
+				}
+				keptCreated = append(keptCreated, c)
+			}
+			if len(conflictedPorts) > 0 {
+				created = keptCreated
+				keptOpened := make([]string, 0, len(opened))
+				for _, portStr := range opened {
+					if !conflictedPorts[portStr] {
+						keptOpened = append(keptOpened, portStr)
+					}
+				}
+				opened = keptOpened
+			}
+		}
+		if len(pending) > 0 {
+			toConfirm := make([]portRuleChange, 0, len(pending))
+			for _, p := range pending {
+				if seenIDCount[strings.ToLower(p.ID)] > 1 {
+					idConflict = true
+					pendingPorts = append(pendingPorts, strconv.Itoa(p.Port))
+					continue
+				}
+				toConfirm = append(toConfirm, p)
+			}
+			confirmedPending, failedPending, unresolvedPending, confirmConflict := s.confirmCreatedPortRules(ctx, eng, target, proto, cidr, toConfirm)
+			if confirmConflict {
+				idConflict = true
+			}
+			for _, c := range confirmedPending {
+				opened = append(opened, strconv.Itoa(c.Port))
+				created = append(created, c)
+			}
+			for _, p := range toConfirm {
+				if e, ok := failedPending[p.Port]; ok {
+					portStr := strconv.Itoa(p.Port)
+					failed = append(failed, portStr)
+					failures[portStr] = e.Error()
+					if firstErr == nil {
+						firstErr = fmt.Errorf(i18n.T("open port %d: %w", "открытие порта %d: %w"), p.Port, e)
+					}
+				}
+			}
+			for _, u := range unresolvedPending {
+				pendingPorts = append(pendingPorts, strconv.Itoa(u.Port))
+				unconfirmedState = true
 			}
 		}
 		res := map[string]any{
@@ -1423,28 +1670,44 @@ func (s *Registry) planOpenPorts(ctx context.Context, args map[string]any) (*Pla
 			"already_open":      skipped,
 			"failed":            failed,
 		}
+		if len(pendingPorts) > 0 {
+			res["pending"] = pendingPorts
+		}
 		openOnlyToGroups(res, groupOnly, target, proto, cidr, true)
-		if len(created) < len(opened) {
-			res["warning"] = i18n.T("Cloud.ru accepted a rule without returning its ID. created_rules lists only rules with a returned ID.",
-				"Cloud.ru принял правило без ID в ответе. В created_rules перечислены только правила с полученным ID.")
+		if idConflict {
+			res["warning"] = i18n.T("Cloud.ru returned conflicting or mismatched rule IDs for created rules. Ambiguous rules were excluded from created_rules. list_security_groups with rules=true shows the current rules.",
+				"Cloud.ru вернул конфликтующие или несовпадающие ID созданных правил. Неоднозначные правила исключены из created_rules. Текущие правила показывает list_security_groups с rules=true.")
+		} else if unconfirmedState {
+			res["warning"] = i18n.T("Some rule creations are still unconfirmed. created_rules lists only confirmed rules. list_security_groups with rules=true shows the current rules.",
+				"Создание части правил ещё не подтверждено. В created_rules перечислены только подтверждённые правила. Текущие правила показывает list_security_groups с rules=true.")
+		} else if missingID || len(created) < len(opened) {
+			res["warning"] = i18n.T("Cloud.ru accepted a rule without returning its ID. created_rules lists only confirmed rules with a returned ID.",
+				"Cloud.ru принял правило без ID в ответе. В created_rules перечислены только подтверждённые правила с полученным ID.")
 		}
 		if len(skippedWider) > 0 {
 			// As the preview said it (already_open_wider).
 			res["already_open_wider"] = skippedWider
 		}
 		if firstErr == nil {
+			if len(pendingPorts) > 0 {
+				res["status"] = "creating"
+				nextStep(res, "list_security_groups", map[string]any{"rules": true})
+			}
 			return toJSON(res), false
 		}
 		res["failures"] = failures
-		if len(opened) == 0 {
+		if len(opened) == 0 && len(pendingPorts) == 0 {
 			// Nothing opened: an error, its reason from the first refusal (an
 			// API status: API_ERROR, AUTH_FAILED, ...).
 			res["status"] = "error"
 			return errAnswer(firstErr, res), true
 		}
-		// Some opened, some not: partial, as disk_create and destroy say it;
+		// Some opened or pending, some not: partial, as disk_create and destroy say it;
 		// the reason is the first refusal's.
 		res["status"] = "partial"
+		if len(opened) == 0 {
+			return errAnswer(fmt.Errorf(i18n.T("pending %s, not opened %s: %w", "ожидают подтверждения %s, не открыты %s: %w"), strings.Join(pendingPorts, ","), strings.Join(failed, ","), firstErr), res), true
+		}
 		return errAnswer(fmt.Errorf(i18n.T("opened %s, not opened %s: %w", "открыты %s, не открыты %s: %w"), strings.Join(opened, ","), strings.Join(failed, ","), firstErr), res), true
 	}}, nil
 }
@@ -1511,7 +1774,7 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 	if err != nil {
 		return nil, err
 	}
-	rules, err := eng.Cloud.ListSecurityGroupRules(ctx, target.ID)
+	rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, target.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1628,16 +1891,20 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 	}}, nil
 }
 
+func fipRefNotBoth() error {
+	return clierrors.New(clierrors.CodeUsage,
+		i18n.T("pass id or ip_address, not both", "укажите id или ip_address, не оба"),
+		i18n.T("The id comes from list_floating_ips; ip_address finds the floating IP by its address.",
+			"id — из list_floating_ips; по ip_address floating IP ищется по адресу."))
+}
+
 // planReleaseFloatingIP plans the release of a floating IP (gate.go), refusing one in use.
 func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]any) (*Plan, error) {
 	// Both: the id was taken and the address dropped without a word —
 	// `evo vpc fip-release <id> --ip-address X` released the id's address
 	// (QA 20.10, QA-8). One of only spaces is USAGE too, as in vm_get
 	// (break r4, R4-11): id=" " alone went on to the lookup.
-	ref, key, err := oneOfArgs(args, clierrors.New(clierrors.CodeUsage,
-		i18n.T("pass id or ip_address, not both", "укажите id или ip_address, не оба"),
-		i18n.T("The id comes from list_floating_ips; ip_address finds the floating IP by its address.",
-			"id — из list_floating_ips; по ip_address floating IP ищется по адресу.")), "id", "ip_address")
+	ref, key, err := oneOfArgs(args, fipRefNotBoth(), "id", "ip_address")
 	if err != nil {
 		return nil, err
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -54,12 +55,12 @@ type rejectedKeyLine struct {
 	why         string // without the line's text: it may be a private key
 }
 
-// loadUserKeyLines reads the keys file: the authorized_keys entries, with
-// their options (command="…", from="…", no-agent-forwarding), as
-// ssh.ParseAuthorizedKey accepts them, and the lines it does not accept.
-// A pasted private key or arbitrary text must never reach a VM's
-// authorized_keys; until break r4 (R4-10) such lines, and option-prefixed
-// keys with them, were dropped without a word.
+// loadUserKeyLines reads the keys file and validates every active line with
+// images.ValidateUserAuthorizedKeysLine (the same validator used by
+// images.ValidateUserAuthorizedKeysContent): valid OpenSSH public keys with
+// optional standard sshd(8) authorized_keys options are accepted, and all
+// other active lines are returned in rejected with 1-based line numbers and
+// without echoing line content.
 func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLine, name string) {
 	dir := config.DataDir(stateDir)
 	name = userKeysFile
@@ -77,19 +78,40 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 		// person sees why no key of the file goes to the VM (Qwen on #1179).
 		return nil, []rejectedKeyLine{{why: i18n.T(
 			"the file is not a regular file (a symlink?): no key of it is read; delete it and put the keys in a file of its own",
-			"файл не является обычным файлом (символическая ссылка?): ключи из него не прочитаны; удалите его и поместите ключи в отдельный файл")}}, name
+			"файл не является обычным файлом (символическая ссылка?): ключи из него не читаются; удалите его и поместите ключи в обычный файл",
+		)}}, name
 	}
 	lines := strings.Split(string(raw), "\n")
 	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
-		if line == "" || strings.HasPrefix(line, "#") {
+		key, status := images.ValidateUserAuthorizedKeysLine(lines[i])
+		switch status {
+		case images.UserAuthorizedKeyLineSkip:
+			continue
+		case images.UserAuthorizedKeyLineValid:
+			keys = append(keys, key)
+			continue
+		case images.UserAuthorizedKeyLineUnsupportedDSA:
+			rejected = append(rejected, rejectedKeyLine{
+				first: i + 1,
+				last:  i + 1,
+				why: i18n.T(
+					"unsupported ssh-dss (DSA) public key; replace with Ed25519, RSA, or ECDSA (ssh-keygen -t ed25519)",
+					"неподдерживаемый публичный ключ ssh-dss (DSA); замените на Ed25519, RSA или ECDSA (ssh-keygen -t ed25519)",
+				),
+			})
 			continue
 		}
+		rawLine := strings.TrimSuffix(lines[i], "\r")
+		if strings.ContainsAny(rawLine, "\r\x00") {
+			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not an authorized_keys entry", "не запись authorized_keys")})
+			continue
+		}
+		line := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(line, "-----BEGIN") {
 			// A PEM block: one entry for the whole block, up to its END line.
-			r := rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not a public key", "не является открытым ключом")}
+			r := rejectedKeyLine{first: i + 1, last: i + 1, why: i18n.T("not a public key", "не публичный ключ")}
 			if strings.Contains(line, "PRIVATE KEY") {
-				r.why = i18n.T("a PRIVATE key: remove it from the file and keep it secret", "это ЗАКРЫТЫЙ ключ: удалите его из файла и храните в секрете")
+				r.why = i18n.T("a PRIVATE key: remove it from the file and keep it secret", "ПРИВАТНЫЙ ключ: удалите его из файла и храните в тайне")
 			}
 			for j := i + 1; j < len(lines); j++ {
 				if strings.HasPrefix(strings.TrimSpace(lines[j]), "-----END") {
@@ -100,29 +122,41 @@ func loadUserKeyLines(stateDir string) (keys []string, rejected []rejectedKeyLin
 			rejected = append(rejected, r)
 			continue
 		}
-		if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err != nil {
-			why := i18n.T("not an authorized_keys entry", "не является записью authorized_keys")
-			if t := strings.Fields(line)[0]; knownKeyType(t) {
-				why = i18n.Tf("not a valid %s public key", "некорректный открытый ключ %s", t)
+		why := i18n.T("not an authorized_keys entry", "не запись authorized_keys")
+		if fields := strings.Fields(line); len(fields) > 0 {
+			if algo, ok := knownKeyType(fields[0]); ok {
+				why = i18n.Tf("not a valid %s public key", "некорректный публичный ключ %s", algo)
 			}
-			rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: why})
-			continue
 		}
-		keys = append(keys, line)
+		rejected = append(rejected, rejectedKeyLine{first: i + 1, last: i + 1, why: why})
 	}
 	return keys, rejected, name
 }
 
-// knownKeyType reports whether word names an SSH public key algorithm, so
-// that an error may quote it: any other first word may be a piece of a
-// secret pasted by mistake.
-func knownKeyType(word string) bool {
-	for _, prefix := range []string{"ssh-ed25519", "ssh-rsa", "ssh-dss", "ecdsa-sha2-", "sk-ssh-ed25519@", "sk-ecdsa-sha2-"} {
-		if strings.HasPrefix(word, prefix) {
-			return true
-		}
+// knownKeyType maps an exact OpenSSH public key algorithm identifier to its
+// canonical constant string so error messages never echo arbitrary raw tokens
+// from a rejected file line.
+func knownKeyType(word string) (string, bool) {
+	switch word {
+	case images.SSHKeyAlgoDSA:
+		return images.SSHKeyAlgoDSA, true
+	case "ssh-ed25519":
+		return "ssh-ed25519", true
+	case "ssh-rsa":
+		return "ssh-rsa", true
+	case "ecdsa-sha2-nistp256":
+		return "ecdsa-sha2-nistp256", true
+	case "ecdsa-sha2-nistp384":
+		return "ecdsa-sha2-nistp384", true
+	case "ecdsa-sha2-nistp521":
+		return "ecdsa-sha2-nistp521", true
+	case "sk-ssh-ed25519@openssh.com":
+		return "sk-ssh-ed25519@openssh.com", true
+	case "sk-ecdsa-sha2-nistp256@openssh.com":
+		return "sk-ecdsa-sha2-nistp256@openssh.com", true
+	default:
+		return "", false
 	}
-	return false
 }
 
 // userKeysHash is the hash of the keys deploy_apply appends, "" for none:
@@ -159,7 +193,7 @@ func describeUserKeys(keys []string, rejected []rejectedKeyLine) []map[string]an
 	for _, k := range keys {
 		pub, comment, options, _, err := ssh.ParseAuthorizedKey([]byte(k))
 		if err != nil { // loadUserKeyLines parsed it already
-			out = append(out, map[string]any{"error": i18n.T("not an authorized_keys entry; not sent to the VM", "не является записью authorized_keys; не отправлено на ВМ")})
+			out = append(out, map[string]any{"error": i18n.T("not an authorized_keys entry; not sent to the VM", "не запись authorized_keys; на ВМ не отправляется")})
 			continue
 		}
 		e := map[string]any{"type": pub.Type(), "fingerprint": ssh.FingerprintSHA256(pub), "comment": comment}
@@ -175,10 +209,22 @@ func describeUserKeys(keys []string, rejected []rejectedKeyLine) []map[string]an
 		} else if r.last > r.first {
 			where = i18n.Tf("lines %d-%d", "строки %d-%d", r.first, r.last)
 		}
-		out = append(out, map[string]any{"error": where + ": " + r.why + i18n.T("; not sent to the VM", "; не отправлено на ВМ")})
+		out = append(out, map[string]any{"error": where + ": " + r.why + i18n.T("; not sent to the VM", "; на ВМ не отправляется")})
 	}
 	return out
 }
+
+type userKeysSSHClient interface {
+	Connect(ctx context.Context, host string, port int, user string, keyPEM []byte, knownHostKey string) error
+	Exec(ctx context.Context, command string) (string, error)
+	Close() error
+	HostKeyLine() string
+}
+
+var (
+	newUserKeysSSH    = func() userKeysSSHClient { return deploy.NewSSHDeployer() }
+	userKeysRetryWait = 10 * time.Second
+)
 
 // appendKeys is appendUserKeys; a test sees the keys deploy_apply appends
 // without an SSH server.
@@ -207,12 +253,15 @@ func appendUserKeys(ctx context.Context, host, login string, agentKeyPEM []byte,
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(10 * time.Second):
+			case <-time.After(userKeysRetryWait):
 			}
 		}
-		d := deploy.NewSSHDeployer()
+		d := newUserKeysSSH()
 		if err := d.Connect(ctx, host, 22, login, agentKeyPEM, ""); err != nil {
 			lastErr = err
+			if clierrors.IsPermanentSSHHostKeyError(err) {
+				return "", err
+			}
 			continue
 		}
 		_, err := d.Exec(ctx, script)

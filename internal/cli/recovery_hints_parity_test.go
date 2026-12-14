@@ -324,7 +324,7 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 			case r.URL.Path == "/api/v1/subnets":
 				return jsonResp(http.StatusOK, `{"items":[{"id":"00000000-0000-0000-0000-0000000000d1","name":"Default_ru.AZ-1","availability_zone_id":"`+pvZone+`","default":true}]}`), nil
 			case r.URL.Path == "/api/v1/security-groups":
-				return jsonResp(http.StatusOK, `{"items":[{"id":"00000000-0000-0000-0000-0000000000c1","name":"SSH-access_ru.AZ-1","availability_zone_id":"`+pvZone+`","default":true}]}`), nil
+				return jsonResp(http.StatusOK, `{"total":1,"items":[{"id":"00000000-0000-0000-0000-0000000000c1","name":"SSH-access_ru.AZ-1","availability_zone_id":"`+pvZone+`","default":true}]}`), nil
 			case r.URL.Path == "/api/v1/floating-ips":
 				return jsonResp(http.StatusOK, `{"items":[]}`), nil
 			case r.URL.Path == "/api/v1/vms" && r.Method == http.MethodGet:

@@ -38,7 +38,7 @@ n=$(rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | jq '.result.tools | l
 echo "tools/list: $n"; [ "$n" -gt 0 ]
 
 # kubectl в образе нет: инструмент отвечает понятной ошибкой.
-rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"k8s_kubectl","arguments":{"cluster_id":"x","args":"get pods"}}}' |
+rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"k8s_kubectl","arguments":{"cluster_id":"00000000-0000-4000-8000-000000000001","args":"get pods"}}}' |
   jq -e '.result.isError and (.result.content[0].text | contains("not available in this mode"))'
 
 # Ограничения HTTP из docs/mcp.md, которые видно без облака (S2, 1.4.0).
