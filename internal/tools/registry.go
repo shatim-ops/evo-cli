@@ -895,7 +895,7 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 	hardBudget := isDelete || decls[name].ReserveTarget != nil
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
-			if raw, ok := args["project_id"].(string); ok {
+			if raw, ok := args["project_id"].(string); ok && !r.argRefused(name, "project_id", raw) {
 				if id := projectscope.Canonical(raw); id != raw {
 					args["project_id"] = id
 				}
@@ -1090,7 +1090,7 @@ func (r *Registry) buildUncheckedTool(t Tool, h Handler) Handler {
 			return inner(ctx, args)
 		}
 	}
-	return checkedVMGetSelector(t.Name, checkedCreateName(t.Name, next))
+	return checkedVMGetSelector(t.Name, checkedCreateName(t.Name, checkedExclusiveArgs(t.Name, next)))
 }
 
 // Some handlers return errResult(ctx.Err()) when the caller's deadline
@@ -1138,8 +1138,10 @@ func (r *Registry) Wrap(name string, wrap func(next Handler) Handler) bool {
 	r.unchecked[name] = wrap(next)
 	h := markAlways(r.budgeted(name, outer(name, t.InputSchema, r.unchecked[name])))
 	r.handlers[name] = h
-	if i, ok := r.byName[name]; ok {
-		r.tools[i].Handler = h
+	for i := range r.tools {
+		if r.tools[i].Name == name {
+			r.tools[i].Handler = h
+		}
 	}
 	return true
 }
@@ -1176,7 +1178,7 @@ func (r *Registry) SetProjectBound() {
 		t := &r.tools[i]
 		if t.Name == "stack_plan" {
 			props := t.InputSchema["properties"].(map[string]any)
-			props["project_id"] = withMinLength(strProp("Allowed project UUID for this stack. Defaults to the current project."))
+			props["project_id"] = withMinLength(uuidProp("Allowed project UUID for this stack. Defaults to the current project."))
 			t.Decl.IDArgs = append(slices.Clone(decls[t.Name].IDArgs), idArg{name: "project_id", why: whyProjectArg})
 		}
 		if everySendIsAChange[t.Name].read != "" && len(targetArgs(t.Name)) != 0 {

@@ -57,7 +57,7 @@ func pgCatalogue(versions string) func(w http.ResponseWriter, r *http.Request) b
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/versions":
 			_, _ = io.WriteString(w, versions)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/specifications":
-			_, _ = io.WriteString(w, `{"specifications":[{"id":"std","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","max_hosts":2}]}`)
+			_, _ = io.WriteString(w, `{"specifications":[{"id":"`+pgFakeStd+`","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","max_hosts":2}]}`)
 		default:
 			http.Error(w, `{"message":"no such path"}`, 404)
 		}
@@ -76,12 +76,12 @@ func TestDbaasCreate_VersionAndSubnetNotInTheListRefusedBeforeTheQuestion(t *tes
 		label, tool, host, want string
 		args                    map[string]any
 	}{
-		{"kafka version", "kafka_create", "kafka.api.cloud.ru", "v9", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": "v9"}},
-		{"redis version", "redis_create", "redis.api.cloud.ru", "v9", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": "v9"}},
-		{"pg version", "pg_create", "postgresql.api.cloud.ru", "99", map[string]any{"name": "web", "specification_id": "std", "version": "99"}},
+		{"kafka version", "kafka_create", "kafka.api.cloud.ru", dbaasVerMissing, map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": dbaasVerMissing}},
+		{"redis version", "redis_create", "redis.api.cloud.ru", dbaasVerMissing, map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": dbaasVerMissing}},
+		{"pg version", "pg_create", "postgresql.api.cloud.ru", "99", map[string]any{"name": "web", "specification_id": pgFakeStd, "version": "99"}},
 		{"kafka subnet", "kafka_create", "kafka.api.cloud.ru", "sn-other", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "subnet_id": "sn-other"}},
 		{"redis subnet", "redis_create", "redis.api.cloud.ru", "sn-other", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "subnet_id": "sn-other"}},
-		{"pg subnet", "pg_create", "postgresql.api.cloud.ru", "sn-other", map[string]any{"name": "web", "specification_id": "std", "subnet_id": "sn-other"}},
+		{"pg subnet", "pg_create", "postgresql.api.cloud.ru", "sn-other", map[string]any{"name": "web", "specification_id": pgFakeStd, "subnet_id": "sn-other"}},
 	}
 	for _, c := range cases {
 		for _, confirmed := range []bool{false, true} {
@@ -103,9 +103,9 @@ func TestDbaasCreate_VersionAndSubnetNotInTheListRefusedBeforeTheQuestion(t *tes
 		label, tool string
 		args        map[string]any
 	}{
-		{"kafka, listed version and subnet", "kafka_create", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": "v2", "subnet_id": "sn-1"}},
-		{"redis, listed version", "redis_create", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": "v1"}},
-		{"pg, listed version and subnet", "pg_create", map[string]any{"name": "web", "specification_id": "std", "version": "17", "subnet_id": "sn-1"}},
+		{"kafka, listed version and subnet", "kafka_create", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": dbaasVer2, "subnet_id": "sn-1"}},
+		{"redis, listed version", "redis_create", map[string]any{"name": "c1", "cpu": 2, "ram": 4, "version_id": dbaasVer1}},
+		{"pg, listed version and subnet", "pg_create", map[string]any{"name": "web", "specification_id": pgFakeStd, "version": "17", "subnet_id": "sn-1"}},
 	} {
 		m, text, _ := callNamed(t, apiFakeRegistry(t, &apiFake{own: pgCatalogue(pgVersions)}), c.tool, c.args)
 		if m["status"] != "confirmation_required" {
@@ -114,7 +114,7 @@ func TestDbaasCreate_VersionAndSubnetNotInTheListRefusedBeforeTheQuestion(t *tes
 	}
 	// The list names no version: decides nothing, as before D54.
 	m, text, _ := callNamed(t, apiFakeRegistry(t, &apiFake{own: pgCatalogue(`{"versions":[{}]}`)}), "pg_create",
-		map[string]any{"name": "web", "specification_id": "std", "version": "99"})
+		map[string]any{"name": "web", "specification_id": pgFakeStd, "version": "99"})
 	if m["status"] != "confirmation_required" {
 		t.Errorf("pg, a list without names: %s", text)
 	}
@@ -126,12 +126,12 @@ func TestK8sCreate_VersionNotInTheChannelsRefusedBeforeTheQuestion(t *testing.T)
 	f := &raAPI{}
 	r := raRegistry(t, f, raCloud{subnets: raSubnets()}, nil)
 	for _, confirmed := range []bool{false, true} {
-		m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "version": "v1.99.0", "confirmed": confirmed})
+		m, text, isErr := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "version": "v1.99.0", "confirmed": confirmed})
 		if !isErr || m["reason"] != clierrors.CodeNotFound || !strings.Contains(text, "v1.99.0") || !strings.Contains(text, "v1.34.6") {
 			t.Errorf("confirmed=%v: %s", confirmed, text)
 		}
 	}
-	if m, text, _ := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1", "version": "1.34.6"}); m["status"] != "confirmation_required" {
+	if m, text, _ := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA, "version": "1.34.6"}); m["status"] != "confirmation_required" {
 		t.Errorf("a listed version: %s", text)
 	}
 	if n := f.postCount(); n != 0 {

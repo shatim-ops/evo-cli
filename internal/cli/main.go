@@ -489,6 +489,17 @@ func newRootCmd() *cobra.Command {
 			if err := emptyFlagGiven(cmd); err != nil {
 				return err
 			}
+			switch cmd.CommandPath() {
+			case "evo whoami", "evo doctor", "evo login":
+				// whoami and doctor report whatever --project-id is configured;
+				// login refuses --project-id with its own message naming --project.
+			default:
+				if err := checkGlobalProjectID(commandHints(cmd, func(arg string) string {
+					return strings.ReplaceAll(arg, "_", "-")
+				})); err != nil {
+					return err
+				}
+			}
 			mcp := inMCPCommandTree(cmd)
 			bounded := mcp && cmd.Flags().Changed("allow-project")
 			config.SetWarnFunc(func(msg string) {
