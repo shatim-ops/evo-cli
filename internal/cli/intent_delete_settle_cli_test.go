@@ -228,9 +228,8 @@ func TestIntent_CutDiskCreateClosedByDiskDeleteByUUID_CLIAndMCP(t *testing.T) {
 			w, recID, _, _ := setupCutDisk(t)
 			dir := intent.Dir(w.dir)
 
-			// Confirm doctor sees the open receipt before deletion (without list closing it:
-			// omit diskMine from list only if needed — here diskMine IS in list? Wait:
-			// disk_delete runs BEFORE doctor, matching QA scenario 5!).
+			// Run disk delete before doctor to verify deletion settles the open
+			// disk_create receipt directly without requiring doctor first.
 			newProcess()
 			code, out, errOut := runCLI(t, "", "--json", "--yes", "disk", "delete", diskMine)
 			if code != 0 || !strings.Contains(out, `"status": "deleted"`) && !strings.Contains(out, `"status":"deleted"`) {

@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -696,7 +698,7 @@ func TestProvisionAudit_FlipListCLIAndUnnamedMCP(t *testing.T) {
 	})
 }
 
-// End-to-end CLI (RU, EN, --json) and MCP stdio regression test (#2615, QA R2):
+// End-to-end CLI (RU, EN, --json) and MCP stdio regression test:
 //   - deleting a public VM with floating IP using --release-ip=false /
 //     release_ip=false leaves the floating IP in the project and keeps open
 //     interrupted provision (ID-less and with accepted_id) and deploy receipts
@@ -722,28 +724,33 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 	)
 
 	cases := []struct {
-		name           string
-		tool           string
-		withAcceptedID bool
-		publicVM       bool
-		releaseIP      bool
-		surface        surfaceMode
-		wantClosed     bool
+		name               string
+		tool               string
+		withAcceptedID     bool
+		publicVM           bool
+		fipOnlyOnInterface bool
+		releaseIP          bool
+		surface            surfaceMode
+		wantClosed         bool
 	}{
-		{"public provision accepted_id release_ip=false CLI JSON", "provision", true, true, false, surfCLIJSON, false},
-		{"public provision accepted_id release_ip=false CLI RU", "provision", true, true, false, surfCLIRU, false},
-		{"public provision accepted_id release_ip=false CLI EN", "provision", true, true, false, surfCLIEN, false},
-		{"public provision accepted_id release_ip=false MCP stdio", "provision", true, true, false, surfMCP, false},
-		{"public provision ID-less release_ip=false CLI JSON", "provision", false, true, false, surfCLIJSON, false},
-		{"public provision ID-less release_ip=false MCP stdio", "provision", false, true, false, surfMCP, false},
-		{"public deploy release_ip=false CLI JSON", "deploy", true, true, false, surfCLIJSON, false},
-		{"public deploy release_ip=false MCP stdio", "deploy", true, true, false, surfMCP, false},
-		{"private provision release_ip=false CLI JSON", "provision", true, false, false, surfCLIJSON, true},
-		{"private provision release_ip=false MCP stdio", "provision", true, false, false, surfMCP, true},
-		{"public provision release_ip=true CLI JSON", "provision", true, true, true, surfCLIJSON, true},
-		{"public provision release_ip=true MCP stdio", "provision", true, true, true, surfMCP, true},
-		{"public deploy release_ip=true CLI JSON", "deploy", true, true, true, surfCLIJSON, true},
-		{"public deploy release_ip=true MCP stdio", "deploy", true, true, true, surfMCP, true},
+		{"public provision accepted_id release_ip=false CLI JSON", "provision", true, true, false, false, surfCLIJSON, false},
+		{"public provision accepted_id release_ip=false CLI RU", "provision", true, true, false, false, surfCLIRU, false},
+		{"public provision accepted_id release_ip=false CLI EN", "provision", true, true, false, false, surfCLIEN, false},
+		{"public provision accepted_id release_ip=false MCP stdio", "provision", true, true, false, false, surfMCP, false},
+		{"public provision ID-less release_ip=false CLI JSON", "provision", false, true, false, false, surfCLIJSON, false},
+		{"public provision ID-less release_ip=false MCP stdio", "provision", false, true, false, false, surfMCP, false},
+		{"public provision interface-only FIP release_ip=false CLI JSON", "provision", true, true, true, false, surfCLIJSON, false},
+		{"public provision interface-only FIP release_ip=false MCP stdio", "provision", true, true, true, false, surfMCP, false},
+		{"public deploy release_ip=false CLI JSON", "deploy", true, true, false, false, surfCLIJSON, false},
+		{"public deploy release_ip=false MCP stdio", "deploy", true, true, false, false, surfMCP, false},
+		{"public deploy interface-only FIP release_ip=false CLI JSON", "deploy", true, true, true, false, surfCLIJSON, false},
+		{"public deploy interface-only FIP release_ip=false MCP stdio", "deploy", true, true, true, false, surfMCP, false},
+		{"private provision release_ip=false CLI JSON", "provision", true, false, false, false, surfCLIJSON, true},
+		{"private provision release_ip=false MCP stdio", "provision", true, false, false, false, surfMCP, true},
+		{"public provision release_ip=true CLI JSON", "provision", true, true, false, true, surfCLIJSON, true},
+		{"public provision release_ip=true MCP stdio", "provision", true, true, false, true, surfMCP, true},
+		{"public deploy release_ip=true CLI JSON", "deploy", true, true, false, true, surfCLIJSON, true},
+		{"public deploy release_ip=true MCP stdio", "deploy", true, true, false, true, surfMCP, true},
 	}
 
 	for _, tc := range cases {
@@ -782,7 +789,7 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 								"id": parityNIC, "name": "eth0", "type": "regular",
 								"ip_address": "10.0.0.15", "primary": true, "state": "created",
 							}
-							if hasFIP {
+							if hasFIP && !tc.fipOnlyOnInterface {
 								iface["floating_ip"] = map[string]any{
 									"id": fipID, "name": "fip-qa-test-1", "ip_address": pubIP, "state": "in_use",
 								}
@@ -840,7 +847,12 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 							}
 							if alive {
 								row["state"] = "in_use"
-								row["vm"] = map[string]any{"id": vmID, "name": "qa-test"}
+								if tc.fipOnlyOnInterface {
+									row["name"] = "user-custom-fip"
+									row["interface"] = map[string]any{"id": parityNIC, "name": "eth0"}
+								} else {
+									row["vm"] = map[string]any{"id": vmID, "name": "qa-test"}
+								}
 							} else {
 								row["state"] = "available"
 							}
@@ -1030,6 +1042,233 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 			}
 			if hasClosingCreate != tc.wantClosed {
 				t.Errorf("history closing %s->deleted = %t, want %t:\n%s", tc.tool, hasClosingCreate, tc.wantClosed, histOut)
+			}
+		})
+	}
+}
+
+// Corrupted or unreadable intent receipt files in an accessible intents
+// directory must fail closed on both CLI (--yes) and MCP (confirmed=true),
+// sending zero VM create POST requests.
+func TestProvisionRetry_CorruptedOrUnreadableReceiptBlocksCreate_CLIAndMCP(t *testing.T) {
+	for _, mode := range []string{"truncated_json_with_valid", "unreadable_0000"} {
+		for _, surface := range []string{"cli_yes", "mcp_confirmed"} {
+			t.Run(mode+"/"+surface, func(t *testing.T) {
+				if mode == "unreadable_0000" && os.Geteuid() == 0 {
+					t.Skip("chmod 0000 does not block root reads")
+				}
+				w, _ := withJSONWorld(t)
+				prevEngine := toolEngine
+				toolEngine = func(o map[string]any) (*engine.Engine, error) {
+					e, err := prevEngine(o)
+					if err != nil {
+						return nil, err
+					}
+					if jc, ok := e.Cloud.(jsonCloud); ok {
+						e.Cloud = cutProvisionCloud{jsonCloud: jc}
+					}
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prevEngine })
+
+				var mu sync.Mutex
+				createPosts := 0
+				inner := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodPost &&
+						(r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms") {
+						mu.Lock()
+						createPosts++
+						mu.Unlock()
+					}
+					return inner(r)
+				}
+
+				dir := intent.Dir(w.dir)
+				eng, err := toolEngine(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "truncated_json_with_valid" {
+					if _, err := intent.Open(dir, intent.Intent{
+						Tool:           "provision",
+						Name:           "other-vm",
+						ProjectID:      pvProject,
+						Key:            eng.Maker(),
+						KeyFingerprint: intent.KeyFingerprint(eng.Config.KeyID),
+						PID:            999999,
+						StartedAt:      clock.Now().Add(-2 * time.Minute),
+						Sent:           true,
+						Ended:          true,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				badPath := filepath.Join(dir, "0123456789abcdef.json")
+				if mode == "truncated_json_with_valid" {
+					if err := os.WriteFile(badPath, []byte(`{"id":"0123456789abcdef","tool":"provision"`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.WriteFile(badPath, []byte(`{"id":"0123456789abcdef","tool":"provision"}`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(badPath, 0o000); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(badPath, 0o600) })
+				}
+
+				switch surface {
+				case "cli_yes":
+					newProcess()
+					code, out, errOut := runCLI(t, "", "--json", "--yes", "vm", "create", "fresh-vm",
+						"--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip", "--wait=false")
+					if code == 0 {
+						t.Fatalf("expected non-zero exit on corrupted/unreadable receipt, got code=0:\nstdout: %s\nstderr: %s", out, errOut)
+					}
+					if !strings.Contains(out+errOut, "CONFIG_INVALID") {
+						t.Errorf("expected CONFIG_INVALID diagnostic, got:\nstdout: %s\nstderr: %s", out, errOut)
+					}
+				case "mcp_confirmed":
+					newProcess()
+					agent := mcp.New(toolEngine, "fixture")
+					declareStateDir(agent)
+					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+						"name": "provision",
+						"arguments": map[string]any{
+							"name":           "fresh-vm",
+							"no_public_ip":   true,
+							"image_metadata": map[string]any{"public_key": vmCreateOwnerKey},
+							"wait":           false,
+							"confirmed":      true,
+						},
+					})
+					if !reply.isErr || !strings.Contains(reply.text, "CONFIG_INVALID") {
+						t.Fatalf("expected MCP CONFIG_INVALID error, got %+v", reply)
+					}
+				}
+
+				mu.Lock()
+				gotPosts := createPosts
+				mu.Unlock()
+				if gotPosts != 0 {
+					t.Fatalf("expected 0 POST /vms requests on corrupted/unreadable receipt, got %d", gotPosts)
+				}
+			})
+		}
+	}
+}
+
+// Unconfirmed destroy preview with release_ip=false must check ListFloatingIPs
+// before asking for consent (with 0 mutating requests) and display a floating
+// IP bound only via interface.id even when the VM card omits floating_ip.
+func TestDestroyPreview_ReleaseIPFalseShowsFloatingIPFromList_CLIAndMCP(t *testing.T) {
+	const (
+		vmID  = "00000009-1111-4111-8111-000000000049"
+		fipID = "00000020-1111-4111-8111-000000000049"
+		pubIP = "192.0.2.49"
+	)
+
+	for _, surface := range []string{"cli_json", "mcp_stdio"} {
+		t.Run(surface, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				if jc, ok := e.Cloud.(jsonCloud); ok {
+					e.Cloud = cutProvisionCloud{jsonCloud: jc}
+				}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			var mu sync.Mutex
+			mutations := 0
+			inner := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					if r.Method == http.MethodDelete || r.Method == http.MethodPost || r.Method == http.MethodPut {
+						mu.Lock()
+						mutations++
+						mu.Unlock()
+					}
+					p := r.URL.Path
+					switch {
+					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(rec).Encode(map[string]any{
+							"items": []map[string]any{{
+								"id": vmID, "name": "qa-prev", "state": "running",
+								"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+								"flavor":            map[string]any{"id": pvFlavor, "name": "gen-2-4"},
+								"interfaces": []any{map[string]any{
+									"id": parityNIC, "name": "eth0", "type": "regular",
+									"ip_address": "10.0.0.15", "primary": true, "state": "created",
+								}},
+							}},
+						})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(rec).Encode(map[string]any{
+							"items": []map[string]any{{
+								"id": fipID, "name": "custom-prev-fip", "ip_address": pubIP,
+								"state":     "in_use",
+								"interface": map[string]any{"id": parityNIC, "name": "eth0"},
+							}},
+						})
+						return rec.Result(), nil
+					}
+				}
+				return inner(r)
+			}
+
+			var raw string
+			switch surface {
+			case "cli_json":
+				newProcess()
+				code, out, errOut := runCLI(t, "", "--json", "vm", "delete", vmID, "--release-ip=false")
+				if code == 0 {
+					t.Fatalf("expected confirmation_required exit on unconfirmed CLI preview:\nstdout: %s\nstderr: %s", out, errOut)
+				}
+				raw = out
+			case "mcp_stdio":
+				newProcess()
+				agent := mcp.New(toolEngine, "fixture")
+				declareStateDir(agent)
+				reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+					"name": "destroy",
+					"arguments": map[string]any{
+						"vm_id":      vmID,
+						"release_ip": false,
+					},
+				})
+				if !reply.isErr || reply.rpcErr != "" {
+					t.Fatalf("expected MCP confirmation_required preview, got %+v", reply)
+				}
+				raw = reply.text
+			}
+
+			if !strings.Contains(raw, pubIP) || !strings.Contains(raw, fipID) {
+				t.Errorf("preview must show floating IP %s (%s) from ListFloatingIPs:\n%s", pubIP, fipID, raw)
+			}
+			if strings.Contains(raw, "no floating IP of this VM is known") || strings.Contains(raw, "не известен") {
+				t.Errorf("preview must not claim floating IP is unknown:\n%s", raw)
+			}
+			mu.Lock()
+			gotMutations := mutations
+			mu.Unlock()
+			if gotMutations != 0 {
+				t.Fatalf("unconfirmed preview must send 0 mutating requests, got %d", gotMutations)
 			}
 		})
 	}

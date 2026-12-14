@@ -40,7 +40,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/vmstage"
 )
 
-// H1: In ordinary CLI/MCP (without --allow-project), an already_deleted answer
+// In ordinary CLI/MCP (without --allow-project), an already_deleted answer
 // from project B must not close a held destroy receipt belonging to project A.
 func TestHeldDestroy_OtherProjectAlreadyDeletedKeepsOriginReceipt(t *testing.T) {
 	const (
@@ -97,7 +97,7 @@ func TestHeldDestroy_OtherProjectAlreadyDeletedKeepsOriginReceipt(t *testing.T) 
 	}
 }
 
-// H2: A read-only consent preview in MCP (compose changed since consent) echoes
+// A read-only consent preview in MCP (compose changed since consent) echoes
 // the existing VM ID with status=confirmation_required and isErr=true. It must
 // not close an earlier interrupted deploy receipt.
 func TestMCPDeploy_ConsentPreviewKeepsInterruptedDeploy(t *testing.T) {
@@ -157,7 +157,7 @@ func TestMCPDeploy_ConsentPreviewKeepsInterruptedDeploy(t *testing.T) {
 	}
 }
 
-// H3: When destroy deletes a VM whose floating IP ownership cannot be checked
+// When destroy deletes a VM whose floating IP ownership cannot be checked
 // (ListFloatingIPs fails), the FIP is retained with unconfirmed ownership and
 // the open deploy receipt must remain open.
 func TestDestroy_UnconfirmedFIPRetainedKeepsCutDeploy(t *testing.T) {
@@ -193,7 +193,7 @@ func TestDestroy_UnconfirmedFIPRetainedKeepsCutDeploy(t *testing.T) {
 	}
 }
 
-// H4: S3 delete on endpoint beta (or with a different S3 principal, or against
+// S3 delete on endpoint beta (or with a different S3 principal, or against
 // a legacy receipt lacking S3 metadata) must not close an S3 upload or bucket
 // create receipt from endpoint alpha; deleting on the same canonical endpoint
 // and principal closes it.
@@ -327,7 +327,7 @@ func TestS3_EndpointAndPrincipalIsolation(t *testing.T) {
 	}
 }
 
-// H5: Setting a delete marker (204 with X-Amz-Delete-Marker: true) in a
+// Setting a delete marker (204 with X-Amz-Delete-Marker: true) in a
 // versioned S3 bucket must not close the receipt for the retained object version.
 func TestVersionedS3_DeleteMarkerKeepsReceipt(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -405,7 +405,7 @@ func TestVersionedS3_DeleteMarkerKeepsReceipt(t *testing.T) {
 	}
 }
 
-// H6: Past madeMaxAge (2h+), repeating a create checks the original operation
+// Past madeMaxAge (2h+), repeating a create checks the original operation
 // first and sends no second POST while the operation is still running (done=false)
 // or unreadable (asks confirmation_required instead of silently sending).
 func TestMadeReceipt_PastMaxAgeChecksOperationBeforeSecondPOST(t *testing.T) {
@@ -457,7 +457,7 @@ func TestMadeReceipt_PastMaxAgeChecksOperationBeforeSecondPOST(t *testing.T) {
 	}
 }
 
-// M1 (tools level): A legacy nameless deploy receipt without KeyFingerprint or
+// A legacy nameless deploy receipt without KeyFingerprint or
 // ServiceAccountID must not be closed by a different raw key that happens to
 // share the same display mask, even when the journal links the VM ID.
 func TestDeploy_LegacyMaskedKeyNotClosedByDifferentRawKeyWithSameMask(t *testing.T) {
@@ -508,7 +508,7 @@ func TestDeploy_LegacyMaskedKeyNotClosedByDifferentRawKeyWithSameMask(t *testing
 	}
 }
 
-// M2: An intermediate deploying response (next_tool=deploy, phase=compose-up)
+// An intermediate deploying response (next_tool=deploy, phase=compose-up)
 // holds the current call and must not close an earlier cut deploy receipt;
 // the subsequent terminal completion closes both.
 func TestDeploy_IntermediateDeployingKeepsEarlierCutDeploy(t *testing.T) {
@@ -566,7 +566,7 @@ func TestDeploy_IntermediateDeployingKeepsEarlierCutDeploy(t *testing.T) {
 	}
 }
 
-// M3: deploy --image-id sets an input image Target; COMPOSE_FAILED with vm_id
+// deploy --image-id sets an input image Target; COMPOSE_FAILED with vm_id
 // must NOT close an earlier cut deploy --image-id, whereas a terminal success
 // for the same VM closes it (and leaves another VM's deploy open).
 func TestDeploy_WithImageIDRequiresTerminalSuccessAndMatchingVM(t *testing.T) {
@@ -718,7 +718,7 @@ func (c *cliDeployCloud) DeleteVMInProject(_ context.Context, id, _ string) erro
 	return clerrors.New(clerrors.CodeVMNotFound, "not found", "")
 }
 
-// M4: On the ordinary CLI path (deployLive + engineGated), a Ctrl-C during
+// On the ordinary CLI path (deployLive + engineGated), a Ctrl-C during
 // health verification can leave DeployedHash saved while leaving an open deploy
 // receipt. A subsequent plain CLI `evo deploy --yes` returns unchanged before
 // the consent gate and must settle that earlier receipt (and keep another VM's).
@@ -805,7 +805,7 @@ func TestCLI_UnchangedDeploySettlesEarlierCutDeploy(t *testing.T) {
 	}
 }
 
-// M5: Hard-killing (Process.Kill / SIGKILL) a deploy process right after the VM
+// Hard-killing (Process.Kill / SIGKILL) a deploy process right after the VM
 // is accepted and written to state.json must still leave an intent receipt with
 // the VM ID link, so a subsequent confirmed destroy closes that receipt.
 func TestDeploy_SIGKILLAfterStateWriteSettledByDestroy(t *testing.T) {
@@ -917,7 +917,7 @@ func TestDeploy_SIGKILLAfterStateWriteSettledByDestroy(t *testing.T) {
 	}
 }
 
-// M6: backup_restore records the proven project from the backup API; confirmed
+// backup_restore records the proven project from the backup API; confirmed
 // disk_delete closes it in the same project and keeps it open when deleted in
 // another project.
 func TestBackupRestore_ProvenProjectSettledOnlyInSameProject(t *testing.T) {
@@ -1016,7 +1016,7 @@ func TestBackupRestore_ProvenProjectSettledOnlyInSameProject(t *testing.T) {
 	}
 }
 
-// M7: Canonical parent ID must be verified for AcceptedID-based settlement too
+// Canonical parent ID must be verified for AcceptedID-based settlement too
 // (e.g., vpc_route_create/vpc_route_delete and sg_rule_create/sg_rule_delete).
 func TestSettleCreatedByDelete_ParentIDCheckedForAcceptedID(t *testing.T) {
 	const (
@@ -1066,7 +1066,7 @@ func TestSettleCreatedByDelete_ParentIDCheckedForAcceptedID(t *testing.T) {
 	}
 }
 
-// M8: When reading the journal reports Skipped > 0 (corrupted line in the same
+// When reading the journal reports Skipped > 0 (corrupted line in the same
 // project), recordedCreateIDs must refuse to infer a unique VM ID and keep the
 // open receipt intact.
 func TestRecordedCreateIDs_PartialJournalWithSkippedRefusesToSettle(t *testing.T) {
@@ -1123,7 +1123,7 @@ func TestRecordedCreateIDs_PartialJournalWithSkippedRefusesToSettle(t *testing.T
 	}
 }
 
-// M9: Rules-only CLI destroy must not record outcome=deleted for the VM in the
+// Rules-only CLI destroy must not record outcome=deleted for the VM in the
 // journal, so history.Live continues to treat an earlier Unknown line for that
 // VM as live.
 func TestDestroyLive_RulesOnlyDoesNotRecordVMDeletionInJournal(t *testing.T) {
@@ -1197,7 +1197,7 @@ func TestDestroyLive_RulesOnlyDoesNotRecordVMDeletionInJournal(t *testing.T) {
 	}
 }
 
-// M11: Every tool declaring Decl.Created.delete settles its own target on a
+// Every tool declaring Decl.Created.delete settles its own target on a
 // confirmed delete and leaves another target's open create receipt untouched.
 func TestSettleCreatedByDelete_AllDeclaredCreatedDeletePairs(t *testing.T) {
 	const (
@@ -1228,8 +1228,8 @@ func TestSettleCreatedByDelete_AllDeclaredCreatedDeletePairs(t *testing.T) {
 		}
 		tested++
 		t.Run(createTool+"->"+c.delete, func(t *testing.T) {
-			s3Cfg := config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "ak-m11", SecretKey: "sk-m11", Region: "ru-central-1"}
-			cfg := config.Config{ProjectID: proj, KeyID: "k-m11", Secret: "s", S3: s3Cfg}
+			s3Cfg := config.S3Config{Endpoint: "https://s3.cloud.ru", AccessKey: "ak-matrix", SecretKey: "sk-matrix", Region: "ru-central-1"}
+			cfg := config.Config{ProjectID: proj, KeyID: "k-matrix", Secret: "s", S3: s3Cfg}
 			r, root := targetRegistryWith(t, &goneCloud{}, cfg)
 			dir := intent.Dir(root)
 

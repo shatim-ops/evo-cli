@@ -170,6 +170,11 @@ type Intent struct {
 	// one that sent nothing («Риск», conclusion 187, У2-3). A hash, not
 	// the name of the host: the file names nothing of the machine.
 	Machine string `json:"machine,omitempty"`
+	// FloatingIPRetained records that an earlier incomplete VM delete observed a
+	// billed floating IP left in the project (for example with release_ip=false
+	// or a user-owned address). It keeps create receipts open when a later retry
+	// finishes deleting the VM after detachment, without authorizing FIP deletion.
+	FloatingIPRetained bool `json:"floating_ip_retained,omitempty"`
 	// CutSend is when a call that went on with this held operation sent
 	// its write again and was cut before the answer: the operation's
 	// resource may have been changed once more, and the next call asks
@@ -331,6 +336,13 @@ func HoldCut(in Intent, at time.Time) {
 // was cut at at (CutSend).
 func MarkCutSend(in Intent, at time.Time) {
 	in.CutSend = at
+	_ = write(in)
+}
+
+// MarkFloatingIPRetained records on a held delete intent that a retained
+// floating IP was observed before the VM finished disappearing.
+func MarkFloatingIPRetained(in Intent) {
+	in.FloatingIPRetained = true
 	_ = write(in)
 }
 

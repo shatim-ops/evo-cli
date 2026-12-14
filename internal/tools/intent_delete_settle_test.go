@@ -645,7 +645,7 @@ func TestDeploy_LegacyAndFailedSettleSafety(t *testing.T) {
 		name        string
 		recordID    string   // AcceptedID on intent file
 		journalID   string   // single ResourceID in journal only
-		journalIDs  []string // multiple Unknown ResourceIDs in journal order (M10)
+		journalIDs  []string // multiple Unknown ResourceIDs in journal order
 		retryAnswer string
 		retryErr    bool
 		wantClosed  bool

@@ -313,8 +313,20 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 		}
 		return ""
 	}
+	var admit func(string) bool
+	if r.projectBound {
+		admit = r.admitRecordProject
+	}
+	records, readErr := intent.ReadRecords(intent.Dir(root), admit)
+	if readErr != nil {
+		return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not check earlier VM creation receipts; nothing was sent.",
+				"Не удалось проверить предыдущие квитанции создания ВМ; ничего не отправлено."),
+			i18n.T("Check permissions and integrity of the intents directory before retrying.",
+				"Проверьте права доступа и целостность каталога квитанций перед повтором."), readErr))
+	}
 	var candidates []intent.Intent
-	for _, in := range r.pendingIn(ctx, root) {
+	for _, in := range records {
 		if in.Tool != t.Name || in.Name != vmName {
 			continue
 		}

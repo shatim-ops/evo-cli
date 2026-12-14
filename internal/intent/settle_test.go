@@ -226,7 +226,7 @@ func TestSettle_AcceptedIDDistinguishesNamelessCreates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// M1: a legacy nameless record with only a display mask (no fingerprint, no
+	// A legacy nameless record with only a display mask (no fingerprint, no
 	// service account ID) must NOT be closed even when the display mask matches
 	// and AcceptedID matches: two raw keys can share the same display mask.
 	maskedLegacy, err := Open(dir, Intent{Tool: "deploy", ProjectID: "p", Key: &state.Maker{KeyID: "ab…cd"}, PID: gone, StartedAt: t0, Canon: canon, AcceptedID: "vm-1"})

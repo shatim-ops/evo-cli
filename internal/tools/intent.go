@@ -189,6 +189,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			// The call returned, the record stays: a later call of the
 			// same may settle it (intent.Settle).
 			rec.Sent = rec.Sent || callSent(ctx)
+			if answerFloatingIPRetained(answer) {
+				rec.FloatingIPRetained = true
+			}
 			intent.End(rec, out)
 			return
 		}
@@ -214,6 +217,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Name, rec.Target = intentResource(name, next)
 			if _, _, byID := intentTarget(rec); byID && callProject(ctx) == "" && stringArg(next, "project_id") == "" {
 				rec.ProjectID = ""
+			}
+			if answerFloatingIPRetained(answer) {
+				rec.FloatingIPRetained = true
 			}
 			intent.Hold(rec, out)
 			rec.Held = true
@@ -258,6 +264,12 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			return // A failed or refused retry never resolves an earlier unknown send.
 		}
 		settledOut := settledOf(out)
+		if _, isDelete := deleteOf(name); isDelete && answerFloatingIPRetained(answer) && !answerCleanupPending(answer) {
+			// Retaining a floating IP keeps create receipts open, while a
+			// confirmed VM deletion still settles earlier incomplete delete
+			// intents for the same VM.
+			settledOut.CleanupPending = false
+		}
 		if answerRulesOnlyDestroy(answer) && !out.CleanupPending {
 			if vmID := answerDeletedVM(answer); vmID != "" {
 				// Completing a rules-only retry settles an earlier interrupted
@@ -291,8 +303,15 @@ func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Inten
 			(out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created) {
 			return
 		}
+		records, readErr := intent.ReadRecords(dir, sameProject)
+		if readErr != nil {
+			return
+		}
 		var legacy []intent.Intent
-		for _, cand := range intent.PendingFor(dir, sameProject) {
+		for _, cand := range records {
+			if cand.Counts && !cand.Sent && !cand.Ended && !cand.Held && !cand.InFlight() {
+				continue
+			}
 			if cand.ID == done.ID || cand.Tool != done.Tool || cand.AcceptedID != "" {
 				continue
 			}
@@ -390,18 +409,69 @@ func isUnchangedDeploy(answer string) bool {
 }
 
 // hasOpenCreateForDelete reports whether the state directory holds any open
-// create receipt that deleteTool could settle in projectID.
+// create receipt that deleteTool could settle in projectID. Any read error
+// fails closed (true) so retained-resource checks are never skipped.
 func (r *Registry) hasOpenCreateForDelete(deleteTool, projectID string) bool {
 	root, ok := r.stateDir()
 	if !ok {
 		return false
 	}
 	wantProj := projectscope.Canonical(projectID)
-	for _, in := range intent.Records(intent.Dir(root), r.sameRecordProject(projectID)) {
+	records, err := intent.ReadRecords(intent.Dir(root), r.sameRecordProject(projectID))
+	if err != nil {
+		return true
+	}
+	for _, in := range records {
+		if in.Counts && !in.Sent && !in.Ended && !in.Held && !in.InFlight() {
+			continue
+		}
 		if c, isCreate := createdOf(in.Tool); !isCreate || c.delete != deleteTool {
 			continue
 		}
 		if wantProj != "" && in.ProjectID != "" && projectscope.Canonical(in.ProjectID) != wantProj {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// hasRetainedFIPDestroyIntent reports whether an earlier incomplete destroy
+// intent for vmID/vmName already observed a retained floating IP. Any read
+// error fails closed (true) so an open create receipt is not prematurely
+// settled across a multi-step deletion.
+func (r *Registry) hasRetainedFIPDestroyIntent(ctx context.Context, projectID, vmID, vmName string, eng *engine.Engine) bool {
+	root, ok := r.stateDir()
+	if !ok {
+		return false
+	}
+	var admit func(string) bool
+	if r.projectBound {
+		admit = r.admitRecordProject
+	}
+	records, err := intent.ReadRecords(intent.Dir(root), admit)
+	if err != nil {
+		return true
+	}
+	matchCtx := ctx
+	if projectID != "" && callProject(ctx) == "" {
+		matchCtx = withCallProject(ctx, projectID)
+	}
+	wantTarget := ""
+	if vmID != "" {
+		wantTarget = "vm_id=" + vmID
+	}
+	for _, in := range records {
+		if _, isDelete := deleteOf(in.Tool); !isDelete || !in.FloatingIPRetained {
+			continue
+		}
+		if in.Counts && !in.Sent && !in.Ended && !in.Held && !in.InFlight() {
+			continue
+		}
+		if !((wantTarget != "" && in.Target == wantTarget) || (in.Target == "" && vmName != "" && in.Name == vmName)) {
+			continue
+		}
+		if !r.matchesRecord(matchCtx, in, eng) {
 			continue
 		}
 		return true
@@ -438,10 +508,17 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		return
 	}
 	sameProject := r.sameRecordProject(deleteProject)
+	records, readErr := intent.ReadRecords(dir, sameProject)
+	if readErr != nil {
+		return
+	}
 	var eligible []intent.Intent
 	var needJournal []intent.Intent
 	ambiguousName := false
-	for _, in := range intent.PendingFor(dir, sameProject) {
+	for _, in := range records {
+		if in.Counts && !in.Sent && !in.Ended && !in.Held && !in.InFlight() {
+			continue
+		}
 		c, isCreate := createdOf(in.Tool)
 		if !isCreate || c.delete != done.Tool {
 			continue
@@ -1702,7 +1779,11 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		}
 		intent.Close(in, out)
 		if !answerRulesOnlyDestroy(answer) {
-			r.settleCreatedByDelete(ctx, dir, done, args, out, eng)
+			createOut := out
+			if in.FloatingIPRetained && !answerReleasedFloatingIP(answer) {
+				createOut.CleanupPending = true
+			}
+			r.settleCreatedByDelete(ctx, dir, done, args, createOut, eng)
 		}
 		if isNamelessCreateByID(name) {
 			r.settleCall(ctx, dir, done, settledOf(out))
@@ -1738,6 +1819,11 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 // 177, У13). A call that sent nothing — it only read the operation — or
 // that has its outcome leaves the record as it was.
 func cutSendOf(ctx context.Context, held intent.Intent, answer string) {
+	if answerFloatingIPRetained(answer) && !held.FloatingIPRetained {
+		intent.MarkFloatingIPRetained(held)
+		held.FloatingIPRetained = true
+		forgetPending(ctx)
+	}
 	if callerErr(ctx) == nil && !answerOutcomeUnknown(answer) {
 		return
 	}
@@ -1924,6 +2010,40 @@ func answerRulesOnlyDestroy(answer string) bool {
 		RulesOnly bool `json:"_rules_only_destroy"`
 	}
 	return json.Unmarshal([]byte(answer), &result) == nil && result.RulesOnly
+}
+
+func answerFloatingIPRetained(answer string) bool {
+	if !strings.Contains(answer, `"`+floatingIPRetainedField+`"`) {
+		return false
+	}
+	var result struct {
+		Retained bool `json:"_floating_ip_retained"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.Retained
+}
+
+func answerCleanupPending(answer string) bool {
+	if !strings.Contains(answer, `"cleanup_pending"`) {
+		return false
+	}
+	var result struct {
+		Pending bool `json:"cleanup_pending"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.Pending
+}
+
+func answerReleasedFloatingIP(answer string) bool {
+	if !strings.Contains(answer, `"released_floating_ip"`) && !strings.Contains(answer, `"lost_floating_ips_released"`) {
+		return false
+	}
+	var result struct {
+		Released     string   `json:"released_floating_ip"`
+		LostReleased []string `json:"lost_floating_ips_released"`
+	}
+	if json.Unmarshal([]byte(answer), &result) != nil {
+		return false
+	}
+	return result.Released != "" || len(result.LostReleased) > 0
 }
 
 func answerDeletedVM(answer string) string {

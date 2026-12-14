@@ -53,6 +53,9 @@ func (*sgCloud) GetVM(context.Context, string) (*provision.VM, error) {
 func (*sgCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
 	return []*provision.SecurityGroup{{ID: "sg-1", Name: "SSH-access_ru.AZ-1"}}, nil
 }
+func (*sgCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
 func (c *sgCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	return c.rules, nil
 }
