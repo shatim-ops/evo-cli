@@ -950,10 +950,17 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 			if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
 				return lostCreate(ctx, "dns_record_create", z.records, i18n.T("DNS record", "запись DNS"), key, nil, "dns_records zone_id="+zoneID, fmt.Errorf(i18n.T("create record: %w", "создание записи: %w"), noID("operation")))
 			}
-			out := map[string]any{"status": "creating", "operation_id": rawOpID, "note": i18n.T("Async — poll dns_operation(operation_id).", "Асинхронно — опрашивайте evo dns operation <operation_id>.")}
-			nextStep(out, "dns_operation", map[string]any{"operation_id": rawOpID})
+			out := map[string]any{"status": "creating", "operation_id": rawOpID}
 			if strings.TrimSpace(rawResID) != "" {
 				out["record_id"] = rawResID
+			}
+			if opID, ok := validCloudUUID(rawOpID); ok {
+				out["operation_id"] = opID
+				out["note"] = i18n.T("Async — poll dns_operation(operation_id).", "Асинхронно — опрашивайте evo dns operation <operation_id>.")
+				nextStep(out, "dns_operation", map[string]any{"operation_id": opID})
+			} else {
+				out["note"] = i18n.T("Async — check DNS records with dns_records(zone_id).", "Асинхронно — проверяйте записи через evo dns records.")
+				nextStep(out, "dns_records", map[string]any{"zone_id": zoneID})
 			}
 			return toJSON(out), false
 		},

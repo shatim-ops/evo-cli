@@ -1479,3 +1479,61 @@ func TestPgBackupCreateEmptyOpIDWithValidResourceUUID(t *testing.T) {
 		}
 	}
 }
+
+func TestPgBackupCreateHostileOpIDWithoutResourceUUIDKeepsNextArgsAndReceiptClean(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		mode := "unrestricted"
+		if bound {
+			mode = "project_bound"
+		}
+		t.Run(mode, func(t *testing.T) {
+			faultToolsIsolate(t)
+			w := &pgBackupWorld{
+				cluster:   faultPGCluster,
+				operation: hostileName,
+				resource:  hostileName,
+			}
+			r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
+			if bound {
+				r.SetProjectPolicy(projectscope.New([]string{raProject}))
+			}
+			args := map[string]any{"name": "nightly", "cluster_id": w.cluster, "confirmed": true}
+			m, text, failed := callNamed(t, r, "pg_backup_create", args)
+			if failed || w.posts != 1 || w.operationReads != 0 {
+				t.Fatalf("first create: failed=%v posts=%d opReads=%d text=%s", failed, w.posts, w.operationReads, text)
+			}
+			if m["status"] != "backing_up" || m["operation_id"] != hostileName || m["next_tool"] != "pg_backups" {
+				t.Fatalf("unexpected first create response: %s", text)
+			}
+			if untrusted, _ := m["_untrusted"].([]any); !slices.Contains(untrusted, any("operation_id")) {
+				t.Fatalf("operation_id missing from _untrusted: %s", text)
+			}
+			nextArgs, _ := m["next_args"].(map[string]any)
+			if nextArgs["cluster_id"] != faultPGCluster {
+				t.Fatalf("next_args=%v, want cluster_id=%q: %s", nextArgs, faultPGCluster, text)
+			}
+			if nextJSON, err := json.Marshal(nextArgs); err != nil || strings.Contains(string(nextJSON), hostileMarker) || strings.ContainsAny(string(nextJSON), "\n\r") {
+				t.Fatalf("next_args leaked hostile operation id: %s", nextJSON)
+			}
+			tl, ok := r.Lookup("pg_backups")
+			if !ok {
+				t.Fatal("missing pg_backups tool")
+			}
+			if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
+				t.Fatalf("CheckArgs(pg_backups, %v) failed: %v", nextArgs, err)
+			}
+			root, _ := r.stateDir()
+			files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+			if err != nil || len(files) != 1 {
+				t.Fatalf("expected 1 made receipt, got %v (%v)", files, err)
+			}
+			data, err := os.ReadFile(files[0])
+			if err != nil {
+				t.Fatalf("read made receipt: %v", err)
+			}
+			if strings.Contains(string(data), hostileMarker) || strings.Contains(string(data), hostileName) {
+				t.Fatalf("made receipt leaked hostile operation id: %s", data)
+			}
+		})
+	}
+}

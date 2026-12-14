@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -100,6 +102,7 @@ func networkRegistryWithoutDefault(t *testing.T, f *apiFake) *Registry {
 }
 
 func TestRouteOwnsItsNextHopAndWriteProject(t *testing.T) {
+	const routeOpUUID = "00000000-0000-4000-8000-0000000000b2"
 	for _, hop := range []string{resOther, resMine, resForeign} {
 		t.Run(hop, func(t *testing.T) {
 			faultToolsIsolate(t)
@@ -126,7 +129,7 @@ func TestRouteOwnsItsNextHopAndWriteProject(t *testing.T) {
 						if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ProjectID != ownOther || body.VpcID != resOther || body.Subnet != "10.20.30.0/24" || body.NextHop.VirtualMachine.VirtualMachine.ID != resOther || body.NextHop.VirtualMachine.Interface.ID != resMine {
 							t.Errorf("route body=%+v err=%v", body, err)
 						}
-						fmt.Fprint(w, `{"id":"accepted"}`)
+						fmt.Fprintf(w, `{"id":%q}`, routeOpUUID)
 					} else {
 						fmt.Fprint(w, `{"routes":[]}`)
 					}
@@ -141,7 +144,8 @@ func TestRouteOwnsItsNextHopAndWriteProject(t *testing.T) {
 				t.Errorf("next-hop ownership lookups=%d", lists)
 			}
 			if hop == resOther {
-				if failed || posts != 1 || out["operation_id"] != "accepted" || out["next_tool"] != "vpc_operation" {
+				nextArgs, _ := out["next_args"].(map[string]any)
+				if failed || posts != 1 || out["operation_id"] != routeOpUUID || out["next_tool"] != "vpc_operation" || nextArgs["operation_id"] != routeOpUUID {
 					t.Fatalf("posts=%d: %s", posts, text)
 				}
 			} else if !failed || posts != 0 || out["reason"] != "NOT_FOUND" {
@@ -149,6 +153,47 @@ func TestRouteOwnsItsNextHopAndWriteProject(t *testing.T) {
 			}
 		})
 	}
+	t.Run("non_uuid_operation_falls_back_to_vpc_routes", func(t *testing.T) {
+		faultToolsIsolate(t)
+		posts := 0
+		f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/v1/vpcs/" + resOther:
+				fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, resOther, ownOther)
+			case "/api/v1/vms":
+				fmt.Fprintf(w, `{"items":[{"id":%q,"name":"hop"}],"total":1}`, resOther)
+			case "/v1/vpcs/" + resOther + "/routes/static":
+				if r.Method == http.MethodPost {
+					posts++
+					fmt.Fprint(w, `{"id":"accepted"}`)
+				} else {
+					fmt.Fprint(w, `{"routes":[]}`)
+				}
+			default:
+				t.Fatalf("unexpected %s", r.URL)
+			}
+			return true
+		}}
+		r := networkRegistryWithoutDefault(t, f)
+		out, text, failed := callNamed(t, r, "vpc_route_create", map[string]any{"vpc_id": resOther, "subnet": "10.20.30.5/24", "next_hop_vm_id": resOther, "next_hop_interface_id": resMine, "confirmed": true})
+		nextArgs, _ := out["next_args"].(map[string]any)
+		if failed || posts != 1 || out["operation_id"] != "accepted" || out["next_tool"] != "vpc_routes" || nextArgs["vpc_id"] != resOther {
+			t.Fatalf("posts=%d: %s", posts, text)
+		}
+		if untrusted, _ := out["_untrusted"].([]any); !slices.Contains(untrusted, any("operation_id")) {
+			t.Fatalf("operation_id missing from _untrusted: %s", text)
+		}
+		tl, ok := r.Lookup("vpc_routes")
+		if !ok {
+			t.Fatal("missing vpc_routes tool")
+		}
+		if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
+			t.Fatalf("CheckArgs(vpc_routes, %v) failed: %v", nextArgs, err)
+		}
+		if readText, readErr := tl.Handler(withCallProject(context.Background(), ownOther), maps.Clone(nextArgs)); readErr {
+			t.Fatalf("vpc_routes(%v) failed: %s", nextArgs, readText)
+		}
+	})
 }
 
 func TestLostGatewayNeedsUniqueLiveNameTypeAndZone(t *testing.T) {

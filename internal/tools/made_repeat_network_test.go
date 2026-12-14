@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -145,123 +146,145 @@ func TestNetworkCreateOperationReceiptSurvivesRestart(t *testing.T) {
 	const nonUUIDOp = "op-123"
 	const sampleResourceID = "00000000-0000-4000-8000-0000000000b1"
 	for _, tc := range []struct {
-		tool, opTool, fallbackTool, fallbackKey, fallbackVal, idField, change string
-		value                                                                 any
-		args                                                                  map[string]any
+		tool, fallbackTool, fallbackKey, fallbackVal, idField, change string
+		value                                                         any
+		args                                                          map[string]any
 	}{
-		{"dns_record_create", "dns_operation", "dns_records", "zone_id", receiptZone, "record_id", "ttl", 600,
+		{"dns_record_create", "dns_records", "zone_id", receiptZone, "record_id", "ttl", 600,
 			map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1"}},
-		{"vpc_route_create", "vpc_operation", "vpc_routes", "vpc_id", faultVPC, "route_id", "next_hop_vip_id", "00000000-0000-4000-8000-000000000002",
+		{"vpc_route_create", "vpc_routes", "vpc_id", faultVPC, "route_id", "next_hop_vip_id", "00000000-0000-4000-8000-000000000002",
 			map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": "00000000-0000-4000-8000-000000000001"}},
 	} {
-		for _, bound := range []bool{false, true} {
-			for _, resID := range []string{"", sampleResourceID} {
-				mode := "unrestricted"
-				if bound {
-					mode = "project_bound"
-				}
-				idCase := "without_resource_id"
-				if resID != "" {
-					idCase = "with_resource_id"
-				}
-				t.Run(tc.tool+"_non_uuid_op_"+mode+"_"+idCase, func(t *testing.T) {
-					api := &networkOperationAPI{postOpID: nonUUIDOp, postResourceID: resID}
-					reg := waitingRegistry(t, api)
-					policy := projectscope.New([]string{raProject})
+		for _, opCase := range []struct {
+			name, opID, forbidden string
+		}{
+			{"non_uuid_op", nonUUIDOp, nonUUIDOp},
+			{"hostile_op", hostileName, hostileMarker},
+		} {
+			for _, bound := range []bool{false, true} {
+				for _, resID := range []string{"", sampleResourceID} {
+					mode := "unrestricted"
 					if bound {
-						reg.SetProjectPolicy(policy)
+						mode = "project_bound"
 					}
-					first := maps.Clone(tc.args)
-					first["confirmed"] = true
-					m, answer, failed := callNamed(t, reg, tc.tool, first)
-					if failed || api.posts != 1 || api.polls != 0 {
-						t.Fatalf("first create: failed=%v posts=%d polls=%d answer=%s", failed, api.posts, api.polls, answer)
+					idCase := "without_resource_id"
+					if resID != "" {
+						idCase = "with_resource_id"
 					}
-					if m["operation_id"] != nonUUIDOp || m["next_tool"] != tc.opTool {
-						t.Fatalf("first create operation_id=%v next_tool=%v, want %q/%q: %s", m["operation_id"], m["next_tool"], nonUUIDOp, tc.opTool, answer)
-					}
-					if firstNext, _ := m["next_args"].(map[string]any); firstNext["operation_id"] != nonUUIDOp {
-						t.Fatalf("first create next_args=%v, want operation_id=%q: %s", firstNext, nonUUIDOp, answer)
-					}
-					if resID == "" {
-						if m[tc.idField] != nil {
-							t.Fatalf("first create unexpected %s=%v: %s", tc.idField, m[tc.idField], answer)
+					t.Run(tc.tool+"_"+opCase.name+"_"+mode+"_"+idCase, func(t *testing.T) {
+						api := &networkOperationAPI{postOpID: opCase.opID, postResourceID: resID}
+						reg := waitingRegistry(t, api)
+						policy := projectscope.New([]string{raProject})
+						if bound {
+							reg.SetProjectPolicy(policy)
 						}
-					} else if m[tc.idField] != resID {
-						t.Fatalf("first create %s=%v, want %q: %s", tc.idField, m[tc.idField], resID, answer)
-					}
-					verifyFallback := func(stepReg *Registry, stepMap map[string]any, stepAnswer string) {
-						t.Helper()
-						if stepMap["next_tool"] != tc.fallbackTool {
-							t.Fatalf("next_tool=%v, want %q: %s", stepMap["next_tool"], tc.fallbackTool, stepAnswer)
+						first := maps.Clone(tc.args)
+						first["confirmed"] = true
+						m, answer, failed := callNamed(t, reg, tc.tool, first)
+						if failed || api.posts != 1 || api.polls != 0 {
+							t.Fatalf("first create: failed=%v posts=%d polls=%d answer=%s", failed, api.posts, api.polls, answer)
 						}
-						nextArgs, _ := stepMap["next_args"].(map[string]any)
-						if nextArgs[tc.fallbackKey] != tc.fallbackVal {
-							t.Fatalf("next_args=%v, want %s=%q: %s", nextArgs, tc.fallbackKey, tc.fallbackVal, stepAnswer)
+						if m["operation_id"] != opCase.opID {
+							t.Fatalf("first create operation_id=%v, want %q: %s", m["operation_id"], opCase.opID, answer)
 						}
-						if _, hasConfirmed := nextArgs["confirmed"]; hasConfirmed {
-							t.Fatalf("next_args contains confirmed: %s", stepAnswer)
-						}
-						tl, ok := stepReg.Lookup(tc.fallbackTool)
-						if !ok {
-							t.Fatalf("missing fallback tool %q", tc.fallbackTool)
-						}
-						if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
-							t.Fatalf("CheckArgs(%s, %v) failed: %v", tc.fallbackTool, nextArgs, err)
-						}
-						if _, readText, readErr := callNamed(t, stepReg, tc.fallbackTool, maps.Clone(nextArgs)); readErr {
-							t.Fatalf("fallback read %s(%v) failed: %s", tc.fallbackTool, nextArgs, readText)
-						}
-					}
-					if madeFiles(t, reg) != 1 {
-						t.Fatalf("expected 1 made receipt, got %d", madeFiles(t, reg))
-					}
-
-					root, _ := reg.stateDir()
-					fresh := waitingRegistry(t, api)
-					fresh.SetStateDir(root)
-					if bound {
-						fresh.SetProjectPolicy(policy)
-					}
-					later := clock.Now().Add(madeListGrace / 2)
-					originalNow := clock.Now
-					clock.Now = func() time.Time { return later }
-					t.Cleanup(func() { clock.Now = originalNow })
-					again := maps.Clone(first)
-					again[tc.change] = tc.value
-					for _, confirmed := range []bool{false, true} {
-						again["confirmed"] = confirmed
-						m, answer, failed = callNamed(t, fresh, tc.tool, again)
-						if failed || api.posts != 1 || api.polls != 0 || madeFiles(t, fresh) != 1 {
-							t.Fatalf("repeat confirmed=%v: failed=%v posts=%d polls=%d made=%d answer=%s",
-								confirmed, failed, api.posts, api.polls, madeFiles(t, fresh), answer)
-						}
-						if m["status"] != "waiting" || strings.Contains(answer, nonUUIDOp) {
-							t.Fatalf("repeat confirmed=%v unexpected answer: %s", confirmed, answer)
-						}
-						ref, _ := m["repeat_of"].(map[string]any)
-						if ref["operation_id"] != nil {
-							t.Fatalf("repeat confirmed=%v leaked operation_id in repeat_of: %s", confirmed, answer)
+						if untrusted, _ := m["_untrusted"].([]any); !slices.Contains(untrusted, any("operation_id")) {
+							t.Fatalf("first create missing operation_id in _untrusted: %s", answer)
 						}
 						if resID == "" {
-							if ref["id"] != nil {
-								t.Fatalf("repeat confirmed=%v unexpected repeat_of.id=%v: %s", confirmed, ref["id"], answer)
+							if m[tc.idField] != nil {
+								t.Fatalf("first create unexpected %s=%v: %s", tc.idField, m[tc.idField], answer)
 							}
-						} else if ref["id"] != resID {
-							t.Fatalf("repeat confirmed=%v repeat_of.id=%v, want %q: %s", confirmed, ref["id"], resID, answer)
+						} else if m[tc.idField] != resID {
+							t.Fatalf("first create %s=%v, want %q: %s", tc.idField, m[tc.idField], resID, answer)
 						}
-						verifyFallback(fresh, m, answer)
-					}
+						verifyFallback := func(stepReg *Registry, stepMap map[string]any, stepAnswer string) {
+							t.Helper()
+							if stepMap["next_tool"] != tc.fallbackTool {
+								t.Fatalf("next_tool=%v, want %q: %s", stepMap["next_tool"], tc.fallbackTool, stepAnswer)
+							}
+							nextArgs, _ := stepMap["next_args"].(map[string]any)
+							if nextArgs[tc.fallbackKey] != tc.fallbackVal {
+								t.Fatalf("next_args=%v, want %s=%q: %s", nextArgs, tc.fallbackKey, tc.fallbackVal, stepAnswer)
+							}
+							if nextJSON, err := json.Marshal(nextArgs); err != nil || strings.Contains(string(nextJSON), opCase.forbidden) || strings.ContainsAny(string(nextJSON), "\n\r") {
+								t.Fatalf("next_args leaked operation id: %s", nextJSON)
+							}
+							if _, hasConfirmed := nextArgs["confirmed"]; hasConfirmed {
+								t.Fatalf("next_args contains confirmed: %s", stepAnswer)
+							}
+							tl, ok := stepReg.Lookup(tc.fallbackTool)
+							if !ok {
+								t.Fatalf("missing fallback tool %q", tc.fallbackTool)
+							}
+							if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
+								t.Fatalf("CheckArgs(%s, %v) failed: %v", tc.fallbackTool, nextArgs, err)
+							}
+							if _, readText, readErr := callNamed(t, stepReg, tc.fallbackTool, maps.Clone(nextArgs)); readErr {
+								t.Fatalf("fallback read %s(%v) failed: %s", tc.fallbackTool, nextArgs, readText)
+							}
+						}
+						verifyFallback(reg, m, answer)
+						if madeFiles(t, reg) != 1 {
+							t.Fatalf("expected 1 made receipt, got %d", madeFiles(t, reg))
+						}
+						root, _ := reg.stateDir()
+						receipts, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+						if err != nil || len(receipts) != 1 {
+							t.Fatalf("glob made receipts: %v (%v)", receipts, err)
+						}
+						receiptBytes, err := os.ReadFile(receipts[0])
+						if err != nil {
+							t.Fatalf("read made receipt: %v", err)
+						}
+						if strings.Contains(string(receiptBytes), opCase.forbidden) || strings.Contains(string(receiptBytes), opCase.opID) {
+							t.Fatalf("made receipt leaked non-UUID operation id: %s", receiptBytes)
+						}
 
-					later = later.Add(madeMaxAge + time.Hour)
-					for _, confirmed := range []bool{false, true} {
-						again["confirmed"] = confirmed
-						m, answer, _ = callNamed(t, fresh, tc.tool, again)
-						if m["status"] != "confirmation_required" || retryTokenOf(m) == "" || api.posts != 1 || api.polls != 0 || madeFiles(t, fresh) != 1 {
-							t.Fatalf("expired receipt confirmed=%v: posts=%d polls=%d answer=%s", confirmed, api.posts, api.polls, answer)
+						fresh := waitingRegistry(t, api)
+						fresh.SetStateDir(root)
+						if bound {
+							fresh.SetProjectPolicy(policy)
 						}
-					}
-				})
+						later := clock.Now().Add(madeListGrace / 2)
+						originalNow := clock.Now
+						clock.Now = func() time.Time { return later }
+						t.Cleanup(func() { clock.Now = originalNow })
+						again := maps.Clone(first)
+						again[tc.change] = tc.value
+						for _, confirmed := range []bool{false, true} {
+							again["confirmed"] = confirmed
+							m, answer, failed = callNamed(t, fresh, tc.tool, again)
+							if failed || api.posts != 1 || api.polls != 0 || madeFiles(t, fresh) != 1 {
+								t.Fatalf("repeat confirmed=%v: failed=%v posts=%d polls=%d made=%d answer=%s",
+									confirmed, failed, api.posts, api.polls, madeFiles(t, fresh), answer)
+							}
+							if m["status"] != "waiting" || strings.Contains(answer, opCase.forbidden) || strings.Contains(answer, opCase.opID) {
+								t.Fatalf("repeat confirmed=%v unexpected answer: %s", confirmed, answer)
+							}
+							ref, _ := m["repeat_of"].(map[string]any)
+							if ref["operation_id"] != nil {
+								t.Fatalf("repeat confirmed=%v leaked operation_id in repeat_of: %s", confirmed, answer)
+							}
+							if resID == "" {
+								if ref["id"] != nil {
+									t.Fatalf("repeat confirmed=%v unexpected repeat_of.id=%v: %s", confirmed, ref["id"], answer)
+								}
+							} else if ref["id"] != resID {
+								t.Fatalf("repeat confirmed=%v repeat_of.id=%v, want %q: %s", confirmed, ref["id"], resID, answer)
+							}
+							verifyFallback(fresh, m, answer)
+						}
+
+						later = later.Add(madeMaxAge + time.Hour)
+						for _, confirmed := range []bool{false, true} {
+							again["confirmed"] = confirmed
+							m, answer, _ = callNamed(t, fresh, tc.tool, again)
+							if m["status"] != "confirmation_required" || retryTokenOf(m) == "" || api.posts != 1 || api.polls != 0 || madeFiles(t, fresh) != 1 {
+								t.Fatalf("expired receipt confirmed=%v: posts=%d polls=%d answer=%s", confirmed, api.posts, api.polls, answer)
+							}
+						}
+					})
+				}
 			}
 		}
 	}

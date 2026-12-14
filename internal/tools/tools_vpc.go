@@ -283,11 +283,18 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 		if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
 			return lostCreate(ctx, "vpc_route_create", list, i18n.T("static route", "статический маршрут"), subnet, nil, "vpc_routes vpc_id="+vpcID, fmt.Errorf(i18n.T("create route: %w", "создание маршрута: %w"), noID("operation")))
 		}
-		out := map[string]any{"status": "creating", "operation_id": rawOpID, "note": i18n.T("Async — poll vpc_operation(operation_id).", "Асинхронно — опрашивайте evo vpc operation <operation_id>.")}
+		out := map[string]any{"status": "creating", "operation_id": rawOpID}
 		if strings.TrimSpace(rawResID) != "" {
 			out["route_id"] = rawResID
 		}
-		nextStep(out, "vpc_operation", map[string]any{"operation_id": rawOpID, "wait_seconds": opWaitMaxSeconds})
+		if opID, ok := validCloudUUID(rawOpID); ok {
+			out["operation_id"] = opID
+			out["note"] = i18n.T("Async — poll vpc_operation(operation_id).", "Асинхронно — опрашивайте evo vpc operation <operation_id>.")
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		} else {
+			out["note"] = i18n.T("Async — check static routes with vpc_routes(vpc_id).", "Асинхронно — проверяйте маршруты через evo vpc routes.")
+			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+		}
 		return toJSON(out), false
 	}}, nil
 }
