@@ -844,9 +844,15 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 // Close removes the intent in: what the call did is now known, and out
 // says it — the line of the journal is written first.
 func Close(in Intent, out history.Outcome) {
+	_ = CloseErr(in, out)
+}
+
+// CloseErr removes the intent in like Close and returns any error deleting its
+// local intent files so callers can log or retry cleanup.
+func CloseErr(in Intent, out history.Outcome) error {
 	defer releaseOwner(in)
 	journal(in, out)
-	in.removeFiles()
+	return in.removeFilesErr()
 }
 
 // journal writes the line of what is known now of the record in, before
@@ -867,7 +873,8 @@ func journal(in Intent, out history.Outcome) {
 		ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target,
 		CreateReceipt: out.CreateReceipt, Kind: out.Kind, Parent: out.Parent, ResourceID: out.ResourceID, Outcome: out.Result, Reason: out.Reason, OperationID: out.OperationID,
 		IntentID: in.ID, JobID: out.JobID, StateDir: stateDirOf(in.Dir), Key: in.Key}
-	if out.Kind == "disk" || in.Tool == "snat_create" || in.Tool == "dns_record_create" || in.Tool == "vpc_route_create" {
+	if out.Kind == "disk" || in.Tool == "snat_create" || in.Tool == "dns_record_create" || in.Tool == "vpc_route_create" ||
+		in.Tool == "snat_delete" || in.Tool == "dns_record_delete" || in.Tool == "vpc_route_delete" {
 		l.KeyFingerprint = in.KeyFingerprint
 	}
 	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
@@ -891,17 +898,39 @@ func stateDirOf(dir string) string {
 }
 
 func (in Intent) removeFiles() {
-	remove(in.Dir, in.ID, ".json")
-	remove(in.Dir, in.ID, ".lock")
+	_ = in.removeFilesErr()
 }
+
+func (in Intent) removeFilesErr() error {
+	errJSON := remove(in.Dir, in.ID, ".json")
+	errLock := remove(in.Dir, in.ID, ".lock")
+	if errJSON != nil {
+		return errJSON
+	}
+	return errLock
+}
+
+// removeHook, when non-nil in tests, intercepts file removal to inject
+// cross-platform filesystem errors without OS skips.
+var removeHook func(string) error
 
 // remove accepts only an ID of evo's form. The suffix is supplied by the
 // caller, never read from a receipt.
-func remove(dir, id, suffix string) {
-	if validID(id) {
-		path := filepath.Join(dir, id+suffix)
-		// A concurrent read of the record by another call blocks the
-		// removal on Windows: it is retried (config.YieldingToReaders).
-		_ = config.YieldingToReaders(func() error { return os.Remove(path) })
+func remove(dir, id, suffix string) error {
+	if !validID(id) {
+		return nil
 	}
+	path := filepath.Join(dir, id+suffix)
+	// A concurrent read of the record by another call blocks the
+	// removal on Windows: it is retried (config.YieldingToReaders).
+	err := config.YieldingToReaders(func() error {
+		if removeHook != nil {
+			return removeHook(path)
+		}
+		return os.Remove(path)
+	})
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }

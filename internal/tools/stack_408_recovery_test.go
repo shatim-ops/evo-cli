@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -1511,7 +1513,7 @@ func TestR2_SNAT408_FullLifecycleToDestroyed(t *testing.T) {
 		assertCleanReplan(t, reg(), "net-direct-del")
 	})
 
-	t.Run("doctorRecords then stack_destroy directly deletes own gateway and finishes destroyed", func(t *testing.T) {
+	t.Run("doctorRecords alone never auto-deletes SNAT without confirmed snat_delete", func(t *testing.T) {
 		stackHome(t)
 		stateDir := t.TempDir()
 		var posts, deletes atomic.Int32
@@ -1533,13 +1535,28 @@ func TestR2_SNAT408_FullLifecycleToDestroyed(t *testing.T) {
 			t.Fatalf("expected 0 pending after doctorRecords, got %d", len(pending))
 		}
 
+		// Heuristic Found from doctorRecords does NOT prove ownership: stack_destroy
+		// must stay destroy_failed with unresolved=[snat] and 0 DELETEs.
 		d2, d2Err := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
-		if d2Err || d2["status"] != "destroyed" || deletes.Load() != 1 || posts.Load() != 1 {
-			t.Fatalf("stack_destroy after doctorRecords failed: err=%v posts=%d deletes=%d res=%v", d2Err, posts.Load(), deletes.Load(), d2)
+		if !d2Err || d2["status"] != "destroy_failed" || deletes.Load() != 0 || posts.Load() != 1 {
+			t.Fatalf("stack_destroy after doctorRecords without snat_delete must stay unresolved: err=%v posts=%d deletes=%d res=%v", d2Err, posts.Load(), deletes.Load(), d2)
+		}
+		if unresolved, _ := d2["unresolved"].([]any); len(unresolved) != 1 || unresolved[0] != "snat" {
+			t.Fatalf("expected unresolved=[snat], got %v", d2["unresolved"])
+		}
+
+		// Once operator explicitly confirms deletion by ID, stack_destroy completes destroyed.
+		delRes, delErr := stackCall(t, reg(), "snat_delete", map[string]any{"id": ownSNATID, "confirmed": true})
+		if delErr || delRes["status"] != "deleted" || deletes.Load() != 1 {
+			t.Fatalf("explicit snat_delete failed: err=%v deletes=%d res=%v", delErr, deletes.Load(), delRes)
 		}
 		d3, d3Err := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
-		if d3Err || d3["status"] != "already_destroyed" {
-			t.Fatalf("expected already_destroyed: err=%v res=%v", d3Err, d3)
+		if d3Err || d3["status"] != "destroyed" || deletes.Load() != 1 {
+			t.Fatalf("stack_destroy after confirmed snat_delete failed: err=%v deletes=%d res=%v", d3Err, deletes.Load(), d3)
+		}
+		d4, d4Err := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+		if d4Err || d4["status"] != "already_destroyed" {
+			t.Fatalf("expected already_destroyed: err=%v res=%v", d4Err, d4)
 		}
 		assertCleanReplan(t, reg(), "net-doctor-destroy")
 	})
@@ -1899,6 +1916,546 @@ func TestR2_DNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 			if rpErr || replan["warning"] != nil || replan["existing_jobs"] != nil {
 				t.Fatalf("replan after destroyed DNS stack should have no duplicate warning: err=%v res=%v", rpErr, replan)
 			}
+		})
+	}
+}
+
+// R4-F1: A same-named foreign SNAT gateway in the SAME zone appearing after
+// HTTP 408 and observed by doctorRecords (history.Found) MUST remain untouched
+// (0 DELETEs, destroy_failed, unresolved=[snat], warning preserved in stack_plan)
+// both in-process and after restarting state from disk, including for legacy
+// jobs without UnknownOutcome/IntentID. Meanwhile, a gateway with a known own
+// ResourceID from POST still honors D26 (already_deleted -> destroyed).
+func TestR4_F1_SNAT408_SameZoneForeignGatewayUntouchedAfterDoctor(t *testing.T) {
+	const azID = "11111111-1111-4111-8111-111111111111"
+	const foreignSameZoneID = "22222222-2222-4222-8222-2222222222f1"
+	const ownKnownID = "22222222-2222-4222-8222-2222222222d6"
+
+	runDoctor := func(t *testing.T, r *Registry, stateDir string) {
+		t.Helper()
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatalf("newEngine: %v", err)
+		}
+		_ = r.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+	}
+
+	for _, legacy := range []bool{false, true} {
+		name := "bound_intent"
+		if legacy {
+			name = "legacy_without_unknown_or_intent_id"
+		}
+		t.Run(name, func(t *testing.T) {
+			stackHome(t)
+			stateDir := t.TempDir()
+			var posts, deletes atomic.Int32
+			var foreignVisible atomic.Bool
+
+			f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+					_, _ = w.Write([]byte(`{"items":[{"id":"` + azID + `","name":"ru.AZ-1","enabled":true}],"total":1}`))
+					return true
+				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
+					if foreignVisible.Load() {
+						_, _ = w.Write([]byte(`{"items":[{"id":"` + foreignSameZoneID + `","name":"gw","nat_type":"` + provision.NATTypePublicSNAT + `","state":"created","availability_zone_id":"` + azID + `"}],"total":1}`))
+					} else {
+						_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+					}
+					return true
+				case req.Method == http.MethodPost && req.URL.Path == "/api/v1/nat-gateways":
+					posts.Add(1)
+					http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+					return true
+				case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/api/v1/nat-gateways/"):
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+					return true
+				}
+				return false
+			}}
+
+			reg := func() *Registry {
+				r := apiFakeRegistry(t, f)
+				r.SetStateDir(stateDir)
+				return r
+			}
+
+			planned, planErr := stackCall(t, reg(), "stack_plan", map[string]any{
+				"manifest": map[string]any{
+					"name": "net-r4f1",
+					"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
+				},
+			})
+			if planErr {
+				t.Fatalf("stack_plan failed: %v", planned)
+			}
+			jobID := stringArg(planned, "job_id")
+			_, _ = stackCall(t, reg(), "stack_apply", map[string]any{"job_id": jobID, "confirmed": true})
+			if posts.Load() != 1 {
+				t.Fatalf("POST count = %d, want 1", posts.Load())
+			}
+
+			if legacy {
+				j, err := stack.LoadJob(jobID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.Steps[0].UnknownOutcome = false
+				j.Steps[0].IntentID = ""
+				if err := j.Save(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Foreign same-named gateway in the SAME zone appears; doctorRecords closes
+			// the open intent with history.Found (pending=0).
+			foreignVisible.Store(true)
+			runDoctor(t, reg(), stateDir)
+			if pending := intent.Pending(intent.Dir(stateDir)); len(pending) != 0 {
+				t.Fatalf("expected pending=0 after doctorRecords, got %d", len(pending))
+			}
+
+			// In-process AND after restarting from disk: stack_destroy MUST NOT delete
+			// the foreign gateway and MUST stay destroy_failed with unresolved=[snat].
+			for _, stage := range []string{"after_doctor", "after_disk_restart"} {
+				d, dErr := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+				if !dErr || d["status"] != "destroy_failed" {
+					t.Fatalf("%s: expected destroy_failed, got err=%v res=%v", stage, dErr, d)
+				}
+				if unresolved, _ := d["unresolved"].([]any); len(unresolved) != 1 || unresolved[0] != "snat" {
+					t.Fatalf("%s: expected unresolved=[snat], got %v", stage, d["unresolved"])
+				}
+				if deletes.Load() != 0 {
+					t.Fatalf("%s: foreign same-zone SNAT received %d DELETEs, want 0", stage, deletes.Load())
+				}
+				saved, err := stack.LoadJob(jobID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if saved.Destroyed() || !saved.Steps[0].UnknownOutcome || saved.Steps[0].ResourceID != "" || saved.Outputs["snat"] != "" {
+					t.Fatalf("%s: job must remain unresolved with empty ResourceID, got status=%q outputs=%v step=%+v", stage, saved.Status, saved.Outputs, saved.Steps[0])
+				}
+			}
+
+			// New stack_plan must still warn of the unresolved job.
+			replan, rpErr := stackCall(t, reg(), "stack_plan", map[string]any{
+				"manifest": map[string]any{
+					"name": "net-r4f1",
+					"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
+				},
+			})
+			if rpErr || replan["existing_jobs"] == nil {
+				t.Fatalf("expected duplicate warning while unresolved, got err=%v res=%v", rpErr, replan)
+			}
+		})
+	}
+
+	// Preserve D26 for a gateway whose own ResourceID was authoritatively returned by POST.
+	t.Run("known own ResourceID from POST preserves D26 when already gone", func(t *testing.T) {
+		stackHome(t)
+		stateDir := t.TempDir()
+		var posts, deletes atomic.Int32
+		var exists atomic.Bool
+
+		f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+				_, _ = w.Write([]byte(`{"items":[{"id":"` + azID + `","name":"ru.AZ-1","enabled":true}],"total":1}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
+				if exists.Load() {
+					_, _ = w.Write([]byte(`{"items":[{"id":"` + ownKnownID + `","name":"gw-d26","nat_type":"` + provision.NATTypePublicSNAT + `","state":"created","availability_zone_id":"` + azID + `"}],"total":1}`))
+				} else {
+					_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+				}
+				return true
+			case req.Method == http.MethodPost && req.URL.Path == "/api/v1/nat-gateways":
+				posts.Add(1)
+				exists.Store(true)
+				_, _ = w.Write([]byte(`{"id":"` + ownKnownID + `","name":"gw-d26","nat_type":"` + provision.NATTypePublicSNAT + `","state":"created","availability_zone_id":"` + azID + `"}`))
+				return true
+			case req.Method == http.MethodDelete && req.URL.Path == "/api/v1/nat-gateways/"+ownKnownID:
+				deletes.Add(1)
+				exists.Store(false)
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+			return false
+		}}
+		r := apiFakeRegistry(t, f)
+		r.SetStateDir(stateDir)
+
+		planned, _ := stackCall(t, r, "stack_plan", map[string]any{
+			"manifest": map[string]any{
+				"name": "net-d26",
+				"snat": map[string]any{"name": "gw-d26", "zone": "ru.AZ-1"},
+			},
+		})
+		jobID := stringArg(planned, "job_id")
+		applied, aErr := stackCall(t, r, "stack_apply", map[string]any{"job_id": jobID, "confirmed": true})
+		if aErr || applied["status"] != "done" || posts.Load() != 1 {
+			t.Fatalf("apply failed: err=%v posts=%d res=%v", aErr, posts.Load(), applied)
+		}
+
+		// Simulate gateway already removed externally before stack_destroy (D26).
+		exists.Store(false)
+		d1, d1Err := stackCall(t, r, "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+		if d1Err || d1["status"] != "destroyed" || deletes.Load() != 0 {
+			t.Fatalf("D26 already-gone destroy failed: err=%v deletes=%d res=%v", d1Err, deletes.Load(), d1)
+		}
+		d2, d2Err := stackCall(t, r, "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+		if d2Err || d2["status"] != "already_destroyed" {
+			t.Fatalf("D26 repeat destroy expected already_destroyed: err=%v res=%v", d2Err, d2)
+		}
+	})
+}
+
+// R4-F2: Visibility transitions empty -> visible -> doctorRecords -> empty ->
+// stack_destroy -> visible -> stack_destroy without a confirmed snat_delete
+// MUST send 0 DELETEs, NEVER transition to destroyed/already_destroyed, keep
+// destroy_failed with unresolved=[snat], and preserve duplicate warnings in a
+// new stack_plan (even if snat_delete was called during the transient empty list).
+func TestR4_F2_SNAT408_TransientEmptyListAfterDoctorNeverMarksDestroyed(t *testing.T) {
+	const azID = "11111111-1111-4111-8111-111111111111"
+	const gwID = "22222222-2222-4222-8222-2222222222f2"
+
+	stackHome(t)
+	stateDir := t.TempDir()
+	var posts, deletes atomic.Int32
+	var visible atomic.Bool
+
+	f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+			_, _ = w.Write([]byte(`{"items":[{"id":"` + azID + `","name":"ru.AZ-1","enabled":true}],"total":1}`))
+			return true
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
+			if visible.Load() {
+				_, _ = w.Write([]byte(`{"items":[{"id":"` + gwID + `","name":"gw","nat_type":"` + provision.NATTypePublicSNAT + `","state":"created","availability_zone_id":"` + azID + `"}],"total":1}`))
+			} else {
+				_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+			}
+			return true
+		case req.Method == http.MethodPost && req.URL.Path == "/api/v1/nat-gateways":
+			posts.Add(1)
+			http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+			return true
+		case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/api/v1/nat-gateways/"):
+			deletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return true
+		}
+		return false
+	}}
+
+	reg := func() *Registry {
+		r := apiFakeRegistry(t, f)
+		r.SetStateDir(stateDir)
+		return r
+	}
+	assertUnresolved := func(stage string, jobID string) {
+		t.Helper()
+		d, dErr := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+		if !dErr || d["status"] != "destroy_failed" {
+			t.Fatalf("%s: expected destroy_failed (never destroyed/already_destroyed), got err=%v res=%v", stage, dErr, d)
+		}
+		if unresolved, _ := d["unresolved"].([]any); len(unresolved) != 1 || unresolved[0] != "snat" {
+			t.Fatalf("%s: expected unresolved=[snat], got %v", stage, d["unresolved"])
+		}
+		if deletes.Load() != 0 {
+			t.Fatalf("%s: expected 0 DELETEs, got %d", stage, deletes.Load())
+		}
+		saved, err := stack.LoadJob(jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.Destroyed() || !saved.Steps[0].UnknownOutcome || saved.Steps[0].ResourceID != "" {
+			t.Fatalf("%s: job must stay non-destroyed and unresolved, got status=%q step=%+v", stage, saved.Status, saved.Steps[0])
+		}
+	}
+
+	// 1. Empty list -> stack_apply gets 408 -> primary stack_destroy fails unresolved.
+	planned, planErr := stackCall(t, reg(), "stack_plan", map[string]any{
+		"manifest": map[string]any{
+			"name": "net-r4f2",
+			"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
+		},
+	})
+	if planErr {
+		t.Fatalf("stack_plan failed: %v", planned)
+	}
+	jobID := stringArg(planned, "job_id")
+	_, _ = stackCall(t, reg(), "stack_apply", map[string]any{"job_id": jobID, "confirmed": true})
+	if posts.Load() != 1 {
+		t.Fatalf("POST count = %d, want 1", posts.Load())
+	}
+	assertUnresolved("primary_empty", jobID)
+
+	// 2. Gateway becomes visible -> doctorRecords observes it (pending=0).
+	visible.Store(true)
+	rDoc := reg()
+	eng, err := rDoc.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+	if pending := intent.Pending(intent.Dir(stateDir)); len(pending) != 0 {
+		t.Fatalf("expected pending=0 after doctorRecords, got %d", len(pending))
+	}
+
+	// 3. Gateway transiently vanishes from list -> stack_destroy MUST NOT mark destroyed.
+	visible.Store(false)
+	assertUnresolved("transient_empty_after_doctor", jobID)
+
+	// Even a snat_delete call during the transient empty list (NOT_FOUND / already_deleted,
+	// 0 HTTP DELETEs) does not prove deletion and must not resolve the step.
+	_, _ = stackCall(t, reg(), "snat_delete", map[string]any{"id": gwID, "confirmed": true})
+	assertUnresolved("after_not_found_snat_delete", jobID)
+
+	// 4. Gateway becomes visible again -> stack_destroy STILL fails unresolved (not already_destroyed).
+	visible.Store(true)
+	assertUnresolved("reappeared_visible_again", jobID)
+
+	// 5. New stack_plan still warns about the unfinished job.
+	replan, rpErr := stackCall(t, reg(), "stack_plan", map[string]any{
+		"manifest": map[string]any{
+			"name": "net-r4f2",
+			"snat": map[string]any{"name": "gw", "zone": "ru.AZ-1"},
+		},
+	})
+	if rpErr || replan["existing_jobs"] == nil {
+		t.Fatalf("stack_plan must continue warning of unresolved job: err=%v res=%v", rpErr, replan)
+	}
+}
+
+// R4-F3: A temporary filesystem failure removing the linked dns_record_create
+// intent file when the DNS stack job transitions to destroyed MUST NOT leave
+// the intent permanently stuck pending. Once filesystem access recovers,
+// repeating stack_destroy sends 0 new cloud DELETEs, returns already_destroyed,
+// closes the linked intent (pending=0 and doctorRecords sees 0), and preserves
+// unrelated open intents. Cross-platform without any t.Skip.
+func TestR4_F3_DNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
+	const ownDNSID = "44444444-4444-4444-8444-4444444444f3"
+	const azID = "11111111-1111-4111-8111-111111111111"
+
+	runScenario := func(t *testing.T, withUnrelated bool, usePOSIXChmod bool) {
+		stackHome(t)
+		stateDir := t.TempDir()
+		var posts, deletes atomic.Int32
+		var visible atomic.Bool
+
+		f := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones":
+				_, _ = w.Write([]byte(`{"zones":[{"id":"east","domain":"east.example."}]}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/privateZones":
+				_, _ = w.Write([]byte(`{"zones":[]}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole":
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"records":[{"id":"` + ownDNSID + `","name":"www","type":"A","value":"192.0.2.1"}]}`))
+				} else {
+					_, _ = w.Write([]byte(`{"records":[]}`))
+				}
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole/"+ownDNSID:
+				if visible.Load() {
+					_, _ = w.Write([]byte(`{"id":"` + ownDNSID + `","name":"www","type":"A","value":"192.0.2.1"}`))
+				} else {
+					http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
+				}
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/privateRecordsSole/"+ownDNSID:
+				http.Error(w, `{"code":5,"message":"record not found"}`, http.StatusNotFound)
+				return true
+			case req.Method == http.MethodPost && req.URL.Path == "/v1/publicRecordsSole":
+				posts.Add(1)
+				http.Error(w, `{"message":"request timeout"}`, http.StatusRequestTimeout)
+				return true
+			case req.Method == http.MethodDelete && req.URL.Path == "/v1/publicRecordsSole/"+ownDNSID:
+				deletes.Add(1)
+				visible.Store(false)
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-r4f3","done":false}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/operations/op-dns-del-r4f3":
+				_, _ = w.Write([]byte(`{"id":"op-dns-del-r4f3","done":false}`))
+				return true
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
+				_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+				return true
+			}
+			return false
+		}}
+
+		reg := func() *Registry {
+			r := apiFakeRegistry(t, f)
+			r.SetStateDir(stateDir)
+			return r
+		}
+
+		r0 := reg()
+		planned, planErr := stackCall(t, r0, "stack_plan", map[string]any{
+			"manifest": map[string]any{
+				"name": "net-dns-r4f3",
+				"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+			},
+		})
+		if planErr {
+			t.Fatalf("stack_plan failed: %v", planned)
+		}
+		jobID := stringArg(planned, "job_id")
+		_, _ = stackCall(t, r0, "stack_apply", map[string]any{"job_id": jobID, "confirmed": true})
+		if posts.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", posts.Load())
+		}
+
+		var foreignDNSID, foreignSNATID string
+		if withUnrelated {
+			eng, err := r0.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec1, err := intent.Open(intent.Dir(stateDir), intent.Intent{
+				Tool: "dns_record_create", Name: "other\x00a", Target: "zone_id=east",
+				ProjectID: eng.Config.ProjectID, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				Surface: "mcp", PID: os.Getpid(), StartedAt: time.Now(), Sent: true, Ended: true, Counts: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			foreignDNSID = rec1.ID
+			rec2, err := intent.Open(intent.Dir(stateDir), intent.Intent{
+				Tool: "snat_create", Name: "unrelated-gw", Target: "availability_zone_id=" + azID,
+				ProjectID: eng.Config.ProjectID, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				Surface: "mcp", PID: os.Getpid(), StartedAt: time.Now(), Sent: true, Ended: true, Counts: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			foreignSNATID = rec2.ID
+		}
+
+		// Record appears -> first stack_destroy issues 1 DELETE and enters deleting.
+		visible.Store(true)
+		oldWait := deleteOutcomeWait
+		deleteOutcomeWait = 0
+		t.Cleanup(func() { deleteOutcomeWait = oldWait })
+
+		d1, d1Err := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+		if d1Err || d1["status"] != "deleting" || deletes.Load() != 1 {
+			t.Fatalf("expected deleting after 1 DELETE: err=%v deletes=%d res=%v", d1Err, deletes.Load(), d1)
+		}
+
+		// Inject a temporary filesystem failure in the intents directory during the
+		// deleting -> destroyed transition.
+		intentsDir := intent.Dir(stateDir)
+		var failClose atomic.Bool
+		if usePOSIXChmod {
+			if err := os.Chmod(intentsDir, 0o500); err != nil {
+				t.Fatalf("chmod 0500 %s: %v", intentsDir, err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(intentsDir, 0o700) })
+		} else {
+			failClose.Store(true)
+			origClose := closeIntent
+			closeIntent = func(in intent.Intent, out history.Outcome) error {
+				if failClose.Load() {
+					return os.ErrPermission
+				}
+				return origClose(in, out)
+			}
+			t.Cleanup(func() { closeIntent = origClose })
+		}
+
+		d2, d2Err := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+		if d2Err || d2["status"] != "destroyed" || deletes.Load() != 1 {
+			t.Fatalf("expected destroyed when absence confirmed: err=%v deletes=%d res=%v", d2Err, deletes.Load(), d2)
+		}
+
+		// Verify the linked dns_record_create intent survived the temporary FS failure
+		// and Step.IntentID is still persisted on the destroyed job.
+		saved, err := stack.LoadJob(jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		linkedIntentID := saved.Steps[0].IntentID
+		if !saved.Destroyed() || linkedIntentID == "" {
+			t.Fatalf("destroyed job must preserve Step.IntentID, got status=%q step=%+v", saved.Status, saved.Steps[0])
+		}
+		foundStillOpen := false
+		for _, in := range intent.Pending(intentsDir) {
+			if in.ID == linkedIntentID {
+				foundStillOpen = true
+			}
+		}
+		if !foundStillOpen {
+			t.Fatalf("expected linked intent %s to still be open after simulated FS failure", linkedIntentID)
+		}
+
+		// Restore filesystem access and repeat stack_destroy -> already_destroyed,
+		// 0 new cloud DELETEs, linked intent closed, unrelated intents preserved.
+		if usePOSIXChmod {
+			if err := os.Chmod(intentsDir, 0o700); err != nil {
+				t.Fatalf("chmod 0700 %s: %v", intentsDir, err)
+			}
+		} else {
+			failClose.Store(false)
+		}
+
+		d3, d3Err := stackCall(t, reg(), "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+		if d3Err || d3["status"] != "already_destroyed" {
+			t.Fatalf("repeat stack_destroy expected already_destroyed: err=%v res=%v", d3Err, d3)
+		}
+		if deletes.Load() != 1 || posts.Load() != 1 {
+			t.Fatalf("repeat stack_destroy must send 0 new cloud writes: posts=%d deletes=%d, want 1/1", posts.Load(), deletes.Load())
+		}
+
+		checkPending := func(stage string) {
+			t.Helper()
+			pending := intent.Pending(intentsDir)
+			if !withUnrelated {
+				if len(pending) != 0 {
+					t.Fatalf("%s: expected 0 pending intents, got %d: %+v", stage, len(pending), pending)
+				}
+				return
+			}
+			if len(pending) != 2 {
+				t.Fatalf("%s: expected only the 2 unrelated intents to remain, got %d: %+v", stage, len(pending), pending)
+			}
+			seen := map[string]bool{}
+			for _, in := range pending {
+				seen[in.ID] = true
+			}
+			if !seen[foreignDNSID] || !seen[foreignSNATID] || seen[linkedIntentID] {
+				t.Fatalf("%s: unexpected pending intents: got %+v", stage, pending)
+			}
+		}
+		checkPending("after recovery stack_destroy")
+
+		rDoc := reg()
+		eng, err := rDoc.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+		checkPending("after doctorRecords")
+	}
+
+	t.Run("cross_platform_hook_clean", func(t *testing.T) {
+		runScenario(t, false, false)
+	})
+	t.Run("cross_platform_hook_preserves_unrelated", func(t *testing.T) {
+		runScenario(t, true, false)
+	})
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("posix_chmod_0500_recovers_and_preserves_unrelated", func(t *testing.T) {
+			runScenario(t, true, true)
 		})
 	}
 }

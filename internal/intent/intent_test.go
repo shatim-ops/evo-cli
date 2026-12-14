@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -288,4 +289,37 @@ func TestFinishProbe_PreservesRemoveErrorAndRetriesCleanup(t *testing.T) {
 			t.Fatalf("finishProbe error = %v, want os.ErrNotExist", err)
 		}
 	})
+}
+
+func TestCloseErr_ReturnsRemoveErrorAndRetries(t *testing.T) {
+	dir := Dir(t.TempDir())
+	rec, err := Open(dir, Intent{Tool: "dns_record_create", Name: "www\x00a", Target: "zone_id=east", StartedAt: time.Now(), Sent: true, Ended: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fail := true
+	prev := removeHook
+	removeHook = func(path string) error {
+		if fail && strings.HasSuffix(path, ".json") {
+			return os.ErrPermission
+		}
+		return os.Remove(path)
+	}
+	t.Cleanup(func() { removeHook = prev })
+
+	if err := CloseErr(rec, history.Outcome{Result: history.Deleted, ResourceID: "rec-1"}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("CloseErr error = %v, want os.ErrPermission", err)
+	}
+	if pending := Pending(dir); len(pending) != 1 || pending[0].ID != rec.ID {
+		t.Fatalf("intent should remain pending after failed removal, got %+v", pending)
+	}
+
+	fail = false
+	if err := CloseErr(rec, history.Outcome{Result: history.Deleted, ResourceID: "rec-1"}); err != nil {
+		t.Fatalf("retry CloseErr error = %v, want nil", err)
+	}
+	if pending := Pending(dir); len(pending) != 0 {
+		t.Fatalf("expected 0 pending after retry CloseErr, got %+v", pending)
+	}
 }

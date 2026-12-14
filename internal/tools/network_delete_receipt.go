@@ -462,9 +462,7 @@ func (r *Registry) settleDeletedSNATIntent(ctx context.Context, eng *engine.Engi
 		return
 	}
 	out := settledOutcome(matched[0], id)
-	if own, _ := ctx.Value(callRecordsKey{}).(*callRecords); own == nil || !own.hasOpen {
-		out.Result = history.Deleted
-	}
+	out.Result = history.Deleted
 	intent.Close(matched[0], out)
 	forgetPending(ctx)
 }
