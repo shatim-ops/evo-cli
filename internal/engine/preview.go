@@ -416,11 +416,7 @@ func pendingRulesPreview(sf *state.File, pending []string, unchecked error) conf
 	}
 }
 
-// destroyPreview lists what destroy deletes and what it leaves behind.
-func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error) confirm.Preview {
-	return destroyPreviewWithRetained(rec, sf, pending, labeled, unchecked, left, project, from, made, madeErr, RetainedFloatingIPCheck{}, PriorRetainedFIP{})
-}
-
+// destroyPreviewWithRetained lists what destroy deletes and what it leaves behind.
 func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, retained RetainedFloatingIPCheck, priorRetained PriorRetainedFIP) confirm.Preview {
 	res := []destroyResource{
 		{Type: "vm", ID: rec.VMID, Name: rec.VMName, Address: rec.VMIP, Action: "delete",

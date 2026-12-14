@@ -3408,7 +3408,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 		},
 		BeforeDeleteVM: func(ctx context.Context, retained engine.PriorRetainedFIP) error {
 			if retained.Retained {
-				return recordRetainedFloatingIPIntent(ctx, retained)
+				return s.persistRetainedFloatingIP(ctx, retained)
 			}
 			return nil
 		},
@@ -3430,6 +3430,9 @@ func destroyResultFields(result engine.DestroyResult) map[string]any {
 	out := map[string]any{"status": "ok", "deleted_vm": result.VMID, "cleanup_pending": result.CleanupPending}
 	if result.CleanupPending {
 		out["status"] = result.Status
+		if result.VMAlreadyDeleted {
+			out[vmAlreadyDeletedField] = true
+		}
 	} else if result.VMAlreadyDeleted {
 		out["status"] = "already_deleted"
 	}
@@ -3933,9 +3936,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if identifyErr != nil && cachedFIPErr != nil {
 		identifyPreviewErr = cachedFIPErr
 	}
-	preview := destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, releaseIP, hasFIP, &fipRec, keptFIP, keptWhy, identifyPreviewErr, rulesPlanned)
+	// When release_ip=false has no recorded primary FloatingIPID yet, avoid
+	// repeating the same external IP once from fipRec.VMIP and again as an
+	// "additional floating IP" from ListFloatingIPs/interfaces.
+	previewHasFIP := hasFIP
+	if !releaseIP && fipRec.FloatingIPID == "" && identifyErr == nil && keptFIP == "" &&
+		engine.RecordedExternalIP(fipRec.VMIP) && retainedCheckHasExternalIP(retainedCheck, fipRec.VMIP) {
+		previewHasFIP = false
+	}
+	preview := destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, releaseIP, previewHasFIP, &fipRec, keptFIP, keptWhy, identifyPreviewErr, rulesPlanned)
 	if !onlyRuleReceipts && identifyErr == nil {
-		applyRetainedFIPPreview(preview, releaseIP, retainedCheck, priorUnresolved, hasFIP || keptFIP != "")
+		applyRetainedFIPPreview(preview, releaseIP, retainedCheck, priorUnresolved, previewHasFIP || keptFIP != "")
 	}
 	previewMsg := destroyTargetMessage(alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
@@ -4026,7 +4037,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						Retained: true,
 						IDs:      []string{fipRec.FloatingIPID},
 					})
-				} else {
+				} else if !fipRec.LegacyFloatingIPPending {
 					bounds := retainedCheck.AllBounds()
 					unconfirmedAddr := identifyErr != nil || len(targetAddrs.UnknownIPs) > 0
 					if !unconfirmedAddr && engine.RecordedExternalIP(fipRec.VMIP) && !boundHasExternalIP(bounds, fipRec.VMIP) {
@@ -4047,7 +4058,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						})
 					}
 				}
-			} else if identifyErr != nil {
+			} else if identifyErr != nil && !fipRec.LegacyFloatingIPPending {
 				baseRetained = baseRetained.Merge(engine.PriorRetainedFIP{
 					Retained: true,
 					Unknown:  true,
@@ -4091,7 +4102,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				return nil
 			}
 			if beforeDeleteRetained.Retained {
-				if err := recordRetainedFloatingIPIntent(ctx, beforeDeleteRetained); err != nil {
+				if err := s.persistRetainedFloatingIP(ctx, beforeDeleteRetained); err != nil {
 					return err
 				}
 			}
@@ -4399,7 +4410,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if retryableCleanup || keptFIPUnconfirmed || residualFIPPending {
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
-			if !retryableCleanup && finalRetained.Retained && !alreadyGone {
+			if !retryableCleanup && finalRetained.Retained {
 				out[retainedFIPOnlyCleanupField] = true
 			}
 		}
@@ -4448,6 +4459,20 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 func boundHasExternalIP(bounds []*provision.FloatingIP, ip string) bool {
 	for _, b := range bounds {
 		if b != nil && strings.TrimSpace(b.ID) != "" && provision.SameExternalIP(b.IPAddress, ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func retainedCheckHasExternalIP(check engine.RetainedFloatingIPCheck, ip string) bool {
+	for _, f := range check.AllBounds() {
+		if f != nil && provision.SameExternalIP(f.IPAddress, ip) {
+			return true
+		}
+	}
+	for _, f := range check.AllCandidates() {
+		if f != nil && provision.SameExternalIP(f.IPAddress, ip) {
 			return true
 		}
 	}
@@ -4533,12 +4558,45 @@ func setRetainedFIPFields(fields map[string]any, retained engine.PriorRetainedFI
 }
 
 func addrLabels(fips []*provision.FloatingIP) string {
-	parts := make([]string, 0, len(fips))
+	type entry struct {
+		ip string
+		id string
+	}
+	var dedup []entry
+	seenIDs := map[string]bool{}
+	seenIPIdx := map[string]int{}
 	for _, f := range fips {
 		if f == nil {
 			continue
 		}
-		if lbl := addrLabel(f.IPAddress, f.ID); lbl != "" {
+		id := strings.TrimSpace(f.ID)
+		ip := strings.TrimSpace(f.IPAddress)
+		if id == "" && ip == "" {
+			continue
+		}
+		idKey := strings.ToLower(id)
+		if idKey != "" && seenIDs[idKey] {
+			continue
+		}
+		kind, canon, _ := provision.ClassifyIP(ip)
+		if kind == provision.IPExternal {
+			if idx, ok := seenIPIdx[canon]; ok {
+				if dedup[idx].id == "" && id != "" {
+					dedup[idx].id = id
+					seenIDs[idKey] = true
+				}
+				continue
+			}
+			seenIPIdx[canon] = len(dedup)
+		}
+		if idKey != "" {
+			seenIDs[idKey] = true
+		}
+		dedup = append(dedup, entry{ip: ip, id: id})
+	}
+	parts := make([]string, 0, len(dedup))
+	for _, e := range dedup {
+		if lbl := addrLabel(e.ip, e.id); lbl != "" {
 			parts = append(parts, lbl)
 		}
 	}

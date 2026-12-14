@@ -261,7 +261,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			forgetDeletedMadeFor(root, doneForMade, args, answer, r.sameRecordProject(firstNonEmptyStr(deletedProject, callProj)), eng)
 		}
-		if _, isDelete := deleteOf(name); isDelete && !isErr && answerCleanupPending(answer) && answerFloatingIPRetained(answer) {
+		if _, isDelete := deleteOf(name); isDelete && !isErr && answerFloatingIPRetained(answer) {
 			ret := answerRetainedFloatingIP(answer)
 			rec.FloatingIPRetained = true
 			rec.RetainedFloatingIPIDs = slices.Clone(ret.IDs)
@@ -495,38 +495,6 @@ func isUnchangedDeploy(answer string) bool {
 	return a.DeployAction == "unchanged" && (a.Status == "ok" || a.Status == "unchanged")
 }
 
-// hasOpenCreateForDelete reports whether the state directory holds any open
-// create receipt that deleteTool could settle in projectID. Any read error
-// fails closed (true) so retained-resource checks are never skipped.
-func (r *Registry) hasOpenCreateForDelete(deleteTool, projectID string) bool {
-	root, ok := r.stateDir()
-	if !ok {
-		return false
-	}
-	wantProj := projectscope.Canonical(projectID)
-	records, err := intent.ReadRecords(intent.Dir(root), r.sameRecordProject(projectID))
-	if err != nil {
-		return true
-	}
-	for _, in := range records {
-		if in.Counts && !in.Sent && !in.Ended && !in.Held && !in.InFlight() {
-			continue
-		}
-		if c, isCreate := createdOf(in.Tool); !isCreate || c.delete != deleteTool {
-			continue
-		}
-		if wantProj != "" && in.ProjectID != "" && projectscope.Canonical(in.ProjectID) != wantProj {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// hasRetainedFIPDestroyIntent reports whether an earlier incomplete destroy
-// intent for vmID/vmName already observed a retained floating IP. Any read
-// error fails closed (true) so an open create receipt is not prematurely
-// settled across a multi-step deletion.
 // hasRetainedFIPDestroyIntent returns retained floating IP information from
 // earlier incomplete destroy intents for this VM. On read errors it fails
 // closed with Retained=true, Unknown=true.
@@ -1053,6 +1021,12 @@ func noteIntentProject(ctx context.Context, projectID string) {
 	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ProjectID == "" {
 		own.open.ProjectID = p
 	}
+}
+
+// persistRetainedFloatingIP durably records retained floating IP info on the
+// active delete intent before VM deletion goes out, failing closed on error.
+func (r *Registry) persistRetainedFloatingIP(ctx context.Context, retained engine.PriorRetainedFIP) error {
+	return recordRetainedFloatingIPIntent(ctx, retained)
 }
 
 // recordRetainedFloatingIPIntent durably records retained floating IP info on
@@ -1975,7 +1949,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				Unknown:  in.RetainedFloatingIPUnknown || (in.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0),
 			}.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
 			remainingRet := priorRet.Merge(answerRetainedFloatingIP(answer))
-			if remainingRet.Retained && (answerCleanupPending(answer) || answerStatus(answer) == "already_deleted") {
+			if remainingRet.Retained {
 				_ = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
 				forgetPending(ctx)
 				continue
@@ -2211,6 +2185,7 @@ const retainedFloatingIPIDsField = "_retained_floating_ip_ids"
 const retainedFloatingIPUnknownField = "_retained_floating_ip_unknown"
 const releasedFloatingIPIDsField = "_released_floating_ip_ids"
 const retainedFIPOnlyCleanupField = "_retained_fip_only_cleanup"
+const vmAlreadyDeletedField = "_vm_already_deleted"
 
 const s3VersionIDField = "_s3_version_id"
 
@@ -2390,6 +2365,7 @@ func withoutAPIStatus(answer string) string {
 		!strings.Contains(answer, `"`+retainedFloatingIPUnknownField+`"`) &&
 		!strings.Contains(answer, `"`+releasedFloatingIPIDsField+`"`) &&
 		!strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) &&
+		!strings.Contains(answer, `"`+vmAlreadyDeletedField+`"`) &&
 		!strings.Contains(answer, `"`+s3VersionIDField+`"`) {
 		return answer
 	}
@@ -2405,6 +2381,7 @@ func withoutAPIStatus(answer string) string {
 	delete(m, retainedFloatingIPUnknownField)
 	delete(m, releasedFloatingIPIDsField)
 	delete(m, retainedFIPOnlyCleanupField)
+	delete(m, vmAlreadyDeletedField)
 	delete(m, s3VersionIDField)
 	return toJSON(m)
 }

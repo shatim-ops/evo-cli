@@ -1014,8 +1014,14 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 					if len(left) != 2 || !hasOpened || !hasUnknownDestroy {
 						t.Fatalf("incomplete floating-ips list must keep both create receipt %s and unknown-retained destroy receipt, got %+v", opened.ID, left)
 					}
-				} else if len(left) != 1 || left[0].ID != opened.ID {
-					t.Fatalf("expected receipt %s to remain open, got %+v", opened.ID, left)
+				} else {
+					hasOpened := slices.ContainsFunc(left, func(rec intent.Intent) bool { return rec.ID == opened.ID })
+					hasRetainedDestroy := slices.ContainsFunc(left, func(rec intent.Intent) bool {
+						return rec.Tool == "destroy" && rec.FloatingIPRetained && slices.Contains(rec.RetainedFloatingIPIDs, fipID)
+					})
+					if len(left) != 2 || !hasOpened || !hasRetainedDestroy {
+						t.Fatalf("expected create receipt %s and retained-FIP destroy receipt (%s) to remain open, got %+v", opened.ID, fipID, left)
+					}
 				}
 			}
 
@@ -1080,9 +1086,6 @@ func TestProvisionRetry_CorruptedOrUnreadableReceiptBlocksCreate_CLIAndMCP(t *te
 	for _, mode := range []string{"truncated_json_with_valid", "unreadable_0000", "directory_at_receipt_path"} {
 		for _, surface := range []string{"cli_yes", "mcp_confirmed"} {
 			t.Run(mode+"/"+surface, func(t *testing.T) {
-				if mode == "unreadable_0000" && os.Geteuid() == 0 {
-					t.Skip("chmod 0000 does not block root reads")
-				}
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -1150,7 +1153,19 @@ func TestProvisionRetry_CorruptedOrUnreadableReceiptBlocksCreate_CLIAndMCP(t *te
 					if err := os.Chmod(badPath, 0o000); err != nil {
 						t.Fatal(err)
 					}
-					t.Cleanup(func() { _ = os.Chmod(badPath, 0o600) })
+					if _, rerr := os.ReadFile(badPath); rerr == nil {
+						// On Windows or when running as root, chmod 0000 does not block reads.
+						// Replacing the receipt path with a directory triggers a read error on every OS.
+						_ = os.Chmod(badPath, 0o600)
+						if err := os.Remove(badPath); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Mkdir(badPath, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						t.Cleanup(func() { _ = os.Chmod(badPath, 0o600) })
+					}
 				}
 
 				switch surface {

@@ -892,13 +892,9 @@ func TestSettleCreatedByDelete_ReleaseIPFalsePublicVMRetainsOpenReceipt(t *testi
 				if !hasCreate {
 					t.Fatalf("expected %s receipt %s to stay open when FIP retained, got %+v", tc.tool, opened.ID, left)
 				}
-				if answerCleanupPending(text) {
-					hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
-					if !hasDestroy || len(left) != 2 {
-						t.Fatalf("expected %s receipt %s and retained-FIP destroy receipt to stay open, got %+v", tc.tool, opened.ID, left)
-					}
-				} else if len(left) != 1 {
-					t.Fatalf("expected only %s receipt %s to stay open for deliberate keep, got %+v", tc.tool, opened.ID, left)
+				hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
+				if !hasDestroy || len(left) != 2 {
+					t.Fatalf("expected %s receipt %s and retained-FIP destroy receipt to stay open, got %+v", tc.tool, opened.ID, left)
 				}
 				if len(notes) == 0 {
 					t.Errorf("expected pending warning to remain when FIP retained")
@@ -917,16 +913,14 @@ func TestSettleCreatedByDelete_ReleaseIPFalsePublicVMRetainsOpenReceipt(t *testi
 }
 
 // Corrupted or unreadable receipt files in an accessible intents directory must
-// fail closed: provision retries send 0 create POSTs, hasOpenCreateForDelete
-// conservatively reports true, and delete settlement does not close receipts.
+// fail closed: provision retries send 0 create POSTs, receipt scans return an
+// error, retained-FIP lookup fails closed, and delete settlement does not close
+// receipts.
 func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 	const projA = "11111111-1111-4111-8111-111111111111"
 
 	for _, mode := range []string{"truncated_json", "unreadable_0000", "one_bad_among_valid", "missing_tool_sent", "blank_tool_sent"} {
 		t.Run(mode, func(t *testing.T) {
-			if mode == "unreadable_0000" && os.Geteuid() == 0 {
-				t.Skip("chmod 0000 does not block root reads")
-			}
 			cloud := newProvisionReceiptCloud()
 			r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
 				VMPollTimeout:  200 * time.Millisecond,
@@ -994,7 +988,19 @@ func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 				if err := os.Chmod(badPath, 0o000); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { _ = os.Chmod(badPath, 0o600) })
+				if _, rerr := os.ReadFile(badPath); rerr == nil {
+					// On Windows or when running as root, chmod 0000 does not block reads.
+					// Replacing the receipt path with a directory triggers a read error on every OS.
+					_ = os.Chmod(badPath, 0o600)
+					if err := os.Remove(badPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(badPath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					t.Cleanup(func() { _ = os.Chmod(badPath, 0o600) })
+				}
 			}
 
 			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
@@ -1010,8 +1016,11 @@ func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 				t.Fatalf("expected 0 CreateVM POSTs on unreadable/corrupted receipt, got %d", cloud.posts())
 			}
 
-			if !r.hasOpenCreateForDelete("destroy", projA) {
-				t.Errorf("hasOpenCreateForDelete must fail closed (true) on unreadable/corrupted receipt")
+			if _, scanErr := intent.ReadRecords(dir, r.sameRecordProject(projA)); scanErr == nil {
+				t.Errorf("intent.ReadRecords must return an error on unreadable/corrupted receipt")
+			}
+			if prior := r.hasRetainedFIPDestroyIntent(context.Background(), projA, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa265", "other-vm-1", eng); !prior.Retained || !prior.Unknown {
+				t.Errorf("hasRetainedFIPDestroyIntent must fail closed (Retained=true, Unknown=true) on unreadable/corrupted receipt, got %+v", prior)
 			}
 
 			if validID != "" {
@@ -1802,15 +1811,11 @@ func TestDestroyLostAnswerAfterDeleteVM_RetainedFIPSurvivesDetachment(t *testing
 
 			left := intent.Pending(dir)
 			hasCreate := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.ID == opened.ID })
-			if !answerCleanupPending(text2) {
-				if !hasCreate || len(left) != 1 {
-					t.Fatalf("expected only open provision receipt %s to remain for deliberate release_ip=false, got %+v", opened.ID, left)
-				}
-			} else {
-				hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool { return in.Tool == "destroy" && in.FloatingIPRetained })
-				if !hasCreate || !hasDestroy || len(left) != 2 {
-					t.Fatalf("expected open provision receipt %s and retained-FIP destroy receipt to remain, got %+v", opened.ID, left)
-				}
+			hasDestroy := slices.ContainsFunc(left, func(in intent.Intent) bool {
+				return in.Tool == "destroy" && in.FloatingIPRetained && slices.Contains(in.RetainedFloatingIPIDs, fipID)
+			})
+			if !hasCreate || !hasDestroy || len(left) != 2 {
+				t.Fatalf("expected open provision receipt %s and retained-FIP destroy receipt (%s) to remain, got %+v", opened.ID, fipID, left)
 			}
 			lines, _ := historyOf(t, root)
 			if slices.ContainsFunc(lines, func(l history.Line) bool {
@@ -2370,29 +2375,57 @@ func TestDestroyHeldContinuation_PersistsRetainedFIPBeforeDeleteAndFailsClosed(t
 			label = "write error on Held continuation fails closed with 0 DeleteVMInProject calls"
 		}
 		t.Run(label, func(t *testing.T) {
-			cloud, r, root, _, _, _ := seedFixture(t, withHeld)
+			cloud, r, root, opened, held, _ := seedFixture(t, withHeld)
 			dir := intent.Dir(root)
-			backup := dir + ".bak"
 			blocked := false
+			var blockedPaths []string
 			t.Cleanup(func() {
-				if blocked {
-					_ = os.Remove(dir)
-					_ = os.Rename(backup, dir)
+				for _, p := range blockedPaths {
+					_ = os.RemoveAll(p)
 				}
 			})
-			// Trigger intent directory write failure after goesOn / beginIntent
-			// ran and right before deleteVM calls recordRetainedFloatingIPIntent.
+			// Trigger a cross-platform write failure on the active destroy receipt
+			// right after goesOn/beginIntent ran and before deleteVM calls
+			// recordRetainedFloatingIPIntent, without renaming the intents dir
+			// while a sibling .lock handle is open on Windows.
 			cloud.onListFIPs = func() {
 				if blocked {
 					return
 				}
-				if err := os.Rename(dir, backup); err != nil {
-					t.Errorf("rename intents dir: %v", err)
+				var targets []string
+				if withHeld {
+					targets = []string{filepath.Join(dir, held.ID+".json")}
+				} else {
+					entries, err := os.ReadDir(dir)
+					if err != nil {
+						t.Errorf("read intents dir: %v", err)
+						return
+					}
+					for _, e := range entries {
+						if !strings.HasSuffix(e.Name(), ".json") || e.Name() == opened.ID+".json" {
+							continue
+						}
+						targets = append(targets, filepath.Join(dir, e.Name()))
+					}
+				}
+				if len(targets) == 0 {
+					t.Errorf("no active destroy intent json found in %s", dir)
 					return
 				}
-				if err := os.WriteFile(dir, []byte("not-a-dir"), 0o600); err != nil {
-					t.Errorf("block intents dir: %v", err)
-					return
+				for _, targetPath := range targets {
+					if err := os.Remove(targetPath); err != nil {
+						t.Errorf("remove intent json %s: %v", targetPath, err)
+						return
+					}
+					if err := os.Mkdir(targetPath, 0o700); err != nil {
+						t.Errorf("mkdir at intent json %s: %v", targetPath, err)
+						return
+					}
+					if err := os.WriteFile(filepath.Join(targetPath, "block"), []byte("x"), 0o600); err != nil {
+						t.Errorf("seed blocking file in %s: %v", targetPath, err)
+						return
+					}
+					blockedPaths = append(blockedPaths, targetPath)
 				}
 				blocked = true
 			}

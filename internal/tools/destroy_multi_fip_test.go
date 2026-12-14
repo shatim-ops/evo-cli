@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -1010,5 +1011,133 @@ func TestDoctor_RetainedFloatingIP_Strict404Classification(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Repeated destroy calls after a VM has already been deleted and its local
+// deployment retired (leaving only an open retained-FIP receipt for user IP B)
+// must never append outcome="unknown" entries or re-add the deleted VM to
+// history.Live, must preserve the open receipt for B without growing copies,
+// and must send zero extra VM or floating IP DELETE calls.
+func TestDestroyTargeted_RepeatedDeleteWithRetainedFIP_NoUnknownGrowthOrLiveReentry(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		vmID  = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa951"
+		ifA   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb951"
+		ifB   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb952"
+		fipA  = "cccccccc-cccc-4ccc-8ccc-ccccccccc951"
+		fipB  = "cccccccc-cccc-4ccc-8ccc-ccccccccc952"
+		ipA   = "203.0.113.91"
+		ipB   = "203.0.113.92"
+	)
+
+	cloud := newProvisionReceiptCloud()
+	cloud.vmsByProject[projA] = []*provision.VM{{
+		ID:               vmID,
+		Name:             "repeat-retained-vm",
+		Status:           "active",
+		FloatingIP:       ipA,
+		InterfaceIDs:     []string{ifA, ifB},
+		AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+		InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+			{ID: fipA, IPAddress: ipA},
+			{ID: fipB, IPAddress: ipB},
+		},
+	}}
+	cloud.fipsByProject[projA] = []*provision.FloatingIP{
+		{ID: fipA, Name: "fip-repeat-retained-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+		{ID: fipB, Name: "user-retained-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+	}
+	cloud.ifacesByProject[projA] = []*provision.Interface{
+		{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+		{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+	}
+
+	r, root := provisionReceiptRegistry(t, cloud, projA, engine.Timings{
+		DestroyPollInterval: 5 * time.Millisecond,
+		DestroyPollTimeout:  200 * time.Millisecond,
+	})
+	sf := &state.File{Version: 1, Deployments: []state.DeploymentRecord{{
+		ID:           "dep-repeat-retained",
+		ProjectID:    projA,
+		VMID:         vmID,
+		VMName:       "repeat-retained-vm",
+		VMIP:         ipA,
+		FloatingIPID: fipA,
+		Status:       "running",
+		CreatedAt:    time.Now(),
+	}}}
+	if err := state.Write(state.DefaultPath(root), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := intent.Dir(root)
+
+	// Call 1: deletes the VM, releases evo FIP A, keeps user FIP B, clears local deployment.
+	text1, err1 := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+	if err1 || answerStatus(text1) != "ok" || !answerCleanupPending(text1) {
+		t.Fatalf("call 1 want ok + cleanup_pending=true, got err=%v text=%s", err1, text1)
+	}
+	sfAfter1, err := state.Read(state.DefaultPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sfAfter1.Deployments) != 0 {
+		t.Fatalf("expected local deployments retired after call 1, got %+v", sfAfter1.Deployments)
+	}
+
+	// Simulate detached user FIP B remaining in the project.
+	cloud.mu.Lock()
+	cloud.fipsByProject[projA] = []*provision.FloatingIP{
+		{ID: fipB, Name: "user-retained-b", IPAddress: ipB, State: "available"},
+	}
+	cloud.mu.Unlock()
+
+	checkInvariants := func(attempt int) {
+		t.Helper()
+		cloud.mu.Lock()
+		vmDeletes := cloud.deleteVMCalls
+		deletedFIPs := slices.Clone(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if vmDeletes != 1 {
+			t.Fatalf("attempt %d: DeleteVMInProject calls = %d, want 1", attempt, vmDeletes)
+		}
+		if !slices.Equal(deletedFIPs, []string{fipA}) {
+			t.Fatalf("attempt %d: deletedFIPs = %v, want [%s] only", attempt, deletedFIPs, fipA)
+		}
+		left := intent.Pending(dir)
+		if len(left) != 1 || left[0].Tool != "destroy" || !left[0].FloatingIPRetained || !slices.Equal(left[0].RetainedFloatingIPIDs, []string{fipB}) {
+			t.Fatalf("attempt %d: want single open retained-FIP receipt for %s, got %+v", attempt, fipB, left)
+		}
+		lines, _ := historyOf(t, root)
+		live := history.Live(lines)
+		unknownCount := 0
+		for _, l := range lines {
+			if l.ResourceID == vmID && l.Outcome == history.Unknown {
+				unknownCount++
+			}
+		}
+		if unknownCount != 0 {
+			t.Fatalf("attempt %d: got %d outcome=unknown history lines for deleted VM %s, want 0:\n%+v", attempt, unknownCount, vmID, lines)
+		}
+		for _, l := range live {
+			if l.ResourceID == vmID {
+				t.Fatalf("attempt %d: deleted VM %s re-entered history.Live: %+v", attempt, vmID, live)
+			}
+		}
+	}
+
+	checkInvariants(1)
+
+	// Calls 2 and 3: repeat destroy on the already-deleted VM.
+	for attempt := 2; attempt <= 3; attempt++ {
+		text, isErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		if isErr || answerStatus(text) != "already_deleted" || !answerCleanupPending(text) {
+			t.Fatalf("attempt %d want already_deleted + cleanup_pending=true, got err=%v text=%s", attempt, isErr, text)
+		}
+		if !strings.Contains(text, fipB) {
+			t.Fatalf("attempt %d must continue naming retained FIP %s: %s", attempt, fipB, text)
+		}
+		checkInvariants(attempt)
 	}
 }

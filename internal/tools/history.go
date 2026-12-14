@@ -129,8 +129,14 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 		out.Reason = firstNonEmptyStr(reason, clierrors.CodeConfirmationRequired)
 	case name == "destroy" && (status == "partial" || boolArg(res, "cleanup_pending", false)):
 		out.CleanupPending = true
-		if status == "ok" && reason == "" && boolArg(res, retainedFIPOnlyCleanupField, false) {
-			out.Result, out.ResourceID = history.Deleted, deleteID
+		if reason == "" && boolArg(res, retainedFIPOnlyCleanupField, false) {
+			if status == "already_deleted" || boolArg(res, vmAlreadyDeletedField, false) {
+				out.Result, out.ResourceID = history.AlreadyDeleted, deleteID
+			} else if status == "ok" || status == "partial" {
+				out.Result, out.ResourceID = history.Deleted, deleteID
+			} else {
+				out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+			}
 		} else {
 			out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
 		}
@@ -156,6 +162,9 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 		out.Result = history.AlreadyDeleted
 		if isDelete {
 			out.ResourceID = deleteID
+			if boolArg(res, floatingIPRetainedField, false) {
+				out.CleanupPending = true
+			}
 		}
 	case isDelete && answerRulesOnlyDestroy(answer):
 		// Cleaning up leftover security group rules did not delete a VM;

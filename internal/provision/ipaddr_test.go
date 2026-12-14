@@ -59,10 +59,15 @@ func TestClassifyIPAndCompare(t *testing.T) {
 		{"invalid identical strings never match", "bad-ip", "bad-ip", false, false},
 		{"different external IPs", "203.0.113.5", "203.0.113.6", false, false},
 	}
+	sameIP := func(a, b string) bool {
+		ka, _, pa := ClassifyIP(a)
+		kb, _, pb := ClassifyIP(b)
+		return (ka == IPExternal || ka == IPPrivate) && (kb == IPExternal || kb == IPPrivate) && pa == pb
+	}
 	for _, tc := range compareCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := SameIP(tc.a, tc.b); got != tc.sameIP {
-				t.Errorf("SameIP(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.sameIP)
+			if got := sameIP(tc.a, tc.b); got != tc.sameIP {
+				t.Errorf("sameIP(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.sameIP)
 			}
 			if got := SameExternalIP(tc.a, tc.b); got != tc.sameExt {
 				t.Errorf("SameExternalIP(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.sameExt)

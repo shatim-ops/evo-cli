@@ -60,14 +60,6 @@ func IsExternalOrUnknownIP(raw string) bool {
 	return kind == IPExternal || kind == IPInvalid
 }
 
-// SameIP reports whether a and b both parse as valid IP addresses and represent
-// the same unmapped address.
-func SameIP(a, b string) bool {
-	ka, _, pa := ClassifyIP(a)
-	kb, _, pb := ClassifyIP(b)
-	return (ka == IPExternal || ka == IPPrivate) && (kb == IPExternal || kb == IPPrivate) && pa == pb
-}
-
 // SameExternalIP reports whether a and b both parse as external IP addresses
 // and represent the same unmapped address.
 func SameExternalIP(a, b string) bool {

@@ -346,13 +346,6 @@ func MarkCutSend(in Intent, at time.Time) {
 	_ = write(in)
 }
 
-// MarkFloatingIPRetained durably records on a delete intent that a retained
-// floating IP was observed before VM deletion. An error means the marker was
-// not written and the caller must not proceed with VM deletion.
-func MarkFloatingIPRetained(in Intent) error {
-	return MarkFloatingIPRetainedInfo(in, nil, true)
-}
-
 // MarkFloatingIPRetainedInfo durably records retained floating IP IDs and
 // whether any unidentified/unconfirmed remainder was observed before VM
 // deletion.
