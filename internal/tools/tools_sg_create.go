@@ -158,7 +158,7 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 		}
 		want.RemoteSecurityGroupID = sourceGroup.ID
 	}
-	rules, err := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
+	rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +190,10 @@ func (s *Registry) planSGRuleCreate(ctx context.Context, args map[string]any) (*
 			coveredBy = append(coveredBy, sgRuleFields(r))
 		}
 	}
-	use := sgGroupUse(ctx, eng, group)
+	use, err := sgGroupUse(ctx, eng, group)
+	if err != nil {
+		return nil, err
+	}
 	internet := direction == "ingress" && sourceArg == "cidr" && sgrules.Internet(want.RemoteIPPrefix)
 	if direction == "ingress" && sourceArg == "cidr" {
 		if err := internetOnSharedGroup(group, use, ports+"/"+proto, want.RemoteIPPrefix, boolArg(args, allowInternetArg, false)); err != nil {
@@ -314,7 +317,7 @@ func (s *Registry) sgRuleListed(ctx context.Context, eng *engine.Engine, group *
 	var found *provision.SGRule
 	_, _, _, _, _ = waitState(ctx, eng, sgRuleMadeTimeout,
 		func(ctx context.Context) (string, bool, error) {
-			rules, err := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
+			rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
 			if err != nil {
 				return "", false, nil
 			}
@@ -338,7 +341,7 @@ func (s *Registry) sgRuleListed(ctx context.Context, eng *engine.Engine, group *
 func (s *Registry) sgRuleCreated(ctx context.Context, eng *engine.Engine, group *provision.SecurityGroup, id string, rule map[string]any) (string, bool) {
 	last, timedOut, atLimit, reads, err := waitState(ctx, eng, sgRuleMadeTimeout,
 		func(ctx context.Context) (string, bool, error) {
-			rules, err := eng.Cloud.ListSecurityGroupRules(ctx, group.ID)
+			rules, err := provision.ReadSecurityGroupRulesComplete(ctx, eng.Cloud, group.ID)
 			if err != nil {
 				return "", false, nil
 			}

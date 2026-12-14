@@ -19,6 +19,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -468,15 +470,24 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
+	srcCanonical := strings.ToLower(strings.TrimSpace(src.id))
 	// Read the project's backups once for pre-create checks and preview counts.
 	listRows := func(ctx context.Context) ([]map[string]any, error) {
-		all, err := api.ListBackups(ctx, eng.Config.ProjectID)
+		all, err := api.ListBackups(provision.WithCompleteList(ctx), eng.Config.ProjectID)
 		if err != nil {
 			return nil, err
 		}
 		rows := make([]map[string]any, 0, len(all))
 		for _, b := range all {
-			rows = append(rows, backupRow(b))
+			row := backupRow(b)
+			rid, ok := row["resource_id"].(string)
+			if !ok || !images.IsUUID(rid) {
+				return nil, pager.Incomplete(i18n.T("a backup in the list has an invalid source resource ID", "у резервной копии в списке некорректный ID исходного ресурса"))
+			}
+			if strings.EqualFold(rid, srcCanonical) && strings.TrimSpace(stringArg(row, "name")) == "" {
+				return nil, pager.Incomplete(i18n.T("a backup in the list has no name to check", "у резервной копии в списке нет имени для проверки"))
+			}
+			rows = append(rows, row)
 		}
 		return rows, nil
 	}
@@ -845,7 +856,9 @@ func (s *Registry) planBackupRestore(ctx context.Context, args map[string]any) (
 		return nil, err
 	}
 	pid := eng.Config.ProjectID
-	list := func(ctx context.Context) ([]map[string]any, error) { return eng.Cloud.ListDisks(ctx, pid) }
+	list := func(ctx context.Context) ([]map[string]any, error) {
+		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
+	}
 	// A restore of this backup into this name that the platform took and
 	// whose disk evo still waits for (the held record of the call): the
 	// call answers where it stands — the disk, or that it is not listed
