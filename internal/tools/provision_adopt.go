@@ -31,8 +31,9 @@ import (
 // creating a second VM if the target vanishes or changes identity between
 // pre-check and execution.
 func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID string, drop bool) (*state.DeploymentRecord, *provision.VM, error) {
+	cli := callerOf(ctx) != nil
 	if continuedID != "" && !isUUID(continuedID) {
-		return nil, nil, continuedVMInvalidIDError(continuedID)
+		return nil, nil, continuedVMInvalidIDError(continuedID, cli)
 	}
 	if name == "" && continuedID == "" {
 		return nil, nil, nil
@@ -41,7 +42,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 	sf, err := state.Read(path)
 	if err != nil {
 		if continuedID != "" {
-			return nil, nil, continuedVMRecordMissingError(continuedID)
+			return nil, nil, continuedVMStateReadError(ctx, continuedID, err)
 		}
 		return nil, nil, nil
 	}
@@ -74,16 +75,16 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 		var ce *clierrors.CLIError
 		switch {
 		case stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
-			return nil, nil, continuedVMGoneError("provision", continuedID)
+			return nil, nil, continuedVMGoneError("provision", continuedID, cli)
 		case err != nil:
 			return nil, nil, provisionVMReadError(continuedID, err)
 		case vm == nil || vm.ID != continuedID:
 			return nil, nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the recorded ID",
 				"ID в ответе облака не совпадает с сохранённым ID ВМ"), "")
 		case name != "" && vm.Name != "" && vm.Name != name:
-			return nil, nil, continuedVMNameMismatchError("provision", continuedID, vm.Name, name)
+			return nil, nil, continuedVMNameMismatchError("provision", continuedID, vm.Name, name, cli)
 		case rec == nil:
-			return nil, nil, continuedVMRecordMissingError(continuedID)
+			return nil, nil, continuedVMRecordMissingError(continuedID, cli)
 		}
 		return rec, vm, nil
 	}
@@ -205,35 +206,98 @@ const continuedVMDesc = "next_args: its VM"
 // VM of another name is not the one the call would adopt, and is refused
 // too. nil when the call names no VM (a call of its own, not a step) or
 // the VM is there under that name.
-func continuedVMInvalidIDError(id string) error {
+func continuedVMStateReadError(ctx context.Context, id string, err error) error {
+	if callProject(ctx) != "" {
+		return state.UnavailableError(err)
+	}
+	var ce *clierrors.CLIError
+	if stderrors.As(err, &ce) {
+		msg := i18n.Tf("%s; cannot verify the local record for VM %s, so no new VM was created",
+			"%s; не удалось проверить локальную запись для ВМ %s, поэтому новая ВМ не создана",
+			ce.Message, id)
+		return clierrors.Wrap(ce.Code, msg, ce.Hint, err)
+	}
+	return clierrors.Wrap(clierrors.CodeStateCorrupted,
+		i18n.Tf("could not read local state to verify VM %s; no new VM was created",
+			"не удалось прочитать локальное состояние для проверки ВМ %s; новая ВМ не создана", id),
+		i18n.T("Restore or fix the local state file before retrying; do not create a duplicate VM.",
+			"Восстановите или исправьте локальный файл состояния перед повтором; не создавайте дубликат ВМ."),
+		err)
+}
+
+func continuedVMInvalidIDError(id string, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if cli {
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("--vm-id %s is not a valid UUID; no new VM was created", "--vm-id %s не имеет формата UUID; новая ВМ не создана", quoteCloud(id)),
+			i18n.T("Check the VM list in this project with evo vm list and ask the person before creating or deleting a VM.",
+				"Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ."))
+	}
 	return clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("%s %s is not a valid UUID; no new VM was created", "%s %s не имеет формата UUID; новая ВМ не создана", continuedVMArg, quoteCloud(id)),
 		i18n.T("Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
 			"Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ."))
 }
 
-func continuedVMGoneError(tool, id string) error {
+func continuedVMGoneError(tool, id string, cliFlag ...bool) error {
 	// The hint names no way round the question: a call without the
 	// argument and with the consent of the step would make the new VM
 	// unasked («Риск», conclusion 129, У1). And what the cut call left
 	// — a floating IP, the folder's record — is named with its way
 	// out (axis 3, У2), for the person to decide.
-	return clierrors.New(clierrors.CodeVMNotFound,
-		i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created", "ВМ, которую продолжал вызов (%s), больше нет; новая не создана", id),
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	msg := i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created", "ВМ, которую продолжал вызов (%s), больше нет; новая не создана", id)
+	if cli {
+		switch tool {
+		case "provision":
+			return clierrors.New(clierrors.CodeVMNotFound, msg,
+				i18n.Tf("A new VM needs a new consent: ask the person; running evo vm create without --vm-id and without --yes shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (evo vm delete %s from the same folder) — ask the person.",
+					"Новой ВМ нужно новое согласие: спросите человека; запуск evo vm create без --vm-id и без --yes покажет превью. Прерванный запуск мог оставить floating IP и запись этой ВМ в папке: убирать ли их (evo vm delete %s из той же папки) — спросите человека.",
+					id))
+		case "deploy_apply":
+			return clierrors.New(clierrors.CodeVMNotFound, msg,
+				i18n.Tf("A new VM needs a new consent: ask the person; running evo deploy apply without --vm-id and without --yes shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (evo vm delete %s from the same folder) — ask the person.",
+					"Новой ВМ нужно новое согласие: спросите человека; запуск evo deploy apply без --vm-id и без --yes покажет превью. Прерванный запуск мог оставить floating IP и запись этой ВМ в папке: убирать ли их (evo vm delete %s из той же папки) — спросите человека.",
+					id))
+		default:
+			return clierrors.New(clierrors.CodeVMNotFound, msg,
+				i18n.Tf("A new VM needs a new consent: ask the person; running %[1]s without --vm-id and without --yes shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (evo vm delete %[2]s from the same folder) — ask the person.",
+					"Новой ВМ нужно новое согласие: спросите человека; запуск %[1]s без --vm-id и без --yes покажет превью. Прерванный запуск мог оставить floating IP и запись этой ВМ в папке: убирать ли их (evo vm delete %[2]s из той же папки) — спросите человека.",
+					tool, id))
+		}
+	}
+	return clierrors.New(clierrors.CodeVMNotFound, msg,
 		i18n.Tf("A new VM needs a new consent: ask the person; a call of %[1]s without %[2]s and without confirmed shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (destroy vm_id=%[3]s from the same folder) — ask the person.",
 			"Новой ВМ нужно новое согласие: спросите человека; вызов %[1]s без %[2]s и без confirmed покажет превью. Оборванный вызов мог оставить floating IP и запись этой ВМ в папке: убирать ли их (destroy vm_id=%[3]s из той же папки) — спросите человека.",
 			tool, continuedVMArg, id))
 }
 
-func continuedVMRecordMissingError(id string) error {
-	return clierrors.New(clierrors.CodeVMNotFound,
-		i18n.Tf("the local creating record for VM %s is no longer present in this folder; no new VM was created",
-			"локальная запись о создании ВМ %s больше не найдена в этой папке; новая ВМ не создана", id),
+func continuedVMRecordMissingError(id string, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	msg := i18n.Tf("the local creating record for VM %s is no longer present in this folder; no new VM was created",
+		"локальная запись о создании ВМ %s больше не найдена в этой папке; новая ВМ не создана", id)
+	if cli {
+		return clierrors.New(clierrors.CodeVMNotFound, msg,
+			i18n.Tf("Check VM %[1]s with evo vm get %[1]s and ask the person before creating or deleting a VM.",
+				"Проверьте ВМ %[1]s командой evo vm get %[1]s и спросите человека перед созданием или удалением ВМ.", id))
+	}
+	return clierrors.New(clierrors.CodeVMNotFound, msg,
 		i18n.Tf("Check VM %[1]s with vm_get (or evo vm get %[1]s) and ask the person before creating or deleting a VM.",
-			"Проверьте ВМ %[1]s командой evo vm get %[1]s и спросите человека перед созданием или удалением ВМ.", id))
+			"Проверьте ВМ %[1]s через vm_get (или evo vm get %[1]s) и спросите человека перед созданием или удалением ВМ.", id))
 }
 
-func continuedVMNameMismatchError(tool, id, actualName, wantName string) error {
+func continuedVMNameMismatchError(tool, id, actualName, wantName string, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if cli {
+		hint := i18n.T("Re-run the command with the same VM name and --vm-id from the previous output.",
+			"Повторите команду с тем же именем ВМ и --vm-id из предыдущего вывода.")
+		if tool == "provision" {
+			return clierrors.New(clierrors.CodeUsage, i18n.Tf("VM %s does not match the requested name", "имя ВМ %s не совпадает с запрошенным", quoteCloud(id)), hint)
+		}
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("--vm-id %s is VM %q, and the call names %q: the step goes on with the VM it was given, under its name", "--vm-id %s — это ВМ %q, а вызов называет %q: шаг продолжает ту ВМ, что ему дана, под её именем", id, actualName, wantName),
+			hint)
+	}
 	if tool == "provision" {
 		return clierrors.New(clierrors.CodeUsage, i18n.Tf("VM %s does not match the requested name", "имя ВМ %s не совпадает с запрошенным", quoteCloud(id)),
 			i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
@@ -244,12 +308,13 @@ func continuedVMNameMismatchError(tool, id, actualName, wantName string) error {
 }
 
 func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string]any, name string) error {
+	cli := callerOf(ctx) != nil
 	id := stringArg(args, continuedVMArg)
 	if id == "" {
 		return nil
 	}
 	if !isUUID(id) {
-		return continuedVMInvalidIDError(id)
+		return continuedVMInvalidIDError(id, cli)
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
@@ -258,7 +323,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	vm, err := eng.Cloud.GetVM(ctx, id)
 	var ce *clierrors.CLIError
 	if stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
-		return continuedVMGoneError(tool, id)
+		return continuedVMGoneError(tool, id, cli)
 	}
 	if err != nil {
 		if tool == "provision" {
@@ -274,7 +339,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the requested ID", "ID в ответе облака не совпадает с запрошенным ID ВМ"), "")
 	}
 	if name != "" && vm.Name != "" && vm.Name != name {
-		return continuedVMNameMismatchError(tool, id, vm.Name, name)
+		return continuedVMNameMismatchError(tool, id, vm.Name, name, cli)
 	}
 	return nil
 }

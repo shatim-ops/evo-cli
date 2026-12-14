@@ -6,12 +6,12 @@ package iamadmin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"time"
 
-	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 )
@@ -205,8 +205,7 @@ func (c *Client) RoleID(ctx context.Context, customerID, name string) (string, e
 			return id, nil
 		}
 	}
-	return "", clierrors.New(clierrors.CodeNotFound,
-		i18n.Tf("iam: no product role %s", "iam: продуктовая роль %s не найдена", name), "")
+	return "", errors.New(i18n.Tf("iam: no product role %s", "iam: продуктовая роль %s не найдена", name))
 }
 
 // NewKey is an access key just created: its secret is in this answer only.

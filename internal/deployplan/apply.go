@@ -105,6 +105,10 @@ type ApplyOptions struct {
 	OnAccepted func(vmID string) error
 	// PollInterval overrides the VM polling interval when positive (defaults to pollInterval).
 	PollInterval time.Duration
+	// CLI reports that the caller is the CLI (not MCP), so recovery messages
+	// emit CLI commands (evo deploy apply, evo vm get, evo vm delete, evo vm list)
+	// instead of MCP tool names.
+	CLI bool
 }
 
 // PlanPasswordFields returns the dynamic access-password metadata fields that
@@ -180,16 +184,24 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 
 	adoptVM := func(existing *provision.VM, note string) (*ApplyResult, error) {
 		if provision.VMFailed(existing.Status) {
+			errNote := i18n.T("a VM with this name already exists in error state; whether to delete it (destroy) before a retry — ask the person", "ВМ с этим именем уже существует в состоянии ошибки; удалять ли её перед повтором — спросите человека")
+			if opts.CLI {
+				errNote = i18n.T("a VM with this name already exists in error state; whether to delete it before a retry — ask the person", "ВМ с этим именем уже существует в состоянии ошибки; удалять ли её перед повтором — спросите человека")
+			}
 			return &ApplyResult{
 				VMID:    existing.ID,
 				Status:  "error",
 				Adopted: true,
-				Note:    i18n.T("a VM with this name already exists in error state; whether to delete it (destroy) before a retry — ask the person", "ВМ с этим именем уже существует в состоянии ошибки; удалять ли её перед повтором — спросите человека"),
+				Note:    errNote,
 			}, nil
 		}
 		// Adopt only the plan's own VM: one with the same name in another
 		// zone is someone else's (QA r3 R8).
 		if z := existing.ZoneID(); z != "" && plan.VM.Zone.ID != "" && z != plan.VM.Zone.ID {
+			if opts.CLI {
+				return nil, fmt.Errorf(i18n.T("a VM named %q already exists in another availability zone (%q); nothing was created — choose another name in evo deploy plan",
+					"ВМ с именем %q уже есть в другой зоне доступности (%q); ничего не создано — выберите другое имя в evo deploy plan"), plan.VM.Name, z)
+			}
 			return nil, fmt.Errorf(i18n.T("a VM named %q already exists in another availability zone (%q); nothing was created — choose another name in deploy_plan",
 				"ВМ с именем %q уже есть в другой зоне доступности (%q); ничего не создано — выберите другое имя в evo deploy plan"), plan.VM.Name, z)
 		}
@@ -202,7 +214,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		switch existing.Status {
 		case "", "running", "active", "creating", "building", "starting", "pending":
 			show.step(i18n.Tf("Adopting VM %s: it already exists…", "Беру ВМ %s: она уже есть…", plan.VM.Name))
-			res, err := finishApply(ctx, cloud, plan, existing, start, pollTimeout, opts.PollInterval, until, show, note)
+			res, err := finishApply(ctx, cloud, plan, existing, start, pollTimeout, opts.PollInterval, until, show, note, opts.CLI)
 			if res != nil {
 				res.Adopted = true
 			}
@@ -210,6 +222,10 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		}
 		ip, fipID := attachedFloatingIP(ctx, cloud, existing.ID)
 		safeStatus := provision.SafeVMStatus(existing.Status)
+		stoppedNote := i18n.Tf("%s; it is %s: start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person", "%s; её состояние — %s: запустите её в консоли Cloud.ru, затем повторите evo deploy apply; удалять ли её вместо этого — спросите человека", note, strconv.Quote(safeStatus))
+		if opts.CLI {
+			stoppedNote = i18n.Tf("%s; it is %s: start it in the Cloud.ru console, then re-run evo deploy apply; whether to delete it instead — ask the person", "%s; её состояние — %s: запустите её в консоли Cloud.ru, затем повторите evo deploy apply; удалять ли её вместо этого — спросите человека", note, strconv.Quote(safeStatus))
+		}
 		return &ApplyResult{
 			VMID:         existing.ID,
 			Status:       safeStatus,
@@ -218,7 +234,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			SSH:          sshString(plan.SSH.Login, ip),
 			ElapsedSec:   int(clock.Since(start).Seconds()),
 			Adopted:      true,
-			Note:         i18n.Tf("%s; it is %s: start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person", "%s; её состояние — %s: запустите её в консоли Cloud.ru, затем повторите evo deploy apply; удалять ли её вместо этого — спросите человека", note, strconv.Quote(safeStatus)),
+			Note:         stoppedNote,
 		}, nil
 	}
 
@@ -233,6 +249,9 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if opts.ContinuedVMID != "" {
 		existing, lookErr := findVMByID(ctx, cloud, plan.ProjectID, opts.ContinuedVMID)
 		if lookErr != nil {
+			if opts.CLI {
+				return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry evo deploy apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
+			}
 			return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry deploy_apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
 		}
 		if existing == nil {
@@ -252,6 +271,9 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if lookErr != nil {
 		// Unknown is not "absent": creating now could make a second
 		// billed VM next to one a lost answer already created (QA H5).
+		if opts.CLI {
+			return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry evo deploy apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
+		}
 		return nil, fmt.Errorf(i18n.T("cannot check whether VM %q already exists (%w); nothing was created — retry deploy_apply", "не удалось проверить, есть ли уже ВМ %q (%w); ничего не создано — повторите evo deploy apply"), plan.VM.Name, lookErr)
 	}
 	if existing != nil && !ownVM(plan, existing) {
@@ -378,7 +400,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 				Status:     "interrupted",
 				LostCreate: true,
 				ElapsedSec: int(clock.Since(start).Seconds()),
-			}, lostCreateFoundError(found.ID, err, req.SecretMetadata)
+			}, lostCreateFoundError(found.ID, err, req.SecretMetadata, opts.CLI)
 		}
 		return nil, safeUnknownCreateError(err, req.SecretMetadata)
 	}
@@ -394,7 +416,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	}
 
 	show.done(i18n.Tf("Request accepted: VM %s, id %q", "Запрос принят: ВМ %s, id %q", plan.VM.Name, vm.ID))
-	return finishApply(ctx, cloud, plan, vm, start, pollTimeout, opts.PollInterval, until, show, "")
+	return finishApply(ctx, cloud, plan, vm, start, pollTimeout, opts.PollInterval, until, show, "", opts.CLI)
 }
 
 func collectSensitiveValues(password string, extra []string, meta map[string]string, plan *Plan) []string {
@@ -499,12 +521,25 @@ func safeUnknownCreateError(err error, secret bool) error {
 	return clierrors.New(code, i18n.T("the VM creation outcome is unknown", "результат создания ВМ неизвестен"), hint)
 }
 
-func lostCreateFoundError(vmID string, err error, secret bool) error {
+func lostCreateFoundError(vmID string, err error, secret bool, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if !secret {
 		if projectscope.IsUUID(vmID) {
+			if cli {
+				return fmt.Errorf(i18n.T(
+					"VM %[1]s was created, but the create call failed; it is billed — re-run evo deploy apply with the same plan_id to finish (the VM is adopted, not recreated), check it with evo vm get %[1]s; whether to delete it instead (evo vm delete %[1]s) — ask the person: %[2]w",
+					"ВМ %[1]s создана, но запрос создания завершился ошибкой; она оплачивается — повторите evo deploy apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
+					vmID, err)
+			}
 			return fmt.Errorf(i18n.T(
 				"VM %q was created, but the create call failed; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy vm_id %[1]s) — ask the person: %[2]w",
 				"ВМ %[1]s создана, но запрос создания завершился ошибкой; она оплачивается — повторите evo deploy apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
+				vmID, err)
+		}
+		if cli {
+			return fmt.Errorf(i18n.T(
+				"VM %q was created, but the create call failed; it is billed, and its ID is not a valid UUID — check the VM list in this project with evo vm list and ask the person before creating or deleting a VM: %w",
+				"ВМ %q создана, но запрос создания завершился ошибкой; она оплачивается, но её ID не имеет формата UUID — сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ: %w"),
 				vmID, err)
 		}
 		return fmt.Errorf(i18n.T(
@@ -518,9 +553,21 @@ func lostCreateFoundError(vmID string, err error, secret bool) error {
 	}
 	var msg string
 	if projectscope.IsUUID(vmID) {
+		if cli {
+			msg = i18n.Tf(
+				"VM %[1]s was created, but the create response was lost; it is billed — re-run evo deploy apply with the same plan_id to finish (the VM is adopted, not recreated), check it with evo vm get %[1]s; whether to delete it instead (evo vm delete %[1]s) — ask the person",
+				"ВМ %[1]s создана, но ответ создания потерян; она оплачивается — повторите evo deploy apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека",
+				vmID)
+		} else {
+			msg = i18n.Tf(
+				"VM %q was created, but the create response was lost; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy vm_id %[1]s) — ask the person",
+				"ВМ %[1]s создана, но ответ создания потерян; она оплачивается — повторите evo deploy apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека",
+				vmID)
+		}
+	} else if cli {
 		msg = i18n.Tf(
-			"VM %q was created, but the create response was lost; it is billed — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy vm_id %[1]s) — ask the person",
-			"ВМ %[1]s создана, но ответ создания потерян; она оплачивается — повторите evo deploy apply с тем же plan_id, чтобы завершить (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека",
+			"VM %q was created, but the create response was lost; it is billed, and its ID is not a valid UUID — check the VM list in this project with evo vm list and ask the person before creating or deleting a VM",
+			"ВМ %q создана, но ответ создания потерян; она оплачивается, но её ID не имеет формата UUID — сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ",
 			vmID)
 	} else {
 		msg = i18n.Tf(
@@ -541,7 +588,8 @@ func isUUID(s string) bool { return projectscope.IsUUID(s) }
 // finishApply waits for the VM to run, then gives it its floating IP, waits
 // for SSH and opens the plan's ports — for a VM just created and for one a
 // retry adopts. note goes first in the answer's note.
-func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *provision.VM, start time.Time, pollTimeout, interval time.Duration, until time.Time, show *Progress, note string) (*ApplyResult, error) {
+func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *provision.VM, start time.Time, pollTimeout, interval time.Duration, until time.Time, show *Progress, note string, cliFlag ...bool) (*ApplyResult, error) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	// Cancelled from here on (the MCP client went away or cancelled the
 	// call): the VM exists and is billed. The result names it, so the
 	// caller can record it in the state, together with an error that says
@@ -553,10 +601,22 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 		}
 		vmID := vm.ID
 		if isUUID(vmID) {
+			if cli {
+				return res, fmt.Errorf(i18n.T(
+					"VM %[1]s was created, but evo deploy apply was interrupted; it is still running — re-run evo deploy apply with the same plan_id to finish (the VM is adopted, not recreated), check it with evo vm get %[1]s; whether to delete it instead (evo vm delete %[1]s) — ask the person: %[2]w",
+					"ВМ %[1]s создана, но выполнение evo deploy apply было прервано; ВМ продолжает работать — повторите evo deploy apply с тем же plan_id для завершения (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
+					vmID, ctx.Err())
+			}
 			return res, fmt.Errorf(i18n.T(
 				"VM %s was created, but deploy_apply was interrupted; it is still running — call deploy_apply again with the same plan_id to finish (the VM is adopted, not recreated), check it with vm_get; whether to delete it instead (destroy) — ask the person: %w",
 				"ВМ %[1]s создана, но выполнение evo deploy apply было прервано; ВМ продолжает работать — повторите evo deploy apply с тем же plan_id для завершения (ВМ будет подхвачена, а не создана заново), проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека: %[2]w"),
 				vmID, ctx.Err())
+		}
+		if cli {
+			return res, fmt.Errorf(i18n.T(
+				"VM %s was created, but evo deploy apply was interrupted; it is still billed, and its ID is not a valid UUID — check the VM list in this project with evo vm list and ask the person before creating or deleting a VM: %w",
+				"ВМ %s создана, но выполнение evo deploy apply было прервано; ВМ оплачивается, но её ID не имеет формата UUID — сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ: %w"),
+				strconv.Quote(vmID), ctx.Err())
 		}
 		return res, fmt.Errorf(i18n.T(
 			"VM %s was created, but deploy_apply was interrupted; it is still billed, and its ID is not a valid UUID — check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM: %w",
@@ -601,10 +661,14 @@ poll:
 				ElapsedSec: int(clock.Since(start).Seconds()),
 			}, nil
 		case <-deadline:
+			timeoutNote := i18n.Tf("VM did not reach running within %s; check status later with the status tool", "ВМ не перешла в состояние running за %s; проверьте состояние позже командой evo status", pollTimeout)
+			if cli {
+				timeoutNote = i18n.Tf("VM did not reach running within %s; check status later with evo status", "ВМ не перешла в состояние running за %s; проверьте состояние позже командой evo status", pollTimeout)
+			}
 			return &ApplyResult{
 				VMID: vm.ID, Status: "timeout",
 				ElapsedSec: int(clock.Since(start).Seconds()),
-				Note:       i18n.Tf("VM did not reach running within %s; check status later with the status tool", "ВМ не перешла в состояние running за %s; проверьте состояние позже командой evo status", pollTimeout),
+				Note:       timeoutNote,
 			}, nil
 		case <-ticker.C:
 			cur, e := cloud.GetVM(ctx, vm.ID)
@@ -622,10 +686,14 @@ poll:
 				break poll
 			}
 			if provision.VMFailed(cur.Status) {
+				failNote := i18n.Tf("VM entered state %s; whether to delete it (destroy) and retry — ask the person", "ВМ перешла в состояние %s; удалять ли её и повторять ли попытку — спросите человека", strconv.Quote(safeStatus))
+				if cli {
+					failNote = i18n.Tf("VM entered state %s; whether to delete it and retry — ask the person", "ВМ перешла в состояние %s; удалять ли её и повторять ли попытку — спросите человека", strconv.Quote(safeStatus))
+				}
 				return &ApplyResult{
 					VMID: vm.ID, Status: "error",
 					ElapsedSec: int(clock.Since(start).Seconds()),
-					Note:       i18n.Tf("VM entered state %s; whether to delete it (destroy) and retry — ask the person", "ВМ перешла в состояние %s; удалять ли её и повторять ли попытку — спросите человека", strconv.Quote(safeStatus)),
+					Note:       failNote,
 				}, nil
 			}
 		}

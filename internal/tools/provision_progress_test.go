@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -73,8 +75,13 @@ func (c *progressCloud) GetVM(context.Context, string) (*provision.VM, error) {
 	}
 	return &provision.VM{ID: c.vmID(), Status: st}, nil
 }
-func (*progressCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "fip-boot", IPAddress: "203.0.113.9", State: "in_use"}, nil
+func (c *progressCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        "fip-boot",
+		IPAddress: "203.0.113.9",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":` + strconv.Quote(c.vmID()) + `}`),
+	}, nil
 }
 func (c *progressCloud) AddSecurityGroupRule(_ context.Context, _, _ string, rule provision.SGRule) (*provision.SGRule, error) {
 	c.mu.Lock()
@@ -249,13 +256,8 @@ func TestProvisionProgress_LiveLineClosedOnEveryExit(t *testing.T) {
 				if err := json.Unmarshal([]byte(text), &cliAns); err != nil {
 					t.Fatalf("CLI answer JSON: %v\n%s", err, text)
 				}
-				if err := json.Unmarshal([]byte(mcp), &mcpAns); err != nil {
+				if err := json.Unmarshal([]byte(inDir(mcp, mcpDir, dir)), &mcpAns); err != nil {
 					t.Fatalf("MCP answer JSON: %v\n%s", err, mcp)
-				}
-				for _, k := range []string{"reason", "vm_id", "status"} {
-					if cliAns[k] != mcpAns[k] {
-						t.Errorf("field %s differs: CLI=%v MCP=%v", k, cliAns[k], mcpAns[k])
-					}
 				}
 				cliErrText, _ := cliAns["error"].(string)
 				mcpErrText, _ := mcpAns["error"].(string)
@@ -272,6 +274,15 @@ func TestProvisionProgress_LiveLineClosedOnEveryExit(t *testing.T) {
 				}
 				if !strings.Contains(mcpErrText, "destroy vm_id "+id) || !strings.Contains(mcpErrText, "ask the person") {
 					t.Errorf("MCP EN error missing MCP recovery hint: %s", mcpErrText)
+				}
+				// Compare the entire normalized CLI and MCP JSON payload,
+				// excluding only surface-specific human-readable prose fields.
+				for _, proseKey := range []string{"error", "hint", "message"} {
+					delete(cliAns, proseKey)
+					delete(mcpAns, proseKey)
+				}
+				if !reflect.DeepEqual(cliAns, mcpAns) {
+					t.Errorf("non-prose answer fields differ from MCP's:\nCLI %#v\nMCP %#v\nraw CLI: %s\nraw MCP: %s", cliAns, mcpAns, text, mcp)
 				}
 			}
 			stateHasVM(t, mcpDir, "00000000-0000-4000-8000-0000000000b7")

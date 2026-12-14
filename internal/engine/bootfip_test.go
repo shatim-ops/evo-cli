@@ -217,18 +217,24 @@ func TestAssignFloatingIP_AfterAYesAnotherName(t *testing.T) {
 
 type fipAttachTestCloud struct {
 	*mockCloudAPI
-	mu        sync.Mutex
-	vmID      string
-	fip       *provision.FloatingIP
-	afterPut  *provision.FloatingIP
-	attachErr error
-	puts      int
+	mu           sync.Mutex
+	vmID         string
+	fip          *provision.FloatingIP
+	afterPut     *provision.FloatingIP
+	afterPutSeq  []*provision.FloatingIP
+	putResp      *provision.FloatingIP
+	attachErr    error
+	puts         int
+	createVMs    int
+	createFIPs   int
+	getsAfterPut int
 }
 
 func (c *fipAttachTestCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.mu.Lock()
 	c.createReq = req
 	c.createCalled = true
+	c.createVMs++
 	id := c.vmID
 	c.mu.Unlock()
 	return &provision.VM{ID: id, Name: req.Name, Status: "creating"}, nil
@@ -241,6 +247,7 @@ func (c *fipAttachTestCloud) GetVM(_ context.Context, id string) (*provision.VM,
 func (c *fipAttachTestCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.createFIPs++
 	cp := *c.fip
 	if cp.Name == "" {
 		cp.Name = req.Name
@@ -251,9 +258,20 @@ func (c *fipAttachTestCloud) CreateFloatingIP(_ context.Context, req provision.C
 func (c *fipAttachTestCloud) GetFloatingIP(_ context.Context, _ string) (*provision.FloatingIP, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.puts > 0 && c.afterPut != nil {
-		cp := *c.afterPut
-		return &cp, nil
+	if c.puts > 0 {
+		idx := c.getsAfterPut
+		c.getsAfterPut++
+		if len(c.afterPutSeq) > 0 {
+			if idx >= len(c.afterPutSeq) {
+				idx = len(c.afterPutSeq) - 1
+			}
+			cp := *c.afterPutSeq[idx]
+			return &cp, nil
+		}
+		if c.afterPut != nil {
+			cp := *c.afterPut
+			return &cp, nil
+		}
 	}
 	cp := *c.fip
 	return &cp, nil
@@ -265,6 +283,10 @@ func (c *fipAttachTestCloud) AttachFloatingIP(_ context.Context, _, _, _, _ stri
 	c.puts++
 	if c.attachErr != nil {
 		return nil, c.attachErr
+	}
+	if c.putResp != nil {
+		cp := *c.putResp
+		return &cp, nil
 	}
 	if c.afterPut != nil {
 		cp := *c.afterPut
@@ -471,5 +493,248 @@ func TestDeploy_FIPAttach500_ResumedFromProvisionedStopsBeforeSSH(t *testing.T) 
 		if !strings.Contains(ce.Message+"\n"+ce.Hint, want) {
 			t.Errorf("resumed MCP error missing %q:\n%s\n%s", want, ce.Message, ce.Hint)
 		}
+	}
+}
+
+// An incomplete floating IP card (state=in_use, no vm or interface binding)
+// must NOT be treated as confirmed in waitBootFIP or after PUT: deploy stops
+// before SSH with API_ERROR, status=partial, empty VMIP, and keeps FloatingIPID.
+func TestDeploy_WaitBootFIP_IncompleteCardWithoutBindingStopsBeforeSSH(t *testing.T) {
+	const vmUUID = "00000000-0000-4000-8000-00000000e401"
+	const fipUUID = "00000000-0000-4000-8000-00000000e402"
+
+	cloud := &fipAttachTestCloud{
+		mockCloudAPI: &mockCloudAPI{},
+		vmID:         vmUUID,
+		fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.14", State: "in_use"},
+		putResp:      &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.14", State: "in_use"},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+	eng.Cloud = cloud
+
+	err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+	if err == nil {
+		t.Fatalf("deploy succeeded on incomplete floating IP card without vm/interface binding")
+	}
+	if dep.connectCalled {
+		t.Fatalf("SSH must not be attempted when floating IP binding is unconfirmed")
+	}
+	var ce *clerrors.CLIError
+	if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+		t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+	}
+	if clerrors.ExitCode(err) != clerrors.ExitAPI {
+		t.Fatalf("exit code = %d, want %d", clerrors.ExitCode(err), clerrors.ExitAPI)
+	}
+	a := readActive(t, dir)
+	if a == nil || a.VMID != vmUUID || a.FloatingIPID != fipUUID || a.VMIP != "" || a.Status != "provisioned" {
+		t.Fatalf("state = %+v, want vm=%s fip=%s empty VMIP and status=provisioned", a, vmUUID, fipUUID)
+	}
+}
+
+// Empty 204-style PUT response triggers bounded control reads; when a control
+// read confirms binding to the VM's primary interface, deploy proceeds to SSH.
+func TestDeploy_AttachFloatingIP_EmptyPUTResponseConfirmedOnControlReadContinues(t *testing.T) {
+	const vmUUID = "00000000-0000-4000-8000-00000000e501"
+	const fipUUID = "00000000-0000-4000-8000-00000000e502"
+
+	cloud := &fipAttachTestCloud{
+		mockCloudAPI: &mockCloudAPI{},
+		vmID:         vmUUID,
+		fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.15", State: "available"},
+		putResp:      &provision.FloatingIP{ID: fipUUID}, // simulates 204 / empty PUT body
+		afterPutSeq: []*provision.FloatingIP{
+			{ID: fipUUID, IPAddress: "192.0.2.15", State: "attaching"},
+			{ID: fipUUID, IPAddress: "192.0.2.15", State: "in_use", Interface: json.RawMessage(`{"id":"iface-1"}`)},
+		},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+	eng.Cloud = cloud
+
+	if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+		t.Fatalf("deploy failed despite control read confirming attachment: %v", err)
+	}
+	if cloud.puts != 1 || cloud.getsAfterPut != 2 {
+		t.Fatalf("puts=%d getsAfterPut=%d, want puts=1 getsAfterPut=2", cloud.puts, cloud.getsAfterPut)
+	}
+	if !dep.connectCalled {
+		t.Fatalf("expected SSH deploy after confirmed control read")
+	}
+	a := readActive(t, dir)
+	if a == nil || a.VMIP != "192.0.2.15" || a.FloatingIPID != fipUUID || a.Status != "running" {
+		t.Fatalf("state = %+v, want running with confirmed IP 192.0.2.15", a)
+	}
+}
+
+// Empty 204-style PUT response whose bounded control reads never confirm
+// binding must stop before SSH, keep FloatingIPID, and leave VMIP empty.
+func TestDeploy_AttachFloatingIP_EmptyPUTResponseNeverConfirmedStopsBeforeSSH(t *testing.T) {
+	const vmUUID = "00000000-0000-4000-8000-00000000e601"
+	const fipUUID = "00000000-0000-4000-8000-00000000e602"
+
+	cloud := &fipAttachTestCloud{
+		mockCloudAPI: &mockCloudAPI{},
+		vmID:         vmUUID,
+		fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.16", State: "available"},
+		putResp:      &provision.FloatingIP{ID: fipUUID}, // 204 / empty PUT body
+		afterPut:     &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.16", State: "attaching"},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+	eng.Cloud = cloud
+
+	err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+	if err == nil {
+		t.Fatalf("deploy succeeded despite unconfirmed empty PUT response")
+	}
+	if cloud.puts != 1 || cloud.getsAfterPut != 3 {
+		t.Fatalf("puts=%d getsAfterPut=%d, want puts=1 bounded getsAfterPut=3", cloud.puts, cloud.getsAfterPut)
+	}
+	if dep.connectCalled {
+		t.Fatalf("SSH must not be attempted when empty PUT response is not confirmed")
+	}
+	var ce *clerrors.CLIError
+	if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+		t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+	}
+	a := readActive(t, dir)
+	if a == nil || a.FloatingIPID != fipUUID || a.VMIP != "" || a.Status != "provisioned" {
+		t.Fatalf("state = %+v, want saved FloatingIPID, empty VMIP, status=provisioned", a)
+	}
+}
+
+// recoverFloatingIP must reject both an incomplete card (no vm/interface) and
+// a floating IP bound to another VM, without reserving a second address (D107).
+func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP(t *testing.T) {
+	const vmUUID = "00000000-0000-4000-8000-00000000e701"
+	const otherVM = "00000000-0000-4000-8000-00000000e799"
+	const fipUUID = "00000000-0000-4000-8000-00000000e702"
+
+	for _, tc := range []struct {
+		name     string
+		fip      *provision.FloatingIP
+		wantPuts int
+	}{
+		{
+			name:     "incomplete_card_no_binding",
+			fip:      &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.17", State: "in_use"},
+			wantPuts: 1,
+		},
+		{
+			name: "bound_to_other_vm",
+			fip: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.17",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + otherVM + `"}`),
+			},
+			wantPuts: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &fipAttachTestCloud{
+				mockCloudAPI: &mockCloudAPI{},
+				vmID:         vmUUID,
+				fip:          tc.fip,
+				putResp:      &provision.FloatingIP{ID: fipUUID},
+			}
+			dep := newMockDeployer()
+			eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+			eng.Cloud = cloud
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:           vmUUID,
+				VMID:         vmUUID,
+				FloatingIPID: fipUUID,
+				ProjectID:    eng.Config.ProjectID,
+				Region:       testZoneID,
+				SSHUser:      "user1",
+				Status:       "provisioned",
+				ComposeHash:  "old",
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+			if err == nil {
+				t.Fatalf("deploy succeeded on %s", tc.name)
+			}
+			if cloud.createFIPs != 0 {
+				t.Fatalf("CreateFloatingIP calls = %d, want 0 (must not reserve a second FIP)", cloud.createFIPs)
+			}
+			if cloud.puts != tc.wantPuts {
+				t.Fatalf("AttachFloatingIP calls = %d, want %d", cloud.puts, tc.wantPuts)
+			}
+			if dep.connectCalled {
+				t.Fatalf("SSH must not be attempted on %s", tc.name)
+			}
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+				t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+			}
+			a := readActive(t, dir)
+			if a == nil || a.FloatingIPID != fipUUID || a.VMIP != "" || a.Status != "provisioned" {
+				t.Fatalf("state = %+v, want saved FloatingIPID, empty VMIP, status=provisioned", a)
+			}
+		})
+	}
+}
+
+// Re-running deploy after an unconfirmed PUT once the cloud confirms the
+// recorded floating IP on the VM must reuse both the VM and the recorded FIP
+// without reserving a second address or sending another PUT.
+func TestDeploy_FIPUnconfirmed_RerunAfterCloudConfirmsReusesSameFIP(t *testing.T) {
+	const vmUUID = "00000000-0000-4000-8000-00000000e801"
+	const fipUUID = "00000000-0000-4000-8000-00000000e802"
+
+	cloud := &fipAttachTestCloud{
+		mockCloudAPI: &mockCloudAPI{},
+		vmID:         vmUUID,
+		fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.18", State: "available"},
+		putResp:      &provision.FloatingIP{ID: fipUUID},
+		afterPut:     &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.18", State: "attaching"},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+	eng.Cloud = cloud
+	opts := newDeployOpts(t, dir)
+
+	// First run: PUT response is empty and control reads remain unconfirmed.
+	if err := eng.Deploy(context.Background(), opts); err == nil {
+		t.Fatalf("first deploy succeeded despite unconfirmed attachment")
+	}
+	if dep.connectCalled {
+		t.Fatalf("SSH must not run on first unconfirmed deploy")
+	}
+	if cloud.createVMs != 1 || cloud.createFIPs != 1 || cloud.puts != 1 {
+		t.Fatalf("after first run: createVMs=%d createFIPs=%d puts=%d, want 1/1/1", cloud.createVMs, cloud.createFIPs, cloud.puts)
+	}
+
+	// Cloud now confirms the same floating IP is in_use and bound to vmUUID.
+	cloud.mu.Lock()
+	cloud.afterPut = &provision.FloatingIP{
+		ID:        fipUUID,
+		IPAddress: "192.0.2.18",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+	}
+	cloud.mu.Unlock()
+
+	// Second run: adopts the recorded VM and confirmed FIP without new creates.
+	if err := eng.Deploy(context.Background(), opts); err != nil {
+		t.Fatalf("second deploy failed after cloud confirmed FIP: %v", err)
+	}
+	if cloud.createVMs != 1 || cloud.createFIPs != 1 || cloud.puts != 1 {
+		t.Fatalf("after rerun: createVMs=%d createFIPs=%d puts=%d, want 1/1/1", cloud.createVMs, cloud.createFIPs, cloud.puts)
+	}
+	if !dep.connectCalled {
+		t.Fatalf("expected SSH deploy to complete on rerun")
+	}
+	a := readActive(t, dir)
+	if a == nil || a.VMID != vmUUID || a.FloatingIPID != fipUUID || a.VMIP != "192.0.2.18" || a.Status != "running" {
+		t.Fatalf("state after rerun = %+v, want running with vm=%s fip=%s ip=192.0.2.18", a, vmUUID, fipUUID)
 	}
 }

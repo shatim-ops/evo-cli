@@ -82,7 +82,12 @@ func (*provisionCloud) ListFloatingIPs(context.Context, string) ([]*provision.Fl
 	return nil, nil
 }
 func (*provisionCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        "00000000-0000-4000-8000-0000000000d1",
+		IPAddress: "203.0.113.21",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-0000000000e1"}`),
+	}, nil
 }
 func (c *provisionCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.mu.Lock()

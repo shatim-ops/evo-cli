@@ -200,6 +200,7 @@ type faultFIP struct {
 	IP          string
 	State       string
 	VMID        string
+	IfaceID     string
 	deleted     bool
 	// settle and untilVM: see faultCloud.fipSettle. Until they run out
 	// reads show "creating"; State is the state once settled.
@@ -790,7 +791,14 @@ func (c *faultCloud) GetFloatingIP(_ context.Context, id string) (*provision.Flo
 			if c.fipDown {
 				st = "down"
 			}
-			return &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}, nil
+			fip := &provision.FloatingIP{ID: f.ID, Name: f.Name, Description: f.Description, IPAddress: f.IP, State: st}
+			if f.VMID != "" {
+				fip.VM = json.RawMessage(`{"id":` + strconv.Quote(f.VMID) + `}`)
+			}
+			if f.IfaceID != "" {
+				fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(f.IfaceID) + `}`)
+			}
+			return fip, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
@@ -850,7 +858,7 @@ func (c *faultCloud) DeleteFloatingIP(ctx context.Context, id, _ string) error {
 	return clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 }
 
-func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, _, _ string) (*provision.FloatingIP, error) {
+func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, _ string) (*provision.FloatingIP, error) {
 	// The write goes out, as the client of evo counts it
 	// (httpretry.CountWrites).
 	if err := httpretry.NoteWrite(ctx); err != nil {
@@ -870,7 +878,15 @@ func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, _, _ string
 				return nil, notNow("changed")
 			}
 			c.fips[i].State = "in_use"
-			return &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}, nil
+			c.fips[i].IfaceID = ifaceID
+			fip := &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}
+			if c.fips[i].VMID != "" {
+				fip.VM = json.RawMessage(`{"id":` + strconv.Quote(c.fips[i].VMID) + `}`)
+			}
+			if ifaceID != "" {
+				fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`)
+			}
+			return fip, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")

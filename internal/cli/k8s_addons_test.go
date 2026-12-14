@@ -44,6 +44,7 @@ type addonAPI struct {
 	poolVersion    string
 	addonsJSON     string
 	releasesBy     map[string]string
+	createResp     string
 }
 
 func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -120,7 +121,11 @@ func (a *addonAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.URL.Path == "/v3/clusterAddons" && r.Method == http.MethodPost:
 		b, _ := io.ReadAll(r.Body)
 		a.posts = append(a.posts, string(b))
-		_, _ = io.WriteString(w, `{"id":"op-7","resourceId":"ca-7","done":false}`)
+		if a.createResp != "" {
+			_, _ = io.WriteString(w, a.createResp)
+		} else {
+			_, _ = io.WriteString(w, `{"id":"op-7","resourceId":"ca-7","done":false}`)
+		}
 	default:
 		http.Error(w, `{"message":"not found"}`, 404)
 	}
@@ -629,6 +634,80 @@ func TestK8sAddAddon_ConfirmationAndConfigFile(t *testing.T) {
 	}
 	if len(api.posts) != 2 {
 		t.Errorf("a bad --config reached the API: %v", api.posts)
+	}
+}
+
+func TestK8sAddAddon_FailedOperation_CLIAndJSON_RUEN(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const bearerCanary = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.cli-secret-canary"
+	payload := `{"id":"op-9","done":true,"error":{"code":9,"message":"install rejected Bearer ` + bearerCanary + `"}}`
+
+	for _, tc := range []struct {
+		name       string
+		lang       string
+		asJSON     bool
+		wantMsg    string
+		wantRedact string
+	}{
+		{name: "en_text", lang: i18n.EN, wantMsg: `mk8s operation "op-9" failed:`, wantRedact: "Bearer [REDACTED]"},
+		{name: "ru_text", lang: i18n.RU, wantMsg: `операция mk8s "op-9" завершилась ошибкой:`, wantRedact: "Bearer [REDACTED]"},
+		{name: "json", lang: i18n.RU, asJSON: true, wantMsg: `mk8s operation "op-9" failed:`, wantRedact: "Bearer [REDACTED]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
+			api := withAddonAPI(t)
+			api.createResp = payload
+			i18n.SetLang(tc.lang)
+
+			args := []string{"--yes"}
+			if tc.asJSON {
+				args = append(args, "--json")
+			}
+			args = append(args, "k8s", "add-addon", addonClusterID, "cert-manager")
+			code, stdout, stderr := runCLI(t, "", args...)
+			if code != clerrors.ExitAPI {
+				t.Fatalf("exit code = %d, want %d (API_ERROR)\nstdout=%s\nstderr=%s", code, clerrors.ExitAPI, stdout, stderr)
+			}
+			combined := stdout + "\n" + stderr
+			for _, leak := range []string{bearerCanary, `{"code":9`} {
+				if strings.Contains(combined, leak) {
+					t.Errorf("CLI output leaked %q:\n%s", leak, combined)
+				}
+			}
+			if !strings.Contains(combined, tc.wantRedact) {
+				t.Errorf("expected %q in CLI output:\n%s", tc.wantRedact, combined)
+			}
+			if tc.asJSON {
+				var env struct {
+					Error struct {
+						Code    int            `json:"code"`
+						Reason  string         `json:"reason"`
+						Message string         `json:"message"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+				}
+				lines := strings.Split(strings.TrimSpace(stderr), "\n")
+				last := strings.TrimSpace(lines[len(lines)-1])
+				if err := json.Unmarshal([]byte(last), &env); err != nil {
+					t.Fatalf("invalid JSON error %q: %v", last, err)
+				}
+				if env.Error.Code != clerrors.ExitAPI || env.Error.Reason != clerrors.CodeAPIError {
+					t.Errorf("error = %+v, want code=%d reason=%s", env.Error, clerrors.ExitAPI, clerrors.CodeAPIError)
+				}
+				if env.Error.Details["operation_id"] != "op-9" {
+					t.Errorf("details.operation_id = %v, want op-9 (raw=%s)", env.Error.Details["operation_id"], stderr)
+				}
+				if !strings.Contains(env.Error.Message, tc.wantMsg) {
+					t.Errorf("error.message = %q, want substring %q", env.Error.Message, tc.wantMsg)
+				}
+				return
+			}
+			if !strings.Contains(combined, tc.wantMsg) {
+				t.Errorf("text output missing %q:\n%s", tc.wantMsg, combined)
+			}
+		})
 	}
 }
 

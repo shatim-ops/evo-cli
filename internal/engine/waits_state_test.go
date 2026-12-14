@@ -7,6 +7,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -31,7 +32,11 @@ func (c *fipStatesCloud) GetFloatingIP(context.Context, string) (*provision.Floa
 	if len(c.states) > 1 {
 		c.states = c.states[1:]
 	}
-	return &provision.FloatingIP{ID: "fip-1", IPAddress: "203.0.113.7", State: st}, nil
+	fip := &provision.FloatingIP{ID: "fip-1", IPAddress: "203.0.113.7", State: st}
+	if st == "in_use" {
+		fip.VM = json.RawMessage(`{"id":"vm-1"}`)
+	}
+	return fip, nil
 }
 
 // CLAUDE.md §6, axis 2 (release plan 1.5, «Ожидания без хода», #457): the

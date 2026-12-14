@@ -396,3 +396,112 @@ func (*lostAnswerCloud) PriceCalculation(context.Context, string, provision.Pric
 // errNoPriceAPI — ответ подделок на PriceCalculation: расчёт цены не
 // получен, превью и план показывают оценку по карте, как раньше.
 var errNoPriceAPI = errors.New("price-calculation: not in this fake")
+
+type cancelOnPollCloud struct {
+	applyCloud
+	vmID   string
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnPollCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	return &provision.VM{ID: c.vmID, Name: req.Name, Status: "creating"}, nil
+}
+
+func (c *cancelOnPollCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return &provision.VM{ID: id, Name: "x", Status: "creating"}, nil
+}
+
+func TestLostCreateAndInterrupted_CLIvsMCP_RUEN(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const vmUUID = "00000000-0000-4000-8000-0000000000c9"
+	cause := errors.New("connection reset")
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, cli := range []bool{true, false} {
+			surface := "mcp"
+			if cli {
+				surface = "cli"
+			}
+			t.Run("lost_create/"+surface+"/"+lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				for _, secret := range []bool{false, true} {
+					msg := lostCreateFoundError(vmUUID, cause, secret, cli).Error()
+					if cli {
+						want := []string{"evo deploy apply", "evo vm get " + vmUUID, "evo vm delete " + vmUUID}
+						if lang == i18n.RU {
+							want = append(want, "спросите человека")
+						} else {
+							want = append(want, "ask the person")
+						}
+						for _, w := range want {
+							if !strings.Contains(msg, w) {
+								t.Errorf("CLI %s (secret=%t) missing %q: %s", lang, secret, w, msg)
+							}
+						}
+						for _, deny := range []string{"deploy_apply", "vm_get", "destroy vm_id", "confirmed"} {
+							if strings.Contains(msg, deny) {
+								t.Errorf("CLI %s (secret=%t) leaked MCP token %q: %s", lang, secret, deny, msg)
+							}
+						}
+					} else if lang == i18n.EN {
+						for _, w := range []string{"deploy_apply", "vm_get", "destroy vm_id " + vmUUID, "ask the person"} {
+							if !strings.Contains(msg, w) {
+								t.Errorf("MCP EN (secret=%t) missing %q: %s", secret, w, msg)
+							}
+						}
+					}
+				}
+			})
+
+			t.Run("interrupted/"+surface+"/"+lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				c := &cancelOnPollCloud{vmID: vmUUID, cancel: cancel}
+				plan := &Plan{
+					PlanID:    "plan-0123456789ab",
+					ProjectID: "p-1",
+					CreatedAt: time.Now().Add(-time.Minute),
+					VM:        VMSpec{Name: "x"},
+				}
+				res, err := ApplyWithOptions(ctx, c, plan, time.Second, time.Time{}, nil, ApplyOptions{
+					PollInterval: time.Millisecond,
+					CLI:          cli,
+				})
+				if err == nil || res == nil || res.VMID != vmUUID {
+					t.Fatalf("got res=%+v err=%v, want interrupted with vmID=%s", res, err, vmUUID)
+				}
+				msg := err.Error()
+				if cli {
+					want := []string{"evo deploy apply", "evo vm get " + vmUUID, "evo vm delete " + vmUUID}
+					if lang == i18n.RU {
+						want = append(want, "спросите человека")
+					} else {
+						want = append(want, "ask the person")
+					}
+					for _, w := range want {
+						if !strings.Contains(msg, w) {
+							t.Errorf("CLI %s interrupted missing %q: %s", lang, w, msg)
+						}
+					}
+					for _, deny := range []string{"deploy_apply", "vm_get", "destroy vm_id", "(destroy)", "confirmed"} {
+						if strings.Contains(msg, deny) {
+							t.Errorf("CLI %s interrupted leaked MCP token %q: %s", lang, deny, msg)
+						}
+					}
+				} else if lang == i18n.EN {
+					for _, w := range []string{"deploy_apply", "vm_get", "(destroy)", "ask the person"} {
+						if !strings.Contains(msg, w) {
+							t.Errorf("MCP EN interrupted missing %q: %s", w, msg)
+						}
+					}
+				}
+			})
+		}
+	}
+}

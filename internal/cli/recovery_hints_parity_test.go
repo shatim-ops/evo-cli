@@ -5,9 +5,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -656,6 +660,301 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 		}
 		if !strings.Contains(ans.text, "HTTP 401") {
 			t.Errorf("MCP k8s_kubeconfig error missing HTTP 401: %s", ans.text)
+		}
+	})
+}
+
+type deployApplyScenarioCloud struct {
+	previewCloud
+	vmID        string
+	createErr   error
+	createdDesc string
+	listed      []*provision.VM
+	getErr      error
+	onGetVM     func()
+}
+
+func (c *deployApplyScenarioCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.createdDesc = req.Description
+	if c.createErr != nil {
+		c.listed = []*provision.VM{{
+			ID:                  c.vmID,
+			Name:                req.Name,
+			CreationDescription: req.Description,
+			Status:              "creating",
+			CreatedAt:           time.Now(),
+		}}
+		return nil, c.createErr
+	}
+	return &provision.VM{ID: c.vmID, Name: req.Name, CreationDescription: req.Description, Status: "creating"}, nil
+}
+
+func (c *deployApplyScenarioCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return c.listed, nil
+}
+
+func (c *deployApplyScenarioCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if c.onGetVM != nil {
+		c.onGetVM()
+	}
+	if c.getErr != nil {
+		return nil, c.getErr
+	}
+	return &provision.VM{ID: id, Name: "web-plan", Status: "creating"}, nil
+}
+
+func (c *deployApplyScenarioCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+
+func (c *deployApplyScenarioCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
+	return nil, nil
+}
+
+// End-to-end tests through the real CLI command handler (RU and EN) verifying
+// surface separation in deploy apply (lost response, cancellation) and
+// disappeared-VM continuation (vm create --vm-id and deploy apply --vm-id),
+// plus MCP parity preserving tool names and machine arguments.
+func TestDeployApplyAndProvision_LostCancelGone_RealCLI_RUEN(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmUUID = "00000000-0000-4000-8000-00000000c601"
+		planID = "plan-0123456789cd"
+	)
+
+	makePlan := func(t *testing.T, dir string) {
+		t.Helper()
+		p := &deployplan.Plan{
+			PlanID:    planID,
+			ProjectID: pvProject,
+			CreatedAt: time.Now(),
+			ExpiresAt: time.Now().Add(time.Hour),
+			VM: deployplan.VMSpec{
+				Name:   "web-plan",
+				Zone:   deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"},
+				Flavor: deployplan.FlavorSpec{ID: pvFlavor, Name: "lowcost10-2-4", VCPUs: 2, RAMGB: 4},
+				Image:  deployplan.RefSpec{ID: pvImage, Name: "Ubuntu 22.04"},
+				Disk:   deployplan.DiskSpec{SizeGB: 20, Type: "SSD"},
+			},
+			Network: deployplan.NetworkSpec{
+				SubnetID:        "00000000-0000-0000-0000-0000000000d1",
+				SecurityGroupID: "00000000-0000-0000-0000-0000000000c1",
+			},
+			SSH:                deployplan.SSHSpec{Login: "user1", KeyName: "user-key"},
+			PublicKey:          vmCreateOwnerKey,
+			CallerSSHKey:       true,
+			SSHKeyFingerprint:  deployplan.KeyFingerprint(vmCreateOwnerKey),
+			MetaSchemaVerified: true,
+			SSHKeyFields:       []string{"public_key"},
+			MetaStatic:         map[string]string{"public_key": vmCreateOwnerKey},
+		}
+		if err := deployplan.Save(dir, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setupEnv := func(t *testing.T, cloud provision.CloudAPI) string {
+		t.Helper()
+		dir := t.TempDir()
+		t.Chdir(dir)
+		isolateHome(t)
+		t.Setenv("USERPROFILE", dir)
+		t.Setenv("CLOUDRU_KEY_ID", fakeKeyID)
+		t.Setenv("CLOUDRU_SECRET", fakeSecret)
+		t.Setenv("CLOUDRU_PROJECT_ID", pvProject)
+		withCloud(t, cloud)
+		base := toolEngine
+		toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+			e, err := base(opts)
+			if err == nil {
+				e.Timings.VMPollInterval = time.Millisecond
+			}
+			return e, err
+		}
+		t.Cleanup(func() { toolEngine = base })
+		return dir
+	}
+
+	cliDeny := []string{"deploy_apply", "vm_get", "destroy vm_id", "confirmed"}
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run("deploy_apply_lost_create/"+lang, func(t *testing.T) {
+			cloud := &deployApplyScenarioCloud{
+				vmID:      vmUUID,
+				createErr: errors.New("connection reset by peer"),
+			}
+			dir := setupEnv(t, cloud)
+			makePlan(t, dir)
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			newProcess()
+
+			code, _, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes")
+			if code == 0 {
+				t.Fatalf("expected non-zero exit on lost create, got 0 (stderr=%q)", stderr)
+			}
+			want := []string{"evo deploy apply", "evo vm get " + vmUUID, "evo vm delete " + vmUUID}
+			if lang == i18n.RU {
+				want = append(want, "спросите человека")
+			} else {
+				want = append(want, "ask the person")
+			}
+			for _, w := range want {
+				if !strings.Contains(stderr, w) {
+					t.Errorf("CLI %s lost create missing %q:\n%s", lang, w, stderr)
+				}
+			}
+			for _, deny := range cliDeny {
+				if strings.Contains(stderr, deny) {
+					t.Errorf("CLI %s lost create leaked MCP token %q:\n%s", lang, deny, stderr)
+				}
+			}
+		})
+
+		t.Run("deploy_apply_cancelled/"+lang, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cloud := &deployApplyScenarioCloud{
+				vmID:    vmUUID,
+				onGetVM: cancel,
+			}
+			dir := setupEnv(t, cloud)
+			makePlan(t, dir)
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			newProcess()
+
+			oldTTY := confirm.StdinIsTTY
+			confirm.StdinIsTTY = func() bool { return false }
+			t.Cleanup(func() { confirm.StdinIsTTY = oldTTY })
+
+			root := newRootCmd()
+			root.SetArgs([]string{"deploy", "apply", planID, "--yes"})
+			var out, errOut bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&errOut)
+			_, err := root.ExecuteContextC(ctx)
+			if err == nil {
+				t.Fatalf("expected cancellation error, got nil (stdout=%q stderr=%q)", out.String(), errOut.String())
+			}
+			combined := errOut.String() + "\n" + err.Error()
+			want := []string{"evo deploy apply", "evo vm get " + vmUUID, "evo vm delete " + vmUUID}
+			if lang == i18n.RU {
+				want = append(want, "спросите человека")
+			} else {
+				want = append(want, "ask the person")
+			}
+			for _, w := range want {
+				if !strings.Contains(combined, w) {
+					t.Errorf("CLI %s cancelled missing %q:\n%s", lang, w, combined)
+				}
+			}
+			for _, deny := range append(append([]string(nil), cliDeny...), "(destroy)") {
+				if strings.Contains(combined, deny) {
+					t.Errorf("CLI %s cancelled leaked MCP token %q:\n%s", lang, deny, combined)
+				}
+			}
+		})
+
+		t.Run("vm_create_disappeared_vm/"+lang, func(t *testing.T) {
+			cloud := &deployApplyScenarioCloud{
+				vmID:   vmUUID,
+				getErr: clerrors.New(clerrors.CodeVMNotFound, "not found", ""),
+			}
+			setupEnv(t, cloud)
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			newProcess()
+
+			code, _, stderr := runCLI(t, "", "vm", "create", "web-plan", "--vm-id", vmUUID, "--yes", "--no-public-ip", "--image", "Ubuntu 22.04", "--region", pvZone, "--flavor", "lowcost10-2-4", "--meta", "public_key="+vmCreateOwnerKey)
+			if code != clerrors.ExitNotFound {
+				t.Fatalf("exit=%d want=%d\nstderr:\n%s", code, clerrors.ExitNotFound, stderr)
+			}
+			want := []string{"evo vm create", "--vm-id", "--yes", "evo vm delete " + vmUUID}
+			if lang == i18n.RU {
+				want = append(want, "спросите человека")
+			} else {
+				want = append(want, "ask the person")
+			}
+			for _, w := range want {
+				if !strings.Contains(stderr, w) {
+					t.Errorf("CLI %s vm create gone missing %q:\n%s", lang, w, stderr)
+				}
+			}
+			for _, deny := range append(append([]string(nil), cliDeny...), "provision") {
+				if strings.Contains(stderr, deny) {
+					t.Errorf("CLI %s vm create gone leaked MCP token %q:\n%s", lang, deny, stderr)
+				}
+			}
+		})
+
+		t.Run("deploy_apply_disappeared_vm/"+lang, func(t *testing.T) {
+			cloud := &deployApplyScenarioCloud{
+				vmID:   vmUUID,
+				getErr: clerrors.New(clerrors.CodeVMNotFound, "not found", ""),
+			}
+			dir := setupEnv(t, cloud)
+			makePlan(t, dir)
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			newProcess()
+
+			code, _, stderr := runCLI(t, "", "deploy", "apply", planID, "--vm-id", vmUUID, "--yes")
+			if code != clerrors.ExitNotFound {
+				t.Fatalf("exit=%d want=%d\nstderr:\n%s", code, clerrors.ExitNotFound, stderr)
+			}
+			want := []string{"evo deploy apply", "--vm-id", "--yes", "evo vm delete " + vmUUID}
+			if lang == i18n.RU {
+				want = append(want, "спросите человека")
+			} else {
+				want = append(want, "ask the person")
+			}
+			for _, w := range want {
+				if !strings.Contains(stderr, w) {
+					t.Errorf("CLI %s deploy apply gone missing %q:\n%s", lang, w, stderr)
+				}
+			}
+			for _, deny := range cliDeny {
+				if strings.Contains(stderr, deny) {
+					t.Errorf("CLI %s deploy apply gone leaked MCP token %q:\n%s", lang, deny, stderr)
+				}
+			}
+		})
+	}
+
+	t.Run("mcp_disappeared_vm_keeps_tool_names", func(t *testing.T) {
+		cloud := &deployApplyScenarioCloud{
+			vmID:   vmUUID,
+			getErr: clerrors.New(clerrors.CodeVMNotFound, "not found", ""),
+		}
+		dir := setupEnv(t, cloud)
+		makePlan(t, dir)
+		i18n.SetLang(i18n.EN)
+		newProcess()
+
+		tl, ok := newRegistry().Lookup("deploy_apply")
+		if !ok {
+			t.Fatal("deploy_apply tool not found")
+		}
+		text, isErr := tl.Handler(context.Background(), map[string]any{
+			"plan_id":   planID,
+			"vm_id":     vmUUID,
+			"confirmed": true,
+		})
+		if !isErr {
+			t.Fatalf("expected MCP error, got: %s", text)
+		}
+		for _, want := range []string{"deploy_apply", "without vm_id", "without confirmed", "destroy vm_id=" + vmUUID, "ask the person"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("MCP disappeared VM missing %q:\n%s", want, text)
+			}
+		}
+		for _, deny := range []string{"evo deploy apply", "--vm-id", "--yes", "evo vm delete"} {
+			if strings.Contains(text, deny) {
+				t.Errorf("MCP disappeared VM leaked CLI syntax %q:\n%s", deny, text)
+			}
 		}
 	})
 }

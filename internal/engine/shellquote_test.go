@@ -392,3 +392,80 @@ func TestDeploy_409BootFIPUnreleased_FallbackUsesVpcFips(t *testing.T) {
 		})
 	}
 }
+
+func TestDeployVMTimeoutError_NonUUIDNeverEmitsDeleteCommand(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const validUUID = "00000000-0000-4000-8000-0000000000a9"
+	nonUUIDs := []struct {
+		name string
+		id   string
+	}{
+		{"vm_name_like", "web-prod-1"},
+		{"simple_label", "prod_api_01"},
+		{"metachar", "id;$(token)"},
+		{"apostrophe", "a'$(token);b"},
+		{"newline", "vm-1\nNEXT"},
+	}
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, mcp := range []bool{false, true} {
+			surface := "cli"
+			if mcp {
+				surface = "mcp"
+			}
+			t.Run(surface+"/"+lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				eng := &Engine{mcp: mcp}
+
+				// Valid UUID emits targeted delete command for the active surface.
+				err := eng.deployVMTimeoutError(validUUID, 5*time.Minute)
+				var ce *clerrors.CLIError
+				if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeVMProvisionFailed {
+					t.Fatalf("uuid err = %v, want VM_PROVISION_FAILED", err)
+				}
+				if mcp {
+					if !strings.Contains(ce.Hint, "destroy vm_id "+validUUID) {
+						t.Errorf("MCP uuid hint missing destroy vm_id: %q", ce.Hint)
+					}
+				} else {
+					if !strings.Contains(ce.Hint, "evo vm delete '"+validUUID+"'") {
+						t.Errorf("CLI uuid hint missing evo vm delete: %q", ce.Hint)
+					}
+				}
+
+				// Non-UUIDs (including printable VM-name-like strings) must NEVER be
+				// interpolated into evo vm delete or destroy vm_id; they must show
+				// diagnostic quoting and vm list.
+				for _, tc := range nonUUIDs {
+					t.Run(tc.name, func(t *testing.T) {
+						err := eng.deployVMTimeoutError(tc.id, 5*time.Minute)
+						var ce *clerrors.CLIError
+						if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeVMProvisionFailed {
+							t.Fatalf("non-UUID(%q) err = %v, want VM_PROVISION_FAILED", tc.id, err)
+						}
+						if !strings.Contains(ce.Message, strconv.Quote(tc.id)) {
+							t.Errorf("message missing diagnostic quote %s: %q", strconv.Quote(tc.id), ce.Message)
+						}
+						if !strings.Contains(ce.Hint, strconv.Quote(tc.id)) {
+							t.Errorf("hint missing diagnostic quote %s: %q", strconv.Quote(tc.id), ce.Hint)
+						}
+						for _, deny := range []string{"evo vm delete", "destroy vm_id"} {
+							if strings.Contains(ce.Hint, deny) {
+								t.Errorf("non-UUID(%q) hint must not contain %q: %q", tc.id, deny, ce.Hint)
+							}
+						}
+						wantList := "evo vm list"
+						if mcp {
+							wantList = "vm_list"
+						}
+						if !strings.Contains(ce.Hint, wantList) {
+							t.Errorf("non-UUID(%q) hint missing %q: %q", tc.id, wantList, ce.Hint)
+						}
+					})
+				}
+			})
+		}
+	}
+}

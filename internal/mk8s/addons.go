@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 )
@@ -263,19 +264,26 @@ func (c *Client) CreateClusterAddon(ctx context.Context, req CreateClusterAddonR
 	if r.ID == "" && r.ResourceID == "" {
 		// Nothing to follow: not "installing" without a single identifier.
 		// The POST answered 2xx, so the install may have started: say so
-		// before a retry, and keep the API's own error text.
+		// before a retry, and keep a sanitized error diagnostic.
 		msg := i18n.T("unexpected answer of POST /v3/clusterAddons: no operation or addon id",
 			"неожиданный ответ POST /v3/clusterAddons: нет ID операции или дополнения")
 		if len(r.Error) > 0 && string(r.Error) != "null" {
-			msg += ": " + string(r.Error)
+			if detail := c.sanitizeErrorPayload(r.Error); detail != "" {
+				msg += ": " + detail
+			}
 		}
-		return nil, fmt.Errorf(i18n.T("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying",
-			"%s; установка могла начаться — проверьте дополнения кластера в консоли Cloud.ru перед повтором"), msg)
+		return nil, clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying",
+				"%s; установка могла начаться — проверьте дополнения кластера в консоли Cloud.ru перед повтором", msg),
+			"")
 	}
 	if r.Done != nil || r.ResourceID != "" || (r.Status == "" && r.ClusterID == "" && r.AppVersion == "" && r.Name == "") {
 		res := &ClusterAddonResult{OperationID: r.ID, ID: r.ResourceID, Done: r.Done != nil && *r.Done}
 		if len(r.Error) > 0 && string(r.Error) != "null" {
-			return res, fmt.Errorf(i18n.T("mk8s operation %s failed: %s", "операция mk8s %s завершилась ошибкой: %s"), strconv.Quote(r.ID), r.Error)
+			detail := c.sanitizeErrorPayload(r.Error)
+			return res, clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("mk8s operation %s failed: %s", "операция mk8s %s завершилась ошибкой: %s", strconv.Quote(r.ID), detail),
+				"")
 		}
 		return res, nil
 	}

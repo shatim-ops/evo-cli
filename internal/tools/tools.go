@@ -2470,7 +2470,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		return errResult(err), true
 	}
 	if continuedID != "" && (adopted == nil || adoptRec == nil || adopted.ID != continuedID) {
-		return errResult(continuedVMGoneError("provision", continuedID)), true
+		return errResult(continuedVMGoneError("provision", continuedID, callerOf(ctx) != nil)), true
 	}
 	// image_metadata by the image's declared fields (internal/images, the
 	// same rules as the CLI deploy and deploy_apply). An EMPTY public_key

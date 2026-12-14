@@ -628,6 +628,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 		name       string
 		fipIP      string
 		fipState   string
+		fipBoundVM bool
 		put500     bool
 		wantCode   int
 		wantReason string
@@ -655,10 +656,20 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			name:       "empty_ip_without_put_error",
 			fipIP:      "",
 			fipState:   "in_use",
+			fipBoundVM: true,
 			put500:     false,
 			wantCode:   clerrors.ExitGeneral,
 			wantReason: clerrors.CodeVMProvisionFailed,
 			wantPuts:   0,
+		},
+		{
+			name:       "incomplete_card_no_binding",
+			fipIP:      "192.0.2.10",
+			fipState:   "in_use",
+			put500:     false,
+			wantCode:   clerrors.ExitAPI,
+			wantReason: clerrors.CodeAPIError,
+			wantPuts:   1,
 		},
 	}
 
@@ -671,7 +682,11 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 					writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
 					world := w.rt.extra
 					vmPosts, fipPuts := 0, 0
-					fipBody := `{"id":"` + fipUUID + `","name":"fip-boot","ip_address":"` + tc.fipIP + `","state":"` + tc.fipState + `"}`
+					fipBody := `{"id":"` + fipUUID + `","name":"fip-boot","ip_address":"` + tc.fipIP + `","state":"` + tc.fipState + `"`
+					if tc.fipBoundVM {
+						fipBody += `,"vm":{"id":"` + vmUUID + `"}`
+					}
+					fipBody += `}`
 					w.rt.extra = func(r *http.Request) (*http.Response, error) {
 						if r.URL.Host == "compute.api.cloud.ru" {
 							switch {

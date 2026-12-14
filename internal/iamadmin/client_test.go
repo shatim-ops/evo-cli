@@ -435,7 +435,7 @@ func TestPermissionsClientTimeoutWhileReadingBody(t *testing.T) {
 	}
 }
 
-func TestRoleID_MissingRoleReturnsNotFoundInBothLanguages(t *testing.T) {
+func TestRoleID_MissingRoleLocalizedPlainErrorInBothLanguages(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -444,19 +444,25 @@ func TestRoleID_MissingRoleReturnsNotFoundInBothLanguages(t *testing.T) {
 	defer srv.Close()
 	c := New(staticToken{}, srv.URL)
 
-	for _, lang := range []string{i18n.EN, i18n.RU} {
-		t.Run(lang, func(t *testing.T) {
-			i18n.SetLang(lang)
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{lang: i18n.EN, want: "iam: no product role platform.project.admin"},
+		{lang: i18n.RU, want: "iam: продуктовая роль platform.project.admin не найдена"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
 			_, err := c.RoleID(t.Context(), "customer", "platform.project.admin")
+			if err == nil {
+				t.Fatalf("want error, got nil")
+			}
 			var ce *clerrors.CLIError
-			if !errors.As(err, &ce) {
-				t.Fatalf("want *CLIError, got %T: %v", err, err)
+			if errors.As(err, &ce) {
+				t.Fatalf("want plain error so login refused() preserves API_ERROR and hint, got *CLIError(%q): %v", ce.Code, err)
 			}
-			if ce.Code != clerrors.CodeNotFound {
-				t.Errorf("Code = %q, want %q", ce.Code, clerrors.CodeNotFound)
-			}
-			if got := clerrors.ExitCode(err); got != 4 {
-				t.Errorf("ExitCode = %d, want 4", got)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %q, want substring %q", err.Error(), tc.want)
 			}
 		})
 	}

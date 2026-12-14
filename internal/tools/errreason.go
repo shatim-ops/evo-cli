@@ -153,8 +153,9 @@ var apiStatusRE = regexp.MustCompile(`\b(?:API|HTTP):? ([1-5][0-9]{2})\b|\b(?:AP
 var parseAnswerRE = regexp.MustCompile(`\bparse [a-z_ ]+: |(?:^|[\s(:])разбор [\p{Cyrillic}a-z_ ]+: `)
 
 // operationFailedRE is an asynchronous operation the cloud reported failed,
-// in either English or Russian (RE2's \b does not see Cyrillic).
-var operationFailedRE = regexp.MustCompile(`\boperation\b[^"]*\bfailed\b|(?:^|[\s(:])операция[^"]*завершилась ошибкой(?::|$|\s)`)
+// in either English or Russian (RE2's \b does not see Cyrillic). Accepts both
+// plain and strconv.Quote-escaped operation IDs.
+var operationFailedRE = regexp.MustCompile(`\boperation\b(?:\s+(?:[^\s"{}]+|"(?:\\.|[^"\n\\])*"))*\s+failed\b|(?:^|[\s(:])операция(?:\s+(?:[^\s"{}]+|"(?:\\.|[^"\n\\])*"))*\s+завершилась ошибкой(?::|$|\s)`)
 
 // definiteRefusal reports whether err is an answer of the API that says
 // the request was not carried out (intent.DefiniteRefusal). Anything else

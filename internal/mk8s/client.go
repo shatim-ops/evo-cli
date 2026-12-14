@@ -145,8 +145,11 @@ func mk8sTransportErr(ctx context.Context, path string, err error) error {
 	return nil
 }
 
-// apiError extracts a readable message from a gRPC-gateway error body.
-func (c *Client) apiError(status int, body []byte) error {
+// sanitizeErrorPayload extracts a readable, sanitized diagnostic message from a
+// gRPC-gateway Status JSON payload (HTTP error body or Operation.error),
+// masking secrets, control characters, and oversized bodies via
+// SanitizeCloudBodyWithExtra.
+func (c *Client) sanitizeErrorPayload(body []byte) string {
 	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
 	msg := clean
 	if !clierrors.IsOmittedBody(clean) {
@@ -172,9 +175,16 @@ func (c *Client) apiError(status int, body []byte) error {
 			if len(viol) > 0 {
 				msg = fmt.Sprintf("%s (%v)", msg, viol)
 			}
+			// Re-sanitize after JSON unescaping (e.g. \u001b or escaped tokens).
+			msg = clierrors.SanitizeCloudBodyWithExtra(msg, c.token)
 		}
 	}
-	return clierrors.CloudWithExtra("mk8s", status, msg, c.token)
+	return msg
+}
+
+// apiError extracts a readable message from a gRPC-gateway error body.
+func (c *Client) apiError(status int, body []byte) error {
+	return clierrors.CloudWithExtra("mk8s", status, c.sanitizeErrorPayload(body), c.token)
 }
 
 // --- Types ---

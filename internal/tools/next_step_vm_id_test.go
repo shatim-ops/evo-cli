@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -449,4 +452,141 @@ func TestNextStep_TOCTOU_TargetLostBetweenPreCheckAndExecution(t *testing.T) {
 			t.Errorf("provision record swap created billable resources: CreateVM %d→%d, CreateFloatingIP %d→%d", vmsBefore, vmsAfter, fipsBefore, fipsAfter)
 		}
 	})
+}
+
+// Corrupt, unsupported-version, or unreadable state.json during targeted
+// provision continuation must preserve the original STATE_CORRUPTED error and
+// recovery hint instead of masking it as VM_NOT_FOUND ("local creating record
+// is no longer present"), and must never create a duplicate VM or FIP.
+func TestProvision_ContinuedVM_CorruptAndUnreadableStatePreservesError(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		name       string
+		breakState func(t *testing.T, statePath string)
+		wantReason string
+		wantHintEN string
+		wantHintRU string
+	}{
+		{
+			name: "corrupt_json",
+			breakState: func(t *testing.T, statePath string) {
+				t.Helper()
+				if err := os.WriteFile(statePath, []byte("{corrupt json"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: clerrors.CodeStateCorrupted,
+			wantHintEN: "Fix the JSON",
+			wantHintRU: "Исправьте JSON",
+		},
+		{
+			name: "unsupported_version",
+			breakState: func(t *testing.T, statePath string) {
+				t.Helper()
+				if err := os.WriteFile(statePath, []byte(`{"version":999,"deployments":[]}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: clerrors.CodeStateCorrupted,
+			wantHintEN: "Upgrade evo",
+			wantHintRU: "Обновите evo",
+		},
+		{
+			name: "unreadable_state_dir_in_place",
+			breakState: func(t *testing.T, statePath string) {
+				t.Helper()
+				if err := os.Remove(statePath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(statePath, 0700); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: clerrors.CodeConfigInvalid,
+			wantHintEN: "Remove it",
+			wantHintRU: "Удалите его",
+		},
+		{
+			name: "valid_state_missing_record",
+			breakState: func(t *testing.T, statePath string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(statePath), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(statePath, []byte(`{"version":1,"deployments":[]}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: clerrors.CodeVMNotFound,
+			wantHintEN: "ask the person",
+			wantHintRU: "спросите человека",
+		},
+	} {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			t.Run(tc.name+"/"+lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				faultToolsIsolate(t)
+				cloud := &faultCloud{slow: true}
+				dir := t.TempDir()
+				r := progressed(budgetComputeRegistry(t, cloud, dir, engine.Timings{}))
+
+				text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+				var first map[string]any
+				if err := json.Unmarshal([]byte(text), &first); err != nil || isErr || first["status"] != "creating" {
+					t.Fatalf("first provision: isErr=%v %s", isErr, text)
+				}
+				next, _ := first["next_args"].(map[string]any)
+				vmID, _ := first["vm_id"].(string)
+
+				cloud.mu.Lock()
+				cloud.slow = false
+				vmsBefore, fipsBefore := cloud.seen["CreateVM"], cloud.seen["CreateFloatingIP"]
+				cloud.mu.Unlock()
+
+				tc.breakState(t, state.DefaultPath(dir))
+
+				text, isErr = r.handlers["provision"](context.Background(), next)
+				var m map[string]any
+				if err := json.Unmarshal([]byte(text), &m); err != nil {
+					t.Fatalf("not JSON: %s", text)
+				}
+				if !isErr || m["reason"] != tc.wantReason {
+					t.Fatalf("got isErr=%v reason=%v, want isErr=true reason=%s\nbody=%s", isErr, m["reason"], tc.wantReason, text)
+				}
+				errText, _ := m["error"].(string)
+				hint, _ := m["hint"].(string)
+				if !strings.Contains(errText, vmID) {
+					t.Errorf("error missing vm_id %s: %q", vmID, errText)
+				}
+				if lang == i18n.EN {
+					if !strings.Contains(errText, "no new VM was created") {
+						t.Errorf("EN error must state no new VM was created: %q", errText)
+					}
+					if !strings.Contains(hint, tc.wantHintEN) {
+						t.Errorf("EN hint = %q, want substring %q", hint, tc.wantHintEN)
+					}
+				} else {
+					if !strings.Contains(errText, "новая ВМ не создана") {
+						t.Errorf("RU error must state no new VM was created: %q", errText)
+					}
+					if !strings.Contains(hint, tc.wantHintRU) {
+						t.Errorf("RU hint = %q, want substring %q", hint, tc.wantHintRU)
+					}
+				}
+				if tc.wantReason == clerrors.CodeStateCorrupted {
+					if strings.Contains(errText, "is no longer present") || strings.Contains(errText, "больше не найдена") {
+						t.Errorf("state read error was masked as missing record: %q", errText)
+					}
+				}
+				cloud.mu.Lock()
+				vmsAfter, fipsAfter := cloud.seen["CreateVM"], cloud.seen["CreateFloatingIP"]
+				cloud.mu.Unlock()
+				if vmsAfter != vmsBefore || fipsAfter != fipsBefore {
+					t.Errorf("state failure created billable resources: CreateVM %d→%d, CreateFloatingIP %d→%d", vmsBefore, vmsAfter, fipsBefore, fipsAfter)
+				}
+			})
+		}
+	}
 }

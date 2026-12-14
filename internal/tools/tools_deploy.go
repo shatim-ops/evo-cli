@@ -772,13 +772,17 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					break
 				}
 			}
+			unkHint := i18n.T("Check the VM list before retrying deploy_apply with this plan_id. No new VM was requested.", "Проверьте список ВМ через evo vm list перед повторным evo deploy apply с этим plan_id. Новый запрос создания не отправлялся.")
+			if cli {
+				unkHint = i18n.T("Check the VM list with evo vm list before retrying evo deploy apply with this plan_id. No new VM was requested.", "Проверьте список ВМ через evo vm list перед повторным evo deploy apply с этим plan_id. Новый запрос создания не отправлялся.")
+			}
 			unk := clierrors.New(clierrors.CodeAPIError,
 				i18n.T("the previous VM creation attempt for this plan still has an unknown outcome", "результат предыдущей попытки создания ВМ по этому плану всё ещё неизвестен"),
-				i18n.T("Check the VM list before retrying deploy_apply with this plan_id. No new VM was requested.", "Проверьте список ВМ через evo vm list перед повторным evo deploy apply с этим plan_id. Новый запрос создания не отправлялся."))
+				unkHint)
 			return errAnswer(unk, access.fields(map[string]any{"plan_id": planID})), true
 		}
 		if continuedID != "" && matched.ID != continuedID {
-			return errResult(continuedVMGoneError("deploy_apply", continuedID)), true
+			return errResult(continuedVMGoneError("deploy_apply", continuedID, cli)), true
 		}
 		if matchedAttempt.ID != "" && matchedAttempt.Owner != "" && matchedAttempt.Owner == makerOwner {
 			access.fileID = matchedAttempt.ID
@@ -792,10 +796,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			AdoptNote:     i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
 			ContinuedVMID: continuedID,
 			PollInterval:  eng.Timings.VMPollInterval,
+			CLI:           cli,
 		})
 	} else {
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
 			ContinuedVMID: continuedID,
+			CLI:           cli,
 			BeforeCreate: func() (string, string, error) {
 				delivery, filled, _, derr := deployPlanDelivery(ctx, eng, plan)
 				if derr != nil {
@@ -856,11 +862,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	}
 	var gone *deployplan.ContinuedVMGoneError
 	if stderrors.As(err, &gone) {
-		return errResult(continuedVMGoneError("deploy_apply", gone.ID)), true
+		return errResult(continuedVMGoneError("deploy_apply", gone.ID, cli)), true
 	}
 	var mismatch *deployplan.ContinuedVMNameMismatchError
 	if stderrors.As(err, &mismatch) {
-		return errResult(continuedVMNameMismatchError("deploy_apply", mismatch.ID, mismatch.ActualName, mismatch.WantName)), true
+		return errResult(continuedVMNameMismatchError("deploy_apply", mismatch.ID, mismatch.ActualName, mismatch.WantName, cli)), true
 	}
 
 	// On adopt (no new password generated), recover the proven access_file link

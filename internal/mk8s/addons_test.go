@@ -378,3 +378,82 @@ func TestListAddons_ClientTimeoutAndInFlightCancelLocalized(t *testing.T) {
 		})
 	}
 }
+
+func TestCreateClusterAddon_FailedOperationSanitizedAndTypedAPIError(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const secretToken = "mk8s-secret-token-canary-9876543210"
+	const bearerCanary = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secret-sig-canary"
+
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantOpID string
+		wantEN   string
+		wantRU   string
+		redacted bool
+	}{
+		{
+			name:     "with_operation_id_sanitized_message",
+			body:     `{"id":"op-9","done":true,"error":{"code":9,"message":"quota exceeded"}}`,
+			wantOpID: "op-9",
+			wantEN:   `mk8s operation "op-9" failed: quota exceeded`,
+			wantRU:   `операция mk8s "op-9" завершилась ошибкой: quota exceeded`,
+		},
+		{
+			name:     "with_operation_id_secret_redacted",
+			body:     `{"id":"op-9","done":true,"error":{"code":9,"message":"install rejected for Bearer ` + bearerCanary + ` and ` + secretToken + `"}}`,
+			wantOpID: "op-9",
+			wantEN:   `mk8s operation "op-9" failed: [response body redacted]`,
+			wantRU:   `операция mk8s "op-9" завершилась ошибкой: [тело ответа скрыто]`,
+			redacted: true,
+		},
+		{
+			name:     "without_operation_id_secret_redacted",
+			body:     `{"error":{"code":9,"message":"upstream refused token ` + secretToken + `"}}`,
+			wantEN:   "unexpected answer of POST /v3/clusterAddons: no operation or addon id: [response body redacted]",
+			wantRU:   "неожиданный ответ POST /v3/clusterAddons: нет ID операции или дополнения: [тело ответа скрыто]",
+			redacted: true,
+		},
+	} {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			t.Run(tc.name+"/"+lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer srv.Close()
+
+				cli := New(secretToken, fakeProject, srv.URL)
+				res, err := cli.CreateClusterAddon(context.Background(), CreateClusterAddonReq{
+					ClusterID: fakeCluster, Name: "cert-manager", AppVersion: "v1.14.0",
+				})
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if got := clierrors.Reason(err); got != clierrors.CodeAPIError {
+					t.Errorf("reason = %q, want %q (err=%v)", got, clierrors.CodeAPIError, err)
+				}
+				if got := clierrors.ExitCode(err); got != clierrors.ExitAPI {
+					t.Errorf("exit code = %d, want %d (err=%v)", got, clierrors.ExitAPI, err)
+				}
+				if tc.wantOpID != "" && (res == nil || res.OperationID != tc.wantOpID) {
+					t.Errorf("res = %+v, want OperationID=%q", res, tc.wantOpID)
+				}
+				want := tc.wantEN
+				if lang == i18n.RU {
+					want = tc.wantRU
+				}
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %q, want substring %q", err.Error(), want)
+				}
+				for _, leak := range []string{secretToken, bearerCanary, `{"code":9`} {
+					if strings.Contains(err.Error(), leak) {
+						t.Errorf("err leaked raw/secret payload %q: %q", leak, err.Error())
+					}
+				}
+			})
+		}
+	}
+}
