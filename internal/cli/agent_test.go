@@ -1021,7 +1021,7 @@ func TestAgentSetup_UnwritableFileIsConfigInvalid(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("CLOUDRU_KEY_ID", "k")
-	t.Setenv("CLOUDRU_SECRET", "s")
+	t.Setenv("CLOUDRU_SECRET", "fixture-agent-env-secret")
 	if err := os.WriteFile(filepath.Join(dir, ".cursor"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}

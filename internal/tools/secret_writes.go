@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -71,7 +72,7 @@ var (
 // list («Риск», conclusion 266).
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
-	"access_denied": true, "http_status": true, apiStatusField: true, apiLocalTimeoutField: true,
+	"access_denied": true, "http_status": true, "access_file": true, apiStatusField: true, apiLocalTimeoutField: true,
 }
 
 // untrustedError reports an error answer whose text is a service's: its
@@ -121,7 +122,10 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	}
 	msg := i18n.Tf("%s refused (%s): the service's text is not shown, the call carried a secret",
 		"Отказ %s (%s): текст сервиса не показан — вызов нёс секрет", tool, reason)
-	if status != 0 {
+	if status == http.StatusRequestTimeout {
+		msg = i18n.Tf("%s timed out (%s, HTTP %d): the service's text is not shown, the call carried a secret",
+			"Таймаут %s (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
+	} else if status != 0 {
 		msg = i18n.Tf("%s refused (%s, HTTP %d): the service's text is not shown, the call carried a secret",
 			"Отказ %s (%s, HTTP %d): текст сервиса не показан — вызов нёс секрет", tool, reason, status)
 	}
@@ -139,7 +143,11 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 	}
 	if c := callerOf(ctx); c != nil && c.Err != nil {
 		hint, _ := out["hint"].(string)
-		c.Err = clierrors.New(reason, msg, hint)
+		ce := clierrors.New(reason, msg, hint)
+		if af, ok := out["access_file"].(string); ok && af != "" {
+			ce.Details = map[string]any{"access_file": af}
+		}
+		c.Err = ce
 	}
 	return toJSON(out)
 }

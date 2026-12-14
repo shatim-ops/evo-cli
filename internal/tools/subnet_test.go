@@ -106,7 +106,7 @@ func (a *subnetAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 func subnetRegistry(t *testing.T, api *subnetAPI) *Registry {
 	t.Helper()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	return raRegistry(t, api, cloud, nil)
 }
 

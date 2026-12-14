@@ -53,7 +53,7 @@ func (c *planImageCatalog) ListImagesInProject(ctx context.Context, projectID st
 }
 
 func (c *planImageCatalog) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Method != http.MethodGet || r.URL.Path != "/api/v1/images" || r.URL.Query().Get("project_id") != pvProject || r.Header.Get("Authorization") != "Bearer fixture" {
+	if r.Method != http.MethodGet || r.URL.Path != "/api/v1/images" || r.URL.Query().Get("project_id") != pvProject || r.Header.Get("Authorization") != "Bearer fixture-catalog-token" {
 		c.t.Errorf("unexpected %s %s at project catalogue", r.Method, r.URL.Path)
 		return nil, fmt.Errorf("unexpected request")
 	}
@@ -190,7 +190,7 @@ func TestDeployPlan_ProjectImageCatalog(t *testing.T) {
 			t.Setenv("EVO_LANG", "en")
 			c := &planImageCatalog{t: t}
 			c.adapter = provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.UserAgent(c)}, "https://fixture.invalid")
-			c.adapter.SetToken("fixture")
+			c.adapter.SetToken("fixture-catalog-token")
 			c.adapter.Backoff = time.Millisecond
 			withCloud(t, c)
 			t.Cleanup(func() {

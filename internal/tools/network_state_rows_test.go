@@ -142,7 +142,7 @@ func testNetworkState(t *testing.T, tool, state, want string) {
 		return reply(map[string]any{key: rows, "total": len(rows)})
 	})
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: tr}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, tr, cloud, nil)
 	root, _ := r.stateDir()
 	hdir := history.DirOf(intent.Dir(root))

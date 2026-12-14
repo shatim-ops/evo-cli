@@ -119,6 +119,9 @@ func vmTasksError(err error) error {
 			hint = i18n.T("Check the selected project and the service account role for reading Compute Tasks.", "Проверьте выбранный проект и роль сервисного аккаунта для чтения задач Compute.")
 		case http.StatusUnauthorized:
 			hint = clierrors.TokenRejectedHint()
+		case http.StatusRequestTimeout:
+			msg = i18n.T("Timed out reading the Compute Tasks page (HTTP 408).", "Истёк таймаут при чтении страницы задач Compute (HTTP 408).")
+			hint = clierrors.RequestTimeoutHint()
 		case http.StatusTooManyRequests:
 			hint = hintRateLimited()
 		}

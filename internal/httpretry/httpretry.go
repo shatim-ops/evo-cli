@@ -427,16 +427,21 @@ func RouteNotFoundAsBadGateway(req *http.Request, resp *http.Response) *http.Res
 	return badGateway(resp, `{"message":"`+message+`"}`)
 }
 
-// S3RouteNotFoundAsBadGateway turns a 404 without an S3 XML <Error> code (or
-// a service JSON error) into a 502 Bad Gateway with an S3 XML error body
-// carrying the RouteNotFound message. HEAD responses have no body and pass
-// through unchanged.
+// S3RouteNotFoundAsBadGateway turns a 404 without a confirmed S3 XML missing-
+// resource error (NoSuchBucket / NoSuchKey within maxServiceBody) into a 502
+// Bad Gateway with an S3 XML error body carrying the RouteNotFound message.
+// HEAD responses have no body and pass through unchanged; broken reads pass
+// through with their read error intact so callers fail closed.
 func S3RouteNotFoundAsBadGateway(req *http.Request, resp *http.Response) *http.Response {
 	if resp.StatusCode != http.StatusNotFound || req.Method == http.MethodHead {
 		return resp
 	}
-	head, body, _ := peek(resp.Body, maxServiceBody)
-	if len(head) == maxServiceBody || s3ServiceNotFound(head) || serviceNotFound(head) {
+	head, body, rerr := peek(resp.Body, maxServiceBody+1)
+	if rerr != nil {
+		resp.Body = body
+		return resp
+	}
+	if len(head) <= maxServiceBody && s3ServiceNotFound(head) {
 		resp.Body = body
 		return resp
 	}
@@ -454,7 +459,10 @@ func s3ServiceNotFound(body []byte) bool {
 		XMLName xml.Name
 		Code    string `xml:"Code"`
 	}
-	return xml.Unmarshal(bytes.TrimSpace(body), &e) == nil && e.XMLName.Local == "Error" && e.Code != ""
+	if xml.Unmarshal(bytes.TrimSpace(body), &e) != nil || e.XMLName.Local != "Error" {
+		return false
+	}
+	return e.Code == "NoSuchBucket" || e.Code == "NoSuchKey"
 }
 
 // peek reads the first n bytes of body at most. It returns them and the

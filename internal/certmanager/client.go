@@ -82,28 +82,35 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, body
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
-		Error   string `json:"error"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil {
+			msg = e.Message
+			if msg == "" {
+				msg = e.Error
+			}
+		} else {
+			msg = ""
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(clean)
+		}
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = e.Error
-	}
-	if msg == "" {
-		msg = strings.TrimSpace(string(body))
-	}
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	return clierrors.Cloud("certmanager", status, msg)
+	return clierrors.CloudWithExtra("certmanager", status, msg, c.token)
 }
 
 func (c *Client) decode(data []byte, status int, out any) error {
 	if status < 200 || status >= 300 {
-		return apiError(status, data)
+		return c.apiError(status, data)
 	}
 	if out == nil {
 		return nil
@@ -150,7 +157,7 @@ func (c *Client) List(ctx context.Context, o ListOptions) ([]map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, false, apiError); err != nil {
+	if err := pager.PageStatus(status, data, false, c.apiError); err != nil {
 		return nil, err
 	}
 	return pager.UnpagedObjects[map[string]any](data, "certificates")
@@ -270,7 +277,7 @@ func (c *Client) Versions(ctx context.Context, id string) (map[string]any, error
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPage[map[string]any](data, "versions", "nextPageToken")

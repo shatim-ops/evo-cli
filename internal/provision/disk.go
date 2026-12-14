@@ -77,7 +77,7 @@ func verifyDiskMissing(diskID string) func(*http.Request, *http.Response) error 
 		if resp.StatusCode == http.StatusGone && !diskGoneReply(body, diskID, expectedProjectFrom(req.Context())) {
 			return clierrors.Wrap(clierrors.CodeAPIError,
 				i18n.T("The service did not confirm this disk is gone.", "Сервис не подтвердил удаление этого диска."),
-				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: hideConsole(body)})
+				hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: clierrors.SanitizeCloudBodyWithExtra(hideConsole(body), httpretry.ActiveSecretsFromContext(req.Context())...)})
 		}
 		return nil
 	}
