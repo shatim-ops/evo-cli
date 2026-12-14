@@ -174,12 +174,18 @@ func userKeysHash(keys []string) string {
 // errUserKeysChangedSincePlan: the keys of .evo/user_authorized_keys are
 // not the ones the plan showed — CONFIRMATION_REQUIRED, code 3, before
 // anything is written; a new plan shows them.
-func errUserKeysChangedSincePlan(planID string) error {
+func errUserKeysChangedSincePlan(planID string, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	hint := i18n.T("Run deploy_plan again: it shows the keys of the file now; ask the person, then deploy_apply the new plan.",
+		"Снова выполните deploy_plan: он покажет ключи файла сейчас; спросите человека и выполните deploy_apply нового плана.")
+	if cli {
+		hint = i18n.T("Run evo deploy plan again: it shows the keys of the file now; ask the person, then run evo deploy apply on the new plan.",
+			"Снова выполните evo deploy plan: команда покажет ключи файла сейчас; спросите человека и выполните evo deploy apply для нового плана.")
+	}
 	return clierrors.New(clierrors.CodeConfirmationRequired,
 		i18n.Tf("the keys of .evo/%s changed since plan %s showed them (user_ssh_keys): a key nobody approved would get an SSH login on the VM; nothing was created",
 			"ключи .evo/%s изменились после того, как план %s их показал (user_ssh_keys): SSH на ВМ получил бы ключ, которого никто не одобрял; ничего не создано", userKeysFile, planID),
-		i18n.T("Run deploy_plan again: it shows the keys of the file now; ask the person, then deploy_apply the new plan.",
-			"Снова выполните deploy_plan: он покажет ключи файла сейчас; спросите человека и выполните deploy_apply нового плана."))
+		hint)
 }
 
 // describeUserKeys is what deploy_plan shows of the keys deploy_apply will

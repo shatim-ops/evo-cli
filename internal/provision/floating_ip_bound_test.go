@@ -115,6 +115,117 @@ func TestFloatingIP_BoundToStructuredFieldsOnly(t *testing.T) {
 	}
 }
 
+func TestFloatingIP_ConflictingStructuredOwnerFieldsRejected(t *testing.T) {
+	const (
+		fipID       = "00000000-0000-4000-8000-00000000f401"
+		targetVM    = "00000000-0000-4000-8000-00000000f411"
+		otherVM     = "00000000-0000-4000-8000-00000000f499"
+		targetIface = "00000000-0000-4000-8000-00000000f421"
+		otherIface  = "00000000-0000-4000-8000-00000000f488"
+	)
+
+	cases := []struct {
+		name            string
+		fip             FloatingIP
+		wantConflict    bool
+		wantBoundVMID   string
+		wantElsewhere   bool
+		wantConfirmedVM bool
+	}{
+		{
+			name: "vm_id_conflicts_with_interface_vm_id",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.41",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":"` + targetIface + `","vm_id":"` + otherVM + `"}`),
+			},
+			wantConflict:    true,
+			wantBoundVMID:   "",
+			wantElsewhere:   true,
+			wantConfirmedVM: false,
+		},
+		{
+			name: "vm_id_conflicts_with_interface_nested_vm_id",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.42",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":"` + targetIface + `","vm":{"id":"` + otherVM + `"}}`),
+			},
+			wantConflict:    true,
+			wantBoundVMID:   "",
+			wantElsewhere:   true,
+			wantConfirmedVM: false,
+		},
+		{
+			name: "interface_vm_id_conflicts_with_interface_nested_vm_id",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.43",
+				State:     "in_use",
+				Interface: json.RawMessage(`{"id":"` + targetIface + `","vm_id":"` + targetVM + `","vm":{"id":"` + otherVM + `"}}`),
+			},
+			wantConflict:    true,
+			wantBoundVMID:   "",
+			wantElsewhere:   true,
+			wantConfirmedVM: false,
+		},
+		{
+			name: "matching_vm_id_with_other_interface_id",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.44",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":"` + otherIface + `","vm_id":"` + targetVM + `"}`),
+			},
+			wantConflict:    false,
+			wantBoundVMID:   targetVM,
+			wantElsewhere:   true,
+			wantConfirmedVM: false,
+		},
+		{
+			name: "all_structured_fields_consistent",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.45",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":"` + targetIface + `","vm_id":"` + targetVM + `","vm":{"id":"` + targetVM + `"}}`),
+			},
+			wantConflict:    false,
+			wantBoundVMID:   targetVM,
+			wantElsewhere:   false,
+			wantConfirmedVM: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.fip.HasConflictingVMIDs(); got != tc.wantConflict {
+				t.Errorf("HasConflictingVMIDs() = %v, want %v (ids=%v)", got, tc.wantConflict, tc.fip.BoundVMIDs())
+			}
+			if got := tc.fip.BoundVMID(); got != tc.wantBoundVMID {
+				t.Errorf("BoundVMID() = %q, want %q", got, tc.wantBoundVMID)
+			}
+			if tc.wantConflict {
+				if tc.fip.BoundTo(targetVM) || tc.fip.BoundTo(targetIface) {
+					t.Errorf("conflicting card must never match BoundTo")
+				}
+			}
+			if got := tc.fip.BoundElsewhere(targetVM, targetIface); got != tc.wantElsewhere {
+				t.Errorf("BoundElsewhere() = %v, want %v", got, tc.wantElsewhere)
+			}
+			if got := tc.fip.ConfirmedOnVM(fipID, targetVM, targetIface); got != tc.wantConfirmedVM {
+				t.Errorf("ConfirmedOnVM() = %v, want %v", got, tc.wantConfirmedVM)
+			}
+		})
+	}
+}
+
 func TestAttachFloatingIP_PreservesReturnedIDWithoutFabrication(t *testing.T) {
 	const (
 		wantID  = "00000000-0000-4000-8000-00000000f301"

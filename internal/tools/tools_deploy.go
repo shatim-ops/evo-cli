@@ -75,7 +75,8 @@ type admittedPlanKey struct{}
 
 // loadCallPlan establishes the project before argument resolution and intent
 // handling. A project that cannot supply an engine cannot describe a plan.
-func (s *Registry) loadCallPlan(tool, planID, explicitProject string) (*deployplan.Plan, error) {
+func (s *Registry) loadCallPlan(tool, planID, explicitProject string, cliFlag ...bool) (*deployplan.Plan, error) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	dir, declared := s.stateDir()
 	if !declared {
 		return nil, errNoStateDir()
@@ -84,9 +85,9 @@ func (s *Registry) loadCallPlan(tool, planID, explicitProject string) (*deploypl
 	admit := func(project string) bool {
 		return (explicitProject == "" || projectscope.Canonical(project) == explicitProject) && s.admitStoredProject(project)
 	}
-	plan, err := deployplan.LoadFor(dir, planID, admit)
+	plan, err := deployplan.LoadFor(dir, planID, admit, cli)
 	if err != nil && tool == "deploy_apply" && deployplan.Gone(dir, planID) {
-		if applied := s.appliedPlan(dir, planID, admit, nil); applied != nil {
+		if applied := s.appliedPlan(dir, planID, admit, nil, cli); applied != nil {
 			return nil, applied
 		}
 	}
@@ -100,7 +101,7 @@ func (s *Registry) savedPlan(ctx context.Context, dir, planID string) (*deploypl
 		}
 		return nil, clierrors.ProjectRequired()
 	}
-	return deployplan.Load(dir, planID)
+	return deployplan.Load(dir, planID, callerOf(ctx) != nil)
 }
 
 // handleDeployPlan resolves a plan (read-only) and returns it with a cost
@@ -244,10 +245,19 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 
 	apply := i18n.T("On explicit approval, call deploy_apply with this plan_id.",
 		"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
+	if callerOf(ctx) != nil {
+		apply = i18n.T("On explicit approval, run evo deploy apply with this plan_id.",
+			"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
+	}
 	if plan.ComposeRequired {
 		// deploy_apply makes the VM and nothing on it (G13-7).
-		apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
-			" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
+		if callerOf(ctx) != nil {
+			apply += i18n.T(" evo deploy apply creates the VM without the application: to deploy the compose project, run evo deploy instead.",
+				" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
+		} else {
+			apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
+				" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
+		}
 	}
 	// Compact, user-facing view (omit internal fields like meta_fields/public_key).
 	view := map[string]any{
@@ -398,7 +408,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			if rec.FloatingIPID == "" {
 				rec.FloatingIPID = old.FloatingIPID
 			}
-			if rec.VMIP == "" {
+			if rec.VMIP == "" && res.Status != "partial" {
 				rec.VMIP = old.VMIP
 			}
 			if rec.SecurityGroupID == "" {
@@ -544,12 +554,13 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 		}
 		return s.previewDeployApply(ctx, args, planDeploymentView(ctx, eng), plan)
 	}
-	plan, err := deployplan.Load(eng.StateDir, planID)
+	cli := callerOf(ctx) != nil
+	plan, err := deployplan.Load(eng.StateDir, planID, cli)
 	if err != nil {
 		// Only a plan that is gone: one that is there and expired or
 		// corrupt keeps Load's own words («Риск», conclusion 131, К1).
 		if deployplan.Gone(eng.StateDir, planID) {
-			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng, callerOf(ctx) != nil); applied != nil {
+			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng, cli); applied != nil {
 				return nil, applied
 			}
 		}
@@ -560,7 +571,13 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 
 func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan) (*Plan, error) {
 	// A step that goes on with a VM that is gone makes no new one (D102).
-	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name); err != nil {
+	allowRenamed := false
+	if argVM := stringArg(args, continuedVMArg); argVM != "" {
+		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == argVM {
+			allowRenamed = true
+		}
+	}
+	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name, allowRenamed); err != nil {
 		return nil, err
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
@@ -587,10 +604,11 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	// login either («Риск», conclusion 76).
 	var approvedKeys []string
 	approvedFile := ""
+	cli := callerOf(ctx) != nil
 	if !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey {
 		approvedKeys, approvedFile = loadUserKeys(eng.StateDir)
 		if userKeysHash(approvedKeys) != plan.UserKeysHash {
-			return nil, errUserKeysChangedSincePlan(plan.PlanID)
+			return nil, errUserKeysChangedSincePlan(plan.PlanID, cli)
 		}
 	}
 	preview := engine.PlanPreview(plan)
@@ -598,9 +616,14 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	if len(approvedKeys) > 0 {
 		preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
 	}
+	previewMsg := i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
+		"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name)
+	if cli {
+		previewMsg = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
+			"evo deploy apply %s выполнит этот план: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал evo deploy plan.", plan.PlanID, plan.VM.Name)
+	}
 	answer := map[string]any{
-		"message": i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
-			"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name),
+		"message":    previewMsg,
 		"plan_id":    plan.PlanID,
 		"expires_at": plan.ExpiresAt,
 		"preview":    preview,
@@ -631,7 +654,8 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			return errResult(err), true
 		}
 	}
-	unlock, err := deployplan.LockApply(eng.StateDir, plan)
+	cli := callerOf(ctx) != nil
+	unlock, err := deployplan.LockApply(eng.StateDir, plan, cli)
 	if err != nil {
 		if s.projectBound {
 			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."), i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
@@ -640,12 +664,16 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 	}
 	defer unlock()
 	if s.projectBound {
-		current, err := deployplan.LoadFor(eng.StateDir, planID, s.sameRecordProject(eng.Config.ProjectID))
+		current, err := deployplan.LoadFor(eng.StateDir, planID, s.sameRecordProject(eng.Config.ProjectID), cli)
 		if err != nil {
 			return errResult(err), true
 		}
 		if !reflect.DeepEqual(current, plan) {
-			return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), i18n.T("Run deploy_plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план."))), true
+			changedHint := i18n.T("Run deploy_plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
+			if cli {
+				changedHint = i18n.T("Run evo deploy plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
+			}
+			return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), changedHint)), true
 		}
 		plan = current
 		eng = planDeploymentView(ctx, eng)
@@ -680,8 +708,45 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 	return s.applyDeployPlan(ctx, eng, plan, stringArg(args, continuedVMArg), approvedKeys, approvedFile, until, show, localKey)
 }
 
+// planRecordedDeployment returns the active local deployment record created by
+// this plan, if any, so retries bind to the original VM UUID and recorded FIP ID
+// even if the VM was renamed in the cloud between runs.
+func planRecordedDeployment(eng *engine.Engine, plan *deployplan.Plan) *state.DeploymentRecord {
+	if eng == nil || plan == nil || plan.PlanID == "" {
+		return nil
+	}
+	sf := eng.DeploymentView
+	if sf == nil {
+		var err error
+		sf, err = state.Read(state.DefaultPath(eng.StateDir))
+		if err != nil || sf == nil {
+			return nil
+		}
+	}
+	wantProject := projectscope.Canonical(plan.ProjectID)
+	maker := eng.Maker()
+	for i := len(sf.Deployments) - 1; i >= 0; i-- {
+		d := &sf.Deployments[i]
+		if d.Status == "destroyed" || d.Source != state.SourceDeployApply || d.PlanID != plan.PlanID || d.VMID == "" {
+			continue
+		}
+		if wantProject != "" && d.ProjectID != "" && projectscope.Canonical(d.ProjectID) != wantProject {
+			continue
+		}
+		if d.CreatedBy != nil && maker != nil && d.CreatedBy.Other(maker) {
+			continue
+		}
+		cp := *d
+		return &cp
+	}
+	return nil
+}
+
 // populatePlanState binds adoption and floating IP recovery to the same snapshot.
 func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
+	if rec := planRecordedDeployment(eng, plan); rec != nil && rec.FloatingIPID != "" {
+		plan.RecordedFIPID = rec.FloatingIPID
+	}
 	if sf := eng.DeploymentView; sf != nil {
 		plan.Owned = folderVMs(eng)
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
@@ -701,6 +766,18 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
 	planID := plan.PlanID
 	cli := callerOf(ctx) != nil
+	allowRenamed := false
+	if rec := planRecordedDeployment(eng, plan); rec != nil && isUUID(rec.VMID) {
+		if continuedID == "" {
+			continuedID = rec.VMID
+		}
+		if continuedID == rec.VMID {
+			allowRenamed = true
+		}
+		if plan.RecordedFIPID == "" && rec.FloatingIPID != "" {
+			plan.RecordedFIPID = rec.FloatingIPID
+		}
+	}
 	var access provisionAccess
 	var accessFile *config.VMAccess
 	removeFile := true
@@ -792,16 +869,18 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return errAnswer(accErr, access.fields(map[string]any{"vm_id": matched.ID, "plan_id": planID})), true
 		}
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
-			Adopted:       matched,
-			AdoptNote:     i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
-			ContinuedVMID: continuedID,
-			PollInterval:  eng.Timings.VMPollInterval,
-			CLI:           cli,
+			Adopted:                 matched,
+			AdoptNote:               i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
+			ContinuedVMID:           continuedID,
+			AllowRenamedContinuedVM: allowRenamed,
+			PollInterval:            eng.Timings.VMPollInterval,
+			CLI:                     cli,
 		})
 	} else {
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
-			ContinuedVMID: continuedID,
-			CLI:           cli,
+			ContinuedVMID:           continuedID,
+			AllowRenamedContinuedVM: allowRenamed,
+			CLI:                     cli,
 			BeforeCreate: func() (string, string, error) {
 				delivery, filled, _, derr := deployPlanDelivery(ctx, eng, plan)
 				if derr != nil {
@@ -890,8 +969,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		// destroy see it; the plan stays for a retry, which adopts the VM.
 		var fields map[string]any
 		if res != nil && res.VMID != "" {
+			saveStatus := "creating"
+			if res.Status == "partial" {
+				saveStatus = "provisioned"
+			}
 			if !earlySaveFailed && !res.LostCreate {
-				if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, "creating", access.fileID); rerr != nil {
+				if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, saveStatus, access.fileID); rerr != nil {
 					if s.projectBound {
 						rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
 					}
@@ -899,6 +982,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				}
 			}
 			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if res.Status == "partial" {
+				fields["status"] = "partial"
+			}
+			if res.FloatingIPID != "" {
+				fields["floating_ip_id"] = res.FloatingIPID
+			}
 			if note := strings.TrimSpace(access.note()); note != "" {
 				fields["note"] = note
 			}
@@ -935,7 +1024,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	// the retry recommended in the note. A VM in error does not get better: its
 	// plan goes after state is saved, while the access file and its binding
 	// remain as long as the failed VM exists in the cloud.
-	fipResolved := !plan.Network.FloatingIP || ((res.PublicIP != "" || res.FloatingIPID != "") && res.LostFloatingIP == "")
+	fipResolved := !plan.Network.FloatingIP || (res.FIPConfirmed && res.PublicIP != "" && res.LostFloatingIP == "")
 	switch res.Status {
 	case "running":
 		if fipResolved {

@@ -307,8 +307,9 @@ func continuedVMNameMismatchError(tool, id, actualName, wantName string, cliFlag
 		i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
 }
 
-func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string]any, name string) error {
+func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string]any, name string, allowRenamedFlag ...bool) error {
 	cli := callerOf(ctx) != nil
+	allowRenamed := len(allowRenamedFlag) > 0 && allowRenamedFlag[0]
 	id := stringArg(args, continuedVMArg)
 	if id == "" {
 		return nil
@@ -338,7 +339,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	if tool == "provision" && (vm == nil || vm.ID != id) {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the requested ID", "ID в ответе облака не совпадает с запрошенным ID ВМ"), "")
 	}
-	if name != "" && vm.Name != "" && vm.Name != name {
+	if !allowRenamed && name != "" && vm.Name != "" && vm.Name != name {
 		return continuedVMNameMismatchError(tool, id, vm.Name, name, cli)
 	}
 	return nil

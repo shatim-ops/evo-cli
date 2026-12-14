@@ -1270,8 +1270,8 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	}
 	if f != nil {
 		var ifaceID string
-		if f.Bound() && f.BoundVMID() != vmID {
-			ifaceID = e.primaryInterfaceID(ctx, vmID)
+		if f.Bound() && (f.BoundVMID() != vmID || f.BoundInterfaceID() != "") {
+			ifaceID, _ = e.primaryInterfaceID(ctx, vmID)
 		}
 		if fipConfirmedOnVM(f, f.ID, vmID, ifaceID) && f.IPAddress != "" {
 			return f.IPAddress, f.ID, nil
@@ -1398,7 +1398,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 	// while keeping fipID so destroy releases it and a retry does not reserve a
 	// second address.
 	fipID := fip.ID
-	knownIP := fip.IPAddress
+	knownIP := trustedFIPAddress(fip, fipID)
 	for attempt := 0; attempt < 12; attempt++ {
 		if fipIDMismatch(fip, fipID) {
 			return "", fipID, fipIDMismatchError(fip.ID, fipID, vmID)
@@ -1428,8 +1428,8 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		}
 		if updated != nil {
 			fip = updated
-			if fip.IPAddress != "" {
-				knownIP = fip.IPAddress
+			if ip := trustedFIPAddress(fip, fipID); ip != "" {
+				knownIP = ip
 			}
 		}
 	}
@@ -1691,7 +1691,8 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 	last := ""
 	expectedFIPID := fip.ID
 	origName := fip.Name
-	knownIP := fip.IPAddress
+	knownIP := trustedFIPAddress(fip, expectedFIPID)
+	knownState := fip.State
 	var ifaceID string
 	var ifaceChecked bool
 	for attempt := 0; attempt < 12; attempt++ {
@@ -1703,14 +1704,18 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 			if fip.Name == "" {
 				fip.Name = origName
 			}
-			if f.IPAddress != "" {
-				knownIP = f.IPAddress
-			} else if knownIP != "" {
-				fip.IPAddress = knownIP
+			if ip := trustedFIPAddress(f, expectedFIPID); ip != "" {
+				knownIP = ip
+				knownState = f.State
+			} else if f.IPAddress != "" && knownIP != "" && f.IPAddress != knownIP {
+				knownIP = ""
+				knownState = ""
 			}
-			if f.Bound() && f.BoundVMID() != vmID && !ifaceChecked {
-				ifaceID = e.primaryInterfaceID(ctx, vmID)
-				ifaceChecked = true
+			if f.Bound() && (f.BoundVMID() != vmID || f.BoundInterfaceID() != "") && !ifaceChecked {
+				if id, ok := e.primaryInterfaceID(ctx, vmID); ok {
+					ifaceID = id
+					ifaceChecked = true
+				}
 			}
 			if fipBoundElsewhere(f, vmID, ifaceID) {
 				return "", expectedFIPID, fipBoundElsewhereError(fipDisplay(f), vmID)
@@ -1740,37 +1745,23 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 	if target.Name == "" {
 		target.Name = origName
 	}
-	if target.IPAddress == "" {
+	if target.IPAddress == "" && knownIP != "" {
 		target.IPAddress = knownIP
+		if target.State == "" {
+			target.State = knownState
+		}
 	}
 	return e.attachToPrimary(ctx, &target, vmID, projectID)
 }
 
 // fipConfirmedOnVM reports whether f is confirmed attached to vmID (or its
-// interface ifaceID) in an explicit active/in_use state with matching FIP ID.
-// Empty state, missing/mismatched ID, missing binding, or conflicting binding
-// are never treated as confirmation.
+// interface ifaceID) in an explicit active/in_use state with matching FIP ID
+// and mutually consistent structured VM and interface identifiers.
 func fipConfirmedOnVM(f *provision.FloatingIP, expectedFIPID, vmID, ifaceID string) bool {
-	if f == nil || f.OnNATGateway() || f.ID == "" {
+	if f == nil {
 		return false
 	}
-	if expectedFIPID != "" && f.ID != expectedFIPID {
-		return false
-	}
-	switch f.State {
-	case "in_use", "active":
-	default:
-		return false
-	}
-	gotVM := f.BoundVMID()
-	gotIface := f.BoundInterfaceID()
-	if gotVM != "" && gotVM != vmID {
-		return false
-	}
-	if gotIface != "" && ifaceID != "" && gotIface != ifaceID {
-		return false
-	}
-	return (gotVM != "" && gotVM == vmID) || (ifaceID != "" && gotIface != "" && gotIface == ifaceID)
+	return f.ConfirmedOnVM(expectedFIPID, vmID, ifaceID)
 }
 
 func fipIDMismatch(f *provision.FloatingIP, expectedFIPID string) bool {
@@ -1789,16 +1780,41 @@ func fipBoundElsewhere(f *provision.FloatingIP, vmID, ifaceID string) bool {
 	if f == nil {
 		return false
 	}
-	if f.OnNATGateway() {
-		return true
+	return f.BoundElsewhere(vmID, ifaceID)
+}
+
+// trustedFIPAddress returns f.IPAddress only when f has confirmed resource
+// identity (non-empty ID matching expectedID and non-empty State).
+func trustedFIPAddress(f *provision.FloatingIP, expectedID string) string {
+	if f == nil || !f.HasResourceIdentity(expectedID) {
+		return ""
 	}
-	if gotVM := f.BoundVMID(); gotVM != "" && gotVM != vmID {
-		return true
+	return strings.TrimSpace(f.IPAddress)
+}
+
+// trustedAttachFallbackIP returns a safe fallback IP for control GET reads
+// after AttachFloatingIP. It never uses an IP from a card without confirmed
+// resource identity (ID + state), and clears the fallback when PUT returns an
+// IP that disagrees with the previously known IP so control GET must confirm it.
+func trustedAttachFallbackIP(known, attached *provision.FloatingIP) string {
+	if known == nil {
+		return ""
 	}
-	if gotIface := f.BoundInterfaceID(); gotIface != "" && ifaceID != "" && gotIface != ifaceID {
-		return true
+	knownIP := trustedFIPAddress(known, known.ID)
+	attachedRawIP := ""
+	if attached != nil {
+		attachedRawIP = strings.TrimSpace(attached.IPAddress)
 	}
-	return false
+	if attached != nil && attached.HasResourceIdentity(known.ID) {
+		if attachedRawIP != "" && knownIP != "" && attachedRawIP != knownIP {
+			return ""
+		}
+		return firstNonEmpty(attachedRawIP, knownIP)
+	}
+	if attachedRawIP != "" && knownIP != "" && attachedRawIP != knownIP {
+		return ""
+	}
+	return knownIP
 }
 
 func vmDisplay(vmID string) string {
@@ -1815,17 +1831,17 @@ func fipBoundElsewhereError(label, vmID string) error {
 		"")
 }
 
-func (e *Engine) primaryInterfaceID(ctx context.Context, vmID string) string {
+func (e *Engine) primaryInterfaceID(ctx context.Context, vmID string) (string, bool) {
 	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
 	if err != nil || detail == nil {
-		return ""
+		return "", false
 	}
 	for _, iface := range detail.Interfaces {
 		if iface.Primary && iface.ID != "" {
-			return iface.ID
+			return iface.ID, true
 		}
 	}
-	return ""
+	return "", true
 }
 
 func fipDisplay(fip *provision.FloatingIP) string {
@@ -1909,7 +1925,7 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 				// cloud actually bound this address to the target VM.
 				if ctx.Err() == nil {
 					if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && fipConfirmedOnVM(cur, fip.ID, vmID, iface.ID) {
-						if ip := firstNonEmpty(cur.IPAddress, fip.IPAddress); ip != "" {
+						if ip := firstNonEmpty(cur.IPAddress, trustedFIPAddress(fip, fip.ID)); ip != "" {
 							return ip, fip.ID, nil
 						}
 					}
@@ -1922,11 +1938,7 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 			if fipBoundElsewhere(attached, vmID, iface.ID) {
 				return "", fip.ID, fipBoundElsewhereError(label, vmID)
 			}
-			attachedIP := ""
-			if attached != nil {
-				attachedIP = attached.IPAddress
-			}
-			fallbackIP := firstNonEmpty(attachedIP, fip.IPAddress)
+			fallbackIP := trustedAttachFallbackIP(fip, attached)
 			if fipConfirmedOnVM(attached, fip.ID, vmID, iface.ID) && fallbackIP != "" {
 				return fallbackIP, fip.ID, nil
 			}
@@ -1991,8 +2003,8 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipIDMismatchError(f.ID, rec.FloatingIPID, rec.VMID))
 		}
 		var ifaceID string
-		if f != nil && f.Bound() && f.BoundVMID() != rec.VMID {
-			ifaceID = e.primaryInterfaceID(ctx, rec.VMID)
+		if f != nil && f.Bound() && (f.BoundVMID() != rec.VMID || f.BoundInterfaceID() != "") {
+			ifaceID, _ = e.primaryInterfaceID(ctx, rec.VMID)
 		}
 		if fipBoundElsewhere(f, rec.VMID, ifaceID) {
 			rec.VMIP = ""

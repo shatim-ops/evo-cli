@@ -12,11 +12,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 type provisionQACloud struct {
@@ -842,4 +845,492 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			}
 		})
 	}
+}
+
+func saveTestDeployPlan(t *testing.T, dir, planID string, expiresAt time.Time) *deployplan.Plan {
+	t.Helper()
+	pub := strings.TrimSpace(vmCreateOwnerKey)
+	plan := &deployplan.Plan{
+		PlanID:             planID,
+		CreatedAt:          time.Now().Add(-time.Minute),
+		ExpiresAt:          expiresAt,
+		Product:            "vm",
+		Mode:               "auto",
+		ProjectID:          pvProject,
+		VM:                 deployplan.VMSpec{Name: "web-qa", Flavor: deployplan.FlavorSpec{ID: "00000000-0000-0000-0000-0000000000f0", Name: "free-tier1", VCPUs: 1, RAMGB: 1, FreeTier: true}, Image: deployplan.RefSpec{ID: "00000000-0000-0000-0000-0000000000c3", Name: "Ubuntu 22.04"}, Zone: deployplan.RefSpec{ID: pvZone, Name: "ru.AZ-1"}, Disk: deployplan.DiskSpec{SizeGB: 20, Type: "SSD"}},
+		Network:            deployplan.NetworkSpec{SubnetID: "00000000-0000-0000-0000-0000000000c2", SecurityGroupID: "00000000-0000-0000-0000-0000000000c1", FloatingIP: true},
+		SSH:                deployplan.SSHSpec{Login: "user1", KeyName: "user-key"},
+		PublicKey:          pub,
+		CallerSSHKey:       true,
+		MetaSchemaVerified: true,
+		SSHKeyFields:       []string{"public_key"},
+		SSHKeyFingerprint:  deployplan.KeyFingerprint(pub),
+		MetaStatic:         map[string]string{"public_key": pub},
+	}
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+// End-to-end CLI (RU/EN/JSON) and MCP test verifying that deploy apply rejects
+// incomplete or contradictory floating IP cards before opening SSH (TCP 22):
+// missing state, in_use without VM/interface binding, foreign/conflicting owner,
+// and interface FIP ID diverging from card ID all stop with API_ERROR (CLI exit
+// 5 / MCP isError=true), status=partial, saved floating_ip_id, and 0 DialSSH calls.
+func TestDeployApply_UnconfirmedFIP_CLIExit5AndMCPPartialZeroSSH(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevWait := deployplan.SSHPortWait
+	prevDial := deployplan.DialSSH
+	deployplan.SSHPortWait = time.Millisecond
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.SSHPortWait = prevWait
+		deployplan.DialSSH = prevDial
+	})
+
+	const (
+		planID     = "plan-0123456789cd"
+		vmUUID     = "00000000-0000-4000-8000-00000000da01"
+		otherVM    = "00000000-0000-4000-8000-00000000da99"
+		fipUUID    = "00000000-0000-4000-8000-00000000da02"
+		otherFIP   = "00000000-0000-4000-8000-00000000da98"
+		ifaceID    = "00000000-0000-4000-8000-00000000da03"
+		otherIface = "00000000-0000-4000-8000-00000000da97"
+	)
+
+	cases := []struct {
+		name      string
+		fipCard   string
+		ifaceFIP  string
+		wantFIPID string
+	}{
+		{
+			name:      "missing_state",
+			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.71"}`,
+			fipCard:   `{"id":"` + fipUUID + `","ip_address":"203.0.113.71","interface":{"id":"` + ifaceID + `"}}`,
+			wantFIPID: fipUUID,
+		},
+		{
+			name:      "in_use_without_binding",
+			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.72","state":"in_use"}`,
+			fipCard:   `{"id":"` + fipUUID + `","ip_address":"203.0.113.72","state":"in_use"}`,
+			wantFIPID: fipUUID,
+		},
+		{
+			name:      "foreign_vm_and_interface",
+			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.73","state":"in_use"}`,
+			fipCard:   `{"id":"` + fipUUID + `","ip_address":"203.0.113.73","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + otherIface + `","vm_id":"` + otherVM + `"}}`,
+			wantFIPID: fipUUID,
+		},
+		{
+			name:      "interface_fip_id_mismatch",
+			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.74","state":"in_use"}`,
+			fipCard:   `{"id":"` + otherFIP + `","ip_address":"203.0.113.74","state":"in_use","vm":{"id":"` + vmUUID + `"}}`,
+			wantFIPID: fipUUID,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
+				t.Run(surface, func(t *testing.T) {
+					sshCalls := 0
+					deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+						sshCalls++
+						return nil
+					}
+					w, _ := withJSONWorld(t)
+					dir := w.dir
+					saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+					world := w.rt.extra
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						if r.URL.Host == "compute.api.cloud.ru" {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+								return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+								return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","availability_zone_id":"`+pvZone+`","state":"running"}]`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip":`+tc.ifaceFIP+`}]}`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+								return consentJSON(http.StatusOK, tc.fipCard), nil
+							}
+						}
+						return world(r)
+					}
+
+					switch surface {
+					case "cli-ru", "cli-en":
+						lang := i18n.RU
+						if surface == "cli-en" {
+							lang = i18n.EN
+						}
+						t.Setenv("EVO_LANG", lang)
+						i18n.SetLang(lang)
+						newProcess()
+						code, _, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes")
+						if code != clerrors.ExitAPI {
+							t.Fatalf("%s exit=%d want=%d\nstderr:\n%s", surface, code, clerrors.ExitAPI, stderr)
+						}
+					case "cli-json":
+						t.Setenv("EVO_LANG", i18n.EN)
+						i18n.SetLang(i18n.EN)
+						newProcess()
+						code, out, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes", "--json")
+						if code != clerrors.ExitAPI || out != "" {
+							t.Fatalf("cli-json exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, out, stderr)
+						}
+						env, ok := errorEnvelope(stderr)
+						if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != "partial" || env.Details["floating_ip_id"] != tc.wantFIPID {
+							t.Fatalf("cli-json error=%+v (ok=%v), want API_ERROR status=partial floating_ip_id=%s", env, ok, tc.wantFIPID)
+						}
+					case "mcp":
+						i18n.SetLang(i18n.EN)
+						raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+						reply, _ := roDecode(t, raw)
+						fields := parseObject(reply.text)
+						if !reply.isErr || fields["reason"] != clerrors.CodeAPIError || fields["status"] != "partial" || fields["floating_ip_id"] != tc.wantFIPID {
+							t.Fatalf("mcp reply isErr=%v fields=%v, want isError=true API_ERROR status=partial floating_ip_id=%s", reply.isErr, fields, tc.wantFIPID)
+						}
+					}
+
+					if sshCalls != 0 {
+						t.Fatalf("%s: DialSSH called %d times, want 0", surface, sshCalls)
+					}
+					if deployplan.Gone(dir, planID) {
+						t.Errorf("%s: plan %s was deleted after partial FIP error", surface, planID)
+					}
+					sf, err := state.Read(state.DefaultPath(dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if rec := sf.FindDeployment(vmUUID); rec == nil || rec.FloatingIPID != tc.wantFIPID || rec.VMIP != "" {
+						t.Fatalf("%s: state record = %+v, want FloatingIPID=%s and empty VMIP", surface, rec, tc.wantFIPID)
+					}
+				})
+			}
+		})
+	}
+}
+
+// End-to-end CLI (RU/EN/JSON) and MCP test for MK8s HTTP 400 diagnostics on
+// k8s_list and k8s_get: Bearer tokens, password=/secret=/token=/api_key= pairs,
+// and raw control characters (ESC, BEL, CR, LF) must be masked/stripped before
+// formatting decoded CLI, JSON, and MCP error strings.
+func TestK8sErrors_CLIAndMCP_SanitizeSecretsAndControlChars(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		clusterID  = "00000000-0000-4000-8000-00000000eb01"
+		bearerLeak = "k8s-bearer-leak-112233"
+		passLeak   = "k8s-password-leak-445566"
+		secretLeak = "k8s-secret-leak-778899"
+		tokenLeak  = "k8s-rawval-leak-223344"
+		apiKeyLeak = "k8s-apikey-leak-556677"
+	)
+
+	payloads := []struct {
+		name         string
+		body         string
+		leaks        []string
+		wantExact    []string
+		allowOmitted bool
+	}{
+		{
+			name:         "bearer_password_secret_apikey",
+			body:         `{"message":"invalid cluster \u001b[31mred\u001b[0m \u0007\r\nBearer ` + bearerLeak + ` password=` + passLeak + ` secret=` + secretLeak + ` api_key=` + apiKeyLeak + `"}`,
+			leaks:        []string{bearerLeak, passLeak, secretLeak, apiKeyLeak},
+			wantExact:    []string{"Bearer [REDACTED]", "password=[REDACTED]", "secret=[REDACTED]", "api_key=[REDACTED]"},
+			allowOmitted: false,
+		},
+		{
+			name:         "token_assignment",
+			body:         `{"message":"invalid cluster \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + `"}`,
+			leaks:        []string{tokenLeak},
+			wantExact:    []string{"token=[REDACTED]"},
+			allowOmitted: true, // sibling CLI tests register 3-byte "tok" in the process secret registry
+		},
+	}
+
+	assertNoControlOrSecret := func(t *testing.T, label, s string, leaks, wantExact []string, allowOmitted bool) {
+		t.Helper()
+		for _, leak := range leaks {
+			if strings.Contains(s, leak) {
+				t.Errorf("%s leaked secret %q in %q", label, leak, s)
+			}
+		}
+		for _, r := range s {
+			if unicode.IsControl(r) {
+				t.Errorf("%s retained raw control rune %U in %q", label, r, s)
+				break
+			}
+		}
+		if allowOmitted && (strings.Contains(s, "[response body redacted]") || strings.Contains(s, "[тело ответа скрыто]")) {
+			return
+		}
+		for _, want := range wantExact {
+			if !strings.Contains(s, want) {
+				t.Errorf("%s missing masked value %q in %q", label, want, s)
+			}
+		}
+	}
+
+	for _, op := range []struct {
+		name    string
+		cliArgs []string
+		mcpTool string
+		mcpArgs map[string]any
+		path    string
+	}{
+		{name: "k8s_list", cliArgs: []string{"k8s", "list"}, mcpTool: "k8s_list", mcpArgs: map[string]any{}, path: "/v3/clusters"},
+		{name: "k8s_get", cliArgs: []string{"k8s", "get", clusterID}, mcpTool: "k8s_get", mcpArgs: map[string]any{"cluster_id": clusterID}, path: "/v3/clusters/" + clusterID},
+	} {
+		t.Run(op.name, func(t *testing.T) {
+			for _, tc := range payloads {
+				t.Run(tc.name, func(t *testing.T) {
+					for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
+						t.Run(surface, func(t *testing.T) {
+							w, _ := withJSONWorld(t)
+							world := w.rt.extra
+							w.rt.extra = func(r *http.Request) (*http.Response, error) {
+								if r.URL.Host == "mk8s.api.cloud.ru" && r.URL.Path == op.path {
+									return consentJSON(http.StatusBadRequest, tc.body), nil
+								}
+								return world(r)
+							}
+
+							switch surface {
+							case "cli-ru", "cli-en":
+								lang := i18n.RU
+								if surface == "cli-en" {
+									lang = i18n.EN
+								}
+								t.Setenv("EVO_LANG", lang)
+								i18n.SetLang(lang)
+								newProcess()
+								code, _, stderr := runCLI(t, "", op.cliArgs...)
+								if code != clerrors.ExitAPI {
+									t.Fatalf("%s exit=%d want=%d stderr=%q", surface, code, clerrors.ExitAPI, stderr)
+								}
+								msg, _ := personText(stderr)
+								assertNoControlOrSecret(t, surface, msg, tc.leaks, tc.wantExact, tc.allowOmitted)
+
+							case "cli-json":
+								t.Setenv("EVO_LANG", i18n.EN)
+								i18n.SetLang(i18n.EN)
+								newProcess()
+								args := append(append([]string(nil), op.cliArgs...), "--json")
+								code, out, stderr := runCLI(t, "", args...)
+								if code != clerrors.ExitAPI || out != "" {
+									t.Fatalf("cli-json exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, out, stderr)
+								}
+								e := lastJSONError(t, stderr)
+								assertNoControlOrSecret(t, "cli-json.message", e.Message, tc.leaks, tc.wantExact, tc.allowOmitted)
+								for _, r := range e.Hint {
+									if unicode.IsControl(r) {
+										t.Errorf("cli-json.hint retained control rune %U in %q", r, e.Hint)
+										break
+									}
+								}
+
+							case "mcp":
+								i18n.SetLang(i18n.EN)
+								raw := stdioRaw(t, parityServers(t).stdio, op.mcpTool, op.mcpArgs)
+								reply, _ := roDecode(t, raw)
+								if !reply.isErr {
+									t.Fatalf("expected MCP error, got %s", raw)
+								}
+								fields := parseObject(reply.text)
+								errText, _ := fields["error"].(string)
+								assertNoControlOrSecret(t, "mcp.error", errText, tc.leaks, tc.wantExact, tc.allowOmitted)
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+// Native CLI (RU/EN/JSON) must emit CLI commands (evo deploy plan, evo deploy
+// apply <plan-id>, evo vpc fips) instead of MCP tool names (deploy_plan,
+// deploy_apply, list_floating_ips) for missing/expired plans and FIP
+// re-confirmation prompts, while MCP responses keep MCP tool names.
+func TestDeployApply_CLIAndMCP_MissingPlanAndFIPReconfirmationSurfaceNames(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		missingPlan = "plan-deadbeef0001"
+		expiredPlan = "plan-deadbeef0002"
+		activePlan  = "plan-deadbeef0003"
+	)
+
+	t.Run("missing_and_expired_plan", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			planID string
+			seed   bool
+		}{
+			{name: "missing", planID: missingPlan, seed: false},
+			{name: "expired", planID: expiredPlan, seed: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
+					t.Run(surface, func(t *testing.T) {
+						w, _ := withJSONWorld(t)
+						if tc.seed {
+							saveTestDeployPlan(t, w.dir, tc.planID, time.Now().Add(-time.Minute))
+						}
+						switch surface {
+						case "cli-ru", "cli-en":
+							lang := i18n.RU
+							if surface == "cli-en" {
+								lang = i18n.EN
+							}
+							t.Setenv("EVO_LANG", lang)
+							i18n.SetLang(lang)
+							newProcess()
+							code, _, stderr := runCLI(t, "", "deploy", "apply", tc.planID, "--yes")
+							if code == 0 {
+								t.Fatalf("%s succeeded on %s plan", surface, tc.name)
+							}
+							if !strings.Contains(stderr, "evo deploy plan") {
+								t.Errorf("%s missing 'evo deploy plan':\n%s", surface, stderr)
+							}
+							if strings.Contains(stderr, "deploy_plan") {
+								t.Errorf("%s leaked MCP name 'deploy_plan':\n%s", surface, stderr)
+							}
+						case "cli-json":
+							t.Setenv("EVO_LANG", i18n.EN)
+							i18n.SetLang(i18n.EN)
+							newProcess()
+							code, _, stderr := runCLI(t, "", "deploy", "apply", tc.planID, "--yes", "--json")
+							if code == 0 {
+								t.Fatalf("cli-json succeeded on %s plan", tc.name)
+							}
+							e := lastJSONError(t, stderr)
+							combined := e.Message + "\n" + e.Hint
+							if !strings.Contains(combined, "evo deploy plan") {
+								t.Errorf("cli-json missing 'evo deploy plan': %q", combined)
+							}
+							if strings.Contains(combined, "deploy_plan") {
+								t.Errorf("cli-json leaked MCP name 'deploy_plan': %q", combined)
+							}
+						case "mcp":
+							i18n.SetLang(i18n.EN)
+							raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": tc.planID, "confirmed": true})
+							reply, _ := roDecode(t, raw)
+							if !reply.isErr || !strings.Contains(reply.text, "deploy_plan") {
+								t.Fatalf("mcp missing deploy_plan in %s", reply.text)
+							}
+						}
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("fip_reconfirmation_surface_names", func(t *testing.T) {
+		for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
+			t.Run(surface, func(t *testing.T) {
+				w, _ := withJSONWorld(t)
+				dir := w.dir
+				saveTestDeployPlan(t, dir, activePlan, time.Now().Add(time.Hour))
+				sf := &state.File{
+					Version: 1,
+					LostFloatingIPs: []state.LostFloatingIP{{
+						Name:        "web-qa-fip",
+						Attempt:     "evo-fip-attempt-1",
+						ProjectID:   pvProject,
+						VMName:      "web-qa",
+						RequestedAt: time.Now().Add(-2 * time.Minute),
+					}},
+				}
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+				world := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips" {
+						return consentJSON(http.StatusOK, `{"items":[]}`), nil
+					}
+					return world(r)
+				}
+
+				switch surface {
+				case "cli-ru", "cli-en":
+					lang := i18n.RU
+					if surface == "cli-en" {
+						lang = i18n.EN
+					}
+					t.Setenv("EVO_LANG", lang)
+					i18n.SetLang(lang)
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", "deploy", "apply", activePlan, "--dry-run")
+					if code != 0 {
+						t.Fatalf("%s --dry-run exit=%d stdout=%q stderr=%q", surface, code, stdout, stderr)
+					}
+					combined := stdout + "\n" + stderr
+					for _, want := range []string{"evo deploy apply " + activePlan, "evo vpc fips", "evo deploy plan"} {
+						if !strings.Contains(combined, want) {
+							t.Errorf("%s missing %q:\n%s", surface, want, combined)
+						}
+					}
+					for _, deny := range []string{"deploy_apply", "list_floating_ips", "deploy_plan"} {
+						if strings.Contains(combined, deny) {
+							t.Errorf("%s leaked MCP name %q:\n%s", surface, deny, combined)
+						}
+					}
+
+				case "cli-json":
+					t.Setenv("EVO_LANG", i18n.EN)
+					i18n.SetLang(i18n.EN)
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", "deploy", "apply", activePlan, "--dry-run", "--json")
+					if code != 0 {
+						t.Fatalf("cli-json --dry-run exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+					}
+					var env struct {
+						Preview struct {
+							Details map[string]any `json:"details"`
+						} `json:"preview"`
+					}
+					if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+						t.Fatalf("cli-json decode stdout %q: %v", stdout, err)
+					}
+					msg, _ := env.Preview.Details["message"].(string)
+					for _, want := range []string{"evo deploy apply " + activePlan, "evo vpc fips", "evo deploy plan"} {
+						if !strings.Contains(msg, want) {
+							t.Errorf("cli-json message missing %q: %q", want, msg)
+						}
+					}
+					for _, deny := range []string{"deploy_apply", "list_floating_ips", "deploy_plan"} {
+						if strings.Contains(msg, deny) {
+							t.Errorf("cli-json message leaked MCP name %q: %q", deny, msg)
+						}
+					}
+
+				case "mcp":
+					i18n.SetLang(i18n.EN)
+					raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": activePlan})
+					reply, _ := roDecode(t, raw)
+					fields := parseObject(reply.text)
+					msg, _ := fields["message"].(string)
+					for _, want := range []string{"deploy_apply", "list_floating_ips", "deploy_plan"} {
+						if !strings.Contains(msg, want) {
+							t.Errorf("mcp message missing %q: %q", want, msg)
+						}
+					}
+					for _, deny := range []string{"evo deploy apply", "evo vpc fips", "evo deploy plan"} {
+						if strings.Contains(msg, deny) {
+							t.Errorf("mcp message leaked CLI command %q: %q", deny, msg)
+						}
+					}
+				}
+			})
+		}
+	})
 }

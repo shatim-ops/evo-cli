@@ -457,3 +457,86 @@ func TestCreateClusterAddon_FailedOperationSanitizedAndTypedAPIError(t *testing.
 		}
 	}
 }
+
+func TestMK8sErrors_MaskPasswordSecretsAndStripControlChars(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		authToken  = "mk8s-active-bearer-998877"
+		bearerLeak = "mk8s-bearer-canary-112233"
+		passLeak   = "mk8s-pass-secret-445566"
+		secretLeak = "mk8s-secret-val-778899"
+		tokenLeak  = "mk8s-raw-val-334455"
+		apiKeyLeak = "mk8s-apikey-val-667788"
+	)
+
+	payloads := []struct {
+		name         string
+		body         string
+		leaks        []string
+		wantExact    []string
+		allowOmitted bool
+	}{
+		{
+			name:         "bearer_password_secret_apikey",
+			body:         `{"message":"bad request \u001b[31mred\u001b[0m \u0007\r\nBearer ` + bearerLeak + ` password=` + passLeak + ` secret=` + secretLeak + ` api_key=` + apiKeyLeak + `"}`,
+			leaks:        []string{authToken, bearerLeak, passLeak, secretLeak, apiKeyLeak},
+			wantExact:    []string{"Bearer [REDACTED]", "password=[REDACTED]", "secret=[REDACTED]", "api_key=[REDACTED]"},
+			allowOmitted: false,
+		},
+		{
+			name:         "token_assignment",
+			body:         `{"message":"bad request \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + `"}`,
+			leaks:        []string{authToken, tokenLeak},
+			wantExact:    []string{"token=[REDACTED]"},
+			allowOmitted: true, // sibling tests register 3-byte "tok" in the process secret registry
+		},
+	}
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, op := range []string{"list", "get"} {
+			for _, tc := range payloads {
+				t.Run(op+"/"+lang+"/"+tc.name, func(t *testing.T) {
+					i18n.SetLang(lang)
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, tc.body)
+					}))
+					defer srv.Close()
+
+					cli := New(authToken, fakeProject, srv.URL)
+					var err error
+					if op == "list" {
+						_, err = cli.ListClusters(context.Background())
+					} else {
+						_, err = cli.GetCluster(context.Background(), fakeCluster)
+					}
+					if err == nil {
+						t.Fatalf("expected error from %s, got nil", op)
+					}
+					text := err.Error()
+					for _, leak := range tc.leaks {
+						if strings.Contains(text, leak) {
+							t.Errorf("%s/%s leaked secret %q in %q", op, lang, leak, text)
+						}
+					}
+					for _, ctrl := range []string{"\x1b", "\x07", "\r", "\n"} {
+						if strings.Contains(text, ctrl) {
+							t.Errorf("%s/%s retained control char %q in %q", op, lang, ctrl, text)
+						}
+					}
+					if tc.allowOmitted && (strings.Contains(text, "[response body redacted]") || strings.Contains(text, "[тело ответа скрыто]")) {
+						return
+					}
+					for _, want := range tc.wantExact {
+						if !strings.Contains(text, want) {
+							t.Errorf("%s/%s missing masked marker %q in %q", op, lang, want, text)
+						}
+					}
+				})
+			}
+		}
+	}
+}

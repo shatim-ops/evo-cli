@@ -26,6 +26,14 @@ func (c *adoptFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetai
 	return &provision.VMDetail{ID: "vm-old", Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true, Type: "regular",
 		FloatingIP: &provision.IfaceFloatingIP{ID: "fip-have", IPAddress: "203.0.113.5", State: "in_use"}}}}, nil
 }
+func (c *adoptFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        id,
+		IPAddress: "203.0.113.5",
+		State:     "in_use",
+		Interface: json.RawMessage(`{"id":"if-1"}`),
+	}, nil
+}
 func (c *adoptFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.fipCreates++
 	return &provision.FloatingIP{ID: "fip-second", IPAddress: "203.0.113.6"}, nil
@@ -122,9 +130,9 @@ func (c *unlistedFIPCloud) ListFloatingIPs(context.Context, string) ([]*provisio
 // adopts the VM with the address on it, never to the console, where a
 // second billed address would be attached (Qwen review of #211).
 func TestApply_LostFIPUnlistedRetryNotConsole(t *testing.T) {
-	_, _, note := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-	if !strings.Contains(note, "deploy_apply again") || strings.Contains(note, "console") {
-		t.Fatalf("note %q: want deploy_apply again, not the console", note)
+	got := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+	if !strings.Contains(got.note, "deploy_apply again") || strings.Contains(got.note, "console") {
+		t.Fatalf("note %q: want deploy_apply again, not the console", got.note)
 	}
 }
 
@@ -177,9 +185,14 @@ func (c *adoptCreatingCloud) GetVMDetail(context.Context, string) (*provision.VM
 func (c *adoptCreatingCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	return nil, nil
 }
-func (c *adoptCreatingCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+func (c *adoptCreatingCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.fipCreates++
-	return &provision.FloatingIP{ID: "fip-1", IPAddress: "203.0.113.20", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        "fip-1",
+		IPAddress: "203.0.113.20",
+		State:     "in_use",
+		Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+	}, nil
 }
 func (c *adoptCreatingCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	return nil, nil
@@ -241,9 +254,9 @@ func (c *orphanOnlyFIPCloud) ListFloatingIPs(context.Context, string) ([]*provis
 // the note sends the user to deploy_apply again, which adopts the VM with
 // the address it has.
 func TestApply_LostFIPOrphanByNameNotTaken(t *testing.T) {
-	ip, id, note := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-	if ip != "" || id != "" || !strings.Contains(note, "deploy_apply again") {
-		t.Errorf("orphan taken: ip %q id %q note %q", ip, id, note)
+	got := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+	if got.ip != "" || got.id != "" || !strings.Contains(got.note, "deploy_apply again") {
+		t.Errorf("orphan taken: ip %q id %q note %q", got.ip, got.id, got.note)
 	}
 }
 
@@ -266,22 +279,43 @@ func (c *ownLostFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision
 // interface). Left unrecorded, the next deploy_apply would make a second
 // one and leave this one billed.
 func TestApply_LostFIPOwnTakenInEveryForm(t *testing.T) {
-	for label, f := range map[string]provision.FloatingIP{
-		"bound through the interface": {ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "in_use",
-			Interface: json.RawMessage(`{"id":"if-1","name":"eth0"}`)},
-		"being attached": {ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "attaching"},
-		"being created":  {ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "creating"},
-	} {
-		c := &ownLostFIPCloud{fip: f}
-		ip, id, _ := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-		if id != "fip-made" || ip != "203.0.113.7" {
-			t.Errorf("%s: ip %q id %q, want fip-made recorded", label, ip, id)
+	cases := []struct {
+		label         string
+		fip           provision.FloatingIP
+		wantIP        string
+		wantConfirmed bool
+	}{
+		{
+			label: "bound through the interface",
+			fip: provision.FloatingIP{ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "in_use",
+				Interface: json.RawMessage(`{"id":"if-1","name":"eth0"}`)},
+			wantIP:        "203.0.113.7",
+			wantConfirmed: true,
+		},
+		{
+			label:         "being attached",
+			fip:           provision.FloatingIP{ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "attaching"},
+			wantIP:        "",
+			wantConfirmed: false,
+		},
+		{
+			label:         "being created",
+			fip:           provision.FloatingIP{ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "creating"},
+			wantIP:        "",
+			wantConfirmed: false,
+		},
+	}
+	for _, tc := range cases {
+		c := &ownLostFIPCloud{fip: tc.fip}
+		got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+		if got.err != nil || got.id != "fip-made" || got.ip != tc.wantIP || got.verified != tc.wantConfirmed {
+			t.Errorf("%s: got %+v, want id=fip-made ip=%q verified=%v err=nil", tc.label, got, tc.wantIP, tc.wantConfirmed)
 		}
 	}
 	// Bound to another VM's interface: not this VM's.
 	c := &ownLostFIPCloud{fip: provision.FloatingIP{ID: "fip-other", Name: "x-fip", IPAddress: "203.0.113.8", State: "in_use",
 		Interface: json.RawMessage(`{"id":"if-9"}`), VM: json.RawMessage(`{"id":"vm-9"}`)}}
-	if _, id, _ := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP)); id != "" {
-		t.Errorf("another VM's address taken: %q", id)
+	if got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP)); got.id != "" {
+		t.Errorf("another VM's address taken: %q", got.id)
 	}
 }

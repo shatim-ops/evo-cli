@@ -887,12 +887,18 @@ type FloatingIP struct {
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
 }
 
-// BoundVMID returns the structured VM identifier bound to this floating IP
-// from f.VM (a JSON string or object with an "id" field). If f.VM carries no
-// ID, it checks structured vm / vm_id fields inside f.Interface.
-func (f FloatingIP) BoundVMID() string {
+// BoundVMIDs returns all distinct non-empty structured VM identifiers present
+// in f.VM, f.Interface.vm_id, and f.Interface.vm in deterministic order.
+// Arbitrary text fields (such as name or description) are never matched.
+func (f FloatingIP) BoundVMIDs() []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
 	if id, ok := parseRawID(f.VM); ok {
-		return id
+		add(id)
 	}
 	trimmed := bytes.TrimSpace(f.Interface)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
@@ -901,15 +907,30 @@ func (f FloatingIP) BoundVMID() string {
 			VM   json.RawMessage `json:"vm"`
 		}
 		if err := json.Unmarshal(trimmed, &obj); err == nil {
-			if id := strings.TrimSpace(obj.VMID); id != "" {
-				return id
-			}
+			add(strings.TrimSpace(obj.VMID))
 			if id, ok := parseRawID(obj.VM); ok {
-				return id
+				add(id)
 			}
 		}
 	}
-	return ""
+	return ids
+}
+
+// HasConflictingVMIDs reports whether f carries more than one distinct
+// structured VM identifier across f.VM, f.Interface.vm_id, and f.Interface.vm.
+func (f FloatingIP) HasConflictingVMIDs() bool {
+	return len(f.BoundVMIDs()) > 1
+}
+
+// BoundVMID returns the unique structured VM identifier bound to this floating
+// IP across f.VM, f.Interface.vm_id, and f.Interface.vm. If those fields
+// disagree, it returns "".
+func (f FloatingIP) BoundVMID() string {
+	ids := f.BoundVMIDs()
+	if len(ids) != 1 {
+		return ""
+	}
+	return ids[0]
 }
 
 // BoundInterfaceID returns the structured interface identifier bound to this
@@ -919,14 +940,73 @@ func (f FloatingIP) BoundInterfaceID() string {
 	return id
 }
 
-// BoundTo reports whether the floating IP is bound to id — either as the
-// structured VM ID or as the structured interface ID. Arbitrary text fields
-// (such as name or description) are never matched.
+// BoundTo reports whether the floating IP is unambiguously bound to id — either
+// as the structured VM ID or as the structured interface ID. Cards carrying
+// conflicting structured VM identifiers never match.
 func (f FloatingIP) BoundTo(id string) bool {
-	if id == "" {
+	if id == "" || f.HasConflictingVMIDs() {
 		return false
 	}
 	return f.BoundVMID() == id || f.BoundInterfaceID() == id
+}
+
+// HasResourceIdentity reports whether f carries a non-empty state and a
+// non-empty ID matching expectedID (when expectedID is non-empty).
+func (f FloatingIP) HasResourceIdentity(expectedID string) bool {
+	return f.ID != "" && (expectedID == "" || f.ID == expectedID) && f.State != ""
+}
+
+// BoundElsewhere reports whether f is bound to a NAT gateway, carries
+// conflicting structured VM identifiers, names a different VM, or names a
+// different interface than ifaceID.
+func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
+	if f.OnNATGateway() {
+		return true
+	}
+	vmIDs := f.BoundVMIDs()
+	if len(vmIDs) > 1 {
+		return true
+	}
+	if len(vmIDs) == 1 && vmIDs[0] != vmID {
+		return true
+	}
+	if gotIface := f.BoundInterfaceID(); gotIface != "" && ifaceID != "" && gotIface != ifaceID {
+		return true
+	}
+	return false
+}
+
+// ConfirmedOnVM reports whether f is confirmed attached to vmID (or its
+// interface ifaceID) in an explicit active/in_use state with matching FIP ID
+// and mutually consistent structured VM and interface identifiers.
+func (f FloatingIP) ConfirmedOnVM(expectedFIPID, vmID, ifaceID string) bool {
+	if f.OnNATGateway() || f.ID == "" {
+		return false
+	}
+	if expectedFIPID != "" && f.ID != expectedFIPID {
+		return false
+	}
+	switch f.State {
+	case "in_use", "active":
+	default:
+		return false
+	}
+	vmIDs := f.BoundVMIDs()
+	if len(vmIDs) > 1 {
+		return false
+	}
+	gotVM := ""
+	if len(vmIDs) == 1 {
+		gotVM = vmIDs[0]
+	}
+	gotIface := f.BoundInterfaceID()
+	if gotVM != "" && gotVM != vmID {
+		return false
+	}
+	if gotIface != "" && (ifaceID == "" || gotIface != ifaceID) {
+		return false
+	}
+	return (gotVM != "" && gotVM == vmID) || (ifaceID != "" && gotIface != "" && gotIface == ifaceID)
 }
 
 func parseRawID(raw json.RawMessage) (string, bool) {

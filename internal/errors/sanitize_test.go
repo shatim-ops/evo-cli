@@ -1124,3 +1124,26 @@ func TestSanitizeCloudBody_TruncatedActiveSecretPrefixes(t *testing.T) {
 		}
 	})
 }
+
+func TestSanitizeCloudBody_MasksGenericSecretAssignments(t *testing.T) {
+	isolateProcessSecrets(t)
+	in := `upstream rejected Bearer tok-secret-9001 password=my-pass-1234 secret="top-secret-5678" token=raw-tok-4321 api_key=key-val-8765 api-key=dash-key-9999`
+	got := SanitizeCloudBody(in)
+	for _, leak := range []string{"tok-secret-9001", "my-pass-1234", "top-secret-5678", "raw-tok-4321", "key-val-8765", "dash-key-9999"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("leaked %q in sanitized output: %q", leak, got)
+		}
+	}
+	for _, want := range []string{"Bearer [REDACTED]", "password=[REDACTED]", `secret="[REDACTED]"`, "token=[REDACTED]", "api_key=[REDACTED]", "api-key=[REDACTED]"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in sanitized output: %q", want, got)
+		}
+	}
+	jsonIn := `{"password":"json-pass-1234","secret":"json-secret-5678","message":"failed"}`
+	jsonGot := SanitizeCloudBody(jsonIn)
+	for _, leak := range []string{"json-pass-1234", "json-secret-5678"} {
+		if strings.Contains(jsonGot, leak) {
+			t.Errorf("leaked JSON secret %q in %q", leak, jsonGot)
+		}
+	}
+}

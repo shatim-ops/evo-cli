@@ -136,10 +136,21 @@ func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine
 	out["status"] = "confirmation_required"
 	interrupted := map[string]any{"tool": tool, "read_tool": "list_floating_ips", "floating_ip": m.Name,
 		"started_at": m.RequestedAt.UTC().Format(time.RFC3339), "calls": 1, "floating_ip_monthly_rub": price}
+	toolLabel := tool
+	listLabel := "list_floating_ips"
+	if callerOf(ctx) != nil {
+		toolLabel = cliCommand(tool)
+		if tool == "deploy_apply" {
+			if planID, _ := answer["plan_id"].(string); planID != "" {
+				toolLabel = "evo deploy apply " + planID
+			}
+		}
+		listLabel = "evo vpc fips"
+	}
 	message := i18n.Tf("Floating IP %s, which an earlier %s asked for %s, got no answer from the cloud, and %s could not identify the address of that request: the request may have been accepted, and the address billed. No second address was requested. A yes reserves another address, billed at about %s ₽ a month, beside the first one if that one comes: check %s for the name %s again first; whether to reserve another is the person's to answer — ask them and proceed with %s only on their explicit yes.",
 		"Floating IP %s, который запросил прошлый вызов %s %s, не получил ответа облака, и %s не позволяет установить адрес этого запроса: запрос мог быть принят, а адрес — тарифицироваться. Второй адрес не запрашивался. «Да» зарезервирует ещё один адрес, около %s ₽ в месяц, рядом с первым, если тот появится: сначала ещё раз проверьте %s по имени %s; резервировать ли другой адрес, решает человек — спросите его и продолжайте %s только с его «да».",
-		m.Name, tool, m.RequestedAt.Local().Format("02.01.2006 15:04"), "list_floating_ips",
-		fmt.Sprintf("%.2f", price), "list_floating_ips", m.Name, tool)
+		m.Name, toolLabel, m.RequestedAt.Local().Format("02.01.2006 15:04"), listLabel,
+		fmt.Sprintf("%.2f", price), listLabel, m.Name, toolLabel)
 	if was, _ := answer["message"].(string); was != "" {
 		message += " " + was
 	}

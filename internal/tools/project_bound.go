@@ -228,7 +228,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			planID = stringArg(args, "plan_id")
 		}
 		if planID != "" && (t.Name == "deploy_apply" || t.Name == "deploy_plan") {
-			plan, err := r.loadCallPlan(t.Name, planID, id)
+			plan, err := r.loadCallPlan(t.Name, planID, id, callerOf(ctx) != nil)
 			if err != nil {
 				return errResult(err), true
 			}

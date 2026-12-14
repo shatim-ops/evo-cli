@@ -125,6 +125,10 @@ type Plan struct {
 	FloatingIPName string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
 	LostFIPs []state.LostFloatingIP `json:"-"`
+	// RecordedFIPID is the floating IP ID already recorded in local state for
+	// this plan's VM (e.g. discovered while attaching on a previous attempt).
+	// Filled by the caller, not saved in the plan file.
+	RecordedFIPID string `json:"-"`
 
 	// Internal fields needed by Apply (persisted, no secrets).
 	ComposeFile string            `json:"compose_file,omitempty"`
@@ -173,7 +177,8 @@ func plansDir(stateDir string) (string, error) {
 // without a floating IP and reserved one, leaving a second billed address
 // (break r3a R3A-3). The second call is refused at once instead of
 // waiting minutes; called again after the first ends, it adopts the VM.
-func LockApply(stateDir string, p *Plan) (unlock func(), err error) {
+func LockApply(stateDir string, p *Plan, cliFlag ...bool) (unlock func(), err error) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	dir, err := plansDir(stateDir)
 	if err != nil {
 		return nil, err
@@ -181,6 +186,10 @@ func LockApply(stateDir string, p *Plan) (unlock func(), err error) {
 	sum := sha256.Sum256([]byte(p.ProjectID + "/" + p.VM.Name))
 	unlock, err = state.FileLock(filepath.Join(dir, "apply-"+hex.EncodeToString(sum[:8])+".lock"), 0)
 	if errors.Is(err, state.ErrFileLocked) {
+		if cli {
+			return nil, fmt.Errorf(i18n.T("another evo deploy apply for VM %q is running; wait for it to finish, then re-run evo deploy apply (the VM is adopted, not recreated)",
+				"для ВМ %q уже выполняется другой evo deploy apply; дождитесь завершения и повторите evo deploy apply (ВМ будет подхвачена, а не создана заново)"), p.VM.Name)
+		}
 		return nil, fmt.Errorf(i18n.T("another deploy_apply for VM %q is running; wait for it to finish, then call deploy_apply again (the VM is adopted, not recreated)",
 			"для ВМ %q уже выполняется другой evo deploy apply; дождитесь завершения и повторите evo deploy apply (ВМ будет подхвачена, а не создана заново)"), p.VM.Name)
 	}
@@ -216,15 +225,23 @@ func validPlanID(id string) bool {
 // expired. It only reads: deploy_apply
 // loads the plan for its preview before consent (B12-8), and a read-only
 // server reads a base_plan_id, so no directory is made here.
-func Load(stateDir, planID string) (*Plan, error) {
-	return LoadFor(stateDir, planID, nil)
+func Load(stateDir, planID string, cliFlag ...bool) (*Plan, error) {
+	return LoadFor(stateDir, planID, nil, cliFlag...)
 }
 
 // LoadFor admits the identity in the saved document before decoding any of
 // its parameters or reporting its expiry. A nil predicate is unrestricted.
-func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
+// When cliFlag is true, user-facing errors reference "evo deploy plan" instead
+// of the MCP tool name "deploy_plan".
+func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool) (*Plan, error) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if !validPlanID(planID) {
-		return nil, fmt.Errorf(i18n.T("plan %q not found: a plan_id looks like plan-0123456789ab (run deploy_plan to get one)", "план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)"), planID)
+		if cli {
+			return nil, fmt.Errorf(i18n.T("plan %q not found: a plan_id looks like plan-0123456789ab (run evo deploy plan to get one)",
+				"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт evo deploy plan)"), planID)
+		}
+		return nil, fmt.Errorf(i18n.T("plan %q not found: a plan_id looks like plan-0123456789ab (run deploy_plan to get one)",
+			"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)"), planID)
 	}
 	read := os.ReadFile
 	if admits != nil {
@@ -232,7 +249,7 @@ func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
 	}
 	data, err := read(filepath.Join(plansPath(stateDir), planID+".json"))
 	if err != nil {
-		return nil, planNotFound(planID)
+		return nil, planNotFound(planID, cli)
 	}
 	if admits != nil {
 		var owner struct {
@@ -240,13 +257,13 @@ func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
 			ProjectID string `json:"project_id"`
 		}
 		if json.Unmarshal(data, &owner) != nil || owner.PlanID != planID || !admits(owner.ProjectID) {
-			return nil, planNotFound(planID)
+			return nil, planNotFound(planID, cli)
 		}
 	}
 	var p Plan
 	if err := json.Unmarshal(data, &p); err != nil {
 		if admits != nil {
-			return nil, planNotFound(planID)
+			return nil, planNotFound(planID, cli)
 		}
 		return nil, fmt.Errorf(i18n.T("plan %q is corrupt: %w", "план %q повреждён: %w"), planID, err)
 	}
@@ -257,18 +274,31 @@ func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
 	// came from elsewhere (a repository with .evo/ in it) and is refused as
 	// expired (audit Fable 1.8, FB180-7).
 	if p.ExpiresAt.IsZero() {
+		if cli {
+			return nil, fmt.Errorf(i18n.T("plan %q has no expires_at: evo deploy plan did not make it; run evo deploy plan again",
+				"у плана %q нет expires_at: его составил не evo deploy plan; снова выполните evo deploy plan"), planID)
+		}
 		return nil, fmt.Errorf(i18n.T("plan %q has no expires_at: deploy_plan did not make it; run deploy_plan again",
 			"у плана %q нет expires_at: его составил не deploy_plan; снова выполните deploy_plan"), planID)
 	}
 	if time.Now().After(p.ExpiresAt) {
+		if cli {
+			return nil, fmt.Errorf(i18n.T("plan %q expired at %s; run evo deploy plan again",
+				"срок действия плана %q истёк %s. Снова выполните evo deploy plan"), planID, p.ExpiresAt.Format(time.RFC3339))
+		}
 		return nil, fmt.Errorf(i18n.T("plan %q expired at %s; run deploy_plan again",
 			"срок действия плана %q истёк %s. Снова выполните deploy_plan"), planID, p.ExpiresAt.Format(time.RFC3339))
 	}
 	return &p, nil
 }
 
-func planNotFound(planID string) error {
-	return fmt.Errorf(i18n.T("plan %q not found (it may have expired; run deploy_plan again)", "план %q не найден (возможно, истёк срок; снова выполните deploy_plan)"), planID)
+func planNotFound(planID string, cli bool) error {
+	if cli {
+		return fmt.Errorf(i18n.T("plan %q not found (it may have expired; run evo deploy plan again)",
+			"план %q не найден (возможно, истёк срок; снова выполните evo deploy plan)"), planID)
+	}
+	return fmt.Errorf(i18n.T("plan %q not found (it may have expired; run deploy_plan again)",
+		"план %q не найден (возможно, истёк срок; снова выполните deploy_plan)"), planID)
 }
 
 // Gone reports whether planID has the form of a plan's id and no plan file:

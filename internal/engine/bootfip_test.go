@@ -1140,3 +1140,227 @@ func TestDeploy_AttachFloatingIP_IncompleteOrContradictoryPUT(t *testing.T) {
 		}
 	})
 }
+
+// Contradictory structured owner fields (vm.id vs interface.vm_id /
+// interface.vm.id) or a mismatched interface.id must immediately stop deploy
+// before SSH across boot, PUT, and recovery paths with API_ERROR (exit 5),
+// status=partial, saved FloatingIPID, and empty VMIP.
+func TestDeploy_ConflictingOwnerFieldsAndMismatchedInterfaceStopBeforeSSH(t *testing.T) {
+	const (
+		vmUUID     = "00000000-0000-4000-8000-00000000c101"
+		otherVM    = "00000000-0000-4000-8000-00000000c199"
+		fipUUID    = "00000000-0000-4000-8000-00000000c102"
+		otherIface = "iface-other"
+	)
+
+	conflictCards := []struct {
+		name string
+		card *provision.FloatingIP
+	}{
+		{
+			name: "vm_id_vs_interface_vm_id",
+			card: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.41",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"iface-1","vm_id":"` + otherVM + `"}`),
+			},
+		},
+		{
+			name: "vm_id_vs_interface_nested_vm_id",
+			card: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.42",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"iface-1","vm":{"id":"` + otherVM + `"}}`),
+			},
+		},
+		{
+			name: "matching_vm_id_mismatched_interface_id",
+			card: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.43",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + otherIface + `","vm_id":"` + vmUUID + `"}`),
+			},
+		},
+	}
+
+	paths := []string{"boot", "put", "recover"}
+
+	for _, path := range paths {
+		for _, tc := range conflictCards {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				cloud := &fipAttachTestCloud{
+					mockCloudAPI: &mockCloudAPI{},
+					vmID:         vmUUID,
+				}
+				switch path {
+				case "boot":
+					cloud.fip = tc.card
+				case "put":
+					cloud.fip = &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.40", State: "available"}
+					cloud.putResp = tc.card
+				case "recover":
+					cloud.fip = tc.card
+				}
+				dep := newMockDeployer()
+				eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+				eng.Cloud = cloud
+				if path == "recover" {
+					sf := &state.File{Version: 1}
+					sf.UpsertDeployment(state.DeploymentRecord{
+						ID:           vmUUID,
+						VMID:         vmUUID,
+						FloatingIPID: fipUUID,
+						ProjectID:    eng.Config.ProjectID,
+						Region:       testZoneID,
+						SSHUser:      "user1",
+						Status:       "provisioned",
+						ComposeHash:  "old",
+					})
+					if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+				if err == nil {
+					t.Fatalf("%s/%s: deploy succeeded on conflicting FIP owner card", path, tc.name)
+				}
+				if dep.connectCalled || dep.connectCalls != 0 {
+					t.Fatalf("%s/%s: SSH must not run on conflicting owner card (calls=%d)", path, tc.name, dep.connectCalls)
+				}
+				var ce *clerrors.CLIError
+				if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+					t.Fatalf("%s/%s: err = %v, want API_ERROR + status=partial", path, tc.name, err)
+				}
+				if clerrors.ExitCode(err) != clerrors.ExitAPI {
+					t.Fatalf("%s/%s: exit code = %d, want %d", path, tc.name, clerrors.ExitCode(err), clerrors.ExitAPI)
+				}
+				if path == "boot" || path == "recover" {
+					if cloud.puts != 0 {
+						t.Fatalf("%s/%s: puts = %d, want 0 (must stop immediately without PUT)", path, tc.name, cloud.puts)
+					}
+				}
+				a := readActive(t, dir)
+				if a == nil || a.FloatingIPID != fipUUID || a.VMIP != "" || a.Status != "provisioned" {
+					t.Fatalf("%s/%s: state = %+v, want saved FloatingIPID=%s empty VMIP status=provisioned", path, tc.name, a, fipUUID)
+				}
+			})
+		}
+	}
+}
+
+// An IP address from an incomplete PUT response (missing ID/state) must never
+// be used as a fallback if the follow-up control GET confirms ID/owner/state
+// without returning ip_address. When an incomplete PUT disagrees with a
+// previously known IP, control GET must explicitly confirm the IP.
+func TestDeploy_IncompletePUTIPNotTrustedWithoutControlGETConfirmation(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000c201"
+		fipUUID = "00000000-0000-4000-8000-00000000c202"
+	)
+
+	t.Run("negative_empty_known_ip_unconfirmed_put_ip_and_get_without_ip", func(t *testing.T) {
+		cloud := &fipAttachTestCloud{
+			mockCloudAPI: &mockCloudAPI{},
+			vmID:         vmUUID,
+			fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "", State: "available"},
+			putResp:      &provision.FloatingIP{IPAddress: "198.51.100.77"}, // missing ID and State
+			afterPut: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "", // GET confirms owner/state but omits IP
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+		eng.Cloud = cloud
+
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		if err == nil {
+			t.Fatalf("deploy succeeded using unconfirmed IP from incomplete PUT")
+		}
+		if dep.connectCalled || dep.connectCalls != 0 {
+			t.Fatalf("SSH must not connect to unconfirmed PUT IP (calls=%d)", dep.connectCalls)
+		}
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+		}
+		if clerrors.ExitCode(err) != clerrors.ExitAPI {
+			t.Fatalf("exit code = %d, want %d", clerrors.ExitCode(err), clerrors.ExitAPI)
+		}
+		a := readActive(t, dir)
+		if a == nil || a.FloatingIPID != fipUUID || a.VMIP != "" || a.Status != "provisioned" {
+			t.Fatalf("state = %+v, want saved FloatingIPID=%s empty VMIP status=provisioned", a, fipUUID)
+		}
+	})
+
+	t.Run("negative_known_ip_disagrees_with_incomplete_put_and_get_omits_ip", func(t *testing.T) {
+		cloud := &fipAttachTestCloud{
+			mockCloudAPI: &mockCloudAPI{},
+			vmID:         vmUUID,
+			fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.50", State: "available"},
+			putResp:      &provision.FloatingIP{IPAddress: "198.51.100.88"}, // disagrees and lacks ID/State
+			afterPut: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "", // GET does not confirm which IP is authoritative
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+		eng.Cloud = cloud
+
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		if err == nil {
+			t.Fatalf("deploy succeeded despite disagreeing incomplete PUT IP and GET omitting IP")
+		}
+		if dep.connectCalled || dep.connectCalls != 0 {
+			t.Fatalf("SSH must not run when IP disagreement is unresolved by control GET")
+		}
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+		}
+		if clerrors.ExitCode(err) != clerrors.ExitAPI {
+			t.Fatalf("exit code = %d, want %d", clerrors.ExitCode(err), clerrors.ExitAPI)
+		}
+	})
+
+	t.Run("positive_incomplete_put_resolved_by_full_control_get_with_ip", func(t *testing.T) {
+		cloud := &fipAttachTestCloud{
+			mockCloudAPI: &mockCloudAPI{},
+			vmID:         vmUUID,
+			fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.50", State: "available"},
+			putResp:      &provision.FloatingIP{IPAddress: "198.51.100.88"}, // incomplete PUT with disagreeing IP
+			afterPut: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.50", // control GET explicitly confirms full card + IP
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
+		eng.Cloud = cloud
+
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+			t.Fatalf("deploy failed despite full control GET confirming IP: %v", err)
+		}
+		if !dep.connectCalled || dep.connectHost != "192.0.2.50" {
+			t.Fatalf("SSH connect = (%v, %q), want (true, 192.0.2.50)", dep.connectCalled, dep.connectHost)
+		}
+		a := readActive(t, dir)
+		if a == nil || a.VMIP != "192.0.2.50" || a.FloatingIPID != fipUUID || a.Status != "running" {
+			t.Fatalf("state = %+v, want running with confirmed IP 192.0.2.50", a)
+		}
+	})
+}

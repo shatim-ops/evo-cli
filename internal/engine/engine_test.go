@@ -396,6 +396,7 @@ type mockDeployer struct {
 	hostFingerprint string
 	connectCalled   bool
 	connectCalls    int
+	connectHost     string
 	uploadCalled    bool
 	execCalls       []string
 	closeCalled     bool
@@ -425,6 +426,7 @@ func (m *mockDeployer) Connect(ctx context.Context, host string, port int, user 
 	defer m.mu.Unlock()
 	m.connectCalled = true
 	m.connectCalls++
+	m.connectHost = host
 	return m.connectErr
 }
 
