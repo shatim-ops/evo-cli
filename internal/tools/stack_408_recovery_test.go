@@ -93,7 +93,7 @@ func TestStackStatus_408AfterSentPOSTNeverResendsWithVisibilityLag(t *testing.T)
 			_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
 			return true
 		case strings.Contains(host, "postgresql") && req.Method == http.MethodGet && strings.HasSuffix(path, "/specifications"):
-			_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+			_, _ = w.Write([]byte(`{"specifications":[{"id":"11111111-1111-1111-1111-111111111111","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
 			return true
 		case strings.Contains(host, "postgresql") && req.Method == http.MethodPost && strings.HasSuffix(path, "/v1/clusters"):
 			posts.Add(1)
@@ -103,7 +103,7 @@ func TestStackStatus_408AfterSentPOSTNeverResendsWithVisibilityLag(t *testing.T)
 		return false
 	}})
 
-	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 	got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 	if got["status"] != "running" {
 		t.Fatalf("after 408 with empty list want status=running, got: %v", got)
@@ -189,7 +189,7 @@ func TestStackStatus_408OnPreReadDoesNotAdoptForeignClusterOrTargetDestroy(t *te
 		return false
 	}})
 
-	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 	_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 
 	if n := posts.Load(); n != 0 {
@@ -446,7 +446,7 @@ func TestStackPGCreate408_AmbiguousDuplicateNamesAssignNoIDAndDeleteNothing(t *t
 			_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
 			return true
 		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
-			_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+			_, _ = w.Write([]byte(`{"specifications":[{"id":"11111111-1111-1111-1111-111111111111","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
 			return true
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
 			posts.Add(1)
@@ -460,7 +460,7 @@ func TestStackPGCreate408_AmbiguousDuplicateNamesAssignNoIDAndDeleteNothing(t *t
 		return false
 	}})
 
-	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 	got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 	if got["status"] == "done" {
 		t.Fatalf("ambiguous 408 must not complete as done: %v", got)
@@ -524,7 +524,7 @@ func TestStackPGCreate403And429_ForeignClusterNeverAdoptedOrDeleted(t *testing.T
 					_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
 					return true
 				case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
-					_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+					_, _ = w.Write([]byte(`{"specifications":[{"id":"11111111-1111-1111-1111-111111111111","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
 					return true
 				case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
 					posts.Add(1)
@@ -538,7 +538,7 @@ func TestStackPGCreate403And429_ForeignClusterNeverAdoptedOrDeleted(t *testing.T
 				return false
 			}})
 
-			j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+			j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 			_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 			if posts.Load() == 0 {
 				t.Fatalf("expected at least 1 POST for %s", tc.name)
@@ -615,7 +615,7 @@ func TestStackPGCreate408_VisibilityLagPreviewAndDelayedDestroy(t *testing.T) {
 			_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
 			return true
 		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
-			_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+			_, _ = w.Write([]byte(`{"specifications":[{"id":"11111111-1111-1111-1111-111111111111","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
 			return true
 		case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
 			posts.Add(1)
@@ -631,7 +631,7 @@ func TestStackPGCreate408_VisibilityLagPreviewAndDelayedDestroy(t *testing.T) {
 		return false
 	}})
 
-	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+	j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 	got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 	if got["status"] != "running" || posts.Load() != 1 {
 		t.Fatalf("after 408 want status=running posts=1, got status=%v posts=%d", got["status"], posts.Load())
@@ -822,7 +822,7 @@ func TestStackPGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testin
 				_, _ = w.Write([]byte(`{"versions":[{"name":"16"}]}`))
 				return true
 			case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/specifications"):
-				_, _ = w.Write([]byte(`{"specifications":[{"id":"sp-pg","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
+				_, _ = w.Write([]byte(`{"specifications":[{"id":"11111111-1111-1111-1111-111111111111","cpu":2,"memory":4,"deployment_mode":"standard","min_storage_gb":50,"max_hosts":2}]}`))
 				return true
 			case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/v1/clusters"):
 				posts.Add(1)
@@ -852,7 +852,7 @@ func TestStackPGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testin
 		f := makeServer(&mode, &posts, &deletes, nil)
 		r := apiFakeRegistry(t, f)
 
-		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 		got, _ := stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 		if got["status"] == "done" {
 			t.Fatalf("ambiguous 408 must not finish done: %v", got)
@@ -904,7 +904,7 @@ func TestStackPGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testin
 		f := makeServer(&mode, &posts, &deletes, nil)
 		r := apiFakeRegistry(t, f)
 
-		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 		_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 
 		// List becomes empty on intermediate poll.
@@ -936,7 +936,7 @@ func TestStackPGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testin
 		f := makeServer(&mode, &posts, &deletes, nil)
 		r1 := apiFakeRegistry(t, f)
 
-		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 		_, _ = stackCall(t, r1, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 
 		// Restart with a fresh Registry while only one candidate remains.
@@ -967,7 +967,7 @@ func TestStackPGCreate408_PersistentAmbiguityBlocksAutoAssignAndDelete(t *testin
 		f := makeServer(&mode, &posts, &deletes, &deletedPath)
 		r := apiFakeRegistry(t, f)
 
-		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"sp-pg","storage_gb":50}}`)
+		j := planJob(t, `{"name":"app","postgres":{"name":"db","specification_id":"11111111-1111-1111-1111-111111111111","storage_gb":50}}`)
 		j.Status = "running"
 		j.Steps[0].Status = "waiting"
 		j.Steps[0].ResourceID = ownID
@@ -1237,7 +1237,7 @@ func TestStackNetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones":
-				_, _ = w.Write([]byte(`{"zones":[{"id":"east","domain":"east.example."}]}`))
+				_, _ = w.Write([]byte(`{"zones":[{"id":"22222222-2222-2222-2222-222222222222","domain":"east.example."}]}`))
 				return true
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicRecordsSole":
 				if visible.Load() {
@@ -1268,7 +1268,7 @@ func TestStackNetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing
 		r := apiFakeRegistry(t, f)
 		r.SetStateDir(stateDir)
 
-		j := planJob(t, `{"name":"net-dns","dns":{"zone_id":"east","name":"www","target":"192.0.2.1"}}`)
+		j := planJob(t, `{"name":"net-dns","dns":{"zone_id":"22222222-2222-2222-2222-222222222222","name":"www","target":"192.0.2.1"}}`)
 		_, _ = stackCall(t, r, "stack_apply", map[string]any{"job_id": j.ID, "confirmed": true})
 		if posts.Load() != 1 {
 			t.Fatalf("dns POST count = %d, want 1", posts.Load())
@@ -1747,7 +1747,7 @@ func TestStackDNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch {
 				case req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones":
-					_, _ = w.Write([]byte(`{"zones":[{"id":"east","domain":"east.example."}]}`))
+					_, _ = w.Write([]byte(`{"zones":[{"id":"22222222-2222-2222-2222-222222222222","domain":"east.example."}]}`))
 					return true
 				case req.Method == http.MethodGet && req.URL.Path == "/v1/privateZones":
 					_, _ = w.Write([]byte(`{"zones":[]}`))
@@ -1798,7 +1798,7 @@ func TestStackDNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 			planned, planErr := stackCall(t, r, "stack_plan", map[string]any{
 				"manifest": map[string]any{
 					"name": "net-dns-lifecycle",
-					"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+					"dns":  map[string]any{"zone_id": "22222222-2222-2222-2222-222222222222", "name": "www", "target": "192.0.2.1"},
 				},
 			})
 			if planErr {
@@ -1817,7 +1817,7 @@ func TestStackDNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 					t.Fatal(err)
 				}
 				rec1, err := intent.Open(intent.Dir(stateDir), intent.Intent{
-					Tool: "dns_record_create", Name: "other\x00a", Target: "zone_id=east",
+					Tool: "dns_record_create", Name: "other\x00a", Target: "zone_id=22222222-2222-2222-2222-222222222222",
 					ProjectID: eng.Config.ProjectID, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
 					Surface: "mcp", PID: os.Getpid(), StartedAt: time.Now(), Sent: true, Ended: true, Counts: true,
 				})
@@ -1910,7 +1910,7 @@ func TestStackDNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 			replan, rpErr := stackCall(t, reg(), "stack_plan", map[string]any{
 				"manifest": map[string]any{
 					"name": "net-dns-lifecycle",
-					"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+					"dns":  map[string]any{"zone_id": "22222222-2222-2222-2222-222222222222", "name": "www", "target": "192.0.2.1"},
 				},
 			})
 			if rpErr || replan["warning"] != nil || replan["existing_jobs"] != nil {
@@ -2252,7 +2252,7 @@ func TestStackDNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones":
-				_, _ = w.Write([]byte(`{"zones":[{"id":"east","domain":"east.example."}]}`))
+				_, _ = w.Write([]byte(`{"zones":[{"id":"22222222-2222-2222-2222-222222222222","domain":"east.example."}]}`))
 				return true
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/privateZones":
 				_, _ = w.Write([]byte(`{"zones":[]}`))
@@ -2303,7 +2303,7 @@ func TestStackDNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 		planned, planErr := stackCall(t, r0, "stack_plan", map[string]any{
 			"manifest": map[string]any{
 				"name": "net-dns-fs",
-				"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+				"dns":  map[string]any{"zone_id": "22222222-2222-2222-2222-222222222222", "name": "www", "target": "192.0.2.1"},
 			},
 		})
 		if planErr {
@@ -2322,7 +2322,7 @@ func TestStackDNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			rec1, err := intent.Open(intent.Dir(stateDir), intent.Intent{
-				Tool: "dns_record_create", Name: "other\x00a", Target: "zone_id=east",
+				Tool: "dns_record_create", Name: "other\x00a", Target: "zone_id=22222222-2222-2222-2222-222222222222",
 				ProjectID: eng.Config.ProjectID, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
 				Surface: "mcp", PID: os.Getpid(), StartedAt: time.Now(), Sent: true, Ended: true, Counts: true,
 			})
@@ -2478,7 +2478,7 @@ func TestStackDNS408_OldDestroyedJobWithoutIntentIDPreservesNewDNSIntent(t *test
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones":
-				_, _ = w.Write([]byte(`{"zones":[{"id":"east","domain":"east.example."}]}`))
+				_, _ = w.Write([]byte(`{"zones":[{"id":"22222222-2222-2222-2222-222222222222","domain":"east.example."}]}`))
 				return true
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/privateZones":
 				_, _ = w.Write([]byte(`{"zones":[]}`))
@@ -2534,7 +2534,7 @@ func TestStackDNS408_OldDestroyedJobWithoutIntentIDPreservesNewDNSIntent(t *test
 		plan1, err1 := stackCall(t, reg(), "stack_plan", map[string]any{
 			"manifest": map[string]any{
 				"name": "net-dns-old",
-				"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+				"dns":  map[string]any{"zone_id": "22222222-2222-2222-2222-222222222222", "name": "www", "target": "192.0.2.1"},
 			},
 		})
 		if err1 {
@@ -2568,7 +2568,7 @@ func TestStackDNS408_OldDestroyedJobWithoutIntentIDPreservesNewDNSIntent(t *test
 		plan2, err2 := stackCall(t, reg(), "stack_plan", map[string]any{
 			"manifest": map[string]any{
 				"name": "net-dns-new",
-				"dns":  map[string]any{"zone_id": "east", "name": "www", "target": "192.0.2.1"},
+				"dns":  map[string]any{"zone_id": "22222222-2222-2222-2222-222222222222", "name": "www", "target": "192.0.2.1"},
 			},
 		})
 		if err2 {

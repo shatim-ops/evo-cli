@@ -378,7 +378,7 @@ func TestPlanTools_NoReadyConsentBeforeApproval(t *testing.T) {
 
 			// k8s_plan
 			r := raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, nil)
-			m, text, isErr := callNamed(t, r, "k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"})
+			m, text, isErr := callNamed(t, r, "k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA})
 			if isErr || m["note"] == nil {
 				t.Fatalf("k8s_plan: %s", text)
 			}

@@ -127,9 +127,9 @@ func TestChoiceArgs_AbsentDiffersFromEmpty(t *testing.T) {
 			tool string
 			base map[string]any
 		}{
-			{"k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"}},
-			{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"}},
-			{"k8s_add_nodepool", map[string]any{"cluster_id": "cl-1"}},
+			{"k8s_plan", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "00000000-0000-0000-0000-000000000001"}},
+			{"k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "00000000-0000-0000-0000-000000000001"}},
+			{"k8s_add_nodepool", map[string]any{"cluster_id": "00000000-0000-0000-0000-000000000002"}},
 		} {
 			for _, bad := range []string{"", "   "} {
 				args := map[string]any{"flavor": bad}
@@ -147,7 +147,7 @@ func TestChoiceArgs_AbsentDiffersFromEmpty(t *testing.T) {
 			t.Errorf("empty flavor sent %d POST", n)
 		}
 		// Absent flavor proceeds to plan / preview.
-		m, text, _ := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"})
+		m, text, _ := callNamed(t, r, "k8s_create", map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "00000000-0000-0000-0000-000000000001"})
 		if m["status"] != "confirmation_required" {
 			t.Fatalf("k8s_create without flavor: want preview, got: %s", text)
 		}

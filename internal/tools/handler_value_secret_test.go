@@ -35,6 +35,10 @@ func handlerArgValue(p map[string]any) any {
 		return qaID1
 	case "cidr":
 		return "10.10.0.0/24"
+	case "plan-id":
+		return "plan-0123456789ab"
+	case "stack-job-id":
+		return "stk-0123456789"
 	}
 	return "x"
 }

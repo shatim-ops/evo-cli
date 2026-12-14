@@ -50,6 +50,12 @@ func CheckArgs(t Tool, args map[string]any) error {
 	return checkArgs(t.Name, t.InputSchema, args)
 }
 
+// CheckUUIDArg validates an explicitly given UUID argument (such as the CLI's
+// global --project-id flag) using the same schema rule CheckArgs enforces.
+func CheckUUIDArg(name, value string) error {
+	return ruleArg(name, uuidProp(""), value)
+}
+
 // legacyArgAliases maps tool -> legacy argument name -> canonical schema argument name.
 // Legacy names stay outside InputSchema.properties (keeping CLI flags collision-free)
 // and are admitted via patternProperties with the canonical scalar rules so both
@@ -97,6 +103,142 @@ func declareLegacyAliases(t *Tool) {
 			},
 		}
 	}
+}
+
+// exclusiveGroups returns the mutually exclusive argument groups of tool
+// derived from its declaration: RequiredOneOf (excluding ArgAliases, where
+// blank values are reported before disagreement) plus optional ExclusiveArgs.
+func exclusiveGroups(tool string) [][]string {
+	d := decls[tool]
+	var groups [][]string
+	for _, g := range d.RequiredOneOf {
+		if isAliasGroup(d.ArgAliases, g) {
+			continue
+		}
+		groups = append(groups, g)
+	}
+	groups = append(groups, d.ExclusiveArgs...)
+	return groups
+}
+
+func isAliasGroup(aliases [][]string, group []string) bool {
+	for _, a := range aliases {
+		if slices.Equal(a, group) {
+			return true
+		}
+	}
+	return false
+}
+
+// deferredBlankToOneOf reports whether k is a whitespace-only string in a
+// mutually exclusive group of tool's declaration where another string
+// argument in the same group is also given as a non-empty string, so
+// checkedExclusiveArgs's "not both" refusal wins over ruleArg's empty-value
+// refusal.
+func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
+	s, ok := v.(string)
+	if !ok || s == "" || strings.TrimSpace(s) != "" {
+		return false
+	}
+	for _, group := range exclusiveGroups(tool) {
+		if !slices.Contains(group, k) {
+			continue
+		}
+		for _, other := range group {
+			if other == k {
+				continue
+			}
+			if os, ok := args[other].(string); ok && os != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkedExclusiveArgs refuses mutually exclusive arguments and disagreeing
+// alias pairs before reference resolution, project-ownership probes, and
+// handler execution (D132, R4-11), while running after checkedCreateName and
+// keeping evo tools call's tool-error JSON body on stdout.
+func checkedExclusiveArgs(name string, next Handler) Handler {
+	if len(exclusiveGroups(name)) == 0 && len(decls[name].ArgAliases) == 0 &&
+		name != "tg_create" && name != "dns_record_create" {
+		return next
+	}
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if err := checkExclusiveStringArgs(name, args); err != nil {
+			return errResult(err), true
+		}
+		if err := checkPostRuleConflicts(name, args); err != nil {
+			return errResult(err), true
+		}
+		return next(ctx, args)
+	}
+}
+
+// checkExclusiveStringArgs refuses calls that pass two or more non-empty
+// strings in a mutually exclusive argument group of tool before ref
+// resolution and project-ownership probes (D132, R4-11).
+func checkExclusiveStringArgs(tool string, args map[string]any) error {
+	for _, group := range exclusiveGroups(tool) {
+		given := 0
+		for _, k := range group {
+			if s, ok := args[k].(string); ok && s != "" {
+				given++
+			}
+		}
+		if given >= 2 {
+			return exclusiveConflictErr(tool, group)
+		}
+	}
+	return nil
+}
+
+// exclusiveConflictErr returns the tool's R4-11 USAGE refusal for a mutually
+// exclusive string argument group.
+func exclusiveConflictErr(tool string, group []string) error {
+	switch {
+	case slices.Equal(group, []string{"image", "image_id"}):
+		return imageRefNotBoth()
+	case slices.Equal(group, []string{"vm_id", "name"}):
+		return vmRefNotBoth()
+	case slices.Equal(group, []string{"subnet_id", "name"}):
+		return subnetRefNotBoth()
+	case slices.Equal(group, []string{"vm_id", "disk_id"}):
+		return backupSourceNotBoth()
+	case slices.Equal(group, []string{"id", "ip_address"}):
+		return fipRefNotBoth()
+	case tool == "vpc_route_create":
+		return routeNextHopNotBoth()
+	default:
+		return usageErr("pass only one of "+strings.Join(group, ", "),
+			"укажите только один из: "+strings.Join(group, ", "))
+	}
+}
+
+// checkPostRuleConflicts checks alias disagreements and mixed string/array
+// exclusive arguments after ruleArg so blank IDs still report "empty value of
+// <arg>" first (REL-10, REL-11), while conflicts still fail before ref
+// resolution and project-ownership probes (0 HTTP).
+func checkPostRuleConflicts(tool string, args map[string]any) error {
+	for _, pair := range decls[tool].ArgAliases {
+		if len(pair) == 2 {
+			if _, err := aliasArg(args, pair[0], pair[1]); err != nil {
+				return err
+			}
+		}
+	}
+	switch tool {
+	case "tg_create":
+		if raw, _ := args["targets"].([]any); len(raw) > 0 && stringArg(args, "vm_id") != "" {
+			return tgTargetNotBoth()
+		}
+	case "dns_record_create":
+		if err := recordValueArgs(args); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // LegacyArgTarget returns the canonical schema argument name for a compatibility
@@ -162,6 +304,9 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	}
 	for k, v := range args {
 		p, _ := propOf(k)
+		if deferredBlankToOneOf(name, args, k, v) {
+			continue
+		}
 		if err := ruleArg(k, p, v); err != nil {
 			return err
 		}
@@ -281,9 +426,13 @@ func ruledList(k string, p map[string]any, v any) ([]any, error) {
 // no narrower one, the format of a string — uuid (an id
 // the API takes only as a UUID; another form was a 400 that read as
 // API_ERROR, release audit L-15, or "already deleted" of a repeated delete,
-// D26) and cidr. The handlers checked these themselves, each in its own
-// words (minIntArg, portArg, uuidArg, checkedDelete); a value of only
-// spaces stays the handler's "which argument" error.
+// D26), plan-id, stack-job-id (D132), and cidr. The handlers checked these
+// themselves, each in its own words (minIntArg, portArg, uuidArg,
+// checkedDelete). An explicitly passed empty string for an ID format
+// (uuid, plan-id, stack-job-id) is refused as "<arg> is empty" (D132), and
+// a non-empty whitespace string for a formatted argument is refused as
+// "empty value of <arg>" so empty or blank IDs never reach the cloud; an
+// omitted optional argument is absent from args and is not passed here.
 func ruleArg(k string, p map[string]any, v any) error {
 	if n, ok := numberValue(v); ok {
 		// The refusals name the argument and the bound, not the number: a
@@ -325,11 +474,27 @@ func ruleArg(k string, p map[string]any, v any) error {
 			i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
 	}
-	if strings.TrimSpace(s) == "" {
-		return nil
+	format, _ := p["format"].(string)
+	if s == "" {
+		switch format {
+		case "uuid", "plan-id", "stack-job-id":
+			return ruleErr(k, p, i18n.Tf("%s is empty", "%s пустой", k),
+				i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
+					"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
+		default:
+			return nil
+		}
+	}
+	switch format {
+	case "uuid", "cidr", "plan-id", "stack-job-id":
+		if strings.TrimSpace(s) == "" {
+			return ruleErr(k, p,
+				i18n.Tf("empty value of %s: it is only spaces", "пустое значение %s: в нём только пробелы", k),
+				i18n.Tf("Pass a value or leave %s out.", "Передайте значение или не передавайте %s вовсе.", k))
+		}
 	}
 	// The refusals name the argument and the rule, not the value (#2437).
-	switch p["format"] {
+	switch format {
 	case "uuid":
 		if !isUUID(s) {
 			return ruleErr(k, p, i18n.Tf("%s: the value is not an id: it is a UUID", "%s: значение — не id: он задаётся UUID", k))
@@ -337,6 +502,14 @@ func ruleArg(k string, p map[string]any, v any) error {
 	case "cidr":
 		if _, err := netip.ParsePrefix(s); err != nil {
 			return ruleErr(k, p, i18n.Tf("%s: the value is not a CIDR (address/prefix length, e.g. 10.0.0.0/16)", "%s: значение — не CIDR (адрес/длина префикса, например 10.0.0.0/16)", k))
+		}
+	case "plan-id":
+		if !isPlanID(s) {
+			return ruleErr(k, p, i18n.Tf("%s: the value is not a plan id: a plan_id looks like plan-0123456789ab", "%s: значение — не id плана: plan_id выглядит как plan-0123456789ab", k))
+		}
+	case "stack-job-id":
+		if !isStackJobID(s) {
+			return ruleErr(k, p, i18n.Tf("invalid %s: the value is not a job id: a job_id looks like stk-0123456789", "неверный %s: значение — не id задачи: job_id выглядит как stk-0123456789", k))
 		}
 	}
 	return nil

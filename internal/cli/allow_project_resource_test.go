@@ -31,6 +31,8 @@ const (
 	clusterAllowed = "00000000-0000-4000-8000-0000000000c1"
 	clusterOther   = "00000000-0000-4000-8000-0000000000c2"
 	clusterGone    = "00000000-0000-4000-8000-0000000000c3"
+	opDelete       = "00000000-0000-4000-8000-0000000000d1"
+	opElsewhere    = "00000000-0000-4000-8000-0000000000d2"
 )
 
 // pgTrip is the Managed PostgreSQL API of the test: a cluster by id names
@@ -58,7 +60,7 @@ func (p *pgTrip) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.URL.Host != "postgresql.api.cloud.ru":
 		http.Error(rec, "unexpected "+r.URL.Host, http.StatusInternalServerError)
 	case r.Method == http.MethodDelete:
-		_ = json.NewEncoder(rec).Encode(map[string]any{"id": "op-delete", "done": false})
+		_ = json.NewEncoder(rec).Encode(map[string]any{"id": opDelete, "done": false})
 	case strings.HasPrefix(r.URL.Path, "/v1/operations/"):
 		_ = json.NewEncoder(rec).Encode(map[string]any{"id": id, "done": true})
 	case project[id] != "":
@@ -137,7 +139,7 @@ func TestAllowProject_ResourceByIDOfAnotherProject(t *testing.T) {
 			}
 		}
 		// An operation this server did not start.
-		a := call("pg_operation", map[string]any{"operation_id": "op-elsewhere"})
+		a := call("pg_operation", map[string]any{"operation_id": opElsewhere})
 		if obj := parseObject(a.text); !a.isErr || obj["reason"] != clerrors.CodeConfigInvalid {
 			t.Errorf("%s pg_operation: %s, want CONFIG_INVALID", transport, a.text)
 		}
@@ -150,11 +152,11 @@ func TestAllowProject_ResourceByIDOfAnotherProject(t *testing.T) {
 			t.Errorf("%s pg_get of the allowed project: %s", transport, a.text)
 		}
 		a = call("pg_delete", map[string]any{"id": clusterAllowed, "confirmed": true})
-		if a.isErr || parseObject(a.text)["operation_id"] != "op-delete" {
+		if a.isErr || parseObject(a.text)["operation_id"] != opDelete {
 			t.Errorf("%s pg_delete of the allowed project: %s", transport, a.text)
 		}
 		// Started by this server: polled.
-		if a = call("pg_operation", map[string]any{"operation_id": "op-delete"}); a.isErr {
+		if a = call("pg_operation", map[string]any{"operation_id": opDelete}); a.isErr {
 			t.Errorf("%s pg_operation of its own delete: %s", transport, a.text)
 		}
 		trip.take()
@@ -176,7 +178,7 @@ func TestAllowProject_ResourceByIDNotBound(t *testing.T) {
 		if got := trip.take(); len(got) != 1 {
 			t.Errorf("%s pg_get: requests %v, want one", transport, got)
 		}
-		if a := call("pg_operation", map[string]any{"operation_id": "op-elsewhere"}); a.isErr {
+		if a := call("pg_operation", map[string]any{"operation_id": opElsewhere}); a.isErr {
 			t.Errorf("%s pg_operation: %s", transport, a.text)
 		}
 	}

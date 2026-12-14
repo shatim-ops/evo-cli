@@ -15,9 +15,9 @@ import (
 func TestLbTgCreate_PreviewNamesWhatTheyServe(t *testing.T) {
 	a := &faultAPI{made: []faultResource{{host: "vpc.api.cloud.ru", path: "/v1/vpcs", ID: "vpc-1", Name: "net", before: true}}}
 	r := faultAPIRegistry(t, a)
-	m, _, _ := callNamed(t, r, "lb_create", map[string]any{"name": "evo-lb", "target_group_id": "tg-1", "port": float64(80), "zone": "ru.AZ-1"})
+	m, _, _ := callNamed(t, r, "lb_create", map[string]any{"name": "evo-lb", "target_group_id": faultTG, "port": float64(80), "zone": "ru.AZ-1"})
 	p := previewParams(t, m)
-	if m["status"] != "confirmation_required" || p["target_group_id"] != "tg-1" || p["target_group_name"] != "tg" ||
+	if m["status"] != "confirmation_required" || p["target_group_id"] != faultTG || p["target_group_name"] != "tg" ||
 		p["vpc_id"] != "vpc-1" || p["vpc_name"] != "net" {
 		t.Errorf("lb_create preview does not name its target group and VPC: %v", p)
 	}
