@@ -2581,6 +2581,30 @@ func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
 				t.Fatalf("cert_renew non-UUID next_args fail cert_versions CheckArgs: %v", err)
 			}
 		})
+
+		t.Run("invalid_certificate_id_rejected_before_http", func(t *testing.T) {
+			for _, badID := range invalidIDs {
+				for _, confirmed := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%q_confirmed_%v", badID, confirmed), func(t *testing.T) {
+						faultToolsIsolate(t)
+						f := &apiFake{}
+						r := apiFakeRegistry(t, f)
+						m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
+							"certificate_id": badID, "confirmed": confirmed,
+						})
+						if !isErr || m["reason"] != "USAGE" {
+							t.Fatalf("cert_renew(certificate_id=%q, confirmed=%v): want USAGE error, got isErr=%v text=%s", badID, confirmed, isErr, text)
+						}
+						if f.count() != 0 {
+							t.Fatalf("cert_renew(certificate_id=%q, confirmed=%v) made HTTP requests before refusal: %v", badID, confirmed, f.calls)
+						}
+						if m["status"] == "confirmation_required" || m["next_tool"] != nil || m["next_args"] != nil {
+							t.Fatalf("cert_renew(certificate_id=%q, confirmed=%v) returned preview or next step: %s", badID, confirmed, text)
+						}
+					})
+				}
+			}
+		})
 	})
 
 	t.Run("vpc_route_delete_rejects_placeholder_operation_ids", func(t *testing.T) {

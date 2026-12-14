@@ -359,7 +359,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		lowSec := strings.ToLower(sec)
 		secIsUUID := headerUUIDRe.MatchString(lowSec)
 		prefixAnchor := secretPrefixAnchorLen(len(lowSec))
-		if !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
+		if !isUUID && !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
 			prefixAnchor = minHeaderSecretPrefix
 		}
 		for _, v := range views {
@@ -373,7 +373,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			if allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
 				return true
 			}
-			if allowPrefix && !isUUID && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
+			if allowPrefix && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
 				return true
 			}
 		}
@@ -389,15 +389,12 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			return true
 		}
 	}
-	if isUUID {
-		return false
-	}
 	return SanitizeCloudBodyWithExtra(val, extraSecrets...) != val
 }
 
 // SanitizeCloudIdentifier sanitizes a cloud-supplied identifier (such as an
 // operation ID or resource ID) while preserving ordinary non-secret UUIDs
-// even when another UUID is present in the process secret registry.
+// that do not echo active secrets or their significant prefixes.
 func SanitizeCloudIdentifier(val string, extraSecrets ...string) string {
 	trimmed := strings.TrimSpace(val)
 	if trimmed == "" {

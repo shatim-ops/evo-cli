@@ -177,9 +177,13 @@ func certNameTaken(ctx context.Context, cli *certmanager.Client, name string) (l
 }
 
 func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Plan, error) {
-	id := stringArg(args, "certificate_id")
-	if id == "" {
+	rawID := stringArg(args, "certificate_id")
+	if rawID == "" {
 		return answered(usageT("'certificate_id' is required", "нужен 'certificate_id'"), true), nil
+	}
+	id, ok := validCloudID(rawID)
+	if !ok {
+		return answered(usageT("'certificate_id' must be a valid certificate ID", "'certificate_id' должен быть корректным ID сертификата"), true), nil
 	}
 	preview := map[string]any{
 		"message": i18n.Tf("cert_renew will trigger Let's Encrypt renewal of certificate %q.",

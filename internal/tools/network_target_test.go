@@ -77,7 +77,7 @@ func TestRouteDestinationUsesCompleteCanonicalPrefixes(t *testing.T) {
 type operationProjectToken string
 
 func (p operationProjectToken) Token(context.Context) (auth.Token, error) {
-	return auth.Token{Value: string(p)}, nil
+	return auth.Token{Value: "project-token-" + string(p)}, nil
 }
 
 func networkRegistryWithoutDefault(t *testing.T, f *apiFake) *Registry {
@@ -482,7 +482,7 @@ func TestNetworkOperationUsesItsAcceptedProjectAcrossRestarts(t *testing.T) {
 						}
 					case tc.opPath + resMine:
 						polls++
-						if req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer "+ownOther {
+						if req.Method != http.MethodGet || req.Header.Get("Authorization") != "Bearer project-token-"+ownOther {
 							t.Errorf("operation poll requested with the wrong project: %s %s", req.Method, req.Header.Get("Authorization"))
 						}
 						fmt.Fprintf(w, `{"id":%q,"done":true}`, resMine)
