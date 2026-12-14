@@ -404,8 +404,9 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			// A retry that could not read the VM's interface returns no
 			// floating IP: the one recorded before stays, else destroy
 			// could not find it and it stayed billed (release QA,
-			// B-lifecycle 2).
-			if rec.FloatingIPID == "" {
+			// B-lifecycle 2). A partial failure also never replaces an
+			// already-recorded floating IP ID with a different unconfirmed ID.
+			if rec.FloatingIPID == "" || (old.FloatingIPID != "" && res.Status == "partial" && !res.FIPConfirmed) {
 				rec.FloatingIPID = old.FloatingIPID
 			}
 			if rec.VMIP == "" && res.Status != "partial" {
@@ -571,14 +572,15 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 
 func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan) (*Plan, error) {
 	// A step that goes on with a VM that is gone makes no new one (D102).
-	allowRenamed := false
-	if argVM := stringArg(args, continuedVMArg); argVM != "" {
-		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == argVM {
-			allowRenamed = true
-		}
-	}
+	rec := planRecordedDeployment(eng, plan)
+	argVM := stringArg(args, continuedVMArg)
+	allowRenamed := argVM != "" && rec != nil && rec.VMID == argVM
 	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name, allowRenamed); err != nil {
 		return nil, err
+	}
+	continuedVMID := argVM
+	if continuedVMID == "" && rec != nil && isUUID(rec.VMID) {
+		continuedVMID = rec.VMID
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
 	// The keys deploy_apply appends are the ones the plan showed (R-68):
@@ -611,22 +613,107 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			return nil, errUserKeysChangedSincePlan(plan.PlanID, cli)
 		}
 	}
-	preview := engine.PlanPreview(plan)
-	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
-	if len(approvedKeys) > 0 {
-		preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
-	}
-	previewMsg := i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
-		"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name)
-	if cli {
-		previewMsg = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
-			"evo deploy apply %s выполнит этот план: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал evo deploy plan.", plan.PlanID, plan.VM.Name)
-	}
-	answer := map[string]any{
-		"message":    previewMsg,
-		"plan_id":    plan.PlanID,
-		"expires_at": plan.ExpiresAt,
-		"preview":    preview,
+	var answer map[string]any
+	if continuedVMID != "" {
+		recordedFIPID := plan.Network.AttachFIPID
+		hasConfirmedIP := false
+		if rec != nil {
+			if rec.FloatingIPID != "" {
+				recordedFIPID = rec.FloatingIPID
+			}
+			hasConfirmedIP = rec.VMIP != ""
+		}
+		fipMonthly := pricing.FloatingIPMonthlyRub()
+		creates := []string{}
+		actions := []string{
+			i18n.Tf("adopt existing VM %s (no new VM is created)", "подхватить существующую ВМ %s (новая ВМ не создаётся)", quoteCloud(continuedVMID)),
+		}
+		if plan.Network.FloatingIP {
+			switch {
+			case recordedFIPID != "":
+				actions = append(actions, i18n.Tf("confirm attachment of floating IP %s without reserving a second address",
+					"подтвердить привязку floating IP %s без резервирования второго адреса", quoteCloud(recordedFIPID)))
+			case !hasConfirmedIP:
+				creates = append(creates, "floating_ip")
+				actions = append(actions, i18n.Tf("verify or attach a floating IP if not yet attached (billed at about %.2f ₽/month if a new address is reserved)",
+					"проверить или привязать floating IP, если ещё не привязан (около %.2f ₽/мес при резервировании нового адреса)", fipMonthly))
+			default:
+				actions = append(actions, i18n.T("verify the attached floating IP", "проверить привязанный floating IP"))
+			}
+			actions = append(actions, i18n.T("wait for SSH port 22 after the floating IP is confirmed",
+				"дождаться SSH на порту 22 после подтверждения floating IP"))
+		}
+		if len(plan.Ports) > 0 {
+			portStrs := make([]string, len(plan.Ports))
+			for i, p := range plan.Ports {
+				portStrs[i] = strconv.Itoa(p)
+			}
+			actions = append(actions, i18n.Tf("open planned security group ports (%s)",
+				"открыть запланированные порты в группе безопасности (%s)", strings.Join(portStrs, ", ")))
+		}
+		if len(approvedKeys) > 0 {
+			actions = append(actions, i18n.T("install approved user SSH keys", "установить одобренные ключи SSH пользователя"))
+		}
+
+		var previewMsg string
+		if cli {
+			if len(creates) > 0 {
+				previewMsg = i18n.Tf("evo deploy apply %s continues existing VM %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
+					"evo deploy apply %s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
+					plan.PlanID, quoteCloud(continuedVMID), fipMonthly)
+			} else {
+				previewMsg = i18n.Tf("evo deploy apply %s continues existing VM %s (no new VM is created; only the remaining steps of the plan are completed).",
+					"evo deploy apply %s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
+					plan.PlanID, quoteCloud(continuedVMID))
+			}
+		} else {
+			if len(creates) > 0 {
+				previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
+					"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
+					quoteCloud(continuedVMID), plan.PlanID, fipMonthly)
+			} else {
+				previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; only the remaining steps of the plan are completed).",
+					"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
+					quoteCloud(continuedVMID), plan.PlanID)
+			}
+		}
+		answer = map[string]any{
+			"message":              previewMsg,
+			"continue_existing_vm": true,
+			"vm_id":                continuedVMID,
+			"project_id":           plan.ProjectID,
+			"plan_id":              plan.PlanID,
+			"expires_at":           plan.ExpiresAt,
+			"actions":              actions,
+			"creates":              creates,
+		}
+		if recordedFIPID != "" {
+			answer["floating_ip_id"] = recordedFIPID
+		}
+		if len(creates) > 0 {
+			answer["floating_ip_monthly_rub"] = fipMonthly
+		}
+		if len(approvedKeys) > 0 {
+			answer["user_ssh_public_keys"] = userKeyNames(approvedKeys)
+		}
+	} else {
+		preview := engine.PlanPreview(plan)
+		preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
+		if len(approvedKeys) > 0 {
+			preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+		}
+		previewMsg := i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
+			"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name)
+		if cli {
+			previewMsg = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
+				"evo deploy apply %s выполнит этот план: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал evo deploy plan.", plan.PlanID, plan.VM.Name)
+		}
+		answer = map[string]any{
+			"message":    previewMsg,
+			"plan_id":    plan.PlanID,
+			"expires_at": plan.ExpiresAt,
+			"preview":    preview,
+		}
 	}
 	// The address an earlier apply asked for with no answer, not listed
 	// now: the question, with or without consent (D107; «Риск»,
@@ -1024,7 +1111,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	// the retry recommended in the note. A VM in error does not get better: its
 	// plan goes after state is saved, while the access file and its binding
 	// remain as long as the failed VM exists in the cloud.
-	fipResolved := !plan.Network.FloatingIP || (res.FIPConfirmed && res.PublicIP != "" && res.LostFloatingIP == "")
+	expectedFIP := firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID)
+	fipMatches := expectedFIP == "" || res.FloatingIPID == expectedFIP
+	fipResolved := !plan.Network.FloatingIP || (res.FIPConfirmed && res.PublicIP != "" && res.LostFloatingIP == "" && fipMatches)
 	switch res.Status {
 	case "running":
 		if fipResolved {

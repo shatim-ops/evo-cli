@@ -73,7 +73,7 @@ func (v *VM) UnmarshalJSON(b []byte) error {
 		v.ImageID = r.Image.ID
 	}
 	for _, in := range r.Interfaces {
-		if v.FloatingIP == "" && in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
+		if v.FloatingIP == "" && !in.HasConflictingFloatingIPIDs() && in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
 			v.FloatingIP = in.FloatingIP.IPAddress
 		}
 		if v.PublicIP == "" && in.Type == "direct_ip" && in.IPAddress != "" {
@@ -1134,12 +1134,15 @@ func (d *VMDetail) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// AttachedFloatingIP is the address and ID of the first floating IP bound to
-// one of the VM's interfaces, or empty strings.
+// AttachedFloatingIP is the address and ID of the first unambiguous floating
+// IP bound to one of the VM's interfaces, or empty strings.
 func (d *VMDetail) AttachedFloatingIP() (ip, id string) {
 	for _, in := range d.Interfaces {
+		if in.HasConflictingFloatingIPIDs() {
+			continue
+		}
 		if in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
-			return in.FloatingIP.IPAddress, in.FloatingIP.ID
+			return in.FloatingIP.IPAddress, in.ResolvedFloatingIPID()
 		}
 	}
 	return "", ""
@@ -1153,13 +1156,41 @@ func (d *VMDetail) AttachedFloatingIP() (ip, id string) {
 // (the public address bound to it). Callers that need a VM's private vs public
 // IP must branch on Type — see handleVMGet.
 type VMInterface struct {
-	ID         string           `json:"id"`
-	Name       string           `json:"name,omitempty"`
-	IPAddress  string           `json:"ip_address"`
-	Type       string           `json:"type,omitempty"` // "regular" | "direct_ip"
-	Primary    bool             `json:"primary"`
-	State      string           `json:"state"`
-	FloatingIP *IfaceFloatingIP `json:"floating_ip,omitempty"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name,omitempty"`
+	IPAddress    string           `json:"ip_address"`
+	Type         string           `json:"type,omitempty"` // "regular" | "direct_ip"
+	Primary      bool             `json:"primary"`
+	State        string           `json:"state"`
+	FloatingIPID string           `json:"floating_ip_id,omitempty"`
+	FloatingIP   *IfaceFloatingIP `json:"floating_ip,omitempty"`
+}
+
+// HasConflictingFloatingIPIDs reports whether the interface carries two
+// distinct non-empty floating IP identifiers in floating_ip_id and
+// floating_ip.id.
+func (in VMInterface) HasConflictingFloatingIPIDs() bool {
+	flatID := strings.TrimSpace(in.FloatingIPID)
+	nestedID := ""
+	if in.FloatingIP != nil {
+		nestedID = strings.TrimSpace(in.FloatingIP.ID)
+	}
+	return flatID != "" && nestedID != "" && flatID != nestedID
+}
+
+// ResolvedFloatingIPID returns the single unambiguous floating IP identifier
+// carried by the interface across floating_ip_id and floating_ip.id, or ""
+// when neither is set or they disagree.
+func (in VMInterface) ResolvedFloatingIPID() string {
+	if in.HasConflictingFloatingIPIDs() {
+		return ""
+	}
+	if in.FloatingIP != nil {
+		if id := strings.TrimSpace(in.FloatingIP.ID); id != "" {
+			return id
+		}
+	}
+	return strings.TrimSpace(in.FloatingIPID)
 }
 
 // IfaceFloatingIP is the public (floating) IP bound to an interface.

@@ -939,6 +939,38 @@ func toolPreview(name string, resp map[string]any) confirm.Preview {
 
 func toolPreviewForView(name string, resp map[string]any, view string) confirm.Preview {
 	p := confirm.Preview{Action: name, Summary: callSummary(name), Details: resp}
+	if name == "deploy_apply" {
+		if cont, _ := resp["continue_existing_vm"].(bool); cont {
+			if vmID, _ := resp["vm_id"].(string); vmID != "" {
+				p.Summary = i18n.Tf("continue existing VM %s", "продолжить настройку существующей ВМ %s", engine.PreviewText(vmID))
+				p.JSONSummary = i18n.T("continue existing VM", "продолжить настройку существующей ВМ")
+			}
+			if msg, ok := resp["message"].(string); ok && msg != "" {
+				p.Lines = append(p.Lines, msg)
+			}
+			if planID, _ := resp["plan_id"].(string); planID != "" {
+				line := i18n.Tf("plan: %s", "план: %s", engine.PreviewText(planID))
+				if exp, _ := resp["expires_at"].(string); exp != "" {
+					line += i18n.Tf(" (expires %s)", " (действует до %s)", engine.PreviewText(exp))
+				}
+				p.Lines = append(p.Lines, line)
+			}
+			if vmID, _ := resp["vm_id"].(string); vmID != "" {
+				p.Lines = append(p.Lines, i18n.Tf("vm_id: %s", "vm_id: %s", engine.PreviewText(vmID)))
+			}
+			if fipID, _ := resp["floating_ip_id"].(string); fipID != "" {
+				p.Lines = append(p.Lines, i18n.Tf("floating_ip_id: %s", "floating_ip_id: %s", engine.PreviewText(fipID)))
+			}
+			if actions, ok := resp["actions"].([]any); ok {
+				for _, a := range actions {
+					if s, ok := a.(string); ok && s != "" {
+						p.Lines = append(p.Lines, "- "+s)
+					}
+				}
+			}
+			return p
+		}
+	}
 	if msg, ok := resp["message"].(string); ok && msg != "" {
 		p.Lines = append(p.Lines, msg)
 	}

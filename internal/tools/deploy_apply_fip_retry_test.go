@@ -30,11 +30,18 @@ type fipRetryCloud struct {
 	lostListed   bool
 	successFIP   *provision.FloatingIP
 	getFIPCard   *provision.FloatingIP
+	fipCards     map[string]*provision.FloatingIP
 	ifaceFIPCard *provision.IfaceFloatingIP
+	extraIfaces  []provision.VMInterface
 }
 
 func (c *fipRetryCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
 	c.mu.Lock()
+	if f, ok := c.fipCards[id]; ok && f != nil {
+		cp := *f
+		c.mu.Unlock()
+		return &cp, nil
+	}
 	if c.getFIPCard != nil {
 		cp := *c.getFIPCard
 		c.mu.Unlock()
@@ -61,10 +68,14 @@ func (c *fipRetryCloud) GetVMDetail(ctx context.Context, id string) (*provision.
 	}
 	c.mu.Lock()
 	ifaceFIP := c.ifaceFIPCard
+	extra := append([]provision.VMInterface(nil), c.extraIfaces...)
 	c.mu.Unlock()
 	if ifaceFIP != nil && len(d.Interfaces) > 0 {
 		cp := *ifaceFIP
 		d.Interfaces[0].FloatingIP = &cp
+	}
+	if len(extra) > 0 {
+		d.Interfaces = append(extra, d.Interfaces...)
 	}
 	return d, nil
 }
@@ -740,4 +751,224 @@ func TestDeployApply_UnconfirmedOrContradictoryFIPStopsBeforeSSH(t *testing.T) {
 			})
 		}
 	}
+}
+
+// When local state already records RecordedFIPID=A for a plan's VM, a retry
+// must never adopt a different FIP B found on the primary or secondary
+// interface, must keep RecordedFIPID=A and the plan file, and must perform 0
+// SSH dials and 0 second floating IP reservations.
+func TestDeployApply_RecordedFIPPriorityOverDifferentInterfaceFIP(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevWait := deployplan.SSHPortWait
+	prevLookup := deployplan.FIPLookupInterval
+	prevDial := deployplan.DialSSH
+	deployplan.SSHPortWait = time.Millisecond
+	deployplan.FIPLookupInterval = time.Millisecond
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.SSHPortWait = prevWait
+		deployplan.FIPLookupInterval = prevLookup
+		deployplan.DialSSH = prevDial
+	})
+
+	const (
+		fipA    = "00000000-0000-4000-8000-00000000a701"
+		fipB    = "00000000-0000-4000-8000-00000000a702"
+		secIfID = "00000000-0000-4000-8000-00000000a709"
+	)
+
+	t.Run("primary_interface_has_different_fip_stops_partial_preserving_recorded_id", func(t *testing.T) {
+		for _, cli := range []bool{false, true} {
+			surf := "mcp"
+			if cli {
+				surf = "cli"
+			}
+			t.Run(surf, func(t *testing.T) {
+				i18n.SetLang(i18n.EN)
+				sshCalls := 0
+				deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+					sshCalls++
+					return nil
+				}
+				base := &faultCloud{}
+				cloud := &fipRetryCloud{
+					faultCloud: base,
+					mode:       "ok",
+					fipCards: map[string]*provision.FloatingIP{
+						fipA: {ID: fipA, State: "attaching"},
+					},
+				}
+				r, dir := faultToolsRegistryOver(t, cloud)
+
+				plan := withOwnerSSHKey(faultPlan())
+				plan.Network.FloatingIP = true
+				if err := deployplan.Save(dir, plan); err != nil {
+					t.Fatal(err)
+				}
+				// Seed an existing VM created by this plan with RecordedFIPID=fipA.
+				vmID := faultID(0x11)
+				base.mu.Lock()
+				base.vms = append(base.vms, faultVM{ID: vmID, Name: plan.VM.Name, Status: "running", CreatedAt: time.Now()})
+				base.mu.Unlock()
+				if err := state.Write(state.DefaultPath(dir), &state.File{
+					Version: 1,
+					Deployments: []state.DeploymentRecord{{
+						ID:           vmID,
+						VMID:         vmID,
+						VMName:       plan.VM.Name,
+						FloatingIPID: fipA,
+						ProjectID:    plan.ProjectID,
+						Status:       "provisioned",
+						Source:       state.SourceDeployApply,
+						PlanID:       plan.PlanID,
+					}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				// Primary interface unexpectedly reports fipB (in_use) instead of recorded fipA.
+				cloud.mu.Lock()
+				cloud.ifaceFIPCard = &provision.IfaceFloatingIP{ID: fipB, IPAddress: "203.0.113.99", State: "in_use"}
+				cloud.fipCards[fipB] = &provision.FloatingIP{
+					ID:        fipB,
+					IPAddress: "203.0.113.99",
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + faultID(0x40) + `"}`),
+				}
+				cloud.mu.Unlock()
+
+				ctx := context.Background()
+				if cli {
+					ctx = WithCaller(ctx, &Caller{})
+				}
+				text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "vm_id": vmID, "confirmed": true})
+				if !isErr {
+					t.Fatalf("%s: expected API_ERROR before SSH, got success: %s", surf, text)
+				}
+				var m map[string]any
+				if err := json.Unmarshal([]byte(text), &m); err != nil {
+					t.Fatalf("invalid JSON: %v (%s)", err, text)
+				}
+				if m["reason"] != clierrors.CodeAPIError || m["status"] != "partial" || m["floating_ip_id"] != fipA {
+					t.Fatalf("%s: got %s, want API_ERROR status=partial floating_ip_id=%s", surf, text, fipA)
+				}
+				if sshCalls != 0 || cloud.createFIPs != 0 {
+					t.Fatalf("%s: sshCalls=%d createFIPs=%d, want 0/0", surf, sshCalls, cloud.createFIPs)
+				}
+				if deployplan.Gone(dir, plan.PlanID) {
+					t.Fatalf("%s: plan %s was deleted", surf, plan.PlanID)
+				}
+				sf, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rec := sf.FindDeployment(vmID); rec == nil || rec.FloatingIPID != fipA || rec.VMIP != "" {
+					t.Fatalf("%s: state record = %+v, want FloatingIPID=%s and empty VMIP", surf, rec, fipA)
+				}
+			})
+		}
+	})
+
+	t.Run("secondary_interface_fip_not_adopted_over_pending_recorded_fip_then_confirms_recorded", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		var dialed []string
+		deployplan.DialSSH = func(_ context.Context, addr string, _ time.Duration) error {
+			dialed = append(dialed, addr)
+			return nil
+		}
+		base := &faultCloud{}
+		vmID := faultID(0x11)
+		cloud := &fipRetryCloud{
+			faultCloud: base,
+			mode:       "ok",
+			extraIfaces: []provision.VMInterface{{
+				ID:         secIfID,
+				Primary:    false,
+				State:      "created",
+				Type:       "regular",
+				FloatingIP: &provision.IfaceFloatingIP{ID: fipB, IPAddress: "203.0.113.99", State: "in_use"},
+			}},
+			fipCards: map[string]*provision.FloatingIP{
+				fipA: {ID: fipA, State: "attaching"},
+				fipB: {
+					ID:        fipB,
+					IPAddress: "203.0.113.99",
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + secIfID + `"}`),
+				},
+			},
+		}
+		r, dir := faultToolsRegistryOver(t, cloud)
+
+		plan := withOwnerSSHKey(faultPlan())
+		plan.Network.FloatingIP = true
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		base.mu.Lock()
+		base.vms = append(base.vms, faultVM{ID: vmID, Name: plan.VM.Name, Status: "running", CreatedAt: time.Now()})
+		base.mu.Unlock()
+		if err := state.Write(state.DefaultPath(dir), &state.File{
+			Version: 1,
+			Deployments: []state.DeploymentRecord{{
+				ID:           vmID,
+				VMID:         vmID,
+				VMName:       plan.VM.Name,
+				FloatingIPID: fipA,
+				ProjectID:    plan.ProjectID,
+				Status:       "running",
+				Source:       state.SourceDeployApply,
+				PlanID:       plan.PlanID,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: fipA still attaching, secondary interface has fipB -> must wait for fipA, keep plan, 0 SSH, 0 second FIP.
+		text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "vm_id": vmID, "confirmed": true})
+		if isErr1 {
+			t.Fatalf("step 1 failed: %s", text1)
+		}
+		var m1 map[string]any
+		if err := json.Unmarshal([]byte(text1), &m1); err != nil {
+			t.Fatal(err)
+		}
+		if m1["floating_ip_id"] != fipA || m1["public_ip"] != nil || m1["plan_id"] != plan.PlanID {
+			t.Fatalf("step 1 unexpected answer: %s", text1)
+		}
+		if deployplan.Gone(dir, plan.PlanID) || len(dialed) != 0 || cloud.createFIPs != 0 {
+			t.Fatalf("step 1: gone=%v dialed=%v createFIPs=%d, want plan kept and 0 dials/creates", deployplan.Gone(dir, plan.PlanID), dialed, cloud.createFIPs)
+		}
+
+		// Step 2: fipA reaches in_use on primary interface -> confirms fipA, deletes plan, dials fipA IP only.
+		cloud.mu.Lock()
+		cloud.fipCards[fipA] = &provision.FloatingIP{
+			ID:        fipA,
+			IPAddress: "203.0.113.51",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			Interface: json.RawMessage(`{"id":"` + faultID(0x40) + `"}`),
+		}
+		cloud.mu.Unlock()
+
+		text2, isErr2 := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "vm_id": vmID, "confirmed": true})
+		if isErr2 {
+			t.Fatalf("step 2 failed: %s", text2)
+		}
+		var m2 map[string]any
+		if err := json.Unmarshal([]byte(text2), &m2); err != nil {
+			t.Fatal(err)
+		}
+		if m2["floating_ip_id"] != fipA || m2["public_ip"] != "203.0.113.51" {
+			t.Fatalf("step 2 unexpected answer: %s", text2)
+		}
+		if !deployplan.Gone(dir, plan.PlanID) || cloud.createFIPs != 0 {
+			t.Fatalf("step 2: gone=%v createFIPs=%d, want plan deleted and 0 creates", deployplan.Gone(dir, plan.PlanID), cloud.createFIPs)
+		}
+		if len(dialed) == 0 || dialed[0] != "203.0.113.51:22" {
+			t.Fatalf("dialed = %v, want 203.0.113.51:22 (never 203.0.113.99)", dialed)
+		}
+	})
 }

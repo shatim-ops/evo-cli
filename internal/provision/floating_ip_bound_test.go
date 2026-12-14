@@ -266,3 +266,66 @@ func TestAttachFloatingIP_PreservesReturnedIDWithoutFabrication(t *testing.T) {
 		})
 	}
 }
+
+func TestVMInterface_FloatingIPIDConsistency(t *testing.T) {
+	const (
+		flatID   = "00000000-0000-4000-8000-000000000008"
+		nestedID = "00000000-0000-4000-8000-000000000011"
+	)
+
+	t.Run("conflicting_flat_and_nested_ids", func(t *testing.T) {
+		raw := `{"id":"00000000-0000-4000-8000-00000000aa01","name":"vm-1","state":"running","interfaces":[{"id":"00000000-0000-4000-8000-00000000aa02","primary":true,"state":"created","floating_ip_id":"` + flatID + `","floating_ip":{"id":"` + nestedID + `","ip_address":"127.0.0.1","state":"in_use"}}]}`
+		var detail VMDetail
+		if err := json.Unmarshal([]byte(raw), &detail); err != nil {
+			t.Fatalf("unmarshal VMDetail: %v", err)
+		}
+		if len(detail.Interfaces) != 1 {
+			t.Fatalf("interfaces len = %d, want 1", len(detail.Interfaces))
+		}
+		in := detail.Interfaces[0]
+		if !in.HasConflictingFloatingIPIDs() {
+			t.Fatalf("expected HasConflictingFloatingIPIDs() = true for %+v", in)
+		}
+		if got := in.ResolvedFloatingIPID(); got != "" {
+			t.Fatalf("ResolvedFloatingIPID() = %q, want empty on conflict", got)
+		}
+		if ip, id := detail.AttachedFloatingIP(); ip != "" || id != "" {
+			t.Fatalf("AttachedFloatingIP() = (%q, %q), want empty on conflict", ip, id)
+		}
+		var vm VM
+		if err := json.Unmarshal([]byte(raw), &vm); err != nil {
+			t.Fatalf("unmarshal VM: %v", err)
+		}
+		if vm.FloatingIP != "" {
+			t.Fatalf("VM.FloatingIP = %q, want empty on conflict", vm.FloatingIP)
+		}
+	})
+
+	t.Run("consistent_flat_and_nested_ids", func(t *testing.T) {
+		raw := `{"id":"00000000-0000-4000-8000-00000000aa01","name":"vm-1","state":"running","interfaces":[{"id":"00000000-0000-4000-8000-00000000aa02","primary":true,"state":"created","floating_ip_id":"` + flatID + `","floating_ip":{"id":"` + flatID + `","ip_address":"203.0.113.8","state":"in_use"}}]}`
+		var detail VMDetail
+		if err := json.Unmarshal([]byte(raw), &detail); err != nil {
+			t.Fatalf("unmarshal VMDetail: %v", err)
+		}
+		in := detail.Interfaces[0]
+		if in.HasConflictingFloatingIPIDs() {
+			t.Fatalf("expected HasConflictingFloatingIPIDs() = false for matching IDs")
+		}
+		if got := in.ResolvedFloatingIPID(); got != flatID {
+			t.Fatalf("ResolvedFloatingIPID() = %q, want %q", got, flatID)
+		}
+		if ip, id := detail.AttachedFloatingIP(); ip != "203.0.113.8" || id != flatID {
+			t.Fatalf("AttachedFloatingIP() = (%q, %q), want (203.0.113.8, %q)", ip, id, flatID)
+		}
+	})
+
+	t.Run("only_flat_floating_ip_id", func(t *testing.T) {
+		in := VMInterface{ID: "if-1", Primary: true, FloatingIPID: " " + flatID + " "}
+		if in.HasConflictingFloatingIPIDs() {
+			t.Fatalf("expected HasConflictingFloatingIPIDs() = false")
+		}
+		if got := in.ResolvedFloatingIPID(); got != flatID {
+			t.Fatalf("ResolvedFloatingIPID() = %q, want %q", got, flatID)
+		}
+	})
+}

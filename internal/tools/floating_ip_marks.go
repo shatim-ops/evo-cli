@@ -143,6 +143,9 @@ func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine
 		if tool == "deploy_apply" {
 			if planID, _ := answer["plan_id"].(string); planID != "" {
 				toolLabel = "evo deploy apply " + planID
+				if vmID, _ := answer["vm_id"].(string); isUUID(vmID) {
+					toolLabel += " --vm-id " + vmID
+				}
 			}
 		}
 		listLabel = "evo vpc fips"

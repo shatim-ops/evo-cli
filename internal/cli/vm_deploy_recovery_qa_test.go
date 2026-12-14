@@ -900,34 +900,42 @@ func TestDeployApply_UnconfirmedFIP_CLIExit5AndMCPPartialZeroSSH(t *testing.T) {
 	)
 
 	cases := []struct {
-		name      string
-		fipCard   string
-		ifaceFIP  string
-		wantFIPID string
+		name        string
+		fipCard     string
+		ifaceJSON   string
+		wantFIPID   string
+		extraFIPReq string
 	}{
 		{
 			name:      "missing_state",
-			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.71"}`,
+			ifaceJSON: `{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip":{"id":"` + fipUUID + `","ip_address":"203.0.113.71"}}`,
 			fipCard:   `{"id":"` + fipUUID + `","ip_address":"203.0.113.71","interface":{"id":"` + ifaceID + `"}}`,
 			wantFIPID: fipUUID,
 		},
 		{
 			name:      "in_use_without_binding",
-			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.72","state":"in_use"}`,
+			ifaceJSON: `{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip":{"id":"` + fipUUID + `","ip_address":"203.0.113.72","state":"in_use"}}`,
 			fipCard:   `{"id":"` + fipUUID + `","ip_address":"203.0.113.72","state":"in_use"}`,
 			wantFIPID: fipUUID,
 		},
 		{
 			name:      "foreign_vm_and_interface",
-			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.73","state":"in_use"}`,
+			ifaceJSON: `{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip":{"id":"` + fipUUID + `","ip_address":"203.0.113.73","state":"in_use"}}`,
 			fipCard:   `{"id":"` + fipUUID + `","ip_address":"203.0.113.73","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + otherIface + `","vm_id":"` + otherVM + `"}}`,
 			wantFIPID: fipUUID,
 		},
 		{
 			name:      "interface_fip_id_mismatch",
-			ifaceFIP:  `{"id":"` + fipUUID + `","ip_address":"203.0.113.74","state":"in_use"}`,
+			ifaceJSON: `{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip":{"id":"` + fipUUID + `","ip_address":"203.0.113.74","state":"in_use"}}`,
 			fipCard:   `{"id":"` + otherFIP + `","ip_address":"203.0.113.74","state":"in_use","vm":{"id":"` + vmUUID + `"}}`,
 			wantFIPID: fipUUID,
+		},
+		{
+			name:        "interface_floating_ip_id_conflicts_with_nested_floating_ip",
+			ifaceJSON:   `{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip_id":"` + fipUUID + `","floating_ip":{"id":"` + otherFIP + `","ip_address":"127.0.0.1","state":"in_use"}}`,
+			fipCard:     `{"id":"` + otherFIP + `","ip_address":"127.0.0.1","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceID + `"}}`,
+			extraFIPReq: otherFIP,
+			wantFIPID:   fipUUID,
 		},
 	}
 
@@ -952,8 +960,10 @@ func TestDeployApply_UnconfirmedFIP_CLIExit5AndMCPPartialZeroSSH(t *testing.T) {
 							case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 								return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","availability_zone_id":"`+pvZone+`","state":"running"}]`), nil
 							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
-								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip":`+tc.ifaceFIP+`}]}`), nil
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+tc.ifaceJSON+`]}`), nil
 							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+								return consentJSON(http.StatusOK, tc.fipCard), nil
+							case tc.extraFIPReq != "" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+tc.extraFIPReq:
 								return consentJSON(http.StatusOK, tc.fipCard), nil
 							}
 						}
@@ -1333,4 +1343,167 @@ func TestDeployApply_CLIAndMCP_MissingPlanAndFIPReconfirmationSurfaceNames(t *te
 			})
 		}
 	})
+}
+
+// Continuing an already-created VM in deploy apply (with explicit --vm-id /
+// vm_id or via local state binding, including after the VM was renamed in the
+// cloud and with an unresolved lost floating IP) must render a continuation
+// preview naming the existing VM UUID and remaining steps — never "creates VM
+// ... (billable)" / "создаст ВМ ... (платно)".
+func TestDeployApply_ContinuationPreview_RenamedVM_DoesNotSayCreateVM(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		planID = "plan-deadbeef0043"
+		vmUUID = "00000000-0000-4000-8000-00000000dc43"
+	)
+
+	modes := []struct {
+		name     string
+		passVMID bool
+		withLost bool
+	}{
+		{name: "explicit_vm_id_after_rename", passVMID: true, withLost: false},
+		{name: "state_bound_without_vm_id_after_rename", passVMID: false, withLost: false},
+		{name: "explicit_vm_id_with_unresolved_lost_fip", passVMID: true, withLost: true},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
+				t.Run(surface, func(t *testing.T) {
+					w, _ := withJSONWorld(t)
+					dir := w.dir
+					saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+					sf := &state.File{
+						Version: 1,
+						Deployments: []state.DeploymentRecord{{
+							ID:        vmUUID,
+							VMID:      vmUUID,
+							VMName:    "web-qa",
+							ProjectID: pvProject,
+							Status:    "provisioned",
+							Source:    state.SourceDeployApply,
+							PlanID:    planID,
+						}},
+					}
+					if mode.withLost {
+						sf.LostFloatingIPs = []state.LostFloatingIP{{
+							Name:        "web-qa-fip",
+							Attempt:     "evo-fip-attempt-r403",
+							ProjectID:   pvProject,
+							VMName:      "web-qa",
+							VMID:        vmUUID,
+							RequestedAt: time.Now().Add(-2 * time.Minute),
+						}}
+					}
+					if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+						t.Fatal(err)
+					}
+
+					world := w.rt.extra
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						if r.URL.Host == "compute.api.cloud.ru" {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+								// Renamed in the cloud after creation.
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa-renamed","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[]}`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+								return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							}
+						}
+						return world(r)
+					}
+
+					denyPhrases := []string{"создаст ВМ", "создать ВМ", "(платно)", "creates VM", "create VM", "(billable)", "(paid)"}
+
+					switch surface {
+					case "cli-ru", "cli-en":
+						lang := i18n.RU
+						if surface == "cli-en" {
+							lang = i18n.EN
+						}
+						t.Setenv("EVO_LANG", lang)
+						i18n.SetLang(lang)
+						newProcess()
+						cliArgs := []string{"deploy", "apply", planID, "--dry-run"}
+						if mode.passVMID {
+							cliArgs = append(cliArgs, "--vm-id", vmUUID)
+						}
+						code, stdout, stderr := runCLI(t, "", cliArgs...)
+						if code != 0 {
+							t.Fatalf("%s --dry-run exit=%d stdout=%q stderr=%q", surface, code, stdout, stderr)
+						}
+						combined := stdout + "\n" + stderr
+						if !strings.Contains(combined, vmUUID) {
+							t.Errorf("%s preview missing existing VM UUID %s:\n%s", surface, vmUUID, combined)
+						}
+						for _, deny := range denyPhrases {
+							if strings.Contains(combined, deny) {
+								t.Errorf("%s continuation preview must not contain %q:\n%s", surface, deny, combined)
+							}
+						}
+						if strings.Contains(combined, "deploy_apply") {
+							t.Errorf("%s continuation preview leaked MCP tool name deploy_apply:\n%s", surface, combined)
+						}
+
+					case "cli-json":
+						t.Setenv("EVO_LANG", i18n.EN)
+						i18n.SetLang(i18n.EN)
+						newProcess()
+						cliArgs := []string{"deploy", "apply", planID, "--dry-run", "--json"}
+						if mode.passVMID {
+							cliArgs = append(cliArgs, "--vm-id", vmUUID)
+						}
+						code, stdout, stderr := runCLI(t, "", cliArgs...)
+						if code != 0 {
+							t.Fatalf("cli-json --dry-run exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+						}
+						var env struct {
+							Status  string `json:"status"`
+							Preview struct {
+								Summary string         `json:"summary"`
+								Details map[string]any `json:"details"`
+							} `json:"preview"`
+						}
+						if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+							t.Fatalf("cli-json decode stdout %q: %v", stdout, err)
+						}
+						if env.Status != "dry_run" || env.Preview.Details["vm_id"] != vmUUID || env.Preview.Details["continue_existing_vm"] != true {
+							t.Fatalf("cli-json unexpected envelope: %s", stdout)
+						}
+						msg, _ := env.Preview.Details["message"].(string)
+						for _, deny := range denyPhrases {
+							if strings.Contains(env.Preview.Summary+"\n"+msg, deny) {
+								t.Errorf("cli-json continuation preview must not contain %q: summary=%q msg=%q", deny, env.Preview.Summary, msg)
+							}
+						}
+
+					case "mcp":
+						i18n.SetLang(i18n.EN)
+						mcpArgs := map[string]any{"plan_id": planID}
+						if mode.passVMID {
+							mcpArgs["vm_id"] = vmUUID
+						}
+						raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", mcpArgs)
+						reply, _ := roDecode(t, raw)
+						fields := parseObject(reply.text)
+						if fields["status"] != "confirmation_required" || fields["vm_id"] != vmUUID || fields["continue_existing_vm"] != true {
+							t.Fatalf("mcp unexpected continuation preview: %s", reply.text)
+						}
+						msg, _ := fields["message"].(string)
+						for _, deny := range denyPhrases {
+							if strings.Contains(msg, deny) {
+								t.Errorf("mcp continuation preview must not contain %q: %q", deny, msg)
+							}
+						}
+						if fields["actions"] == nil || fields["floating_ip_monthly_rub"] == nil {
+							t.Errorf("mcp continuation preview missing actions or floating_ip_monthly_rub: %s", reply.text)
+						}
+					}
+				})
+			}
+		})
+	}
 }
