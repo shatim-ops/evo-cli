@@ -411,7 +411,7 @@ func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
 					Request:    req,
 				}, nil
 			})}, "https://compute.api.cloud.ru")
-			a.SetToken("tok")
+			a.SetToken("test-interface-token")
 
 			_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
 			if err == nil {
@@ -452,7 +452,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			body := fmt.Sprintf(`{"items":[%s],"total":103}`, strings.Join(items, ","))
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}, "https://compute.api.cloud.ru")
-		a.SetToken("tok")
+		a.SetToken("test-interface-token")
 
 		got, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
 		if err != nil {
@@ -474,7 +474,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}, "https://compute.api.cloud.ru")
-		a.SetToken("tok")
+		a.SetToken("test-interface-token")
 
 		_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
 		if err == nil {
@@ -495,7 +495,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}, "https://compute.api.cloud.ru")
-		a.SetToken("tok")
+		a.SetToken("test-interface-token")
 
 		_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
 		if err == nil {
@@ -511,7 +511,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			body := `[{"id":"00000000-0000-4000-8000-0000000000ab","name":"nic-1","vm":null,"security_groups":[]},{"id":"00000000-0000-4000-8000-0000000000cd","name":"nic-2","vm":{"id":"00000000-0000-4000-8000-000000000021"},"security_groups":[]}]`
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}, "https://compute.api.cloud.ru")
-		a.SetToken("tok")
+		a.SetToken("test-interface-token")
 
 		got, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
 		if err != nil {
@@ -527,7 +527,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			body := `{"items":[{"id":"  00000000-0000-4000-8000-0000000000ab  ","name":"nic-1","vm":null,"security_groups":[]}],"total":1}`
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}, "https://compute.api.cloud.ru")
-		a.SetToken("tok")
+		a.SetToken("test-interface-token")
 
 		got, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
 		if err != nil {
@@ -558,7 +558,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			body := fmt.Sprintf(`{"items":[%s],"total":105}`, strings.Join(items, ","))
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}, "https://compute.api.cloud.ru")
-		a.SetToken("tok")
+		a.SetToken("test-interface-token")
 
 		got, err := a.ListInterfaces(ctx, "00000000-0000-4000-8000-000000000001")
 		if !errors.Is(err, context.Canceled) {
@@ -599,7 +599,7 @@ func TestListInterfaces_CloudErrors(t *testing.T) {
 					Request:    req,
 				}, nil
 			})}, "https://compute.api.cloud.ru")
-			a.SetToken("tok")
+			a.SetToken("test-interface-token")
 			a.Backoff = time.Millisecond
 
 			_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")

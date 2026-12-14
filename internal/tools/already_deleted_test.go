@@ -92,7 +92,7 @@ func goneRegistry(t *testing.T) *Registry {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
-				S3: config.S3Config{AccessKey: "a", SecretKey: "s"}},
+				S3: config.S3Config{AccessKey: "a", SecretKey: "fixture-s3-secret"}},
 			Auth:     staticToken{},
 			Cloud:    provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
 			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
@@ -348,7 +348,7 @@ func apiFakeS3Registry(t *testing.T, f *apiFake) *Registry {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
-				S3: config.S3Config{AccessKey: "a", SecretKey: "s"}},
+				S3: config.S3Config{AccessKey: "a", SecretKey: "fixture-s3-secret"}},
 			Auth:    staticToken{},
 			Cloud:   provision.NewCloudRuAdapter(&http.Client{Transport: f}, ""),
 			Printer: output.NewWithWriter(&buf, output.ModeText, false),

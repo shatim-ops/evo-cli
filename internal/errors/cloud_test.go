@@ -205,3 +205,94 @@ func TestCloudNote_PreservesMessageAndExposesStatus(t *testing.T) {
 		t.Errorf("CloudError = %+v, want audit 403", ce)
 	}
 }
+
+func TestCloud_HTTP408ReturnsUnknownOutcomeHint(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	for _, tc := range []struct {
+		name        string
+		lang        string
+		body        string
+		wantMsg     string
+		wantMsgSub  []string
+		wantHintSub []string
+		forbid      []string
+	}{
+		{
+			name:        "en non-empty body",
+			lang:        i18n.EN,
+			body:        "gateway timeout",
+			wantMsg:     "vpc API 408 (request timed out): gateway timeout",
+			wantMsgSub:  []string{"408", "timed out"},
+			wantHintSub: []string{"outcome is unknown", "before retrying"},
+			forbid:      []string{"refused", "rejected", "отклонил запрос", "Отказ"},
+		},
+		{
+			name:        "en empty body",
+			lang:        i18n.EN,
+			body:        "",
+			wantMsg:     "vpc API 408: request timed out",
+			wantMsgSub:  []string{"408", "timed out"},
+			wantHintSub: []string{"outcome is unknown", "before retrying"},
+			forbid:      []string{"refused", "rejected", "отклонил запрос", "Отказ"},
+		},
+		{
+			name:        "ru non-empty body",
+			lang:        i18n.RU,
+			body:        "gateway timeout",
+			wantMsg:     "Истёк таймаут запроса (vpc API 408). Ответ облака: «gateway timeout»",
+			wantMsgSub:  []string{"408", "таймаут"},
+			wantHintSub: []string{"исход операции неизвестен", "перед повтором"},
+			forbid:      []string{"отклонил запрос", "Отказ", "refused", "rejected"},
+		},
+		{
+			name:        "ru empty body",
+			lang:        i18n.RU,
+			body:        "",
+			wantMsg:     "Истёк таймаут запроса (vpc API 408).",
+			wantMsgSub:  []string{"408", "таймаут"},
+			wantHintSub: []string{"исход операции неизвестен", "перед повтором"},
+			forbid:      []string{"отклонил запрос", "Отказ", "refused", "rejected"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			err := Cloud("vpc", 408, tc.body)
+
+			var cliErr *CLIError
+			if !stderrors.As(err, &cliErr) {
+				t.Fatalf("expected *CLIError for 408, got %T (%v)", err, err)
+			}
+			if cliErr.Code != CodeAPIError {
+				t.Errorf("Code = %q, want %q", cliErr.Code, CodeAPIError)
+			}
+			if got := ExitCode(err); got != ExitAPI {
+				t.Errorf("ExitCode = %d, want %d", got, ExitAPI)
+			}
+			if cliErr.Message != tc.wantMsg {
+				t.Errorf("Message = %q, want %q", cliErr.Message, tc.wantMsg)
+			}
+			for _, sub := range tc.wantMsgSub {
+				if !strings.Contains(strings.ToLower(cliErr.Message), strings.ToLower(sub)) {
+					t.Errorf("Message = %q, want substring %q", cliErr.Message, sub)
+				}
+			}
+			for _, sub := range tc.wantHintSub {
+				if !strings.Contains(cliErr.Hint, sub) {
+					t.Errorf("Hint = %q, want substring %q", cliErr.Hint, sub)
+				}
+			}
+			full := cliErr.Message + "\n" + cliErr.Hint + "\n" + err.Error()
+			for _, bad := range tc.forbid {
+				if strings.Contains(full, bad) {
+					t.Errorf("HTTP 408 must not contain %q in:\n%s", bad, full)
+				}
+			}
+			var ce *CloudError
+			if !stderrors.As(err, &ce) || ce.Service != "vpc" || ce.Status != 408 {
+				t.Errorf("CloudError = %+v, want vpc 408", ce)
+			}
+		})
+	}
+}
