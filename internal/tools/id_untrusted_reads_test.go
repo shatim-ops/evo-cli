@@ -74,7 +74,7 @@ func TestReads_CloudIDsMarked(t *testing.T) {
 		return (&oddAPI{status: http.StatusOK, body: reply}).RoundTrip(req)
 	})
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	cloud.Backoff = 1
 	r := raRegistry(t, api, cloud, nil)
 	r.SetCallBudget(containerBudget)

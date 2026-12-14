@@ -7,6 +7,7 @@ package httpretry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 )
 
 var uuidForm = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -320,7 +323,8 @@ func TestFailedRequest_AnsweredIDHoldingASecretIsDropped(t *testing.T) {
 		{"body value with a prefix", "", `{"secret":"` + secret + `"}`, "", "x-" + strings.ToLower(secret), false},
 		{"form value with a prefix", "", "client_secret=" + secret, "", "x-" + secret, false},
 		{"query value with a suffix", "", "", "token=" + secret, secret + "-1", false},
-		{"short values do not count", "Bearer short", `{"ok":true,"n":12}`, "a=GET", "req-short-true-12-get", true},
+		{"short non-secret values do not count", "Bearer unrelated-token-9999", `{"ok":true,"n":12}`, "a=GET", "req-true-12-get", true},
+		{"short bearer token is dropped", "Bearer short", `{"ok":true,"n":12}`, "a=GET", "req-short-true-12-get", false},
 	} {
 		for _, tr := range []struct {
 			name string
@@ -386,5 +390,220 @@ func TestFailedRequest_TheWriteOverTheReadAfterIt(t *testing.T) {
 	got, _ := FailedRequest(ctx, 403)
 	if got.Sent != sent[0] {
 		t.Errorf("the error names %q (the GET's is %q), want the POST's %q", got.Sent, sent[1], sent[0])
+	}
+}
+
+func TestFailedRequest_AnsweredIDActiveSecretAndPrefixIsDropped(t *testing.T) {
+	const (
+		envSecret = "qa-dummy-sec-OnlyIAM"
+		validUUID = "4f1d2c3b-0000-4000-8000-00000000c0de"
+	)
+	t.Setenv("CLOUDRU_SECRET", envSecret)
+
+	cases := []struct {
+		name     string
+		answered string
+		wantKept bool
+	}{
+		{name: "exact env secret dropped", answered: envSecret, wantKept: false},
+		{name: "case variant env secret dropped", answered: strings.ToUpper(envSecret), wantKept: false},
+		{name: "wrapped env secret dropped", answered: "req-" + envSecret, wantKept: false},
+		{name: "secret prefix dropped", answered: "qa-dummy-sec", wantKept: false},
+		{name: "shared prefix header dropped", answered: "qa-dummy-sec-hdr-1", wantKept: false},
+		{name: "ordinary UUID kept", answered: validUUID, wantKept: true},
+	}
+
+	for _, tc := range cases {
+		for _, tr := range []struct {
+			name string
+			rt   func(http.RoundTripper) http.RoundTripper
+		}{
+			{"ua", UserAgent},
+			{"retry", func(b http.RoundTripper) http.RoundTripper { return &Transport{Base: b} }},
+		} {
+			t.Run(tr.name+"/"+tc.name, func(t *testing.T) {
+				f := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					h := http.Header{}
+					h.Set(RequestIDHeader, tc.answered)
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Header:     h,
+						Body:       io.NopCloser(strings.NewReader(`{"message":"denied"}`)),
+						Request:    r,
+					}, nil
+				})
+				ctx := TraceRequests(context.Background())
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://vpc.api.cloud.ru/v1/vpcs", nil)
+				resp, err := tr.rt(f).RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+
+				got, ok := FailedRequest(ctx, http.StatusForbidden)
+				if !ok || got.Sent == "" {
+					t.Fatalf("missing failed request: %+v, ok=%v", got, ok)
+				}
+				if tc.wantKept && got.Answered != tc.answered {
+					t.Errorf("Answered = %q, want %q", got.Answered, tc.answered)
+				}
+				if !tc.wantKept && got.Answered != "" {
+					t.Errorf("Answered = %q, want empty (dropped)", got.Answered)
+				}
+			})
+		}
+	}
+}
+
+func overflowSecretFIFOs() {
+	for i := 0; i < 1200; i++ {
+		clerrors.RegisterProcessSecret(fmt.Sprintf("fifo-evict-long-tok-%05d-zzz", i))
+	}
+	for i := 0; i < 128; i++ {
+		clerrors.RegisterProcessSecret(fmt.Sprintf("z%02x!", i%256))
+	}
+}
+
+func TestRequestID_ReflectedSecretsAndPrefixesAfterFIFOOverflow(t *testing.T) {
+	t.Cleanup(overflowSecretFIFOs)
+	const (
+		safeUUID  = "4f1d2c3b-0000-4000-8000-00000000d1e2"
+		longToken = "qa-long-active-tok-18byte-prefix-998877665544"
+	)
+	prefix18 := longToken[:18]
+
+	for _, afterOverflow := range []bool{false, true} {
+		phase := "before_overflow"
+		if afterOverflow {
+			phase = "after_overflow"
+		}
+		t.Run(phase, func(t *testing.T) {
+			// Short secrets 1..8 bytes echoed inside response X-Request-Id.
+			for _, sec := range []string{"Q", "Q2", "Q3x", "Q4x9", "Q5x9k", "Q6x9k1", "Q7x9k12", "Q8x9k123"} {
+				t.Run(fmt.Sprintf("short_len_%d", len(sec)), func(t *testing.T) {
+					clerrors.RegisterProcessSecret(sec)
+					if afterOverflow {
+						overflowSecretFIFOs()
+					}
+					answered := "req-" + sec + "-tail"
+					f := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						h := http.Header{}
+						h.Set(RequestIDHeader, answered)
+						return &http.Response{
+							StatusCode: http.StatusForbidden,
+							Header:     h,
+							Body:       io.NopCloser(strings.NewReader(`{"message":"denied"}`)),
+							Request:    r,
+						}, nil
+					})
+					ctx := TraceRequests(context.Background())
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://vpc.api.cloud.ru/v1/vpcs", nil)
+					req.Header.Set("Authorization", "Bearer "+sec)
+					resp, err := (&Transport{Base: f}).RoundTrip(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					resp.Body.Close()
+
+					got, ok := FailedRequest(ctx, http.StatusForbidden)
+					if !ok || got.Sent == "" {
+						t.Fatalf("missing failed request: %+v, ok=%v", got, ok)
+					}
+					if got.Answered != "" {
+						t.Errorf("leaked %d-byte secret %q in FailedRequest.Answered=%q", len(sec), sec, got.Answered)
+					}
+				})
+			}
+
+			// Long token (exact + 18-byte prefix) across Bearer, X-Api-Key, JSON body, and WithActiveSecrets.
+			carriers := []struct {
+				name  string
+				setup func(ctx context.Context) (*http.Request, error)
+			}{
+				{
+					name: "bearer",
+					setup: func(ctx context.Context) (*http.Request, error) {
+						req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://vpc.api.cloud.ru/v1/vpcs", nil)
+						if err == nil {
+							req.Header.Set("Authorization", "Bearer "+longToken)
+						}
+						return req, err
+					},
+				},
+				{
+					name: "x_api_key",
+					setup: func(ctx context.Context) (*http.Request, error) {
+						req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://vpc.api.cloud.ru/v1/vpcs", nil)
+						if err == nil {
+							req.Header.Set("X-Api-Key", "pub-key-id:"+longToken)
+						}
+						return req, err
+					},
+				},
+				{
+					name: "json_body",
+					setup: func(ctx context.Context) (*http.Request, error) {
+						return http.NewRequestWithContext(ctx, http.MethodPost, "https://iam.api.cloud.ru/api/v1/auth/token",
+							strings.NewReader(`{"keyId":"pub-key-id","secret":"`+longToken+`"}`))
+					},
+				},
+				{
+					name: "ctx_active_secrets",
+					setup: func(ctx context.Context) (*http.Request, error) {
+						return http.NewRequestWithContext(WithActiveSecrets(ctx, longToken), http.MethodGet, "https://iam.api.cloud.ru/api/v3/permissions", nil)
+					},
+				},
+			}
+
+			for _, carrier := range carriers {
+				for _, hdrCase := range []struct {
+					name     string
+					answered string
+					want     string
+				}{
+					{name: "full_token", answered: longToken, want: ""},
+					{name: "prefix_18", answered: "req-" + prefix18 + "-x", want: ""},
+					{name: "safe_uuid_control", answered: safeUUID, want: safeUUID},
+				} {
+					t.Run(carrier.name+"/"+hdrCase.name, func(t *testing.T) {
+						clerrors.RegisterProcessSecret(longToken)
+						if afterOverflow {
+							overflowSecretFIFOs()
+						}
+						f := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+							if r.Body != nil {
+								_, _ = io.Copy(io.Discard, r.Body)
+							}
+							h := http.Header{}
+							h.Set(RequestIDHeader, hdrCase.answered)
+							return &http.Response{
+								StatusCode: http.StatusForbidden,
+								Header:     h,
+								Body:       io.NopCloser(strings.NewReader(`{"message":"denied"}`)),
+								Request:    r,
+							}, nil
+						})
+						ctx := TraceRequests(context.Background())
+						req, err := carrier.setup(ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						resp, err := (&Transport{Base: f}).RoundTrip(req)
+						if err != nil {
+							t.Fatal(err)
+						}
+						resp.Body.Close()
+
+						got, ok := FailedRequest(ctx, http.StatusForbidden)
+						if !ok || got.Sent == "" {
+							t.Fatalf("missing failed request: %+v, ok=%v", got, ok)
+						}
+						if got.Answered != hdrCase.want {
+							t.Errorf("Answered = %q, want %q", got.Answered, hdrCase.want)
+						}
+					})
+				}
+			}
+		})
 	}
 }

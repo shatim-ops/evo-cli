@@ -42,6 +42,7 @@ func New(token, projectID, baseURL string) *Client {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
+	clierrors.RegisterProcessSecret(token)
 	noRedir := httpretry.NewClient(60 * time.Second)
 	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -109,31 +110,35 @@ func (c *Client) doWith(ctx context.Context, cl *http.Client, method, path strin
 }
 
 // apiError extracts a readable message from a gRPC-gateway error body.
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
-		Details []struct {
-			FieldViolations []struct {
-				Field       string `json:"field"`
-				Description string `json:"description"`
-			} `json:"field_violations"`
-		} `json:"details"`
-	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	var viol []string
-	for _, d := range e.Details {
-		for _, v := range d.FieldViolations {
-			viol = append(viol, v.Field+": "+v.Description)
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+			Details []struct {
+				FieldViolations []struct {
+					Field       string `json:"field"`
+					Description string `json:"description"`
+				} `json:"field_violations"`
+			} `json:"details"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil {
+			if e.Message != "" {
+				msg = e.Message
+			}
+			var viol []string
+			for _, d := range e.Details {
+				for _, v := range d.FieldViolations {
+					viol = append(viol, v.Field+": "+v.Description)
+				}
+			}
+			if len(viol) > 0 {
+				msg = fmt.Sprintf("%s (%v)", msg, viol)
+			}
 		}
 	}
-	if len(viol) > 0 {
-		msg = fmt.Sprintf("%s (%v)", msg, viol)
-	}
-	return clierrors.Cloud("mk8s", status, msg)
+	return clierrors.CloudWithExtra("mk8s", status, msg, c.token)
 }
 
 // --- Types ---
@@ -238,7 +243,7 @@ func (c *Client) ListClusters(ctx context.Context) ([]Cluster, error) {
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(st, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(st, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPage[Cluster](data, "clusters", "nextPageToken")
@@ -264,7 +269,7 @@ func (c *Client) GetCluster(ctx context.Context, id string) (map[string]any, err
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -283,7 +288,7 @@ func (c *Client) CreateCluster(ctx context.Context, req CreateClusterReq) (*Oper
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -299,7 +304,7 @@ func (c *Client) DeleteCluster(ctx context.Context, id string) (*Operation, erro
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
@@ -322,7 +327,7 @@ func (c *Client) UpgradeCluster(ctx context.Context, id, version string) (*Opera
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -343,7 +348,7 @@ func (c *Client) GetKubeConfig(ctx context.Context, id, network string) (string,
 		return "", err
 	}
 	if st != 200 {
-		return "", apiError(st, data)
+		return "", c.apiError(st, data)
 	}
 	var r struct {
 		Config string `json:"config"`
@@ -361,7 +366,7 @@ func (c *Client) ProductConfiguration(ctx context.Context) (*ProductConfig, erro
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var pc ProductConfig
 	if err := json.Unmarshal(data, &pc); err != nil {
@@ -377,7 +382,7 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {

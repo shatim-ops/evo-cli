@@ -20,7 +20,7 @@ func TestRun_DeployComposeChangedSinceConsentIsAskedAgain(t *testing.T) {
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
 	t.Setenv("CLOUDRU_KEY_ID", "k")
-	t.Setenv("CLOUDRU_SECRET", "s")
+	t.Setenv("CLOUDRU_SECRET", "fixture-r38-env-secret")
 	oldTTY := confirm.StdinIsTTY
 	confirm.StdinIsTTY = func() bool { return false }
 	t.Cleanup(func() { confirm.StdinIsTTY = oldTTY })

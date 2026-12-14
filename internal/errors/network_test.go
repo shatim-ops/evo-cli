@@ -166,3 +166,32 @@ func TestNetworkHint_ClientTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkHint_SanitizesSecretsInCause(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	i18n.SetLang(i18n.EN)
+	noProxy(t)
+
+	const (
+		regSecret = "NETHINT-REG-SECRET-887766"
+		bearerTok = "NETHINT-BRR-TOKEN-112233"
+	)
+	clierrors.RegisterProcessSecret(regSecret)
+
+	proxyErr := &url.Error{
+		Op:  "Get",
+		URL: "https://s3.cloud.ru/",
+		Err: &net.OpError{
+			Op:  "proxyconnect",
+			Net: "tcp",
+			Err: fmt.Errorf("proxy refused Authorization: Bearer %s secret=%s", bearerTok, regSecret),
+		},
+	}
+	hint := clierrors.NetworkHint(proxyErr, fallback)
+	if strings.Contains(hint, regSecret) || strings.Contains(hint, bearerTok) {
+		t.Fatalf("NetworkHint leaked secret in proxy hint: %q", hint)
+	}
+	if !strings.Contains(hint, "NO_PROXY") {
+		t.Errorf("NetworkHint lost proxy guidance: %q", hint)
+	}
+}

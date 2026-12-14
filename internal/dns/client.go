@@ -42,6 +42,7 @@ func New(token, projectID, baseURL string) *Client {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
+	clierrors.RegisterProcessSecret(token)
 	return &Client{http: httpretry.NewClient(60 * time.Second), base: baseURL, token: token, projectID: projectID}
 }
 
@@ -142,16 +143,18 @@ func (e *APIError) cloud() error  { return clierrors.Cloud("dns", e.Status, e.Me
 func (e *APIError) Error() string { return e.cloud().Error() }
 func (e *APIError) Unwrap() error { return e.cloud() }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return &APIError{Status: status, Message: msg}
+	return &APIError{Status: status, Message: clierrors.SanitizeCloudBodyWithExtra(msg, c.token)}
 }
 
 // getList reads every page of a list: the answer carries nextPageToken
@@ -172,7 +175,7 @@ func (c *Client) getList(ctx context.Context, path string, query url.Values, fie
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPageCtx[map[string]any](ctx, data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
@@ -197,7 +200,7 @@ func (c *Client) getObject(ctx context.Context, path string) (map[string]any, er
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -212,7 +215,7 @@ func (c *Client) doOperation(ctx context.Context, method, path string, body any)
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -302,7 +305,7 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
