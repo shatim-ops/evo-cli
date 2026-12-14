@@ -157,6 +157,9 @@ func TestVMHistoryRender(t *testing.T) {
 					if code != tc.code || answer["count"] != float64(tc.count) || answer["source"] != "Compute Tasks" || answer["partial"] != (tc.code != 0) || !reflect.DeepEqual(answer["tasks"], projected[:tc.count]) {
 						t.Fatalf("exit=%d JSON=%s", code, wire)
 					}
+					if tc.code != 0 && !reflect.DeepEqual(machine["_untrusted"], []any{"error", "tasks"}) {
+						t.Fatalf("stdio _untrusted %v, want [error tasks] (%s)", machine["_untrusted"], reply.text)
+					}
 					if !reflect.DeepEqual(gotUntrusted, machine["_untrusted"]) || (tc.code == 0 && !reflect.DeepEqual(answer, machine)) {
 						t.Fatalf("CLI JSON %s differs from stdio %s", wire, reply.text)
 					}

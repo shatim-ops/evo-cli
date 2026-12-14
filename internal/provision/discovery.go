@@ -160,7 +160,11 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 	expectedTotal := -1
 	for range listMaxPages {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", path),
+					i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), err)
+			}
+			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), err)
 		}
 		pq := url.Values{}
 		for k, v := range q {
@@ -416,7 +420,7 @@ func readListPage(resp *http.Response, path string) ([]byte, error) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), err)
 		}
 		var timeout net.Error
-		if errors.As(err, &timeout) && timeout.Timeout() {
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
 			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", path),
 				i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), err)
 		}
