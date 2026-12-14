@@ -347,6 +347,17 @@ func (cleanupPendingError) Error() string {
 // unsent receipts could not be removed from disk.
 var ErrCleanupPending error = cleanupPendingError{}
 
+type receiptReadError struct{}
+
+func (receiptReadError) Error() string {
+	return i18n.T("could not read intent receipt", "не удалось прочитать квитанцию намерения")
+}
+
+// ErrReceiptRead is joined into errors returned by ReadRecords when the intents
+// directory was opened and scanned, but at least one receipt file could not be
+// read or parsed. All valid receipts read from the directory are still returned.
+var ErrReceiptRead error = receiptReadError{}
+
 var (
 	// receiptCloseWait bounds how long a non-owner close waits for a short
 	// concurrent MarkObserved write to release <id>.meta.lock.
@@ -906,6 +917,10 @@ func PendingFor(dir string, admit func(string) bool) []Intent {
 	return out
 }
 
+func isAbandonedUnsent(in Intent) bool {
+	return in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight()
+}
+
 // PendingForChecked selects projects before sorting or cleaning up abandoned
 // calls and returns an error if the dataDir/intents directory chain itself
 // cannot be safely opened or enumerated. A missing directory returns nil, nil.
@@ -927,7 +942,7 @@ func PendingForChecked(dir string, admit func(string) bool) ([]Intent, error) {
 	var out []Intent
 	var cleanupErr error
 	for _, in := range all {
-		if in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight() {
+		if isAbandonedUnsent(in) {
 			if rmErr := in.removeFiles(); rmErr != nil && cleanupErr == nil {
 				cleanupErr = errors.Join(ErrCleanupPending, rmErr)
 			}
@@ -936,6 +951,20 @@ func PendingForChecked(dir string, admit func(string) bool) ([]Intent, error) {
 		out = append(out, in)
 	}
 	return out, cleanupErr
+}
+
+// PendingForReadOnly returns the same pending intents as PendingFor without
+// removing abandoned unsent receipts or creating any lock files on disk.
+func PendingForReadOnly(dir string, admit func(string) bool) []Intent {
+	all, _ := ReadRecords(dir, admit)
+	var out []Intent
+	for _, in := range all {
+		if isAbandonedUnsent(in) {
+			continue
+		}
+		out = append(out, in)
+	}
+	return out
 }
 
 // Foreign are the files of dir that look like records (*.json) but are
@@ -971,6 +1000,9 @@ func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
 	}
 	out, _, err := scanEntries(journal, dir, entries, admit, nil)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
+	if err != nil {
+		err = errors.Join(ErrReceiptRead, err)
+	}
 	return out, err
 }
 

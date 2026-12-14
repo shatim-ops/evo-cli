@@ -3747,3 +3747,260 @@ func TestNetworkRetryWaitSecondsReflectsSlowListRead(t *testing.T) {
 		})
 	}
 }
+
+func snapshotDirBytes(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return out
+	}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			out[rel+"/"] = nil
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		out[rel] = data
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func assertSnapshotUnchanged(t *testing.T, label string, before, after map[string][]byte) {
+	t.Helper()
+	if len(before) != len(after) {
+		t.Fatalf("%s: file set changed: before=%v after=%v", label, mapsKeys(before), mapsKeys(after))
+	}
+	for k, bv := range before {
+		av, ok := after[k]
+		if !ok || !bytes.Equal(bv, av) {
+			t.Fatalf("%s: entry %q changed (exists=%v)", label, k, ok)
+		}
+	}
+}
+
+func mapsKeys(m map[string][]byte) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func callNamedDryRun(t *testing.T, r *Registry, name string, args map[string]any) (map[string]any, string, bool) {
+	t.Helper()
+	tl, ok := r.Lookup(name)
+	if !ok {
+		t.Fatalf("tool %q not found", name)
+	}
+	ctx := WithCaller(context.Background(), &Caller{DryRun: true})
+	text, isErr := tl.Handler(ctx, args)
+	var out map[string]any
+	_ = json.Unmarshal([]byte(text), &out)
+	return out, text, isErr
+}
+
+// In --dry-run, a corrupted/unreadable receipt in the same intents directory
+// must never mask a valid network receipt that is still inside its D119
+// visibility window, nor prove the absence of an earlier request when no valid
+// matching receipt is present.
+func TestD119_DryRunPreservesVisibilityStopAlongsideCorruptReceipt(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	restore := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = restore })
+
+	t.Run("valid_d119_receipt_plus_corrupt_receipt", func(t *testing.T) {
+		api := new(networkOperationAPI)
+		r := waitingRegistry(t, api)
+		eng, err := r.newEngine(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, _ := r.stateDir()
+		intentsDir := intent.Dir(root)
+		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine}
+
+		// Valid interrupted VPC route receipt ended 20s ago -> 40s left in D119 window.
+		if _, err := intent.Open(intentsDir, intent.Intent{
+			Tool:           "vpc_route_create",
+			Name:           "192.0.2.0/24",
+			Target:         "vpc_id=" + faultVPC,
+			ProjectID:      raProject,
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			PID:            99999999,
+			Counts:         true,
+			Sent:           true,
+			Ended:          true,
+			StartedAt:      now.Add(-25 * time.Second),
+			SentAt:         now.Add(-22 * time.Second),
+			EndedAt:        now.Add(-20 * time.Second),
+			Canon:          r.canonArgs("vpc_route_create", args),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Second corrupted receipt with a valid 16-hex receipt ID in the same directory.
+		if err := os.WriteFile(filepath.Join(intentsDir, "0123456789abcdef.json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := snapshotDirBytes(t, intentsDir)
+
+		out, text, failed := callNamedDryRun(t, r, "vpc_route_create", args)
+		cut, _ := out["interrupted"].(map[string]any)
+		wait, _ := cut["wait_seconds"].(float64)
+		if !failed || out["status"] != "confirmation_required" || out["reason"] != clierrors.CodeConfirmationRequired ||
+			int(wait) != 40 || stringArg(cut, "retry_confirmation") != "" || out["preview"] != nil || api.posts != 0 {
+			t.Fatalf("dry-run with valid D119 + corrupt receipt: want wait_seconds=40 without token and 0 posts, posts=%d: %s", api.posts, text)
+		}
+		assertSnapshotUnchanged(t, "dry-run valid+corrupt", before, snapshotDirBytes(t, intentsDir))
+	})
+
+	t.Run("only_corrupt_receipt_does_not_prove_absence", func(t *testing.T) {
+		api := new(networkOperationAPI)
+		r := waitingRegistry(t, api)
+		root, _ := r.stateDir()
+		intentsDir := intent.Dir(root)
+		if err := os.MkdirAll(intentsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(intentsDir, "fedcba9876543210.json"), []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := snapshotDirBytes(t, intentsDir)
+
+		args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine}
+		out, text, failed := callNamedDryRun(t, r, "vpc_route_create", args)
+		if !failed || out["reason"] != clierrors.CodeConfigInvalid || out["preview"] != nil || api.posts != 0 {
+			t.Fatalf("dry-run with only corrupt receipt: want CONFIG_INVALID and 0 posts, posts=%d: %s", api.posts, text)
+		}
+		assertSnapshotUnchanged(t, "dry-run corrupt-only", before, snapshotDirBytes(t, intentsDir))
+	})
+}
+
+// For a projectless historical receipt with a saved scoped observation in
+// intents/visibility, --dry-run must report the exact same remaining
+// wait_seconds as normal mode at +30s and +61s across process restarts,
+// without creating or modifying any files on disk.
+func TestD119_DryRunHistoricalVisibilityParityAcrossRestarts(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	restore := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = restore })
+
+	api := new(networkOperationAPI)
+	policy := projectscope.New([]string{raProject})
+	newReg := func(root string) *Registry {
+		r := waitingRegistry(t, api)
+		if root != "" {
+			r.SetStateDir(root)
+		}
+		r.SetProjectPolicy(policy)
+		return r
+	}
+
+	r0 := newReg("")
+	eng, err := r0.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, _ := r0.stateDir()
+	intentsDir := intent.Dir(root)
+	args := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine}
+	argsConfirmed := map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine, "confirmed": true}
+
+	if _, err := intent.Open(intentsDir, intent.Intent{
+		Tool:           "vpc_route_create",
+		Name:           "",
+		Target:         "vpc_id=" + strings.ToUpper(faultVPC),
+		Key:            eng.Maker(),
+		KeyFingerprint: makerFingerprint(eng),
+		PID:            99999999,
+		Sent:           true,
+		Ended:          true,
+		Surface:        "historical-private-surface",
+		Canon:          r0.canonArgs("vpc_route_create", args),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// t=0 before any saved observation: --dry-run shows 60s and creates nothing (no intents/visibility).
+	beforeInitial := snapshotDirBytes(t, intentsDir)
+	out, text, failed := callNamedDryRun(t, newReg(root), "vpc_route_create", args)
+	cut, _ := out["interrupted"].(map[string]any)
+	wait, _ := cut["wait_seconds"].(float64)
+	if !failed || out["status"] != "confirmation_required" || int(wait) != 60 || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
+		t.Fatalf("t=0 dry-run before observation: want wait_seconds=60 without token, posts=%d: %s", api.posts, text)
+	}
+	assertSnapshotUnchanged(t, "t=0 dry-run before observation", beforeInitial, snapshotDirBytes(t, intentsDir))
+
+	// t=0 normal call persists scoped observation in intents/visibility.
+	out, text, failed = callNamed(t, r0, "vpc_route_create", argsConfirmed)
+	cut, _ = out["interrupted"].(map[string]any)
+	wait, _ = cut["wait_seconds"].(float64)
+	if !failed || out["status"] != "confirmation_required" || int(wait) != 60 || stringArg(cut, "retry_confirmation") != "" || api.posts != 0 {
+		t.Fatalf("t=0 normal call: want wait_seconds=60 without token, posts=%d: %s", api.posts, text)
+	}
+	afterObserved := snapshotDirBytes(t, intentsDir)
+
+	// Restart at +30s: --dry-run and normal mode must both report wait_seconds=30,
+	// and --dry-run must leave intents/ (including intents/visibility) untouched.
+	now = now.Add(30 * time.Second)
+	dryOut30, dryText30, dryFailed30 := callNamedDryRun(t, newReg(root), "vpc_route_create", args)
+	dryCut30, _ := dryOut30["interrupted"].(map[string]any)
+	dryWait30, _ := dryCut30["wait_seconds"].(float64)
+	if !dryFailed30 || dryOut30["status"] != "confirmation_required" || int(dryWait30) != 30 ||
+		stringArg(dryCut30, "retry_confirmation") != "" || api.posts != 0 {
+		t.Fatalf("+30s dry-run: want wait_seconds=30 without token, posts=%d: %s", api.posts, dryText30)
+	}
+	assertSnapshotUnchanged(t, "+30s dry-run", afterObserved, snapshotDirBytes(t, intentsDir))
+
+	normOut30, normText30, normFailed30 := callNamed(t, newReg(root), "vpc_route_create", argsConfirmed)
+	normCut30, _ := normOut30["interrupted"].(map[string]any)
+	normWait30, _ := normCut30["wait_seconds"].(float64)
+	if !normFailed30 || normOut30["status"] != "confirmation_required" || int(normWait30) != 30 ||
+		stringArg(normCut30, "retry_confirmation") != "" || api.posts != 0 {
+		t.Fatalf("+30s normal: want wait_seconds=30 without token, posts=%d: %s", api.posts, normText30)
+	}
+	if int(dryWait30) != int(normWait30) {
+		t.Fatalf("+30s wait_seconds mismatch: dry-run=%d normal=%d", int(dryWait30), int(normWait30))
+	}
+
+	// Restart at +61s: visibility window elapsed in both --dry-run and normal mode;
+	// --dry-run still leaves all files on disk untouched and sends 0 POSTs.
+	now = now.Add(31 * time.Second)
+	before61 := snapshotDirBytes(t, intentsDir)
+	dryOut61, dryText61, dryFailed61 := callNamedDryRun(t, newReg(root), "vpc_route_create", args)
+	dryCut61, _ := dryOut61["interrupted"].(map[string]any)
+	if !dryFailed61 || dryOut61["status"] != "confirmation_required" || dryCut61["wait_seconds"] != nil ||
+		dryOut61["preview"] == nil || api.posts != 0 {
+		t.Fatalf("+61s dry-run: want preview without wait_seconds and 0 posts, posts=%d: %s", api.posts, dryText61)
+	}
+	assertSnapshotUnchanged(t, "+61s dry-run", before61, snapshotDirBytes(t, intentsDir))
+
+	normOut61, normText61, normFailed61 := callNamed(t, newReg(root), "vpc_route_create", argsConfirmed)
+	normCut61, _ := normOut61["interrupted"].(map[string]any)
+	if !normFailed61 || normOut61["status"] != "confirmation_required" || normCut61["wait_seconds"] != nil ||
+		stringArg(normCut61, "retry_confirmation") == "" || normOut61["preview"] == nil || api.posts != 0 {
+		t.Fatalf("+61s normal: want preview + retry_confirmation without wait_seconds and 0 posts, posts=%d: %s", api.posts, normText61)
+	}
+}

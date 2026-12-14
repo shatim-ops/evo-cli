@@ -332,7 +332,9 @@ func onceACall[T any](ctx context.Context, key string, read func() (T, error)) (
 // (a layer called on its own) reads the directory.
 func (r *Registry) pendingIn(ctx context.Context, root string) []intent.Intent {
 	read := readPending
-	if r.projectBound {
+	if isDryRun(ctx) {
+		read = func(dir string) []intent.Intent { return intent.PendingForReadOnly(dir, r.admitRecordProject) }
+	} else if r.projectBound {
 		read = func(dir string) []intent.Intent { return intent.PendingFor(dir, r.admitRecordProject) }
 	}
 	c, ok := ctx.Value(callRecordsKey{}).(*callRecords)

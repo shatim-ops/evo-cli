@@ -243,16 +243,29 @@ func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
 	})
 }
 
-// ensureLegacyVisibilityAnchor persists the first post-termination observation
-// of a projectless historical receipt inside a scoped file under intents/visibility
-// so the original receipt remains byte-for-byte untouched while the visibility
-// window still progresses across process restarts.
-func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fingerprint string, now time.Time) (time.Time, error) {
-	if anchor := visibilityAnchor(in); !anchor.IsZero() {
-		return anchor, nil
+// openExistingVisibilityDir opens an existing <state>/intents/visibility
+// directory confined to the state directory without creating or modifying any
+// directory or file, rejecting symlinks or non-directory components (R-67).
+func openExistingVisibilityDir(intentsDir string) (*os.Root, error) {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	if err != nil {
+		return nil, err
 	}
+	defer intentsRoot.Close()
+	const visName = "visibility"
+	info, err := intentsRoot.Lstat(visName)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(filepath.Clean(intentsDir), visName), Err: os.ErrInvalid}
+	}
+	return intentsRoot.OpenRoot(visName)
+}
+
+func (g *networkReservation) legacyVisibilityScope(in intent.Intent, fingerprint string) (scopeHex, fileName string, err error) {
 	if len(g.dirs) == 0 || g.dirs[0] == "" {
-		return time.Time{}, os.ErrInvalid
+		return "", "", os.ErrInvalid
 	}
 	var serviceAccount string
 	if g.engine != nil && g.engine.Maker() != nil {
@@ -268,32 +281,86 @@ func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fing
 		in.ID,
 	})
 	if err != nil {
-		return time.Time{}, err
+		return "", "", err
 	}
 	sum := sha256.Sum256(scopeBytes)
-	scopeHex := hex.EncodeToString(sum[:])
+	scopeHex = hex.EncodeToString(sum[:])
+	return scopeHex, scopeHex[:24] + ".json", nil
+}
+
+func readLegacyVisibilityInRoot(visRoot *os.Root, fileName, scopeHex string) (time.Time, bool, error) {
+	info, err := visRoot.Lstat(fileName)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return time.Time{}, false, &os.PathError{Op: "open", Path: fileName, Err: os.ErrInvalid}
+	}
+	data, err := visRoot.ReadFile(fileName)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	var obs legacyVisibilityObservation
+	if json.Unmarshal(data, &obs) == nil && obs.Scope == scopeHex && !obs.ObservedAt.IsZero() {
+		return obs.ObservedAt, true, nil
+	}
+	return time.Time{}, false, nil
+}
+
+// readLegacyVisibilityAnchor reads an existing scoped observation for a
+// projectless historical receipt from intents/visibility without creating or
+// modifying any directory or file.
+func (g *networkReservation) readLegacyVisibilityAnchor(in intent.Intent, fingerprint string) (time.Time, error) {
+	if anchor := visibilityAnchor(in); !anchor.IsZero() {
+		return anchor, nil
+	}
+	scopeHex, fileName, err := g.legacyVisibilityScope(in, fingerprint)
+	if err != nil {
+		return time.Time{}, err
+	}
+	visRoot, err := openExistingVisibilityDir(g.dirs[0])
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer visRoot.Close()
+	observedAt, ok, err := readLegacyVisibilityInRoot(visRoot, fileName, scopeHex)
+	if err != nil || !ok {
+		return time.Time{}, err
+	}
+	in.ObservedAt = observedAt
+	return visibilityAnchor(in), nil
+}
+
+// ensureLegacyVisibilityAnchor persists the first post-termination observation
+// of a projectless historical receipt inside a scoped file under intents/visibility
+// so the original receipt remains byte-for-byte untouched while the visibility
+// window still progresses across process restarts.
+func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fingerprint string, now time.Time) (time.Time, error) {
+	if anchor := visibilityAnchor(in); !anchor.IsZero() {
+		return anchor, nil
+	}
+	scopeHex, fileName, err := g.legacyVisibilityScope(in, fingerprint)
+	if err != nil {
+		return time.Time{}, err
+	}
 	visRoot, err := openVisibilityDir(g.dirs[0])
 	if err != nil {
 		return time.Time{}, err
 	}
 	defer visRoot.Close()
-	fileName := scopeHex[:24] + ".json"
-	info, err := visRoot.Lstat(fileName)
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return time.Time{}, &os.PathError{Op: "open", Path: fileName, Err: os.ErrInvalid}
-		}
-		data, readErr := visRoot.ReadFile(fileName)
-		if readErr != nil {
-			return time.Time{}, readErr
-		}
-		var obs legacyVisibilityObservation
-		if json.Unmarshal(data, &obs) == nil && obs.Scope == scopeHex && !obs.ObservedAt.IsZero() {
-			in.ObservedAt = obs.ObservedAt
-			return visibilityAnchor(in), nil
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	observedAt, ok, err := readLegacyVisibilityInRoot(visRoot, fileName, scopeHex)
+	if err != nil {
 		return time.Time{}, err
+	}
+	if ok {
+		in.ObservedAt = observedAt
+		return visibilityAnchor(in), nil
 	}
 	data, err := json.Marshal(legacyVisibilityObservation{Scope: scopeHex, ObservedAt: now})
 	if err != nil {
@@ -304,6 +371,12 @@ func (g *networkReservation) ensureLegacyVisibilityAnchor(in intent.Intent, fing
 	}
 	in.ObservedAt = now
 	return visibilityAnchor(in), nil
+}
+
+func networkReceiptReadError(err error) string {
+	return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+		i18n.T("Could not check earlier network requests.", "Не удалось проверить предыдущие сетевые запросы."),
+		i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err))
 }
 
 func networkVisibilityStorageError(err error) string {
@@ -404,26 +477,10 @@ type networkReservation struct {
 // entries on existing dataDir, intents, or visibility components before
 // LockCreate creates any create-*.lock file inside intents.
 func verifyNetworkStateBoundary(intentsDir string) error {
-	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	visRoot, err := openExistingVisibilityDir(intentsDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return err
-	}
-	defer intentsRoot.Close()
-	const visName = "visibility"
-	info, err := intentsRoot.Lstat(visName)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if info.Mode().Type() != fs.ModeDir {
-		return &os.PathError{Op: "open", Path: filepath.Join(filepath.Clean(intentsDir), visName), Err: os.ErrInvalid}
-	}
-	visRoot, err := intentsRoot.OpenRoot(visName)
 	if err != nil {
 		return err
 	}
@@ -538,6 +595,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	var observed, exactID string
 	var waitAnchors []time.Time
 	var unverified bool
+	var receiptReadErr error
 	for _, dir := range g.dirs {
 		// Projectless receipts are consulted locally only for the parent ID
 		// supplied by this call, and for SNAT whose availability zone is a
@@ -547,12 +605,15 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || g.tool == "snat_create" || byID && proven.matches(g.target))
 		})
 		if err != nil {
-			if g.readOnly {
-				continue
+			if !errors.Is(err, intent.ErrReceiptRead) {
+				if g.readOnly {
+					continue
+				}
+				return networkReceiptReadError(err)
 			}
-			return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
-				i18n.T("Could not check earlier network requests.", "Не удалось проверить предыдущие сетевые запросы."),
-				i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err))
+			if receiptReadErr == nil {
+				receiptReadErr = err
+			}
 		}
 		for _, in := range records {
 			if in.Tool != g.tool || !networkTargetsOverlap(g.tool, g.name, g.target, in.Name, in.Target) {
@@ -588,14 +649,14 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 				ids = append(ids, in.Dir+"\x00"+in.ID)
 				readStarted := clock.Now()
 				var anchor time.Time
+				var err error
 				if g.readOnly {
-					anchor = visibilityAnchor(in)
+					anchor, err = g.readLegacyVisibilityAnchor(in, fingerprint)
 				} else {
-					var err error
 					anchor, err = g.ensureLegacyVisibilityAnchor(in, fingerprint, readStarted)
-					if err != nil {
-						return networkVisibilityStorageError(err)
-					}
+				}
+				if err != nil {
+					return networkVisibilityStorageError(err)
 				}
 				// Read strictly using the verified scope of this call; never supply
 				// cloud read arguments from a projectless historical receipt.
@@ -699,6 +760,9 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		ids = append(ids, receipts...)
 	}
 	if len(ids) == 0 {
+		if receiptReadErr != nil {
+			return networkReceiptReadError(receiptReadErr)
+		}
 		if token != "" {
 			return safeRetryStop(false)
 		}
@@ -717,10 +781,16 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		if waitSeconds > 0 {
 			return networkVisibilityWaitAnswer(read, waitSeconds)
 		}
+		if receiptReadErr != nil {
+			return networkReceiptReadError(receiptReadErr)
+		}
 		if unverified {
 			return networkListUnverifiedAnswer(read)
 		}
 		return networkVisibilityRecheckAnswer(read)
+	}
+	if receiptReadErr != nil {
+		return networkReceiptReadError(receiptReadErr)
 	}
 	if unverified {
 		return networkListUnverifiedAnswer(read)

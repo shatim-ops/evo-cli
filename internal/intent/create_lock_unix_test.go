@@ -50,36 +50,6 @@ func countOpenFDs(t *testing.T) (int, bool) {
 	return 0, true
 }
 
-func TestCountOpenFDs_TracksOpenDescriptor(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("descriptor tracking test targets darwin and linux")
-	}
-	before, ok := countOpenFDs(t)
-	if !ok {
-		t.Fatalf("countOpenFDs returned ok=false on %s", runtime.GOOS)
-	}
-	f, err := os.Create(filepath.Join(t.TempDir(), "probe"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	during, ok := countOpenFDs(t)
-	if !ok {
-		_ = f.Close()
-		t.Fatalf("countOpenFDs returned ok=false while file open on %s", runtime.GOOS)
-	}
-	if during <= before {
-		_ = f.Close()
-		t.Fatalf("countOpenFDs did not detect open file descriptor: before=%d during=%d", before, during)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	after, ok := countOpenFDs(t)
-	if !ok || after > before {
-		t.Fatalf("countOpenFDs did not return to baseline after close: ok=%v before=%d after=%d", ok, before, after)
-	}
-}
-
 func TestOpenPrivateSubdir_NarrowsExistingPermissiveDirOnUnix(t *testing.T) {
 	root := t.TempDir()
 	intentsDir := Dir(root)

@@ -5,11 +5,15 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -255,5 +259,142 @@ func TestCLI_NetworkDryRunNoFilesAndWorksWhenIntentDirUnwritable(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// CLI --dry-run must never clean up abandoned unsent receipts or create
+// .meta.lock / create-*.lock files on disk during PersistentPreRunE or
+// gate.go (namedKept / pendingIn) across DNS, VPC route, and SNAT creates.
+func TestCLI_NetworkDryRunPreservesAbandonedUnsentIntent(t *testing.T) {
+	cmds := []struct {
+		name   string
+		tool   string
+		res    string
+		target string
+		args   []string
+	}{
+		{
+			name:   "dns_record_create",
+			tool:   "dns_record_create",
+			res:    "www\x00a",
+			target: "zone_id=" + parityVM,
+			args:   []string{"dns", "record-create", parityVM, "www", "--type", "public", "--record-type", "a", "--value", "192.0.2.10"},
+		},
+		{
+			name:   "vpc_route_create",
+			tool:   "vpc_route_create",
+			res:    "192.0.2.0/24",
+			target: "vpc_id=" + parityVM,
+			args:   []string{"vpc", "route-create", parityVM, "--subnet", "192.0.2.0/24", "--next-hop-vm-id", parityVM, "--next-hop-interface-id", parityNIC},
+		},
+		{
+			name:   "snat_create",
+			tool:   "snat_create",
+			res:    "nat-dryrun",
+			target: "availability_zone_id=" + pvZone,
+			args:   []string{"snat", "create", "nat-dryrun", "--zone", pvZone},
+		},
+	}
+
+	snapshotTree := func(t *testing.T, root string) map[string][]byte {
+		t.Helper()
+		out := map[string][]byte{}
+		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if path == root {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				out[rel+"/"] = nil
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			out[rel] = data
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	for _, tc := range cmds {
+		t.Run(tc.name, func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			intentsDir := intent.Dir(w.dir)
+			_ = os.RemoveAll(intentsDir)
+
+			// Create a synthetic abandoned unsent receipt from a dead PID on
+			// this machine (Counts=true, Sent=false, Ended=false, dead PID).
+			// Regular PendingFor would acquire .meta.lock and remove it.
+			abandoned, err := intent.Open(intentsDir, intent.Intent{
+				Tool:      tc.tool,
+				Name:      tc.res,
+				Target:    tc.target,
+				Counts:    true,
+				Sent:      false,
+				Ended:     false,
+				Held:      false,
+				PID:       99999999,
+				StartedAt: time.Now().UTC().Add(-2 * time.Minute),
+			})
+			if err != nil {
+				t.Fatalf("intent.Open: %v", err)
+			}
+			receiptName := abandoned.ID + ".json"
+			before := snapshotTree(t, intentsDir)
+			if _, ok := before[receiptName]; !ok {
+				t.Fatalf("expected receipt %s in intents dir, got %v", receiptName, before)
+			}
+
+			fake.reset()
+			newProcess()
+			dryArgs := append([]string{"--json", "--dry-run"}, tc.args...)
+			code, stdout, stderr := runCLI(t, "", dryArgs...)
+			if code != 0 {
+				t.Fatalf("--dry-run exit code = %d, want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+			}
+			var preview map[string]any
+			if err := json.Unmarshal([]byte(stdout), &preview); err != nil {
+				t.Fatalf("--dry-run stdout is not valid JSON: %v (stdout=%s)", err, stdout)
+			}
+			if preview["status"] != "dry_run" || preview["preview"] == nil {
+				t.Errorf("--dry-run expected status=dry_run with preview, got: %s", stdout)
+			}
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("--dry-run sent %d cloud writes, want 0 (%v)", len(writes), writes)
+			}
+
+			after := snapshotTree(t, intentsDir)
+			var beforeKeys, afterKeys []string
+			for k := range before {
+				beforeKeys = append(beforeKeys, k)
+			}
+			for k := range after {
+				afterKeys = append(afterKeys, k)
+			}
+			slices.Sort(beforeKeys)
+			slices.Sort(afterKeys)
+			if !slices.Equal(beforeKeys, afterKeys) {
+				t.Fatalf("intents dir entries changed during --dry-run: before=%v after=%v", beforeKeys, afterKeys)
+			}
+			for _, k := range afterKeys {
+				if strings.HasSuffix(k, ".meta.lock") || strings.HasPrefix(k, "create-") {
+					t.Errorf("--dry-run left unexpected lock file %q in intents dir", k)
+				}
+				if !bytes.Equal(before[k], after[k]) {
+					t.Errorf("--dry-run modified %q: before=%q after=%q", k, before[k], after[k])
+				}
+			}
+		})
 	}
 }

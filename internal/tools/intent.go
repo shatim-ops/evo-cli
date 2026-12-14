@@ -1242,16 +1242,23 @@ func (r *Registry) PendingNotes(root string) []string {
 	return notes
 }
 
+// PendingNotesReadOnly returns the same notes as PendingNotes without
+// cleaning up abandoned unsent receipts or creating lock files on disk.
+func (r *Registry) PendingNotesReadOnly(root string) []string {
+	notes, _, _ := r.selectPending(root, nil, callResource{}, nil, nil, true)
+	return notes
+}
+
 // pendingNotes are PendingNotes without the records of the ids own, and
 // whether any was left out.
 func (r *Registry) pendingNotes(root string, own []string, call callResource) (notes []string, leftOut bool) {
-	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil)
+	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil, false)
 	return notes, leftOut
 }
 
 type pendingRecordID struct{ dir, id string }
 
-func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
+func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool, readOnly bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
 	engineFor := func(in intent.Intent) *engine.Engine {
@@ -1268,7 +1275,13 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
-	for _, in := range r.pendingIntents(root) {
+	var records []intent.Intent
+	if readOnly {
+		records = r.pendingIntentsReadOnly(root)
+	} else {
+		records = r.pendingIntents(root)
+	}
+	for _, in := range records {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
 			continue
@@ -1352,6 +1365,16 @@ func (r *Registry) pendingIntents(root string) []intent.Intent {
 	var out []intent.Intent
 	for _, dir := range intent.Dirs(root) {
 		out = append(out, intent.PendingFor(dir, r.admitRecordProject)...)
+	}
+	return out
+}
+
+// pendingIntentsReadOnly reads pending intents without cleaning up abandoned
+// unsent receipts or creating lock files on disk.
+func (r *Registry) pendingIntentsReadOnly(root string) []intent.Intent {
+	var out []intent.Intent
+	for _, dir := range intent.Dirs(root) {
+		out = append(out, intent.PendingForReadOnly(dir, r.admitRecordProject)...)
 	}
 	return out
 }
@@ -1933,7 +1956,7 @@ func (r *Registry) notePending(ctx context.Context, answer string, own []string,
 	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		kept = c.kept
 	}
-	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept)
+	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept, isDryRun(ctx))
 	answer, _ = withNotes(answer, notes)
 	n.done = !deferred
 	if r.projectBound && deferred {
