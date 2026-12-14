@@ -664,7 +664,7 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		// stay open, and if ID-less with a matching name they make name-only
 		// settlement ambiguous.
 		if in.StartedAt.After(done.StartedAt) || in.InFlight() || (in.Held && !hasTargetID) {
-			if c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasTargetID &&
+			if !hasSpecializedCreateMatcher(in.Tool) && c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasTargetID &&
 				in.Name != "" && slices.Contains(deletedNames, in.Name) &&
 				createListParentMatches(in, c, out, deletedParent) {
 				ambiguousName = true
@@ -782,6 +782,17 @@ const (
 	createMatchNameOnly
 )
 
+// hasSpecializedCreateMatcher reports whether a create tool declares its own
+// identity matcher (observe or checkList in everySendIsAChange) that depends
+// on attributes beyond a plain project-scoped name, such as a SNAT gateway's
+// zone and type or a backup's source resource. Such creates must not fall back
+// to name-only settlement in settleCreatedByDelete; only an exact confirmed
+// resource ID or the tool's specialized settlement path may close them.
+func hasSpecializedCreateMatcher(tool string) bool {
+	rule := everySendIsAChange[tool]
+	return rule.observe != nil || rule.checkList != nil
+}
+
 func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent string) createMatchKind {
 	if out.ResourceID == "" {
 		return createMatchNone
@@ -823,6 +834,9 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 	if journalAmbiguous || !journalComplete {
 		return createMatchNone
 	}
+	if hasSpecializedCreateMatcher(in.Tool) {
+		return createMatchNone
+	}
 	// A named create cut before the cloud returned an ID (e.g. SIGKILL or
 	// transport drop mid-POST) has no AcceptedID or journal ResourceID; it is
 	// a candidate for name-only settlement if no ambiguity remains.
@@ -840,20 +854,8 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 // Any list failure or unexpected shape fails closed (returns false) so an
 // ambiguous ID-less receipt stays open for operator review.
 func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Intent, c created, activeProject, deletedID string) bool {
-	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
-		obsCtx := ctx
-		if activeProject != "" {
-			obsCtx = withCallProject(obsCtx, activeProject)
-		}
-		row, ok := observe(obsCtx, r, in)
-		if !ok {
-			return false
-		}
-		if row == nil {
-			return true
-		}
-		id := stringArg(row, "id")
-		return id != "" && id == deletedID
+	if hasSpecializedCreateMatcher(in.Tool) {
+		return false
 	}
 	if c.list == "" && listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)

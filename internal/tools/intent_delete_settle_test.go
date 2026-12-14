@@ -2503,3 +2503,111 @@ func TestSettleCreatedByDelete_HeldProvisionWithVMID(t *testing.T) {
 		}
 	})
 }
+
+// Creates with specialized identity matchers (observe / checkList) must never
+// fall back to name-only settlement in settleCreatedByDelete: deleting a
+// same-named foreign resource leaves an ID-less receipt open, whereas deleting
+// a confirmed matching ID still settles an exact-ID receipt.
+func TestSettleCreatedByDelete_SpecializedMatchersSkipNameFallback(t *testing.T) {
+	const (
+		projA     = "11111111-1111-4111-8111-111111111111"
+		azA       = "22222222-2222-4222-8222-222222222201"
+		vmA       = "33333333-3333-4333-8333-333333333301"
+		ownID     = "44444444-4444-4444-8444-444444444401"
+		foreignID = "44444444-4444-4444-8444-444444444402"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		createTool string
+		deleteTool string
+		deleteArg  string
+		target     string
+		resName    string
+		listTool   string
+		listResp   string
+	}{
+		{
+			name:       "snat_create keeps ID-less receipt open on same-named foreign delete",
+			createTool: "snat_create",
+			deleteTool: "snat_delete",
+			deleteArg:  "id",
+			target:     "availability_zone_id=" + azA,
+			resName:    "gw-shared",
+			listTool:   "snat_list",
+			listResp:   `{"nat_gateways":[]}`,
+		},
+		{
+			name:       "backup_create keeps ID-less receipt open on same-named foreign delete",
+			createTool: "backup_create",
+			deleteTool: "backup_delete",
+			deleteArg:  "backup_id",
+			target:     "vm_id=" + vmA,
+			resName:    "bkp-shared",
+			listTool:   "backup_list",
+			listResp:   `{"backups":[]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"})
+			r.Wrap(tc.listTool, func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) {
+					return tc.listResp, false
+				}
+			})
+			dir := intent.Dir(root)
+			eng, _ := r.newEngine(nil)
+			t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+			now := t0
+			oldClock := clock.Now
+			clock.Now = func() time.Time { return now }
+			t.Cleanup(func() { clock.Now = oldClock })
+
+			idLess, err := intent.Open(dir, intent.Intent{
+				Tool: tc.createTool, Name: tc.resName, Target: tc.target,
+				ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			withID, err := intent.Open(dir, intent.Intent{
+				Tool: tc.createTool, Name: tc.resName, Target: tc.target, AcceptedID: ownID,
+				ProjectID: projA, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Ended: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			delTool, _ := r.Lookup(tc.deleteTool)
+
+			// Deleting a same-named foreign ID must close neither receipt.
+			now = t0.Add(time.Minute)
+			r.intended(delTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+				noteDeletedTarget(ctx, projA, []string{tc.resName}, "")
+				_ = httpretry.NoteWrite(ctx)
+				return `{"status":"deleted","` + tc.deleteArg + `":"` + foreignID + `"}`, false
+			})(context.Background(), map[string]any{tc.deleteArg: foreignID, "confirmed": true})
+
+			left := intent.Pending(dir)
+			if len(left) != 2 {
+				t.Fatalf("same-named foreign delete must keep both receipts open, got %+v", left)
+			}
+
+			// Deleting the exact confirmed ownID closes only the exact-ID receipt;
+			// the ID-less receipt stays open for the tool's specialized path.
+			now = t0.Add(2 * time.Minute)
+			r.intended(delTool, func(ctx context.Context, _ map[string]any) (string, bool) {
+				noteDeletedTarget(ctx, projA, []string{tc.resName}, "")
+				_ = httpretry.NoteWrite(ctx)
+				return `{"status":"deleted","` + tc.deleteArg + `":"` + ownID + `"}`, false
+			})(context.Background(), map[string]any{tc.deleteArg: ownID, "confirmed": true})
+
+			left = intent.Pending(dir)
+			if len(left) != 1 || left[0].ID != idLess.ID {
+				t.Fatalf("pending after exact-ID delete = %+v, want only ID-less %s (closed %s)", left, idLess.ID, withID.ID)
+			}
+		})
+	}
+}
