@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -339,5 +340,206 @@ func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
 			t.Fatalf("MCP deploy_apply(confirmed=true) sent writes: createVMs=%d createFIPs=%v deletedIDs=%v", audit.createVMs, audit.createFIPs, audit.deletedIDs)
 		}
 		audit.mu.Unlock()
+	})
+}
+
+// TestPreviewBody_D135FloatingIPNameJSONPaths verifies the documented JSON
+// locations of floating_ip_name across MCP and CLI --json for structured
+// CreatePreview responses:
+//   - MCP (provision, deploy new VM, deploy_apply preview & re-confirm):
+//     preview.params entry with key == "floating_ip_name" (no preview.floating_ip_name);
+//   - CLI --json initial preview (--dry-run --json):
+//     preview.details.preview.params entry with key == "floating_ip_name";
+//   - CLI --json re-confirmation error (deploy apply --yes --json on occupied FIP):
+//     error.details.preview.params entry with key == "floating_ip_name" plus error.details.preview_token.
+func TestPreviewBody_D135FloatingIPNameJSONPaths(t *testing.T) {
+	assertPreviewParamFIP := func(t *testing.T, previewObj any, want string) {
+		t.Helper()
+		pm, ok := previewObj.(map[string]any)
+		if !ok {
+			t.Fatalf("preview is %T (%#v), want JSON object", previewObj, previewObj)
+		}
+		if _, direct := pm["floating_ip_name"]; direct {
+			t.Fatalf("CreatePreview unexpectedly has top-level preview.floating_ip_name: %#v", pm)
+		}
+		params, ok := pm["params"].([]any)
+		if !ok {
+			t.Fatalf("preview.params is %T (%#v), want array", pm["params"], pm["params"])
+		}
+		for _, item := range params {
+			entry, _ := item.(map[string]any)
+			if entry["key"] == "floating_ip_name" {
+				if entry["value"] != want {
+					t.Fatalf("preview.params[floating_ip_name] = %#v, want %q", entry["value"], want)
+				}
+				return
+			}
+		}
+		t.Fatalf("preview.params missing key \"floating_ip_name\" (want %q): %#v", want, params)
+	}
+
+	world := withParityWorld(t)
+	composePath := filepath.Join(world.dir, "docker-compose.yml")
+	writeFile(t, composePath, "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
+
+	wantProvFIP := provision.DefaultBootFIPName("json-vm")
+	wantDeployVM := "evo-" + filepathBase(world.dir)
+	wantDeployFIP := provision.DefaultBootFIPName(wantDeployVM)
+	wantPlanBaseFIP := provision.FitName("json-plan-vm", "-fip")
+	wantPlanNextFIP := provision.NextFIPName(wantPlanBaseFIP, 1)
+
+	audit := &occupiedFIPAuditCloud{
+		fips: []*provision.FloatingIP{{
+			ID:        "fip-json-plan-taken",
+			Name:      wantPlanBaseFIP,
+			IPAddress: "203.0.113.79",
+			State:     "available",
+		}},
+	}
+	prevEngine := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prevEngine(o)
+		if err != nil {
+			return nil, err
+		}
+		audit.CloudAPI = e.Cloud
+		e.Cloud = audit
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prevEngine })
+
+	planTool, _ := newRegistry().Lookup("deploy_plan")
+	planText, isErr := planTool.Handler(context.Background(), map[string]any{
+		"name":        "json-plan-vm",
+		"external_ip": true,
+		"ssh_key":     vmCreateOwnerKey,
+	})
+	planID, _ := parseObject(planText)["plan_id"].(string)
+	if isErr || planID == "" {
+		t.Fatalf("deploy_plan failed: %s", planText)
+	}
+
+	servers := parityServers(t)
+
+	// 1. MCP: provision, deploy (new VM), deploy_apply (preview and re-confirm on drift).
+	for _, tc := range []struct {
+		name      string
+		tool      string
+		args      map[string]any
+		wantFIP   string
+		wantToken bool
+	}{
+		{
+			name:    "mcp_provision",
+			tool:    "provision",
+			args:    map[string]any{"name": "json-vm", "image_metadata": map[string]any{"public_key": vmCreateOwnerKey}},
+			wantFIP: wantProvFIP,
+		},
+		{
+			name:    "mcp_deploy_new_vm",
+			tool:    "deploy",
+			args:    map[string]any{"compose_file": composePath},
+			wantFIP: wantDeployFIP,
+		},
+		{
+			name:    "mcp_deploy_apply_preview",
+			tool:    "deploy_apply",
+			args:    map[string]any{"plan_id": planID},
+			wantFIP: wantPlanBaseFIP,
+		},
+		{
+			name:      "mcp_deploy_apply_reconfirm_on_occupied_fip",
+			tool:      "deploy_apply",
+			args:      map[string]any{"plan_id": planID, "confirmed": true},
+			wantFIP:   wantPlanNextFIP,
+			wantToken: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for surface, ans := range map[string]map[string]any{
+				"stdio": stdioDetails(t, servers.stdio, tc.tool, tc.args),
+				"http":  httpDetails(t, servers.http, tc.tool, tc.args),
+			} {
+				if ans["status"] != "confirmation_required" {
+					t.Fatalf("MCP %s %s status = %#v, want confirmation_required", surface, tc.tool, ans["status"])
+				}
+				assertPreviewParamFIP(t, ans["preview"], tc.wantFIP)
+				if tc.wantToken {
+					if tok, _ := ans["preview_token"].(string); tok == "" {
+						t.Fatalf("MCP %s %s missing preview_token: %#v", surface, tc.tool, ans)
+					}
+				}
+			}
+		})
+	}
+
+	// 2. CLI --dry-run --json: preview.details.preview.params[key == "floating_ip_name"].
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		wantFIP string
+	}{
+		{
+			name:    "cli_vm_create_dry_run_json",
+			argv:    []string{"vm", "create", "json-vm", "--meta", "public_key=" + vmCreateOwnerKey, "--dry-run", "--json"},
+			wantFIP: wantProvFIP,
+		},
+		{
+			name:    "cli_deploy_new_vm_dry_run_json",
+			argv:    []string{"deploy", "--dry-run", "--json"},
+			wantFIP: wantDeployFIP,
+		},
+		{
+			name:    "cli_deploy_apply_dry_run_json",
+			argv:    []string{"deploy", "apply", planID, "--dry-run", "--json"},
+			wantFIP: wantPlanBaseFIP,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("EVO_LANG", "en")
+			i18n.SetLang(i18n.EN)
+			newProcess()
+			code, out, errOut := runCLI(t, "", tc.argv...)
+			if code != 0 {
+				t.Fatalf("%v exit = %d, want 0\nstdout=%s\nstderr=%s", tc.argv, code, out, errOut)
+			}
+			var got map[string]any
+			if err := json.Unmarshal([]byte(out), &got); err != nil {
+				t.Fatalf("unmarshal stdout JSON: %v\n%s", err, out)
+			}
+			previewWrap, _ := got["preview"].(map[string]any)
+			details, _ := previewWrap["details"].(map[string]any)
+			assertPreviewParamFIP(t, details["preview"], tc.wantFIP)
+		})
+	}
+
+	// 3. CLI deploy apply --yes --json on occupied FIP:
+	//    exit 3 and error.details.preview.params[key == "floating_ip_name"] + error.details.preview_token.
+	t.Run("cli_deploy_apply_yes_reconfirm_json", func(t *testing.T) {
+		t.Setenv("EVO_LANG", "en")
+		i18n.SetLang(i18n.EN)
+		newProcess()
+		code, out, errOut := runCLI(t, "", "deploy", "apply", planID, "--yes", "--json")
+		if code != clerrors.ExitConfirmationRequired {
+			t.Fatalf("deploy apply --yes --json exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+		}
+		lines := strings.Split(strings.TrimSpace(errOut), "\n")
+		var env struct {
+			Error struct {
+				Code    int            `json:"code"`
+				Reason  string         `json:"reason"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &env); err != nil {
+			t.Fatalf("unmarshal stderr JSON: %v\n%s", err, errOut)
+		}
+		if env.Error.Reason != clerrors.CodeConfirmationRequired {
+			t.Fatalf("error.reason = %q, want %q", env.Error.Reason, clerrors.CodeConfirmationRequired)
+		}
+		assertPreviewParamFIP(t, env.Error.Details["preview"], wantPlanNextFIP)
+		if tok, _ := env.Error.Details["preview_token"].(string); tok == "" {
+			t.Fatalf("error.details missing preview_token:\n%s", errOut)
+		}
 	})
 }

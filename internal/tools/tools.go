@@ -74,7 +74,7 @@ func (s *Registry) registerTools() {
 		},
 		{
 			Name: "provision",
-			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public FIP (or no_public_ip); " +
+			Description: "Provision a bare VM (docker-compose: use 'deploy'). Public floating IP/no_public_ip; name/UUID; " +
 				"ssh/access_file for the owner, state_dir (key, state).",
 			InputSchema: objSchema(map[string]any{
 				"name":       strProp("Name"),
@@ -82,7 +82,7 @@ func (s *Registry) registerTools() {
 				"region":     strProp("AZ"),
 				"project_id": uuidProp("ID"),
 				"image":      strProp("OS"),
-				"image_id":   uuidProp("UUID"),
+				"image_id":   uuidProp("ID"),
 				"image_metadata": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"},
 					"description": "KV"},
 				"ports": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
@@ -90,9 +90,9 @@ func (s *Registry) registerTools() {
 				"cidr":         cidrProp("0.0.0.0/0"),
 				"disk_size":    atLeast(0, intProp("GB")),
 				"subnet_id":    strProp("UUID or name"),
-				"no_public_ip": boolProp("no FIP"),
+				"no_public_ip": boolProp("no IP"),
 				"confirmed":    confirmedProp(),
-				"wait":         boolProp("false: creating"),
+				"wait":         boolProp("false: async"),
 				continuedVMArg: uuidProp(continuedVMDesc),
 			}),
 		},
