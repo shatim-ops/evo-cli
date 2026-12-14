@@ -29,7 +29,7 @@ func TestDeleteNext_CloudOperationIDOnlyAsOneWord(t *testing.T) {
 		body := hostileBody(map[string]any{"id": opID, "operation_id": opID, "operationId": opID})
 		api := &oddAPI{status: http.StatusOK, body: body}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-		cloud.SetToken("t")
+		cloud.SetToken("fixture-test-token")
 		cloud.Backoff = 1
 		r := raRegistry(t, api, cloud, nil)
 		r.SetCallBudget(containerBudget)

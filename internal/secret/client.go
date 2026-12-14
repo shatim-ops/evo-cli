@@ -101,16 +101,18 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return clierrors.Cloud("secret", status, msg)
+	return clierrors.CloudWithExtra("secret", status, msg, c.token)
 }
 
 // List returns all secrets in the project (metadata only, no values),
@@ -123,7 +125,7 @@ func (c *Client) List(ctx context.Context) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, false, apiError); err != nil {
+	if err := pager.PageStatus(status, data, false, c.apiError); err != nil {
 		return nil, err
 	}
 	return pager.UnpagedObjects[map[string]any](data, "secrets")
@@ -136,7 +138,7 @@ func (c *Client) Get(ctx context.Context, path string) (map[string]any, error) {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -156,7 +158,7 @@ func (c *Client) Create(ctx context.Context, body map[string]any) (map[string]an
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	_ = json.Unmarshal(data, &out)
@@ -170,7 +172,7 @@ func (c *Client) AddVersion(ctx context.Context, body map[string]any) (map[strin
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	// The receipt names the version made: v2AddVersionResponse.version.id,
 	// an int32 in the specification of Secret Manager.
@@ -189,7 +191,7 @@ func (c *Client) AccessPayload(ctx context.Context, path string, version int) (s
 		return "", err
 	}
 	if status < 200 || status >= 300 {
-		return "", apiError(status, data)
+		return "", c.apiError(status, data)
 	}
 	var out struct {
 		Payload string `json:"payload"`
@@ -211,7 +213,7 @@ func (c *Client) Delete(ctx context.Context, path string, force bool) error {
 		return err
 	}
 	if status < 200 || status >= 300 {
-		return apiError(status, data)
+		return c.apiError(status, data)
 	}
 	return nil
 }

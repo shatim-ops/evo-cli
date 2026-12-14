@@ -49,10 +49,10 @@ func TestAgentSetup_NamesTheProfileItConnects(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setupCLI(t)
 			t.Setenv("CLOUDRU_PROFILE", tc.env)
-			if err := config.SaveProfile("default", config.Profile{}, config.Credentials{KeyID: "kd", Secret: "sd"}); err != nil {
+			if err := config.SaveProfile("default", config.Profile{}, config.Credentials{KeyID: "kd", Secret: "fixture-default-secret"}); err != nil {
 				t.Fatal(err)
 			}
-			creds := config.Credentials{KeyID: "ka", Secret: "sa"}
+			creds := config.Credentials{KeyID: "ka", Secret: "fixture-agent-secret"}
 			if tc.agentKey {
 				creds.Login = &config.LoginKey{AccessKeyID: "ak"}
 			}

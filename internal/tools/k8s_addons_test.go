@@ -128,7 +128,7 @@ func addonRegistry(t *testing.T, f *fakeMK8s) *Registry {
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
-			Config:  config.Config{ProjectID: addonProject, KeyID: "k", Secret: "s"},
+			Config:  config.Config{ProjectID: addonProject, KeyID: "k", Secret: "fixture-k8s-secret"},
 			Auth:    staticToken{},
 			Printer: output.NewWithWriter(&buf, output.ModeText, false),
 		}, nil

@@ -54,7 +54,7 @@ func (a *dupAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestCreate_TakenNameRefusedNoSecondClusterOrBalancer(t *testing.T) {
 	api := &dupAPI{}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 	for _, c := range []struct {
 		tool, existing string
