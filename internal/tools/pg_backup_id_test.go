@@ -1193,3 +1193,219 @@ func TestPgBackupCreateNonUUIDOperationResourceStatus(t *testing.T) {
 		}
 	})
 }
+
+func TestPgBackupCreateControlCharOpWithValidResourceUUID(t *testing.T) {
+	const controlOp = "op-42\nsecond line"
+	const backupUUID = "33333333-3333-4333-8333-333333333333"
+	leakedTokens := []string{controlOp, "op-42", "second line"}
+
+	assertNoRawOpLeak := func(t *testing.T, label, s string) {
+		t.Helper()
+		for _, tok := range leakedTokens {
+			if strings.Contains(s, tok) {
+				t.Fatalf("%s leaked raw control-char operation_id %q: %s", label, tok, s)
+			}
+		}
+	}
+
+	readReceipt := func(t *testing.T, r *Registry) (string, []byte) {
+		t.Helper()
+		root, _ := r.stateDir()
+		files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+		if err != nil || len(files) != 1 {
+			t.Fatalf("expected 1 made receipt, got %v (%v)", files, err)
+		}
+		data, err := os.ReadFile(files[0])
+		if err != nil {
+			t.Fatalf("read receipt %s: %v", files[0], err)
+		}
+		assertNoRawOpLeak(t, "made receipt", string(data))
+		return files[0], data
+	}
+
+	verifyNextStep := func(t *testing.T, r *Registry, m map[string]any, raw string) {
+		t.Helper()
+		if m["next_tool"] != "pg_backups" {
+			t.Fatalf("next_tool=%v, want pg_backups: %s", m["next_tool"], raw)
+		}
+		nextArgs, _ := m["next_args"].(map[string]any)
+		if nextArgs["cluster_id"] != faultPGCluster {
+			t.Fatalf("next_args=%v, want cluster_id=%q: %s", nextArgs, faultPGCluster, raw)
+		}
+		if _, hasConfirmed := nextArgs["confirmed"]; hasConfirmed {
+			t.Fatalf("next_args carried confirmed: %s", raw)
+		}
+		tl, ok := r.Lookup("pg_backups")
+		if !ok {
+			t.Fatal("missing pg_backups tool")
+		}
+		if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
+			t.Fatalf("CheckArgs(pg_backups, %v) failed: %v", nextArgs, err)
+		}
+	}
+
+	cases := []struct {
+		name               string
+		after              []map[string]any
+		listStatus         int
+		wantResourceStatus string
+		wantStatusError    string
+		wantENNote         string
+		wantRUNote         string
+	}{
+		{
+			name:               "empty_list",
+			after:              nil,
+			wantResourceStatus: "not_found",
+			wantENNote:         "the reads do not find it yet: it may still be on its way; check the list again to follow its progress — do not create it again",
+			wantRUNote:         "чтение его ещё не находит: он может быть ещё в пути; проверьте список снова — не создавайте его повторно",
+		},
+		{
+			name:            "http_404",
+			listStatus:      http.StatusNotFound,
+			wantStatusError: clierrors.ReasonGeneral,
+			wantENNote:      "the create was accepted, but reading its current state failed; check the list again to follow its progress — do not create it again",
+			wantRUNote:      "создание принято, но прочитать текущее состояние не удалось; проверьте список снова — не создавайте его повторно",
+		},
+		{
+			name:            "http_403",
+			listStatus:      http.StatusForbidden,
+			wantStatusError: clierrors.ReasonGeneral,
+			wantENNote:      "the create was accepted, but reading its current state failed; check the list again to follow its progress — do not create it again",
+			wantRUNote:      "создание принято, но прочитать текущее состояние не удалось; проверьте список снова — не создавайте его повторно",
+		},
+		{
+			name:            "http_500",
+			listStatus:      http.StatusInternalServerError,
+			wantStatusError: clierrors.ReasonGeneral,
+			wantENNote:      "the create was accepted, but reading its current state failed; check the list again to follow its progress — do not create it again",
+			wantRUNote:      "создание принято, но прочитать текущее состояние не удалось; проверьте список снова — не создавайте его повторно",
+		},
+		{
+			name:            "found_without_status",
+			after:           []map[string]any{{"id": backupUUID, "name": "nightly", "cluster_id": faultPGCluster}},
+			wantStatusError: clierrors.CodeAPIError,
+			wantENNote:      "the read finds the resource with no state; check the list again to follow its progress — do not create it again",
+			wantRUNote:      "чтение находит ресурс без состояния; проверьте список снова — не создавайте его повторно",
+		},
+	}
+
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	for _, tc := range cases {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			for _, bound := range []bool{false, true} {
+				mode := "unrestricted"
+				if bound {
+					mode = "project_bound"
+				}
+				t.Run(tc.name+"_"+lang+"_"+mode, func(t *testing.T) {
+					faultToolsIsolate(t)
+					i18n.SetLang(lang)
+					w := &pgBackupWorld{
+						cluster:    faultPGCluster,
+						operation:  controlOp,
+						resource:   backupUUID,
+						after:      tc.after,
+						listStatus: tc.listStatus,
+					}
+					newReg := func(stateDir string) *Registry {
+						r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
+						if stateDir != "" {
+							r.SetStateDir(stateDir)
+						}
+						if bound {
+							r.SetProjectPolicy(projectscope.New([]string{raProject}))
+						}
+						return r
+					}
+					r := newReg("")
+					args := map[string]any{"name": "nightly", "cluster_id": w.cluster, "confirmed": true}
+					m, text, failed := callNamed(t, r, "pg_backup_create", args)
+					if failed || w.posts != 1 || w.operationReads != 0 || w.listReadsAfterPost != 1 {
+						t.Fatalf("first create: failed=%v posts=%d opReads=%d listReads=%d text=%s",
+							failed, w.posts, w.operationReads, w.listReadsAfterPost, text)
+					}
+					assertNoRawOpLeak(t, "first create", text)
+					if m["status"] != "backing_up" || m["backup_id"] != backupUUID || m["operation_id"] != nil {
+						t.Fatalf("unexpected first create fields: %s", text)
+					}
+					verifyNextStep(t, r, m, text)
+					if tc.wantResourceStatus != "" {
+						if m["resource_status"] != tc.wantResourceStatus || m["resource_status_error"] != nil {
+							t.Fatalf("resource_status=%v resource_status_error=%v, want %q/nil: %s",
+								m["resource_status"], m["resource_status_error"], tc.wantResourceStatus, text)
+						}
+					} else {
+						if _, hasStatus := m["resource_status"]; hasStatus {
+							t.Fatalf("unexpected resource_status=%v (must not be empty string): %s", m["resource_status"], text)
+						}
+						if m["resource_status_error"] != tc.wantStatusError {
+							t.Fatalf("resource_status_error=%v, want %q: %s", m["resource_status_error"], tc.wantStatusError, text)
+						}
+					}
+					wantNote := tc.wantENNote
+					if lang == i18n.RU {
+						wantNote = tc.wantRUNote
+					}
+					if note, _ := m["resource_status_note"].(string); note != wantNote {
+						t.Fatalf("lang=%s resource_status_note=%q, want %q: %s", lang, note, wantNote, text)
+					}
+					untrusted, _ := m["_untrusted"].([]any)
+					for _, field := range []string{"backup_id", "next_args"} {
+						if !slices.Contains(untrusted, any(field)) {
+							t.Fatalf("_untrusted=%v missing %q: %s", untrusted, field, text)
+						}
+					}
+					if slices.Contains(untrusted, any("resource_status")) {
+						t.Fatalf("_untrusted=%v should not mark resource_status without cloud state: %s", untrusted, text)
+					}
+
+					line := historyOutcome("pg_backup_create", args, text)
+					if line.ResourceID != backupUUID || line.OperationID != "" {
+						t.Fatalf("unexpected history outcome: %+v", line)
+					}
+					assertNoRawOpLeak(t, "history line", line.OperationID+line.ResourceID)
+
+					receiptPath, receiptData := readReceipt(t, r)
+
+					// Restarted registry with HTTP 404 on collection read must return
+					// waiting for both confirmed=false and confirmed=true with 1 POST total.
+					root, _ := r.stateDir()
+					fresh := newReg(root)
+					w.mu.Lock()
+					w.after = nil
+					w.afterSeq = nil
+					w.afterStatusSeq = nil
+					w.listStatus = http.StatusNotFound
+					w.mu.Unlock()
+
+					for _, confirmed := range []bool{false, true} {
+						repArgs := maps.Clone(args)
+						repArgs["confirmed"] = confirmed
+						rm, repText, repErr := callNamed(t, fresh, "pg_backup_create", repArgs)
+						if repErr || w.posts != 1 || w.operationReads != 0 {
+							t.Fatalf("repeat confirmed=%v: err=%v posts=%d opReads=%d text=%s",
+								confirmed, repErr, w.posts, w.operationReads, repText)
+						}
+						assertNoRawOpLeak(t, "repeat", repText)
+						if rm["status"] != "waiting" || rm["reason"] != nil {
+							t.Fatalf("repeat confirmed=%v: status=%v reason=%v text=%s",
+								confirmed, rm["status"], rm["reason"], repText)
+						}
+						repeatOf, _ := rm["repeat_of"].(map[string]any)
+						if repeatOf["id"] != backupUUID || repeatOf["operation_id"] != nil {
+							t.Fatalf("repeat confirmed=%v repeat_of=%v: %s", confirmed, repeatOf, repText)
+						}
+						verifyNextStep(t, fresh, rm, repText)
+						gotPath, gotData := readReceipt(t, fresh)
+						if gotPath != receiptPath || !bytes.Equal(gotData, receiptData) {
+							t.Fatalf("repeat confirmed=%v mutated made receipt", confirmed)
+						}
+					}
+				})
+			}
+		}
+	}
+}

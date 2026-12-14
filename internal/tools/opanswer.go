@@ -254,6 +254,9 @@ func (s *Registry) goingOnResourceStatus(ctx context.Context, ans map[string]any
 		switch {
 		case err != nil:
 			m["resource_status_error"] = clierrors.Reason(err)
+			if note := readFailedFor(opTool); note != "" {
+				m["resource_status_note"] = note
+			}
 		case item == nil:
 			m["resource_status"] = "not_found"
 			m["resource_status_note"] = notFoundYetFor(opTool)
@@ -311,6 +314,14 @@ func notFoundYetFor(opTool string) string {
 			"чтение его ещё не находит: он может быть ещё в пути; проверьте список снова — не создавайте его повторно")
 	}
 	return notFoundYet()
+}
+
+func readFailedFor(opTool string) string {
+	if opTool == "" {
+		return i18n.T("the create was accepted, but reading its current state failed; check the list again to follow its progress — do not create it again",
+			"создание принято, но прочитать текущее состояние не удалось; проверьте список снова — не создавайте его повторно")
+	}
+	return ""
 }
 
 // noStateRead is resource_status_note when the create's answer cannot

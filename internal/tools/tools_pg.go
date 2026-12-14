@@ -1048,6 +1048,9 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 			rawOpID, rawResID = op.ID, op.ResourceID
 		}
 		validOpID, hasOpID := validCloudID(rawOpID)
+		resID, _ := validCloudID(rawResID)
+		resUUID, hasResUUID := validCloudUUID(rawResID)
+		hasAcceptedBackupID := hasResUUID && pgBackupID(resUUID, cid, validOpID) && !previous[strings.ToLower(resUUID)]
 		readBackup := func(ctx context.Context) ([]map[string]any, error) {
 			items, err := list(ctx)
 			if err != nil {
@@ -1066,13 +1069,12 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 			}
 			return match, nil
 		}
-		if err != nil || !hasOpID {
+		if err != nil || (!hasOpID && !hasAcceptedBackupID) {
 			if err == nil {
 				err = noID("operation")
 			}
 			return lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
 		}
-		resID, _ := validCloudID(rawResID)
 		if opID, ok := validCloudUUID(validOpID); ok {
 			// The read of the operation knows only its id and reads no backup:
 			// the note names the read after it ends (#1816; a convention of the
