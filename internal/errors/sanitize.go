@@ -135,6 +135,16 @@ var secretJSONKeySet = map[string]bool{
 	"privatekey":                           true,
 	"x-api-key":                            true,
 	"x_api_key":                            true,
+	"password":                             true,
+	"passwd":                               true,
+	"pwd":                                  true,
+	"passphrase":                           true,
+	"secret":                               true,
+	"token":                                true,
+	"auth_token":                           true,
+	"authtoken":                            true,
+	"session_token":                        true,
+	"sessiontoken":                         true,
 }
 
 // OmittedBodyTooLarge returns the localized fail-closed placeholder used when
@@ -148,6 +158,17 @@ func OmittedBodyIncomplete() string { return i18n.T(bodyOmittedIncompEN, bodyOmi
 func bodyRedacted() string         { return i18n.T(bodyRedactedEN, bodyRedactedRU) }
 func bodyOmittedAmbiguous() string { return i18n.T(bodyOmittedAmbigEN, bodyOmittedAmbigRU) }
 func bodyOmittedOther() string     { return i18n.T(bodyOmittedGenEN, bodyOmittedGenRU) }
+
+// IsBodyRedacted reports whether s is the fail-closed body-redacted
+// placeholder produced when a short active secret appears in a response body.
+func IsBodyRedacted(s string) bool {
+	return s == bodyRedactedEN || s == bodyRedactedRU
+}
+
+// IsUUID reports whether s is a standard 36-character UUID.
+func IsUUID(s string) bool {
+	return headerUUIDRe.MatchString(s)
+}
 
 // IsOmittedBody reports whether s is one of the fail-closed response body
 // placeholders produced by the error sanitizer (in either CLI language).
@@ -225,6 +246,10 @@ const secretPairKeys = `CLOUDRU_SECRET|CLOUDRU_KEY_SECRET|CLOUDRU_API_KEY|CLOUDR
 	`client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|bearer_token|bearerToken|` +
 	`secret_key|secretKey|api_secret|apiSecret|api_key|apiKey|private_key|privateKey|x-api-key|x_api_key`
 
+const secretJSONKeys = secretPairKeys + `|password|passwd|pwd|passphrase|secret|token|auth_token|authToken|session_token|sessionToken`
+
+const genericSecretAssignKeys = `secret|token|password|passwd|pwd|passphrase|auth_token|authToken|session_token|sessionToken`
+
 var (
 	// JSON "authorization": "..." (plain and escaped).
 	authJSONRe        = regexp.MustCompile(`(?i)("(?:proxy-)?authorization"\s*:\s*")((?:\\.|[^"\\])*)(")`)
@@ -244,10 +269,12 @@ var (
 	jwtLikeRe = regexp.MustCompile(`\beyJ[A-Za-z0-9_+/=-]{4,}\.(?:eyJ[A-Za-z0-9_+/=-]{4,}(?:\.[A-Za-z0-9_+/=-]*)?|[A-Za-z0-9_+/=-]{4,}\.[A-Za-z0-9_+/=-]+)`)
 
 	// Known secret key-value pairs in JSON and text.
-	secretJSONRe        = regexp.MustCompile(`(?i)("(?:` + secretPairKeys + `)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
-	secretJSONEscapedRe = regexp.MustCompile(`(?i)(\\"(?:` + secretPairKeys + `)\\"\s*:\s*\\")([^\\"]*)(\\")`)
-	secretPairRawRe     = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s"',;&}\])<>\\])+))`)
-	secretPairDecodedRe = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s',;&}\])<>]+))`)
+	secretJSONRe                 = regexp.MustCompile(`(?i)("(?:` + secretJSONKeys + `)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
+	secretJSONEscapedRe          = regexp.MustCompile(`(?i)(\\"(?:` + secretJSONKeys + `)\\"\s*:\s*\\")([^\\"]*)(\\")`)
+	secretPairRawRe              = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s"',;&}\])<>\\])+))`)
+	secretPairDecodedRe          = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s',;&}\])<>]+))`)
+	genericSecretAssignRawRe     = regexp.MustCompile(`(?i)\b(` + genericSecretAssignKeys + `)([ \t]*=[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s"',;&}\])<>\\])+))`)
+	genericSecretAssignDecodedRe = regexp.MustCompile(`(?i)\b(` + genericSecretAssignKeys + `)([ \t]*=[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s',;&}\])<>]+))`)
 
 	// Fallback scanner for truncated JSON validation payloads with detail[].input.
 	detailArrayStartRe = regexp.MustCompile(`(?i)"detail"\s*:\s*\[`)
@@ -1164,11 +1191,13 @@ func maskSecretPairs(s string, decodedJSON bool) string {
 	s = redactJSON(secretJSONEscapedRe, s)
 
 	pairRe := secretPairRawRe
+	assignRe := genericSecretAssignRawRe
 	if decodedJSON {
 		pairRe = secretPairDecodedRe
+		assignRe = genericSecretAssignDecodedRe
 	}
 
-	s = replaceSubmatchIndexes(s, pairRe, func(in string, loc []int) string {
+	redactPair := func(in string, loc []int) string {
 		key := in[loc[2]:loc[3]]
 		sep := in[loc[4]:loc[5]]
 		switch {
@@ -1197,7 +1226,9 @@ func maskSecretPairs(s string, decodedJSON bool) string {
 		default:
 			return in[loc[0]:loc[1]]
 		}
-	})
+	}
+	s = replaceSubmatchIndexes(s, pairRe, redactPair)
+	s = replaceSubmatchIndexes(s, assignRe, redactPair)
 	return s
 }
 
@@ -1240,13 +1271,15 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 	authRe := authHeaderRawRe
 	bearerRe := bearerTokenRawRe
 	pairRe := secretPairRawRe
+	assignRe := genericSecretAssignRawRe
 	if decodedJSON {
 		authRe = authHeaderDecodedRe
 		bearerRe = bearerTokenDecodedRe
 		pairRe = secretPairDecodedRe
+		assignRe = genericSecretAssignDecodedRe
 	}
 
-	scan := func(text string, aRe, bRe, pRe *regexp.Regexp) {
+	scan := func(text string, aRe, bRe, pRe, gRe *regexp.Regexp) {
 		if *overflow {
 			return
 		}
@@ -1312,20 +1345,32 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 				}
 			}
 		}
+		for _, m := range gRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
+				return
+			}
+			if len(m) == 6 {
+				for _, idx := range []int{3, 4, 5} {
+					if m[idx] != "" {
+						add(m[idx])
+					}
+				}
+			}
+		}
 	}
 
-	scan(s, authRe, bearerRe, pairRe)
+	scan(s, authRe, bearerRe, pairRe, assignRe)
 
 	// Also scan HTML/XML-decoded and JSON-unescaped views so secrets extracted
 	// from raw XML (&quot;) or raw JSON (\/, \", \uXXXX) are normalized to raw form.
 	if !*overflow && strings.IndexByte(s, '&') >= 0 {
 		if unesc := html.UnescapeString(s); unesc != s {
-			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe)
+			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, genericSecretAssignDecodedRe)
 		}
 	}
 	if !*overflow && strings.IndexByte(s, '\\') >= 0 {
 		if v := decodeJSONEscapeView(s); v.decoded != s {
-			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe)
+			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, genericSecretAssignDecodedRe)
 		}
 	}
 }

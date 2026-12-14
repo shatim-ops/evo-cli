@@ -2683,9 +2683,10 @@ func (p staticBearerProvider) Token(context.Context) (auth.Token, error) {
 	return auth.Token{Value: string(p), ExpiresAt: clock.Now().Add(time.Hour)}, nil
 }
 
-// Regression tests for QA-2909-R2-01 (HTTP 200 op.Error secret leakage) and
-// QA-2909-R2-02 (<nil> message and empty operation id in ca_deploy diagnostics),
-// plus vpc_route_delete HTTP 200 op.Error secret masking.
+// Regression tests for HTTP 200 op.Error handling: ca_deploy must omit
+// untrusted op.Error.Message/Details (including secrets, tokens, passwords, and
+// nested JSON), avoid "<nil>" and empty operation clauses, and drop unsafe
+// codes/IDs; vpc_route_delete must mask reflected secrets in HTTP 200 op.Error.
 func TestCaDeployAndVpcRouteDelete_HTTP200OpErrorMaskingAndDiagnostics(t *testing.T) {
 	faultToolsIsolate(t)
 	const (
@@ -2710,7 +2711,7 @@ func TestCaDeployAndVpcRouteDelete_HTTP200OpErrorMaskingAndDiagnostics(t *testin
 			cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 			cloud.SetToken(bearerTok)
 			return &engine.Engine{
-				Config:   config.Config{ProjectID: pid, Region: "ru.AZ-1", KeyID: "k-qa-2909", Secret: envSecret},
+				Config:   config.Config{ProjectID: pid, Region: "ru.AZ-1", KeyID: "k-ca-operr", Secret: envSecret},
 				Auth:     staticBearerProvider(bearerTok),
 				Cloud:    cloud,
 				Printer:  output.NewWithWriter(&buf, output.ModeText, false),
@@ -2721,75 +2722,134 @@ func TestCaDeployAndVpcRouteDelete_HTTP200OpErrorMaskingAndDiagnostics(t *testin
 		return r, root
 	}
 
-	t.Run("ca_deploy_http200_op_error_masks_reflected_secrets", func(t *testing.T) {
+	t.Run("ca_deploy_http200_op_error_omits_untrusted_message_and_secrets", func(t *testing.T) {
 		oldLang := i18n.Lang()
 		t.Cleanup(func() { i18n.SetLang(oldLang) })
-		for _, lang := range []string{i18n.EN, i18n.RU} {
-			t.Run(lang, func(t *testing.T) {
-				i18n.SetLang(lang)
-				api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-					rec := httptest.NewRecorder()
-					rec.Header().Set("Content-Type", "application/json")
-					if req.Method == http.MethodPost && req.URL.Path == "/v2/containers" {
-						fmt.Fprintf(rec, `{"id":%q,"error":{"code":13,"message":"qa-failure Authorization: Bearer %s secret %s"}}`, opUUID, bearerTok, envSecret)
+		const (
+			msgMarker    = "untrusted-platform-prose-marker"
+			secretMarker = "synth-secret-pair-1111"
+			tokenMarker  = "synth-token-pair-2222"
+			passMarker   = "synth-pass-pair-3333"
+			jsonPass     = "synth-nested-json-pass-4444"
+			jsonSecret   = "synth-nested-json-secret-5555"
+			jsonToken    = "synth-nested-json-token-6666"
+			detailSecret = "synth-details-secret-7777"
+		)
+		payloads := []struct {
+			name         string
+			body         string
+			wantCode13   bool
+			wantOpUUID   bool
+			wantNoOpID   bool
+			wantNoCode   bool
+			forbiddenStr []string
+		}{
+			{
+				name:       "with_id_code_and_reflected_secrets",
+				body:       fmt.Sprintf(`{"id":%q,"error":{"code":13,"message":"%s Authorization: Bearer %s secret=%s token=%s password=%s %s","details":[{"secret":%q}]}}`, opUUID, msgMarker, bearerTok, secretMarker, tokenMarker, passMarker, envSecret, detailSecret),
+				wantCode13: true,
+				wantOpUUID: true,
+				forbiddenStr: []string{
+					msgMarker, bearerTok, envSecret, secretMarker, tokenMarker, passMarker, detailSecret,
+				},
+			},
+			{
+				name:       "without_id_nested_json_in_message",
+				body:       fmt.Sprintf(`{"error":{"code":13,"message":"upstream error: {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, jsonPass, jsonSecret, jsonToken),
+				wantCode13: true,
+				wantNoOpID: true,
+				forbiddenStr: []string{
+					jsonPass, jsonSecret, jsonToken, "upstream error", "password", "secret", "token",
+				},
+			},
+			{
+				name:       "message_only_no_id_no_code",
+				body:       fmt.Sprintf(`{"error":{"message":"secret=%s token=%s password=%s {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, secretMarker, tokenMarker, passMarker, jsonPass, jsonSecret, jsonToken),
+				wantNoOpID: true,
+				wantNoCode: true,
+				forbiddenStr: []string{
+					secretMarker, tokenMarker, passMarker, jsonPass, jsonSecret, jsonToken, "password", "secret", "token",
+				},
+			},
+		}
+
+		for _, tc := range payloads {
+			for _, lang := range []string{i18n.EN, i18n.RU} {
+				t.Run(tc.name+"/"+lang, func(t *testing.T) {
+					i18n.SetLang(lang)
+					api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if req.Method == http.MethodPost && req.URL.Path == "/v2/containers" {
+							io.WriteString(rec, tc.body)
+							return rec.Result(), nil
+						}
+						http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
 						return rec.Result(), nil
+					})
+					r, root := newReg(t, api)
+					tl, ok := r.Lookup("ca_deploy")
+					if !ok {
+						t.Fatal("ca_deploy missing")
 					}
-					http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
-					return rec.Result(), nil
+					args := map[string]any{"name": "qa-demo", "image": "nginx:1.27", "confirmed": true}
+
+					// MCP surface.
+					textMCP, isErrMCP := tl.Handler(context.Background(), args)
+					if !isErrMCP {
+						t.Fatalf("MCP expected error, got: %s", textMCP)
+					}
+					for _, bad := range append([]string{bearerTok, envSecret, `"status":"deploying"`, "<nil>"}, tc.forbiddenStr...) {
+						if strings.Contains(textMCP, bad) {
+							t.Fatalf("MCP (%s) contained forbidden %q:\n%s", lang, bad, textMCP)
+						}
+					}
+					mMCP := parseAnswer(t, textMCP)
+					if mMCP["reason"] != clierrors.CodeAPIError {
+						t.Fatalf("MCP (%s) reason = %v, want API_ERROR: %s", lang, mMCP["reason"], textMCP)
+					}
+					if tc.wantCode13 && mMCP["platform_code"] != float64(13) {
+						t.Fatalf("MCP (%s) platform_code = %v, want 13: %s", lang, mMCP["platform_code"], textMCP)
+					}
+					if tc.wantNoCode && mMCP["platform_code"] != nil {
+						t.Fatalf("MCP (%s) unexpected platform_code = %v: %s", lang, mMCP["platform_code"], textMCP)
+					}
+					if tc.wantOpUUID && mMCP["operation_id"] != opUUID {
+						t.Fatalf("MCP (%s) operation_id = %v, want %q: %s", lang, mMCP["operation_id"], opUUID, textMCP)
+					}
+					if tc.wantNoOpID && mMCP["operation_id"] != nil {
+						t.Fatalf("MCP (%s) unexpected operation_id = %v: %s", lang, mMCP["operation_id"], textMCP)
+					}
+					untrustedStr := fmt.Sprint(mMCP["_untrusted"])
+					for _, f := range []string{"error", "hint"} {
+						if !strings.Contains(untrustedStr, f) {
+							t.Fatalf("MCP (%s) _untrusted missing %q: %s", lang, f, textMCP)
+						}
+					}
+					if tc.wantOpUUID && !strings.Contains(untrustedStr, "operation_id") {
+						t.Fatalf("MCP (%s) _untrusted missing operation_id: %s", lang, textMCP)
+					}
+
+					// CLI Caller surface.
+					caller := &Caller{}
+					textCLI, isErrCLI := tl.Handler(WithCaller(context.Background(), caller), args)
+					if !isErrCLI {
+						t.Fatalf("CLI expected error, got text=%s", textCLI)
+					}
+					for _, bad := range append([]string{bearerTok, envSecret, "<nil>"}, tc.forbiddenStr...) {
+						if strings.Contains(textCLI, bad) || (caller.Err != nil && strings.Contains(caller.Err.Error(), bad)) {
+							t.Fatalf("CLI (%s) leaked %q: text=%s err=%v", lang, bad, textCLI, caller.Err)
+						}
+					}
+					if files, _ := filepath.Glob(filepath.Join(MadeDir(root), "*.json")); len(files) != 0 {
+						t.Fatalf("expected 0 made/ files, got %v", files)
+					}
 				})
-				r, root := newReg(t, api)
-				tl, ok := r.Lookup("ca_deploy")
-				if !ok {
-					t.Fatal("ca_deploy missing")
-				}
-				args := map[string]any{"name": "qa-demo", "image": "nginx:1.27", "confirmed": true}
-
-				// MCP surface.
-				textMCP, isErrMCP := tl.Handler(context.Background(), args)
-				if !isErrMCP {
-					t.Fatalf("MCP expected error, got: %s", textMCP)
-				}
-				for _, bad := range []string{bearerTok, envSecret, `"status":"deploying"`} {
-					if strings.Contains(textMCP, bad) {
-						t.Fatalf("MCP (%s) contained forbidden %q:\n%s", lang, bad, textMCP)
-					}
-				}
-				if !strings.Contains(textMCP, "[REDACTED]") {
-					t.Fatalf("MCP (%s) missing [REDACTED]:\n%s", lang, textMCP)
-				}
-				mMCP := parseAnswer(t, textMCP)
-				if mMCP["reason"] != clierrors.CodeAPIError || mMCP["platform_code"] != float64(13) || mMCP["operation_id"] != opUUID {
-					t.Fatalf("MCP (%s) unexpected fields: %s", lang, textMCP)
-				}
-				untrustedStr := fmt.Sprint(mMCP["_untrusted"])
-				for _, f := range []string{"error", "hint", "operation_id"} {
-					if !strings.Contains(untrustedStr, f) {
-						t.Fatalf("MCP (%s) _untrusted missing %q: %s", lang, f, textMCP)
-					}
-				}
-
-				// CLI Caller surface.
-				caller := &Caller{}
-				textCLI, isErrCLI := tl.Handler(WithCaller(context.Background(), caller), args)
-				if !isErrCLI {
-					t.Fatalf("CLI expected error, got text=%s", textCLI)
-				}
-				for _, bad := range []string{bearerTok, envSecret} {
-					if strings.Contains(textCLI, bad) || (caller.Err != nil && strings.Contains(caller.Err.Error(), bad)) {
-						t.Fatalf("CLI (%s) leaked %q: text=%s err=%v", lang, bad, textCLI, caller.Err)
-					}
-				}
-				if !strings.Contains(textCLI, "[REDACTED]") {
-					t.Fatalf("CLI (%s) text missing [REDACTED]: %s", lang, textCLI)
-				}
-				if files, _ := filepath.Glob(filepath.Join(MadeDir(root), "*.json")); len(files) != 0 {
-					t.Fatalf("expected 0 made/ files, got %v", files)
-				}
-			})
+			}
 		}
 	})
 
-	t.Run("ca_deploy_http200_op_error_masks_secret_in_op_id", func(t *testing.T) {
+	t.Run("ca_deploy_http200_op_error_drops_secret_in_op_id_and_code", func(t *testing.T) {
 		oldLang := i18n.Lang()
 		t.Cleanup(func() { i18n.SetLang(oldLang) })
 		i18n.SetLang(i18n.EN)
@@ -2797,7 +2857,7 @@ func TestCaDeployAndVpcRouteDelete_HTTP200OpErrorMaskingAndDiagnostics(t *testin
 			rec := httptest.NewRecorder()
 			rec.Header().Set("Content-Type", "application/json")
 			if req.Method == http.MethodPost && req.URL.Path == "/v2/containers" {
-				fmt.Fprintf(rec, `{"id":"op-%s","error":{"code":"ERR_%s","message":"failed"}}`, envSecret, bearerTok)
+				fmt.Fprintf(rec, `{"id":"op-%s","error":{"code":"ERR_%s","message":"untrusted detail"}}`, envSecret, bearerTok)
 				return rec.Result(), nil
 			}
 			http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
@@ -2808,13 +2868,13 @@ func TestCaDeployAndVpcRouteDelete_HTTP200OpErrorMaskingAndDiagnostics(t *testin
 		if !isErr || m["reason"] != clierrors.CodeAPIError {
 			t.Fatalf("expected API_ERROR, got isErr=%v text=%s", isErr, text)
 		}
-		for _, bad := range []string{bearerTok, envSecret} {
+		for _, bad := range []string{bearerTok, envSecret, "untrusted detail", "ERR_"} {
 			if strings.Contains(text, bad) {
 				t.Fatalf("leaked %q in op_id/code error:\n%s", bad, text)
 			}
 		}
-		if !strings.Contains(text, "[REDACTED]") {
-			t.Fatalf("missing [REDACTED]:\n%s", text)
+		if m["operation_id"] != nil || m["platform_code"] != nil {
+			t.Fatalf("unsafe operation_id/platform_code must be omitted, got: %s", text)
 		}
 	})
 

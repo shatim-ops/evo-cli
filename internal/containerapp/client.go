@@ -279,10 +279,37 @@ func (c *Client) sanitizeOperation(ctx context.Context, raw []byte, op *Operatio
 	}
 	origID := op.ID
 	origResID := op.ResourceID
+	var origNumericCode any
+	if errMap, ok := op.Error.(map[string]any); ok {
+		if code, hasCode := errMap["code"]; hasCode {
+			switch n := code.(type) {
+			case float64, int, int64, json.Number:
+				origNumericCode = n
+			}
+		}
+	}
 	extra := append([]string{c.token}, httpretry.ActiveSecretsFromContext(ctx)...)
 	clean := clierrors.SanitizeCloudBodyWithExtra(string(raw), extra...)
 	if clierrors.IsOmittedBody(clean) {
-		op.Error = map[string]any{"message": clean}
+		errOut := map[string]any{"message": clean}
+		if clierrors.IsBodyRedacted(clean) {
+			if origNumericCode != nil && !clierrors.EchoesActiveSecret(fmt.Sprint(origNumericCode), extra...) {
+				errOut["code"] = origNumericCode
+			}
+			op.Error = errOut
+			if trimmed := strings.TrimSpace(origID); clierrors.IsUUID(trimmed) && !clierrors.EchoesActiveSecret(trimmed, extra...) {
+				op.ID = trimmed
+			} else {
+				op.ID = ""
+			}
+			if trimmed := strings.TrimSpace(origResID); clierrors.IsUUID(trimmed) && !clierrors.EchoesActiveSecret(trimmed, extra...) {
+				op.ResourceID = trimmed
+			} else {
+				op.ResourceID = ""
+			}
+			return
+		}
+		op.Error = errOut
 		op.ID = ""
 		op.ResourceID = ""
 		return

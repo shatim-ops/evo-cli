@@ -202,7 +202,8 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	}
 	// A server-assigned identity must actually be in the recovered row.
 	// A resource keyed by its input (such as a secret path) is identified by that match.
-	if err != nil || (ok && c.arg == "" && strings.TrimSpace(id) == "") {
+	cleanID, hasValidID := validCloudID(id)
+	if err != nil || (ok && c.arg == "" && !hasValidID) {
 		return errAnswer(createErr, map[string]any{"warning": i18n.Tf(
 			"the %s %q may have been made and be billed: check %s by its name before any repeat — a repeat while it is not listed there may make a second",
 			"%s %q мог быть создан и оплачиваться: до любого повтора проверьте %s по имени — повтор, пока его там нет, может создать второй",
@@ -215,6 +216,9 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 			"the create request was sent and got no answer: the %s %q may have been made though %s does not show it now — check %s again before any repeat",
 			"запрос на создание отправлен, ответ не получен: %s %q мог быть создан, хотя %s сейчас его не показывает — до любого повтора проверьте %s ещё раз",
 			kind, name, listTool, listTool)}), true
+	}
+	if hasValidID {
+		id = cleanID
 	}
 	answer := "creating"
 	if resourceFailed(status) {
@@ -247,19 +251,25 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 // a resource recovered in lostCreate, and whether next_args carries a
 // cloud-returned identifier that must be marked in _untrusted.
 func lostCreateNextStep(tool, id, name, getHint string, c created) (string, map[string]any, bool) {
-	trimmedID := strings.TrimSpace(id)
+	trimmedID, _ := validCloudID(id)
 	switch tool {
 	case "ca_deploy":
 		return "ca_get", map[string]any{"name": name}, false
 	case "secret_create":
 		return "secret_get", map[string]any{"path": name}, false
 	case "cert_issue_le", "cert_import":
-		if trimmedID != "" {
-			return "cert_get", map[string]any{"id": trimmedID}, true
+		if uid, ok := validCloudUUID(trimmedID); ok {
+			return "cert_get", map[string]any{"id": uid}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "cert_list", map[string]any{"name": trimmedName}, false
 		}
 	case "image_create":
-		if trimmedID != "" {
-			return "image_get", map[string]any{"image_id": trimmedID}, true
+		if uid, ok := validCloudUUID(trimmedID); ok {
+			return "image_get", map[string]any{"image_id": uid}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "image_list", map[string]any{"query": trimmedName, "type": provision.ImageTypePrivate, "all": true}, false
 		}
 	case "ar_create":
 		if trimmedID != "" {

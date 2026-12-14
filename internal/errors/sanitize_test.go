@@ -1116,6 +1116,7 @@ func TestSanitizeCloudBody_TruncatedActiveSecretPrefixes(t *testing.T) {
 			`{"message":"invalid parameter","request_id":"4f1d2c3b-0000-4000-8000-00000000b400"}`,
 			`quota exceeded for vm (4f1d2c3b-0000-4000-8000-00000000c0de)`,
 			`{"message":"key public-key-id-123456 is disabled"}`,
+			`invalid Bearer token: expired`,
 		}
 		for _, ctrl := range controls {
 			if got := SanitizeCloudBody(ctrl); got != ctrl {
@@ -1123,4 +1124,48 @@ func TestSanitizeCloudBody_TruncatedActiveSecretPrefixes(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSanitizeCloudBody_GenericSecretAssignmentsAndNestedJSON(t *testing.T) {
+	const (
+		secVal = "synth-secret-val-918273"
+		tokVal = "synth-token-val-465748"
+		pwdVal = "synth-pass-val-392019"
+	)
+
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{
+			name: "plain_key_value_assignments",
+			in:   fmt.Sprintf("upstream rejected secret=%s token=%s password=%s", secVal, tokVal, pwdVal),
+		},
+		{
+			name: "quoted_key_value_assignments",
+			in:   fmt.Sprintf(`failed: secret="%s" token='%s' password="%s"`, secVal, tokVal, pwdVal),
+		},
+		{
+			name: "nested_json_in_message_field",
+			in:   fmt.Sprintf(`{"error":{"code":13,"message":"{\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, pwdVal, secVal, tokVal),
+		},
+		{
+			name: "prefixed_embedded_json_in_message_field",
+			in:   fmt.Sprintf(`{"error":{"code":13,"message":"upstream failed: {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, pwdVal, secVal, tokVal),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeCloudBody(tc.in)
+			for _, bad := range []string{secVal, tokVal, pwdVal} {
+				if strings.Contains(got, bad) {
+					t.Errorf("leaked %q in %q", bad, got)
+				}
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("expected [REDACTED] in %q", got)
+			}
+		})
+	}
 }

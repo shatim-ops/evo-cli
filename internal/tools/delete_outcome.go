@@ -13,8 +13,10 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -244,10 +246,110 @@ func isEmptyOpErrorVal(v any) bool {
 	}
 }
 
-// sanitizeOpID trims and masks reflected active secrets in a cloud-supplied
-// operation ID before it is shown in user diagnostics or error fields.
+// nonPlaceholderCloudID trims a cloud-supplied identifier and rejects
+// empty/blank values and stringified nil/null placeholders ("<nil>", "null",
+// "nil", "undefined", case-insensitive).
+func nonPlaceholderCloudID(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	switch strings.ToLower(s) {
+	case "<nil>", "null", "nil", "undefined":
+		return "", false
+	}
+	return s, true
+}
+
+// validCloudID trims a cloud-supplied identifier and rejects empty/blank
+// values, control characters, and stringified nil/null placeholders
+// ("<nil>", "null", "nil", "undefined", case-insensitive).
+func validCloudID(raw string) (string, bool) {
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	return nonPlaceholderCloudID(raw)
+}
+
+// validCloudUUID validates that a cloud-supplied identifier is non-empty, free
+// of control characters/placeholders, and matches the UUID format enforced by
+// CheckArgs (isUUID).
+func validCloudUUID(raw string) (string, bool) {
+	s, ok := validCloudID(raw)
+	if !ok || !isUUID(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// sanitizeOpID trims, validates, and masks reflected active secrets in a
+// cloud-supplied operation ID before it is shown in user diagnostics or error
+// fields. Invalid placeholder IDs ("<nil>", "null", "nil", "undefined") and
+// control characters are rejected.
 func sanitizeOpID(ctx context.Context, rawID string) string {
-	return clierrors.SanitizeCloudIdentifier(rawID, httpretry.ActiveSecretsFromContext(ctx)...)
+	id, ok := validCloudID(rawID)
+	if !ok {
+		return ""
+	}
+	return clierrors.SanitizeCloudIdentifier(id, httpretry.ActiveSecretsFromContext(ctx)...)
+}
+
+// safeOpID returns rawID only when it is a valid, single-token cloud
+// identifier free of placeholders, control characters, redaction markers, and
+// active/pattern secrets.
+func safeOpID(ctx context.Context, rawID string) string {
+	id, ok := validCloudID(rawID)
+	if !ok {
+		return ""
+	}
+	if strings.ContainsAny(id, " \t\r\n") || strings.Contains(id, "[REDACTED]") || clierrors.IsOmittedBody(id) {
+		return ""
+	}
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	if clierrors.EchoesActiveSecret(id, extra...) {
+		return ""
+	}
+	return id
+}
+
+// safeOpErrorCode returns code only when it is a safe non-zero numeric code or
+// short identifier token (^[A-Za-z0-9_]{1,64}$) that does not echo secrets or
+// placeholder strings. Arbitrary untrusted error values are dropped.
+func safeOpErrorCode(ctx context.Context, code any) any {
+	if code == nil || isZeroOpErrorCode(code) {
+		return nil
+	}
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	if n, ok := opCodeInt64(code); ok {
+		if n == 0 || clierrors.EchoesActiveSecret(strconv.FormatInt(n, 10), extra...) {
+			return nil
+		}
+		return code
+	}
+	if s, ok := code.(string); ok {
+		clean, valid := validCloudID(s)
+		if !valid || !operationToken.MatchString(clean) || clierrors.EchoesActiveSecret(clean, extra...) {
+			return nil
+		}
+		return clean
+	}
+	return nil
+}
+
+// formatSafeOpFailureDetail returns a deterministic, localized platform
+// failure description that never reflects untrusted operation error messages
+// or details, optionally including a verified safe error code.
+func formatSafeOpFailureDetail(ctx context.Context, code any) (string, any) {
+	cleanCode := safeOpErrorCode(ctx, code)
+	if cleanCode != nil {
+		if n, ok := opCodeInt64(cleanCode); ok {
+			return i18n.Tf("operation failed with code %d", "операция завершилась ошибкой, код %d", n), cleanCode
+		}
+		return i18n.Tf("operation failed with code %s", "операция завершилась ошибкой, код %s", quoteCloud(fmt.Sprint(cleanCode))), cleanCode
+	}
+	return i18n.T("operation failed", "операция завершилась ошибкой"), nil
 }
 
 // sanitizeOpCode masks reflected secrets in an operation error code while

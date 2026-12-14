@@ -407,6 +407,7 @@ func (r *Registry) standaloneDeleteScope(ctx context.Context, args map[string]an
 }
 
 func (r *Registry) newStandaloneDeleteReceipt(eng *engine.Engine, projectID, create, target, id, sender, op string) madeCall {
+	cleanOp, _ := validCloudID(op)
 	mc := madeCall{
 		Tool:            create,
 		Target:          target,
@@ -414,7 +415,7 @@ func (r *Registry) newStandaloneDeleteReceipt(eng *engine.Engine, projectID, cre
 		Key:             eng.Maker(),
 		KeyFingerprint:  makerFingerprint(eng),
 		ID:              id,
-		DeleteOperation: strings.TrimSpace(op),
+		DeleteOperation: cleanOp,
 		DeleteStartedAt: clock.Now().UnixNano(),
 		DeleteSender:    sender,
 	}
@@ -707,7 +708,7 @@ func deleteSucceededAnswer(mc madeCall, id string) string {
 			"Предыдущая операция удаления этого маршрута уже завершилась успешно; список маршрутов может ещё отставать, поэтому повторный DELETE не отправлен.",
 		),
 	}
-	if op := strings.TrimSpace(mc.DeleteOperation); op != "" {
+	if op, ok := validCloudID(mc.DeleteOperation); ok {
 		out["operation_id"] = op
 	}
 	return toJSON(out)
@@ -1868,7 +1869,7 @@ func deleteProgress(mc madeCall, listedID, status string) string {
 	if listedID != "" && listedID == mc.ID {
 		out["existing_id"] = listedID
 	}
-	if op := strings.TrimSpace(mc.DeleteOperation); op != "" {
+	if op, ok := validCloudID(mc.DeleteOperation); ok {
 		out["operation_id"] = op
 		nextStep(out, receiptOperation(mc.Tool), map[string]any{"operation_id": op, "wait_seconds": opWaitMaxSeconds})
 	} else if mc.Tool == "dns_record_create" {

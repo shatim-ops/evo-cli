@@ -169,4 +169,44 @@ func TestOperationHTTP200Error_MasksReflectedSecrets(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("short_active_secret_redacts_message_but_keeps_safe_uuid_and_code", func(t *testing.T) {
+		oldLang := i18n.Lang()
+		t.Cleanup(func() { i18n.SetLang(oldLang) })
+		i18n.SetLang(i18n.EN)
+
+		const shortTok = "tok"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":%q,"error":{"code":13,"message":"rejected token=synth-val-123"}}`, opUUID)
+		}))
+		defer srv.Close()
+
+		ctx := httpretry.WithActiveSecrets(context.Background(), shortTok)
+		op, err := New(bearerTok, "proj-1", srv.URL).Create(ctx, CreateContainerReq{
+			Name: "qa-demo",
+			Template: Template{
+				Containers: []Container{{Name: "qa-demo", Image: "nginx:1.27"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create returned error: %v", err)
+		}
+		if op.ID != opUUID {
+			t.Fatalf("op.ID = %q, want %q", op.ID, opUUID)
+		}
+		errMap, ok := op.Error.(map[string]any)
+		if !ok {
+			t.Fatalf("op.Error = %#v, want map", op.Error)
+		}
+		if errMap["code"] != float64(13) {
+			t.Fatalf("op.Error.code = %#v, want 13", errMap["code"])
+		}
+		if !clierrors.IsBodyRedacted(fmt.Sprint(errMap["message"])) {
+			t.Fatalf("op.Error.message = %#v, want body-redacted placeholder", errMap["message"])
+		}
+		if strings.Contains(fmt.Sprint(errMap["message"]), "synth-val-123") {
+			t.Fatalf("op.Error.message leaked value: %#v", errMap["message"])
+		}
+	})
 }

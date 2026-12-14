@@ -2490,3 +2490,288 @@ func TestNextStep_LostCreateAllCallersProduceValidNextStep(t *testing.T) {
 		})
 	}
 }
+
+// TestNextStep_RejectsPlaceholderAndNonUUIDIDs verifies that async tools
+// reject placeholder/blank/control-char IDs ("<nil>", "null", "nil",
+// "undefined", "   ", control chars) before publishing next_args or top-level
+// operation_id/image_id, validate UUID format for image_create -> image_get,
+// and still accept valid non-UUID operation_id strings (such as "op-123") for
+// cert_operation and vpc_operation.
+func TestNextStep_RejectsPlaceholderAndNonUUIDIDs(t *testing.T) {
+	invalidIDs := []string{"<nil>", "null", "NULL", "nil", "undefined", "   ", "op\n1"}
+
+	t.Run("cert_issue_le_rejects_placeholder_operation_ids", func(t *testing.T) {
+		for _, badID := range invalidIDs {
+			t.Run(fmt.Sprintf("%q", badID), func(t *testing.T) {
+				faultToolsIsolate(t)
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
+						io.WriteString(w, `{"items":[]}`)
+					case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
+						fmt.Fprintf(w, `{"id":%q,"done":false}`, badID)
+					default:
+						return false
+					}
+					return true
+				}})
+				m, text, isErr := callNamed(t, r, "cert_issue_le", map[string]any{
+					"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true,
+				})
+				if !isErr || m["reason"] != "API_ERROR" {
+					t.Fatalf("cert_issue_le(%q): want API_ERROR, got isErr=%v text=%s", badID, isErr, text)
+				}
+				if m["next_tool"] != nil || m["next_args"] != nil {
+					t.Fatalf("cert_issue_le(%q): unexpected next_tool/next_args: %s", badID, text)
+				}
+				if strings.Contains(text, strings.TrimSpace(badID)) && strings.TrimSpace(badID) != "" {
+					t.Fatalf("cert_issue_le(%q): leaked placeholder ID: %s", badID, text)
+				}
+			})
+		}
+	})
+
+	t.Run("cert_renew_rejects_placeholder_operation_ids_and_falls_back_safely", func(t *testing.T) {
+		for _, badID := range invalidIDs {
+			t.Run(fmt.Sprintf("uuid_cert_%q", badID), func(t *testing.T) {
+				faultToolsIsolate(t)
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					if req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/"+resMine+":renew" {
+						fmt.Fprintf(w, `{"id":%q,"done":false}`, badID)
+						return true
+					}
+					return false
+				}})
+				m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
+					"certificate_id": resMine, "confirmed": true,
+				})
+				if isErr {
+					t.Fatalf("cert_renew(%q) returned error: %s", badID, text)
+				}
+				assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_get", "id", resMine, false)
+				if opObj, _ := m["operation"].(map[string]any); opObj["id"] != nil {
+					t.Fatalf("cert_renew(%q) kept bogus operation.id=%v: %s", badID, opObj["id"], text)
+				}
+				tl, _ := r.Lookup("cert_get")
+				if err := CheckArgs(tl, maps.Clone(m["next_args"].(map[string]any))); err != nil {
+					t.Fatalf("cert_renew(%q) next_args fail cert_get CheckArgs: %v", badID, err)
+				}
+			})
+		}
+
+		// Non-UUID certificate_id must not fall back to cert_get(format=uuid).
+		t.Run("non_uuid_cert_falls_back_to_cert_versions", func(t *testing.T) {
+			faultToolsIsolate(t)
+			r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+				if req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/cert-opaque-1:renew" {
+					io.WriteString(w, `{"id":"<nil>","done":false}`)
+					return true
+				}
+				return false
+			}})
+			m, text, isErr := callNamed(t, r, "cert_renew", map[string]any{
+				"certificate_id": "cert-opaque-1", "confirmed": true,
+			})
+			if isErr {
+				t.Fatalf("cert_renew non-UUID fallback returned error: %s", text)
+			}
+			assertNextStepAnswer(t, "cert_renew", m, text, "renewing", "cert_versions", "certificate_id", "cert-opaque-1", false)
+			tl, _ := r.Lookup("cert_versions")
+			if err := CheckArgs(tl, maps.Clone(m["next_args"].(map[string]any))); err != nil {
+				t.Fatalf("cert_renew non-UUID next_args fail cert_versions CheckArgs: %v", err)
+			}
+		})
+	})
+
+	t.Run("vpc_route_delete_rejects_placeholder_operation_ids", func(t *testing.T) {
+		routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
+		for _, badID := range invalidIDs {
+			t.Run(fmt.Sprintf("%q", badID), func(t *testing.T) {
+				faultToolsIsolate(t)
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+					case req.Method == http.MethodGet && req.URL.Path == routeList:
+						fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"198.51.100.0/24"}]}`, resMine)
+					case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+						fmt.Fprintf(w, `{"id":%q,"done":false}`, badID)
+					default:
+						return false
+					}
+					return true
+				}})
+				m, text, isErr := callNamed(t, r, "vpc_route_delete", map[string]any{
+					"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+				})
+				if isErr {
+					t.Fatalf("vpc_route_delete(%q) returned error: %s", badID, text)
+				}
+				assertNextStepAnswer(t, "vpc_route_delete", m, text, "deleting", "vpc_routes", "vpc_id", faultVPC, true)
+				if opID, _ := m["operation_id"].(string); opID != "" {
+					t.Fatalf("vpc_route_delete(%q) kept operation_id=%q: %s", badID, opID, text)
+				}
+				tl, _ := r.Lookup("vpc_routes")
+				if err := CheckArgs(tl, maps.Clone(m["next_args"].(map[string]any))); err != nil {
+					t.Fatalf("vpc_route_delete(%q) next_args fail vpc_routes CheckArgs: %v", badID, err)
+				}
+			})
+		}
+	})
+
+	t.Run("ca_deploy_rejects_placeholder_operation_ids", func(t *testing.T) {
+		for _, badID := range []string{"<nil>", "null", "NULL", "nil", "undefined", "   "} {
+			t.Run(fmt.Sprintf("%q", badID), func(t *testing.T) {
+				faultToolsIsolate(t)
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodPost && req.URL.Path == "/v2/containers":
+						fmt.Fprintf(w, `{"id":%q,"done":false}`, badID)
+					case req.Method == http.MethodGet && req.URL.Path == "/v2/containers":
+						io.WriteString(w, `{"data":[]}`)
+					default:
+						return false
+					}
+					return true
+				}})
+				m, text, isErr := callNamed(t, r, "ca_deploy", map[string]any{
+					"name": "web-app", "image": "nginx:1.27", "confirmed": true,
+				})
+				if !isErr || m["reason"] != "API_ERROR" {
+					t.Fatalf("ca_deploy(%q): want API_ERROR, got isErr=%v text=%s", badID, isErr, text)
+				}
+				if m["operation_id"] != nil || m["status"] == "deploying" {
+					t.Fatalf("ca_deploy(%q) accepted invalid operation_id: %s", badID, text)
+				}
+			})
+		}
+	})
+
+	t.Run("image_create_rejects_placeholders_and_non_uuid_ids", func(t *testing.T) {
+		badImageIDs := append(slices.Clone(invalidIDs), "qa-op-17", "123")
+		for _, badID := range badImageIDs {
+			t.Run("not_in_list_"+fmt.Sprintf("%q", badID), func(t *testing.T) {
+				faultToolsIsolate(t)
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodPost && req.URL.Path == "/api/v1/images":
+						fmt.Fprintf(w, `{"id":%q,"name":"app-img","status":"building"}`, badID)
+					case req.Method == http.MethodGet && req.URL.Path == "/api/v1/images":
+						io.WriteString(w, `{"items":[],"total":0}`)
+					case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+						io.WriteString(w, `{"items":[{"id":"00000000-0000-4000-8000-0000000000a1","name":"ru.AZ-1"}]}`)
+					default:
+						return false
+					}
+					return true
+				}})
+				m, text, isErr := callNamed(t, r, "image_create", map[string]any{
+					"name": "app-img", "disk_id": faultDisk, "zone": "ru.AZ-1", "confirmed": true,
+				})
+				if !isErr || m["reason"] != "API_ERROR" {
+					t.Fatalf("image_create(%q): want API_ERROR when list empty, got isErr=%v text=%s", badID, isErr, text)
+				}
+				if m["next_tool"] == "image_get" || m["status"] == "building" {
+					t.Fatalf("image_create(%q) emitted broken image_get/building: %s", badID, text)
+				}
+			})
+		}
+
+		// When the list also carries a non-UUID id ("qa-op-17" or "123"),
+		// lostCreate must fall back to image_list with valid filter args
+		// rather than emitting image_get(image_id=<non-uuid>).
+		for _, nonUUID := range []string{"qa-op-17", "123"} {
+			t.Run("listed_non_uuid_falls_back_to_image_list_"+nonUUID, func(t *testing.T) {
+				faultToolsIsolate(t)
+				posted := false
+				r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodPost && req.URL.Path == "/api/v1/images":
+						posted = true
+						fmt.Fprintf(w, `{"id":%q,"name":"app-img","status":"building"}`, nonUUID)
+					case req.Method == http.MethodGet && req.URL.Path == "/api/v1/images":
+						if posted {
+							fmt.Fprintf(w, `{"items":[{"id":%q,"name":"app-img","type":"private","status":"building"}],"total":1}`, nonUUID)
+						} else {
+							io.WriteString(w, `{"items":[],"total":0}`)
+						}
+					case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+						io.WriteString(w, `{"items":[{"id":"00000000-0000-4000-8000-0000000000a1","name":"ru.AZ-1"}]}`)
+					default:
+						return false
+					}
+					return true
+				}})
+				m, text, isErr := callNamed(t, r, "image_create", map[string]any{
+					"name": "app-img", "disk_id": faultDisk, "zone": "ru.AZ-1", "confirmed": true,
+				})
+				if isErr {
+					t.Fatalf("image_create(%q) returned unexpected error: %s", nonUUID, text)
+				}
+				if m["next_tool"] == "image_get" {
+					t.Fatalf("image_create(%q) must not emit image_get with non-UUID id: %s", nonUUID, text)
+				}
+				assertNextStepAnswer(t, "image_create", m, text, "creating", "image_list", "query", "app-img", false)
+				tl, _ := r.Lookup("image_list")
+				nextArgs := maps.Clone(m["next_args"].(map[string]any))
+				if err := CheckArgs(tl, nextArgs); err != nil {
+					t.Fatalf("image_create(%q) fallback next_args fail image_list CheckArgs: %v", nonUUID, err)
+				}
+				// Execute the emitted next_tool with next_args to verify it never fails with USAGE.
+				nextResp, nextErr := tl.Handler(context.Background(), nextArgs)
+				if nextErr {
+					t.Fatalf("image_list(%v) returned error: %s", nextArgs, nextResp)
+				}
+			})
+		}
+	})
+
+	t.Run("valid_non_uuid_operation_id_remains_accepted_for_cert_and_vpc", func(t *testing.T) {
+		const opID = "op-123"
+		faultToolsIsolate(t)
+		routeList := "/v1/vpcs/" + faultVPC + "/routes/static"
+		r := apiFakeRegistry(t, &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/certificate":
+				io.WriteString(w, `{"items":[]}`)
+			case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate:issue_lenc_cert":
+				fmt.Fprintf(w, `{"id":%q,"done":false}`, opID)
+			case req.Method == http.MethodPost && req.URL.Path == "/v1/certificate/"+resMine+":renew":
+				fmt.Fprintf(w, `{"id":%q,"done":false}`, opID)
+			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+				fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+			case req.Method == http.MethodGet && req.URL.Path == routeList:
+				fmt.Fprintf(w, `{"routes":[{"id":%q,"subnet":"198.51.100.0/24"}]}`, resMine)
+			case req.Method == http.MethodDelete && req.URL.Path == routeList+"/"+resMine:
+				fmt.Fprintf(w, `{"id":%q,"done":false}`, opID)
+			default:
+				return false
+			}
+			return true
+		}})
+
+		m1, text1, err1 := callNamed(t, r, "cert_issue_le", map[string]any{
+			"name": "site-cert", "dns_names": []any{"site.example.com"}, "confirmed": true,
+		})
+		if err1 {
+			t.Fatalf("cert_issue_le(%q) failed: %s", opID, text1)
+		}
+		assertNextStepAnswer(t, "cert_issue_le", m1, text1, "issuing", "cert_operation", "operation_id", opID, true)
+
+		m2, text2, err2 := callNamed(t, r, "cert_renew", map[string]any{
+			"certificate_id": resMine, "confirmed": true,
+		})
+		if err2 {
+			t.Fatalf("cert_renew(%q) failed: %s", opID, text2)
+		}
+		assertNextStepAnswer(t, "cert_renew", m2, text2, "renewing", "cert_operation", "operation_id", opID, true)
+
+		m3, text3, err3 := callNamed(t, r, "vpc_route_delete", map[string]any{
+			"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+		})
+		if err3 {
+			t.Fatalf("vpc_route_delete(%q) failed: %s", opID, text3)
+		}
+		assertNextStepAnswer(t, "vpc_route_delete", m3, text3, "deleting", "vpc_operation", "operation_id", opID, true)
+	})
+}

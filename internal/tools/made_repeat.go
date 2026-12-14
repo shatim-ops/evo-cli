@@ -199,20 +199,20 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 		id = firstNonEmptyStr(strings.TrimSpace(stringArg(m, c.arg)), strings.TrimSpace(stringArg(nextArgs, c.arg)), strings.TrimSpace(stringArg(m, c.lost)))
 	}
 	if opTool := receiptOperation(tool); opTool != "" && networkCreate(tool) {
-		op := stringArg(m, "operation_id")
-		if next != opTool || op == "" || op != stringArg(nextArgs, "operation_id") {
+		op, ok := validCloudID(stringArg(m, "operation_id"))
+		if next != opTool || !ok || op != stringArg(nextArgs, "operation_id") {
 			return "", "", nil, false
 		}
 		return id, next, nextArgs, true
 	}
 	if id == "" && next != "" && next == receiptOperation(tool) {
-		op := stringArg(m, "operation_id")
-		if op == "" {
-			if opObj, ok := m["operation"].(map[string]any); ok {
-				op = strings.TrimSpace(stringArg(opObj, "id"))
+		op, ok := validCloudID(stringArg(m, "operation_id"))
+		if !ok {
+			if opObj, isMap := m["operation"].(map[string]any); isMap {
+				op, ok = validCloudID(stringArg(opObj, "id"))
 			}
 		}
-		return "", next, nextArgs, op != "" && op == stringArg(nextArgs, "operation_id")
+		return "", next, nextArgs, ok && op == stringArg(nextArgs, "operation_id")
 	}
 	if id == "" || next == tool {
 		return "", "", nil, false

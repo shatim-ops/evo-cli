@@ -18,8 +18,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -113,6 +115,19 @@ func nextStepArgsSchemaProblem(next string, info nextStepToolInfo, args map[stri
 	}
 	if err := tools.CheckArgs(info.tool, maps.Clone(args)); err != nil {
 		return fmt.Sprintf("next_args for %s fail schema check: %v", next, err)
+	}
+	for k, v := range args {
+		if s, ok := v.(string); ok {
+			for _, r := range s {
+				if unicode.IsControl(r) {
+					return fmt.Sprintf("next_args[%q] for %s contains control characters", k, next)
+				}
+			}
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "<nil>", "null", "nil", "undefined":
+				return fmt.Sprintf("next_args[%q] for %s carries placeholder %q", k, next, s)
+			}
+		}
 	}
 	checkPresent := func(k string) bool {
 		v, ok := args[k]
@@ -1138,4 +1153,249 @@ func TestProgress_LostCreateRecoveredNextStep(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNextStep_InvalidIDsAcrossCLIAndMCP verifies end-to-end across CLI --json
+// and MCP stdio that placeholder IDs ("<nil>", "null", "nil", "   ") are never
+// propagated into next_args or top-level operation_id/image_id for async tools
+// (cert_issue_le, cert_renew, vpc_route_delete, image_create, ca_deploy), and
+// that non-UUID image_create IDs ("qa-op-17", "123") never emit image_get with
+// a non-UUID image_id and never cause a USAGE error when invoking next_tool.
+func TestNextStep_InvalidIDsAcrossCLIAndMCP(t *testing.T) {
+	registry := map[string]nextStepToolInfo{}
+	groupOp := map[string]bool{}
+	for _, tl := range newRegistry().Tools() {
+		registry[tl.Name] = nextStepToolInfo{group: tl.Group, mutating: tl.Mutating, tool: tl}
+		if strings.HasSuffix(tl.Name, "_operation") && !tl.Mutating {
+			groupOp[tl.Group] = true
+		}
+	}
+
+	callMCPJSON := func(t *testing.T, srv parityMCP, tool string, args map[string]any) (map[string]any, bool, string) {
+		t.Helper()
+		raw := string(stdioRaw(t, srv.stdio, tool, args))
+		var env struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			t.Fatalf("MCP %s invalid JSON: %v (%q)", tool, err, raw)
+		}
+		if len(env.Result.Content) == 0 {
+			t.Fatalf("MCP %s empty content: %s", tool, raw)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(env.Result.Content[0].Text), &payload); err != nil {
+			t.Fatalf("MCP %s content invalid JSON: %v (%q)", tool, err, env.Result.Content[0].Text)
+		}
+		return payload, env.Result.IsError, env.Result.Content[0].Text
+	}
+
+	verifyNoInvalidIDAndCallableNextStep := func(t *testing.T, srv parityMCP, tool, badID string, payload map[string]any, isErr bool, rawText string) {
+		t.Helper()
+		trimmedBad := strings.TrimSpace(badID)
+		if nextTool, _ := payload["next_tool"].(string); nextTool != "" {
+			if problem := nextStepProblem(tool, payload, registry, groupOp); problem != "" {
+				t.Fatalf("%s(%q) failed nextStepProblem: %s\n%s", tool, badID, problem, rawText)
+			}
+			nextArgs, _ := payload["next_args"].(map[string]any)
+			if tool == "image_create" && nextTool == "image_get" {
+				t.Fatalf("image_create(%q) must not emit image_get with non-UUID/placeholder id: %s", badID, rawText)
+			}
+			if trimmedBad != "" {
+				for k, v := range nextArgs {
+					if s, ok := v.(string); ok && strings.EqualFold(strings.TrimSpace(s), trimmedBad) {
+						t.Fatalf("%s(%q) leaked invalid id into next_args[%q]=%q: %s", tool, badID, k, s, rawText)
+					}
+				}
+			}
+			// Invoke the emitted next_tool over MCP stdio and assert it never fails with USAGE.
+			followPayload, followErr, followRaw := callMCPJSON(t, srv, nextTool, nextArgs)
+			if followErr && followPayload["reason"] == clerrors.CodeUsage {
+				t.Fatalf("%s(%q) emitted next_tool=%s next_args=%v which failed MCP with USAGE:\n%s", tool, badID, nextTool, nextArgs, followRaw)
+			}
+		} else if !isErr {
+			t.Fatalf("%s(%q) succeeded without next_tool: %s", tool, badID, rawText)
+		}
+		if opID, _ := payload["operation_id"].(string); opID != "" && trimmedBad != "" && strings.EqualFold(strings.TrimSpace(opID), trimmedBad) {
+			t.Fatalf("%s(%q) leaked invalid operation_id=%q: %s", tool, badID, opID, rawText)
+		}
+	}
+
+	placeholders := []string{"<nil>", "null", "nil", "   "}
+
+	t.Run("placeholders_across_five_async_tools", func(t *testing.T) {
+		toolCases := []struct {
+			tool      string
+			args      map[string]any
+			cliArgs   []string
+			method    string
+			pathMatch func(string) bool
+			wantErr   bool
+		}{
+			{
+				tool:      "cert_issue_le",
+				args:      map[string]any{"name": "cert-bad-id", "dns_names": []any{"bad.example.com"}},
+				cliArgs:   []string{"tools", "call", "cert_issue_le", "--args-json", `{"name":"cert-bad-id","dns_names":["bad.example.com"]}`, "--yes", "--json"},
+				method:    http.MethodPost,
+				pathMatch: func(p string) bool { return p == "/v1/certificate:issue_lenc_cert" },
+				wantErr:   true,
+			},
+			{
+				tool:      "cert_renew",
+				args:      map[string]any{"certificate_id": parityVM},
+				cliArgs:   []string{"tools", "call", "cert_renew", "--args-json", fmt.Sprintf(`{"certificate_id":%q}`, parityVM), "--yes", "--json"},
+				method:    http.MethodPost,
+				pathMatch: func(p string) bool { return p == "/v1/certificate/"+parityVM+":renew" },
+				wantErr:   false,
+			},
+			{
+				tool:      "vpc_route_delete",
+				args:      map[string]any{"vpc_id": parityVM, "route_id": parityVM},
+				cliArgs:   []string{"tools", "call", "vpc_route_delete", "--args-json", fmt.Sprintf(`{"vpc_id":%q,"route_id":%q}`, parityVM, parityVM), "--yes", "--json"},
+				method:    http.MethodDelete,
+				pathMatch: func(p string) bool { return p == "/v1/vpcs/"+parityVM+"/routes/static/"+parityVM },
+				wantErr:   false,
+			},
+			{
+				tool:      "image_create",
+				args:      map[string]any{"name": "img-bad-id", "disk_id": parityVM, "zone": "ru.AZ-1"},
+				cliArgs:   []string{"tools", "call", "image_create", "--args-json", fmt.Sprintf(`{"name":"img-bad-id","disk_id":%q,"zone":"ru.AZ-1"}`, parityVM), "--yes", "--json"},
+				method:    http.MethodPost,
+				pathMatch: func(p string) bool { return p == "/api/v1/images" },
+				wantErr:   true,
+			},
+			{
+				tool:      "ca_deploy",
+				args:      map[string]any{"name": "ca-bad-id", "image": "nginx:1.27"},
+				cliArgs:   []string{"ca", "deploy", "ca-bad-id", "--image", "nginx:1.27", "--yes", "--json"},
+				method:    http.MethodPost,
+				pathMatch: func(p string) bool { return p == "/v2/containers" },
+				wantErr:   true,
+			},
+		}
+
+		for _, tc := range toolCases {
+			for _, badID := range placeholders {
+				t.Run(fmt.Sprintf("%s_%q", tc.tool, badID), func(t *testing.T) {
+					w, _ := withJSONWorld(t)
+					origExtra := w.rt.extra
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						if r.Method == tc.method && tc.pathMatch(r.URL.Path) {
+							return httpFault(http.StatusOK, fmt.Sprintf(`{"id":%q,"done":false}`, badID))(r)
+						}
+						if tc.tool == "ca_deploy" && r.Method == http.MethodGet && r.URL.Path == "/v2/containers" {
+							return httpFault(http.StatusOK, `{"data":[]}`)(r)
+						}
+						if tc.tool == "cert_issue_le" && r.Method == http.MethodGet && r.URL.Path == "/v1/certificate" {
+							return httpFault(http.StatusOK, `{"items":[]}`)(r)
+						}
+						if tc.tool == "image_create" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/images" {
+							return httpFault(http.StatusOK, `{"items":[],"total":0}`)(r)
+						}
+						return origExtra(r)
+					}
+					srv := parityServers(t)
+
+					// 1. MCP stdio
+					mcpArgs := maps.Clone(tc.args)
+					mcpArgs["confirmed"] = true
+					payload, isErr, rawText := callMCPJSON(t, srv, tc.tool, mcpArgs)
+					if isErr != tc.wantErr {
+						t.Fatalf("MCP %s(%q): isErr=%v, want %v\n%s", tc.tool, badID, isErr, tc.wantErr, rawText)
+					}
+					verifyNoInvalidIDAndCallableNextStep(t, srv, tc.tool, badID, payload, isErr, rawText)
+
+					// 2. CLI --json
+					forgetRun(w)
+					code, out, errOut := runCLI(t, "", tc.cliArgs...)
+					if tc.wantErr {
+						if code == 0 {
+							t.Fatalf("CLI %s(%q): expected non-zero exit, got 0 (stdout=%s stderr=%s)", tc.tool, badID, out, errOut)
+						}
+						if strings.Contains(out+"\n"+errOut, "<nil>") {
+							t.Fatalf("CLI %s(%q) leaked <nil>: stdout=%s stderr=%s", tc.tool, badID, out, errOut)
+						}
+					} else {
+						if code != 0 {
+							t.Fatalf("CLI %s(%q): expected exit 0, got %d (stdout=%s stderr=%s)", tc.tool, badID, code, out, errOut)
+						}
+						var cliPayload map[string]any
+						if err := json.Unmarshal([]byte(out), &cliPayload); err != nil {
+							t.Fatalf("CLI %s(%q) invalid JSON stdout: %v (%q)", tc.tool, badID, err, out)
+						}
+						verifyNoInvalidIDAndCallableNextStep(t, srv, tc.tool, badID, cliPayload, false, out)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("image_create_non_uuid_ids_never_emit_broken_image_get", func(t *testing.T) {
+		for _, nonUUID := range []string{"qa-op-17", "123"} {
+			for _, listed := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s_listed_%v", nonUUID, listed), func(t *testing.T) {
+					w, _ := withJSONWorld(t)
+					origExtra := w.rt.extra
+					posted := false
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						switch {
+						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/images":
+							posted = true
+							return httpFault(http.StatusOK, fmt.Sprintf(`{"id":%q,"name":"img-non-uuid","status":"building"}`, nonUUID))(r)
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+							if posted && listed {
+								return httpFault(http.StatusOK, fmt.Sprintf(`{"items":[{"id":%q,"name":"img-non-uuid","type":"private","status":"building"}],"total":1}`, nonUUID))(r)
+							}
+							return httpFault(http.StatusOK, `{"items":[],"total":0}`)(r)
+						default:
+							return origExtra(r)
+						}
+					}
+					srv := parityServers(t)
+
+					// 1. MCP stdio
+					payload, isErr, rawText := callMCPJSON(t, srv, "image_create", map[string]any{
+						"name": "img-non-uuid", "disk_id": parityVM, "zone": "ru.AZ-1", "confirmed": true,
+					})
+					if listed {
+						if isErr {
+							t.Fatalf("MCP image_create(%q, listed=true) returned error: %s", nonUUID, rawText)
+						}
+						if payload["next_tool"] != "image_list" {
+							t.Fatalf("MCP image_create(%q, listed=true) next_tool = %v, want image_list: %s", nonUUID, payload["next_tool"], rawText)
+						}
+					} else if !isErr || payload["reason"] != clerrors.CodeAPIError {
+						t.Fatalf("MCP image_create(%q, listed=false) want API_ERROR, got isErr=%v: %s", nonUUID, isErr, rawText)
+					}
+					verifyNoInvalidIDAndCallableNextStep(t, srv, "image_create", nonUUID, payload, isErr, rawText)
+
+					// 2. CLI --json
+					forgetRun(w)
+					posted = false
+					argsJSON := fmt.Sprintf(`{"name":"img-non-uuid","disk_id":%q,"zone":"ru.AZ-1"}`, parityVM)
+					code, out, errOut := runCLI(t, "", "tools", "call", "image_create", "--args-json", argsJSON, "--yes", "--json")
+					if listed {
+						if code != 0 {
+							t.Fatalf("CLI image_create(%q, listed=true) exit=%d: stdout=%s stderr=%s", nonUUID, code, out, errOut)
+						}
+						var cliPayload map[string]any
+						if err := json.Unmarshal([]byte(out), &cliPayload); err != nil {
+							t.Fatalf("CLI image_create(%q, listed=true) invalid JSON: %v (%q)", nonUUID, err, out)
+						}
+						if cliPayload["next_tool"] != "image_list" {
+							t.Fatalf("CLI image_create(%q, listed=true) next_tool=%v, want image_list: %s", nonUUID, cliPayload["next_tool"], out)
+						}
+						verifyNoInvalidIDAndCallableNextStep(t, srv, "image_create", nonUUID, cliPayload, false, out)
+					} else if code != clerrors.ExitAPI {
+						t.Fatalf("CLI image_create(%q, listed=false) exit=%d, want %d: stdout=%s stderr=%s", nonUUID, code, clerrors.ExitAPI, out, errOut)
+					}
+				})
+			}
+		}
+	})
 }

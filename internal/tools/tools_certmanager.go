@@ -81,8 +81,8 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 			return taken, true
 		}
 		op, err := cli.IssueLetsEncrypt(ctx, name, stringArg(args, "description"), dnsNames)
-		opID := strings.TrimSpace(stringArg(op, "id"))
-		if err != nil || opID == "" {
+		opID, ok := validCloudID(stringArg(op, "id"))
+		if err != nil || !ok {
 			if err == nil {
 				err = noID("operation")
 			}
@@ -195,11 +195,18 @@ func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Pla
 			return errResult(err), true
 		}
 		out := map[string]any{"status": "renewing", "operation": op}
-		if opID := strings.TrimSpace(stringArg(op, "id")); opID != "" {
+		if opID, ok := validCloudID(stringArg(op, "id")); ok {
 			op["id"] = opID
 			nextStep(out, "cert_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 		} else {
-			nextStep(out, "cert_get", map[string]any{"id": id})
+			if op != nil {
+				delete(op, "id")
+			}
+			if uid, ok := validCloudUUID(id); ok {
+				nextStep(out, "cert_get", map[string]any{"id": uid})
+			} else {
+				nextStep(out, "cert_versions", map[string]any{"certificate_id": id})
+			}
 		}
 		return toJSON(out), false
 	}}, nil

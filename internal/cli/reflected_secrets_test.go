@@ -1758,14 +1758,23 @@ func TestS3_NonXML404LongBody_Preserves404APIErrorAcrossSurfaces(t *testing.T) {
 }
 
 // TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfaces
-// covers QA-2909-R2-01 (reflected Bearer token + CLOUDRU_SECRET in HTTP 200
-// op.Error) and QA-2909-R2-02 (missing message without "<nil>" and missing/blank
-// operation ID without empty operation clause), plus control HTTP 403/500,
-// across CLI RU, CLI EN, CLI --json, and MCP stdio.
+// covers ca_deploy HTTP 200 op.Error handling across CLI RU, CLI EN, CLI --json,
+// and MCP stdio: untrusted op.Error.Message/Details (including Bearer tokens,
+// env secrets, secret=/token=/password= pairs, and nested JSON credentials) are
+// excluded from user-facing errors, missing messages never print "<nil>", and
+// missing/blank/placeholder operation IDs omit empty operation clauses, while
+// control HTTP 403/500 responses continue masking reflected secrets.
 func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfaces(t *testing.T) {
 	const (
-		bearerMarker = "SYNTH-CA200-BEARER-2909-112233"
-		secretMarker = "SYNTH-CA200-SECRET-2909-445566"
+		bearerMarker = "SYNTH-CA200-BEARER-112233"
+		secretMarker = "SYNTH-CA200-SECRET-445566"
+		pairSecret   = "SYNTH-PAIR-SECRET-778899"
+		pairToken    = "SYNTH-PAIR-TOKEN-665544"
+		pairPassword = "SYNTH-PAIR-PASS-332211"
+		jsonPassword = "SYNTH-JSON-PASS-990011"
+		jsonSecret   = "SYNTH-JSON-SECRET-880022"
+		jsonToken    = "SYNTH-JSON-TOKEN-770033"
+		detailMarker = "SYNTH-DETAIL-SECRET-660044"
 		opUUID       = "00000009-aaaa-4bbb-8ccc-123456789012"
 	)
 
@@ -1775,16 +1784,34 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 		body               string
 		wantRedacted       bool
 		wantCode13         bool
+		wantNoCode         bool
 		wantNoOpIDInDetail bool
 		wantOpIDInDetail   string
+		forbidExtra        []string
 	}{
 		{
-			name:             "http200_op_error_reflected_secrets",
+			name:             "http200_op_error_omits_reflected_secrets_and_pairs_with_id",
 			status:           http.StatusOK,
-			body:             fmt.Sprintf(`{"id":%q,"error":{"code":13,"message":"qa-failure Authorization: Bearer %s secret %s"}}`, opUUID, bearerMarker, secretMarker),
-			wantRedacted:     true,
+			body:             fmt.Sprintf(`{"id":%q,"error":{"code":13,"message":"deploy-failure Authorization: Bearer %s secret=%s token=%s password=%s %s","details":[{"secret":%q}]}}`, opUUID, bearerMarker, pairSecret, pairToken, pairPassword, secretMarker, detailMarker),
 			wantCode13:       true,
 			wantOpIDInDetail: opUUID,
+			forbidExtra:      []string{"deploy-failure", pairSecret, pairToken, pairPassword, detailMarker, "secret=", "token=", "password="},
+		},
+		{
+			name:               "http200_op_error_omits_nested_json_without_id",
+			status:             http.StatusOK,
+			body:               fmt.Sprintf(`{"error":{"code":13,"message":"upstream rejected: {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, jsonPassword, jsonSecret, jsonToken),
+			wantCode13:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"upstream rejected", jsonPassword, jsonSecret, jsonToken, "password", "secret", "token"},
+		},
+		{
+			name:               "http200_op_error_message_only_pairs_and_nested_json",
+			status:             http.StatusOK,
+			body:               fmt.Sprintf(`{"error":{"message":"secret=%s token=%s password=%s {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, pairSecret, pairToken, pairPassword, jsonPassword, jsonSecret, jsonToken),
+			wantNoCode:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{pairSecret, pairToken, pairPassword, jsonPassword, jsonSecret, jsonToken, "password", "secret", "token"},
 		},
 		{
 			name:             "http200_op_error_missing_message_no_nil",
@@ -1799,6 +1826,7 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 			body:               `{"error":{"code":13,"message":"not accepted"}}`,
 			wantCode13:         true,
 			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"not accepted"},
 		},
 		{
 			name:               "http200_op_error_blank_id_no_empty_operation_clause",
@@ -1806,6 +1834,15 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 			body:               `{"id":"   ","error":{"code":13,"message":"not accepted"}}`,
 			wantCode13:         true,
 			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"not accepted"},
+		},
+		{
+			name:               "http200_op_error_placeholder_id_omitted",
+			status:             http.StatusOK,
+			body:               `{"id":"<nil>","error":{"code":13,"message":"not accepted"}}`,
+			wantCode13:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"not accepted", "<nil>"},
 		},
 		{
 			name:         "control_http403_reflected_secrets",
@@ -1862,7 +1899,7 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 			srv := parityServers(t)
 			checkCommon := func(where, text string) {
 				t.Helper()
-				for _, bad := range []string{
+				forbidden := append([]string{
 					bearerMarker,
 					secretMarker,
 					"<nil>",
@@ -1872,7 +1909,8 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 					`(операция \"\")`,
 					`"status":"deploying"`,
 					`"status": "deploying"`,
-				} {
+				}, tc.forbidExtra...)
+				for _, bad := range forbidden {
 					if strings.Contains(text, bad) {
 						t.Errorf("%s contains forbidden %q:\n%s", where, bad, text)
 					}
@@ -1887,12 +1925,12 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 				forgetRun(w)
 				t.Setenv("EVO_LANG", lang)
 				i18n.SetLang(lang)
-				code, out, errOut := runCLI(t, "", "ca", "deploy", "qa-demo", "--image", "nginx:1.27", "--yes")
+				code, out, errOut := runCLI(t, "", "ca", "deploy", "ca-operr-demo", "--image", "nginx:1.27", "--yes")
 				if code != clerrors.ExitAPI {
 					t.Errorf("CLI %s exit = %d, want %d (stdout=%q stderr=%q)", lang, code, clerrors.ExitAPI, out, errOut)
 				}
 				checkCommon("CLI "+lang, out+"\n"+errOut)
-				if tc.wantCode13 && !strings.Contains(errOut, "13") && !tc.wantRedacted && !tc.wantNoOpIDInDetail {
+				if tc.wantCode13 && !strings.Contains(errOut, "13") {
 					t.Errorf("CLI %s expected code 13 in stderr:\n%s", lang, errOut)
 				}
 			}
@@ -1901,7 +1939,7 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 			forgetRun(w)
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
-			codeJSON, outJSON, errJSON := runCLI(t, "", "ca", "deploy", "qa-demo", "--image", "nginx:1.27", "--yes", "--json")
+			codeJSON, outJSON, errJSON := runCLI(t, "", "ca", "deploy", "ca-operr-demo", "--image", "nginx:1.27", "--yes", "--json")
 			if codeJSON != clerrors.ExitAPI {
 				t.Errorf("CLI --json exit = %d, want %d (stdout=%q stderr=%q)", codeJSON, clerrors.ExitAPI, outJSON, errJSON)
 			}
@@ -1923,6 +1961,9 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 			if tc.wantCode13 && details["platform_code"] != float64(13) {
 				t.Errorf("CLI --json details.platform_code = %v, want 13 (%s)", details["platform_code"], errJSON)
 			}
+			if tc.wantNoCode && details["platform_code"] != nil {
+				t.Errorf("CLI --json unexpected details.platform_code = %v (%s)", details["platform_code"], errJSON)
+			}
 			if tc.wantOpIDInDetail != "" && details["operation_id"] != tc.wantOpIDInDetail {
 				t.Errorf("CLI --json details.operation_id = %v, want %q (%s)", details["operation_id"], tc.wantOpIDInDetail, errJSON)
 			}
@@ -1935,7 +1976,7 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
 			mcpRaw := string(stdioRaw(t, srv.stdio, "ca_deploy", map[string]any{
-				"name":      "qa-demo",
+				"name":      "ca-operr-demo",
 				"image":     "nginx:1.27",
 				"confirmed": true,
 			}))
@@ -1963,6 +2004,9 @@ func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfac
 			}
 			if untrusted, _ := mcpPayload["_untrusted"].([]any); len(untrusted) == 0 {
 				t.Errorf("MCP stdio missing _untrusted: %s", mcpEnv.Result.Content[0].Text)
+			}
+			if tc.wantNoCode && mcpPayload["platform_code"] != nil {
+				t.Errorf("MCP stdio unexpected platform_code = %v (%s)", mcpPayload["platform_code"], mcpEnv.Result.Content[0].Text)
 			}
 			if tc.wantNoOpIDInDetail && mcpPayload["operation_id"] != nil {
 				t.Errorf("MCP stdio unexpected operation_id = %v (%s)", mcpPayload["operation_id"], mcpEnv.Result.Content[0].Text)

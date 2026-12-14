@@ -220,9 +220,9 @@ func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan
 		}
 		op, err := cli.Create(ctx, req)
 		if err == nil && op != nil {
-			if msg, code, failed := opFailure(op.Error); failed {
-				opID := sanitizeOpID(ctx, op.ID)
-				detail, cleanCode := formatOpFailureDetail(ctx, msg, code)
+			if _, code, failed := opFailure(op.Error); failed {
+				opID := safeOpID(ctx, op.ID)
+				detail, cleanCode := formatSafeOpFailureDetail(ctx, code)
 				opSuffix := ""
 				if opID != "" {
 					opSuffix = i18n.Tf(" (operation %s)", " (операция %s)", quoteCloud(opID))
@@ -244,7 +244,7 @@ func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan
 		}
 		opID := ""
 		if op != nil {
-			opID = strings.TrimSpace(op.ID)
+			opID, _ = nonPlaceholderCloudID(op.ID)
 		}
 		if err != nil || opID == "" {
 			if err == nil {
@@ -432,7 +432,7 @@ func caStartStopAnswer(ctx context.Context, cli *containerapp.Client, name, acti
 	}
 	// An answer with no operation (no id, not done) says nothing of the
 	// command: the state of the app is not known («Риск», conclusion 227).
-	if op.ID == "" {
+	if _, ok := validCloudID(op.ID); !ok {
 		status = "waiting"
 		note = i18n.T("Cloud.ru answered no operation: whether the command is carried out is not known. ca_get shows the state of the app.",
 			"Cloud.ru не вернул операцию: выполняется ли команда, неизвестно. Состояние приложения показывает ca_get.")

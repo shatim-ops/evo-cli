@@ -1300,10 +1300,12 @@ func answerOperationID(text string) string {
 	if json.Unmarshal([]byte(text), &m) != nil {
 		return ""
 	}
-	if id, _ := m["operation_id"].(string); strings.TrimSpace(id) != "" {
-		return strings.TrimSpace(id)
+	if id, ok := validCloudID(stringArg(m, "operation_id")); ok {
+		return id
 	}
 	op, _ := m["operation"].(map[string]any)
-	id, _ := op["id"].(string)
-	return strings.TrimSpace(id)
+	if id, ok := validCloudID(stringArg(op, "id")); ok {
+		return id
+	}
+	return ""
 }
