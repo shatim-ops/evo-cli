@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/shatim-ops/evo-cli/internal/engine"
 )
 
 // quoteCloud is a value the cloud gave — a resource's name — as evo's own
@@ -21,6 +23,10 @@ import (
 // the agent. Data fields keep the value as the cloud has it (process audit
 // 1.2.1, П9; TestUntrustedNames_OneLineInText).
 func quoteCloud(s string) string { return strconv.Quote(s) }
+
+// shellQuoteCLI delegates to engine.ShellQuoteCLI so CLI command hints share
+// one quoting implementation across engine and tools.
+func shellQuoteCLI(s string) (string, bool) { return engine.ShellQuoteCLI(s) }
 
 // untrustedAnswer declares what of a tool's answer evo did not write.
 // Fields are the answer fields with that text: the answer lists those it
