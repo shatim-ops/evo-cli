@@ -426,7 +426,7 @@ func stepMissing(job *stack.Job, st *stack.Step, why, check, reason string) bool
 		"%s: resource %s of the step %s: %s, %d times since %s; no new one was made. "+
 			"Whether it is there, %s tells; stack_destroy of this job removes what the job made by id, and one that is not there any more is not an error to it — whether to remove it, ask the person; "+
 			"a new plan with the same names is refused while that resource is there",
-		st.Key, st.ResourceID, what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
+		st.Key, quoteCloud(st.ResourceID), what, why, st.Missing, st.MissingSince.UTC().Format(time.RFC3339), check))
 	return true
 }
 
@@ -457,7 +457,7 @@ func (s *Registry) stepRead(ctx context.Context, st *stack.Step) (found, ok bool
 	if len(reads) == 0 {
 		return false, false, "", ""
 	}
-	check = reads[0].tool + " " + reads[0].arg + "=" + st.ResourceID
+	check = reads[0].tool + " " + reads[0].arg + "=" + quoteCloud(st.ResourceID)
 	for _, r := range reads {
 		res, err := s.callTool(ctx, r.tool, map[string]any{r.arg: st.ResourceID})
 		if err == nil {
@@ -595,7 +595,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 							if reason == "" {
 								reason = clierrors.CodeAPIError
 							}
-							check := fmt.Sprintf("%s %s=%s", st.StatusTool, st.StatusArg, st.ResourceID)
+							check := fmt.Sprintf("%s %s=%s", st.StatusTool, st.StatusArg, quoteCloud(st.ResourceID))
 							if stepMissing(job, st, st.StatusTool+" answers "+reason, check, reason) {
 								return
 							}
@@ -617,7 +617,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 								failStep(job, st, clierrors.CodeAPIError, fmt.Sprintf("%s: cluster reached terminal status %s", st.Key, quoteCloud(status)))
 								return
 							default:
-								st.Detail = "status=" + status
+								st.Detail = "status=" + quoteCloud(status)
 							}
 						}
 					}
@@ -769,15 +769,15 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					switch {
 					case st.ResourceID == "":
 					case reason == clierrors.CodeVMNotFound:
-						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step is gone; no new one was made)", st.Key, err.Error(), st.ResourceID))
+						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step is gone; no new one was made)", st.Key, err.Error(), quoteCloud(st.ResourceID)))
 						return
 					case reason == clierrors.CodeNotFound:
-						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step kept for stack_destroy; no new one was made)", st.Key, err.Error(), st.ResourceID))
+						failStep(job, st, reason, fmt.Sprintf("%s: %s (resource %s of the step kept for stack_destroy; no new one was made)", st.Key, err.Error(), quoteCloud(st.ResourceID)))
 						return
 					}
 					if ex := firstStr(res, "existing_id"); ex != "" && !resumed {
 						failStep(job, st, reason, fmt.Sprintf("%s: %s — rename it in the manifest, or remove the existing one (%s); "+
-							"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), ex))
+							"if an earlier attempt of this step created it, delete it or keep it: the stack does not adopt it by name", st.Key, err.Error(), quoteCloud(ex)))
 						return
 					}
 					// The cloud refused the create on purpose — the call is
@@ -821,7 +821,7 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					// crank repeats provision, which adopts the VM and
 					// finishes it. No attempt is used.
 					st.ResourceID = firstStr(res, "vm_id")
-					st.Detail = fmt.Sprintf("VM %s is %s; the next stack_status finishes it", st.ResourceID, firstStr(res, "vm_status"))
+					st.Detail = fmt.Sprintf("VM %s is %s; the next stack_status finishes it", quoteCloud(st.ResourceID), quoteCloud(firstStr(res, "vm_status")))
 					continue
 				}
 				if st.ReadyKind == "" {
