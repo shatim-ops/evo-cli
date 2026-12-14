@@ -135,7 +135,7 @@ func (c *failRulesCloud) AddSecurityGroupRule(_ context.Context, _, _ string, r 
 		return nil, &provision.StatusError{Status: 422, Body: `{"code":"bad_rule","message":"rule refused for ` + r.PortRange + `"}`}
 	}
 	c.added = append(c.added, r.PortRange)
-	return &provision.SGRule{ID: "r-" + r.PortRange}, nil
+	return &provision.SGRule{ID: "r-" + r.PortRange, State: "created"}, nil
 }
 
 func failRulesRegistry(t *testing.T, cloud provision.CloudAPI) *Registry {

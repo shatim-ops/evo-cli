@@ -119,14 +119,24 @@ func wrapOwnImagesErr(err error) error {
 // isSharedImage reports whether an image declares itself public or Marketplace,
 // taking precedence over any publisher project_id carried on the card.
 func isSharedImage(typ string, public bool) bool {
-	return public || typ == provision.ImageTypePublic || typ == provision.ImageTypeMarketplace
+	return public || strings.EqualFold(typ, provision.ImageTypePublic) || strings.EqualFold(typ, provision.ImageTypeMarketplace)
 }
 
 func isPrivateImage(img *provision.Image) bool {
 	if img == nil || isSharedImage(img.Type, img.Public) {
 		return false
 	}
-	return img.Type == provision.ImageTypePrivate || img.ProjectID != ""
+	return strings.EqualFold(img.Type, provision.ImageTypePrivate) || img.ProjectID != ""
+}
+
+// IsProjectPrivate reports whether an image returned from ListImagesInProject
+// belongs to the project's own private images rather than the shared catalogue.
+// An empty type without public=true is treated as private, matching Catalog.
+func IsProjectPrivate(img *provision.Image) bool {
+	if img == nil || isSharedImage(img.Type, img.Public) {
+		return false
+	}
+	return img.Type == "" || strings.EqualFold(img.Type, provision.ImageTypePrivate)
 }
 
 // MaskedImageList reports a first-page service 404 concealing an empty or
@@ -172,7 +182,7 @@ func (c Catalog) fetch(ctx context.Context, query string, f Filter, forSelection
 				continue
 			}
 			seen[img.ID] = true
-			if private && img.Type == "" {
+			if private && img.Type == "" && !img.Public {
 				img.Type = provision.ImageTypePrivate
 			}
 			out = append(out, img)
