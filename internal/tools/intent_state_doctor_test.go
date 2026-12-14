@@ -35,8 +35,9 @@ import (
 // resource_type, or one still creating / in error leaves the intent open.
 func TestIntentState_DoctorBackupByNameRequiresTargetAndCreatedState(t *testing.T) {
 	const (
-		diskA = "00000000-0000-4000-8000-0000000000a1"
-		diskB = "00000000-0000-4000-8000-0000000000b2"
+		diskA  = "00000000-0000-4000-8000-0000000000a1"
+		diskB  = "00000000-0000-4000-8000-0000000000b2"
+		bkMine = "00000000-0000-4000-8000-0000000000c1"
 	)
 	for _, tc := range []struct {
 		name        string
@@ -126,7 +127,7 @@ func TestIntentState_DoctorBackupByNameRequiresTargetAndCreatedState(t *testing.
 		{
 			name:        "same disk with resource_type disk created closes intent and logs backup id",
 			target:      "disk_id=" + diskA,
-			listReply:   `{"backups":[{"id":"b-other","name":"daily","resource_id":"` + diskB + `","resource_type":"disk","state":"created"},{"id":"b-mine","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"created"}]}`,
+			listReply:   `{"backups":[{"id":"b-other","name":"daily","resource_id":"` + diskB + `","resource_type":"disk","state":"created"},{"id":"` + bkMine + `","name":"daily","resource_id":"` + diskA + `","resource_type":"disk","state":"created"}]}`,
 			wantStatus:  CheckOK,
 			wantPending: 0,
 			wantFound:   true,
@@ -151,8 +152,8 @@ func TestIntentState_DoctorBackupByNameRequiresTargetAndCreatedState(t *testing.
 				t.Fatal(err)
 			}
 			if tc.wantFound {
-				if len(j.Lines) != 1 || j.Lines[0].IntentID != in.ID || j.Lines[0].Outcome != history.Found || j.Lines[0].ResourceID != "b-mine" {
-					t.Errorf("journal lines = %+v, want Found b-mine", j.Lines)
+				if len(j.Lines) != 1 || j.Lines[0].IntentID != in.ID || j.Lines[0].Outcome != history.Found || j.Lines[0].ResourceID != bkMine {
+					t.Errorf("journal lines = %+v, want Found %s", j.Lines, bkMine)
 				}
 			} else if len(j.Lines) != 0 {
 				t.Errorf("open intent wrote unexpected journal lines: %+v", j.Lines)

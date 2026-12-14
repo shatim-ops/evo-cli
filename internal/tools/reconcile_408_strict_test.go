@@ -30,6 +30,7 @@ import (
 func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *testing.T) {
 	const diskUUIDUpper = "11111111-2222-4333-8444-5555555555AA"
 	const diskUUIDLower = "11111111-2222-4333-8444-5555555555aa"
+	const bkOK = "22222222-2222-4333-8444-555555555501"
 
 	cases := []struct {
 		name        string
@@ -70,10 +71,10 @@ func TestBackupCreate_408SharedMatcherRejectsAmbiguousAndIncompleteSource(t *tes
 		},
 		{
 			name:        "unique exact match with uppercase/lowercase UUID recovers backup_id",
-			afterList:   `{"items":[{"id":"bk-ok","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`,
+			afterList:   `{"items":[{"id":"` + bkOK + `","name":"snap","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`,
 			wantErr:     false,
 			wantPending: 0,
-			wantID:      "bk-ok",
+			wantID:      bkOK,
 		},
 	}
 
@@ -408,6 +409,7 @@ func TestSGRuleCreate_DefiniteRefusalDoesNotAdoptConcurrentRule_409StillAlreadyE
 func TestDoctor_BackupCreate_IncompleteEvidenceAndUUIDCase(t *testing.T) {
 	const diskUUIDUpper = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
 	const diskUUIDLower = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	const bkUUIDOK = "22222222-2222-4333-8444-555555555502"
 
 	cases := []struct {
 		name        string
@@ -445,7 +447,7 @@ func TestDoctor_BackupCreate_IncompleteEvidenceAndUUIDCase(t *testing.T) {
 			name:   "same disk UUID in uppercase intent and lowercase API matches and closes",
 			target: "disk_id=" + diskUUIDUpper,
 			backups: []any{
-				map[string]any{"id": "bk-uuid-ok", "name": "daily", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
+				map[string]any{"id": bkUUIDOK, "name": "daily", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
 			},
 			wantPending: 0,
 		},

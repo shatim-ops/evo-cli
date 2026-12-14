@@ -499,7 +499,7 @@ func (s *Registry) planBackupCreate(ctx context.Context, args map[string]any) (*
 	// Strict reconciliation shared across pre-create checks, post-send recovery,
 	// and doctor: requires exact source (canonical resource_id + resource_type),
 	// uniqueness (no duplicate or unknown-source same-name rows), and a usable
-	// non-blank backup id.
+	// UUID backup id.
 	recoverSource := func(ctx context.Context) ([]map[string]any, error) {
 		rows, err := listRows(ctx)
 		if err != nil {
@@ -584,22 +584,36 @@ const (
 	backupSourceExact
 )
 
+func knownBackupSourceType(kind string) bool {
+	return kind == "disk" || kind == "virtual_machine"
+}
+
+// usableBackupID trims raw and verifies that it is a strict UUID accepted by
+// backup_get and backup_delete (D132).
+func usableBackupID(raw string) (string, bool) {
+	id := strings.TrimSpace(raw)
+	return id, isUUID(id)
+}
+
 // classifyBackupSource checks whether a backup_list row belongs to the source
-// (wantType + canonical wantID). Missing resource_id or resource_type is
-// classified as unknown rather than different so ambiguous rows are never
-// silently discarded.
+// (wantType + canonical wantID). Missing resource_id or missing/unknown
+// resource_type is classified as unknown rather than different so ambiguous
+// rows are never silently discarded.
 func classifyBackupSource(row map[string]any, wantType, wantID string) backupSourceMatch {
 	wantID = projectscope.Canonical(wantID)
 	wantType = strings.TrimSpace(wantType)
-	if wantType == "" || wantID == "" {
+	if !knownBackupSourceType(wantType) || wantID == "" {
 		return backupSourceUnknown
 	}
 	gotID := projectscope.Canonical(stringArg(row, "resource_id"))
 	gotType := strings.TrimSpace(stringArg(row, "resource_type"))
-	if (gotID != "" && gotID != wantID) || (gotType != "" && gotType != wantType) {
+	if gotID != "" && gotID != wantID {
 		return backupSourceDifferent
 	}
-	if gotID == "" || gotType == "" {
+	if knownBackupSourceType(gotType) && gotType != wantType {
+		return backupSourceDifferent
+	}
+	if gotID == "" || !knownBackupSourceType(gotType) {
 		return backupSourceUnknown
 	}
 	return backupSourceExact
@@ -651,8 +665,8 @@ func backupMissingIDError(name string) error {
 // resolveBackupCreateMatch evaluates backup_list rows against the requested
 // backup name and source using matchBackupCreateRows (shared with doctor).
 // It returns (nil, nil) when no live backup could match, a normalized row with
-// a trimmed non-blank id when a unique exact match exists, or a diagnostic
-// API_ERROR on ambiguity, incomplete source details, or an unusable blank id.
+// a trimmed valid UUID id when a unique exact match exists, or a diagnostic
+// API_ERROR on ambiguity, incomplete/unknown source details, or an unusable id.
 func resolveBackupCreateMatch(rows []map[string]any, name, wantType, wantID string) (map[string]any, error) {
 	match := matchBackupCreateRows(rows, name, wantType, wantID)
 	switch {
@@ -677,8 +691,8 @@ func resolveBackupCreateMatch(rows []map[string]any, name, wantType, wantID stri
 				"Проверьте список и карточку копий (evo backup list, evo backup get) перед повтором или выберите другое имя."))
 	}
 	row := match.exact[0]
-	rid := strings.TrimSpace(stringArg(row, "id"))
-	if rid == "" {
+	rid, ok := usableBackupID(stringArg(row, "id"))
+	if !ok {
 		return nil, backupMissingIDError(name)
 	}
 	return map[string]any{
@@ -697,8 +711,8 @@ func resolveBackupCreateMatch(rows []map[string]any, name, wantType, wantID stri
 // call waits for it to go, or takes another name. None is a success that
 // would let an agent change the resource «under a backup» it has not got.
 func backupOfTheName(b map[string]any) (string, bool) {
-	id := strings.TrimSpace(stringArg(b, "id"))
-	if id == "" {
+	id, ok := usableBackupID(stringArg(b, "id"))
+	if !ok {
 		return errResult(backupMissingIDError(stringArg(b, "name"))), true
 	}
 	st, _ := b["status"].(string)

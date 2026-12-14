@@ -111,6 +111,10 @@ func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testin
 			name:     "null_resource_type",
 			itemJSON: `{"id":"` + bkID + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":null}}`,
 		},
+		{
+			name:     "unknown_resource_type",
+			itemJSON: `{"id":"` + bkID + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"unknown"}}`,
+		},
 	}
 
 	defer i18n.SetLang(i18n.Lang())
@@ -272,41 +276,64 @@ func TestBackupCreate_CLIMCP_BlankIDAndOrderIndependence(t *testing.T) {
 
 	defer i18n.SetLang(i18n.Lang())
 
-	t.Run("single_blank_id_refused_in_cli_and_mcp", func(t *testing.T) {
-		_, bw := withBackupHTTPWorld(t, diskUUIDLower)
-		t.Setenv("EVO_LANG", i18n.EN)
-		i18n.SetLang(i18n.EN)
-		bw.listHandler = func() string {
-			return `{"items":[{"id":" ","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`
-		}
+	for _, badID := range []struct {
+		name string
+		val  string
+	}{
+		{"space_id", " "},
+		{"not_uuid_id", "not-uuid"},
+	} {
+		t.Run("single_"+badID.name+"_refused_in_cli_mcp_and_doctor", func(t *testing.T) {
+			pw, bw := withBackupHTTPWorld(t, diskUUIDLower)
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			bw.listHandler = func() string {
+				return `{"items":[{"id":"` + badID.val + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}],"total":1}`
+			}
 
-		for _, flags := range [][]string{{"--json"}, {"--json", "--yes"}} {
+			for _, flags := range [][]string{{"--json"}, {"--json", "--yes"}} {
+				newProcess()
+				args := append(flags, "backup", "create", "mycopy", "--disk-id", diskUUIDUpper, "--wait=false")
+				code, stdout, stderr := runCLI(t, "", args...)
+				c, reason, msg := cliJSONError(t, stderr)
+				if code != clerrors.ExitAPI || c != clerrors.ExitAPI || reason != clerrors.CodeAPIError || strings.TrimSpace(stdout) != "" {
+					t.Fatalf("cli %v: exit=%d err=(%d,%s,%q) stdout=%q", flags, code, c, reason, msg, stdout)
+				}
+			}
+
+			for _, confirmed := range []bool{false, true} {
+				ans := callStdioTool(t, "backup_create", map[string]any{
+					"disk_id":   diskUUIDUpper,
+					"name":      "mycopy",
+					"confirmed": confirmed,
+					"wait":      false,
+				})
+				got := parseObject(ans.text)
+				if !ans.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] == "already_exists" {
+					t.Fatalf("mcp confirmed=%v: want API_ERROR (not already_exists), got isErr=%v text=%s", confirmed, ans.isErr, ans.text)
+				}
+			}
+
+			if n := bw.posts.Load(); n != 0 {
+				t.Errorf("POST count = %d, want 0", n)
+			}
+
+			dir := intent.Dir(pw.dir)
+			if _, err := intent.Open(dir, intent.Intent{
+				Tool: "backup_create", Name: "mycopy", Target: "disk_id=" + diskUUIDUpper, ProjectID: pvProject,
+			}); err != nil {
+				t.Fatal(err)
+			}
 			newProcess()
-			args := append(flags, "backup", "create", "mycopy", "--disk-id", diskUUIDUpper, "--wait=false")
-			code, stdout, stderr := runCLI(t, "", args...)
-			c, reason, msg := cliJSONError(t, stderr)
-			if code != clerrors.ExitAPI || c != clerrors.ExitAPI || reason != clerrors.CodeAPIError || strings.TrimSpace(stdout) != "" {
-				t.Fatalf("cli %v: exit=%d err=(%d,%s,%q) stdout=%q", flags, code, c, reason, msg, stdout)
+			_, docOut, docErr := runCLI(t, "", "--json", "doctor")
+			if pending := intent.Pending(dir); len(pending) != 1 {
+				t.Fatalf("doctor: pending intents = %d, want 1 (stdout=%s stderr=%s)", len(pending), docOut, docErr)
 			}
-		}
-
-		for _, confirmed := range []bool{false, true} {
-			ans := callStdioTool(t, "backup_create", map[string]any{
-				"disk_id":   diskUUIDUpper,
-				"name":      "mycopy",
-				"confirmed": confirmed,
-				"wait":      false,
-			})
-			got := parseObject(ans.text)
-			if !ans.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] == "already_exists" {
-				t.Fatalf("mcp confirmed=%v: want API_ERROR (not already_exists), got isErr=%v text=%s", confirmed, ans.isErr, ans.text)
+			if status := doctorCheckStatus(t, docOut, "pending operation"); status != "warn" {
+				t.Fatalf("doctor pending operation status = %q, want warn (stdout=%s)", status, docOut)
 			}
-		}
-
-		if n := bw.posts.Load(); n != 0 {
-			t.Errorf("POST count = %d, want 0", n)
-		}
-	})
+		})
+	}
 
 	pairs := []struct {
 		name string
@@ -327,6 +354,16 @@ func TestBackupCreate_CLIMCP_BlankIDAndOrderIndependence(t *testing.T) {
 			name: "exact_and_null_resource_type",
 			rowA: `{"id":"` + validID1 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`,
 			rowB: `{"id":"` + validID2 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":null}}`,
+		},
+		{
+			name: "exact_and_unknown_resource_type",
+			rowA: `{"id":"` + validID1 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`,
+			rowB: `{"id":"` + validID2 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"unknown"}}`,
+		},
+		{
+			name: "not_uuid_id_and_valid_uuid",
+			rowA: `{"id":"not-uuid","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`,
+			rowB: `{"id":"` + validID1 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`,
 		},
 	}
 
@@ -401,11 +438,74 @@ func TestBackupCreate_CLIMCP_BlankIDAndOrderIndependence(t *testing.T) {
 	}
 }
 
+func TestBackupCreate_CLI_DoctorRequiresCompleteListAndValidUUID(t *testing.T) {
+	const (
+		diskUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		bkUUID   = "11111111-1111-4111-8111-111111111111"
+	)
+	defer i18n.SetLang(i18n.Lang())
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	pw, bw := withBackupHTTPWorld(t, diskUUID)
+	dir := intent.Dir(pw.dir)
+	if _, err := intent.Open(dir, intent.Intent{
+		Tool: "backup_create", Name: "mycopy", Target: "disk_id=" + diskUUID, ProjectID: pvProject,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	item := `{"id":"` + bkUUID + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUID + `","resource_type":"disk"}}`
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing_total", `{"items":[` + item + `]}`},
+		{"null_total", `{"items":[` + item + `],"total":null}`},
+		{"null_offset", `{"items":[` + item + `],"total":1,"offset":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bw.mu.Lock()
+			bw.listHandler = func() string { return tc.body }
+			bw.mu.Unlock()
+			newProcess()
+			_, docOut, docErr := runCLI(t, "", "--json", "doctor")
+			if pending := intent.Pending(dir); len(pending) != 1 {
+				t.Fatalf("%s: pending intents = %d, want 1 (stdout=%s stderr=%s)", tc.name, len(pending), docOut, docErr)
+			}
+			if status := doctorCheckStatus(t, docOut, "pending operation"); status != "warn" {
+				t.Fatalf("%s: status = %q, want warn (stdout=%s)", tc.name, status, docOut)
+			}
+		})
+	}
+
+	// Complete list with valid UUID closes the intent with ok and backup_create returns already_exists.
+	bw.mu.Lock()
+	bw.listHandler = func() string { return `{"items":[` + item + `],"total":1}` }
+	bw.mu.Unlock()
+
+	newProcess()
+	code, stdout, stderr := runCLI(t, "", "--json", "--yes", "backup", "create", "mycopy", "--disk-id", diskUUID, "--wait=false")
+	if code != 0 || parseObject(stdout)["status"] != "already_exists" || parseObject(stdout)["backup_id"] != bkUUID {
+		t.Fatalf("valid UUID backup_create: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+
+	newProcess()
+	_, docOut, docErr := runCLI(t, "", "--json", "doctor")
+	if pending := intent.Pending(dir); len(pending) != 0 {
+		t.Fatalf("complete list doctor: pending intents = %d, want 0 (stdout=%s stderr=%s)", len(pending), docOut, docErr)
+	}
+	if status := doctorCheckStatus(t, docOut, "pending operation"); status != "ok" {
+		t.Fatalf("complete list doctor: status = %q, want ok (stdout=%s)", status, docOut)
+	}
+}
+
 func doctorCheckDetail(t *testing.T, rawJSON, checkName string) string {
 	t.Helper()
 	var report struct {
 		Checks []struct {
 			Name   string `json:"name"`
+			Status string `json:"status"`
 			Detail string `json:"detail"`
 		} `json:"checks"`
 	}
@@ -415,6 +515,25 @@ func doctorCheckDetail(t *testing.T, rawJSON, checkName string) string {
 	for _, c := range report.Checks {
 		if c.Name == checkName {
 			return c.Detail
+		}
+	}
+	return ""
+}
+
+func doctorCheckStatus(t *testing.T, rawJSON, checkName string) string {
+	t.Helper()
+	var report struct {
+		Checks []struct {
+			Name   string `json:"name"`
+			Status string `json:"status"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &report); err != nil {
+		t.Fatalf("doctor JSON invalid: %v (%s)", err, rawJSON)
+	}
+	for _, c := range report.Checks {
+		if c.Name == checkName {
+			return c.Status
 		}
 	}
 	return ""

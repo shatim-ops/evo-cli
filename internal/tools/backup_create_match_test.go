@@ -81,6 +81,13 @@ func TestBackupCreate_IncompleteSourceRejectedPreCreateAndAfter408(t *testing.T)
 			},
 		},
 		{
+			name:     "unknown resource_type",
+			itemJSON: `{"id":"` + bkID + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"unknown"}}`,
+			doctorRow: map[string]any{
+				"id": bkID, "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": "unknown",
+			},
+		},
+		{
 			name:     "missing resource_id",
 			itemJSON: `{"id":"` + bkID + `","name":"mycopy","state":"created","resource":{"resource_type":"disk"}}`,
 			doctorRow: map[string]any{
@@ -259,18 +266,18 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 	const validID2 = "22222222-2222-4222-8222-222222222222"
 
 	// Direct guard on backupOfTheName itself.
-	for _, blank := range []string{"", " ", "\t\n "} {
-		text, isErr := backupOfTheName(map[string]any{"id": blank, "name": "mycopy", "status": "created"})
+	for _, invalid := range []string{"", " ", "\t\n ", "not-uuid"} {
+		text, isErr := backupOfTheName(map[string]any{"id": invalid, "name": "mycopy", "status": "created"})
 		var m map[string]any
 		if err := json.Unmarshal([]byte(text), &m); err != nil {
-			t.Fatalf("backupOfTheName(%q): invalid JSON %v: %s", blank, err, text)
+			t.Fatalf("backupOfTheName(%q): invalid JSON %v: %s", invalid, err, text)
 		}
 		if !isErr || m["reason"] != clierrors.CodeAPIError || m["status"] == "already_exists" {
-			t.Errorf("backupOfTheName(%q): want API_ERROR not already_exists, got isErr=%v text=%s", blank, isErr, text)
+			t.Errorf("backupOfTheName(%q): want API_ERROR not already_exists, got isErr=%v text=%s", invalid, isErr, text)
 		}
 	}
 
-	// Single row with whitespace/empty ID must fail with API_ERROR (not already_exists).
+	// Single row with blank or non-UUID ID must fail with API_ERROR (not already_exists).
 	for _, tc := range []struct {
 		name string
 		id   string
@@ -278,6 +285,7 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 		{"space_id", " "},
 		{"empty_id", ""},
 		{"tabs_spaces_id", " \t "},
+		{"not_uuid_id", "not-uuid"},
 	} {
 		t.Run("single_"+tc.name, func(t *testing.T) {
 			itemJSON := `{"id":` + jsonString(t, tc.id) + `,"name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`
@@ -327,7 +335,10 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 			bJSON, _ := json.Marshal(map[string]any{"backups": []any{
 				map[string]any{"id": tc.id, "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
 			}})
-			_ = doctorCheckWithList(t, docReg, "backup_list", string(bJSON))
+			out := doctorCheckWithList(t, docReg, "backup_list", string(bJSON))
+			if out.Status != CheckWarn {
+				t.Errorf("doctor status = %v, want %v (%+v)", out.Status, CheckWarn, out)
+			}
 			if pending := intent.Pending(dir); len(pending) != 1 {
 				t.Errorf("doctor pending intents = %d, want 1", len(pending))
 			}
@@ -364,6 +375,20 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 			bAPI: `{"id":"` + validID2 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":null}}`,
 			aDoc: map[string]any{"id": validID1, "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
 			bDoc: map[string]any{"id": validID2, "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": nil},
+		},
+		{
+			name: "exact_and_unknown_resource_type",
+			aAPI: `{"id":"` + validID1 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`,
+			bAPI: `{"id":"` + validID2 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"unknown"}}`,
+			aDoc: map[string]any{"id": validID1, "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
+			bDoc: map[string]any{"id": validID2, "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": "unknown"},
+		},
+		{
+			name: "not_uuid_id_and_valid_uuid",
+			aAPI: `{"id":"not-uuid","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`,
+			bAPI: `{"id":"` + validID1 + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUIDLower + `","resource_type":"disk"}}`,
+			aDoc: map[string]any{"id": "not-uuid", "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
+			bDoc: map[string]any{"id": validID1, "name": "mycopy", "state": "created", "resource_id": diskUUIDLower, "resource_type": "disk"},
 		},
 		{
 			name: "two_valid_exact_matches",
@@ -479,6 +504,95 @@ func TestBackupCreate_BlankIDAndAmbiguityOrderIndependentAndConsistentWithDoctor
 			t.Errorf("POST count = %d, want 0", posts)
 		}
 	})
+}
+
+// Doctor reconciling a pending backup_create intent must require a complete
+// backup_list page (WithCompleteList): missing total, total: null, and
+// offset: null must all keep the intent open (CheckWarn), while a subsequent
+// complete page with total and a unique exact created UUID backup closes it
+// (CheckOK).
+func TestDoctor_BackupCreate_RequiresCompleteListPage(t *testing.T) {
+	const (
+		diskUUID = "11111111-2222-4333-8444-5555555555aa"
+		bkUUID   = "22222222-2222-4333-8444-5555555555bb"
+	)
+	item := `{"id":"` + bkUUID + `","name":"mycopy","state":"created","resource":{"resource_id":"` + diskUUID + `","resource_type":"disk"}}`
+
+	incompletePages := []struct {
+		name string
+		body string
+	}{
+		{"missing_total", `{"items":[` + item + `]}`},
+		{"null_total", `{"items":[` + item + `],"total":null}`},
+		{"null_offset", `{"items":[` + item + `],"total":1,"offset":null}`},
+	}
+
+	root := t.TempDir()
+	dir := intent.Dir(root)
+	if _, err := intent.Open(dir, intent.Intent{
+		Tool: "backup_create", Name: "mycopy", Target: "disk_id=" + diskUUID, ProjectID: raProject,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var replyBody string
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		if req.Method == http.MethodGet && req.URL.Path == "/api/v1/backups" {
+			mu.Lock()
+			body := replyBody
+			mu.Unlock()
+			_, _ = rec.WriteString(body)
+		} else {
+			rec.WriteHeader(http.StatusNotFound)
+		}
+		return rec.Result(), nil
+	})
+	r := newBackupMatchRegistry(t, rt, root)
+	eng, err := r.newEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	findPending := func(checks []DoctorCheck) (DoctorCheck, bool) {
+		for _, c := range checks {
+			if c.Name == "pending operation" {
+				return c, true
+			}
+		}
+		return DoctorCheck{}, false
+	}
+
+	for _, tc := range incompletePages {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			replyBody = tc.body
+			mu.Unlock()
+			checks := r.doctorRecords(t.Context(), root, eng, raProject)
+			chk, ok := findPending(checks)
+			if !ok || chk.Status != CheckWarn {
+				t.Fatalf("%s: want pending operation CheckWarn, got ok=%v check=%+v", tc.name, ok, chk)
+			}
+			if pending := intent.Pending(dir); len(pending) != 1 {
+				t.Fatalf("%s: pending intents = %d, want 1", tc.name, len(pending))
+			}
+		})
+	}
+
+	// Subsequent complete page with total settles and closes the intent.
+	mu.Lock()
+	replyBody = `{"items":[` + item + `],"total":1}`
+	mu.Unlock()
+	checks := r.doctorRecords(t.Context(), root, eng, raProject)
+	chk, ok := findPending(checks)
+	if !ok || chk.Status != CheckOK {
+		t.Fatalf("complete page: want pending operation CheckOK, got ok=%v check=%+v", ok, chk)
+	}
+	if pending := intent.Pending(dir); len(pending) != 0 {
+		t.Fatalf("complete page: pending intents = %d, want 0", len(pending))
+	}
 }
 
 func jsonString(t *testing.T, s string) string {

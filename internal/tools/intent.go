@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -1747,7 +1748,7 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && in.ProjectID != "" {
 		listArgs["project_id"] = in.ProjectID
 	}
-	text, isErr := t.Handler(ctx, listArgs)
+	text, isErr := t.Handler(provision.WithCompleteList(ctx), listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
 		return "", false, ""
@@ -1777,16 +1778,13 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 			"backup_list показывает %s без полных данных источника (resource_id/resource_type). Запись остаётся открытой.", quoteCloud(in.Name)), false, ""
 	case len(match.exact) == 1:
 		row := match.exact[0]
-		listed := strings.TrimSpace(stringArg(row, "id"))
+		listed, ok := usableBackupID(stringArg(row, "id"))
 		listedState := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
-		idPart := ""
-		if listed != "" {
-			idPart = i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
-		}
-		if listed == "" {
+		if !ok {
 			return i18n.Tf("backup_list lists %s without a usable backup ID. The record remains open.",
 				"backup_list показывает %s без пригодного ID резервной копии. Запись остаётся открытой.", quoteCloud(in.Name)), false, ""
 		}
+		idPart := i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
 		if strings.ToLower(strings.TrimSpace(listedState)) == "created" {
 			return i18n.Tf("backup_list lists %s%s: the create took effect; the record is closed",
 				"backup_list показывает %s%s: создание прошло; запись закрыта", quoteCloud(in.Name), idPart), true, listed
