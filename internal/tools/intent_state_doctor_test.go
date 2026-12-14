@@ -40,8 +40,8 @@ func TestIntentState_DoctorBackupByNameRequiresTargetAndCreatedState(t *testing.
 		bkMine = "00000000-0000-4000-8000-0000000000c1"
 	)
 	for _, tc := range []struct {
-		name        string
-		target      string
+		name           string
+		target         string
 		listReply      string
 		wantStatus     string
 		wantPending    int
