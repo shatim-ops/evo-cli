@@ -1021,6 +1021,13 @@ func TestEchoesActiveSecret(t *testing.T) {
 		{name: "short secret wrapped upper", val: "REQ-AB-1", extra: []string{shortSecret}, want: true},
 		{name: "jwt-like token", val: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig123456", want: true},
 		{name: "UUID that itself is active secret", val: validUUID, extra: []string{validUUID}, want: true},
+		{name: "independent UUID preserved alongside active UUID secret", val: validUUID, extra: []string{"9a8b7c6d-1111-4222-8333-444444444444"}, want: false},
+		{name: "UUID sharing 12-byte leading prefix with active UUID secret", val: "4f1d2c3b-0000-4000-8000-00000000ffff", extra: []string{validUUID}, want: true},
+		{name: "UUID sharing case-variant 12-byte leading prefix with active UUID secret", val: "4F1D2C3B-0000-4000-8000-00000000FFFF", extra: []string{validUUID}, want: true},
+		{name: "UUID embedding 12-byte leading prefix of long active secret", val: "11111111-2222-4333-8444-deadbeef1234", extra: []string{"deadbeef12345678"}, want: true},
+		{name: "UUID embedding case-variant 12-byte leading prefix of long active secret", val: "11111111-2222-4333-8444-deadbeef1234", extra: []string{"DEADBEEF12345678"}, want: true},
+		{name: "UUID embedding 8-byte leading prefix of 10-byte active secret", val: "abcdef01-2222-4333-8444-555555555555", extra: []string{"abcdef0123"}, want: true},
+		{name: "UUID embedding 7-byte leading prefix of 8-byte active secret", val: "11111111-2222-4333-8444-abcdef099999", extra: []string{"abcdef01"}, want: true},
 	}
 
 	for _, tc := range cases {
@@ -1030,6 +1037,36 @@ func TestEchoesActiveSecret(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rotated process secret prefix inside UUID", func(t *testing.T) {
+		isolateProcessSecrets(t)
+		const (
+			rotatedUUIDSecret = "7a6b5c4d-1234-4567-89ab-000000001111"
+			rotatedHexSecret  = "cafebabe98765432"
+			independentUUID   = "12345678-0000-4000-8000-00000000abcd"
+		)
+		RegisterProcessSecret(rotatedUUIDSecret)
+		RegisterProcessSecret(rotatedHexSecret)
+
+		if EchoesActiveSecret(independentUUID) {
+			t.Errorf("independent UUID %q was falsely flagged", independentUUID)
+		}
+		if got := SanitizeCloudIdentifier(independentUUID); got != independentUUID {
+			t.Errorf("SanitizeCloudIdentifier(%q) = %q, want preserved", independentUUID, got)
+		}
+		for _, leaked := range []string{
+			rotatedUUIDSecret,
+			"7a6b5c4d-1234-4567-89ab-ffffffffffff",
+			"11111111-2222-4333-8444-cafebabe9876",
+		} {
+			if !EchoesActiveSecret(leaked) {
+				t.Errorf("EchoesActiveSecret(%q) = false, want true", leaked)
+			}
+			if got := SanitizeCloudIdentifier(leaked); got != redactedPlaceholder {
+				t.Errorf("SanitizeCloudIdentifier(%q) = %q, want %q", leaked, got, redactedPlaceholder)
+			}
+		}
+	})
 }
 
 func TestSanitizeCloudBody_TruncatedActiveSecretPrefixes(t *testing.T) {
@@ -1116,6 +1153,7 @@ func TestSanitizeCloudBody_TruncatedActiveSecretPrefixes(t *testing.T) {
 			`{"message":"invalid parameter","request_id":"4f1d2c3b-0000-4000-8000-00000000b400"}`,
 			`quota exceeded for vm (4f1d2c3b-0000-4000-8000-00000000c0de)`,
 			`{"message":"key public-key-id-123456 is disabled"}`,
+			`invalid Bearer token: expired`,
 		}
 		for _, ctrl := range controls {
 			if got := SanitizeCloudBody(ctrl); got != ctrl {
@@ -1123,4 +1161,48 @@ func TestSanitizeCloudBody_TruncatedActiveSecretPrefixes(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSanitizeCloudBody_GenericSecretAssignmentsAndNestedJSON(t *testing.T) {
+	const (
+		secVal = "synth-secret-val-918273"
+		tokVal = "synth-token-val-465748"
+		pwdVal = "synth-pass-val-392019"
+	)
+
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{
+			name: "plain_key_value_assignments",
+			in:   fmt.Sprintf("upstream rejected secret=%s token=%s password=%s", secVal, tokVal, pwdVal),
+		},
+		{
+			name: "quoted_key_value_assignments",
+			in:   fmt.Sprintf(`failed: secret="%s" token='%s' password="%s"`, secVal, tokVal, pwdVal),
+		},
+		{
+			name: "nested_json_in_message_field",
+			in:   fmt.Sprintf(`{"error":{"code":13,"message":"{\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, pwdVal, secVal, tokVal),
+		},
+		{
+			name: "prefixed_embedded_json_in_message_field",
+			in:   fmt.Sprintf(`{"error":{"code":13,"message":"upstream failed: {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, pwdVal, secVal, tokVal),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeCloudBody(tc.in)
+			for _, bad := range []string{secVal, tokVal, pwdVal} {
+				if strings.Contains(got, bad) {
+					t.Errorf("leaked %q in %q", bad, got)
+				}
+			}
+			if !strings.Contains(got, "[REDACTED]") {
+				t.Errorf("expected [REDACTED] in %q", got)
+			}
+		})
+	}
 }

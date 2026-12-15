@@ -30,6 +30,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -114,6 +115,13 @@ type Registry struct {
 	// jobLocks serialize the stack tools per job_id (see lockJob).
 	jobMu    sync.Mutex
 	jobLocks map[string]*sync.Mutex
+
+	// standaloneDeleteMu serializes standalone vpc_route_delete receipt checks
+	// and tracks in-flight standalone deletes so concurrent repeats do not send
+	// a second DELETE before the first completes.
+	standaloneDeleteMu  sync.Mutex
+	standaloneDeleteSeq uint64
+	standaloneDeletes   map[string]standaloneInFlight
 
 	// readOnly: SetReadOnly was called; stack_status advances no stack,
 	// deploy_plan writes no deploy key and no plan.
@@ -1131,46 +1139,79 @@ func (r *Registry) budgeted(name string, next Handler) Handler {
 	}
 }
 
+var (
+	toolTemplatesOnce sync.Once
+	toolTemplates     []Tool
+	toolTemplateIndex map[string]int
+)
+
+func staticToolTemplates() ([]Tool, map[string]int) {
+	toolTemplatesOnce.Do(func() {
+		tools := registerTools()
+		idx := make(map[string]int, len(tools))
+		for i := range tools {
+			t := &tools[i]
+			t.Decl = decls[t.Name]
+			t.Group = groupOf(t.Name)
+			t.Mutating = isMutating(*t)
+			t.InputSchema["additionalProperties"] = false
+			if !takesConsent(*t) {
+				// checkArgs accepts and ignores confirmed on these tools. Keep
+				// it outside properties, which declares actual consent gates.
+				t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
+			}
+			if networkCreate(t.Name) {
+				declareRetryConfirmation(*t)
+			}
+			if t.Decl.Irreversible {
+				declarePreviewID(*t)
+			}
+			if takesConsent(*t) && t.Decl.PartialConsent == nil {
+				t.Description += " " + consentText(t.Name)
+			}
+			if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
+				t.Description += " " + untrustedOutputNote
+			}
+			t.CLI = t.Decl.CLI
+			ru := t.Decl.RU
+			t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
+			t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
+			spec := listSpecs[t.Name]
+			spec.declare(t)
+			noEmptyValue(t, scopeArgs...)
+			noEmptyValue(t, t.Decl.Place...)
+			noEmptyValue(t, t.Decl.Source...)
+			noEmptyValue(t, t.Decl.Choice...)
+			noEmptyValue(t, spec.own...)
+			declareLegacyAliases(t)
+			idx[t.Name] = i
+		}
+		toolTemplates = tools
+		toolTemplateIndex = idx
+	})
+	return toolTemplates, toolTemplateIndex
+}
+
 // New builds the registry. factory is called by handlers that need an
 // engine (credentials, project, region).
 func New(factory EngineFactory) *Registry {
-	r := &Registry{newEngine: factory}
-	r.registerTools()
+	templates, _ := staticToolTemplates()
+	r := &Registry{
+		newEngine: factory,
+		tools:     slices.Clone(templates),
+		unchecked: make(map[string]Handler, len(templates)),
+	}
+	r.registerHandlers()
 	for i := range r.tools {
 		t := &r.tools[i]
 		t.Decl = decls[t.Name]
-		t.Group = groupOf(t.Name)
-		t.Mutating = isMutating(*t)
-		t.InputSchema["additionalProperties"] = false
-		if !takesConsent(*t) {
-			// checkArgs accepts and ignores confirmed on these tools. Keep
-			// it outside properties, which declares actual consent gates.
-			t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
-		}
-		if networkCreate(t.Name) {
-			declareRetryConfirmation(*t)
-		}
-		if t.Decl.Irreversible {
-			declarePreviewID(*t)
-		}
-		if takesConsent(*t) && t.Decl.PartialConsent == nil {
-			t.Description += " " + consentText(t.Name)
-		}
-		if t.UntrustedOutput = t.Decl.Untrusted.workload; t.UntrustedOutput {
-			t.Description += " " + untrustedOutputNote
-		}
-		t.CLI = t.Decl.CLI
-		ru := t.Decl.RU
-		t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
-		t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
+		// Deep-clone every tool's mutable schema tree and arg descriptions so
+		// independent Registry instances share no maps or slices, while
+		// callers that already copied Tool from this Registry still see
+		// in-place SetProjectBound updates.
+		t.InputSchema = deepCloneSchemaMap(t.InputSchema)
+		t.ArgDescriptionsRU = maps.Clone(t.ArgDescriptionsRU)
 		spec, isList := listSpecs[t.Name]
-		spec.declare(t)
-		noEmptyValue(t, scopeArgs...)
-		noEmptyValue(t, t.Decl.Place...)
-		noEmptyValue(t, t.Decl.Source...)
-		noEmptyValue(t, t.Decl.Choice...)
-		noEmptyValue(t, spec.own...)
-		declareLegacyAliases(t)
 		if h := r.handlers[t.Name]; h != nil {
 			// Innermost: every policy of the call stands over the list
 			// the selection is made from.
@@ -1187,41 +1228,50 @@ func New(factory EngineFactory) *Registry {
 	return r
 }
 
+func (r *Registry) decorateTool(t Tool, h Handler) Handler {
+	if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
+		h = r.namedProject(t, h)
+	}
+	if echoed := t.Decl.EchoedArgs; echoed != nil {
+		h = namedArgs(echoed, h)
+	}
+	if u := t.Decl.Untrusted; u.marked() {
+		h = markUntrusted(u, h)
+	}
+	return r.commitPreviewBinding(h)
+}
+
+func (r *Registry) projectAndRefsTool(t Tool, h Handler) Handler {
+	if refs := t.Decl.RefArgs; refs != nil {
+		h = r.resolveRefs(refs, h)
+	}
+	if t.Decl.Project {
+		h = r.requireProject(h)
+	}
+	return h
+}
+
 // unrestricted and bound calls share the same handler. Bound calls must
 // establish admission before opening a record or inspecting a repeat.
 func (r *Registry) uncheckedTool(t Tool, h Handler) {
-	h = withCallerDeadlineMessage(h)
-	decorate := func(h Handler) Handler {
-		if _, ok := createdOf(t.Name); ok || targetArgs(t.Name) != nil {
-			h = r.namedProject(t, h)
-		}
-		if echoed := t.Decl.EchoedArgs; echoed != nil {
-			h = namedArgs(echoed, h)
-		}
-		if u := t.Decl.Untrusted; u.marked() {
-			h = markUntrusted(u, h)
-		}
-		return r.commitPreviewBinding(h)
-	}
-	projectAndRefs := func(h Handler) Handler {
-		if refs := t.Decl.RefArgs; refs != nil {
-			h = r.resolveRefs(refs, h)
-		}
-		if t.Decl.Project {
-			h = r.requireProject(h)
-		}
-		return h
-	}
-	plain := r.intended(t, decorate(projectAndRefs(h)))
-	bound := r.admitCall(t, projectAndRefs(r.boundToProjects(t, r.intended(t, decorate(h)))))
+	var (
+		plainOnce, boundOnce sync.Once
+		plain, bound         Handler
+	)
 	if r.unchecked == nil {
 		r.unchecked = map[string]Handler{}
 	}
 	next := func(ctx context.Context, args map[string]any) (string, bool) {
 		ctx = withCallAuthPin(ctx)
 		if r.projectBound {
+			boundOnce.Do(func() {
+				bound = r.admitCall(t, r.projectAndRefsTool(t, r.boundToProjects(t, r.intended(t, r.decorateTool(t, withCallerDeadlineMessage(h))))))
+			})
 			return bound(ctx, args)
 		}
+		plainOnce.Do(func() {
+			plain = r.intended(t, r.decorateTool(t, r.projectAndRefsTool(t, withCallerDeadlineMessage(h))))
+		})
 		return plain(ctx, args)
 	}
 	if fn := t.Decl.ValidateArgs; fn != nil {
@@ -1260,6 +1310,11 @@ func (r *Registry) Tools() []Tool {
 
 // Lookup returns the tool with the given name.
 func (r *Registry) Lookup(name string) (Tool, bool) {
+	if _, idx := staticToolTemplates(); idx != nil {
+		if i, ok := idx[name]; ok && i < len(r.tools) && r.tools[i].Name == name {
+			return r.tools[i], true
+		}
+	}
 	for _, t := range r.tools {
 		if t.Name == name {
 			return t, true
@@ -1320,6 +1375,87 @@ func (r *Registry) SetReadOnly() { r.readOnly = true }
 // projects. Without it the CLI and MCP read as documented: the agreement,
 // the organization, a resource by id with no check. Call it before the
 // registry serves calls.
+func deepCloneSchemaMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = deepCloneSchemaValue(v)
+	}
+	return dst
+}
+
+func deepCloneSchemaValue(v any) any {
+	switch x := v.(type) {
+	case nil, string, bool, int, int64, float64:
+		return x
+	case map[string]any:
+		return deepCloneSchemaMap(x)
+	case []any:
+		if x == nil {
+			return []any(nil)
+		}
+		dst := make([]any, len(x))
+		for i, item := range x {
+			dst[i] = deepCloneSchemaValue(item)
+		}
+		return dst
+	case []string:
+		return slices.Clone(x)
+	case []int:
+		return slices.Clone(x)
+	case []float64:
+		return slices.Clone(x)
+	case []bool:
+		return slices.Clone(x)
+	case map[string]string:
+		return maps.Clone(x)
+	case []map[string]any:
+		if x == nil {
+			return []map[string]any(nil)
+		}
+		dst := make([]map[string]any, len(x))
+		for i, item := range x {
+			dst[i] = deepCloneSchemaMap(item)
+		}
+		return dst
+	default:
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.IsNil() {
+				return v
+			}
+			dst := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				val := deepCloneSchemaValue(iter.Value().Interface())
+				if val == nil {
+					dst.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				} else {
+					dst.SetMapIndex(iter.Key(), reflect.ValueOf(val))
+				}
+			}
+			return dst.Interface()
+		case reflect.Slice:
+			if rv.IsNil() {
+				return v
+			}
+			dst := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				val := deepCloneSchemaValue(rv.Index(i).Interface())
+				if val != nil {
+					dst.Index(i).Set(reflect.ValueOf(val))
+				}
+			}
+			return dst.Interface()
+		default:
+			return v
+		}
+	}
+}
+
 func (r *Registry) SetProjectBound() {
 	r.projectBound = true
 	for i := range r.tools {

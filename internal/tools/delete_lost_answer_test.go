@@ -7,6 +7,7 @@ package tools
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -43,10 +44,20 @@ func (w *lostDeleteWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 	rec := httptest.NewRecorder()
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.writes = append(w.writes, r.Method+" "+r.URL.Host+r.URL.Path)
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+lostDeleteParentID {
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(rec, `{"id":"`+lostDeleteParentID+`","name":"`+lostDeleteParentName+`","projectId":"`+dbaasProject+`"}`)
+			return rec.Result(), nil
+		}
 		if !w.taken {
 			w.taken = true
 			return nil, errors.New("read tcp: connection reset by peer")
 		}
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+lostDeleteParentID {
+		rec.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(rec, `{"id":"`+lostDeleteParentID+`","name":"`+lostDeleteParentName+`","projectId":"`+dbaasProject+`"}`)
+		return rec.Result(), nil
 	}
 	if !w.taken {
 		liveWorld(rec, r)

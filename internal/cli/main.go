@@ -454,7 +454,7 @@ func noArgs(cmd *cobra.Command, args []string) error {
 // place it is decided: the engines are built with it (engine.StateDir) and
 // the registries are told it (tools.Registry.SetStateDir), so the state of
 // a deployment and the records of the calls are of the same directory.
-func stateDir() (string, error) { return os.Getwd() }
+var stateDir = os.Getwd
 
 func newRootCmd() *cobra.Command {
 	// One registry for the run: the trees, the completions and the
