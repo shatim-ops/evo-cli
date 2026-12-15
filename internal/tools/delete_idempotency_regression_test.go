@@ -2767,3 +2767,195 @@ func TestVpcRouteDelete_StaleCallerDoesNotOverwriteWinnerReceiptOnSucceededPoll(
 		t.Fatalf("stale caller A mutated winner B receipt: err=%v\ngot:  %s\nwant: %s", err, receiptAfterA, receiptAfterB)
 	}
 }
+
+func TestVpcRouteDelete_StaleCallerMadeSuccessPollStopsOnAdvancedGenWithoutNewReceipt(t *testing.T) {
+	const (
+		vpcID    = "44444444-4444-4444-8444-444444444491"
+		routeID  = "44444444-4444-4444-8444-444444444492"
+		createOp = "44444444-4444-4444-8444-444444444493"
+		oldDelOp = "44444444-4444-4444-8444-444444444494"
+		newDelOp = "44444444-4444-4444-8444-444444444495"
+	)
+
+	cases := []struct {
+		name      string
+		mutate    func(t *testing.T, r *Registry, eng *engine.Engine, dir string, base madeCall, madeKey string)
+		wantErr   bool
+		wantNewOp string
+	}{
+		{
+			name:    "unchanged_made_old_op",
+			mutate:  nil,
+			wantErr: true,
+		},
+		{
+			name: "rewritten_made_same_old_op",
+			mutate: func(t *testing.T, r *Registry, eng *engine.Engine, dir string, base madeCall, madeKey string) {
+				t.Helper()
+				sameOp := base
+				sameOp.DeleteStartedAt += int64(time.Second)
+				sameOp.DeleteMAC = sameOp.deleteMAC(eng)
+				if !r.saveMade(MadeDir(dir), madeKey, sameOp, eng) {
+					t.Fatal("failed to rewrite made/ receipt with same DeleteOperation")
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "rewritten_made_new_active_op",
+			mutate: func(t *testing.T, r *Registry, eng *engine.Engine, dir string, base madeCall, madeKey string) {
+				t.Helper()
+				fresh := base
+				fresh.DeleteOperation = newDelOp
+				fresh.DeleteStartedAt += int64(time.Second)
+				fresh.DeleteMAC = fresh.deleteMAC(eng)
+				if !r.saveMade(MadeDir(dir), madeKey, fresh, eng) {
+					t.Fatal("failed to rewrite made/ receipt with new DeleteOperation")
+				}
+			},
+			wantErr:   false,
+			wantNewOp: newDelOp,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				deletes     atomic.Int32
+				opPolls     atomic.Int32
+				inPoll      = make(chan struct{})
+				releasePoll = make(chan struct{})
+				inPollOnce  sync.Once
+			)
+
+			rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID:
+					return jsonResponse(http.StatusOK, map[string]any{"id": vpcID, "name": "v1", "projectId": dbaasProject}), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static":
+					return jsonResponse(http.StatusOK, map[string]any{
+						"routes": []any{map[string]any{"id": routeID, "subnet": "192.0.2.0/24", "status": "ROUTE_STATUS_CREATED", "vpcId": vpcID}},
+						"total":  1,
+					}), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/operations/"+oldDelOp:
+					opPolls.Add(1)
+					inPollOnce.Do(func() { close(inPoll) })
+					<-releasePoll
+					return jsonResponse(http.StatusOK, map[string]any{"id": oldDelOp, "done": true, "resourceId": routeID}), nil
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static/"+routeID:
+					deletes.Add(1)
+					return jsonResponse(http.StatusInternalServerError, `{"message":"unexpected delete"}`), nil
+				default:
+					return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+				}
+			})
+
+			dir := t.TempDir()
+			r := newDeleteRegressionRegistry(t, rt, dir)
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatalf("newEngine: %v", err)
+			}
+			target := "vpc_id=" + vpcID
+			mc := madeCall{
+				Tool:            "vpc_route_create",
+				Name:            "192.0.2.0/24",
+				Target:          target,
+				ProjectID:       dbaasProject,
+				Key:             eng.Maker(),
+				KeyFingerprint:  makerFingerprint(eng),
+				ID:              routeID,
+				OperationID:     createOp,
+				DeleteOperation: oldDelOp,
+				DeleteStartedAt: time.Now().UnixNano(),
+				Next:            "vpc_operation",
+				NextArgs:        map[string]any{"operation_id": createOp},
+				StartedAt:       time.Now(),
+			}
+			mc.OperationMAC = mc.operationMAC(eng)
+			mc.DeleteMAC = mc.deleteMAC(eng)
+			madeKey := networkMadeKey(mc)
+			if !r.saveMade(MadeDir(dir), madeKey, mc, eng) {
+				t.Fatal("failed to save seeded made/ receipt")
+			}
+			madePath := filepath.Join(MadeDir(dir), madeKey)
+			fileKey := standaloneDeleteKey("vpc_route_create", dbaasProject, target, routeID)
+			deletingPath := filepath.Join(deleteReceiptDir(dir), fileKey)
+
+			var (
+				resAMap  map[string]any
+				resAText string
+				resAErr  bool
+				doneA    = make(chan struct{})
+			)
+			go func() {
+				defer close(doneA)
+				resAMap, resAText, resAErr = callNamed(t, r, "vpc_route_delete", map[string]any{
+					"vpc_id":    vpcID,
+					"route_id":  routeID,
+					"confirmed": true,
+				})
+			}()
+			<-inPoll
+
+			// Simulate a concurrent caller advancing deleting-gen/ without leaving a
+			// deleting/ receipt (e.g. write failure after bumping generation).
+			lock, err := intent.LockCreate(context.Background(), intent.Dir(dir), standaloneDeleteLockScope(fileKey))
+			if err != nil {
+				close(releasePoll)
+				<-doneA
+				t.Fatalf("lock standalone delete scope: %v", err)
+			}
+			genBumped, ok := bumpStandaloneDeleteGenLocked(intent.Dir(dir), fileKey)
+			_ = lock.Close()
+			if !ok || genBumped != 1 {
+				close(releasePoll)
+				<-doneA
+				t.Fatalf("expected deleting-gen to advance to 1, got gen=%d ok=%v", genBumped, ok)
+			}
+			if tc.mutate != nil {
+				tc.mutate(t, r, eng, dir, mc, madeKey)
+			}
+			madeBeforeRelease, err := os.ReadFile(madePath)
+			if err != nil {
+				close(releasePoll)
+				<-doneA
+				t.Fatalf("read made/ receipt before release: %v", err)
+			}
+
+			close(releasePoll)
+			<-doneA
+
+			if got := opPolls.Load(); got != 1 {
+				t.Fatalf("expected 1 poll of oldDelOp, got %d", got)
+			}
+			if got := deletes.Load(); got != 0 {
+				t.Fatalf("expected 0 DELETE requests, got %d", got)
+			}
+			if _, err := os.Stat(deletingPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected deleting/ receipt to remain absent, stat err=%v", err)
+			}
+			genAfterA, ok := readStandaloneDeleteGen(intent.Dir(dir), fileKey)
+			if !ok || genAfterA != genBumped {
+				t.Fatalf("caller A mutated deleting-gen/: before=%d after=%d ok=%v", genBumped, genAfterA, ok)
+			}
+			madeAfterA, err := os.ReadFile(madePath)
+			if err != nil || !bytes.Equal(madeAfterA, madeBeforeRelease) {
+				t.Fatalf("caller A mutated made/ receipt: err=%v\ngot:  %s\nwant: %s", err, madeAfterA, madeBeforeRelease)
+			}
+
+			if tc.wantErr {
+				if !resAErr || resAMap["reason"] != clerrors.CodeConfirmationRequired {
+					t.Fatalf("caller A: want CONFIRMATION_REQUIRED (isErr=true), got err=%v text=%s", resAErr, resAText)
+				}
+				if resAMap["status"] == "deleting" || resAMap["operation_id"] == oldDelOp {
+					t.Fatalf("caller A must not report stale deleting/oldDelOp: %s", resAText)
+				}
+			} else {
+				if resAErr || resAMap["status"] != "deleting" || resAMap["operation_id"] != tc.wantNewOp {
+					t.Fatalf("caller A: want status=deleting operation_id=%s, got err=%v text=%s", tc.wantNewOp, resAErr, resAText)
+				}
+			}
+		})
+	}
+}

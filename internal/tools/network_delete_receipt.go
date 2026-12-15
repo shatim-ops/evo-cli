@@ -1794,15 +1794,19 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 									if json.Unmarshal(curMade, &nextMade) == nil &&
 										nextMade.Tool == create && nextMade.ID == id && nextMade.Target == standaloneTarget &&
 										projectscope.Canonical(nextMade.ProjectID) == projectscope.Canonical(standaloneProject) &&
-										nextMade.sameNetworkMaker(standaloneEng) && nextMade.deleting(standaloneEng) {
-										unlockAcquire()
+										nextMade.sameNetworkMaker(standaloneEng) && nextMade.deleting(standaloneEng) &&
+										nextMade.DeleteSender != deleteReturnedUnknown {
 										if nextMade.DeleteSender == deleteSucceededMarker {
+											unlockAcquire()
 											if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
 												return safeRetryStop(false), true
 											}
 											return deleteSucceededAnswer(nextMade, id), false
 										}
-										return deleteProgress(nextMade, id, "deleting"), false
+										if !madeUnchanged && strings.TrimSpace(nextMade.DeleteOperation) != strings.TrimSpace(previous.DeleteOperation) {
+											unlockAcquire()
+											return deleteProgress(nextMade, id, "deleting"), false
+										}
 									}
 								}
 								unlockAcquire()
