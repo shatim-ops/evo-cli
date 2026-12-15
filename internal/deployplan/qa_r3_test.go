@@ -933,4 +933,174 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 				c.getDetailCalls, c.fipCreates, c.sgListCalls, c.sgAddCalls)
 		}
 	})
+
+	publicUnavailableModes := []struct {
+		name     string
+		recorded string
+		cards    map[string]*provision.FloatingIP
+	}{
+		{
+			name:     "public_plan_recorded_fip_vm_only_card",
+			recorded: fipA,
+			cards: map[string]*provision.FloatingIP{
+				// Card confirms only VMID with no interface field: must NOT pass
+				// verifyFIPCard when primary interface is unavailable.
+				fipA: {ID: fipA, IPAddress: fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+		},
+		{
+			name:     "public_plan_without_recorded_fip",
+			recorded: "",
+		},
+	}
+
+	for _, pm := range publicUnavailableModes {
+		for _, tc := range unavailableCases {
+			for _, cliMode := range []bool{false, true} {
+				sub := pm.name + "/" + tc.name + "/cli_" + strconv.FormatBool(cliMode)
+				t.Run(sub, func(t *testing.T) {
+					prevWait := SSHPortWait
+					prevDial := DialSSH
+					tcp22 := 0
+					SSHPortWait = 100 * time.Millisecond
+					DialSSH = func(context.Context, string, time.Duration) error {
+						tcp22++
+						return nil
+					}
+					t.Cleanup(func() {
+						SSHPortWait = prevWait
+						DialSSH = prevDial
+					})
+
+					c := &explicitPrimaryCreateCloud{
+						multiIfaceFIPCloud: multiIfaceFIPCloud{
+							ifaces: tc.ifaces,
+							cards:  pm.cards,
+						},
+						vmID:         vmID,
+						detailErr:    tc.detailErr,
+						nilDetail:    tc.nilDetail,
+						createdFIPID: fipNew,
+						createdIP:    fipIP,
+					}
+					plan := &Plan{
+						PlanID:        planID,
+						ProjectID:     "p-1",
+						Owned:         []string{vmID},
+						VM:            VMSpec{Name: "x"},
+						Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+						RecordedFIPID: pm.recorded,
+						Ports:         []int{80},
+					}
+
+					i18n.SetLang(i18n.EN)
+					res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{CLI: cliMode})
+					if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+						t.Fatalf("EN err=%v (reason=%s), want API_ERROR", err, clierrors.Reason(err))
+					}
+					var ceEN *clierrors.CLIError
+					if !errors.As(err, &ceEN) {
+						t.Fatalf("EN err=%T, want *clierrors.CLIError", err)
+					}
+					wantHintEN := "Check vm_get"
+					if cliMode {
+						wantHintEN = "Check the VM interfaces"
+					}
+					if !strings.Contains(ceEN.Hint, wantHintEN) {
+						t.Fatalf("EN hint=%q, want primaryUnconfirmedHint containing %q", ceEN.Hint, wantHintEN)
+					}
+					if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != pm.recorded || res.FIPConfirmed || res.SSH != "" {
+						t.Fatalf("res=%+v, want partial without public IP/SSH and preserved FloatingIPID=%q", res, pm.recorded)
+					}
+					if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 || tcp22 != 0 {
+						t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgList=%d sgAdd=%d tcp22=%d, want all 0",
+							c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgListCalls, c.sgAddCalls, tcp22)
+					}
+
+					i18n.SetLang(i18n.RU)
+					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+					if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
+						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+					}
+					if gotRU.verified || gotRU.ip != "" || gotRU.id != pm.recorded {
+						t.Fatalf("RU outcome=%+v, want unverified empty ip and preserved id=%q", gotRU, pm.recorded)
+					}
+					if !strings.Contains(gotRU.err.Error(), tc.wantRU) {
+						t.Fatalf("RU err=%q, want substring %q", gotRU.err.Error(), tc.wantRU)
+					}
+					var ceRU *clierrors.CLIError
+					if !errors.As(gotRU.err, &ceRU) {
+						t.Fatalf("RU err=%T, want *clierrors.CLIError", gotRU.err)
+					}
+					wantHintRU := "Проверьте vm_get"
+					if cliMode {
+						wantHintRU = "Проверьте интерфейсы ВМ"
+					}
+					if !strings.Contains(ceRU.Hint, wantHintRU) {
+						t.Fatalf("RU hint=%q, want primaryUnconfirmedHint containing %q", ceRU.Hint, wantHintRU)
+					}
+				})
+			}
+		}
+	}
+
+	for _, recorded := range []string{"", fipA} {
+		t.Run("public_plan/cancel_during_get_vm_detail_preserves_interrupted/rec_"+recorded, func(t *testing.T) {
+			i18n.SetLang(i18n.EN)
+			ctx, cancel := context.WithCancel(context.Background())
+			c := &explicitPrimaryCreateCloud{
+				vmID:          vmID,
+				detailErr:     context.Canceled,
+				onGetVMDetail: cancel,
+			}
+			plan := &Plan{
+				PlanID:        planID,
+				ProjectID:     "p-1",
+				Owned:         []string{vmID},
+				VM:            VMSpec{Name: "x"},
+				Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+				RecordedFIPID: recorded,
+				Ports:         []int{80},
+			}
+			res, err := ApplyWithTimeout(ctx, c, plan, 0, time.Time{}, nil)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err=%v, want wrapped context.Canceled", err)
+			}
+			if res == nil || res.Status != "interrupted" || res.FIPConfirmed || res.FloatingIPID != recorded {
+				t.Fatalf("res=%+v, want interrupted with FIPConfirmed=false and FloatingIPID=%q", res, recorded)
+			}
+			if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+				t.Fatalf("side effects createFIP=%d getFIP=%v sgList=%d sgAdd=%d, want all 0",
+					c.fipCreates, c.getFIPIDs, c.sgListCalls, c.sgAddCalls)
+			}
+		})
+
+		t.Run("public_plan/budget_expired_building_preserves_creating/rec_"+recorded, func(t *testing.T) {
+			i18n.SetLang(i18n.EN)
+			c := &explicitPrimaryCreateCloud{
+				vmID:     vmID,
+				vmStatus: "building",
+			}
+			plan := &Plan{
+				PlanID:        planID,
+				ProjectID:     "p-1",
+				Owned:         []string{vmID},
+				VM:            VMSpec{Name: "x"},
+				Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+				RecordedFIPID: recorded,
+				Ports:         []int{80},
+			}
+			res, err := ApplyWithTimeout(context.Background(), c, plan, time.Second, time.Now().Add(-time.Millisecond), nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res == nil || res.Status != "creating" || res.FIPConfirmed {
+				t.Fatalf("res=%+v, want creating with FIPConfirmed=false", res)
+			}
+			if c.getDetailCalls != 0 || c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+				t.Fatalf("side effects getDetail=%d createFIP=%d getFIP=%v sgList=%d sgAdd=%d, want all 0",
+					c.getDetailCalls, c.fipCreates, c.getFIPIDs, c.sgListCalls, c.sgAddCalls)
+			}
+		})
+	}
 }
