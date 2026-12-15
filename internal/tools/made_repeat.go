@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -45,7 +46,7 @@ type madeCall struct {
 	ProjectID       string         `json:"project_id,omitempty"`
 	KeyFingerprint  string         `json:"key_fingerprint,omitempty"`
 	Key             *state.Maker   `json:"key,omitempty"`
-	ID              string         `json:"id"`
+	ID              string         `json:"id,omitempty"`
 	OperationID     string         `json:"operation_id,omitempty"`
 	OperationMAC    []byte         `json:"operation_mac,omitempty"`
 	DeleteOperation string         `json:"delete_operation,omitempty"`
@@ -173,6 +174,50 @@ func madeKey(tool string, canon []byte, name, target string) string {
 	return hex.EncodeToString(h.Sum(nil)[:12]) + ".json"
 }
 
+// hasDisallowedReceiptIDRune reports whether s contains any ASCII/Unicode
+// control character or Unicode line/paragraph separator that must never be
+// persisted in local create receipts.
+func hasDisallowedReceiptIDRune(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
+// madeReceiptID returns the canonical resource ID permitted in local create
+// receipts (made/*.json) and repeat_of metadata, or "" when raw is unsuitable.
+// DNS record and VPC route receipts accept only valid UUIDs; snat_create has no
+// operation ID and keeps its cloud gateway ID for repeat_of (marked in
+// _untrusted); all other create receipts reject empty/placeholder values,
+// control characters, and Unicode line/paragraph separators while preserving
+// clean opaque cloud IDs.
+func madeReceiptID(tool, raw string) string {
+	switch tool {
+	case "dns_record_create", "vpc_route_create":
+		if hasDisallowedReceiptIDRune(raw) {
+			return ""
+		}
+		id, ok := validCloudUUID(raw)
+		if !ok {
+			return ""
+		}
+		return id
+	case "snat_create":
+		return raw
+	default:
+		if hasDisallowedReceiptIDRune(raw) {
+			return ""
+		}
+		id, ok := validCloudID(raw)
+		if !ok {
+			return ""
+		}
+		return id
+	}
+}
+
 // madeGoesOn tells the answer of a create whose resource the platform took
 // (the answer names its id) and whose operation goes on in the read of
 // another tool, its next step — or, with no step named, in the declared
@@ -198,6 +243,7 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 		// falling back to next_args[c.arg] or c.lost (e.g. lostCreate).
 		id = firstNonEmptyStr(strings.TrimSpace(stringArg(m, c.arg)), strings.TrimSpace(stringArg(nextArgs, c.arg)), strings.TrimSpace(stringArg(m, c.lost)))
 	}
+	id = madeReceiptID(tool, id)
 	if opTool := receiptOperation(tool); opTool != "" && networkCreate(tool) {
 		if op, ok := validCloudUUID(stringArg(m, "operation_id")); next == opTool && ok && op == stringArg(nextArgs, "operation_id") {
 			return id, next, nextArgs, true
@@ -384,7 +430,7 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 		}
 	}
 	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
-		ID: id, Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
+		ID: madeReceiptID(rec.Tool, id), Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
 	if networkCreate(rec.Tool) && mc.KeyFingerprint == "" && eng != nil {
 		mc.KeyFingerprint = makerFingerprint(eng)
 	}
@@ -665,8 +711,8 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	}
 	out := map[string]any{}
 	ref := map[string]any{"tool": mc.Tool, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
-	if mc.ID != "" {
-		ref["id"] = mc.ID
+	if id := madeReceiptID(mc.Tool, mc.ID); id != "" {
+		ref["id"] = id
 	}
 	if opID, ok := validCloudUUID(mc.OperationID); opTool != "" && ok {
 		if r.projectBound {
@@ -887,7 +933,7 @@ func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engi
 		return false
 	}
 	mc.Next = "snat_list"
-	mc.ID = stringArg(row, "id")
+	mc.ID = madeReceiptID(mc.Tool, stringArg(row, "id"))
 	return r.saveMade(readyGatewayDir(root), networkMadeKey(mc), mc, eng)
 }
 
@@ -1135,6 +1181,10 @@ func listedMadeRepeatAnswer(name, resource string, args map[string]any, mc madeC
 				topStatus = "failed"
 			}
 		}
+		rep := map[string]any{"tool": name, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
+		if id := madeReceiptID(name, mc.ID); id != "" {
+			rep["id"] = id
+		}
 		out := map[string]any{
 			"status": topStatus,
 			"name":   mc.Name,
@@ -1142,7 +1192,7 @@ func listedMadeRepeatAnswer(name, resource string, args map[string]any, mc madeC
 				"An earlier %s of %s is already listed (status %s): no second create was sent.",
 				"Предыдущий вызов %s для %s уже есть в списке (статус %s): второе создание не отправлено.",
 				name, quoteCloud(resource), quoteCloud(firstNonEmptyStr(listedStatus, "unknown"))),
-			"repeat_of": map[string]any{"tool": name, "id": mc.ID, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)},
+			"repeat_of": rep,
 		}
 		cloudText(out, "message")
 		if listedID != "" {
@@ -1207,7 +1257,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 			return "", false, false
 		}
 	}
-	ref, refField := mc.ID, "id"
+	ref, refField := madeReceiptID(name, mc.ID), "id"
 	if (name == "pg_backup_create" && mc.Next == "pg_operation") || (name == "cert_issue_le" && mc.Next == "cert_operation" && mc.ID == "") {
 		op, ok := validCloudUUID(stringArg(mc.NextArgs, "operation_id"))
 		// Older pg_backup_create records may have saved the cluster ID as the backup ID.
@@ -1358,7 +1408,11 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if out["status"] == nil {
 		out["status"] = "waiting"
 	}
-	out["repeat_of"] = map[string]any{"tool": name, refField: ref, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
+	repeatOf := map[string]any{"tool": name, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
+	if ref != "" {
+		repeatOf[refField] = ref
+	}
+	out["repeat_of"] = repeatOf
 	nextStep(out, nextTool, step)
 	return toJSON(out), isErr, true
 }

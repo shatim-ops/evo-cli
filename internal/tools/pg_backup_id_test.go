@@ -1537,3 +1537,187 @@ func TestPgBackupCreateHostileOpIDWithoutResourceUUIDKeepsNextArgsAndReceiptClea
 		})
 	}
 }
+
+func TestPgBackupCreateHostileBackupIDReceiptAndRepeat(t *testing.T) {
+	const opUUID = "00000000-0000-4000-8000-0000000000e5"
+	const ansiBackupID = "backup-ansi-\x1b[31mred"
+
+	cases := []struct {
+		name              string
+		operation         string
+		resource          string
+		after             []map[string]any
+		expectFirstBackup string
+		expectNextTool    string
+		expectOpUUID      bool
+		forbidden         string
+	}{
+		{
+			name:           "direct_response_non_uuid_op_hostile_backup_id",
+			operation:      "op-1",
+			resource:       hostileName,
+			expectNextTool: "pg_backups",
+			forbidden:      hostileMarker,
+		},
+		{
+			name:           "direct_response_hostile_op_hostile_backup_id",
+			operation:      hostileName,
+			resource:       hostileName,
+			expectNextTool: "pg_backups",
+			forbidden:      hostileMarker,
+		},
+		{
+			name:           "direct_response_uuid_op_ansi_backup_id",
+			operation:      opUUID,
+			resource:       ansiBackupID,
+			expectNextTool: "pg_operation",
+			expectOpUUID:   true,
+			forbidden:      "backup-ansi-",
+		},
+		{
+			name:              "list_reread_risk357_non_uuid_op_hostile_backup_id",
+			operation:         "op-1",
+			resource:          faultPGCluster,
+			after:             []map[string]any{{"id": hostileName, "name": "nightly", "status": "BACKUP_STATUS_STARTED"}},
+			expectFirstBackup: hostileName,
+			expectNextTool:    "pg_backups",
+			forbidden:         hostileMarker,
+		},
+		{
+			name:              "list_reread_uuid_op_hostile_backup_id",
+			operation:         opUUID,
+			resource:          faultPGCluster,
+			after:             []map[string]any{{"id": hostileName, "name": "nightly", "status": "BACKUP_STATUS_STARTED"}},
+			expectFirstBackup: hostileName,
+			expectNextTool:    "pg_operation",
+			expectOpUUID:      true,
+			forbidden:         hostileMarker,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, bound := range []bool{false, true} {
+			mode := "unrestricted"
+			if bound {
+				mode = "project_bound"
+			}
+			t.Run(tc.name+"_"+mode, func(t *testing.T) {
+				faultToolsIsolate(t)
+				w := &pgBackupWorld{
+					cluster:   faultPGCluster,
+					operation: tc.operation,
+					resource:  tc.resource,
+					after:     slices.Clone(tc.after),
+				}
+				newReg := func(stateDir string) *Registry {
+					r := raRegistry(t, w, provision.NewCloudRuAdapter(&http.Client{Transport: w}, ""), nil)
+					if stateDir != "" {
+						r.SetStateDir(stateDir)
+					}
+					if bound {
+						r.SetProjectPolicy(projectscope.New([]string{raProject}))
+					}
+					return r
+				}
+
+				r := newReg("")
+				args := map[string]any{"name": "nightly", "cluster_id": faultPGCluster, "confirmed": true}
+				first, text, failed := callNamed(t, r, "pg_backup_create", args)
+				if failed || w.posts != 1 {
+					t.Fatalf("first create: failed=%v posts=%d text=%s", failed, w.posts, text)
+				}
+				if first["status"] != "backing_up" || first["next_tool"] != tc.expectNextTool {
+					t.Fatalf("first create unexpected response: %s", text)
+				}
+				if tc.expectFirstBackup != "" {
+					if first["backup_id"] != tc.expectFirstBackup {
+						t.Fatalf("first create backup_id=%v, want %q: %s", first["backup_id"], tc.expectFirstBackup, text)
+					}
+					if untrusted, _ := first["_untrusted"].([]any); !slices.Contains(untrusted, any("backup_id")) {
+						t.Fatalf("first create missing backup_id in _untrusted: %s", text)
+					}
+				}
+				firstNextArgs, _ := first["next_args"].(map[string]any)
+				assertDecodedCleanStrings(t, "first.next_args", firstNextArgs, hostileMarker, hostileName, tc.forbidden)
+				tl, ok := r.Lookup(tc.expectNextTool)
+				if !ok {
+					t.Fatalf("missing tool %q", tc.expectNextTool)
+				}
+				if err := CheckArgs(tl, maps.Clone(firstNextArgs)); err != nil {
+					t.Fatalf("CheckArgs(%s, %v) failed: %v", tc.expectNextTool, firstNextArgs, err)
+				}
+
+				// Inspect the DECODED made/*.json receipt on disk.
+				root, _ := r.stateDir()
+				mc := readSingleMadeCall(t, root)
+				if mc.ID != "" {
+					t.Fatalf("decoded madeCall.ID=%q, want empty", mc.ID)
+				}
+				if mc.OperationID != "" {
+					t.Fatalf("decoded madeCall.OperationID=%q, want empty", mc.OperationID)
+				}
+				if mc.Next != tc.expectNextTool {
+					t.Fatalf("decoded madeCall.Next=%q, want %q", mc.Next, tc.expectNextTool)
+				}
+				assertDecodedCleanStrings(t, "made.ID", mc.ID, hostileMarker, hostileName, tc.forbidden)
+				assertDecodedCleanStrings(t, "made.OperationID", mc.OperationID, hostileMarker, hostileName, tc.forbidden)
+				assertDecodedCleanStrings(t, "made.NextArgs", mc.NextArgs, hostileMarker, hostileName, tc.forbidden)
+				if tc.expectOpUUID {
+					if mc.NextArgs["operation_id"] != opUUID {
+						t.Fatalf("decoded made.NextArgs=%v, want operation_id=%q", mc.NextArgs, opUUID)
+					}
+				} else if mc.NextArgs["cluster_id"] != faultPGCluster {
+					t.Fatalf("decoded made.NextArgs=%v, want cluster_id=%q", mc.NextArgs, faultPGCluster)
+				}
+
+				// Simulate list lag after restart so repeat reads the saved receipt and builds repeat_of.
+				w.after = nil
+				fresh := newReg(root)
+				for _, confirmed := range []bool{false, true} {
+					again := maps.Clone(args)
+					again["confirmed"] = confirmed
+					m, repText, repErr := callNamed(t, fresh, "pg_backup_create", again)
+					if w.posts != 1 || madeFiles(t, fresh) != 1 {
+						t.Fatalf("repeat confirmed=%v: err=%v posts=%d made=%d text=%s",
+							confirmed, repErr, w.posts, madeFiles(t, fresh), repText)
+					}
+					if bound && tc.expectOpUUID {
+						// Under --allow-project, pg_operation cannot be polled after restart
+						// because only the server that started the operation owns it; repeat
+						// must still block duplicate POST and keep repeat_of clean.
+						if !repErr || m["reason"] != clierrors.CodeConfigInvalid || m["next_tool"] != tc.expectNextTool {
+							t.Fatalf("repeat confirmed=%v project-bound uuid op unexpected answer: err=%v text=%s", confirmed, repErr, repText)
+						}
+					} else {
+						if repErr || m["status"] != "waiting" || m["next_tool"] != tc.expectNextTool {
+							t.Fatalf("repeat confirmed=%v unexpected answer: err=%v text=%s", confirmed, repErr, repText)
+						}
+					}
+					repeat, _ := m["repeat_of"].(map[string]any)
+					if repeat["id"] != nil {
+						t.Fatalf("repeat confirmed=%v leaked repeat_of.id=%v: %s", confirmed, repeat["id"], repText)
+					}
+					if tc.expectOpUUID {
+						if repeat["operation_id"] != opUUID {
+							t.Fatalf("repeat confirmed=%v repeat_of=%v, want operation_id=%q: %s", confirmed, repeat, opUUID, repText)
+						}
+					} else if repeat["name"] != "nightly" || repeat["operation_id"] != nil {
+						t.Fatalf("repeat confirmed=%v repeat_of=%v: %s", confirmed, repeat, repText)
+					}
+					assertDecodedCleanStrings(t, "repeat.repeat_of", repeat, hostileMarker, hostileName, tc.forbidden)
+					assertDecodedCleanStrings(t, "repeat.next_args", m["next_args"], hostileMarker, hostileName, tc.forbidden)
+				}
+
+				// When the backup list still reports the hostile row after restart,
+				// repeat must still refuse without sending a second POST.
+				if len(tc.after) > 0 {
+					w.after = slices.Clone(tc.after)
+					m, repText, repErr := callNamed(t, fresh, "pg_backup_create", args)
+					if !repErr || w.posts != 1 || m["reason"] != clierrors.CodeUsage {
+						t.Fatalf("listed repeat expected USAGE refusal with 1 POST: err=%v posts=%d text=%s", repErr, w.posts, repText)
+					}
+				}
+			})
+		}
+	}
+}

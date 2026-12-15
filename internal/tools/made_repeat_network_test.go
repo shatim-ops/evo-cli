@@ -738,3 +738,245 @@ func TestReadyGatewayRemovedOutsideTheStateDirectory(t *testing.T) {
 		})
 	}
 }
+
+func assertDecodedCleanStrings(t *testing.T, label string, v any, forbidden ...string) {
+	t.Helper()
+	switch x := v.(type) {
+	case string:
+		if hasDisallowedReceiptIDRune(x) {
+			t.Fatalf("%s contains control or disallowed rune: %q", label, x)
+		}
+		for _, bad := range forbidden {
+			if bad != "" && strings.Contains(x, bad) {
+				t.Fatalf("%s leaked forbidden value %q in %q", label, bad, x)
+			}
+		}
+	case map[string]any:
+		for k, val := range x {
+			assertDecodedCleanStrings(t, label+"."+k, val, forbidden...)
+		}
+	case []any:
+		for i, val := range x {
+			assertDecodedCleanStrings(t, fmt.Sprintf("%s[%d]", label, i), val, forbidden...)
+		}
+	}
+}
+
+func readSingleMadeCall(t *testing.T, root string) madeCall {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(MadeDir(root), "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected 1 made receipt, got %v (%v)", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatalf("read made receipt %s: %v", files[0], err)
+	}
+	var mc madeCall
+	if err := json.Unmarshal(raw, &mc); err != nil {
+		t.Fatalf("unmarshal made receipt %s: %v", files[0], err)
+	}
+	return mc
+}
+
+func TestMadeReceiptID(t *testing.T) {
+	const validUUID = "00000000-0000-4000-8000-0000000000b1"
+	for _, tool := range []string{"dns_record_create", "vpc_route_create"} {
+		if got := madeReceiptID(tool, validUUID); got != validUUID {
+			t.Fatalf("madeReceiptID(%s, UUID)=%q, want %q", tool, got, validUUID)
+		}
+		if got := madeReceiptID(tool, "  "+validUUID+"  "); got != validUUID {
+			t.Fatalf("madeReceiptID(%s, padded UUID)=%q, want %q", tool, got, validUUID)
+		}
+		for _, bad := range []string{
+			"", "   ", "null", "<nil>", "nil", "undefined",
+			"rec-nonuuid-1", "backup-nonuuid-1",
+			hostileName,
+			validUUID + "\n", validUUID + "\r", "\t" + validUUID,
+			"res-\x1b[31mred", "res-\x7fdel", "res-\x00nul",
+			"res-\u2028sep", "res-\u2029sep",
+		} {
+			if got := madeReceiptID(tool, bad); got != "" {
+				t.Fatalf("madeReceiptID(%s, %q)=%q, want empty", tool, bad, got)
+			}
+		}
+	}
+	for _, tool := range []string{"pg_backup_create", "dns_zone_create", "cert_issue_le"} {
+		if got := madeReceiptID(tool, validUUID); got != validUUID {
+			t.Fatalf("madeReceiptID(%s, UUID)=%q, want %q", tool, got, validUUID)
+		}
+		if got := madeReceiptID(tool, "backup-nonuuid-1"); got != "backup-nonuuid-1" {
+			t.Fatalf("madeReceiptID(%s, opaque)=%q, want %q", tool, got, "backup-nonuuid-1")
+		}
+		if got := madeReceiptID(tool, "  backup-nonuuid-1  "); got != "backup-nonuuid-1" {
+			t.Fatalf("madeReceiptID(%s, padded opaque)=%q, want %q", tool, got, "backup-nonuuid-1")
+		}
+		for _, bad := range []string{
+			"", "   ", "null", "<nil>", "nil", "undefined",
+			hostileName,
+			"backup-1\n", "backup-1\r", "\tbackup-1",
+			"backup-\x1b[31mred", "backup-\x7fdel", "backup-\x00nul",
+			"backup-\u2028sep", "backup-\u2029sep",
+		} {
+			if got := madeReceiptID(tool, bad); got != "" {
+				t.Fatalf("madeReceiptID(%s, %q)=%q, want empty", tool, bad, got)
+			}
+		}
+	}
+}
+
+func TestNetworkCreateHostileOrInvalidResourceIDReceiptAndRepeat(t *testing.T) {
+	const nonUUIDResource = "rec-nonuuid-1"
+	const ansiResource = "res-ansi-\x1b[31mred"
+	for _, tc := range []struct {
+		tool, opTool, listTool, listKey, listVal, idField, change string
+		value                                                     any
+		args                                                      map[string]any
+	}{
+		{
+			tool: "dns_record_create", opTool: "dns_operation", listTool: "dns_records",
+			listKey: "zone_id", listVal: receiptZone, idField: "record_id", change: "ttl", value: 600,
+			args: map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.1"},
+		},
+		{
+			tool: "vpc_route_create", opTool: "vpc_operation", listTool: "vpc_routes",
+			listKey: "vpc_id", listVal: faultVPC, idField: "route_id", change: "next_hop_vip_id", value: "00000000-0000-4000-8000-000000000002",
+			args: map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.3/24", "next_hop_vip_id": "00000000-0000-4000-8000-000000000001"},
+		},
+	} {
+		for _, opCase := range []struct {
+			name, opID string
+			uuidOp     bool
+		}{
+			{"uuid_op", receiptOperationID, true},
+			{"hostile_op", hostileName, false},
+		} {
+			for _, resCase := range []struct {
+				name, resID, forbidden string
+			}{
+				{"hostile_res", hostileName, hostileMarker},
+				{"non_uuid_res", nonUUIDResource, nonUUIDResource},
+				{"ansi_res", ansiResource, "res-ansi-"},
+			} {
+				for _, bound := range []bool{false, true} {
+					mode := "unrestricted"
+					if bound {
+						mode = "project_bound"
+					}
+					t.Run(tc.tool+"_"+opCase.name+"_"+resCase.name+"_"+mode, func(t *testing.T) {
+						api := &networkOperationAPI{postOpID: opCase.opID, postResourceID: resCase.resID}
+						reg := waitingRegistry(t, api)
+						policy := projectscope.New([]string{raProject})
+						if bound {
+							reg.SetProjectPolicy(policy)
+						}
+						first := maps.Clone(tc.args)
+						first["confirmed"] = true
+						m, answer, failed := callNamed(t, reg, tc.tool, first)
+						if failed || api.posts != 1 || api.polls != 0 {
+							t.Fatalf("first create: failed=%v posts=%d polls=%d answer=%s", failed, api.posts, api.polls, answer)
+						}
+						// First answer must preserve cloud IDs and _untrusted marking (Risk #353/#357).
+						if m[tc.idField] != resCase.resID {
+							t.Fatalf("first create %s=%v, want %q: %s", tc.idField, m[tc.idField], resCase.resID, answer)
+						}
+						if m["operation_id"] != opCase.opID {
+							t.Fatalf("first create operation_id=%v, want %q: %s", m["operation_id"], opCase.opID, answer)
+						}
+						untrusted, _ := m["_untrusted"].([]any)
+						if !slices.Contains(untrusted, any(tc.idField)) {
+							t.Fatalf("first create missing %s in _untrusted: %s", tc.idField, answer)
+						}
+						if !opCase.uuidOp && !slices.Contains(untrusted, any("operation_id")) {
+							t.Fatalf("first create missing operation_id in _untrusted: %s", answer)
+						}
+
+						wantNextTool := tc.listTool
+						if opCase.uuidOp {
+							wantNextTool = tc.opTool
+						}
+						if m["next_tool"] != wantNextTool {
+							t.Fatalf("first create next_tool=%v, want %q: %s", m["next_tool"], wantNextTool, answer)
+						}
+						firstNextArgs, _ := m["next_args"].(map[string]any)
+						assertDecodedCleanStrings(t, "first.next_args", firstNextArgs, hostileMarker, hostileName, resCase.resID, resCase.forbidden)
+
+						// Inspect the DECODED made/*.json receipt on disk.
+						root, _ := reg.stateDir()
+						mc := readSingleMadeCall(t, root)
+						if mc.ID != "" {
+							t.Fatalf("decoded madeCall.ID=%q, want empty", mc.ID)
+						}
+						if opCase.uuidOp {
+							if mc.OperationID != receiptOperationID {
+								t.Fatalf("decoded madeCall.OperationID=%q, want %q", mc.OperationID, receiptOperationID)
+							}
+						} else if mc.OperationID != "" {
+							t.Fatalf("decoded madeCall.OperationID=%q, want empty", mc.OperationID)
+						}
+						if mc.Next != wantNextTool {
+							t.Fatalf("decoded madeCall.Next=%q, want %q", mc.Next, wantNextTool)
+						}
+						assertDecodedCleanStrings(t, "made.ID", mc.ID, hostileMarker, hostileName, resCase.resID, resCase.forbidden)
+						assertDecodedCleanStrings(t, "made.OperationID", mc.OperationID, hostileMarker, hostileName, resCase.resID, resCase.forbidden)
+						assertDecodedCleanStrings(t, "made.NextArgs", mc.NextArgs, hostileMarker, hostileName, resCase.resID, resCase.forbidden)
+						if opCase.uuidOp {
+							if mc.NextArgs["operation_id"] != receiptOperationID {
+								t.Fatalf("decoded made.NextArgs=%v, want operation_id=%q", mc.NextArgs, receiptOperationID)
+							}
+						} else if mc.NextArgs[tc.listKey] != tc.listVal {
+							t.Fatalf("decoded made.NextArgs=%v, want %s=%q", mc.NextArgs, tc.listKey, tc.listVal)
+						}
+
+						// Restart registry and repeat with confirmed=false and confirmed=true.
+						fresh := waitingRegistry(t, api)
+						fresh.SetStateDir(root)
+						if bound {
+							fresh.SetProjectPolicy(policy)
+						}
+						later := clock.Now().Add(madeListGrace / 2)
+						originalNow := clock.Now
+						clock.Now = func() time.Time { return later }
+						t.Cleanup(func() { clock.Now = originalNow })
+						again := maps.Clone(first)
+						again[tc.change] = tc.value
+						for _, confirmed := range []bool{false, true} {
+							again["confirmed"] = confirmed
+							m, answer, failed = callNamed(t, fresh, tc.tool, again)
+							if failed || api.posts != 1 || madeFiles(t, fresh) != 1 {
+								t.Fatalf("repeat confirmed=%v: failed=%v posts=%d made=%d answer=%s",
+									confirmed, failed, api.posts, madeFiles(t, fresh), answer)
+							}
+							if m["status"] != "waiting" || m["next_tool"] != wantNextTool {
+								t.Fatalf("repeat confirmed=%v unexpected answer: %s", confirmed, answer)
+							}
+							ref, _ := m["repeat_of"].(map[string]any)
+							if ref["id"] != nil {
+								t.Fatalf("repeat confirmed=%v leaked repeat_of.id=%v: %s", confirmed, ref["id"], answer)
+							}
+							if opCase.uuidOp {
+								if ref["operation_id"] != receiptOperationID || api.polls == 0 {
+									t.Fatalf("repeat confirmed=%v expected operation poll: polls=%d answer=%s", confirmed, api.polls, answer)
+								}
+							} else if ref["operation_id"] != nil || api.polls != 0 {
+								t.Fatalf("repeat confirmed=%v unexpected operation_id or polls=%d: %s", confirmed, api.polls, answer)
+							}
+							assertDecodedCleanStrings(t, "repeat.repeat_of", ref, hostileMarker, hostileName, resCase.resID, resCase.forbidden)
+							assertDecodedCleanStrings(t, "repeat.next_args", m["next_args"], hostileMarker, hostileName, resCase.resID, resCase.forbidden)
+						}
+
+						// Expired receipt still asks for explicit retry confirmation without sending a second POST.
+						later = later.Add(madeMaxAge + time.Hour)
+						for _, confirmed := range []bool{false, true} {
+							again["confirmed"] = confirmed
+							m, answer, _ = callNamed(t, fresh, tc.tool, again)
+							if m["status"] != "confirmation_required" || retryTokenOf(m) == "" || api.posts != 1 || madeFiles(t, fresh) != 1 {
+								t.Fatalf("expired receipt confirmed=%v: posts=%d answer=%s", confirmed, api.posts, answer)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}

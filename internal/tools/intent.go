@@ -141,7 +141,10 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		out := historyOutcome(name, args, answer)
 		if networkCreate(name) {
-			rec.AcceptedID, rec.AcceptedOperation = out.ResourceID, out.OperationID
+			rec.AcceptedID = madeReceiptID(name, out.ResourceID)
+			if opID, ok := validCloudUUID(out.OperationID); ok {
+				rec.AcceptedOperation = opID
+			}
 			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
 		}
 		if name == "deploy" && out.ResourceID != "" {
@@ -212,8 +215,15 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			published := lockErr == nil && r.rememberMade(rec, args, answer, eng)
 			if !published && (networkCreate(name) || rec.Key != nil || madeScope != "") {
 				rec.Sent = true
-				rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, id, out.ResourceID)
-				rec.AcceptedOperation = firstNonEmptyStr(rec.AcceptedOperation, strings.TrimSpace(stringArg(nextArgs, "operation_id")), answerOperationID(answer), out.OperationID)
+				rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, madeReceiptID(name, id), madeReceiptID(name, out.ResourceID))
+				if rec.AcceptedOperation == "" {
+					for _, cand := range []string{strings.TrimSpace(stringArg(nextArgs, "operation_id")), answerOperationID(answer), out.OperationID} {
+						if opID, ok := validCloudUUID(cand); ok {
+							rec.AcceptedOperation = opID
+							break
+						}
+					}
+				}
 				if rec.AcceptedOperation != "" && len(rec.OperationMAC) == 0 && eng != nil {
 					if rec.KeyFingerprint == "" {
 						rec.KeyFingerprint = makerFingerprint(eng)
