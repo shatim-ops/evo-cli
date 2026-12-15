@@ -3496,6 +3496,9 @@ func destroyErrorFields(err error, result engine.DestroyResult) map[string]any {
 	if stderrors.Is(err, engine.ErrDeletionUnconfirmed) {
 		fields["status"] = "partial"
 	}
+	if stderrors.Is(err, engine.ErrVMListUnconfirmed) {
+		fields[stateReadErrorField] = true
+	}
 	return fields
 }
 
@@ -4194,8 +4197,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				// Gone between the list and the DELETE, which names the
 				// project, so the 404 is this project's: already deleted, as
 				// the engine's destroy takes it, and the rest is cleaned up
-				// (D26). When a prior open delete exists, confirm the project
-				// VM list no longer contains the VM before treating 404 as gone.
+				// (D26). When a prior open delete exists, confirm the complete
+				// project VM list no longer contains the VM before treating
+				// 404 as gone.
 				if !hasPriorOpenDelete {
 					alreadyGone = true
 				} else if _, confirmedAbsent := eng.ListedVMInProject(ctx, projectID, target.ID); confirmedAbsent {
@@ -4229,8 +4233,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			verifyList := strings.EqualFold(target.Status, "deleting") || hasPriorOpenDelete
-			if gone, lastStatus := eng.WaitVMGoneInProject(waitCtx, projectID, target.ID, verifyList); !gone {
+			if gone, lastStatus := eng.WaitVMGoneInProject(waitCtx, projectID, target.ID); !gone {
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
@@ -5781,7 +5784,7 @@ func errAnswer(err error, fields map[string]any) string {
 	if st >= 400 && st < 600 {
 		res[apiStatusField] = st
 	}
-	if provision.IsIncompleteList(err) {
+	if provision.IsIncompleteList(err) || stderrors.Is(err, engine.ErrVMListUnconfirmed) {
 		res[stateReadErrorField] = true
 	}
 	if _, ok := res["hint"]; !ok {

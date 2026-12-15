@@ -1440,3 +1440,69 @@ func TestForgetDeletedMade_RequiresPositiveOwnerAndProjectMatch(t *testing.T) {
 		}
 	}
 }
+
+// When a delete call's context does not carry a write counter (counted == false),
+// beginIntent must not assume zero mutations occurred and must not silently
+// discard the intent on a state-read error.
+func TestBeginIntent_UncountedContextNotTreatedAsNoMutation(t *testing.T) {
+	const (
+		proj = "00000000-0000-4000-8000-0000000000aa"
+		vmID = "00000019-1111-4111-8111-000000000801"
+	)
+	root := t.TempDir()
+	dir := intent.Dir(root)
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		return &engine.Engine{
+			Config:   config.Config{ProjectID: proj, KeyID: "k-shared", Secret: "s"},
+			Auth:     staticToken{},
+			Cloud:    &goneCloud{},
+			Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+			StateDir: root,
+		}, nil
+	})
+	r.SetStateDir(root)
+
+	// Open and hold an earlier destroy receipt for vmID.
+	countedCtx := httpretry.CountWrites(context.Background(), nil)
+	endOrig, err := r.beginIntent(countedCtx, "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endOrig(`{"status":"deleting","vm_id":"`+vmID+`","next_tool":"destroy","next_args":{"vm_id":"`+vmID+`"}}`, false)
+
+	jBefore, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jBefore.Lines) != 1 {
+		t.Fatalf("expected 1 journal line before retry, got %+v", jBefore.Lines)
+	}
+
+	// Retry with a counted context and 0 writes: state-read error discards the temporary intent.
+	endCounted, err := r.beginIntent(httpretry.CountWrites(context.Background(), nil), "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endCounted(`{"error":"list failed","reason":"API_ERROR","`+stateReadErrorField+`":true}`, true)
+	jAfterCounted, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jAfterCounted.Lines) != 1 {
+		t.Fatalf("counted zero-write retry must discard temporary intent, got %+v", jAfterCounted.Lines)
+	}
+
+	// Retry with an UNCOUNTED context (no httpretry.CountWrites): must NOT be treated as noMutation.
+	endUncounted, err := r.beginIntent(context.Background(), "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endUncounted(`{"error":"list failed","reason":"API_ERROR","`+stateReadErrorField+`":true}`, true)
+	jAfterUncounted, err := history.ReadAll(history.DirOf(dir), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jAfterUncounted.Lines) != 2 {
+		t.Fatalf("uncounted context must not silently discard intent (expected closed error entry), got %+v", jAfterUncounted.Lines)
+	}
+}

@@ -2432,21 +2432,22 @@ func isVMStatusGone(status string) bool {
 	return false
 }
 
-// ListedVMInProject checks the complete project VM list for vmID using
+// listedVMInProject checks the complete project VM list for vmID using
 // case-insensitive ID matching. It returns the matching live/deleting VM when
-// present, or confirmedAbsent=true only when the full list succeeded and every
-// row carried a valid unique ID without matching vmID.
-func (e *Engine) ListedVMInProject(ctx context.Context, projectID, vmID string) (listed *provision.VM, confirmedAbsent bool) {
+// present, confirmedAbsent=true only when the full list succeeded and every
+// row carried a valid unique ID without matching vmID, or a non-nil listErr
+// when the state could not be verified.
+func (e *Engine) listedVMInProject(ctx context.Context, projectID, vmID string) (listed *provision.VM, confirmedAbsent bool, listErr error) {
 	if projectID == "" || e.Cloud == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	targetID := strings.TrimSpace(vmID)
 	if targetID == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	vms, err := e.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	targetIsUUID := projectscope.IsUUID(targetID)
 	valid := true
@@ -2468,10 +2469,22 @@ func (e *Engine) ListedVMInProject(ctx context.Context, projectID, vmID string) 
 			}
 		}
 		if sameVMID(rawID, targetID) && !isVMStatusGone(v.Status) {
-			return v, false
+			return v, false, nil
 		}
 	}
-	return nil, valid
+	if !valid {
+		return nil, false, clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
+	}
+	return nil, true, nil
+}
+
+// ListedVMInProject checks the complete project VM list for vmID using
+// case-insensitive ID matching. It returns the matching live/deleting VM when
+// present, or confirmedAbsent=true only when the full list succeeded and every
+// row carried a valid unique ID without matching vmID.
+func (e *Engine) ListedVMInProject(ctx context.Context, projectID, vmID string) (listed *provision.VM, confirmedAbsent bool) {
+	listed, confirmedAbsent, _ = e.listedVMInProject(ctx, projectID, vmID)
+	return listed, confirmedAbsent
 }
 
 type verifyVMGoneProjectKey struct{}
@@ -2516,12 +2529,12 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 	return false, lastStatus
 }
 
-// WaitVMGoneInProject polls until GetVM confirms the VM is not found (and, when
-// verifyList is true, the project VM list no longer contains the VM). When the
-// project list still reports the VM (for example in state "deleting" or active)
-// while GetVM returns 404, deletion remains unconfirmed.
-func (e *Engine) WaitVMGoneInProject(ctx context.Context, projectID, vmID string, verifyList bool) (gone bool, lastStatus string) {
-	if verifyList && projectID != "" {
+// WaitVMGoneInProject polls until GetVM confirms the VM is not found and, when
+// projectID is non-empty, the complete project VM list also confirms the VM is
+// absent. When the project list still reports the VM or cannot be verified
+// completely while GetVM returns 404, deletion remains unconfirmed.
+func (e *Engine) WaitVMGoneInProject(ctx context.Context, projectID, vmID string) (gone bool, lastStatus string) {
+	if projectID != "" {
 		ctx = context.WithValue(ctx, verifyVMGoneProjectKey{}, projectID)
 	}
 	return e.waitVMGone(ctx, vmID)

@@ -46,7 +46,11 @@ func listRaw(a *CloudRuAdapter, ctx context.Context, path, projectID string, sha
 // requires project_id there: without one nothing is sent, and the caller
 // gets CONFIG_INVALID instead of the API's 422 (release audit, R-06).
 func listProjectScoped[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string) ([]*T, error) {
-	return listProjectPages[T](a, ctx, path, projectID, listCompatible)
+	shape := listCompatible
+	if completeListRequested(ctx) {
+		shape = listComplete
+	}
+	return listProjectPages[T](a, ctx, path, projectID, shape)
 }
 
 func listProjectPages[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string, shape listShape) ([]*T, error) {
@@ -313,10 +317,10 @@ const (
 
 type completeListKey struct{}
 
-// WithCompleteList marks ctx so compute list reads (images, disks, backups,
-// floating IPs) require explicit total pagination metadata on every page
-// (listComplete), failing closed with API_ERROR when a pre-write inventory
-// response omits total.
+// WithCompleteList marks ctx so compute list reads (VMs, images, disks,
+// backups, floating IPs) require explicit total pagination metadata on every
+// page, failing closed with API_ERROR when a strict inventory response omits
+// total or uses an incomplete page shape.
 func WithCompleteList(ctx context.Context) context.Context {
 	return context.WithValue(ctx, completeListKey{}, true)
 }
@@ -469,9 +473,23 @@ func offsetPageEnd(items, fresh, read, offset, total, pageSize int) (bool, error
 }
 
 // ListVMsInProject lists VMs scoped to a project (the /vms endpoint requires
-// project_id in this tenant).
+// project_id in this tenant). When WithCompleteList(ctx) is set, every
+// paginated envelope must carry explicit total metadata (listComplete) and
+// every row must carry a usable ID.
 func (a *CloudRuAdapter) ListVMsInProject(ctx context.Context, projectID string) ([]*VM, error) {
-	return listProjectScoped[VM](a, ctx, "/api/v1/vms", projectID)
+	const path = "/api/v1/vms"
+	vms, err := listProjectScoped[VM](a, ctx, path, projectID)
+	if err != nil {
+		return nil, err
+	}
+	if completeListRequested(ctx) {
+		for _, vm := range vms {
+			if vm == nil || strings.TrimSpace(vm.ID) == "" {
+				return nil, invalidListPage(path)
+			}
+		}
+	}
+	return vms, nil
 }
 
 // DeleteVMInProject deletes a VM by ID, passing project_id.

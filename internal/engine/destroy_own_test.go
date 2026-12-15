@@ -259,6 +259,9 @@ func TestDestroy_RecordedProjectIsUsedThroughout(t *testing.T) {
 		if project != projectA {
 			t.Fatalf("VM inventory project %q", project)
 		}
+		if base.isVMDeleted(rec.VMID) {
+			return nil, nil
+		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}
 	base.listSecurityGroupsFn = func(_ context.Context, project string) ([]*provision.SecurityGroup, error) {

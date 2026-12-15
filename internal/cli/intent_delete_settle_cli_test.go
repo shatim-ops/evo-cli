@@ -388,7 +388,7 @@ func TestIntent_CutProvisionClosedByVMDeleteByUUID_CLIAndMCP(t *testing.T) {
 				case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
 					mu.Lock()
 					cut := postCut
-					var items []map[string]any
+					items := []map[string]any{}
 					for _, v := range vms {
 						if cut && v.id == vmMine {
 							continue
@@ -411,7 +411,7 @@ func TestIntent_CutProvisionClosedByVMDeleteByUUID_CLIAndMCP(t *testing.T) {
 					mu.Unlock()
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
 					return rec.Result(), nil
 				case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
 					id := p[strings.LastIndex(p, "/")+1:]
@@ -750,7 +750,7 @@ func TestIntent_RepeatCreateWarningAndDeployDoctor_CLI(t *testing.T) {
 					}
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
 					return rec.Result(), nil
 				case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
 					rec := httptest.NewRecorder()
@@ -1140,7 +1140,7 @@ func TestIntent_AcceptedProvisionWaitFalseClosedByVMDelete_CLIAndMCP(t *testing.
 					return rec.Result(), nil
 				case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
 					mu.Lock()
-					var items []map[string]any
+					items := []map[string]any{}
 					for _, v := range vms {
 						iface := map[string]any{
 							"id": parityNIC, "name": "eth0", "type": "regular",
@@ -1160,7 +1160,7 @@ func TestIntent_AcceptedProvisionWaitFalseClosedByVMDelete_CLIAndMCP(t *testing.
 					mu.Unlock()
 					rec := httptest.NewRecorder()
 					rec.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+					_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
 					return rec.Result(), nil
 				case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
 					id := p[strings.LastIndex(p, "/")+1:]

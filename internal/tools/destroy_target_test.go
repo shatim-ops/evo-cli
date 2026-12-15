@@ -45,7 +45,10 @@ func (*targetCloud) ListFloatingIPs(context.Context, string) ([]*provision.Float
 }
 
 func (*targetCloud) SetToken(string) {}
-func (*targetCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+func (c *targetCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.vmGone {
+		return nil, nil
+	}
 	return []*provision.VM{{ID: "0000a1a1-0000-4000-8000-000000000001", Name: "web"}}, nil
 }
 func (c *targetCloud) DeleteVMInProject(context.Context, string, string) error {

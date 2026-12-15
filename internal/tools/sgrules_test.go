@@ -41,6 +41,9 @@ func (*sgCloud) ListInterfaces(context.Context, string) ([]*provision.Interface,
 
 func (*sgCloud) SetToken(string) {}
 func (c *sgCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.vm == nil || c.vmDeletes > 0 {
+		return nil, nil
+	}
 	return []*provision.VM{c.vm}, nil
 }
 func (c *sgCloud) DeleteVMInProject(context.Context, string, string) error { c.vmDeletes++; return nil }

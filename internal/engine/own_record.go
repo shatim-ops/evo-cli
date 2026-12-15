@@ -9,7 +9,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"strconv"
-	"strings"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -32,12 +31,23 @@ func (e *Engine) AdoptedRecord(ctx context.Context, rec state.DeploymentRecord) 
 	return err
 }
 
+type vmListUnconfirmedError struct{}
+
+func (vmListUnconfirmedError) Error() string {
+	return i18n.T("project VM list did not confirm VM absence", "список ВМ проекта не подтвердил отсутствие ВМ")
+}
+
+// ErrVMListUnconfirmed marks a failure to verify VM absence against the
+// complete project VM list after GetVM returned 404.
+var ErrVMListUnconfirmed error = vmListUnconfirmedError{}
+
 // checkedRecord is AdoptedRecord with what its read gave, for the
 // provenance of the preview (ProvenanceOf): the VM it read, nil when it
-// read none, whether GetVM confirmed the VM is already gone (404), whether
-// the project VM list contradicted a 404 from GetVM by still listing the VM,
-// and the error of a read it let pass (a key the cloud refuses; a VM the cloud
-// no longer has is no error: the record still names it).
+// read none, whether GetVM and the complete project VM list confirmed the VM
+// is already gone, whether the project VM list contradicted a 404 from GetVM
+// by still listing the VM, and the error of a read it let pass (a key the
+// cloud refuses; a VM the cloud no longer has is no error: the record still
+// names it).
 func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, vmGone, listContradictedGet bool, passed, err error) {
 	// A record another key made is read whatever its age: its 404 is no
 	// proof the VM is gone (L3, «Риск» 43).
@@ -61,12 +71,17 @@ func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) 
 		}
 		if gone {
 			if project := e.projectOf(&rec); project != "" {
-				if listed, _ := e.ListedVMInProject(cctx, project, rec.VMID); listed != nil &&
-					(strings.TrimSpace(listed.Status) != "" || strings.EqualFold(rec.Status, "destroying")) {
+				listed, confirmedAbsent, listErr := e.listedVMInProject(cctx, project, rec.VMID)
+				switch {
+				case listed != nil:
 					if rec.CreatedAt.IsZero() {
 						return listed, false, true, nil, nil
 					}
 					return listed, false, true, nil, AdoptedVM(rec, listed)
+				case confirmedAbsent:
+					return nil, true, false, nil, nil
+				default:
+					return nil, false, false, nil, unconfirmedVMList(rec, listErr)
 				}
 			}
 		}
@@ -76,6 +91,33 @@ func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) 
 		return vm, false, false, nil, nil
 	}
 	return vm, false, false, nil, AdoptedVM(rec, vm)
+}
+
+func unconfirmedVMList(rec state.DeploymentRecord, listErr error) error {
+	if listErr == nil {
+		listErr = clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
+	}
+	if clerrors.Reason(listErr) == clerrors.ReasonInterrupted {
+		return listErr
+	}
+	prefix := i18n.Tf("could not verify VM %s in project VM list, so nothing was deleted and the record is kept: ",
+		"не удалось проверить ВМ %s по полному списку ВМ проекта, поэтому ничего не удалено, запись сохранена: ", strconv.Quote(rec.VMID))
+	retry := i18n.T("The check only reads the VM list: run the same call again in a minute.",
+		"Проверка только читает список ВМ: повторите тот же вызов через минуту.")
+	joined := stderrors.Join(ErrVMListUnconfirmed, listErr)
+	var ce *clerrors.CLIError
+	if stderrors.As(listErr, &ce) {
+		code := ce.Code
+		if code == "" || code == clerrors.CodeVMNotFound || code == clerrors.CodeNotFound {
+			code = clerrors.CodeAPIError
+		}
+		hint := ce.Hint
+		if hint == "" {
+			hint = retry
+		}
+		return clerrors.Wrap(code, prefix+ce.Message, hint, joined)
+	}
+	return clerrors.Wrap(clerrors.CodeAPIError, prefix+listErr.Error(), clerrors.NetworkHint(listErr, retry), joined)
 }
 
 // passedRead is err when uncheckedRecord lets it pass for a key the cloud

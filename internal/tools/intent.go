@@ -183,7 +183,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		if _, isDelete := deleteOf(name); isDelete {
 			writes, counted := httpretry.Writes(ctx)
-			noMutation := !rec.Sent && !callSent(ctx) && !(counted && writes > 0)
+			noMutation := counted && writes == 0 && !rec.Sent && !callSent(ctx)
 			if isErr && answerStateReadError(answer) {
 				if noMutation && r.hasOpenDeleteReceipt(ctx, dir, rec, eng) {
 					intent.Discard(rec)

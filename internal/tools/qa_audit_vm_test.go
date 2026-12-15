@@ -205,7 +205,11 @@ func (*previewCloud) ListFloatingIPs(context.Context, string) ([]*provision.Floa
 }
 func (c *previewCloud) DeleteVMInProject(ctx context.Context, id, p string) error {
 	c.deletes++
-	return c.targetCloud.DeleteVMInProject(ctx, id, p)
+	if err := c.targetCloud.DeleteVMInProject(ctx, id, p); err != nil {
+		return err
+	}
+	c.vms = slices.DeleteFunc(c.vms, func(v *provision.VM) bool { return v != nil && v.ID == id })
+	return nil
 }
 
 // R-04: превью удаления называет цель — id, имя, зону, состояние, адрес —

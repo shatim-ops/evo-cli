@@ -307,11 +307,12 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		// No ID to delete by: DELETE /vms/ with an empty ID is not a VM.
 		e.Printer.Warning(i18n.T("No VM ID in state; nothing to delete in the cloud", "В state нет ID ВМ; удалять в облаке нечего"))
 	} else {
-		skipDelete := listContradictedGet && vm != nil
+		skipDelete := listContradictedGet && vm != nil && strings.EqualFold(vm.Status, "deleting")
 		var delErr error
 		if !skipDelete {
 			delErr = e.deleteVMWhenDeletable(ctx, active.VMID, e.projectOf(active))
 		}
+		alreadyGone := false
 		if delErr != nil {
 			// If VM is already gone (VM_NOT_FOUND), that's fine — unless the
 			// record is of another project than the active one: DELETE
@@ -333,10 +334,19 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 						"Переключитесь на проект записи ('evo project use %s' или CLOUDRU_PROJECT_ID) и повторите 'evo destroy'.",
 						active.ProjectID), delErr)
 			} else if stderrors.As(delErr, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound {
-				if opts.Result != nil {
-					opts.Result.VMAlreadyDeleted = true
+				if !strings.EqualFold(prevStatus, "destroying") {
+					alreadyGone = true
+				} else if projectID := e.projectOf(active); projectID == "" {
+					alreadyGone = true
+				} else if _, confirmedAbsent := e.ListedVMInProject(ctx, projectID, active.VMID); confirmedAbsent {
+					alreadyGone = true
 				}
-				e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
+				if alreadyGone {
+					if opts.Result != nil {
+						opts.Result.VMAlreadyDeleted = true
+					}
+					e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
+				}
 			} else {
 				// The VM is still there: the record keeps saying what it was.
 				active.Status = prevStatus
@@ -348,14 +358,15 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 				}
 				return delErr
 			}
-		} else {
+		}
+		if !alreadyGone {
 			// Poll until gone.
 			t := e.timings()
 			deadline := time.After(t.DestroyPollTimeout)
 			pollTick, stopPoll := newPollTicker(t.DestroyPollInterval)
 			defer stopPoll()
 			confirmed := false
-			verifyList := listContradictedGet
+			projectID := e.projectOf(active)
 			// The poll owns the retry interval. A refused token can still be renewed.
 			pollCtx := httpretry.Once(ctx)
 		pollLoop:
@@ -367,11 +378,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 				case <-pollTick:
 					_, getErr := e.Cloud.GetVM(pollCtx, active.VMID)
 					if clerrors.Reason(getErr) == clerrors.CodeVMNotFound {
-						if !verifyList || e.projectOf(active) == "" {
+						if projectID == "" {
 							confirmed = true
 							break pollLoop
 						}
-						if _, confirmedAbsent := e.ListedVMInProject(pollCtx, e.projectOf(active), active.VMID); confirmedAbsent {
+						if _, confirmedAbsent := e.ListedVMInProject(pollCtx, projectID, active.VMID); confirmedAbsent {
 							confirmed = true
 							break pollLoop
 						}

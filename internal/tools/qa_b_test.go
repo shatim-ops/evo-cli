@@ -83,7 +83,10 @@ func (*foreignVMCloud) SetToken(string) {}
 func (*foreignVMCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
 	return nil, nil
 }
-func (*foreignVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+func (c *foreignVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.gone {
+		return nil, nil
+	}
 	return []*provision.VM{{ID: "0000a1a1-0000-4000-8000-000000000009", Name: "user-vm", FloatingIP: "198.51.100.7"}}, nil
 }
 func (c *foreignVMCloud) DeleteVMInProject(context.Context, string, string) error {

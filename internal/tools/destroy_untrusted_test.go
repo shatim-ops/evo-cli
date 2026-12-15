@@ -38,7 +38,7 @@ type destroyUntrustedCloud struct {
 }
 
 func (c *destroyUntrustedCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
-	if c.vm == nil {
+	if c.vm == nil || c.vmGone {
 		return nil, nil
 	}
 	return []*provision.VM{c.vm}, nil

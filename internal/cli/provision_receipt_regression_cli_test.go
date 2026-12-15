@@ -268,7 +268,7 @@ func TestPrivateVMDelete_ReleaseIPFalseSettlesOwnReceiptOnly_CLIAndMCP(t *testin
 						mu.Unlock()
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
-						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
 						return rec.Result(), nil
 					case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
 						id := p[strings.LastIndex(p, "/")+1:]
@@ -453,7 +453,7 @@ func TestProvisionPollGETDropTimeout_KeepsAcceptedIDReceipt_CLI(t *testing.T) {
 				rec := httptest.NewRecorder()
 				rec.Header().Set("Content-Type", "application/json")
 				if !present {
-					_, _ = io.WriteString(rec, `{"items":[]}`)
+					_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 					return rec.Result(), nil
 				}
 				_ = json.NewEncoder(rec).Encode(map[string]any{"items": []map[string]any{{
@@ -464,7 +464,7 @@ func TestProvisionPollGETDropTimeout_KeepsAcceptedIDReceipt_CLI(t *testing.T) {
 						"id": parityNIC, "name": "eth0", "type": "regular",
 						"ip_address": "192.0.2.5", "primary": true, "state": "created",
 					}},
-				}}})
+				}}, "total": 1})
 				return rec.Result(), nil
 			case r.Method == http.MethodDelete && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
 				mu.Lock()
@@ -807,7 +807,7 @@ func TestPublicVMDelete_ReleaseIPFalseKeepsOpenCreateReceipt_CLIAndMCP(t *testin
 						}
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
-						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items})
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
 						return rec.Result(), nil
 					case r.Method == http.MethodGet && (strings.HasPrefix(p, "/api/v1/vms/") || strings.HasPrefix(p, "/api/v1.1/vms/")):
 						id := p[strings.LastIndex(p, "/")+1:]
