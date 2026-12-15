@@ -570,7 +570,7 @@ func TestDoctor_BackupCreate_RequiresCompleteListPage(t *testing.T) {
 			mu.Lock()
 			replyBody = tc.body
 			mu.Unlock()
-			checks := r.doctorRecords(t.Context(), root, eng, raProject)
+			checks, _ := r.doctorRecords(t.Context(), root, eng, raProject)
 			chk, ok := findPending(checks)
 			if !ok || chk.Status != CheckWarn {
 				t.Fatalf("%s: want pending operation CheckWarn, got ok=%v check=%+v", tc.name, ok, chk)
@@ -585,7 +585,7 @@ func TestDoctor_BackupCreate_RequiresCompleteListPage(t *testing.T) {
 	mu.Lock()
 	replyBody = `{"items":[` + item + `],"total":1}`
 	mu.Unlock()
-	checks := r.doctorRecords(t.Context(), root, eng, raProject)
+	checks, _ := r.doctorRecords(t.Context(), root, eng, raProject)
 	chk, ok := findPending(checks)
 	if !ok || chk.Status != CheckOK {
 		t.Fatalf("complete page: want pending operation CheckOK, got ok=%v check=%+v", ok, chk)

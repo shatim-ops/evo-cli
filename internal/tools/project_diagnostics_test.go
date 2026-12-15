@@ -369,11 +369,14 @@ func TestDoctorVMAccessReceipts(t *testing.T) {
 					access = true
 				}
 				if c.Name == "pending operation" {
-					settled = c.Status == CheckOK && ref
+					settled = c.Status == CheckOK && ref != wantAccess
 				}
 			}
 			if failed == wantAccess || access != wantAccess || !settled {
 				t.Fatalf("unexpected VM access diagnostics: %s", raw)
+			}
+			if count := strings.Count(raw, "vm-access/"+ownerID+".txt"); count != 1 {
+				t.Fatalf("expected VM access path once, got %d in %s", count, raw)
 			}
 			if strings.Contains(raw, foreignID) || strings.Contains(raw, otherKeyID) || strings.Contains(raw, otherAllowedID) ||
 				!strings.Contains(raw, ownerID) || strings.Contains(raw, "private-receipt-name") != (mode == "unrestricted") {
@@ -594,7 +597,7 @@ func TestProjectDoctorSharedFileDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := r.doctorRecords(t.Context(), root, eng, ownProject)
+	before, _ := r.doctorRecords(t.Context(), root, eng, ownProject)
 	if len(before) != 1 || before[0].Detail == "" {
 		t.Fatalf("expected operator guidance about local files, got %+v", before)
 	}
@@ -612,7 +615,7 @@ func TestProjectDoctorSharedFileDiagnostics(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	after := r.doctorRecords(t.Context(), root, eng, ownProject)
+	after, _ := r.doctorRecords(t.Context(), root, eng, ownProject)
 	if toJSON(before) != toJSON(after) {
 		t.Fatalf("unattributed files changed doctor checks: %+v", after)
 	}

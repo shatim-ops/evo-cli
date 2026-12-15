@@ -942,6 +942,14 @@ func CloseErr(in Intent, out history.Outcome) error {
 	return in.removeFilesErr()
 }
 
+// Discard removes the intent in without writing a history journal line.
+// Used when a call stopped at a fresh confirmation_required preview before
+// sending any write.
+func Discard(in Intent) {
+	defer releaseOwner(in)
+	in.removeFiles()
+}
+
 // journal writes the line of what is known now of the record in, before
 // the record changes: a process killed between the two leaves the line
 // and the record, not neither («Риск», conclusion 296, У4). A line that

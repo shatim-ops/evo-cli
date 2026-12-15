@@ -65,7 +65,7 @@ func ResolveZoneRef(zones []*provision.AvailabilityZone, listErr error, ref stri
 	return zone, err
 }
 
-// resolveNetwork picks a subnet (provision.PickSubnet: the zone's main
+// selectNetwork picks a subnet (provision.PickSubnet: the zone's main
 // subnet, then a routed one) and a security group for the zone: by the
 // zone id the list returns nested (availability_zone.id), else by a name
 // that contains the zone name ("Default_ru.AZ-1", "SSH-access_ru.AZ-1"),
@@ -73,14 +73,6 @@ func ResolveZoneRef(zones []*provision.AvailabilityZone, listErr error, ref stri
 // zone keeps the VM from booting, hence no blind "first one" for groups
 // unless the project has a single candidate. The zone is zoneRef, its UUID
 // or its name (ResolveZoneRef); n.ZoneID is its UUID.
-func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) (vmNetwork, error) {
-	n, err := e.selectNetwork(ctx, projectID, zoneRef)
-	if err == nil {
-		n.warnGroupRules(ctx, e)
-	}
-	return n, err
-}
-
 func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (vmNetwork, error) {
 	n := vmNetwork{ZoneID: zoneRef}
 	zones, err := e.zoneList(ctx)

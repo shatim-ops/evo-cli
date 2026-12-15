@@ -176,6 +176,12 @@ func sfJSON(sf *state.File) string {
 		b.WriteString(d.Status)
 		b.WriteByte('\n')
 	}
+	for _, a := range sf.AllPendingEngineDeployAttempts() {
+		b.WriteString(a.Description)
+		b.WriteByte(' ')
+		b.WriteString(a.FloatingIPID)
+		b.WriteByte('\n')
+	}
 	return b.String()
 }
 
@@ -297,12 +303,21 @@ func TestFault_Deploy_TransportBeforeCreateReleasesFIP(t *testing.T) {
 	cloud.failNth("CreateVM", 1, faultTransport)
 	err := faultDeploy(t, eng, dir)
 	faultWantExit(t, err, clerrors.ExitGeneral, clerrors.CodeAPIUnreachable)
-	if len(cloud.liveVMs()) != 0 || len(cloud.liveFIPs()) != 0 {
-		t.Fatalf("transport left vms=%v fips=%v out=%s", cloud.liveVMs(), cloud.liveFIPs(), buf.String())
+	if len(cloud.liveVMs()) != 0 {
+		t.Fatalf("transport left vms=%v out=%s", cloud.liveVMs(), buf.String())
 	}
-	if faultState(t, dir).ActiveDeployment() != nil {
+	sf := faultState(t, dir)
+	if sf.ActiveDeployment() != nil {
 		t.Fatal("state recorded a VM that was not created")
 	}
+	// Unknown outcome on CreateVM retains the boot FIP and records an attempt
+	// receipt so a late-appearing VM never loses its IP.
+	fips := cloud.liveFIPs()
+	pending := sf.AllPendingEngineDeployAttempts()
+	if len(fips) != 1 || len(pending) != 1 || pending[0].FloatingIPID != fips[0].ID {
+		t.Fatalf("transport fips=%v pending=%+v, want 1 retained FIP recorded in pending deploy attempts", fips, pending)
+	}
+	faultAccounted(t, cloud, dir, err, buf)
 }
 
 func TestFault_Deploy_LostBootFIPIsAdopted(t *testing.T) {
@@ -376,13 +391,21 @@ func TestFault_Deploy_AuthOnCreateExitsAuth(t *testing.T) {
 func TestFault_Deploy_HTTP500OnCreateReleasesFIP(t *testing.T) {
 	faultIsolate(t)
 	cloud := &faultCloud{}
-	eng, _, dir := faultEngine(t, cloud, &faultDeployer{})
+	eng, buf, dir := faultEngine(t, cloud, &faultDeployer{})
 	cloud.failNth("CreateVM", 1, faultHTTP500)
 	err := faultDeploy(t, eng, dir)
 	faultWantExit(t, err, clerrors.ExitAPI, clerrors.CodeAPIError)
-	if len(cloud.liveVMs()) != 0 || len(cloud.liveFIPs()) != 0 {
-		t.Fatalf("500 left vms=%v fips=%v", cloud.liveVMs(), cloud.liveFIPs())
+	if len(cloud.liveVMs()) != 0 {
+		t.Fatalf("500 left vms=%v", cloud.liveVMs())
 	}
+	// HTTP 500 is an unknown outcome: keep the boot FIP and save an attempt
+	// receipt until the VM's absence is established.
+	fips := cloud.liveFIPs()
+	pending := faultState(t, dir).AllPendingEngineDeployAttempts()
+	if len(fips) != 1 || len(pending) != 1 || pending[0].FloatingIPID != fips[0].ID {
+		t.Fatalf("500 fips=%v pending=%+v, want 1 retained FIP recorded in pending deploy attempts", fips, pending)
+	}
+	faultAccounted(t, cloud, dir, err, buf)
 }
 
 func TestFault_Deploy_EmptyStatusTimesOutAndRetryReuses(t *testing.T) {
@@ -698,12 +721,22 @@ func TestFault_Deploy_CancelBeforeVMReleasesFIP(t *testing.T) {
 	cloud.failNth("CreateVM", 1, faultCancel)
 	err := faultDeployCtx(t, eng, dir, ctx, 2)
 	faultWantExit(t, err, clerrors.ExitInterrupted, clerrors.ReasonInterrupted)
-	if len(cloud.liveVMs()) != 0 || len(cloud.liveFIPs()) != 0 {
-		t.Fatalf("cancel before the VM left vms=%v fips=%v out=%s err=%v", cloud.liveVMs(), cloud.liveFIPs(), buf.String(), err)
+	if len(cloud.liveVMs()) != 0 {
+		t.Fatalf("cancel before the VM left vms=%v out=%s err=%v", cloud.liveVMs(), buf.String(), err)
 	}
-	if faultState(t, dir).ActiveDeployment() != nil {
+	sf := faultState(t, dir)
+	if sf.ActiveDeployment() != nil {
 		t.Fatal("state has a record")
 	}
+	// Cancellation during CreateVM has an unknown outcome: keep the boot FIP
+	// and save an attempt receipt rather than releasing an address that may
+	// belong to an in-flight VM.
+	fips := cloud.liveFIPs()
+	pending := sf.AllPendingEngineDeployAttempts()
+	if len(fips) != 1 || len(pending) != 1 || pending[0].FloatingIPID != fips[0].ID {
+		t.Fatalf("cancel fips=%v pending=%+v, want 1 retained FIP recorded in pending deploy attempts", fips, pending)
+	}
+	faultAccounted(t, cloud, dir, err, buf)
 }
 
 func TestFault_Deploy_SSHConnectFailRecordsVM(t *testing.T) {

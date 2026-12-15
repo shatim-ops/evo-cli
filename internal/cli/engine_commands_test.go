@@ -339,7 +339,9 @@ func TestEngineCommands_RepeatedDeployGate(t *testing.T) {
 	if code != 0 || !ok {
 		t.Fatalf("evo deploy --dry-run --json: exit %d\n%s", code, stdout)
 	}
-	if mcp := stdioDetails(t, srv.stdio, "deploy", map[string]any{}); !reflect.DeepEqual(cli, mcp) {
+	mcp := stdioDetails(t, srv.stdio, "deploy", map[string]any{})
+	stripValidatedDeployPreviewToken(t, mcp)
+	if !reflect.DeepEqual(cli, mcp) {
 		t.Errorf("evo deploy --dry-run ≠ MCP deploy: %s", valueDiff(cli, mcp))
 	}
 	recordIs(t, "0000")
@@ -428,7 +430,9 @@ func TestDeployDryRunKeepsV11Keys(t *testing.T) {
 			t.Errorf("%s: %v in v1.1, %v now", k, v11[k], now[k])
 		}
 	}
-	if mcp := stdioDetails(t, parityServers(t).stdio, "deploy", map[string]any{}); !reflect.DeepEqual(now, mcp) {
+	mcp := stdioDetails(t, parityServers(t).stdio, "deploy", map[string]any{})
+	stripValidatedDeployPreviewToken(t, mcp)
+	if !reflect.DeepEqual(now, mcp) {
 		t.Errorf("details ≠ MCP deploy: %s", valueDiff(now, mcp))
 	}
 }

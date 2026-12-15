@@ -179,7 +179,7 @@ func TestCancel_ProvisionAfterCreateNamesAndRecordsVM(t *testing.T) {
 
 // ВМ не создана: зарезервированный под неё IP не остаётся оплачиваться.
 func TestProvision_CreateFails_ReleasesBootFIP(t *testing.T) {
-	cloud := &cancelCloud{cancel: func() {}, createErr: errors.New("422 quota")}
+	cloud := &cancelCloud{cancel: func() {}, createErr: &provision.StatusError{Status: 422, Body: "quota"}}
 	r, _ := cancelRegistry(t, cloud)
 	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
 	if !isErr || !strings.Contains(text, "422") {
