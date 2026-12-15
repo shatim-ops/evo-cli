@@ -14,6 +14,7 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // dropFirst answers the first n requests by closing the connection without
@@ -149,5 +150,139 @@ func TestClientErrorCarriesStatus(t *testing.T) {
 	}
 	if HTTPStatus(err) != http.StatusUnprocessableEntity {
 		t.Errorf("HTTPStatus = %d, want 422", HTTPStatus(err))
+	}
+	if !IsRejectedSeeMessageHint(ce.Hint) {
+		t.Errorf("IsRejectedSeeMessageHint(%q) = false, want true", ce.Hint)
+	}
+}
+
+func TestClientError422_EmptyBodyDoesNotPointToMissingDetails(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		lang     string
+		wantMsg  string
+		wantHint string
+	}{
+		{"en", i18n.EN, "with no details", "Do not repeat the same call unchanged"},
+		{"ru", i18n.RU, "без деталей", "Не повторяйте тот же вызов без изменений"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(tc.lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			var calls atomic.Int32
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusUnprocessableEntity)
+			})
+			defer srv.Close()
+
+			err := adapter.DeleteVM(context.Background(), "vm-1")
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError {
+				t.Fatalf("DeleteVM = %v, want API_ERROR", err)
+			}
+			if gotCalls := calls.Load(); gotCalls != 1 {
+				t.Errorf("422 retried: calls = %d, want 1", gotCalls)
+			}
+			if !strings.Contains(ce.Message, tc.wantMsg) {
+				t.Errorf("message = %q, want %q", ce.Message, tc.wantMsg)
+			}
+			if IsRejectedSeeMessageHint(ce.Hint) {
+				t.Errorf("empty-body 422 hint %q points to missing details", ce.Hint)
+			}
+			if !strings.Contains(ce.Hint, tc.wantHint) {
+				t.Errorf("hint = %q, want %q", ce.Hint, tc.wantHint)
+			}
+		})
+	}
+}
+
+func TestClientError408_UnknownOutcomeAsksToCheckResult(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		lang        string
+		body        string
+		wantMsg     string
+		wantHintSub []string
+		forbidHint  []string
+	}{
+		{
+			name:        "en_with_body",
+			lang:        i18n.EN,
+			body:        `{"message":"request timeout"}`,
+			wantMsg:     "408",
+			wantHintSub: []string{"outcome is unknown", "Check the actual result", "before retrying"},
+			forbidHint:  []string{"try again later", "rejected", "Do not repeat the same call unchanged"},
+		},
+		{
+			name:        "en_empty_body",
+			lang:        i18n.EN,
+			body:        "",
+			wantMsg:     "with no details",
+			wantHintSub: []string{"outcome is unknown", "Check the actual result", "before retrying"},
+			forbidHint:  []string{"try again later", "rejected", "Do not repeat the same call unchanged"},
+		},
+		{
+			name:        "ru_with_body",
+			lang:        i18n.RU,
+			body:        `{"message":"request timeout"}`,
+			wantMsg:     "408",
+			wantHintSub: []string{"исход операции неизвестен", "Проверьте фактический результат", "перед повтором"},
+			forbidHint:  []string{"повторите позже", "отклонил", "Не повторяйте тот же вызов без изменений"},
+		},
+		{
+			name:        "ru_empty_body",
+			lang:        i18n.RU,
+			body:        "",
+			wantMsg:     "без деталей",
+			wantHintSub: []string{"исход операции неизвестен", "Проверьте фактический результат", "перед повтором"},
+			forbidHint:  []string{"повторите позже", "отклонил", "Не повторяйте тот же вызов без изменений"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := i18n.Lang()
+			i18n.SetLang(tc.lang)
+			t.Cleanup(func() { i18n.SetLang(prev) })
+
+			var calls atomic.Int32
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusRequestTimeout)
+				if tc.body != "" {
+					_, _ = w.Write([]byte(tc.body))
+				}
+			})
+			defer srv.Close()
+
+			_, err := adapter.CreateVM(context.Background(), CreateVMRequest{ProjectID: "p1", Name: "web"})
+			var ce *clierrors.CLIError
+			if !errors.As(err, &ce) || ce.Code != clierrors.CodeAPIError {
+				t.Fatalf("CreateVM = %v, want API_ERROR", err)
+			}
+			if gotCalls := calls.Load(); gotCalls != 1 {
+				t.Errorf("408 POST CreateVM retried: calls = %d, want 1", gotCalls)
+			}
+			if HTTPStatus(err) != http.StatusRequestTimeout {
+				t.Errorf("HTTPStatus = %d, want 408", HTTPStatus(err))
+			}
+			if !strings.Contains(ce.Message, tc.wantMsg) {
+				t.Errorf("message = %q, want %q", ce.Message, tc.wantMsg)
+			}
+			if IsRejectedSeeMessageHint(ce.Hint) {
+				t.Errorf("408 hint %q must not point to a rejection message", ce.Hint)
+			}
+			for _, want := range tc.wantHintSub {
+				if !strings.Contains(ce.Hint, want) {
+					t.Errorf("408 hint = %q, missing %q", ce.Hint, want)
+				}
+			}
+			for _, bad := range tc.forbidHint {
+				if strings.Contains(ce.Hint, bad) {
+					t.Errorf("408 hint = %q, must not contain %q", ce.Hint, bad)
+				}
+			}
+		})
 	}
 }
