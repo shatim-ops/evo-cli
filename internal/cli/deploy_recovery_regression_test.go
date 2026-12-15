@@ -1893,3 +1893,282 @@ func TestDeploy_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 		}
 	}
 }
+
+// Cross-platform regression test verifying that deploy_apply (MCP with
+// wait=true/wait=false, --allow-project bound MCP, and CLI evo deploy apply)
+// validates local state.json BEFORE requesting an IAM token or querying
+// Compute: corrupt JSON or an unreadable directory at state.json fails with
+// STATE_CORRUPTED and 0 HTTP / 0 POST / 0 TCP22 / 0 SSH, while absent or
+// valid state.json continues normally.
+func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	const (
+		planID      = "plan-8181818181ab"
+		vmUUID      = "00000000-0000-4000-8000-00000000c810"
+		createdVMID = "00000000-0000-4000-8000-00000000c811"
+	)
+
+	type counters struct {
+		mu       sync.Mutex
+		httpAll  int
+		iamCalls int
+		listVMs  int
+		posts    int
+		tcp22    int
+		ssh      int
+	}
+
+	setupWorld := func(t *testing.T) (parityWorld, *counters) {
+		t.Helper()
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+
+		c := &counters{}
+		prevDial := deployplan.DialSSH
+		deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+			c.mu.Lock()
+			c.tcp22++
+			c.mu.Unlock()
+			return nil
+		}
+		t.Cleanup(func() { deployplan.DialSSH = prevDial })
+
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			// Always use an uncached IAM provider routed through w.rt so any
+			// premature authorize() immediately triggers POST /api/v1/auth/token.
+			e.Auth = auth.NewIAMProvider(
+				auth.Credentials{KeyID: e.Config.KeyID, Secret: e.Config.Secret},
+				&http.Client{Transport: w.rt},
+				nil,
+			)
+			e.SSHDial = func(context.Context, string) error {
+				c.mu.Lock()
+				c.tcp22++
+				c.mu.Unlock()
+				return nil
+			}
+			e.Deployer = countingParityDeployer{onConnect: func() {
+				c.mu.Lock()
+				c.ssh++
+				c.mu.Unlock()
+			}}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			c.mu.Lock()
+			c.httpAll++
+			if r.Method == http.MethodPost {
+				c.posts++
+			}
+			if r.URL.Host == "iam.api.cloud.ru" && r.URL.Path == "/api/v1/auth/token" {
+				c.iamCalls++
+			}
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" {
+				c.listVMs++
+			}
+			c.mu.Unlock()
+
+			if r.URL.Host == "iam.api.cloud.ru" && r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/token" {
+				return consentJSON(http.StatusOK, `{"access_token":"fresh-test-token","expires_in":3600}`), nil
+			}
+			if r.URL.Host == "compute.api.cloud.ru" {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+					return consentJSON(http.StatusOK, `{"items":[]}`), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+					return consentJSON(http.StatusCreated, `[{"id":"`+createdVMID+`","name":"web-qa","state":"creating"}]`), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+createdVMID:
+					return consentJSON(http.StatusOK, `{"id":"`+createdVMID+`","name":"web-qa","state":"creating"}`), nil
+				}
+			}
+			return world(r)
+		}
+		return w, c
+	}
+
+	brokenCases := []struct {
+		name       string
+		breakState func(t *testing.T, statePath string)
+	}{
+		{
+			name: "corrupt_json",
+			breakState: func(t *testing.T, statePath string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(statePath, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unreadable_directory_at_state_path",
+			breakState: func(t *testing.T, statePath string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				_ = os.RemoveAll(statePath)
+				if err := os.Mkdir(statePath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, bc := range brokenCases {
+		t.Run("refuses/"+bc.name, func(t *testing.T) {
+			w, c := setupWorld(t)
+			dir := w.dir
+			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			bc.breakState(t, state.DefaultPath(dir))
+
+			// 1. Standard MCP deploy_apply: preview, wait=true, wait=false, and explicit vm_id.
+			srv := parityServers(t).stdio
+			mcpCases := []map[string]any{
+				{"plan_id": planID, "confirmed": false},
+				{"plan_id": planID, "confirmed": true, "wait": true},
+				{"plan_id": planID, "confirmed": true, "wait": false},
+				{"plan_id": planID, "confirmed": true, "wait": true, "vm_id": vmUUID},
+				{"plan_id": planID, "confirmed": true, "wait": false, "vm_id": vmUUID},
+			}
+			for _, args := range mcpCases {
+				raw := stdioRaw(t, srv, "deploy_apply", args)
+				reply, _ := roDecode(t, raw)
+				got := parseObject(reply.text)
+				if !reply.isErr || got["reason"] != clerrors.CodeStateCorrupted || got["status"] != "error" {
+					t.Fatalf("MCP deploy_apply(%v) got isErr=%v %s, want STATE_CORRUPTED", args, reply.isErr, reply.text)
+				}
+			}
+
+			// 2. --allow-project bound MCP deploy_apply (wait=true and wait=false, 0 path disclosure).
+			allowed := projectscope.New([]string{pvProject})
+			boundSrv := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+				if p, _ := o["ProjectID"].(string); p != "" {
+					if err := checkAllowedProject(allowed, p, ""); err != nil {
+						return nil, err
+					}
+				}
+				if o == nil {
+					o = map[string]any{}
+				}
+				return toolEngine(o)
+			}, "fixture")
+			boundSrv.SetProjectBound()
+			declareStateDir(boundSrv)
+
+			for _, wait := range []bool{true, false} {
+				raw := stdioRaw(t, boundSrv, "deploy_apply", map[string]any{
+					"plan_id":   planID,
+					"confirmed": true,
+					"wait":      wait,
+				})
+				reply, _ := roDecode(t, raw)
+				got := parseObject(reply.text)
+				if !reply.isErr || got["reason"] != clerrors.CodeStateCorrupted || got["status"] != "error" {
+					t.Fatalf("bound MCP deploy_apply(wait=%v) got isErr=%v %s, want STATE_CORRUPTED", wait, reply.isErr, reply.text)
+				}
+				if strings.Contains(reply.text, dir) {
+					t.Fatalf("bound MCP deploy_apply(wait=%v) disclosed host dir %q: %s", wait, dir, reply.text)
+				}
+			}
+
+			// 3. CLI evo deploy apply (--dry-run, --yes, --yes --wait=false).
+			for _, cliArgs := range [][]string{
+				{"deploy", "apply", planID, "--dry-run", "--json"},
+				{"deploy", "apply", planID, "--yes", "--json"},
+				{"deploy", "apply", planID, "--yes", "--wait=false", "--json"},
+			} {
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", cliArgs...)
+				if code == 0 || stdout != "" {
+					t.Fatalf("CLI %v must fail: exit=%d stdout=%q stderr=%q", cliArgs, code, stdout, stderr)
+				}
+				env, ok := errorEnvelope(stderr)
+				if !ok || env.Reason != clerrors.CodeStateCorrupted {
+					t.Fatalf("CLI %v envelope=%+v ok=%v, want STATE_CORRUPTED\nstderr=%s", cliArgs, env, ok, stderr)
+				}
+			}
+
+			c.mu.Lock()
+			gotHTTP, gotIAM, gotList, gotPosts, gotTCP, gotSSH := c.httpAll, c.iamCalls, c.listVMs, c.posts, c.tcp22, c.ssh
+			c.mu.Unlock()
+			if gotHTTP != 0 || gotIAM != 0 || gotList != 0 || gotPosts != 0 || gotTCP != 0 || gotSSH != 0 {
+				t.Fatalf("%s side effects: http=%d iam=%d list_vms=%d post=%d tcp22=%d ssh=%d, want all 0",
+					bc.name, gotHTTP, gotIAM, gotList, gotPosts, gotTCP, gotSSH)
+			}
+		})
+	}
+
+	// Positive controls: absent state.json and valid state.json must still succeed.
+	for _, tc := range []struct {
+		name       string
+		writeState bool
+	}{
+		{name: "absent_state_json", writeState: false},
+		{name: "valid_state_json", writeState: true},
+	} {
+		t.Run("positive/"+tc.name, func(t *testing.T) {
+			resetState := func(dir string) {
+				statePath := state.DefaultPath(dir)
+				_ = os.RemoveAll(statePath)
+				if tc.writeState {
+					if err := state.Write(statePath, &state.File{Version: state.CurrentVersion, Deployments: []state.DeploymentRecord{}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			// 1. MCP deploy_apply (wait=false)
+			w, c := setupWorld(t)
+			saveTestDeployPlan(t, w.dir, planID, time.Now().Add(time.Hour))
+			resetState(w.dir)
+			srv := parityServers(t).stdio
+			raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, "wait": false})
+			reply, _ := roDecode(t, raw)
+			got := parseObject(reply.text)
+			if reply.isErr || got["status"] != "creating" || got["vm_id"] != createdVMID {
+				t.Fatalf("MCP positive %s failed: isErr=%v %s", tc.name, reply.isErr, reply.text)
+			}
+			c.mu.Lock()
+			gotIAM, gotHTTP := c.iamCalls, c.httpAll
+			c.mu.Unlock()
+			if gotIAM == 0 || gotHTTP == 0 {
+				t.Fatalf("MCP positive %s expected IAM+HTTP calls, got iam=%d http=%d", tc.name, gotIAM, gotHTTP)
+			}
+
+			// 2. CLI evo deploy apply --yes --wait=false --json
+			w2, c2 := setupWorld(t)
+			saveTestDeployPlan(t, w2.dir, planID, time.Now().Add(time.Hour))
+			resetState(w2.dir)
+			newProcess()
+			code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes", "--wait=false", "--json")
+			if code != 0 {
+				t.Fatalf("CLI positive %s exit=%d stdout=%q stderr=%q", tc.name, code, stdout, stderr)
+			}
+			cliGot := parseObject(stdout)
+			if cliGot["status"] != "creating" || cliGot["vm_id"] != createdVMID {
+				t.Fatalf("CLI positive %s unexpected stdout=%s", tc.name, stdout)
+			}
+			c2.mu.Lock()
+			gotIAM2, gotHTTP2 := c2.iamCalls, c2.httpAll
+			c2.mu.Unlock()
+			if gotIAM2 == 0 || gotHTTP2 == 0 {
+				t.Fatalf("CLI positive %s expected IAM+HTTP calls, got iam=%d http=%d", tc.name, gotIAM2, gotHTTP2)
+			}
+		})
+	}
+}

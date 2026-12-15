@@ -12,6 +12,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -566,18 +567,48 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 	return s.previewDeployApply(ctx, args, eng, plan)
 }
 
+// checkDeployApplyState verifies that the local state.json is readable and
+// valid before deploy_apply authenticates to IAM or queries Compute.
+// A missing state.json is valid (first deploy or cleared state after plan
+// creation) and returns an empty state file without error.
+func checkDeployApplyState(stateDir string, projectBound bool) (*state.File, error) {
+	path := state.DefaultPath(stateDir)
+	sf, err := state.Read(path)
+	if err == nil {
+		return sf, nil
+	}
+	if st, lerr := os.Lstat(path); lerr == nil && st.IsDir() {
+		if projectBound {
+			return nil, state.UnavailableError(clierrors.Wrap(clierrors.CodeStateCorrupted, err.Error(), "", err))
+		}
+		var ce *clierrors.CLIError
+		if stderrors.As(err, &ce) {
+			return nil, clierrors.Wrap(clierrors.CodeStateCorrupted, ce.Message, ce.Hint, err)
+		}
+		return nil, clierrors.Wrap(clierrors.CodeStateCorrupted, err.Error(), "", err)
+	}
+	if projectBound {
+		return nil, state.UnavailableError(err)
+	}
+	return nil, err
+}
+
 func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan) (*Plan, error) {
 	// A step that goes on with a VM that is gone makes no new one (D102).
-	rec := planRecordedDeployment(eng, plan)
 	argVM := stringArg(args, continuedVMArg)
 	cli := callerOf(ctx) != nil
+	if argVM != "" && !isUUID(argVM) {
+		return answered(s.deployApplyErr(continuedVMInvalidIDError(argVM, cli), argVM), true), nil
+	}
+	if _, err := checkDeployApplyState(eng.StateDir, s.projectBound); err != nil {
+		earlyVMID := firstNonEmptyStr(argVM, planContinuationVMID(plan))
+		return answered(s.deployApplyErr(err, earlyVMID), true), nil
+	}
+	rec := planRecordedDeployment(eng, plan)
 	confirmedVMID, confirmedDesc, hasConfirmedVM := plan.ConfirmedCreatedVM()
 	if !hasConfirmedVM && rec != nil && isUUID(rec.VMID) {
 		confirmedVMID = rec.VMID
 		hasConfirmedVM = true
-	}
-	if argVM != "" && !isUUID(argVM) {
-		return answered(s.deployApplyErr(continuedVMInvalidIDError(argVM, cli), argVM), true), nil
 	}
 	if argVM != "" && hasConfirmedVM && argVM != confirmedVMID {
 		return answered(s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, confirmedVMID, argVM, cli), confirmedVMID), true), nil
@@ -1043,11 +1074,6 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 	plannedContinuedVMID string, approvedKeys []string, approvedFile string) (string, bool) {
 	planID := plan.PlanID
 	earlyVMID := firstNonEmptyStr(stringArg(args, continuedVMArg), plannedContinuedVMID, planContinuationVMID(plan))
-	if !s.projectBound {
-		if err := authorize(ctx, eng); err != nil {
-			return s.deployApplyErr(err, earlyVMID), true
-		}
-	}
 	cli := callerOf(ctx) != nil
 	unlock, err := deployplan.LockApply(eng.StateDir, plan, cli)
 	if err != nil {
@@ -1075,18 +1101,22 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			return s.deployApplyErr(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), changedHint), earlyVMID), true
 		}
 		plan = current
-		eng = planDeploymentView(ctx, eng)
-		if err := authorize(ctx, eng); err != nil {
+		if _, err := checkDeployApplyState(eng.StateDir, true); err != nil {
 			return s.deployApplyErr(err, earlyVMID), true
 		}
+		eng = planDeploymentView(ctx, eng)
 	} else {
 		current, rerr := s.reloadPlanLocked(eng, planID, cli)
 		if rerr != nil {
 			return s.deployApplyErr(rerr, earlyVMID), true
 		}
 		plan = current
+		if _, err := checkDeployApplyState(eng.StateDir, false); err != nil {
+			return s.deployApplyErr(err, earlyVMID), true
+		}
 	}
-	// Re-verify the actual plan and access delivery under the apply lock.
+	// Re-verify the actual plan and access delivery under the apply lock
+	// before requesting an IAM token or querying Compute.
 	delivery, _, localKey, err := deployPlanDelivery(ctx, eng, plan)
 	if err != nil {
 		return s.deployApplyErr(err, earlyVMID), true
@@ -1095,6 +1125,9 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		if err := config.CheckVMAccess(); err != nil {
 			return s.deployApplyErr(err, earlyVMID), true
 		}
+	}
+	if err := authorize(ctx, eng); err != nil {
+		return s.deployApplyErr(err, earlyVMID), true
 	}
 	// The person at the CLI, and an MCP client that asked, see the stages
 	// as they go, in the words of deploy (Caller.Progress, WithProgress).
