@@ -392,6 +392,7 @@ func (c *Client) GetCluster(ctx context.Context, id string) (map[string]any, err
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse cluster: %w", "разбор кластера: %w"), err)
 	}
+	SanitizeClusterObject(m, c.token)
 	return m, nil
 }
 

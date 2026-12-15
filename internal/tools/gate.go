@@ -67,7 +67,7 @@ type Plan struct {
 	PreviewTargetSession string
 	PreviewTargetKey     string
 	PreviewTarget        previewTarget
-	OnPreviewShown       func(previewTarget)
+	OnPreviewShown       func(previewTarget) (string, bool)
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
@@ -155,13 +155,15 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		} else if !confirmed && NeedsConsent(t, args) {
 			text, isErr, ok := previewResponse(ctx, p, false, "")
 			if ok && p.PreviewTargetKey != "" {
+				if p.OnPreviewShown != nil {
+					if errText, errFlag := p.OnPreviewShown(p.PreviewTarget); errText != "" {
+						return errText, errFlag
+					}
+				}
 				if p.PreviewTarget.VMID != "" {
 					r.recordPreviewTarget(p.PreviewTargetSession, p.PreviewTargetKey, p.PreviewTarget)
 				} else {
 					r.clearPreviewTarget(p.PreviewTargetKey)
-				}
-				if p.OnPreviewShown != nil {
-					p.OnPreviewShown(p.PreviewTarget)
 				}
 			}
 			return text, isErr

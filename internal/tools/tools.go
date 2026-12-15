@@ -1899,7 +1899,8 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 	if fields == nil {
 		fields = map[string]any{}
 	}
-	hideOtherProject := s.projectBound && clierrors.Reason(err) == clierrors.CodeNotFound
+	reason := clierrors.Reason(err)
+	hideOtherProject := s.projectBound && (reason == clierrors.CodeNotFound || reason == clierrors.CodeConfigInvalid)
 	if fields["deployment"] == nil && !hideOtherProject {
 		if sf, readErr := eng.ReadDeploymentView(); readErr == nil {
 			rec := sf.ActiveComposeDeployment()
@@ -1917,6 +1918,10 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 		if existing, _ := out["vm_id"].(string); existing == "" {
 			if rec, ok := out["deployment"].(*state.DeploymentRecord); ok && rec != nil && rec.VMID != "" {
 				out["vm_id"] = rec.VMID
+			} else if reason != clierrors.CodeStateCorrupted {
+				if vmID := s.uniqueSavedPlanVMID(eng); vmID != "" {
+					out["vm_id"] = vmID
+				}
 			}
 		}
 	}
@@ -1924,6 +1929,53 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 		delete(out, "vm_id")
 	}
 	return errAnswer(err, out)
+}
+
+func (s *Registry) uniqueSavedPlanVMID(eng *engine.Engine) string {
+	if eng == nil || eng.StateDir == "" || eng.Config.ProjectID == "" {
+		return ""
+	}
+	if sf, readErr := eng.ReadDeploymentView(); readErr != nil || (sf != nil && len(sf.ActiveDeployments()) > 0) {
+		return ""
+	}
+	wantProject := projectscope.Canonical(eng.Config.ProjectID)
+	if wantProject == "" {
+		return ""
+	}
+	if s.projectBound && !s.admitStoredProject(wantProject) {
+		return ""
+	}
+	admits := func(p string) bool {
+		if p == "" || projectscope.Canonical(p) != wantProject {
+			return false
+		}
+		return !s.projectBound || s.admitStoredProject(p)
+	}
+	plans, err := deployplan.ListContinuationPlans(eng.StateDir, admits)
+	if err != nil {
+		return ""
+	}
+	now := time.Now()
+	var vmID string
+	count := 0
+	for _, p := range plans {
+		if p == nil || p.ExpiresAt.IsZero() || now.After(p.ExpiresAt) {
+			continue
+		}
+		id := p.ContinuationVMID()
+		if !isUUID(id) {
+			continue
+		}
+		count++
+		if count > 1 {
+			return ""
+		}
+		vmID = id
+	}
+	if count != 1 {
+		return ""
+	}
+	return vmID
 }
 
 // deployPortsOnlyFromGroups puts into the answer of deploy the ports the

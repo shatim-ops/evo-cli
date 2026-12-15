@@ -430,9 +430,6 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 	}
 	var out []*Plan
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".json") {
 			continue

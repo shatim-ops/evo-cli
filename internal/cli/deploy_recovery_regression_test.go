@@ -971,6 +971,109 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 				t.Fatalf("allow-project deploy_apply(%v) leaked foreign vm_id: %s", args, reply.text)
 			}
 		}
+
+		// 3. deploy without state.json + IAM 401 when only a foreign project's saved plan exists:
+		// must NEVER leak otherProjVM (both for admitted default project and disallowed explicit project_id).
+		_ = os.Remove(state.DefaultPath(dir))
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Auth = failingAuthProvider{err: clerrors.New(clerrors.CodeAuthFailed, "IAM 401 unauthorized", "")}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		for _, args := range []map[string]any{
+			{"confirmed": false},
+			{"confirmed": true},
+			{"project_id": otherProjectID, "confirmed": false},
+			{"project_id": otherProjectID, "confirmed": true},
+		} {
+			raw := stdioRaw(t, srv, "deploy", args)
+			reply, _ := roDecode(t, raw)
+			got := parseObject(reply.text)
+			if !reply.isErr {
+				t.Fatalf("allow-project deploy(%v) expected error, got: %s", args, reply.text)
+			}
+			if _, has := got["vm_id"]; has || strings.Contains(reply.text, otherProjVM) {
+				t.Fatalf("allow-project deploy(%v) leaked foreign plan vm_id: %s", args, reply.text)
+			}
+		}
+	})
+
+	// Case 7: ordinary MCP deploy without state.json + unique valid saved continuation plan A + IAM 401 ->
+	// AUTH_FAILED with top-level vm_id=A and "vm_id" in _untrusted (both unrestricted and --allow-project).
+	t.Run("deploy_iam_401_without_state_from_unique_saved_plan", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n")
+		_ = os.Remove(state.DefaultPath(dir))
+
+		plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		plan.CreatedVM = &deployplan.CreatedVMBinding{VMID: vmUUID, Description: "evo-vm-test"}
+		plan.Continuation = &deployplan.ContinuationBinding{VMID: vmUUID, CreatedByPlan: true, Description: "evo-vm-test"}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+
+		prevEngine := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prevEngine(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Auth = failingAuthProvider{err: clerrors.New(clerrors.CodeAuthFailed, "IAM 401 unauthorized", "")}
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prevEngine })
+
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		for _, confirmed := range []bool{false, true} {
+			raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
+			assertEarlyVMID(t, "deploy without state + IAM 401", raw, clerrors.CodeAuthFailed, vmUUID)
+		}
+
+		// Under --allow-project admitting pvProject, the same plan A is still reported.
+		allowed := projectscope.New([]string{pvProject})
+		boundSrv := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+			if p, _ := o["ProjectID"].(string); p != "" {
+				if err := checkAllowedProject(allowed, p, ""); err != nil {
+					return nil, err
+				}
+			}
+			if o == nil {
+				o = map[string]any{}
+			}
+			return toolEngine(o)
+		}, "fixture")
+		boundSrv.SetProjectBound()
+		declareStateDir(boundSrv)
+		for _, confirmed := range []bool{false, true} {
+			raw := stdioRaw(t, boundSrv, "deploy", map[string]any{"confirmed": confirmed})
+			assertEarlyVMID(t, "allow-project deploy without state + IAM 401", raw, clerrors.CodeAuthFailed, vmUUID)
+		}
+
+		// Ambiguity guard: with two valid continuation plans in the same project, vm_id must not be guessed.
+		plan2 := saveTestDeployPlan(t, dir, otherPlanID, time.Now().Add(time.Hour))
+		plan2.CreatedVM = &deployplan.CreatedVMBinding{VMID: foreignVMUUID, Description: "evo-vm-test-2"}
+		plan2.Continuation = &deployplan.ContinuationBinding{VMID: foreignVMUUID, CreatedByPlan: true, Description: "evo-vm-test-2"}
+		if err := deployplan.Save(dir, plan2); err != nil {
+			t.Fatal(err)
+		}
+		rawAmbig := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true})
+		replyAmbig, _ := roDecode(t, rawAmbig)
+		gotAmbig := parseObject(replyAmbig.text)
+		if !replyAmbig.isErr || gotAmbig["reason"] != clerrors.CodeAuthFailed {
+			t.Fatalf("ambiguous plans deploy got isErr=%v %s, want AUTH_FAILED", replyAmbig.isErr, replyAmbig.text)
+		}
+		if _, has := gotAmbig["vm_id"]; has {
+			t.Fatalf("ambiguous plans deploy must not guess vm_id: %s", replyAmbig.text)
+		}
 	})
 }
 
@@ -1114,11 +1217,11 @@ func TestDeployApply_ConfirmedOwnVMCannotBeOverwrittenByPreview(t *testing.T) {
 	}
 }
 
-// Regression test verifying that unreadable (chmod 0000) or corrupt JSON files
-// in .evo/plans/ stop ordinary deploy (CLI and MCP, preview and live) before
-// creating a duplicate VM or floating IP when GET /vms returns an empty list,
-// and that --allow-project never discloses unverified file contents or foreign
-// project identifiers.
+// Regression test verifying that unreadable (directory at plan path) or corrupt
+// JSON files in .evo/plans/ stop ordinary deploy (CLI and MCP, preview and live)
+// before creating a duplicate VM or floating IP when GET /vms returns an empty
+// list, and that --allow-project never discloses unverified file contents or
+// foreign project identifiers.
 func TestDeploy_UnreadableOrCorruptPlanFileBlocksDuplicate_CLIAndMCP(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -1135,18 +1238,17 @@ func TestDeploy_UnreadableOrCorruptPlanFileBlocksDuplicate_CLIAndMCP(t *testing.
 		setupFile func(t *testing.T, path string)
 	}{
 		{
-			name:   "unreadable_chmod_0000",
+			name:   "unreadable_directory_entry",
 			planID: "plan-0123456789c1",
 			setupFile: func(t *testing.T, path string) {
 				t.Helper()
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
 				payload := `{"plan_id":"plan-0123456789c1","project_id":"` + otherProjectID + `","continuation":{"vm_id":"` + otherProjVM + `","description":"` + secretMarker + `"}}`
-				if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(path, "nested.json"), []byte(payload), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Chmod(path, 0o000); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 			},
 		},
 		{

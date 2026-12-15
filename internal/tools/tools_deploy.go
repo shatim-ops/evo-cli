@@ -682,32 +682,58 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		}
 	}
 	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
-	persistPreview := func(shown previewTarget) {
-		if shown.VMID == "" || preserveNoCreateFIP {
-			return
+	persistPreview := func(shown previewTarget) (string, bool) {
+		if shown.VMID == "" {
+			return "", false
 		}
 		if hasConfirmedVM && shown.VMID != confirmedVMID {
-			return
+			return s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, confirmedVMID, shown.VMID, cli), confirmedVMID), true
 		}
-		s.persistPlanContinuation(eng.StateDir, plan, &deployplan.ContinuationBinding{
+		if s.readOnly {
+			return "", false
+		}
+		unlock, lerr := deployplan.LockApply(eng.StateDir, plan, cli)
+		if lerr != nil {
+			if s.projectBound {
+				lerr = clierrors.New(clierrors.CodeConfigInvalid,
+					i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."),
+					i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
+			}
+			return s.deployApplyErr(lerr, shown.VMID), true
+		}
+		defer unlock()
+		current, rerr := s.reloadPlanLocked(eng, plan.PlanID, cli)
+		if rerr != nil {
+			return s.deployApplyErr(rerr, shown.VMID), true
+		}
+		if curConfirmedID, _, curHasConfirmed := current.ConfirmedCreatedVM(); curHasConfirmed && shown.VMID != curConfirmedID {
+			return s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, curConfirmedID, shown.VMID, cli), curConfirmedID), true
+		}
+		if preserveNoCreateFIP {
+			return "", false
+		}
+		s.persistPlanContinuationLocked(eng.StateDir, current, &deployplan.ContinuationBinding{
 			VMID:           shown.VMID,
 			FloatingIPID:   shown.FloatingIPID,
 			AllowCreateFIP: shown.AllowCreateFIP,
 			CreatedByPlan:  createdByPlan,
 			Description:    createdDesc,
-		})
+		}, true)
+		return "", false
 	}
 	// The address an earlier apply asked for with no answer, not listed
 	// now: the question, with or without consent (D107; «Риск»,
 	// conclusion 180, У2).
 	if plan.Network.FloatingIP {
 		if ask := addressAsked(ctx, eng, plan.ProjectID, plan.VM.Name); ask != nil {
+			if errText, errFlag := persistPreview(target); errText != "" {
+				return answered(errText, errFlag), nil
+			}
 			if target.VMID != "" {
 				s.recordPreviewTarget(previewSession, previewKey, target)
 			} else {
 				s.clearPreviewTarget(previewKey)
 			}
-			persistPreview(target)
 			if cli && continuedVMID == "" {
 				answer["message"] = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
 					"evo deploy apply %s выполнит этот план: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал evo deploy plan.", plan.PlanID, plan.VM.Name)
@@ -777,9 +803,38 @@ func planConfirmedVMConflictError(planID, confirmedVMID, requestedVMID string, c
 			planID, confirmedVMID))
 }
 
-func (s *Registry) persistPlanContinuation(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding) {
+func (s *Registry) reloadPlanLocked(eng *engine.Engine, planID string, cli bool) (*deployplan.Plan, error) {
+	if s.projectBound {
+		admit := s.sameRecordProject(eng.Config.ProjectID)
+		current, err := deployplan.LoadFor(eng.StateDir, planID, admit, cli)
+		if err != nil {
+			if deployplan.Gone(eng.StateDir, planID) {
+				if applied := s.appliedPlan(eng.StateDir, planID, admit, eng, cli); applied != nil {
+					return nil, applied
+				}
+			}
+			return nil, err
+		}
+		return current, nil
+	}
+	current, err := deployplan.Load(eng.StateDir, planID, cli)
+	if err != nil {
+		if deployplan.Gone(eng.StateDir, planID) {
+			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng, cli); applied != nil {
+				return nil, applied
+			}
+		}
+		return nil, err
+	}
+	return current, nil
+}
+
+// persistPlanContinuationLocked writes continuation and immutable creation
+// provenance to the plan file while the caller holds deployplan.LockApply.
+// Callers must pass the latest plan reloaded from disk under the lock.
+func (s *Registry) persistPlanContinuationLocked(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding, fromPreview bool) bool {
 	if s.readOnly || plan == nil || stateDir == "" || b == nil || strings.TrimSpace(b.VMID) == "" {
-		return
+		return false
 	}
 	cb := *b
 	if b.AllowCreateFIP != nil {
@@ -791,7 +846,7 @@ func (s *Registry) persistPlanContinuation(stateDir string, plan *deployplan.Pla
 		if cb.VMID != confirmedID {
 			// Confirmed creation provenance is immutable and never replaced by
 			// another VM UUID.
-			return
+			return false
 		}
 		cb.CreatedByPlan = true
 		if cb.Description == "" {
@@ -807,13 +862,33 @@ func (s *Registry) persistPlanContinuation(stateDir string, plan *deployplan.Pla
 			Description: cb.Description,
 		}
 	}
+	if plan.Continuation != nil && plan.Continuation.VMID == cb.VMID {
+		if cb.Description == "" {
+			cb.Description = plan.Continuation.Description
+			if nextCreated != nil && nextCreated.VMID == cb.VMID && nextCreated.Description == "" {
+				nextCreated.Description = cb.Description
+			}
+		}
+		if fromPreview {
+			if cb.FloatingIPID == "" {
+				cb.FloatingIPID = plan.Continuation.FloatingIPID
+			}
+			if plan.Continuation.AllowCreateFIP != nil && !*plan.Continuation.AllowCreateFIP {
+				v := false
+				cb.AllowCreateFIP = &v
+			}
+		}
+	}
 	if continuationEqual(plan.Continuation, &cb) && createdVMEqual(plan.CreatedVM, nextCreated) {
-		return
+		return true
 	}
 	cp := *plan
 	cp.Continuation = &cb
 	cp.CreatedVM = nextCreated
 	_ = deployplan.Save(stateDir, &cp)
+	plan.Continuation = &cb
+	plan.CreatedVM = nextCreated
+	return true
 }
 
 func planContinuationVMID(plan *deployplan.Plan) string {
@@ -968,6 +1043,11 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		if err != nil {
 			return s.deployApplyErr(err, earlyVMID), true
 		}
+		if reqVM := stringArg(args, continuedVMArg); reqVM != "" {
+			if confirmedVMID, _, hasConfirmed := current.ConfirmedCreatedVM(); hasConfirmed && reqVM != confirmedVMID {
+				return s.deployApplyErr(planConfirmedVMConflictError(planID, confirmedVMID, reqVM, cli), confirmedVMID), true
+			}
+		}
 		if !reflect.DeepEqual(current, plan) {
 			changedHint := i18n.T("Run deploy_plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
 			if cli {
@@ -980,6 +1060,12 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		if err := authorize(ctx, eng); err != nil {
 			return s.deployApplyErr(err, earlyVMID), true
 		}
+	} else {
+		current, rerr := s.reloadPlanLocked(eng, planID, cli)
+		if rerr != nil {
+			return s.deployApplyErr(rerr, earlyVMID), true
+		}
+		plan = current
 	}
 	// Re-verify the actual plan and access delivery under the apply lock.
 	delivery, _, localKey, err := deployPlanDelivery(ctx, eng, plan)
@@ -1127,14 +1213,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				nextBinding.Description = plan.Continuation.Description
 			}
 		}
-		s.persistPlanContinuation(eng.StateDir, plan, nextBinding)
-		plan.Continuation = nextBinding
-		if nextBinding.CreatedByPlan && isUUID(nextBinding.VMID) {
-			plan.CreatedVM = &deployplan.CreatedVMBinding{
-				VMID:        nextBinding.VMID,
-				Description: nextBinding.Description,
-			}
-		}
+		s.persistPlanContinuationLocked(eng.StateDir, plan, nextBinding, false)
 	}
 
 	defer func() {
@@ -1333,7 +1412,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == targetVM {
 			nextCont.CreatedByPlan = true
 		}
-		s.persistPlanContinuation(eng.StateDir, plan, nextCont)
+		s.persistPlanContinuationLocked(eng.StateDir, plan, nextCont, false)
 		return toJSON(updated), true
 	}
 
