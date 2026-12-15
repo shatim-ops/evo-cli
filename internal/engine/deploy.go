@@ -1969,17 +1969,6 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 	maxPolls := t.settlePolls()
 	lastPendingState := ""
 	var fipRefused, vmRefused refusals
-	retryRefused := func(r *refusals, err error) bool {
-		if !refusedToken(err) || r.keyRefused(err) {
-			return false
-		}
-		if e.Auth != nil {
-			if tok, terr := e.Auth.Token(vctx); terr == nil {
-				e.Cloud.SetToken(tok.Value)
-			}
-		}
-		return true
-	}
 	checkContext := func(pendingState string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1988,6 +1977,28 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 			return &InProgress{Phase: "vm", Detail: firstNonEmpty(pendingState, "floating_ip")}
 		}
 		return nil
+	}
+	retryRefused := func(r *refusals, err error, pendingState string) (bool, error) {
+		if !refusedToken(err) || r.keyRefused(err) {
+			return false, nil
+		}
+		if cerr := checkContext(pendingState); cerr != nil {
+			return false, cerr
+		}
+		if vctx.Err() != nil {
+			return false, e.deployNoPublicIPError(rec.VMID, expectedFIPID, vctx.Err())
+		}
+		if e.Auth != nil {
+			tok, terr := e.Auth.Token(vctx)
+			if terr != nil {
+				if cerr := checkContext(pendingState); cerr != nil {
+					return false, cerr
+				}
+				return false, e.deployNoPublicIPError(rec.VMID, expectedFIPID, terr)
+			}
+			e.Cloud.SetToken(tok.Value)
+		}
+		return true, nil
 	}
 
 	for poll := 0; ; poll++ {
@@ -2002,7 +2013,11 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 			if cerr := checkContext(lastPendingState); cerr != nil {
 				return cerr
 			}
-			if retryRefused(&fipRefused, ferr) {
+			retry, rerr := retryRefused(&fipRefused, ferr, lastPendingState)
+			if rerr != nil {
+				return rerr
+			}
+			if retry {
 				poll--
 				continue
 			}
@@ -2026,7 +2041,11 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 			if cerr := checkContext(firstNonEmpty(fip.State, lastPendingState)); cerr != nil {
 				return cerr
 			}
-			if retryRefused(&vmRefused, derr) {
+			retry, rerr := retryRefused(&vmRefused, derr, firstNonEmpty(fip.State, lastPendingState))
+			if rerr != nil {
+				return rerr
+			}
+			if retry {
 				poll--
 				continue
 			}
@@ -2142,6 +2161,12 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 					quoteCloud(expectedFIPID), quoteCloud(gotIP), quoteCloud(wantIP), vmDisplay(rec.VMID)),
 				"")
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		if cerr := checkContext(lastPendingState); cerr != nil {
+			return cerr
+		}
+		if vctx.Err() != nil {
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, vctx.Err())
 		}
 		return nil
 	}

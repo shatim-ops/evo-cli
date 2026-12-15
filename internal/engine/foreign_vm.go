@@ -6,6 +6,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -98,6 +99,43 @@ func (e *Engine) savedContinuationPlans(projectID string) ([]*deployplan.Plan, e
 	return deployplan.ListContinuationPlans(e.StateDir, admits)
 }
 
+func (e *Engine) savedPlansReadError(err error) error {
+	if e != nil && e.DeploymentView != nil {
+		// Under --allow-project, never disclose unverified plan filenames,
+		// local paths, raw file contents, or foreign project identifiers.
+		return clerrors.New(clerrors.CodeStateCorrupted,
+			i18n.T("saved deployment plans are unavailable or unreadable; no new VM was created",
+				"сохранённые планы развёртывания недоступны или нечитаемы; новая ВМ не создана"),
+			i18n.T("Ask the server operator to check and restore local deployment state and saved plans before retrying deploy.",
+				"Попросите оператора сервера проверить и восстановить локальное состояние и сохранённые планы перед повтором deploy."))
+	}
+	var pfe *deployplan.PlanFileError
+	if errors.As(err, &pfe) {
+		if pfe.Corrupt {
+			return clerrors.Wrap(clerrors.CodeStateCorrupted,
+				i18n.Tf("cannot verify saved deployment plan %q in .evo/plans (file is corrupt or incomplete); no new VM was created",
+					"не удалось проверить сохранённый план развёртывания %q в .evo/plans (файл повреждён или неполон); новая ВМ не создана",
+					pfe.PlanID),
+				i18n.T("Inspect or restore .evo/plans and check existing VMs in the cloud before retrying deploy; do not create a duplicate VM.",
+					"Проверьте или восстановите каталог .evo/plans и проверьте существующие ВМ в облаке перед повтором deploy; не создавайте дубликат ВМ."),
+				err)
+		}
+		return clerrors.Wrap(clerrors.CodeStateCorrupted,
+			i18n.Tf("cannot read saved deployment plan %q in .evo/plans; no new VM was created",
+				"не удалось прочитать сохранённый план развёртывания %q в .evo/plans; новая ВМ не создана",
+				pfe.PlanID),
+			i18n.T("Restore read permissions on .evo/plans and check existing VMs in the cloud before retrying deploy; do not create a duplicate VM.",
+				"Восстановите права чтения для .evo/plans и проверьте существующие ВМ в облаке перед повтором deploy; не создавайте дубликат ВМ."),
+			err)
+	}
+	return clerrors.Wrap(clerrors.CodeStateCorrupted,
+		i18n.T("cannot check saved deployment plans in this folder; no new VM was created",
+			"не удалось проверить сохранённые планы развёртывания в этой папке; новая ВМ не создана"),
+		i18n.T("Check and restore .evo/plans permissions and contents before retrying deploy.",
+			"Проверьте и восстановите права и содержимое каталога .evo/plans перед повтором deploy."),
+		err)
+}
+
 // checkSavedPlanVMs inspects unfinished saved deploy plans in this folder that
 // belong to projectID and record a continuation VM UUID. Before ordinary deploy
 // plans or creates a new VM, it checks each recorded VM directly via
@@ -109,22 +147,17 @@ func (e *Engine) checkSavedPlanVMs(ctx context.Context, projectID string) error 
 	}
 	plans, err := e.savedContinuationPlans(projectID)
 	if err != nil {
-		return clerrors.Wrap(clerrors.CodeAPIError,
-			i18n.T("cannot check saved deployment plans in this folder; no new VM was created",
-				"не удалось проверить сохранённые планы развёртывания в этой папке; новая ВМ не создана"),
-			i18n.T("Check the .evo/plans directory before retrying deploy.",
-				"Проверьте каталог .evo/plans перед повторным запуском deploy."),
-			err)
+		return e.savedPlansReadError(err)
 	}
 	if len(plans) == 0 {
 		return nil
 	}
 	seen := make(map[string]bool, len(plans))
 	for _, p := range plans {
-		if p == nil || p.Continuation == nil {
+		if p == nil {
 			continue
 		}
-		vmID := p.Continuation.VMID
+		vmID := p.ContinuationVMID()
 		if !isUUID(vmID) || seen[vmID] {
 			continue
 		}

@@ -570,23 +570,35 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	// A step that goes on with a VM that is gone makes no new one (D102).
 	rec := planRecordedDeployment(eng, plan)
 	argVM := stringArg(args, continuedVMArg)
+	cli := callerOf(ctx) != nil
+	confirmedVMID, confirmedDesc, hasConfirmedVM := plan.ConfirmedCreatedVM()
+	if !hasConfirmedVM && rec != nil && isUUID(rec.VMID) {
+		confirmedVMID = rec.VMID
+		hasConfirmedVM = true
+	}
+	if argVM != "" && !isUUID(argVM) {
+		return answered(s.deployApplyErr(continuedVMInvalidIDError(argVM, cli), argVM), true), nil
+	}
+	if argVM != "" && hasConfirmedVM && argVM != confirmedVMID {
+		return answered(s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, confirmedVMID, argVM, cli), confirmedVMID), true), nil
+	}
 	allowRenamed := argVM != "" && rec != nil && rec.VMID == argVM
 	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name, allowRenamed); err != nil {
 		return answered(s.deployApplyErr(err, argVM), true), nil
 	}
 	continuedVMID := argVM
-	if continuedVMID == "" && rec != nil && isUUID(rec.VMID) {
-		continuedVMID = rec.VMID
+	if continuedVMID == "" && hasConfirmedVM {
+		continuedVMID = confirmedVMID
 	}
 	if continuedVMID == "" && plan.Continuation != nil && isUUID(plan.Continuation.VMID) {
 		continuedVMID = plan.Continuation.VMID
 	}
-	createdByPlan := rec != nil && rec.VMID == continuedVMID
+	createdByPlan := hasConfirmedVM && confirmedVMID == continuedVMID
 	createdDesc := ""
-	if plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
-		if plan.Continuation.CreatedByPlan {
-			createdByPlan = true
-		}
+	if createdByPlan {
+		createdDesc = confirmedDesc
+	}
+	if createdDesc == "" && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
 		createdDesc = plan.Continuation.Description
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
@@ -613,7 +625,6 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	// login either («Риск», conclusion 76).
 	var approvedKeys []string
 	approvedFile := ""
-	cli := callerOf(ctx) != nil
 	if !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey {
 		approvedKeys, approvedFile = loadUserKeys(eng.StateDir)
 		if userKeysHash(approvedKeys) != plan.UserKeysHash {
@@ -673,6 +684,9 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 	persistPreview := func(shown previewTarget) {
 		if shown.VMID == "" || preserveNoCreateFIP {
+			return
+		}
+		if hasConfirmedVM && shown.VMID != confirmedVMID {
 			return
 		}
 		s.persistPlanContinuation(eng.StateDir, plan, &deployplan.ContinuationBinding{
@@ -737,28 +751,73 @@ func continuationEqual(a, b *deployplan.ContinuationBinding) bool {
 	return a.AllowCreateFIP == nil || *a.AllowCreateFIP == *b.AllowCreateFIP
 }
 
+func createdVMEqual(a, b *deployplan.CreatedVMBinding) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.VMID == b.VMID && a.Description == b.Description
+}
+
+func planConfirmedVMConflictError(planID, confirmedVMID, requestedVMID string, cli bool) error {
+	msg := i18n.Tf("plan %q is already bound to VM %s created by this plan and cannot be switched to another VM %s; nothing was created",
+		"план %q уже привязан к созданной им ВМ %s и не может быть переключён на другую ВМ %s; ничего не создано",
+		planID, quoteCloud(confirmedVMID), quoteCloud(requestedVMID))
+	if cli {
+		return clierrors.New(clierrors.CodeUsage, msg,
+			i18n.Tf("Continue the original VM with evo deploy apply %[1]s --vm-id %[2]s (or without --vm-id), or inspect it with evo vm get %[2]s.",
+				"Продолжите исходную ВМ командой evo deploy apply %[1]s --vm-id %[2]s (или без --vm-id) либо проверьте её командой evo vm get %[2]s.",
+				planID, confirmedVMID))
+	}
+	return clierrors.New(clierrors.CodeUsage, msg,
+		i18n.Tf("Continue the original VM with deploy_apply (plan_id %[1]q, vm_id %[2]s) or without vm_id, or inspect it with vm_get (vm_id %[2]s).",
+			"Продолжите исходную ВМ через deploy_apply (plan_id %[1]q, vm_id %[2]s) или без vm_id либо проверьте её через vm_get (vm_id %[2]s).",
+			planID, confirmedVMID))
+}
+
 func (s *Registry) persistPlanContinuation(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding) {
 	if s.readOnly || plan == nil || stateDir == "" || b == nil || strings.TrimSpace(b.VMID) == "" {
 		return
 	}
-	if continuationEqual(plan.Continuation, b) {
-		return
-	}
-	cp := *plan
 	cb := *b
 	if b.AllowCreateFIP != nil {
 		v := *b.AllowCreateFIP
 		cb.AllowCreateFIP = &v
 	}
+	nextCreated := plan.CreatedVM
+	if confirmedID, confirmedDesc, ok := plan.ConfirmedCreatedVM(); ok {
+		if cb.VMID != confirmedID {
+			// Confirmed creation provenance is immutable and never replaced by
+			// another VM UUID.
+			return
+		}
+		cb.CreatedByPlan = true
+		if cb.Description == "" {
+			cb.Description = confirmedDesc
+		}
+		nextCreated = &deployplan.CreatedVMBinding{
+			VMID:        confirmedID,
+			Description: cb.Description,
+		}
+	} else if cb.CreatedByPlan && isUUID(cb.VMID) {
+		nextCreated = &deployplan.CreatedVMBinding{
+			VMID:        cb.VMID,
+			Description: cb.Description,
+		}
+	}
+	if continuationEqual(plan.Continuation, &cb) && createdVMEqual(plan.CreatedVM, nextCreated) {
+		return
+	}
+	cp := *plan
 	cp.Continuation = &cb
+	cp.CreatedVM = nextCreated
 	_ = deployplan.Save(stateDir, &cp)
 }
 
 func planContinuationVMID(plan *deployplan.Plan) string {
-	if plan == nil || plan.Continuation == nil || !isUUID(plan.Continuation.VMID) {
-		return ""
-	}
-	return plan.Continuation.VMID
+	return plan.ContinuationVMID()
 }
 
 func (s *Registry) deployApplyErr(err error, vmID string) string {
@@ -948,6 +1007,9 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 	populatePlanState(eng, plan)
 	memTarget, hasMemTarget := previewTargetFrom(ctx)
 	continuedID := stringArg(args, continuedVMArg)
+	if confirmedVMID, _, hasConfirmed := plan.ConfirmedCreatedVM(); hasConfirmed && continuedID != "" && continuedID != confirmedVMID {
+		return s.deployApplyErr(planConfirmedVMConflictError(planID, confirmedVMID, continuedID, cli), confirmedVMID), true
+	}
 	if continuedID == "" {
 		continuedID = firstNonEmptyStr(memTarget.VMID, plannedContinuedVMID, planContinuationVMID(plan))
 	}
@@ -1067,6 +1129,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		}
 		s.persistPlanContinuation(eng.StateDir, plan, nextBinding)
 		plan.Continuation = nextBinding
+		if nextBinding.CreatedByPlan && isUUID(nextBinding.VMID) {
+			plan.CreatedVM = &deployplan.CreatedVMBinding{
+				VMID:        nextBinding.VMID,
+				Description: nextBinding.Description,
+			}
+		}
 	}
 
 	defer func() {

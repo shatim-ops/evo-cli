@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -646,6 +648,8 @@ func TestDeploy_SavedPlanEmptyListBlocksDuplicate_CLIAndMCP(t *testing.T) {
 			w.rt.extra = func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host == "compute.api.cloud.ru" {
 					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images/"+pvImage:
+						return consentJSON(http.StatusOK, `{"id":"`+pvImage+`","name":"Ubuntu-24.04","project_id":"`+pvProject+`","os":"ubuntu","visibility":"public","min_disk":10,"metadata_fields":[]}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 						return consentJSON(http.StatusOK, `{"items":[]}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
@@ -968,4 +972,301 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			}
 		}
 	})
+}
+
+// Regression test verifying that once a plan has created its own VM A
+// (CreatedByPlan=true) and local state.json is deleted, attempting a preview
+// (CLI or MCP) with a different VM UUID B is refused before any write, leaves
+// VMID/CreatedByPlan/FloatingIPID/Description/AllowCreateFIP intact on disk,
+// and allows subsequent confirmed apply of own VM A to succeed with 0 POST /vms.
+func TestDeployApply_ConfirmedOwnVMCannotBeOverwrittenByPreview(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevWait := deployplan.SSHPortWait
+	prevDial := deployplan.DialSSH
+	deployplan.SSHPortWait = time.Millisecond
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.SSHPortWait = prevWait
+		deployplan.DialSSH = prevDial
+	})
+
+	const (
+		planID = "plan-0123456789b1"
+		vmA    = "00000000-0000-4000-8000-00000000b10a"
+		vmB    = "00000000-0000-4000-8000-00000000b10b"
+		fipA   = "00000000-0000-4000-8000-00000000b1f1"
+		ifaceA = "00000000-0000-4000-8000-00000000b111"
+		vmIP   = "203.0.113.81"
+		descA  = "evo-vm-plan-confirmed-a"
+	)
+
+	allowFIP := false
+	w, _ := withJSONWorld(t)
+	unwrapJSONWorldCloud(t)
+	dir := w.dir
+
+	plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+	plan.Continuation = &deployplan.ContinuationBinding{
+		VMID:           vmA,
+		FloatingIPID:   fipA,
+		AllowCreateFIP: &allowFIP,
+		CreatedByPlan:  true,
+		Description:    descA,
+	}
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(state.DefaultPath(dir))
+
+	var mu sync.Mutex
+	vmCreates, fipCreates, vmBReads := 0, 0, 0
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return nil }
+	world := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "compute.api.cloud.ru" {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+				return consentJSON(http.StatusOK, `{"items":[`+
+					`{"id":"`+vmA+`","name":"web-qa","state":"running","description":"`+descA+`","availability_zone":{"id":"`+pvZone+`"}},`+
+					`{"id":"`+vmB+`","name":"web-qa","state":"running","description":"other-vm","availability_zone":{"id":"`+pvZone+`"}}`+
+					`]}`), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmA:
+				return consentJSON(http.StatusOK, `{"id":"`+vmA+`","name":"web-qa","state":"running","description":"`+descA+`","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceA+`","primary":true,"state":"created","floating_ip_id":"`+fipA+`","floating_ip":{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmB:
+				mu.Lock()
+				vmBReads++
+				mu.Unlock()
+				return consentJSON(http.StatusOK, `{"id":"`+vmB+`","name":"web-qa","state":"running","description":"other-vm","availability_zone":{"id":"`+pvZone+`"}}`), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+				return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmA+`"},"interface":{"id":"`+ifaceA+`"}}`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+				mu.Lock()
+				vmCreates++
+				mu.Unlock()
+				return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000b199","name":"web-qa","state":"running"}]`), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+				mu.Lock()
+				fipCreates++
+				mu.Unlock()
+				return consentJSON(http.StatusCreated, `{"id":"00000000-0000-4000-8000-00000000b198","ip_address":"203.0.113.98","state":"in_use"}`), nil
+			}
+		}
+		return world(r)
+	}
+
+	assertDiskIntact := func(label string) {
+		t.Helper()
+		loaded, err := deployplan.Load(dir, planID, false)
+		if err != nil {
+			t.Fatalf("%s: reload plan failed: %v", label, err)
+		}
+		if loaded.Continuation == nil ||
+			loaded.Continuation.VMID != vmA ||
+			!loaded.Continuation.CreatedByPlan ||
+			loaded.Continuation.FloatingIPID != fipA ||
+			loaded.Continuation.Description != descA ||
+			loaded.Continuation.AllowCreateFIP == nil ||
+			*loaded.Continuation.AllowCreateFIP {
+			t.Fatalf("%s: plan.Continuation altered on disk: %+v", label, loaded.Continuation)
+		}
+	}
+
+	// 1. MCP preview with a different UUID B must be rejected with USAGE and leave disk intact.
+	i18n.SetLang(i18n.EN)
+	srv := parityServers(t).stdio
+	raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": vmB, "confirmed": false})
+	reply, _ := roDecode(t, raw)
+	got := parseObject(reply.text)
+	if !reply.isErr || got["reason"] != clerrors.CodeUsage || got["status"] == "confirmation_required" {
+		t.Fatalf("MCP preview with different vm_id must fail with USAGE, got isErr=%v %s", reply.isErr, reply.text)
+	}
+	if got["vm_id"] != vmA || !untrustedContains(got, "vm_id") {
+		t.Fatalf("MCP preview refusal should identify bound vm_id=%s in _untrusted: %s", vmA, reply.text)
+	}
+	assertDiskIntact("after MCP preview with vmB")
+
+	// 2. CLI --dry-run with a different UUID B must also be rejected and leave disk intact.
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+	newProcess()
+	code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--vm-id", vmB, "--dry-run", "--json")
+	if code == 0 || stdout != "" {
+		t.Fatalf("CLI preview with different --vm-id must fail: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	env, ok := errorEnvelope(stderr)
+	if !ok || env.Reason != clerrors.CodeUsage {
+		t.Fatalf("CLI preview refusal envelope=%+v ok=%v, want USAGE", env, ok)
+	}
+	assertDiskIntact("after CLI preview with vmB")
+
+	// 3. Confirmed apply of own VM A (without vm_id) completes using A with 0 POST /vms and 0 POST /floating-ips.
+	cRaw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+	cReply, _ := roDecode(t, cRaw)
+	done := parseObject(cReply.text)
+	if cReply.isErr || done["status"] != "running" || done["vm_id"] != vmA || done["floating_ip_id"] != fipA || done["public_ip"] != vmIP {
+		t.Fatalf("confirmed apply of own VM A failed: isErr=%v %s", cReply.isErr, cReply.text)
+	}
+	mu.Lock()
+	gotVMs, gotFIPs, gotVMBR := vmCreates, fipCreates, vmBReads
+	mu.Unlock()
+	if gotVMs != 0 || gotFIPs != 0 || gotVMBR != 0 {
+		t.Fatalf("unexpected side effects: POST /vms=%d POST /floating-ips=%d GET /vms/%s=%d, want 0/0/0", gotVMs, gotFIPs, vmB, gotVMBR)
+	}
+}
+
+// Regression test verifying that unreadable (chmod 0000) or corrupt JSON files
+// in .evo/plans/ stop ordinary deploy (CLI and MCP, preview and live) before
+// creating a duplicate VM or floating IP when GET /vms returns an empty list,
+// and that --allow-project never discloses unverified file contents or foreign
+// project identifiers.
+func TestDeploy_UnreadableOrCorruptPlanFileBlocksDuplicate_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		otherProjectID = "00000000-0000-4000-8000-000000009988"
+		otherProjVM    = "00000000-0000-4000-8000-000000009977"
+		secretMarker   = "foreign-plan-secret-marker"
+	)
+
+	cases := []struct {
+		name      string
+		planID    string
+		setupFile func(t *testing.T, path string)
+	}{
+		{
+			name:   "unreadable_chmod_0000",
+			planID: "plan-0123456789c1",
+			setupFile: func(t *testing.T, path string) {
+				t.Helper()
+				payload := `{"plan_id":"plan-0123456789c1","project_id":"` + otherProjectID + `","continuation":{"vm_id":"` + otherProjVM + `","description":"` + secretMarker + `"}}`
+				if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+			},
+		},
+		{
+			name:   "corrupt_json_file",
+			planID: "plan-0123456789c2",
+			setupFile: func(t *testing.T, path string) {
+				t.Helper()
+				payload := `{"plan_id":"plan-0123456789c2","project_id":"` + otherProjectID + `","note":"` + secretMarker + `","vm_id":"` + otherProjVM + `"`
+				if err := os.WriteFile(path, []byte(payload), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			unwrapJSONWorldCloud(t)
+			dir := w.dir
+			writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
+			_ = os.Remove(state.DefaultPath(dir))
+
+			plansDir := filepath.Join(config.DataDir(dir), "plans")
+			if err := os.MkdirAll(plansDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			planPath := filepath.Join(plansDir, tc.planID+".json")
+			tc.setupFile(t, planPath)
+
+			var mu sync.Mutex
+			vmCreates, fipCreates := 0, 0
+			world := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images/"+pvImage:
+						return consentJSON(http.StatusOK, `{"id":"`+pvImage+`","name":"Ubuntu-24.04","project_id":"`+pvProject+`","os":"ubuntu","visibility":"public","min_disk":10,"metadata_fields":[]}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+						return consentJSON(http.StatusOK, `{"items":[]}`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+						mu.Lock()
+						vmCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000c199","name":"evo-web","state":"running"}]`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+						mu.Lock()
+						fipCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `{"id":"00000000-0000-4000-8000-00000000c198","ip_address":"203.0.113.98","state":"available"}`), nil
+					}
+				}
+				return world(r)
+			}
+
+			// 1. CLI --dry-run and --yes must both refuse with STATE_CORRUPTED before creation.
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			for _, cliArgs := range [][]string{
+				{"deploy", "--dry-run", "--json"},
+				{"deploy", "--yes", "--json"},
+			} {
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", cliArgs...)
+				if code == 0 || stdout != "" {
+					t.Fatalf("CLI %v must refuse: exit=%d stdout=%q stderr=%q", cliArgs, code, stdout, stderr)
+				}
+				env, ok := errorEnvelope(stderr)
+				if !ok || env.Reason != clerrors.CodeStateCorrupted {
+					t.Fatalf("CLI %v envelope=%+v ok=%v, want STATE_CORRUPTED\nstderr=%s", cliArgs, env, ok, stderr)
+				}
+			}
+
+			// 2. Standard MCP deploy (preview and confirmed) must refuse with STATE_CORRUPTED.
+			srv := parityServers(t).stdio
+			for _, confirmed := range []bool{false, true} {
+				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
+				reply, _ := roDecode(t, raw)
+				got := parseObject(reply.text)
+				if !reply.isErr || got["reason"] != clerrors.CodeStateCorrupted || got["status"] == "confirmation_required" || got["status"] == "ok" {
+					t.Fatalf("MCP deploy(confirmed=%v) got isErr=%v %s, want STATE_CORRUPTED", confirmed, reply.isErr, reply.text)
+				}
+			}
+
+			// 3. --allow-project bound MCP deploy must refuse with STATE_CORRUPTED and 0 disclosure.
+			allowed := projectscope.New([]string{pvProject})
+			boundSrv := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+				if p, _ := o["ProjectID"].(string); p != "" {
+					if err := checkAllowedProject(allowed, p, ""); err != nil {
+						return nil, err
+					}
+				}
+				if o == nil {
+					o = map[string]any{}
+				}
+				return toolEngine(o)
+			}, "fixture")
+			boundSrv.SetProjectBound()
+			declareStateDir(boundSrv)
+
+			for _, confirmed := range []bool{false, true} {
+				raw := stdioRaw(t, boundSrv, "deploy", map[string]any{"confirmed": confirmed})
+				reply, _ := roDecode(t, raw)
+				got := parseObject(reply.text)
+				if !reply.isErr || got["reason"] != clerrors.CodeStateCorrupted || got["status"] == "confirmation_required" || got["status"] == "ok" {
+					t.Fatalf("allow-project deploy(confirmed=%v) got isErr=%v %s, want STATE_CORRUPTED", confirmed, reply.isErr, reply.text)
+				}
+				for _, forbidden := range []string{otherProjectID, otherProjVM, secretMarker, tc.planID, dir} {
+					if strings.Contains(reply.text, forbidden) {
+						t.Fatalf("allow-project deploy(confirmed=%v) disclosed %q in: %s", confirmed, forbidden, reply.text)
+					}
+				}
+			}
+
+			mu.Lock()
+			gotVMs, gotFIPs := vmCreates, fipCreates
+			mu.Unlock()
+			if gotVMs != 0 || gotFIPs != 0 {
+				t.Fatalf("mutated cloud despite %s: POST /vms=%d POST /floating-ips=%d, want 0/0", tc.name, gotVMs, gotFIPs)
+			}
+		})
+	}
 }

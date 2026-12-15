@@ -95,6 +95,15 @@ type SSHSpec struct {
 	KeyName string `json:"key_name"` // "user-key" | "generated-password" | "image-default"
 }
 
+// CreatedVMBinding records the immutable creation provenance proving that this
+// folder's evo created VMID for this plan. It is written only after CreateVM
+// acceptance or from a verified local deployment record of this plan and is
+// never replaced by temporary preview parameters.
+type CreatedVMBinding struct {
+	VMID        string `json:"vm_id,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
 // ContinuationBinding persists the VM and floating-IP scope established by
 // an earlier apply attempt or a continuation preview for this plan. It survives
 // process restarts, separate CLI invocations, and stateless HTTP calls so a
@@ -153,6 +162,10 @@ type Plan struct {
 	// approved continuation preview declared creates: []. Runtime-only, never
 	// persisted in the plan file.
 	DisallowCreateFIP bool `json:"-"`
+
+	// CreatedVM persists immutable provenance of the VM actually created by
+	// this plan, separate from temporary continuation preview parameters.
+	CreatedVM *CreatedVMBinding `json:"created_vm,omitempty"`
 
 	// Continuation persists the VM and floating-IP scope bound to this plan by
 	// a prior apply attempt or continuation preview (no secrets).
@@ -341,9 +354,68 @@ func Gone(stateDir, planID string) bool {
 	return os.IsNotExist(err)
 }
 
+// ConfirmedCreatedVM returns the VM UUID and creation description proven to
+// have been created by this plan, preferring the immutable CreatedVM provenance
+// and falling back to a legacy CreatedByPlan ContinuationBinding.
+func (p *Plan) ConfirmedCreatedVM() (vmID, description string, ok bool) {
+	if p == nil {
+		return "", "", false
+	}
+	if p.CreatedVM != nil && projectscope.IsUUID(p.CreatedVM.VMID) {
+		desc := p.CreatedVM.Description
+		if desc == "" && p.Continuation != nil && p.Continuation.VMID == p.CreatedVM.VMID {
+			desc = p.Continuation.Description
+		}
+		return p.CreatedVM.VMID, desc, true
+	}
+	if p.Continuation != nil && p.Continuation.CreatedByPlan && projectscope.IsUUID(p.Continuation.VMID) {
+		return p.Continuation.VMID, p.Continuation.Description, true
+	}
+	return "", "", false
+}
+
+// ContinuationVMID returns the valid continuation VM UUID recorded on p,
+// preferring the confirmed created VM when present.
+func (p *Plan) ContinuationVMID() string {
+	if vmID, _, ok := p.ConfirmedCreatedVM(); ok {
+		return vmID
+	}
+	if p != nil && p.Continuation != nil && projectscope.IsUUID(p.Continuation.VMID) {
+		return p.Continuation.VMID
+	}
+	return ""
+}
+
+// PlanFileError reports that a saved plan file in .evo/plans could not be read
+// or decoded, so evo cannot verify whether an unfinished plan already created
+// a VM in the cloud.
+type PlanFileError struct {
+	PlanID  string
+	Corrupt bool
+	Err     error
+}
+
+func (e *PlanFileError) Error() string {
+	if e.Corrupt {
+		return i18n.T("saved deployment plan file is corrupt or incomplete",
+			"файл сохранённого плана развёртывания повреждён или неполон")
+	}
+	return i18n.T("saved deployment plan file could not be read",
+		"не удалось прочитать файл сохранённого плана развёртывания")
+}
+
+func (e *PlanFileError) Unwrap() error { return e.Err }
+
 // ListContinuationPlans returns saved unfinished plans in stateDir whose
 // project satisfies admits (when non-nil) and that carry a valid continuation
-// VM UUID. Unreadable, corrupt, or non-matching plan files are skipped.
+// VM UUID.
+//
+// Each plan file has three distinct outcomes:
+//  1. Reliably absent (disappeared concurrently), valid plan of another project
+//     outside admits, or valid plan with no continuation VM — skipped.
+//  2. Valid continuation plan belonging to an admitted project — returned.
+//  3. Unreadable or corrupt plan file — returned as a *PlanFileError so callers
+//     stop before creating a duplicate billable VM or floating IP.
 func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, error) {
 	entries, err := os.ReadDir(plansPath(stateDir))
 	if err != nil {
@@ -371,22 +443,42 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 		}
 		data, rerr := read(filepath.Join(plansPath(stateDir), name))
 		if rerr != nil {
-			continue
+			if os.IsNotExist(rerr) {
+				continue
+			}
+			return nil, &PlanFileError{PlanID: planID, Err: rerr}
+		}
+		var owner struct {
+			PlanID    string `json:"plan_id"`
+			ProjectID string `json:"project_id"`
+		}
+		if err := json.Unmarshal(data, &owner); err != nil {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true, Err: err}
+		}
+		if owner.PlanID != planID {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true}
 		}
 		if admits != nil {
-			var owner struct {
-				PlanID    string `json:"plan_id"`
-				ProjectID string `json:"project_id"`
+			if strings.TrimSpace(owner.ProjectID) == "" {
+				return nil, &PlanFileError{PlanID: planID, Corrupt: true}
 			}
-			if json.Unmarshal(data, &owner) != nil || owner.PlanID != planID || !admits(owner.ProjectID) {
+			if !admits(owner.ProjectID) {
 				continue
 			}
 		}
 		var p Plan
-		if json.Unmarshal(data, &p) != nil || p.PlanID != planID {
-			continue
+		if err := json.Unmarshal(data, &p); err != nil {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true, Err: err}
 		}
-		if p.Continuation == nil || !projectscope.IsUUID(p.Continuation.VMID) {
+		if p.PlanID != planID {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true}
+		}
+		contVMID := p.ContinuationVMID()
+		if contVMID == "" {
+			if (p.CreatedVM != nil && strings.TrimSpace(p.CreatedVM.VMID) != "") ||
+				(p.Continuation != nil && strings.TrimSpace(p.Continuation.VMID) != "") {
+				return nil, &PlanFileError{PlanID: planID, Corrupt: true}
+			}
 			continue
 		}
 		if admits != nil {

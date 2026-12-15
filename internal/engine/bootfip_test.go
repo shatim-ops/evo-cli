@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -2214,6 +2215,270 @@ func TestDeploy_SavedContinuationPlanBlocksDuplicateVM(t *testing.T) {
 		}
 		if vmDetailCalls != 0 {
 			t.Fatalf("GetVMDetail called %d times for another project's plan, want 0", vmDetailCalls)
+		}
+	})
+
+	t.Run("corrupt_plan_blocks_preview_even_when_auth_fails", func(t *testing.T) {
+		cloud := &mockCloudAPI{}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		eng.Auth = &mockTokenProvider{err: clerrors.New(clerrors.CodeAuthFailed, "iam denied", "")}
+		plansDir := filepath.Join(dir, ".evo", "plans")
+		if err := os.MkdirAll(plansDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plansDir, planID+".json"), []byte(`{"plan_id":"`+planID+`",`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		opts := newDeployOpts(t, dir)
+		eng.Config.ComposeFile = opts.ComposeFile
+		eng.Config.KeyID = "k"
+		eng.Config.Secret = "s"
+		_, err := eng.DeployPreview(context.Background(), "")
+		if err == nil || clerrors.Reason(err) != clerrors.CodeStateCorrupted {
+			t.Fatalf("DeployPreview err = %v, want STATE_CORRUPTED", err)
+		}
+	})
+}
+
+// When the initial IAM token succeeds, the cloud rejects it with 403, and the
+// retry Auth.Token refresh returns an error, verifyExistingVMFloatingIP must
+// stop immediately with an error (0 TCP/SSH attempts, 0 new billable creates,
+// and no extra cloud calls on the stale token) while preserving parent cancel
+// and D69 budget handling.
+func TestDeploy_VerifyExistingVMFloatingIP_RetryAuthTokenErrorStopsImmediately(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000e961"
+		fipUUID = "00000000-0000-4000-8000-00000000e962"
+		ifaceID = "00000000-0000-4000-8000-00000000e963"
+		vmIP    = "192.0.2.96"
+	)
+
+	for _, rejectOn := range []string{"get_floating_ip", "get_vm_detail"} {
+		t.Run(rejectOn, func(t *testing.T) {
+			var mu sync.Mutex
+			authCalls, fipCalls, vmDetailCalls, fipCreates := 0, 0, 0, 0
+			cloud := &mockCloudAPI{
+				getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+					return &provision.VM{ID: id, Name: "evo-app", Status: "running"}, nil
+				},
+				getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+					mu.Lock()
+					fipCalls++
+					mu.Unlock()
+					if rejectOn == "get_floating_ip" {
+						return nil, clerrors.New(clerrors.CodeAuthFailed, "token refused (403)", "")
+					}
+					return &provision.FloatingIP{
+						ID:        id,
+						IPAddress: vmIP,
+						State:     "in_use",
+						VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+						Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+					}, nil
+				},
+				getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+					mu.Lock()
+					vmDetailCalls++
+					mu.Unlock()
+					if rejectOn == "get_vm_detail" {
+						return nil, clerrors.New(clerrors.CodeAuthFailed, "token refused (403)", "")
+					}
+					return &provision.VMDetail{
+						ID: id, Name: "evo-app", State: "running",
+						Interfaces: []provision.VMInterface{{
+							ID: ifaceID, Primary: true, State: "created",
+							FloatingIPID: fipUUID,
+							FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "in_use"},
+						}},
+					}, nil
+				},
+				createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					mu.Lock()
+					fipCreates++
+					mu.Unlock()
+					return &provision.FloatingIP{ID: "fip-new", IPAddress: "192.0.2.99", State: "available"}, nil
+				},
+			}
+			dep := newMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			eng.Auth = blockingAuthProvider{fn: func(context.Context) (auth.Token, error) {
+				mu.Lock()
+				authCalls++
+				n := authCalls
+				mu.Unlock()
+				// Call 1: DeployVMStopped; Call 2: initial verifyExistingVMFloatingIP token.
+				if n <= 2 {
+					return auth.Token{Value: "tok-initial"}, nil
+				}
+				// Call 3: retryRefused refresh fails.
+				return auth.Token{}, clerrors.New(clerrors.CodeAuthFailed, "iam refresh denied", "")
+			}}
+			tcpProbes := 0
+			eng.SSHDial = func(context.Context, string) error {
+				tcpProbes++
+				return nil
+			}
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID: vmUUID, VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipUUID,
+				ProjectID: eng.Config.ProjectID, Region: testZoneID, SSHUser: "user1",
+				Status: "provisioned", ComposeHash: "old-hash",
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+				t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+			}
+			mu.Lock()
+			gotFIPs, gotDetails, gotFIPCreates, gotAuth := fipCalls, vmDetailCalls, fipCreates, authCalls
+			mu.Unlock()
+			if gotAuth != 3 {
+				t.Fatalf("Auth.Token calls = %d, want 3 (DeployVMStopped + initial + failed retry)", gotAuth)
+			}
+			if rejectOn == "get_floating_ip" && gotFIPs != 1 {
+				t.Fatalf("GetFloatingIP calls = %d, want 1 (must stop immediately on retry Auth.Token error)", gotFIPs)
+			}
+			if rejectOn == "get_vm_detail" && gotDetails != 1 {
+				t.Fatalf("GetVMDetail calls = %d, want 1 (must stop immediately on retry Auth.Token error)", gotDetails)
+			}
+			if tcpProbes != 0 || dep.connectCalled || cloud.createCalled || gotFIPCreates != 0 {
+				t.Fatalf("side effects tcpProbes=%d ssh=%v createVM=%v createFIP=%d, want 0/false/false/0",
+					tcpProbes, dep.connectCalled, cloud.createCalled, gotFIPCreates)
+			}
+		})
+	}
+}
+
+// When the last card read in verifyExistingVMFloatingIP returns valid matching
+// data only after the internal vctx deadline has already expired, verification
+// must NOT return nil as confirmation: it must fail with an error, 0 TCP/SSH
+// attempts, and 0 new billable creates (while preserving parent cancel and D69).
+func TestDeploy_VerifyExistingVMFloatingIP_ExpiredVctxAfterLastCardReadFails(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000e971"
+		fipUUID = "00000000-0000-4000-8000-00000000e972"
+		ifaceID = "00000000-0000-4000-8000-00000000e973"
+		vmIP    = "192.0.2.97"
+	)
+
+	t.Run("internal_vctx_expired_during_last_card_read", func(t *testing.T) {
+		prevTimeout := verifyFIPTimeout
+		verifyFIPTimeout = 20 * time.Millisecond
+		t.Cleanup(func() { verifyFIPTimeout = prevTimeout })
+
+		fipCreates := 0
+		cloud := &mockCloudAPI{
+			getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+				return &provision.VM{ID: id, Name: "evo-app", Status: "running"}, nil
+			},
+			getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{
+					ID:        id,
+					IPAddress: vmIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+				}, nil
+			},
+			getVMDetailFn: func(ctx context.Context, id string) (*provision.VMDetail, error) {
+				// Wait until the internal vctx expires, then return a valid card.
+				<-ctx.Done()
+				return &provision.VMDetail{
+					ID: id, Name: "evo-app", State: "running",
+					Interfaces: []provision.VMInterface{{
+						ID: ifaceID, Primary: true, State: "created",
+						FloatingIPID: fipUUID,
+						FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "in_use"},
+					}},
+				}, nil
+			},
+			createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				fipCreates++
+				return &provision.FloatingIP{ID: "fip-new", IPAddress: "192.0.2.99", State: "available"}, nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		tcpProbes := 0
+		eng.SSHDial = func(context.Context, string) error {
+			tcpProbes++
+			return nil
+		}
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmUUID, VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipUUID,
+			ProjectID: eng.Config.ProjectID, Region: testZoneID, SSHUser: "user1",
+			Status: "provisioned", ComposeHash: "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+		}
+		if tcpProbes != 0 || dep.connectCalled || cloud.createCalled || fipCreates != 0 {
+			t.Fatalf("side effects tcpProbes=%d ssh=%v createVM=%v createFIP=%d, want 0/false/false/0",
+				tcpProbes, dep.connectCalled, cloud.createCalled, fipCreates)
+		}
+	})
+
+	t.Run("parent_cancel_and_d69_during_last_card_read", func(t *testing.T) {
+		pctx, cancel := context.WithCancel(context.Background())
+		cloud := &mockCloudAPI{
+			getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{
+					ID:        id,
+					IPAddress: vmIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+				}, nil
+			},
+			getVMDetailFn: func(ctx context.Context, id string) (*provision.VMDetail, error) {
+				cancel()
+				<-ctx.Done()
+				return &provision.VMDetail{
+					ID: id, Name: "evo-app", State: "running",
+					Interfaces: []provision.VMInterface{{
+						ID: ifaceID, Primary: true, State: "created",
+						FloatingIPID: fipUUID,
+						FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "in_use"},
+					}},
+				}, nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, _ := newTestEngine(t, cloud, dep)
+		rec := &state.DeploymentRecord{VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipUUID}
+		if err := eng.VerifyDeployFloatingIP(pctx, rec); !stderrors.Is(err, context.Canceled) {
+			t.Fatalf("parent cancel during last card read err = %v, want context.Canceled", err)
+		}
+
+		// D69 budget expiry during last card read returns *InProgress.
+		cloud.getVMDetailFn = func(ctx context.Context, id string) (*provision.VMDetail, error) {
+			<-ctx.Done()
+			return &provision.VMDetail{
+				ID: id, Name: "evo-app", State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID: ifaceID, Primary: true, State: "created",
+					FloatingIPID: fipUUID,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "in_use"},
+				}},
+			}, nil
+		}
+		eng.until = time.Now().Add(500 * time.Millisecond)
+		err := eng.VerifyDeployFloatingIP(context.Background(), rec)
+		var going *InProgress
+		if !stderrors.As(err, &going) || going.Phase != "vm" {
+			t.Fatalf("d69 expiry during last card read err = %v, want *InProgress(phase=vm)", err)
 		}
 	})
 }

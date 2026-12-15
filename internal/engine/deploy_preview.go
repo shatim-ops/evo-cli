@@ -89,25 +89,32 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 				cancel()
 				return nil, terr
 			}
-		} else if plans, _ := e.savedContinuationPlans(cfg.ProjectID); len(plans) > 0 {
-			cancel()
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		} else {
+			plans, perr := e.savedContinuationPlans(cfg.ProjectID)
+			if perr != nil {
+				cancel()
+				return nil, e.savedPlansReadError(perr)
 			}
-			code := clerrors.Reason(terr)
-			if code == "" || code == clerrors.ReasonGeneral {
-				code = clerrors.CodeAPIError
+			if len(plans) > 0 {
+				cancel()
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				code := clerrors.Reason(terr)
+				if code == "" || code == clerrors.ReasonGeneral {
+					code = clerrors.CodeAPIError
+				}
+				vmID := plans[0].ContinuationVMID()
+				ce := clerrors.Wrap(code,
+					i18n.Tf("cannot verify whether VM %s from unfinished plan %q still exists; no new VM was created",
+						"не удалось проверить, существует ли ещё ВМ %s из незавершённого плана %q; новая ВМ не создана",
+						quoteCloud(vmID), plans[0].PlanID),
+					i18n.T("Check authentication and inspect the existing VM before retrying deploy.",
+						"Проверьте аутентификацию и состояние существующей ВМ перед повтором deploy."),
+					terr)
+				ce.Details = map[string]any{"vm_id": vmID}
+				return nil, ce
 			}
-			vmID := plans[0].Continuation.VMID
-			ce := clerrors.Wrap(code,
-				i18n.Tf("cannot verify whether VM %s from unfinished plan %q still exists; no new VM was created",
-					"не удалось проверить, существует ли ещё ВМ %s из незавершённого плана %q; новая ВМ не создана",
-					quoteCloud(vmID), plans[0].PlanID),
-				i18n.T("Check authentication and inspect the existing VM before retrying deploy.",
-					"Проверьте аутентификацию и состояние существующей ВМ перед повтором deploy."),
-				terr)
-			ce.Details = map[string]any{"vm_id": vmID}
-			return nil, ce
 		}
 		cancel()
 	}

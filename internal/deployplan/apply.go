@@ -1316,16 +1316,17 @@ func ownVM(plan *Plan, vm *provision.VM) bool {
 	return planConfirmsVM(plan, vm)
 }
 
-// planConfirmsVM reports whether plan's persisted continuation binding proves
+// planConfirmsVM reports whether plan's persisted creation provenance proves
 // that this folder's evo created vm for this plan even if local state.json was
 // removed. It never matches by name alone: the plan must carry an authoritative
-// CreatedByPlan binding for the exact VM UUID and available cloud attributes
+// creation binding for the exact VM UUID and available cloud attributes
 // (name, zone, and evo creation description marker) must agree.
 func planConfirmsVM(plan *Plan, vm *provision.VM) bool {
-	if plan == nil || vm == nil || plan.Continuation == nil || !plan.Continuation.CreatedByPlan {
+	if plan == nil || vm == nil {
 		return false
 	}
-	if !isUUID(plan.Continuation.VMID) || vm.ID != plan.Continuation.VMID {
+	confirmedVMID, confirmedDesc, ok := plan.ConfirmedCreatedVM()
+	if !ok || vm.ID != confirmedVMID {
 		return false
 	}
 	if plan.VM.Name != "" && vm.Name != "" && vm.Name != plan.VM.Name {
@@ -1334,7 +1335,7 @@ func planConfirmsVM(plan *Plan, vm *provision.VM) bool {
 	if z := vm.ZoneID(); z != "" && plan.VM.Zone.ID != "" && z != plan.VM.Zone.ID {
 		return false
 	}
-	wantDesc := strings.TrimSpace(plan.Continuation.Description)
+	wantDesc := strings.TrimSpace(confirmedDesc)
 	gotDesc := strings.TrimSpace(vm.CreationDescription)
 	if wantDesc != "" {
 		if gotDesc != "" && gotDesc != wantDesc {
