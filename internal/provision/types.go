@@ -939,6 +939,12 @@ func (f FloatingIP) BoundInterface() (string, RefState) {
 	return ParseRawID(f.Interface)
 }
 
+// BoundNATGateway parses f.NATGateway as an object {"id":...} or string ID,
+// returning its normalized ID and parse state.
+func (f FloatingIP) BoundNATGateway() (string, RefState) {
+	return ParseRawID(f.NATGateway)
+}
+
 // BoundVMID returns the VM ID named in f.VM when present, or "".
 func (f FloatingIP) BoundVMID() string {
 	id, _ := f.BoundVM()

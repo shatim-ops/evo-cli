@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -1116,6 +1117,87 @@ func TestPriorUnknownClearedByList(t *testing.T) {
 			releasedIDs: []string{fipA},
 			want:        false,
 		},
+		{
+			name: "available_state_with_other_vm_contradiction_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "available", VM: json.RawMessage(`{"id":"` + otherVMID + `"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "empty_or_detaching_state_with_other_vm_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "detaching", VM: json.RawMessage(`{"id":"` + otherVMID + `"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "missing_state_with_other_vm_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "", VM: json.RawMessage(`{"id":"` + otherVMID + `"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "malformed_nat_gateway_without_id_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "in_use", NATGateway: json.RawMessage(`{"name":"snat-without-id"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "nat_gateway_empty_id_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "in_use", NATGateway: json.RawMessage(`{"id":"   "}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "nat_gateway_boolean_false_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "available", NATGateway: json.RawMessage(`false`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "nat_gateway_and_target_vm_conflict_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), NATGateway: json.RawMessage(`{"id":"nat-1"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "nat_gateway_and_interface_conflict_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`), NATGateway: json.RawMessage(`{"id":"nat-1"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "other_vm_with_target_vm_interface_conflict_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "in_use", VM: json.RawMessage(`{"id":"` + otherVMID + `"}`), Interface: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1124,5 +1206,38 @@ func TestPriorUnknownClearedByList(t *testing.T) {
 				t.Fatalf("PriorUnknownClearedByList = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHasUnresolvedLegacyFloatingIP_PreservesExplicitPendingWithFloatingIPID(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-000000000901"
+		vmID   = "00000019-1111-4111-8111-000000000911"
+		fipA   = "00000021-1111-4111-8111-000000000911"
+	)
+	eng := &Engine{Config: config.Config{ProjectID: projID}}
+	rec := &state.DeploymentRecord{
+		ID:                      "dep-legacy-with-fip",
+		ProjectID:               projID,
+		VMID:                    vmID,
+		VMIP:                    "192.0.2.91",
+		FloatingIPID:            fipA,
+		LegacyFloatingIPPending: true,
+		Status:                  "destroying",
+	}
+	if !eng.HasUnresolvedLegacyFloatingIP(rec) {
+		t.Fatalf("HasUnresolvedLegacyFloatingIP must stay true when LegacyFloatingIPPending=true even with FloatingIPID=%s", fipA)
+	}
+	sf := &state.File{Deployments: []state.DeploymentRecord{*rec}}
+	if !eng.StateHasUnresolvedDestroyAddressReceipts(sf, projID, strings.ToUpper(vmID)) {
+		t.Fatalf("StateHasUnresolvedDestroyAddressReceipts must stay true for canonical VM ID when LegacyFloatingIPPending=true")
+	}
+	rec.LegacyFloatingIPPending = false
+	sf.Deployments[0].LegacyFloatingIPPending = false
+	if eng.HasUnresolvedLegacyFloatingIP(rec) {
+		t.Fatalf("HasUnresolvedLegacyFloatingIP must be false when FloatingIPID is set and LegacyFloatingIPPending=false")
+	}
+	if eng.StateHasUnresolvedDestroyAddressReceipts(sf, projID, vmID) {
+		t.Fatalf("StateHasUnresolvedDestroyAddressReceipts must be false once LegacyFloatingIPPending=false and no LostFloatingIP remains")
 	}
 }

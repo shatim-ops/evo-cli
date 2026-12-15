@@ -294,7 +294,17 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			// retry), preserve an existing open retained-FIP receipt untouched
 			// (same file, Intent ID, SHA-256, StartedAt) instead of duplicating
 			// receipts whenever the existing receipt already covers all retained FIPs.
-			if r.hasCoveringRetainedDestroy(dir, rec, ret) {
+			// If an open Held destroy receipt exists for the same target without yet
+			// recording the newly observed retained FIPs, merge them onto that Held
+			// receipt so CLI retries do not leave a duplicate non-Held receipt.
+			covered := r.hasCoveringRetainedDestroy(dir, rec, ret)
+			if !covered && (out.Result == history.AlreadyDeleted || out.Result == history.Unknown) {
+				if r.carryRetainedIntoHeld(dir, rec, ret) {
+					forgetPending(ctx)
+					covered = r.hasCoveringRetainedDestroy(dir, rec, ret)
+				}
+			}
+			if covered {
 				if out.Result == history.Unknown && len(releasedIDs) == 0 && !rec.Sent && !callSent(ctx) {
 					intent.Discard(rec)
 					return
@@ -574,6 +584,43 @@ func (r *Registry) hasCoveringRetainedDestroy(dir string, current intent.Intent,
 		}
 	}
 	return false
+}
+
+// carryRetainedIntoHeld merges newly discovered retained floating-IP info into
+// an existing open Held destroy receipt for the same tool, target, project, and
+// maker. Returns true when at least one Held receipt was updated durably.
+func (r *Registry) carryRetainedIntoHeld(dir string, current intent.Intent, ret engine.PriorRetainedFIP) bool {
+	if current.Target == "" || !ret.Retained {
+		return false
+	}
+	sameProject := r.sameRecordProject(current.ProjectID)
+	records, err := intent.ReadRecords(dir, sameProject)
+	if err != nil {
+		return false
+	}
+	updatedAny := false
+	for _, in := range records {
+		if !in.Held || in.ID == current.ID || in.Tool != current.Tool || !sameIntentTarget(in.Target, current.Target) {
+			continue
+		}
+		if in.InFlight() || in.StartedAt.After(current.StartedAt) {
+			continue
+		}
+		if sameProject == nil && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(current.ProjectID) {
+			continue
+		}
+		if in.Key.Other(current.Key) || in.DifferentMaker(current.Key, current.KeyFingerprint) || !in.SameMaker(current.Key, current.KeyFingerprint) {
+			continue
+		}
+		merged := in
+		if !mergeRetainedFIPIntoIntent(&merged, ret) {
+			continue
+		}
+		if intent.MarkFloatingIPRetainedInfo(in, merged.RetainedFloatingIPIDs, merged.RetainedFloatingIPUnknown) == nil {
+			updatedAny = true
+		}
+	}
+	return updatedAny
 }
 
 func sameRetainedFloatingIP(in intent.Intent, remaining engine.PriorRetainedFIP) bool {
@@ -2237,13 +2284,11 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				IDs:      in.RetainedFloatingIPIDs,
 				Unknown:  in.RetainedFloatingIPUnknown || (in.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0),
 			}
-			if unknownCleared && priorRet.Unknown {
-				priorRet.Unknown = false
-				if len(priorRet.IDs) == 0 {
-					priorRet.Retained = false
-				}
-			}
 			priorRet = priorRet.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
+			if unknownCleared && priorRet.Unknown && len(priorRet.IDs) == 0 {
+				priorRet.Unknown = false
+				priorRet.Retained = false
+			}
 			remainingRet := priorRet.Merge(answerRetainedFloatingIP(answer))
 			if remainingRet.Retained {
 				var writeErr error
@@ -2424,25 +2469,7 @@ func heldDestroyVMID(in intent.Intent, out history.Outcome) string {
 // state snapshot still holds any unresolved floating-IP address receipt
 // (LostFloatingIP or legacy floating-IP cleanup marker) for vmID in projectID.
 func stateHasUnresolvedDestroyAddressReceipts(sf *state.File, projectID, vmID string, eng *engine.Engine) bool {
-	if sf == nil || projectscope.Canonical(vmID) == "" {
-		return false
-	}
-	if projectID != "" && len(floatingip.Of(sf, projectID, "", vmID)) > 0 {
-		return true
-	}
-	for _, d := range sf.Deployments {
-		if !sameResourceID(d.VMID, vmID) {
-			continue
-		}
-		if d.LegacyFloatingIPPending || (eng != nil && eng.HasUnresolvedLegacyFloatingIP(&d)) {
-			return true
-		}
-		proj := firstNonEmptyStr(projectID, d.ProjectID)
-		if proj != "" && len(floatingip.Of(sf, proj, d.VMName, vmID)) > 0 {
-			return true
-		}
-	}
-	return false
+	return eng.StateHasUnresolvedDestroyAddressReceipts(sf, projectID, vmID)
 }
 
 func hasUnresolvedDestroyAddressReceipts(root, projectID, vmID string, eng *engine.Engine) bool {

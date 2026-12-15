@@ -4493,6 +4493,31 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 		}
 
+		if alreadyGone && !onlyRuleReceipts && releaseIP && postListChecked && postListErr == nil {
+			postCheck := engine.PostDeleteRetainedFloatingIPs(target.ID, firstNonEmptyStr(fipRec.VMName, target.Name), postListFIPS, releasedIDs, func(name string) bool {
+				return eng.ReconciledUnboundFloatingIP(&fipRec, trackedRequests, name)
+			})
+			if postCheck.Retained {
+				retainedCheck.Candidates = append(retainedCheck.Candidates, postCheck.Candidates...)
+				retainedCheck.Unknown = retainedCheck.Unknown || postCheck.Unknown
+				retainedCheck.Retained = true
+				if retainedCheck.Candidate == nil && len(retainedCheck.Candidates) > 0 {
+					retainedCheck.Candidate = retainedCheck.Candidates[0]
+				}
+				baseRetained = baseRetained.Merge(postCheck.ToPrior())
+				postCandDetail := i18n.T("may remain (VM binding unconfirmed): ", "возможно, остался (привязка к ВМ не подтверждена): ") + addrLabels(postCheck.Candidates)
+				if keptFIPDetail != "" {
+					keptFIPDetail += "; " + postCandDetail
+				} else {
+					keptFIPDetail = postCandDetail
+				}
+				warnings = append(warnings, i18n.T("a floating IP in this project has an unconfirmed VM binding and may remain billed (see floating_ip)",
+					"у floating IP в этом проекте не подтверждена привязка к ВМ; он может остаться платным (см. floating_ip)"))
+				msg += i18n.T("; WARNING: floating IP binding could not be confirmed (see floating_ip and warning)",
+					"; ВНИМАНИЕ: привязку floating IP не удалось подтвердить (см. floating_ip и warning)")
+			}
+		}
+
 		// Local state: delete the port rules the deployment created (the same
 		// code as the CLI destroy) and drop the record — unless its FIP is still
 		// billed or floating IP inventory could not be confirmed: then it stays
@@ -4506,13 +4531,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			cleared := false
 			priorForResolve := priorRetainedFIP
 			if alreadyGone && !onlyRuleReceipts && releaseIP && !fipLeft && !extraPending && !hasReceiptPending && !fipListPending && !keptFIPUnconfirmed && identifyErr == nil && postListChecked &&
+				!baseRetained.Retained &&
+				len(priorForResolve.UnresolvedExcluding(releasedIDs...).IDs) == 0 &&
 				engine.PriorUnknownClearedByList(target.ID, postListFIPS, postListErr, releasedIDs...) {
 				cleared = true
 				if priorForResolve.Unknown {
 					priorForResolve.Unknown = false
-					if len(priorForResolve.IDs) == 0 {
-						priorForResolve.Retained = false
-					}
+					priorForResolve.Retained = false
 				}
 			}
 			left := priorForResolve.UnresolvedExcluding(releasedIDs...)
@@ -4529,9 +4554,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						return err
 					}
 					ids = append(ids, d.ID)
+					if d.LegacyFloatingIPPending {
+						legacyPending = true
+					}
 					if fipRec.ID == d.ID && (legacyPending || !releaseIP && d.Status == "destroying") {
 						d.LegacyFloatingIPPending = d.LegacyFloatingIPPending || legacyPending
-						legacyPending = eng.HasUnresolvedLegacyFloatingIP(&d)
+						legacyPending = d.LegacyFloatingIPPending || eng.HasUnresolvedLegacyFloatingIP(&d)
 					}
 				}
 			}
@@ -4558,12 +4586,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return err
 				}
 			}
-			receiptPending = legacyPending || len(floatingip.Of(sf, projectID, firstNonEmptyStr(fipRec.VMName, target.Name), target.ID)) > 0
+			receiptPending = legacyPending || stateHasUnresolvedDestroyAddressReceipts(sf, projectID, target.ID, eng) || len(floatingip.Of(sf, projectID, firstNonEmptyStr(fipRec.VMName, target.Name), target.ID)) > 0
 			priorLeft, finalRetained, unknownCleared = computeFinalRetained(receiptPending)
 			for _, id := range ids {
 				rules.Add(sgrules.Close(ctx, eng.Cloud, sf, id, projectID, eng.Maker()))
 			}
-			if fipLeft || extraPending || receiptPending || (len(ids) > 0 && (fipListPending || finalRetained.Unknown)) {
+			if fipLeft || extraPending || receiptPending || (len(ids) > 0 && (fipListPending || (alreadyGone && finalRetained.Unknown))) {
 				rec := state.DeploymentRecord{ID: target.ID, VMID: target.ID, VMName: target.Name, ProjectID: projectID, CreatedAt: time.Now()}
 				for _, d := range sf.Deployments {
 					if sameResourceID(d.VMID, target.ID) {
@@ -4572,7 +4600,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					}
 				}
 				rec.Status = "destroying"
-				rec.LegacyFloatingIPPending = legacyPending
+				rec.LegacyFloatingIPPending = legacyPending || rec.LegacyFloatingIPPending
 				rec.FloatingIPID = firstNonEmptyStr(fipRec.FloatingIPID, rec.FloatingIPID)
 				rec.VMIP = firstNonEmptyStr(fipRec.VMIP, rec.VMIP)
 				rec.UpdatedAt = time.Now()
@@ -4665,13 +4693,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			!priorLeft.Unknown &&
 			!finalRetained.Unknown
 		residualFIPPending := finalRetained.Retained && !deliberateKeepOnly
-		retryableCleanup := fipLeft || extraPending || receiptPending || fipListPending || finalRetained.Unknown || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0
+		retryableCleanup := fipLeft || extraPending || receiptPending || fipListPending || (alreadyGone && finalRetained.Unknown) || len(rules.Failed) > 0 || stateErr != nil || uncheckedErr != nil || len(lostMissing) > 0
 		if retryableCleanup || keptFIPUnconfirmed || residualFIPPending {
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
 			if !retryableCleanup && finalRetained.Retained {
 				out[retainedFIPOnlyCleanupField] = true
 			}
+		} else {
+			out["cleanup_pending"] = false
 		}
 		if alreadyGone {
 			out["status"] = "already_deleted"

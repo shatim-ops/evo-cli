@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -422,6 +424,74 @@ func TestResourceIDComparators_UnifiedCanonicalSemantics(t *testing.T) {
 		}
 		if stateHasUnresolvedDestroyAddressReceipts(sf, ownProject, "", nil) {
 			t.Errorf("empty vmID must return false")
+		}
+	})
+
+	t.Run("stateHasUnresolvedDestroyAddressReceipts_preserves_legacy_pending_with_floating_ip_id", func(t *testing.T) {
+		const fipA = "00000021-abcd-4111-8111-000000000801"
+		eng := &engine.Engine{Config: config.Config{ProjectID: ownProject}}
+		sf := &state.File{
+			Deployments: []state.DeploymentRecord{{
+				ID:                      "dep-legacy-and-fip",
+				ProjectID:               ownProject,
+				VMID:                    uuidLower,
+				VMIP:                    "192.0.2.81",
+				FloatingIPID:            fipA,
+				Status:                  "destroying",
+				LegacyFloatingIPPending: true,
+			}},
+		}
+		if !stateHasUnresolvedDestroyAddressReceipts(sf, ownProject, uuidUpper, eng) {
+			t.Errorf("expected LegacyFloatingIPPending=true with FloatingIPID=%s to keep address receipts unresolved", fipA)
+		}
+	})
+
+	t.Run("settleHeld_mixed_known_IDs_and_Unknown_never_clears_unknown_while_B_unresolved", func(t *testing.T) {
+		const (
+			fipA = "00000021-abcd-4111-8111-000000000811"
+			fipB = "00000022-abcd-4111-8111-000000000812"
+		)
+		root := t.TempDir()
+		dir := intent.Dir(root)
+		eng := &engine.Engine{Config: config.Config{ProjectID: ownProject}}
+		r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+		r.SetStateDir(root)
+
+		in, err := intent.Open(dir, intent.Intent{
+			Tool:                      "destroy",
+			Target:                    "vm_id=" + uuidLower,
+			ProjectID:                 ownProject,
+			FloatingIPRetained:        true,
+			RetainedFloatingIPIDs:     []string{fipB},
+			RetainedFloatingIPUnknown: true,
+			Sent:                      true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent.Hold(in, history.Outcome{Result: history.Unknown, Kind: "VM", ResourceID: uuidLower, CleanupPending: true})
+
+		ans := toJSON(map[string]any{
+			"status":                       "already_deleted",
+			"deleted_vm":                   uuidLower,
+			"cleanup_pending":              true,
+			releasedFloatingIPIDsField:     []string{fipA},
+			unknownRetainedFIPClearedField: true,
+		})
+		r.settleHeld(context.Background(), "destroy", map[string]any{"vm_id": uuidLower, "confirmed": true}, ans, false)
+
+		left := intent.Pending(dir)
+		if len(left) != 1 || left[0].ID != in.ID || !left[0].Held || !left[0].FloatingIPRetained || !left[0].RetainedFloatingIPUnknown || len(left[0].RetainedFloatingIPIDs) != 1 || left[0].RetainedFloatingIPIDs[0] != fipB {
+			t.Fatalf("expected mixed Held receipt to stay open with IDs=[%s] and Unknown=true, got %+v", fipB, left)
+		}
+		j, err := history.ReadAll(history.DirOf(dir), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range j.Lines {
+			if l.IntentID == in.ID && (l.Outcome == history.AlreadyDeleted || l.Outcome == history.Deleted) {
+				t.Fatalf("unexpected premature terminal history line %s for mixed Held receipt: %+v", l.Outcome, j.Lines)
+			}
 		}
 	})
 }

@@ -253,9 +253,39 @@ func (e *Engine) HasLegacyFloatingIPResolution(d *state.DeploymentRecord) bool {
 }
 
 // HasUnresolvedLegacyFloatingIP reports a remaining old address receipt,
-// including after the previous destroy found only an ambiguous namesake.
+// including an explicit LegacyFloatingIPPending marker (regardless of whether
+// FloatingIPID is also populated) or an unresolved legacy external IP.
 func (e *Engine) HasUnresolvedLegacyFloatingIP(d *state.DeploymentRecord) bool {
-	return d.FloatingIPID == "" && (d.LegacyFloatingIPPending || recordedExternalIP(d.VMIP) && !legacyReceiptResolved(e.projectOf(d), d))
+	if d == nil {
+		return false
+	}
+	return d.LegacyFloatingIPPending || (d.FloatingIPID == "" && recordedExternalIP(d.VMIP) && !legacyReceiptResolved(e.projectOf(d), d))
+}
+
+// StateHasUnresolvedDestroyAddressReceipts reports whether an already-read
+// state snapshot still holds any unresolved floating-IP address receipt
+// (LostFloatingIP or legacy floating-IP cleanup marker) for vmID in projectID.
+func (e *Engine) StateHasUnresolvedDestroyAddressReceipts(sf *state.File, projectID, vmID string) bool {
+	if sf == nil || projectscope.Canonical(vmID) == "" {
+		return false
+	}
+	if projectID != "" && len(floatingip.Of(sf, projectID, "", vmID)) > 0 {
+		return true
+	}
+	for i := range sf.Deployments {
+		d := &sf.Deployments[i]
+		if !sameCanonicalID(d.VMID, vmID) {
+			continue
+		}
+		if d.LegacyFloatingIPPending || (e != nil && e.HasUnresolvedLegacyFloatingIP(d)) {
+			return true
+		}
+		proj := firstNonEmpty(projectID, d.ProjectID)
+		if proj != "" && len(floatingip.Of(sf, proj, d.VMName, vmID)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) receipts(sf *state.File, d *state.DeploymentRecord) ([]FloatingIPReceipt, error) {
