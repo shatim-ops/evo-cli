@@ -826,6 +826,7 @@ func TestConsent_RefusalWithoutWriteComesBeforeTheQuestion(t *testing.T) {
 		variant, refuse = consentWorld{}, false
 		mu.Unlock()
 		done()
+		forgetRun(w)
 		if c.key != "" {
 			// A broken argument reaches paths the fixtures need not
 			// answer (a version -1 of a certificate): withParityWorld

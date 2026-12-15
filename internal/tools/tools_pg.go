@@ -1043,13 +1043,20 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 		"preview": willPreview(engine.ResourcePGBackup, name, "", map[string]any{"cluster_id": cid}, []string{"cluster_id"})}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		op, err := cli.CreateBackup(ctx, cid, name)
-		var opID string
+		var rawOpID, rawResID string
 		if op != nil {
-			opID = op.ID
+			rawOpID, rawResID = op.ID, op.ResourceID
 		}
+		validOpID, hasOpID := validCloudID(rawOpID)
+		_, hasCloudOpID := nonPlaceholderCloudID(rawOpID)
+		resID, _ := validCloudID(rawResID)
+		resUUID, hasResUUID := validCloudUUID(rawResID)
+		hasAcceptedBackupID := strings.TrimSpace(rawOpID) != "" && hasResUUID && pgBackupID(resUUID, cid, validOpID) && !previous[strings.ToLower(resUUID)]
+		var readBackupFailed bool
 		readBackup := func(ctx context.Context) ([]map[string]any, error) {
 			items, err := list(ctx)
 			if err != nil {
+				readBackupFailed = true
 				return nil, err
 			}
 			var match []map[string]any
@@ -1058,37 +1065,76 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 				if item["name"] != name || previous[strings.ToLower(id)] || statusGone(stringArg(item, "status")) {
 					continue
 				}
-				if len(match) != 0 || !pgBackupID(id, cid, opID) {
+				if len(match) != 0 || !pgBackupID(id, cid, validOpID) {
+					readBackupFailed = true
 					return nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the backup list does not identify a unique new backup", "по списку нельзя однозначно определить новую копию"), "")
 				}
 				match = append(match, item)
 			}
 			return match, nil
 		}
-		if err != nil || opID == "" {
+		if err != nil || !hasCloudOpID {
 			if err == nil {
 				err = noID("operation")
 			}
 			return lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), err))
 		}
-		// The read of the operation knows only its id and reads no backup:
-		// the note names the read after it ends (#1816; a convention of the
-		// step after an operation — the backlog of 1.10).
-		out := map[string]any{"status": "backing_up", "operation_id": op.ID,
-			"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
-				fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(op.ID), cid))}
-		// The operation can identify the cluster. In that case only the
-		// cluster's backup list can supply the ID of the new backup.
-		if id := op.ResourceID; pgBackupID(id, cid, opID) && !previous[strings.ToLower(id)] {
-			out["backup_id"] = id
-			s.goingOn(ctx, out, "pg_operation", opID, id, listedBy(list, id, name))
+		if !hasOpID && !hasAcceptedBackupID {
+			lostText, lostErr := lostCreate(ctx, "pg_backup_create", readBackup, i18n.T("backup", "резервная копия"), name, nil, "pg_backups cluster_id="+cid, fmt.Errorf(i18n.T("create backup: %w", "создание резервной копии: %w"), noID("operation")))
+			if !lostErr || readBackupFailed {
+				return lostText, lostErr
+			}
+			out := map[string]any{
+				"status":       "backing_up",
+				"operation_id": rawOpID,
+				"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
+					fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid)),
+			}
+			nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
+			return toJSON(out), false
+		}
+		if opID, ok := validCloudUUID(validOpID); ok {
+			// The read of the operation knows only its id and reads no backup:
+			// the note names the read after it ends (#1816; a convention of the
+			// step after an operation — the backlog of 1.10).
+			out := map[string]any{"status": "backing_up", "operation_id": opID,
+				"note": i18n.T(fmt.Sprintf("Async — poll pg_operation(operation_id). The read of the operation does not read a backup: once it is done, pg_backups cluster_id=%s names the backup and its state.", cid),
+					fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(opID), cid))}
+			// The operation can identify the cluster. In that case only the
+			// cluster's backup list can supply the ID of the new backup.
+			if pgBackupID(resID, cid, opID) && !previous[strings.ToLower(resID)] {
+				out["backup_id"] = resID
+				s.goingOn(ctx, out, "pg_operation", opID, resID, listedBy(list, resID, name))
+			} else {
+				s.goingOn(ctx, out, "pg_operation", opID, "", func(ctx context.Context) (map[string]any, error) {
+					items, err := readBackup(ctx)
+					if len(items) == 0 {
+						return nil, err
+					}
+					out["backup_id"] = items[0]["id"]
+					return items[0], nil
+				})
+			}
+			return toJSON(out), false
+		}
+		out := map[string]any{"status": "backing_up",
+			"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
+				fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid))}
+		nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
+		if pgBackupID(resID, cid, validOpID) && !previous[strings.ToLower(resID)] {
+			out["backup_id"] = resID
+			s.goingOnResourceStatus(ctx, out, "", resID, listedBy(list, resID, name))
 		} else {
-			s.goingOn(ctx, out, "pg_operation", opID, "", func(ctx context.Context) (map[string]any, error) {
+			s.goingOnResourceStatus(ctx, out, "", "", func(ctx context.Context) (map[string]any, error) {
 				items, err := readBackup(ctx)
 				if len(items) == 0 {
 					return nil, err
 				}
-				out["backup_id"] = items[0]["id"]
+				if id := stringArg(items[0], "id"); pgBackupID(id, cid, validOpID) {
+					if _, ok := nonPlaceholderCloudID(id); ok {
+						out["backup_id"] = id
+					}
+				}
 				return items[0], nil
 			})
 		}

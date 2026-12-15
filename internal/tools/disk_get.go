@@ -11,6 +11,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // On a bound server the registry has already found the disk in the
@@ -28,7 +29,7 @@ func (s *Registry) handleDiskGet(ctx context.Context, args map[string]any) (stri
 	if err != nil {
 		return errResult(err), true
 	}
-	raw, err := eng.Cloud.GetDisk(ctx, id)
+	raw, err := eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, firstNonEmptyStr(expectedProject, eng.Config.ProjectID)), id)
 	if err != nil {
 		return errResult(err), true
 	}

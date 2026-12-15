@@ -1756,3 +1756,266 @@ func TestS3_NonXML404LongBody_Preserves404APIErrorAcrossSurfaces(t *testing.T) {
 		})
 	}
 }
+
+// TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfaces
+// covers D136 ca_deploy HTTP 200 op.Error handling across CLI RU, CLI EN, CLI
+// --json, and MCP stdio: untrusted op.Error.Message/Details (including Bearer
+// tokens, env secrets, secret=/token=/password= pairs, and nested JSON
+// credentials) are excluded from user-facing errors, missing messages never
+// print "<nil>", and missing/blank/placeholder operation IDs omit empty
+// operation clauses, while control HTTP 403/500 responses continue masking
+// reflected secrets.
+func TestCADeploy_HTTP200OpError_MasksReflectedSecretsAndDiagnosticsAcrossSurfaces(t *testing.T) {
+	const (
+		bearerMarker = "SYNTH-CA200-BEARER-112233"
+		secretMarker = "SYNTH-CA200-SECRET-445566"
+		pairSecret   = "SYNTH-PAIR-SECRET-778899"
+		pairToken    = "SYNTH-PAIR-TOKEN-665544"
+		pairPassword = "SYNTH-PAIR-PASS-332211"
+		jsonPassword = "SYNTH-JSON-PASS-990011"
+		jsonSecret   = "SYNTH-JSON-SECRET-880022"
+		jsonToken    = "SYNTH-JSON-TOKEN-770033"
+		detailMarker = "SYNTH-DETAIL-SECRET-660044"
+		opUUID       = "00000009-aaaa-4bbb-8ccc-123456789012"
+	)
+
+	cases := []struct {
+		name               string
+		status             int
+		body               string
+		wantRedacted       bool
+		wantCode13         bool
+		wantNoCode         bool
+		wantNoOpIDInDetail bool
+		wantOpIDInDetail   string
+		forbidExtra        []string
+	}{
+		{
+			name:             "http200_op_error_omits_reflected_secrets_and_pairs_with_id",
+			status:           http.StatusOK,
+			body:             fmt.Sprintf(`{"id":%q,"error":{"code":13,"message":"deploy-failure Authorization: Bearer %s secret=%s token=%s password=%s %s","details":[{"secret":%q}]}}`, opUUID, bearerMarker, pairSecret, pairToken, pairPassword, secretMarker, detailMarker),
+			wantCode13:       true,
+			wantOpIDInDetail: opUUID,
+			forbidExtra:      []string{"deploy-failure", pairSecret, pairToken, pairPassword, detailMarker, "secret=", "token=", "password="},
+		},
+		{
+			name:               "http200_op_error_omits_nested_json_without_id",
+			status:             http.StatusOK,
+			body:               fmt.Sprintf(`{"error":{"code":13,"message":"upstream rejected: {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, jsonPassword, jsonSecret, jsonToken),
+			wantCode13:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"upstream rejected", jsonPassword, jsonSecret, jsonToken, "password", "secret", "token"},
+		},
+		{
+			name:               "http200_op_error_message_only_pairs_and_nested_json",
+			status:             http.StatusOK,
+			body:               fmt.Sprintf(`{"error":{"message":"secret=%s token=%s password=%s {\"password\":\"%s\",\"secret\":\"%s\",\"token\":\"%s\"}"}}`, pairSecret, pairToken, pairPassword, jsonPassword, jsonSecret, jsonToken),
+			wantNoCode:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{pairSecret, pairToken, pairPassword, jsonPassword, jsonSecret, jsonToken, "password", "secret", "token"},
+		},
+		{
+			name:             "http200_op_error_missing_message_no_nil",
+			status:           http.StatusOK,
+			body:             fmt.Sprintf(`{"id":%q,"error":{"code":13}}`, opUUID),
+			wantCode13:       true,
+			wantOpIDInDetail: opUUID,
+		},
+		{
+			name:               "http200_op_error_missing_id_no_empty_operation_clause",
+			status:             http.StatusOK,
+			body:               `{"error":{"code":13,"message":"not accepted"}}`,
+			wantCode13:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"not accepted"},
+		},
+		{
+			name:               "http200_op_error_blank_id_no_empty_operation_clause",
+			status:             http.StatusOK,
+			body:               `{"id":"   ","error":{"code":13,"message":"not accepted"}}`,
+			wantCode13:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"not accepted"},
+		},
+		{
+			name:               "http200_op_error_placeholder_id_omitted",
+			status:             http.StatusOK,
+			body:               `{"id":"<nil>","error":{"code":13,"message":"not accepted"}}`,
+			wantCode13:         true,
+			wantNoOpIDInDetail: true,
+			forbidExtra:        []string{"not accepted", "<nil>"},
+		},
+		{
+			name:         "control_http403_reflected_secrets",
+			status:       http.StatusForbidden,
+			body:         fmt.Sprintf(`{"message":"forbidden Authorization: Bearer %s secret %s"}`, bearerMarker, secretMarker),
+			wantRedacted: true,
+		},
+		{
+			name:         "control_http500_reflected_secrets",
+			status:       http.StatusInternalServerError,
+			body:         fmt.Sprintf(`{"message":"server error Authorization: Bearer %s secret %s"}`, bearerMarker, secretMarker),
+			wantRedacted: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
+			t.Setenv("CLOUDRU_SECRET", secretMarker)
+
+			origExtra := w.rt.extra
+			hits := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/v1/auth/token" {
+					return httpFault(http.StatusOK, fmt.Sprintf(`{"access_token":%q,"expires_in":3600}`, bearerMarker))(r)
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/v2/containers" {
+					hits++
+					return httpFault(tc.status, tc.body)(r)
+				}
+				if r.Method == http.MethodGet && r.URL.Path == "/v2/containers" {
+					return httpFault(http.StatusOK, `{"data":[]}`)(r)
+				}
+				return origExtra(r)
+			}
+
+			iam := auth.NewIAMProvider(
+				auth.Credentials{KeyID: "00000000000000000000000000000000", Secret: secretMarker},
+				&http.Client{Transport: w.rt},
+				nil,
+			)
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Auth = iam
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			srv := parityServers(t)
+			checkCommon := func(where, text string) {
+				t.Helper()
+				forbidden := append([]string{
+					bearerMarker,
+					secretMarker,
+					"<nil>",
+					`(operation "")`,
+					`(операция "")`,
+					`(operation \"\")`,
+					`(операция \"\")`,
+					`"status":"deploying"`,
+					`"status": "deploying"`,
+				}, tc.forbidExtra...)
+				for _, bad := range forbidden {
+					if strings.Contains(text, bad) {
+						t.Errorf("%s contains forbidden %q:\n%s", where, bad, text)
+					}
+				}
+				if tc.wantRedacted && !strings.Contains(text, "[REDACTED]") {
+					t.Errorf("%s missing [REDACTED]:\n%s", where, text)
+				}
+			}
+
+			// 1. CLI RU and CLI EN (human)
+			for _, lang := range []string{i18n.RU, i18n.EN} {
+				forgetRun(w)
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+				code, out, errOut := runCLI(t, "", "ca", "deploy", "ca-operr-demo", "--image", "nginx:1.27", "--yes")
+				if code != clerrors.ExitAPI {
+					t.Errorf("CLI %s exit = %d, want %d (stdout=%q stderr=%q)", lang, code, clerrors.ExitAPI, out, errOut)
+				}
+				checkCommon("CLI "+lang, out+"\n"+errOut)
+				if tc.wantCode13 && !strings.Contains(errOut, "13") {
+					t.Errorf("CLI %s expected code 13 in stderr:\n%s", lang, errOut)
+				}
+			}
+
+			// 2. CLI --json
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			codeJSON, outJSON, errJSON := runCLI(t, "", "ca", "deploy", "ca-operr-demo", "--image", "nginx:1.27", "--yes", "--json")
+			if codeJSON != clerrors.ExitAPI {
+				t.Errorf("CLI --json exit = %d, want %d (stdout=%q stderr=%q)", codeJSON, clerrors.ExitAPI, outJSON, errJSON)
+			}
+			checkCommon("CLI --json", outJSON+"\n"+errJSON)
+			var cliEnv map[string]any
+			lines := strings.Split(strings.TrimSpace(errJSON), "\n")
+			lastLine := strings.TrimSpace(lines[len(lines)-1])
+			if err := json.Unmarshal([]byte(lastLine), &cliEnv); err != nil {
+				t.Fatalf("CLI --json invalid JSON: %v (%q)", err, errJSON)
+			}
+			errObj, _ := cliEnv["error"].(map[string]any)
+			if errObj["reason"] != clerrors.CodeAPIError || errObj["code"] != float64(clerrors.ExitAPI) {
+				t.Errorf("CLI --json error = %v, want code=%d reason=%s", errObj, clerrors.ExitAPI, clerrors.CodeAPIError)
+			}
+			if untrusted, _ := errObj["_untrusted"].([]any); len(untrusted) == 0 {
+				t.Errorf("CLI --json missing error._untrusted: %s", errJSON)
+			}
+			details, _ := errObj["details"].(map[string]any)
+			if tc.wantCode13 && details["platform_code"] != float64(13) {
+				t.Errorf("CLI --json details.platform_code = %v, want 13 (%s)", details["platform_code"], errJSON)
+			}
+			if tc.wantNoCode && details["platform_code"] != nil {
+				t.Errorf("CLI --json unexpected details.platform_code = %v (%s)", details["platform_code"], errJSON)
+			}
+			if tc.wantOpIDInDetail != "" && details["operation_id"] != tc.wantOpIDInDetail {
+				t.Errorf("CLI --json details.operation_id = %v, want %q (%s)", details["operation_id"], tc.wantOpIDInDetail, errJSON)
+			}
+			if tc.wantNoOpIDInDetail && details["operation_id"] != nil {
+				t.Errorf("CLI --json unexpected details.operation_id = %v (%s)", details["operation_id"], errJSON)
+			}
+
+			// 3. MCP stdio
+			forgetRun(w)
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			mcpRaw := string(stdioRaw(t, srv.stdio, "ca_deploy", map[string]any{
+				"name":      "ca-operr-demo",
+				"image":     "nginx:1.27",
+				"confirmed": true,
+			}))
+			checkCommon("MCP stdio", mcpRaw)
+			var mcpEnv struct {
+				Result struct {
+					IsError bool `json:"isError"`
+					Content []struct {
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(mcpRaw), &mcpEnv); err != nil {
+				t.Fatalf("MCP stdio invalid JSON: %v (%q)", err, mcpRaw)
+			}
+			if !mcpEnv.Result.IsError || len(mcpEnv.Result.Content) == 0 {
+				t.Fatalf("MCP stdio expected isError=true, got: %s", mcpRaw)
+			}
+			var mcpPayload map[string]any
+			if err := json.Unmarshal([]byte(mcpEnv.Result.Content[0].Text), &mcpPayload); err != nil {
+				t.Fatalf("MCP stdio content invalid JSON: %v (%q)", err, mcpEnv.Result.Content[0].Text)
+			}
+			if mcpPayload["reason"] != clerrors.CodeAPIError || mcpPayload["status"] != "error" {
+				t.Errorf("MCP stdio payload = %v, want status=error reason=%s", mcpPayload, clerrors.CodeAPIError)
+			}
+			if untrusted, _ := mcpPayload["_untrusted"].([]any); len(untrusted) == 0 {
+				t.Errorf("MCP stdio missing _untrusted: %s", mcpEnv.Result.Content[0].Text)
+			}
+			if tc.wantNoCode && mcpPayload["platform_code"] != nil {
+				t.Errorf("MCP stdio unexpected platform_code = %v (%s)", mcpPayload["platform_code"], mcpEnv.Result.Content[0].Text)
+			}
+			if tc.wantNoOpIDInDetail && mcpPayload["operation_id"] != nil {
+				t.Errorf("MCP stdio unexpected operation_id = %v (%s)", mcpPayload["operation_id"], mcpEnv.Result.Content[0].Text)
+			}
+
+			if hits < 4 {
+				t.Fatalf("expected at least 4 POST /v2/containers hits across surfaces, got %d", hits)
+			}
+		})
+	}
+}

@@ -18,6 +18,7 @@
 package intent
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -180,6 +181,11 @@ type Intent struct {
 	// Canon is the canonical form of the arguments Print is made of; not
 	// saved. The caller sets it before Open and keeps it for Settle.
 	Canon []byte `json:"-"`
+	// TrimSelectors lists argument names whose surrounding whitespace is
+	// trimmed in Canon; not saved. SettleRecords uses it to match pre-trimming
+	// receipts whose Print was hashed with the untrimmed selector stored in
+	// Name or Target, while still verifying the exact SHA-256 Print.
+	TrimSelectors []string `json:"-"`
 	// Dir is the directory the intent was read from (Pending); not saved.
 	Dir               string `json:"-"`
 	activeAtRead      bool
@@ -212,6 +218,76 @@ func printOf(id string, canon []byte) string {
 // the caller, by its name and target.
 func (in Intent) SameCall(canon []byte) bool {
 	return in.Print != "" && canon != nil && in.Print == printOf(in.ID, canon)
+}
+
+// sameCallForSettle checks whether in's cryptographic Print matches done.Canon,
+// or—strictly for arguments declared in done.TrimSelectors—reproduces in.Print
+// when substituting in's own untrimmed selector value from in.Target or in.Name
+// whose trimmed value equals the normalized argument in done.Canon.
+func (in Intent) sameCallForSettle(done Intent) bool {
+	if in.SameCall(done.Canon) {
+		return true
+	}
+	if in.Print == "" || done.Canon == nil || len(done.TrimSelectors) == 0 {
+		return false
+	}
+	var base map[string]json.RawMessage
+	if json.Unmarshal(done.Canon, &base) != nil || len(base) == 0 {
+		return false
+	}
+	tryReplace := func(arg, rawVal string) bool {
+		rawArg, ok := base[arg]
+		if !ok {
+			return false
+		}
+		var curVal string
+		if json.Unmarshal(rawArg, &curVal) != nil {
+			return false
+		}
+		if rawVal == curVal || strings.TrimSpace(rawVal) != strings.TrimSpace(curVal) {
+			return false
+		}
+		encoded, err := json.Marshal(rawVal)
+		if err != nil {
+			return false
+		}
+		cand := make(map[string]json.RawMessage, len(base))
+		for k, v := range base {
+			cand[k] = v
+		}
+		cand[arg] = encoded
+		canon, err := json.Marshal(cand)
+		if err != nil {
+			return false
+		}
+		return in.SameCall(canon)
+	}
+	if targArg, targVal, ok := strings.Cut(in.Target, "="); ok && slices.Contains(done.TrimSelectors, targArg) {
+		if tryReplace(targArg, targVal) {
+			return true
+		}
+	}
+	if in.Name != "" {
+		for _, sel := range done.TrimSelectors {
+			if tryReplace(sel, in.Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sameTarget(a, b string, trimSelectors []string) bool {
+	if a == b {
+		return true
+	}
+	if len(trimSelectors) == 0 {
+		return false
+	}
+	argA, valA, okA := strings.Cut(a, "=")
+	argB, valB, okB := strings.Cut(b, "=")
+	return okA && okB && argA == argB && slices.Contains(trimSelectors, argA) &&
+		strings.TrimSpace(valA) == strings.TrimSpace(valB)
 }
 
 // KeyFingerprint returns the SHA-256 fingerprint of a raw access key ID for
@@ -988,16 +1064,32 @@ func Foreign(dir string) []string {
 	return foreign
 }
 
-// Records returns validated records of the selected projects, oldest first.
-// Reading records this way leaves even abandoned unsent files untouched.
-func Records(dir string, admit func(string) bool) []Intent {
-	out, _ := ReadRecords(dir, admit)
-	return out
-}
+// maxIntentFileBytes bounds a single intent receipt file read from disk so a
+// large or corrupted file cannot exhaust memory.
+const maxIntentFileBytes = 64 * 1024
 
 // ReadRecords distinguishes a missing journal from one whose entries cannot
 // be enumerated or read. Reservations must know which earlier sends are present.
 func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
+	return readRecords(nil, dir, admit)
+}
+
+// ReadRecordsContext is ReadRecords with context cancellation checked before
+// opening the directory and between entries.
+func ReadRecordsContext(ctx context.Context, dir string, admit func(string) bool) ([]Intent, error) {
+	var check func() error
+	if ctx != nil {
+		check = ctx.Err
+	}
+	return readRecords(check, dir, admit)
+}
+
+func readRecords(check func() error, dir string, admit func(string) bool) ([]Intent, error) {
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, err
+		}
+	}
 	journal, err := OpenExistingIntentsRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -1006,13 +1098,21 @@ func ReadRecords(dir string, admit func(string) bool) ([]Intent, error) {
 		return nil, err
 	}
 	defer journal.Close()
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, err
+		}
+	}
 	entries, err := fs.ReadDir(journal.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
-	out, _, err := scanEntries(journal, dir, entries, admit, nil)
+	out, _, err := scanEntriesCheck(check, journal, dir, entries, admit, nil)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt.Before(out[j].StartedAt) })
 	if err != nil {
+		if check != nil && check() != nil {
+			return nil, err
+		}
 		err = errors.Join(ErrReceiptRead, err)
 	}
 	return out, err
@@ -1055,7 +1155,16 @@ func scan(dir string, admit func(string) bool, match func(Intent) bool) (out []I
 }
 
 func scanEntries(journal *os.Root, dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string, readErr error) {
+	return scanEntriesCheck(nil, journal, dir, entries, admit, match)
+}
+
+func scanEntriesCheck(check func() error, journal *os.Root, dir string, entries []os.DirEntry, admit func(string) bool, match func(Intent) bool) (out []Intent, foreign []string, readErr error) {
 	for _, e := range entries {
+		if check != nil {
+			if err := check(); err != nil {
+				return out, foreign, err
+			}
+		}
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
 			continue
@@ -1104,9 +1213,12 @@ func readReceiptInRoot(root *os.Root, dir, name, id string) (Intent, error) {
 		return in, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxIntentFileBytes+1))
 	if err != nil {
 		return in, err
+	}
+	if len(data) > maxIntentFileBytes {
+		return in, config.ErrFileTooLarge
 	}
 	if err := json.Unmarshal(data, &in); err != nil {
 		return in, err
@@ -1162,8 +1274,15 @@ func (in Intent) snapshotOwnerInRoot(root *os.Root, name string) (Intent, error)
 // When sameProject is set, cleanup requires an admitted project and a known
 // matching key. A nil predicate preserves unrestricted settlement.
 func Settle(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (kept []Intent) {
+	_, kept = SettleRecords(dir, done, out, sameProject)
+	return kept
+}
+
+// SettleRecords removes the earlier intents of the same call as done and
+// returns both the settled records and any records kept for another key.
+func SettleRecords(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (settled, kept []Intent) {
 	if out.CleanupPending || (done.Name == "" && done.Target == "") {
-		return nil
+		return nil, nil
 	}
 	for _, in := range PendingFor(dir, sameProject) {
 		if in.ID == done.ID || in.Tool != done.Tool || (sameProject == nil && in.ProjectID != done.ProjectID) {
@@ -1175,12 +1294,16 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 			// group renamed and its name taken by a new one, a VM's name
 			// given to another VM), and the outcome there says nothing
 			// of the cut call (R-101).
-			if !in.SameCall(done.Canon) || in.Target != "" && done.Target != "" && in.Target != done.Target ||
+			if !in.sameCallForSettle(done) ||
+				in.Target != "" && done.Target != "" && !sameTarget(in.Target, done.Target, done.TrimSelectors) ||
 				in.Parties != nil && done.Parties != nil && !slices.Equal(in.Parties, done.Parties) {
 				continue
 			}
-		} else if in.Name != done.Name || in.Target != done.Target {
-			continue
+		} else {
+			nameMatch := in.Name == done.Name || (len(done.TrimSelectors) > 0 && strings.TrimSpace(in.Name) == strings.TrimSpace(done.Name))
+			if !nameMatch || !sameTarget(in.Target, done.Target, done.TrimSelectors) {
+				continue
+			}
 		}
 		if in.Key.Other(done.Key) || (sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
 			kept = append(kept, in)
@@ -1189,9 +1312,11 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 		if in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || (in.Print != "" && in.Key == nil) {
 			continue
 		}
-		_ = Close(in, out)
+		if Close(in, out) == nil {
+			settled = append(settled, in)
+		}
 	}
-	return kept
+	return settled, kept
 }
 
 // Close removes the intent in: what the call did is now known, and out

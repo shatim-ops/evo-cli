@@ -7,6 +7,7 @@ package tools
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -516,8 +517,19 @@ func TestNetworkDryRun_AlreadyDeletedDoesNotMutateMadeOrCreateLock(t *testing.T)
 			assertSnapshotUnchanged(t, tc.name+"/dry-run", before, after)
 			assertNoNewCreateLocks(t, tc.name+"/dry-run", before, after)
 
-			// Normal mode without DryRun still retires or rolls back the receipt.
+			// Unconfirmed preview without DryRun also leaves receipts untouched.
 			out, text, failed = callNamed(t, r, tc.deleteTool, tc.args)
+			if failed || out["status"] != "already_deleted" || api.writes != 0 {
+				t.Fatalf("unconfirmed preview %s failed=%v writes=%d text=%s", tc.deleteTool, failed, api.writes, text)
+			}
+			afterPreview := snapshotDirBytes(t, intentsDir)
+			assertSnapshotUnchanged(t, tc.name+"/preview", before, afterPreview)
+			assertNoNewCreateLocks(t, tc.name+"/preview", before, afterPreview)
+
+			// Confirmed normal mode without DryRun still retires or rolls back the receipt.
+			confirmedArgs := maps.Clone(tc.args)
+			confirmedArgs["confirmed"] = true
+			out, text, failed = callNamed(t, r, tc.deleteTool, confirmedArgs)
 			if failed || out["status"] != "already_deleted" || api.writes != 0 {
 				t.Fatalf("normal %s failed=%v writes=%d text=%s", tc.deleteTool, failed, api.writes, text)
 			}

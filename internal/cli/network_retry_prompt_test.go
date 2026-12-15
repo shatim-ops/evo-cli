@@ -90,8 +90,8 @@ func TestNetworkCreateStopsWithoutAnActionableRetry(t *testing.T) {
 				if writes := fake.takeWrites(); len(writes) != 0 {
 					t.Fatalf("%v: writes %v", flags, writes)
 				}
-				if left := intent.Records(dir, func(string) bool { return true }); len(left) != 1 || left[0].ID != record.ID {
-					t.Fatalf("%v: interrupted request changed: %+v", flags, left)
+				if left, err := intent.ReadRecords(dir, func(string) bool { return true }); err != nil || len(left) != 1 || left[0].ID != record.ID {
+					t.Fatalf("%v: interrupted request changed: %+v (err=%v)", flags, left, err)
 				}
 			}
 		})

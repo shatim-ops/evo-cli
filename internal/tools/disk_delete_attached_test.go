@@ -76,3 +76,37 @@ func TestDiskDelete_AttachedRefusedBeforeTheQuestion(t *testing.T) {
 		}
 	}
 }
+
+// Deleting a disk already in deleting must answer already_deleting with zero
+// DELETE requests and no confirmation prompt.
+func TestDiskDelete_DeletingAnsweredWithoutDelete(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		deletes := 0
+		f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method != http.MethodGet {
+				deletes++
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"message":"disk is deleting"}`)
+				return true
+			}
+			if strings.HasPrefix(r.URL.Path, "/api/v1/disks/") {
+				_, _ = io.WriteString(w, `{"id":"`+liveID+`","name":"data","state":"deleting","vms":[]}`)
+				return true
+			}
+			return false
+		}}
+		r := apiFakeRegistry(t, f)
+		m, text, isErr := callNamed(t, r, "disk_delete", map[string]any{"disk_id": liveID, "confirmed": confirmed})
+		if isErr || m["status"] != "deleting" || m["already_deleting"] != true || m["resource_status"] != "deleting" {
+			t.Errorf("confirmed=%v: want already_deleting without question, got %s", confirmed, text)
+		}
+		if deletes != 0 {
+			t.Errorf("confirmed=%v: sent %d write(s), want 0: %v", confirmed, deletes, f.calls)
+		}
+		target, _ := m["target"].(map[string]any)
+		if target["id"] != liveID || target["name"] != "data" || target["status"] != "deleting" {
+			t.Errorf("confirmed=%v: unexpected target %v", confirmed, m["target"])
+		}
+	}
+}

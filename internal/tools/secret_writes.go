@@ -75,7 +75,7 @@ var (
 // list.
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
-	"access_denied": true, "http_status": true, apiStatusField: true,
+	"access_denied": true, "http_status": true, apiStatusField: true, apiLocalTimeoutField: true,
 	"access_file": true, "access_file_note": true,
 	"floating_ip_release_unconfirmed": true, "floating_ip_retained": true, "floating_ip_status": true,
 }
@@ -118,7 +118,9 @@ func secretWriteAnswer(ctx context.Context, tool string, args map[string]any, te
 		return toJSON(m)
 	}
 	reason, _ := m["reason"].(string)
-	if _, answered := m[apiStatusField]; !answered && !untrustedError(m) {
+	_, answered := m[apiStatusField]
+	refused, _ := m[apiRefusedField].(bool)
+	if !answered && !refused && !untrustedError(m) {
 		return text
 	}
 	status := 0

@@ -216,6 +216,53 @@ func TestItemProgress_PreservesPartialOverlapAndUnknownKeys(t *testing.T) {
 	}
 }
 
+func TestItemProgress_TerminalOverlapChecksEquivalenceAndRejectsContinuation(t *testing.T) {
+	sameVal := func(a, b map[string]any) bool { return a["v"] == b["v"] }
+
+	t.Run("terminal_equivalent_allowed", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "", ObjectID, sameVal); err != nil {
+			t.Fatalf("terminal equivalent duplicate should succeed: %v", err)
+		}
+	})
+
+	t.Run("terminal_conflict_rejected", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 2}}, "", ObjectID, sameVal)
+		if !errors.Is(err, errIncomplete) {
+			t.Fatalf("terminal conflicting duplicate should fail with incomplete: %v", err)
+		}
+	})
+
+	t.Run("non_terminal_duplicate_rejected", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p3", ObjectID, sameVal)
+		if !errors.Is(err, errIncomplete) {
+			t.Fatalf("continuation page with no new IDs should fail with incomplete: %v", err)
+		}
+	})
+
+	t.Run("repeated_token_rejected", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "b", "v": 2}}, "p2", ObjectID, sameVal)
+		if !errors.Is(err, errIncomplete) {
+			t.Fatalf("repeated page token should fail with incomplete: %v", err)
+		}
+	})
+}
+
 func TestNamedKeepsParseContextAndCause(t *testing.T) {
 	cause := Incomplete("null page")
 	err := Named("service: clusters", fmt.Errorf("parse clusters: %w", cause))

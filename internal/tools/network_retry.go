@@ -601,7 +601,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		// supplied by this call, and for SNAT whose availability zone is a
 		// shared catalogue rather than a project-owned target. They never
 		// supply arguments for a cloud read.
-		records, err := intent.ReadRecords(dir, func(p string) bool {
+		records, err := intent.ReadRecordsContext(ctx, dir, func(p string) bool {
 			return projectscope.Canonical(p) == g.project || p == "" && (!r.projectBound || g.tool == "snat_create" || byID && proven.matches(g.target))
 		})
 		if err != nil {
