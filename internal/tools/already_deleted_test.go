@@ -544,6 +544,7 @@ func TestDeleteTerminalStateOnlyShrinks(t *testing.T) {
 			for _, state := range []string{tc.healthy, tc.terminal} {
 				stackHome(t)
 				issued := false
+				vmGone := false
 				fake := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 					w.Header().Set("Content-Type", "application/json")
 					if r.Method != "GET" && r.Method != "HEAD" {
@@ -556,11 +557,19 @@ func TestDeleteTerminalStateOnlyShrinks(t *testing.T) {
 						return true
 					}
 					// The VM list reports deletion in progress. Its next card
-					// read completes the wait without a wall-clock delay.
-					if tc.tool == "destroy" && state == tc.terminal && r.URL.Path == "/api/v1/vms/"+liveID {
-						w.WriteHeader(http.StatusNotFound)
-						_, _ = w.Write([]byte(`{"message":"not found"}`))
-						return true
+					// read completes the wait without a wall-clock delay, after
+					// which the VM list also reflects the completed deletion.
+					if tc.tool == "destroy" && state == tc.terminal {
+						if r.URL.Path == "/api/v1/vms/"+liveID {
+							vmGone = true
+							w.WriteHeader(http.StatusNotFound)
+							_, _ = w.Write([]byte(`{"message":"not found"}`))
+							return true
+						}
+						if vmGone && (r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms") {
+							_, _ = w.Write([]byte(`{"items":[],"total":0}`))
+							return true
+						}
 					}
 
 					item := map[string]any{"id": liveID, "name": liveName, "state": state, "status": state, "project_id": dbaasProject, "projectId": dbaasProject, "path": liveName}

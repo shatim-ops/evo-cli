@@ -181,6 +181,23 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				rec.Zone = parsed.Region
 			}
 		}
+		if _, isDelete := deleteOf(name); isDelete {
+			writes, counted := httpretry.Writes(ctx)
+			noMutation := !rec.Sent && !callSent(ctx) && !(counted && writes > 0)
+			if isErr && answerStateReadError(answer) {
+				if noMutation && r.hasOpenDeleteReceipt(ctx, dir, rec, eng) {
+					intent.Discard(rec)
+					return
+				}
+				intent.Close(rec, out)
+				return
+			}
+			if noMutation && answerDeleteStillInProgress(name, answer, isErr, out) &&
+				r.hasCoveringOpenDeleteReceipt(ctx, dir, rec, eng, answerRetainedFloatingIP(answer)) {
+				intent.Discard(rec)
+				return
+			}
+		}
 		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) || (rec.AcceptedID != "" && answerAcceptedPollTimeout(answer)) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
@@ -375,6 +392,142 @@ func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Inten
 	intent.Settle(dir, done, out, sameProject)
 }
 
+func answerDeleteStillInProgress(tool, answer string, isErr bool, out history.Outcome) bool {
+	status := answerStatus(answer)
+	if !isErr && answerReason(answer) == "" && status == "deleting" {
+		_, goesOn := sameToolNext(tool, answer)
+		return goesOn
+	}
+	return isErr && status == "partial" && out.CleanupPending
+}
+
+// hasOpenDeleteReceipt reports whether dir already holds an earlier open
+// unfinished delete receipt for the same tool, resource, project, and maker.
+func (r *Registry) hasOpenDeleteReceipt(ctx context.Context, dir string, current intent.Intent, eng *engine.Engine) bool {
+	return r.hasCoveringOpenDeleteReceipt(ctx, dir, current, eng, engine.PriorRetainedFIP{})
+}
+
+// hasCoveringOpenDeleteReceipt reports whether dir already holds an earlier
+// open delete receipt for the same tool, resource, project, and maker that
+// also covers every retained floating IP detail in ret (when ret.Retained).
+func (r *Registry) hasCoveringOpenDeleteReceipt(ctx context.Context, dir string, current intent.Intent, eng *engine.Engine, ret engine.PriorRetainedFIP) bool {
+	if current.Target == "" && current.Name == "" {
+		return false
+	}
+	sameProject := r.sameRecordProject(current.ProjectID)
+	records, err := intent.ReadRecords(dir, sameProject)
+	if err != nil {
+		return false
+	}
+	matchCtx := ctx
+	if current.ProjectID != "" && callProject(ctx) == "" {
+		matchCtx = withCallProject(ctx, current.ProjectID)
+	}
+	wantUnknown := ret.Unknown || len(ret.IDs) == 0
+	for _, in := range records {
+		if in.ID == current.ID || in.Tool != current.Tool {
+			continue
+		}
+		if in.InFlight() || in.StartedAt.After(current.StartedAt) {
+			continue
+		}
+		if in.Counts && !in.Sent && !in.Ended && !in.Held && !in.InFlight() {
+			continue
+		}
+		sameTarget := false
+		switch {
+		case current.Target != "" && in.Target != "":
+			sameTarget = sameIntentTarget(in.Target, current.Target)
+		case current.Target == "" && in.Target == "" && current.Name != "":
+			sameTarget = in.Name == current.Name
+		}
+		if !sameTarget {
+			continue
+		}
+		if sameProject == nil && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(current.ProjectID) {
+			continue
+		}
+		if !r.matchesRecord(matchCtx, in, eng) {
+			continue
+		}
+		if in.Key != nil && (in.Key.Other(current.Key) || in.DifferentMaker(current.Key, current.KeyFingerprint) || !in.SameMaker(current.Key, current.KeyFingerprint)) {
+			continue
+		}
+		if ret.Retained {
+			if !in.FloatingIPRetained || (wantUnknown && !in.RetainedFloatingIPUnknown) {
+				continue
+			}
+			coversAll := true
+			for _, id := range ret.IDs {
+				id = strings.TrimSpace(id)
+				if id == "" {
+					continue
+				}
+				if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
+					return strings.EqualFold(strings.TrimSpace(existing), id)
+				}) {
+					coversAll = false
+					break
+				}
+			}
+			if !coversAll {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// hasOpenDeleteForTarget reports whether the state directory already holds an
+// earlier open delete receipt (excluding the current call's own in-flight
+// intent) for the given VM in this project and maker scope.
+func (r *Registry) hasOpenDeleteForTarget(ctx context.Context, projectID, vmID, vmName string, eng *engine.Engine) bool {
+	root, ok := r.stateDir()
+	if !ok {
+		return false
+	}
+	var admit func(string) bool
+	if r.projectBound {
+		admit = r.admitRecordProject
+	}
+	records, err := intent.ReadRecords(intent.Dir(root), admit)
+	if err != nil {
+		return false
+	}
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	matchCtx := ctx
+	if projectID != "" && callProject(ctx) == "" {
+		matchCtx = withCallProject(ctx, projectID)
+	}
+	wantTarget := ""
+	if vmID != "" {
+		wantTarget = "vm_id=" + vmID
+	}
+	for _, in := range records {
+		if _, isDelete := deleteOf(in.Tool); !isDelete {
+			continue
+		}
+		if own != nil && slices.Contains(own.ids, in.ID) {
+			continue
+		}
+		if in.InFlight() {
+			continue
+		}
+		if in.Counts && !in.Sent && !in.Ended && !in.Held && !in.InFlight() {
+			continue
+		}
+		if !((wantTarget != "" && sameIntentTarget(in.Target, wantTarget)) || (in.Target == "" && vmName != "" && in.Name == vmName)) {
+			continue
+		}
+		if !r.matchesRecord(matchCtx, in, eng) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // hasCoveringRetainedDestroy reports whether dir already holds an open
 // retained-FIP destroy receipt for the same tool, target, project, and maker
 // that covers every retained floating IP ID and uncertainty flag in ret.
@@ -525,7 +678,7 @@ func (r *Registry) settleRetainedDestroy(ctx context.Context, dir string, curren
 		return false
 	}
 	for _, in := range records {
-		if in.ID == current.ID || in.Tool != current.Tool || in.Target != current.Target {
+		if in.ID == current.ID || in.Tool != current.Tool || !sameIntentTarget(in.Target, current.Target) {
 			continue
 		}
 		if !current.FloatingIPRetained && !in.FloatingIPRetained {

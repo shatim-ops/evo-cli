@@ -3672,7 +3672,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			case stderrors.As(gerr, &ce) && ce.Code == clierrors.CodeVMNotFound:
 				sf, err := state.Read(statePath)
 				if err != nil {
-					return nil, err
+					return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 				}
 				if engine.RecordedCleanupProject(sf, &rec) != projectID {
 					return nil, clierrors.New(clierrors.CodeConfigInvalid,
@@ -3693,7 +3693,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// or says they could not be checked.
 			sf, err := state.Read(statePath)
 			if err != nil {
-				return nil, err
+				return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 			}
 			if found, ferr := eng.LabeledRules(ctx, sf, projectID, vmID, "", ""); len(found) > 0 || ferr != nil {
 				target, alreadyGone = &provision.VM{ID: vmID}, true
@@ -4182,6 +4182,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			return eng.Cloud.DeleteVMInProject(ctx, target.ID, projectID)
 		}
+		hasPriorOpenDelete := s.hasOpenDeleteForTarget(ctx, projectID, target.ID, target.Name, eng)
 		if err := deleteVM(); err != nil {
 			fields := map[string]any{"vm_id": target.ID, "cleanup_pending": true}
 			if fipRec.FloatingIPID != "" {
@@ -4193,8 +4194,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				// Gone between the list and the DELETE, which names the
 				// project, so the 404 is this project's: already deleted, as
 				// the engine's destroy takes it, and the rest is cleaned up
-				// (D26).
-				alreadyGone = true
+				// (D26). When a prior open delete exists, confirm the project
+				// VM list no longer contains the VM before treating 404 as gone.
+				if !hasPriorOpenDelete {
+					alreadyGone = true
+				} else if _, confirmedAbsent := eng.ListedVMInProject(ctx, projectID, target.ID); confirmedAbsent {
+					alreadyGone = true
+				}
 			} else if engine.IsNotDeletableYet(err) {
 				// Cloud.ru refused the delete in the VM's state: the state it
 				// reads in and the way out, as the CLI destroy (QA H1/H4,
@@ -4223,7 +4229,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if gone, lastStatus := eng.WaitVMGone(waitCtx, target.ID); !gone {
+			verifyList := strings.EqualFold(target.Status, "deleting") || hasPriorOpenDelete
+			if gone, lastStatus := eng.WaitVMGoneInProject(waitCtx, projectID, target.ID, verifyList); !gone {
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
@@ -4382,7 +4389,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			legacyPending := fipRec.LegacyFloatingIPPending
 			var ids []string
 			for _, d := range sf.Deployments {
-				if d.VMID == target.ID {
+				if sameResourceID(d.VMID, target.ID) {
 					if err := eng.CheckDestroyReceipt(sf, &d, projectID); err != nil {
 						return err
 					}
@@ -4423,7 +4430,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if fipLeft || extraPending || receiptPending {
 				rec := state.DeploymentRecord{ID: target.ID, VMID: target.ID, VMName: target.Name, ProjectID: projectID, CreatedAt: time.Now()}
 				for _, d := range sf.Deployments {
-					if d.VMID == target.ID {
+					if sameResourceID(d.VMID, target.ID) {
 						rec = d
 						break
 					}

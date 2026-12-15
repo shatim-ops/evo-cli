@@ -2418,9 +2418,70 @@ func (e *Engine) ReleaseBootFIP(fip *provision.FloatingIP, projectID string) err
 	return e.releaseBootFIP(fip, projectID)
 }
 
+func sameVMID(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
+func isVMStatusGone(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "DELETED", "ERASED":
+		return true
+	}
+	return false
+}
+
+// ListedVMInProject checks the complete project VM list for vmID using
+// case-insensitive ID matching. It returns the matching live/deleting VM when
+// present, or confirmedAbsent=true only when the full list succeeded and every
+// row carried a valid unique ID without matching vmID.
+func (e *Engine) ListedVMInProject(ctx context.Context, projectID, vmID string) (listed *provision.VM, confirmedAbsent bool) {
+	if projectID == "" || e.Cloud == nil {
+		return nil, false
+	}
+	targetID := strings.TrimSpace(vmID)
+	if targetID == "" {
+		return nil, false
+	}
+	vms, err := e.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
+	if err != nil {
+		return nil, false
+	}
+	targetIsUUID := projectscope.IsUUID(targetID)
+	valid := true
+	seen := make(map[string]bool, len(vms))
+	for _, v := range vms {
+		if v == nil {
+			valid = false
+			continue
+		}
+		rawID := strings.TrimSpace(v.ID)
+		if rawID == "" || (targetIsUUID && !projectscope.IsUUID(rawID)) {
+			valid = false
+		} else {
+			canon := strings.ToLower(rawID)
+			if seen[canon] {
+				valid = false
+			} else {
+				seen[canon] = true
+			}
+		}
+		if sameVMID(rawID, targetID) && !isVMStatusGone(v.Status) {
+			return v, false
+		}
+	}
+	return nil, valid
+}
+
+type verifyVMGoneProjectKey struct{}
+
 // waitVMGone polls until the VM is not found, ctx ends or DestroyPollTimeout
-// passes. It returns the last nonempty status observed during the wait.
+// passes. When ctx carries a project ID from WaitVMGoneInProject, a 404 from
+// GetVM is accepted only after the complete project VM list also omits vmID.
+// It returns the last nonempty status observed during the wait.
 func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string) {
+	verifyProject, _ := ctx.Value(verifyVMGoneProjectKey{}).(string)
 	t := e.timings()
 	deadline := time.Now().Add(t.DestroyPollTimeout)
 	for ctx.Err() == nil && time.Now().Before(deadline) {
@@ -2428,7 +2489,17 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 		if err != nil {
 			var ce *clerrors.CLIError
 			if stderrors.As(err, &ce) && ce.Code == clerrors.CodeVMNotFound {
-				return true, lastStatus
+				if verifyProject == "" {
+					return true, lastStatus
+				}
+				listed, confirmedAbsent := e.ListedVMInProject(ctx, verifyProject, vmID)
+				if confirmedAbsent {
+					return true, lastStatus
+				}
+				if listed != nil && listed.Status != "" && listed.Status != lastStatus {
+					lastStatus = listed.Status
+					e.Printer.Step(0, 0, i18n.Tf("VM %s: %s, waiting until it is deleted…", "ВМ %s: %s, жду, пока она удалится…", vmID, strconv.Quote(listed.Status)))
+				}
 			}
 		} else if vm != nil && vm.Status != "" && vm.Status != lastStatus {
 			// The wait says the VM's state when it changes (CLAUDE.md §6,
@@ -2445,8 +2516,14 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 	return false, lastStatus
 }
 
-// WaitVMGone is waitVMGone for MCP destroy by vm_id.
-func (e *Engine) WaitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string) {
+// WaitVMGoneInProject polls until GetVM confirms the VM is not found (and, when
+// verifyList is true, the project VM list no longer contains the VM). When the
+// project list still reports the VM (for example in state "deleting" or active)
+// while GetVM returns 404, deletion remains unconfirmed.
+func (e *Engine) WaitVMGoneInProject(ctx context.Context, projectID, vmID string, verifyList bool) (gone bool, lastStatus string) {
+	if verifyList && projectID != "" {
+		ctx = context.WithValue(ctx, verifyVMGoneProjectKey{}, projectID)
+	}
 	return e.waitVMGone(ctx, vmID)
 }
 

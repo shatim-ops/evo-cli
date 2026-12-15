@@ -219,6 +219,11 @@ func (c *provisionReceiptCloud) GetVM(_ context.Context, id string) (*provision.
 		hook()
 	}
 	if getErr != nil && callNum > failAfter {
+		if clierrors.Reason(getErr) == clierrors.CodeVMNotFound {
+			c.mu.Lock()
+			c.hideInList[id] = true
+			c.mu.Unlock()
+		}
 		return nil, getErr
 	}
 	if found == nil {

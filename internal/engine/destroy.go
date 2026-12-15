@@ -152,7 +152,7 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 		return confirm.Preview{}, false, nil
 	}
 	// A VM evo did not make is refused before the question (D73).
-	vm, vmGone, passed, err := e.checkedRecord(ctx, *active)
+	vm, vmGone, _, passed, err := e.checkedRecord(ctx, *active)
 	if err != nil {
 		return confirm.Preview{}, false, err
 	}
@@ -202,7 +202,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 
 	// A VM evo did not make is refused before the question (D73).
-	vm, vmGone, passed, err := e.checkedRecord(ctx, *active)
+	vm, vmGone, listContradictedGet, passed, err := e.checkedRecord(ctx, *active)
 	if err != nil {
 		return err
 	}
@@ -306,90 +306,105 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	if active.VMID == "" {
 		// No ID to delete by: DELETE /vms/ with an empty ID is not a VM.
 		e.Printer.Warning(i18n.T("No VM ID in state; nothing to delete in the cloud", "В state нет ID ВМ; удалять в облаке нечего"))
-	} else if err = e.deleteVMWhenDeletable(ctx, active.VMID, e.projectOf(active)); err != nil {
-		// If VM is already gone (VM_NOT_FOUND), that's fine — unless the
-		// record is of another project than the active one: DELETE
-		// /vms/{id} carries no project, so a key that does not see that
-		// project gets a 404 for a VM that lives on, and "already deleted"
-		// would drop the record of a billed VM (ревью Fable, A2; status and
-		// the MCP destroy refuse the same way).
-		var cliErr *clerrors.CLIError
-		otherProject := active.ProjectID != "" && e.Config.ProjectID != "" && active.ProjectID != e.Config.ProjectID
-		if stderrors.As(err, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound && otherProject {
-			active.Status = prevStatus
-			stateFile.UpsertDeployment(*active)
-			_ = state.Write(statePath, stateFile)
-			return clerrors.Wrap(clerrors.CodeConfigInvalid,
-				i18n.Tf("VM %s is recorded for project %s, not the active one (%s), and the active key does not see it; nothing was deleted and its record is kept",
-					"ВМ %s записана для проекта %s, а активный — %s, и ключ активного проекта её не видит; ничего не удалено, запись сохранена",
-					strconv.Quote(active.VMID), active.ProjectID, e.Config.ProjectID),
-				i18n.Tf("Switch to the record's project ('evo project use %s' or CLOUDRU_PROJECT_ID) and run 'evo destroy' again.",
-					"Переключитесь на проект записи ('evo project use %s' или CLOUDRU_PROJECT_ID) и повторите 'evo destroy'.",
-					active.ProjectID), err)
-		} else if stderrors.As(err, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound {
-			if opts.Result != nil {
-				opts.Result.VMAlreadyDeleted = true
-			}
-			e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
-		} else {
-			// The VM is still there: the record keeps saying what it was.
-			active.Status = prevStatus
-			stateFile.UpsertDeployment(*active)
-			_ = state.Write(statePath, stateFile)
-			if st := provision.HTTPStatus(err); st == http.StatusConflict || st == http.StatusUnprocessableEntity {
-				return e.RefusedVMDelete(ctx, active, err, i18n.T(" The deployment record is kept.", " Запись развёртывания сохранена."),
-					i18n.Tf("Check VM %q with 'evo vm get' and re-run 'evo destroy' once deletion is possible.", "Проверьте ВМ %q командой 'evo vm get' и повторите 'evo destroy', когда удаление будет возможно.", active.VMID), "evo vpc fip-release")
-			}
-			return err
-		}
 	} else {
-		// Poll until gone.
-		t := e.timings()
-		deadline := time.After(t.DestroyPollTimeout)
-		pollTick, stopPoll := newPollTicker(t.DestroyPollInterval)
-		defer stopPoll()
-		confirmed := false
-		// The poll owns the retry interval. A refused token can still be renewed.
-		pollCtx := httpretry.Once(ctx)
-	pollLoop:
-		for {
-			select {
-			case <-deadline:
-				e.Printer.Warning(i18n.T("Timeout waiting for VM deletion confirmation", "Не дождались подтверждения удаления ВМ"))
-				break pollLoop
-			case <-pollTick:
-				_, getErr := e.Cloud.GetVM(pollCtx, active.VMID)
-				if clerrors.Reason(getErr) == clerrors.CodeVMNotFound {
-					confirmed = true
+		skipDelete := listContradictedGet && vm != nil
+		var delErr error
+		if !skipDelete {
+			delErr = e.deleteVMWhenDeletable(ctx, active.VMID, e.projectOf(active))
+		}
+		if delErr != nil {
+			// If VM is already gone (VM_NOT_FOUND), that's fine — unless the
+			// record is of another project than the active one: DELETE
+			// /vms/{id} carries no project, so a key that does not see that
+			// project gets a 404 for a VM that lives on, and "already deleted"
+			// would drop the record of a billed VM (ревью Fable, A2; status and
+			// the MCP destroy refuse the same way).
+			var cliErr *clerrors.CLIError
+			otherProject := active.ProjectID != "" && e.Config.ProjectID != "" && active.ProjectID != e.Config.ProjectID
+			if stderrors.As(delErr, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound && otherProject {
+				active.Status = prevStatus
+				stateFile.UpsertDeployment(*active)
+				_ = state.Write(statePath, stateFile)
+				return clerrors.Wrap(clerrors.CodeConfigInvalid,
+					i18n.Tf("VM %s is recorded for project %s, not the active one (%s), and the active key does not see it; nothing was deleted and its record is kept",
+						"ВМ %s записана для проекта %s, а активный — %s, и ключ активного проекта её не видит; ничего не удалено, запись сохранена",
+						strconv.Quote(active.VMID), active.ProjectID, e.Config.ProjectID),
+					i18n.Tf("Switch to the record's project ('evo project use %s' or CLOUDRU_PROJECT_ID) and run 'evo destroy' again.",
+						"Переключитесь на проект записи ('evo project use %s' или CLOUDRU_PROJECT_ID) и повторите 'evo destroy'.",
+						active.ProjectID), delErr)
+			} else if stderrors.As(delErr, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound {
+				if opts.Result != nil {
+					opts.Result.VMAlreadyDeleted = true
+				}
+				e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
+			} else {
+				// The VM is still there: the record keeps saying what it was.
+				active.Status = prevStatus
+				stateFile.UpsertDeployment(*active)
+				_ = state.Write(statePath, stateFile)
+				if st := provision.HTTPStatus(delErr); st == http.StatusConflict || st == http.StatusUnprocessableEntity {
+					return e.RefusedVMDelete(ctx, active, delErr, i18n.T(" The deployment record is kept.", " Запись развёртывания сохранена."),
+						i18n.Tf("Check VM %q with 'evo vm get' and re-run 'evo destroy' once deletion is possible.", "Проверьте ВМ %q командой 'evo vm get' и повторите 'evo destroy', когда удаление будет возможно.", active.VMID), "evo vpc fip-release")
+				}
+				return delErr
+			}
+		} else {
+			// Poll until gone.
+			t := e.timings()
+			deadline := time.After(t.DestroyPollTimeout)
+			pollTick, stopPoll := newPollTicker(t.DestroyPollInterval)
+			defer stopPoll()
+			confirmed := false
+			verifyList := listContradictedGet
+			// The poll owns the retry interval. A refused token can still be renewed.
+			pollCtx := httpretry.Once(ctx)
+		pollLoop:
+			for {
+				select {
+				case <-deadline:
+					e.Printer.Warning(i18n.T("Timeout waiting for VM deletion confirmation", "Не дождались подтверждения удаления ВМ"))
 					break pollLoop
+				case <-pollTick:
+					_, getErr := e.Cloud.GetVM(pollCtx, active.VMID)
+					if clerrors.Reason(getErr) == clerrors.CodeVMNotFound {
+						if !verifyList || e.projectOf(active) == "" {
+							confirmed = true
+							break pollLoop
+						}
+						if _, confirmedAbsent := e.ListedVMInProject(pollCtx, e.projectOf(active), active.VMID); confirmedAbsent {
+							confirmed = true
+							break pollLoop
+						}
+						continue
+					}
+					if terminalVMConfirmationError(getErr) {
+						return clerrors.Wrap(clerrors.CodeAPIError,
+							i18n.Tf("Cloud.ru accepted deletion of VM %q, but its state could not be checked: %v",
+								"Cloud.ru принял удаление ВМ %q, но проверить её состояние не удалось: %v", active.VMID, getErr),
+							i18n.T("The deployment record is kept. Check the VM and repeat destroy to finish cleanup.",
+								"Запись о развёртывании сохранена. Проверьте ВМ и повторите destroy для завершения уборки."),
+							stderrors.Join(ErrDeletionUnconfirmed, getErr))
+					}
+				case <-ctx.Done():
+					return ctx.Err()
 				}
-				if terminalVMConfirmationError(getErr) {
-					return clerrors.Wrap(clerrors.CodeAPIError,
-						i18n.Tf("Cloud.ru accepted deletion of VM %q, but its state could not be checked: %v",
-							"Cloud.ru принял удаление ВМ %q, но проверить её состояние не удалось: %v", active.VMID, getErr),
-						i18n.T("The deployment record is kept. Check the VM and repeat destroy to finish cleanup.",
-							"Запись о развёртывании сохранена. Проверьте ВМ и повторите destroy для завершения уборки."),
-						stderrors.Join(ErrDeletionUnconfirmed, getErr))
+			}
+			if !confirmed {
+				// Accepted but not confirmed: the VM may still exist, its FIP
+				// stays attached and its app may still serve. The record stays
+				// "destroying" with the FIP and the rules; nothing is released
+				// and destroy does not answer "destroyed" — a re-run finishes
+				// once the VM is gone (release audit, A-005, L-11).
+				e.Printer.StepDone(i18n.Tf("VM deletion requested (not confirmed within %s)",
+					"Удаление ВМ запрошено (подтверждения за %s не было)", t.DestroyPollTimeout))
+				stateFile.UpsertDeployment(*active)
+				if err := state.Write(statePath, stateFile); err != nil {
+					return err
 				}
-			case <-ctx.Done():
-				return ctx.Err()
+				return deletionUnconfirmed(active.VMID, t.DestroyPollTimeout)
 			}
+			e.Printer.StepDone(i18n.T("VM deleted", "ВМ удалена"))
 		}
-		if !confirmed {
-			// Accepted but not confirmed: the VM may still exist, its FIP
-			// stays attached and its app may still serve. The record stays
-			// "destroying" with the FIP and the rules; nothing is released
-			// and destroy does not answer "destroyed" — a re-run finishes
-			// once the VM is gone (release audit, A-005, L-11).
-			e.Printer.StepDone(i18n.Tf("VM deletion requested (not confirmed within %s)",
-				"Удаление ВМ запрошено (подтверждения за %s не было)", t.DestroyPollTimeout))
-			stateFile.UpsertDeployment(*active)
-			if err := state.Write(statePath, stateFile); err != nil {
-				return err
-			}
-			return deletionUnconfirmed(active.VMID, t.DestroyPollTimeout)
-		}
-		e.Printer.StepDone(i18n.T("VM deleted", "ВМ удалена"))
 	}
 
 	// The VM is gone but its floating IP is billed until released. On failure
