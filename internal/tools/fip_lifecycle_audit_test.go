@@ -1383,3 +1383,185 @@ func (d *countingDeployer) Upload(ctx context.Context, files []deploy.FileEntry)
 	d.uploads.Add(1)
 	return d.noopToolsDeployer.Upload(ctx, files)
 }
+
+// Destroy preview (both CLI and MCP, folder and targeted) must use the same
+// provenance check as destroy execution: a record with FloatingIPUnconfirmed=true
+// and FloatingIPOwned=false pointing to a foreign FIP must preview keeping the
+// address (never promising release) and execute with 0 DeleteFloatingIP calls,
+// whereas FloatingIPOwned=true previews release and executes 1 DeleteFloatingIP.
+func TestDestroyPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.T) {
+	countFIPDeletes := func(cloud *faultCloud) int {
+		n := 0
+		for _, call := range cloud.callLog() {
+			if call == "DeleteFloatingIP" {
+				n++
+			}
+		}
+		return n
+	}
+
+	setupWorld := func(t *testing.T, fipOwned bool) (*faultCloud, *Registry, string, string) {
+		t.Helper()
+		base := &faultCloud{}
+		cloud := &vmListWithFIPCloud{faultCloud: base}
+		r, dir := faultToolsRegistryOver(t, cloud)
+		vmID := faultID(0x9a)
+		fipID := faultID(0x9b)
+		base.mu.Lock()
+		base.vms = append(base.vms, faultVM{
+			ID:        vmID,
+			Name:      "web",
+			Status:    "active",
+			CreatedAt: time.Now().Add(-time.Minute),
+			FIPID:     fipID,
+		})
+		base.fips = append(base.fips, faultFIP{
+			ID:    fipID,
+			Name:  "corp-foreign-fip",
+			IP:    "203.0.113.84",
+			State: "in_use",
+			VMID:  vmID,
+		})
+		base.mu.Unlock()
+
+		sf := &state.File{
+			Version: state.CurrentVersion,
+			Deployments: []state.DeploymentRecord{{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "web",
+				VMIP:                  "203.0.113.84",
+				FloatingIPID:          fipID,
+				FloatingIPOwned:       fipOwned,
+				FloatingIPUnconfirmed: true,
+				ProjectID:             faultProject,
+				Region:                faultZone,
+				Status:                "running",
+				CreatedAt:             time.Now().Add(-time.Minute),
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return base, r, vmID, fipID
+	}
+
+	t.Run("unconfirmed_without_owned_keeps_foreign_fip_in_preview_and_execution", func(t *testing.T) {
+		// 1. MCP targeted preview + execution.
+		cloudMCP, rMCP, vmID, _ := setupWorld(t, false)
+		prevTarget, _ := rMCP.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+		if !strings.Contains(prevTarget, "will be kept") || strings.Contains(prevTarget, "will be released") {
+			t.Fatalf("MCP targeted destroy preview = %s, want keep (not release)", prevTarget)
+		}
+		// 2. MCP folder preview.
+		prevFolder, _ := rMCP.handlers["destroy"](context.Background(), map[string]any{})
+		if (!strings.Contains(prevFolder, `"action": "keep"`) && !strings.Contains(prevFolder, `"action":"keep"`)) ||
+			strings.Contains(prevFolder, `"action": "release"`) || strings.Contains(prevFolder, `"action":"release"`) ||
+			strings.Contains(prevFolder, "release floating IP") {
+			t.Fatalf("MCP folder destroy preview = %s, want keep (not release)", prevFolder)
+		}
+		// 3. CLI folder dry-run preview.
+		var cliDryBuf bytes.Buffer
+		cliDryCtx := WithCaller(context.Background(), &Caller{
+			DryRun:  true,
+			Printer: output.NewWithWriter(&cliDryBuf, output.ModeText, false),
+			Gate: func(_ context.Context, _ string, p *confirm.Preview) (bool, error) {
+				if p == nil {
+					return false, nil
+				}
+				joined := strings.Join(p.Lines, "\n")
+				if !strings.Contains(joined, "keep floating IP") || strings.Contains(joined, "release floating IP") {
+					t.Errorf("CLI folder destroy preview lines = %q, want keep floating IP (not release)", joined)
+				}
+				return false, nil
+			},
+		})
+		if _, isErr := rMCP.handlers["destroy"](cliDryCtx, map[string]any{}); isErr {
+			t.Fatalf("CLI folder dry-run failed: %s", cliDryBuf.String())
+		}
+		// 4. MCP targeted execution keeps foreign FIP (0 DeleteFloatingIP).
+		delText, delErr := rMCP.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		if delErr {
+			t.Fatalf("MCP targeted destroy failed: %s", delText)
+		}
+		if got := countFIPDeletes(cloudMCP); got != 0 {
+			t.Fatalf("MCP targeted destroy DeleteFloatingIP = %d, want 0 (calls=%v)", got, cloudMCP.callLog())
+		}
+		if !strings.Contains(delText, "kept:") {
+			t.Fatalf("MCP targeted destroy answer did not report keeping foreign FIP: %s", delText)
+		}
+
+		// 5. CLI folder execution keeps foreign FIP (0 DeleteFloatingIP).
+		cloudCLI, rCLI, _, _ := setupWorld(t, false)
+		var cliBuf bytes.Buffer
+		cliCtx := WithCaller(context.Background(), &Caller{
+			Yes:     true,
+			Printer: output.NewWithWriter(&cliBuf, output.ModeText, false),
+			Gate:    func(context.Context, string, *confirm.Preview) (bool, error) { return true, nil },
+		})
+		if out, isErr := rCLI.handlers["destroy"](cliCtx, map[string]any{}); isErr {
+			t.Fatalf("CLI folder destroy failed: %s (%s)", out, cliBuf.String())
+		}
+		if got := countFIPDeletes(cloudCLI); got != 0 {
+			t.Fatalf("CLI folder destroy DeleteFloatingIP = %d, want 0 (calls=%v)", got, cloudCLI.callLog())
+		}
+	})
+
+	t.Run("owned_true_releases_fip_in_preview_and_execution", func(t *testing.T) {
+		// 1. MCP targeted preview + execution.
+		cloudMCP, rMCP, vmID, _ := setupWorld(t, true)
+		prevTarget, _ := rMCP.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+		if !strings.Contains(prevTarget, "will be released") || strings.Contains(prevTarget, "will be kept") {
+			t.Fatalf("MCP targeted destroy preview (owned=true) = %s, want release", prevTarget)
+		}
+		// 2. MCP folder preview.
+		prevFolder, _ := rMCP.handlers["destroy"](context.Background(), map[string]any{})
+		if (!strings.Contains(prevFolder, `"action": "release"`) && !strings.Contains(prevFolder, `"action":"release"`)) ||
+			strings.Contains(prevFolder, `"action": "keep"`) || strings.Contains(prevFolder, `"action":"keep"`) ||
+			strings.Contains(prevFolder, "keep floating IP") {
+			t.Fatalf("MCP folder destroy preview (owned=true) = %s, want release", prevFolder)
+		}
+		// 3. CLI folder dry-run preview.
+		var cliDryBuf bytes.Buffer
+		cliDryCtx := WithCaller(context.Background(), &Caller{
+			DryRun:  true,
+			Printer: output.NewWithWriter(&cliDryBuf, output.ModeText, false),
+			Gate: func(_ context.Context, _ string, p *confirm.Preview) (bool, error) {
+				if p == nil {
+					return false, nil
+				}
+				joined := strings.Join(p.Lines, "\n")
+				if !strings.Contains(joined, "release floating IP") || strings.Contains(joined, "keep floating IP") {
+					t.Errorf("CLI folder destroy preview lines (owned=true) = %q, want release floating IP", joined)
+				}
+				return false, nil
+			},
+		})
+		if _, isErr := rMCP.handlers["destroy"](cliDryCtx, map[string]any{}); isErr {
+			t.Fatalf("CLI folder dry-run (owned=true) failed: %s", cliDryBuf.String())
+		}
+		// 4. MCP targeted execution releases FIP (1 DeleteFloatingIP).
+		delText, delErr := rMCP.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		if delErr {
+			t.Fatalf("MCP targeted destroy (owned=true) failed: %s", delText)
+		}
+		if got := countFIPDeletes(cloudMCP); got != 1 {
+			t.Fatalf("MCP targeted destroy (owned=true) DeleteFloatingIP = %d, want 1 (calls=%v)", got, cloudMCP.callLog())
+		}
+
+		// 5. CLI folder execution releases FIP (1 DeleteFloatingIP).
+		cloudCLI, rCLI, _, _ := setupWorld(t, true)
+		var cliBuf bytes.Buffer
+		cliCtx := WithCaller(context.Background(), &Caller{
+			Yes:     true,
+			Printer: output.NewWithWriter(&cliBuf, output.ModeText, false),
+			Gate:    func(context.Context, string, *confirm.Preview) (bool, error) { return true, nil },
+		})
+		if out, isErr := rCLI.handlers["destroy"](cliCtx, map[string]any{}); isErr {
+			t.Fatalf("CLI folder destroy (owned=true) failed: %s (%s)", out, cliBuf.String())
+		}
+		if got := countFIPDeletes(cloudCLI); got != 1 {
+			t.Fatalf("CLI folder destroy (owned=true) DeleteFloatingIP = %d, want 1 (calls=%v)", got, cloudCLI.callLog())
+		}
+	})
+}

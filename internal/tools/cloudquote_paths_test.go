@@ -239,6 +239,13 @@ func (c *openLeftNamedCloud) ListFloatingIPs(context.Context, string) ([]*provis
 	return []*provision.FloatingIP{c.fip}, nil
 }
 
+func (c *openLeftNamedCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if c.fip != nil && c.fip.ID == id {
+		return c.fip, nil
+	}
+	return c.openLeftCloud.GetFloatingIP(ctx, id)
+}
+
 func (c *openLeftNamedCloud) DeleteVMInProject(context.Context, string, string) error {
 	c.deletes++
 	return nil

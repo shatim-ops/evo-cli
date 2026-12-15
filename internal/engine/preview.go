@@ -441,6 +441,10 @@ func pendingRulesPreview(sf *state.File, pending []string, unchecked error) conf
 
 // destroyPreview lists what destroy deletes and what it leaves behind.
 func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error) confirm.Preview {
+	return destroyPreviewWithFIP(rec, sf, pending, labeled, unchecked, left, project, from, made, madeErr, false, "")
+}
+
+func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, keepFIP bool, keepFIPWhy string) confirm.Preview {
 	res := []destroyResource{
 		{Type: "vm", ID: rec.VMID, Name: rec.VMName, Address: rec.VMIP, Action: "delete",
 			Note: i18n.T("all data on its disks is lost", "все данные на её дисках будут потеряны")},
@@ -459,6 +463,9 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 			res = append(res, destroyResource{Type: "floating_ip", Address: rec.VMIP, Action: "keep", Note: note})
 			lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", PreviewText(rec.VMIP), note))
 		}
+	} else if keepFIP && (rec.VMIP != "" || rec.FloatingIPID != "") {
+		res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "keep", Note: keepFIPWhy})
+		lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", fipLabel(rec.VMIP, rec.FloatingIPID), keepFIPWhy))
 	} else if rec.VMIP != "" || rec.FloatingIPID != "" {
 		// The public address of a deployed VM is a floating IP; destroy
 		// releases it after the VM (by floating_ip_id, else by address).

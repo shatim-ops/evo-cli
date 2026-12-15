@@ -885,3 +885,133 @@ func TestDestroyContinuationAcrossClients(t *testing.T) {
 		}
 	}
 }
+
+type namedFIPDestroyCloud struct {
+	*cliDestroyUntrustedCloud
+}
+
+func (*namedFIPDestroyCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return []*provision.AvailabilityZone{{ID: "az-1", Name: "ru.AZ-1"}}, nil
+}
+
+func (c *namedFIPDestroyCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if id == c.releasedFIP {
+		return c.cliDestroyUntrustedCloud.GetFloatingIP(ctx, id)
+	}
+	for _, f := range c.fips {
+		if f != nil && f.ID == id {
+			cp := *f
+			return &cp, nil
+		}
+	}
+	return c.cliDestroyUntrustedCloud.GetFloatingIP(ctx, id)
+}
+
+// End-to-end CLI destroy preview & execution parity: a deployment record with
+// FloatingIPUnconfirmed=true and FloatingIPOwned=false pointing to a foreign
+// floating IP must show keep (never release) in CLI --dry-run (text & JSON) and
+// perform 0 DeleteFloatingIP calls on --yes, whereas FloatingIPOwned=true shows
+// release in preview and performs 1 DeleteFloatingIP call on --yes.
+func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.T) {
+	const (
+		vmID  = "22222222-2222-4222-8222-222222229a01"
+		fipID = "33333333-3333-4333-8333-333333339b01"
+		fipIP = "203.0.113.91"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		owned       bool
+		wantAction  string
+		wantText    string
+		forbidText  string
+		wantFIPDels int
+	}{
+		{
+			name:        "unconfirmed_foreign_kept",
+			owned:       false,
+			wantAction:  "keep",
+			wantText:    "keep floating IP",
+			forbidText:  "release floating IP",
+			wantFIPDels: 0,
+		},
+		{
+			name:        "owned_released",
+			owned:       true,
+			wantAction:  "release",
+			wantText:    "release floating IP",
+			forbidText:  "keep floating IP",
+			wantFIPDels: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := withParityWorld(t)
+			cloud := &namedFIPDestroyCloud{
+				cliDestroyUntrustedCloud: &cliDestroyUntrustedCloud{
+					vm: &provision.VM{ID: vmID, Name: "web-qa", Status: "active", FloatingIP: fipIP},
+					fips: []*provision.FloatingIP{{
+						ID:        fipID,
+						Name:      "corp-static-fip",
+						IPAddress: fipIP,
+						State:     "in_use",
+						VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+					}},
+				},
+			}
+			base := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := base(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = cloud
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "web-qa",
+				VMIP:                  fipIP,
+				FloatingIPID:          fipID,
+				FloatingIPOwned:       tc.owned,
+				FloatingIPUnconfirmed: true,
+				ProjectID:             pvProject,
+				Region:                "az-1",
+				ZoneName:              "ru.AZ-1",
+				Status:                "running",
+				CreatedAt:             time.Now().Add(-time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. CLI text --dry-run preview.
+			code, out, errOut := runCLI(t, "", "destroy", "--dry-run")
+			combined := out + errOut
+			if code != 0 || !strings.Contains(combined, tc.wantText) || strings.Contains(combined, tc.forbidText) {
+				t.Fatalf("destroy --dry-run exit=%d want %q forbid %q:\n%s", code, tc.wantText, tc.forbidText, combined)
+			}
+
+			// 2. CLI JSON --dry-run preview.
+			code, out, errOut = runCLI(t, "", "destroy", "--dry-run", "--json")
+			if code != 0 {
+				t.Fatalf("destroy --dry-run --json exit=%d: %s %s", code, out, errOut)
+			}
+			if !strings.Contains(out, `"action": "`+tc.wantAction+`"`) && !strings.Contains(out, `"action":"`+tc.wantAction+`"`) {
+				t.Fatalf("destroy --dry-run --json did not have floating_ip action=%q:\n%s", tc.wantAction, out)
+			}
+
+			// 3. CLI --yes execution matches preview.
+			code, out, errOut = runCLI(t, "", "destroy", "--yes")
+			if code != 0 {
+				t.Fatalf("destroy --yes exit=%d: %s %s", code, out, errOut)
+			}
+			if cloud.vmDel != 1 || cloud.fipDel != tc.wantFIPDels {
+				t.Fatalf("destroy --yes deletes = (VM:%d, FIP:%d), want (1, %d)", cloud.vmDel, cloud.fipDel, tc.wantFIPDels)
+			}
+		})
+	}
+}

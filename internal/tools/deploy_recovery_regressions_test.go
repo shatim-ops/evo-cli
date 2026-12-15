@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1900,4 +1902,292 @@ func TestMCPDeploy_TargetAndFIPChangedSimultaneouslyKeepsTargetChangedFlag(t *te
 			t.Fatalf("simultaneous target+FIP change issued write %q (calls=%v)", call, base.callLog())
 		}
 	}
+}
+
+type recoveryFIPDriftCloud struct {
+	*faultCloud
+	hookMu          sync.Mutex
+	listFIPCalls    int
+	onListFIPs      func(call int)
+	createdFIPNames []string
+}
+
+func (c *recoveryFIPDriftCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	c.hookMu.Lock()
+	c.listFIPCalls++
+	call := c.listFIPCalls
+	fn := c.onListFIPs
+	c.hookMu.Unlock()
+	if fn != nil {
+		fn(call)
+	}
+	return c.faultCloud.ListFloatingIPs(ctx, projectID)
+}
+
+func (c *recoveryFIPDriftCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.hookMu.Lock()
+	c.createdFIPNames = append(c.createdFIPNames, req.Name)
+	c.hookMu.Unlock()
+	return c.faultCloud.CreateFloatingIP(ctx, req)
+}
+
+func (c *recoveryFIPDriftCloud) recordedFIPNames() []string {
+	c.hookMu.Lock()
+	defer c.hookMu.Unlock()
+	return slices.Clone(c.createdFIPNames)
+}
+
+func (c *recoveryFIPDriftCloud) createCallCounts() (vms, fips int) {
+	for _, op := range c.callLog() {
+		switch op {
+		case "CreateVM":
+			vms++
+		case "CreateFloatingIP":
+			fips++
+		}
+	}
+	return vms, fips
+}
+
+// Recovering a pending deploy attempt whose reconciled VM still needs a
+// floating IP must preserve D135 FIP consent verification across all 5 cases:
+//  1. FIP changed between preview and confirm -> confirmation_required, new 32-hex token, 0 writes.
+//  2. FIP unchanged -> proceeds with the approved choice.
+//  3. Target and FIP changed simultaneously -> target_changed_since_consent=true, 0 writes.
+//  4. FIP changed right before POST (after preview pre-check) -> refuses before POST with updated preview.
+//  5. Re-confirming the updated preview uses the approved fallback FIP name.
+func TestMCPDeploy_PendingRecoveryFIPConsent(t *testing.T) {
+	const (
+		vmID   = "00000000-0000-4000-8000-00000000f101"
+		marker = "evo-vm-rec-fip-consent"
+	)
+	baseFIP := "fip-" + vmID
+	nextFIP := provision.NextFIPName(baseFIP, 1)
+
+	type world struct {
+		r           *Registry
+		cloud       *recoveryFIPDriftCloud
+		dep         *countingDeployer
+		dir         string
+		composeFile string
+	}
+	newWorld := func(t *testing.T) world {
+		t.Helper()
+		dir := t.TempDir()
+		composeFile := filepath.Join(dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:1.25\n    ports:\n      - \"8080:80\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		absCompose, err := filepath.Abs(composeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := &faultCloud{}
+		base.mu.Lock()
+		base.vms = append(base.vms, faultVM{
+			ID:          vmID,
+			Name:        "evo-rec-fip",
+			Description: marker,
+			Status:      "active",
+			CreatedAt:   time.Now().Add(-time.Minute),
+		})
+		base.mu.Unlock()
+		cloud := &recoveryFIPDriftCloud{faultCloud: base}
+		dep := &countingDeployer{}
+
+		cfg := provisionCfg
+		cfg.ProjectID = faultProject
+		cfg.ProjectName = "rec-fip"
+		cfg.ComposeFile = composeFile
+		cfg.ImageID = faultImage
+		cfg.Region = faultZone
+
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+			ProjectID:         faultProject,
+			VMName:            "evo-rec-fip",
+			Description:       marker,
+			SSHUser:           "ubuntu",
+			Region:            faultZone,
+			SecurityGroupID:   faultSG,
+			SecurityGroupName: "default",
+			ComposePath:       absCompose,
+			StartedAt:         time.Now().Add(-2 * time.Minute),
+		}, state.NewMaker("", cfg.KeyID))
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:    cfg,
+				Auth:      staticToken{},
+				Cloud:     cloud,
+				Deployer:  dep,
+				Probe:     noopToolsProbe,
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: "ssh-ed25519 AAAA",
+				Printer:   output.NewWithWriter(io.Discard, output.ModeText, false),
+				Timings:   engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, SettleDelay: time.Millisecond, VerifyTimeout: time.Millisecond},
+			}, nil
+		})
+		r.SetStateDir(dir)
+		return world{r: r, cloud: cloud, dep: dep, dir: dir, composeFile: composeFile}
+	}
+
+	occupyBaseFIP := func(c *recoveryFIPDriftCloud) {
+		c.faultCloud.mu.Lock()
+		c.faultCloud.fips = append(c.faultCloud.fips, faultFIP{
+			ID:    "fip-occupied-base",
+			Name:  baseFIP,
+			IP:    "203.0.113.210",
+			State: "in_use",
+			VMID:  "vm-unrelated",
+		})
+		c.faultCloud.mu.Unlock()
+	}
+
+	assertPreview := func(t *testing.T, text string, isErr bool, wantFIP string) (map[string]any, string) {
+		t.Helper()
+		obj := decode(t, text)
+		tok, _ := obj["preview_token"].(string)
+		if !isErr || obj["status"] != "confirmation_required" || obj["update"] != true || !isHexDeployToken(tok) {
+			t.Fatalf("preview = %s (err=%t), want confirmation_required update=true with 32-hex token", text, isErr)
+		}
+		if got, _ := obj["floating_ip_name"].(string); got != wantFIP {
+			t.Fatalf("floating_ip_name = %q, want %q (%s)", got, wantFIP, text)
+		}
+		return obj, tok
+	}
+
+	t.Run("recovery_fip_changed_then_reconfirm_uses_approved_fip", func(t *testing.T) {
+		w := newWorld(t)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		prev1Text, prev1Err := w.r.handlers["deploy"](ctx, map[string]any{})
+		_, tok1 := assertPreview(t, prev1Text, prev1Err, baseFIP)
+
+		occupyBaseFIP(w.cloud)
+
+		// Case 1: recovery where FIP changed between preview and confirm -> confirmation_required, new token, 0 creates.
+		driftText, driftErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		driftObj, tok2 := assertPreview(t, driftText, driftErr, nextFIP)
+		if tok2 == tok1 {
+			t.Fatalf("expected fresh token != %q, got %q", tok1, tok2)
+		}
+		if warn, _ := driftObj["warning"].(string); warn == "" {
+			t.Fatalf("expected non-empty FIP change warning: %s", driftText)
+		}
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 0 || w.dep.uploads.Load() != 0 {
+			t.Fatalf("FIP drift during recovery performed writes: vms=%d fips=%d uploads=%d", vms, fips, w.dep.uploads.Load())
+		}
+
+		// Case 5 (after pre-check drift): re-confirming the updated preview uses nextFIP.
+		okText, okErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok2})
+		if okErr || decode(t, okText)["status"] != "ok" {
+			t.Fatalf("re-confirm after FIP drift failed: %s (err=%t)", okText, okErr)
+		}
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 1 || w.dep.uploads.Load() != 1 {
+			t.Fatalf("re-confirm counts = (vms=%d, fips=%d, uploads=%d), want (0, 1, 1)", vms, fips, w.dep.uploads.Load())
+		}
+		if names := w.cloud.recordedFIPNames(); !slices.Equal(names, []string{nextFIP}) {
+			t.Fatalf("created FIP names = %v, want [%q]", names, nextFIP)
+		}
+	})
+
+	t.Run("recovery_fip_unchanged_proceeds", func(t *testing.T) {
+		w := newWorld(t)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		prevText, prevErr := w.r.handlers["deploy"](ctx, map[string]any{})
+		_, tok1 := assertPreview(t, prevText, prevErr, baseFIP)
+
+		// Case 2: recovery with unchanged FIP proceeds with approved choice.
+		okText, okErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		if okErr || decode(t, okText)["status"] != "ok" {
+			t.Fatalf("recovery confirm with unchanged FIP failed: %s (err=%t)", okText, okErr)
+		}
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 1 || w.dep.uploads.Load() != 1 {
+			t.Fatalf("unchanged recovery counts = (vms=%d, fips=%d, uploads=%d), want (0, 1, 1)", vms, fips, w.dep.uploads.Load())
+		}
+		if names := w.cloud.recordedFIPNames(); !slices.Equal(names, []string{baseFIP}) {
+			t.Fatalf("created FIP names = %v, want [%q]", names, baseFIP)
+		}
+	})
+
+	t.Run("recovery_target_and_fip_changed_simultaneously_keeps_target_changed_flag", func(t *testing.T) {
+		w := newWorld(t)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		prevText, prevErr := w.r.handlers["deploy"](ctx, map[string]any{})
+		_, tok1 := assertPreview(t, prevText, prevErr, baseFIP)
+
+		// Case 3: both compose target and FIP change simultaneously -> target_changed_since_consent=true, 0 creates.
+		if err := os.WriteFile(w.composeFile, []byte("services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"8080:80\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		occupyBaseFIP(w.cloud)
+
+		staleText, staleErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		staleObj, tok2 := assertPreview(t, staleText, staleErr, nextFIP)
+		if staleObj["target_changed_since_consent"] != true {
+			t.Fatalf("simultaneous target+FIP change during recovery lost target_changed_since_consent=true: %s", staleText)
+		}
+		if tok2 == tok1 {
+			t.Fatalf("expected fresh token != %q, got %q", tok1, tok2)
+		}
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 0 || w.dep.uploads.Load() != 0 {
+			t.Fatalf("simultaneous target+FIP change performed writes: vms=%d fips=%d uploads=%d", vms, fips, w.dep.uploads.Load())
+		}
+	})
+
+	t.Run("recovery_fip_changed_right_before_post_then_reconfirm", func(t *testing.T) {
+		w := newWorld(t)
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		// Call 1 to ListFloatingIPs is inside Preview 1.
+		prevText, prevErr := w.r.handlers["deploy"](ctx, map[string]any{})
+		_, tok1 := assertPreview(t, prevText, prevErr, baseFIP)
+
+		// Call 2 is inside deployFloatingIPChangedSincePreview (still sees baseFIP free
+		// and passes WithExpectedFIP into eng.Deploy). Call 3 is inside eng.Deploy's
+		// giveFloatingIP right before POST /floating-ips -> occupy baseFIP there.
+		var injected atomic.Bool
+		w.cloud.hookMu.Lock()
+		w.cloud.onListFIPs = func(call int) {
+			if call == 3 && injected.CompareAndSwap(false, true) {
+				occupyBaseFIP(w.cloud)
+			}
+		}
+		w.cloud.hookMu.Unlock()
+
+		// Case 4: FIP changes right before POST -> refuses before CreateFloatingIP, returns updated preview.
+		driftText, driftErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		if !injected.Load() {
+			t.Fatal("expected pre-POST ListFloatingIPs injection to fire inside giveFloatingIP")
+		}
+		driftObj, tok2 := assertPreview(t, driftText, driftErr, nextFIP)
+		if tok2 == tok1 {
+			t.Fatalf("expected fresh token != %q, got %q", tok1, tok2)
+		}
+		if warn, _ := driftObj["warning"].(string); warn == "" {
+			t.Fatalf("expected non-empty pre-POST FIP change warning: %s", driftText)
+		}
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 0 || w.dep.uploads.Load() != 0 {
+			t.Fatalf("pre-POST FIP drift performed writes: vms=%d fips=%d uploads=%d", vms, fips, w.dep.uploads.Load())
+		}
+
+		// Case 5 (after pre-POST drift): re-confirming updated preview allocates the approved nextFIP.
+		okText, okErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok2})
+		if okErr || decode(t, okText)["status"] != "ok" {
+			t.Fatalf("re-confirm after pre-POST drift failed: %s (err=%t)", okText, okErr)
+		}
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 1 || w.dep.uploads.Load() != 1 {
+			t.Fatalf("re-confirm after pre-POST drift counts = (vms=%d, fips=%d, uploads=%d), want (0, 1, 1)", vms, fips, w.dep.uploads.Load())
+		}
+		if names := w.cloud.recordedFIPNames(); !slices.Equal(names, []string{nextFIP}) {
+			t.Fatalf("created FIP names = %v, want [%q]", names, nextFIP)
+		}
+	})
 }

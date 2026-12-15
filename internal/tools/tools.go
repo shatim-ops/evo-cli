@@ -2404,22 +2404,65 @@ func (s *Registry) deployFloatingIPChangedAnswerWithNames(ctx context.Context, a
 	return toJSON(m), true
 }
 
+func parseDeployFIPSig(sig string) (engine.FIPChoice, bool) {
+	_, body, ok := strings.Cut(sig, "|")
+	if !ok {
+		return engine.FIPChoice{}, false
+	}
+	actionPart, rest, ok := strings.Cut(body, "|id=")
+	if !ok {
+		return engine.FIPChoice{}, false
+	}
+	var reused bool
+	switch actionPart {
+	case "action=create":
+		reused = false
+	case "action=reuse":
+		reused = true
+	default:
+		return engine.FIPChoice{}, false
+	}
+	idQuoted, err := strconv.QuotedPrefix(rest)
+	if err != nil {
+		return engine.FIPChoice{}, false
+	}
+	id, err := strconv.Unquote(idQuoted)
+	if err != nil {
+		return engine.FIPChoice{}, false
+	}
+	afterID, ok := strings.CutPrefix(rest[len(idQuoted):], "|name=")
+	if !ok {
+		return engine.FIPChoice{}, false
+	}
+	name, err := strconv.Unquote(afterID)
+	if err != nil {
+		return engine.FIPChoice{}, false
+	}
+	if name == "" && id == "" {
+		return engine.FIPChoice{}, false
+	}
+	return engine.FIPChoice{Name: name, ID: id, Reused: reused}, true
+}
+
 // deployTargetMismatchBeforeFIP reports whether the confirmed deploy target
-// already differs from expectedTarget (action, VM ID/name, project, compose
-// hash, or create/update parameters). When true, deployFloatingIPChangedSincePreview
-// defers to eng.Deploy so ErrDeployTargetChanged produces the canonical
-// target_changed_since_consent=true preview even if the floating IP also changed.
-func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, force bool, want *engine.DeployTarget, u *engine.DeployUpdate) bool {
+// already differs from expectedTarget (action, VM ID/name, pending attempt,
+// project, compose hash, or create/update parameters). When true,
+// deployFloatingIPChangedSincePreview defers to eng.Deploy so
+// ErrDeployTargetChanged produces the canonical target_changed_since_consent=true
+// preview even if the floating IP also changed.
+func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, force bool, want *engine.DeployTarget, u *engine.DeployUpdate, previewProject *compose.Project) bool {
 	if want == nil {
 		return false
 	}
 	actualAction := "create"
 	actualVMID := ""
 	actualVMName := ""
+	actualAttempt := ""
 	actualProject := projectscope.Canonical(eng.Config.ProjectID)
 	if u != nil {
 		actualAction = "update"
 		actualVMID = u.Deployment.VMID
+		actualAttempt = u.AttemptDescription
 		actualProject = projectscope.Canonical(u.ProjectID)
 	} else {
 		if eng.HasPendingDeployAttempts() {
@@ -2429,6 +2472,7 @@ func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, forc
 	}
 	if want.Action != actualAction ||
 		want.VMID != actualVMID ||
+		want.Attempt != actualAttempt ||
 		(want.ProjectID != "" && projectscope.Canonical(want.ProjectID) != actualProject) ||
 		(want.Cidr != "" && sgrules.Source(stringArg(args, "cidr")) != want.Cidr) ||
 		want.Force != force {
@@ -2446,7 +2490,15 @@ func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, forc
 		}
 	}
 	if want.ComposeHash != "" {
-		if proj, err := compose.Parse(eng.Config.ComposeFile); err != nil || proj.Hash != want.ComposeHash {
+		proj := previewProject
+		if proj == nil {
+			var err error
+			proj, err = eng.ParseComposeSnapshot()
+			if err != nil {
+				return true
+			}
+		}
+		if proj == nil || proj.Hash != want.ComposeHash {
 			return true
 		}
 	}
@@ -2464,8 +2516,21 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	if expectedTarget == nil || expectedTarget.FIPSig == "" {
 		return nil, "", false
 	}
-	u := eng.DeployUpdateOf(force)
-	if deployTargetMismatchBeforeFIP(args, eng, force, expectedTarget, u) {
+	fallbackChoice := func() *engine.FIPChoice {
+		if ch, ok := parseDeployFIPSig(expectedTarget.FIPSig); ok {
+			return &ch
+		}
+		return nil
+	}
+	previewProject, parseErr := eng.ParseComposeSnapshot()
+	if parseErr != nil {
+		return fallbackChoice(), "", false
+	}
+	u, resolveErr := eng.ResolveDeployUpdateWithCompose(ctx, force, previewProject)
+	if resolveErr != nil {
+		return fallbackChoice(), "", false
+	}
+	if deployTargetMismatchBeforeFIP(args, eng, force, expectedTarget, u, previewProject) {
 		return nil, "", false
 	}
 	priorSig := expectedTarget.FIPSig
@@ -4468,7 +4533,22 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if attemptReleaseConflict && matchedAttempt != nil && matchedAttempt.DestroyReleaseIP != nil {
 		previewReleaseIP = *matchedAttempt.DestroyReleaseIP
 	}
-	preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
+	previewKeptFIP, previewKeptWhy := keptFIP, keptWhy
+	if previewReleaseIP && hasFIP && previewKeptFIP == "" && identifyErr == nil && (fipRec.FloatingIPID != "" || fipRec.FloatingIPConflict) {
+		keepExternal, provWhy, provErr := eng.CheckRecordedFIPProvenance(ctx, &fipRec, explicitRelease, trackedRequests...)
+		if provErr != nil {
+			previewKeptFIP = firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID, fipRec.PendingFloatingIPID)
+			if fipRec.FloatingIPConflict {
+				previewKeptWhy = i18n.T("conflicting evidence — automatic release is blocked", "данные об адресе расходятся — автоматическое освобождение заблокировано")
+			} else {
+				previewKeptWhy = i18n.T("evo ownership could not be verified", "не удалось подтвердить принадлежность evo")
+			}
+		} else if keepExternal && provWhy != "" {
+			previewKeptFIP = firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID)
+			previewKeptWhy = provWhy
+		}
+	}
+	preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, previewKeptFIP, previewKeptWhy, rulesPlanned)
 	previewMsg := destroyTargetMessage(alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
 	// (engine.OpenLeft): the groups its records here name, else those of

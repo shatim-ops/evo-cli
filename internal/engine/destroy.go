@@ -116,7 +116,8 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 	labeled, uncheckedErr := e.labeledRules(ctx, sf, active)
 	_, pendingErr := e.retryRuleScans(ctx, sf, pending)
 	uncheckedErr = stderrors.Join(uncheckedErr, pendingErr)
-	return destroyPreview(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed), true, nil
+	keepFIP, keepFIPWhy := e.previewRecordedFIP(ctx, sf, active)
+	return destroyPreviewWithFIP(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, keepFIP, keepFIPWhy), true, nil
 }
 
 // Destroy tears down the active deployment.
@@ -178,7 +179,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	labeled, activeScanErr := e.labeledRules(ctx, stateFile, active)
 	completedScans, pendingErr := e.retryRuleScans(ctx, stateFile, pending)
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
-	proceed, err := e.destroyGate(ctx, opts, destroyPreview(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed))
+	keepFIP, keepFIPWhy := e.previewRecordedFIP(ctx, stateFile, active)
+	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithFIP(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, keepFIP, keepFIPWhy))
 	if err != nil {
 		return err
 	}
@@ -768,6 +770,33 @@ func (e *Engine) printDestroyJSON(out map[string]any) error {
 // fipReleaseAttempts bounds DeleteFloatingIP retries: right after the VM is
 // deleted the platform may still report the FIP as attached.
 const fipReleaseAttempts = 5
+
+// previewRecordedFIP runs the same provenance check as Destroy execution so
+// folder destroy previews (CLI and MCP) report keeping an unconfirmed foreign
+// or conflicted floating IP instead of promising its release.
+func (e *Engine) previewRecordedFIP(ctx context.Context, sf *state.File, rec *state.DeploymentRecord) (keep bool, why string) {
+	if rec == nil || (rec.FloatingIPID == "" && !rec.FloatingIPConflict) || e.Cloud == nil {
+		return false, ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	if e.Auth != nil {
+		if tok, err := e.Auth.Token(pctx); err == nil {
+			e.Cloud.SetToken(tok.Value)
+		}
+	}
+	keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(pctx, rec, false, floatingip.Of(sf, e.projectOf(rec), rec.VMName, rec.VMID)...)
+	if provErr != nil {
+		if rec.FloatingIPConflict {
+			return true, i18n.T("conflicting evidence — automatic release is blocked", "данные об адресе расходятся — автоматическое освобождение заблокировано")
+		}
+		return true, i18n.T("evo ownership could not be verified", "не удалось подтвердить принадлежность evo")
+	}
+	if keepExternal && keptWhy != "" {
+		return true, keptWhy
+	}
+	return false, ""
+}
 
 // CheckRecordedFIPProvenance verifies both receipt consistency and evo
 // ownership provenance for rec.FloatingIPID before an automatic DELETE.
