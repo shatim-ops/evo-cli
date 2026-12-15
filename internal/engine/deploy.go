@@ -325,6 +325,89 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		} else if shownRedeployFIP != nil {
 			ctx = WithExpectedFIP(ctx, *shownRedeployFIP)
 		}
+		if opts.Gate != nil || !opts.Yes {
+			freshState, rerr := state.Read(statePath)
+			if rerr != nil {
+				return e.deployStateError(rerr)
+			}
+			if e.DeploymentView != nil {
+				if cerr := CheckDeployTarget(freshState, e.Config.ProjectID); cerr != nil {
+					return cerr
+				}
+				e.DeploymentView = freshState.ProjectView(func(id string) bool {
+					return projectscope.Canonical(id) == projectscope.Canonical(e.Config.ProjectID)
+				})
+			}
+			freshActive := freshState.ActiveComposeDeployment()
+			if reconciledMatch != nil {
+				if freshActive != nil {
+					return ErrDeployTargetChanged
+				}
+				var freshAttempt *state.EngineDeployAttempt
+				for _, a := range freshState.PendingEngineDeployAttempts(e.Config.ProjectID, e.deployVMName()) {
+					if a.Description == reconciledMatch.attempt.Description {
+						cp := a
+						freshAttempt = &cp
+						break
+					}
+				}
+				if freshAttempt == nil ||
+					freshAttempt.FloatingIPID != reconciledMatch.attempt.FloatingIPID ||
+					freshAttempt.FloatingIP != reconciledMatch.attempt.FloatingIP {
+					return ErrDeployTargetChanged
+				}
+				if want := opts.GateExpectedTarget; want != nil && want.Action == "update" {
+					if want.Attempt != freshAttempt.Description ||
+						want.AttemptFloatingIPID != freshAttempt.FloatingIPID ||
+						want.AttemptFloatingIP != freshAttempt.FloatingIP {
+						return ErrDeployTargetChanged
+					}
+					if want.FIPSig != "" && strings.HasPrefix(want.FIPSig, "update|held|") {
+						if needsFloatingIP(existing) || UpdateHeldFIPSig(existing.FloatingIPID, existing.VMIP) != want.FIPSig {
+							return ErrDeployTargetChanged
+						}
+					}
+				}
+			} else {
+				if freshActive == nil ||
+					freshActive.ID != existing.ID ||
+					freshActive.VMID != existing.VMID ||
+					freshActive.FloatingIPID != existing.FloatingIPID ||
+					freshActive.VMIP != existing.VMIP {
+					return ErrDeployTargetChanged
+				}
+			}
+			stateFile = freshState
+		}
+		approvedLostAsk := ""
+		if opts.ExpectedTarget != nil {
+			approvedLostAsk = opts.ExpectedTarget.LostFIPAsk
+		} else if opts.GateExpectedTarget != nil {
+			approvedLostAsk = opts.GateExpectedTarget.LostFIPAsk
+		}
+		if needsFloatingIP(existing) && (reconciledMatch != nil || opts.Gate != nil || !opts.Yes || approvedLostAsk != "") {
+			receiptState := e.deployReadState(stateFile)
+			receiptProject := e.projectOf(existing)
+			if e.DeploymentView != nil {
+				receiptProject = projectscope.Canonical(receiptProject)
+			}
+			fip := e.InspectVMFloatingIP(ctx, e.projectOf(existing), receiptProject, existing.VMID, existing.VMName, existing.FloatingIPID, receiptState)
+			actualAskSig := LostFIPAskSig(fip.Ask)
+			if fip.Ask != nil && (approvedLostAsk == "" || actualAskSig != approvedLostAsk) {
+				return askAddress(fip.Ask)
+			}
+			if expectedFIP, hasExpected := ExpectedFIP(ctx); hasExpected && fip.Checked {
+				if actual := fip.Choice(); actual != expectedFIP {
+					return &FIPChoiceChangedError{Expected: expectedFIP, Actual: actual}
+				}
+			}
+			if fip.Ask != nil && approvedLostAsk != "" && actualAskSig == approvedLostAsk {
+				answerLostFIPMark(stateFile, fip.Ask.Mark)
+				if e.DeploymentView != nil {
+					answerLostFIPMark(e.DeploymentView, fip.Ask.Mark)
+				}
+			}
+		}
 		if reconciledMatch != nil {
 			toCommit := *existing
 			toCommit.ComposePath = composePath(opts.ComposeFile)
@@ -1401,6 +1484,24 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	if opts.GateExpectedFIP != nil && (opts.GateExpectedFIP.Name != "" || opts.GateExpectedFIP.ID != "") {
 		ctx = WithExpectedFIP(ctx, *opts.GateExpectedFIP)
 	}
+	if opts.Gate != nil || !opts.Yes {
+		freshState, rerr := state.Read(statePath)
+		if rerr != nil {
+			return state.DeploymentRecord{}, e.deployStateError(rerr)
+		}
+		if freshState.ActiveComposeDeployment() != nil || len(freshState.PendingEngineDeployAttempts(projectID, vmName)) > 0 {
+			return state.DeploymentRecord{}, ErrDeployTargetChanged
+		}
+		stateFile = freshState
+		if e.DeploymentView != nil {
+			if cerr := CheckDeployTarget(freshState, e.Config.ProjectID); cerr != nil {
+				return state.DeploymentRecord{}, cerr
+			}
+			e.DeploymentView = freshState.ProjectView(func(id string) bool {
+				return projectscope.Canonical(id) == projectscope.Canonical(e.Config.ProjectID)
+			})
+		}
+	}
 	if err := e.EnsureSSHKey(); err != nil {
 		return state.DeploymentRecord{}, err
 	}
@@ -1414,6 +1515,31 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// mirror timeouts before sshd starts. A FIP that cannot be made now is
 	// attached after boot, as before.
 	receiptState, receiptProject, checkpoint, flushState := e.deployAddressState(stateFile, projectID)
+	approvedLostAsk := ""
+	if opts.ExpectedTarget != nil {
+		approvedLostAsk = opts.ExpectedTarget.LostFIPAsk
+	} else if opts.GateExpectedTarget != nil {
+		approvedLostAsk = opts.GateExpectedTarget.LostFIPAsk
+	}
+	if approvedLostAsk != "" {
+		fip := e.InspectBootFIP(ctx, projectID, receiptProject, vmName, receiptState)
+		actualAskSig := LostFIPAskSig(fip.Ask)
+		if fip.Ask != nil && actualAskSig != approvedLostAsk {
+			return state.DeploymentRecord{}, askAddress(fip.Ask)
+		}
+		if expectedFIP, hasExpected := ExpectedFIP(ctx); hasExpected && fip.Checked {
+			if actual := fip.Choice(); actual != expectedFIP {
+				return state.DeploymentRecord{}, &FIPChoiceChangedError{Expected: expectedFIP, Actual: actual}
+			}
+		}
+		if fip.Ask != nil && actualAskSig == approvedLostAsk {
+			answerLostFIPMark(stateFile, fip.Ask.Mark)
+			if e.DeploymentView != nil {
+				answerLostFIPMark(e.DeploymentView, fip.Ask.Mark)
+			}
+			checkpoint()
+		}
+	}
 	flushMarks := func() error {
 		return flushState(statePath)
 	}

@@ -368,9 +368,19 @@ func TestProjectDeploymentAddressReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 			args := map[string]any{"project_id": stateWest}
+			beforePreview, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			text, _, _ := w.call(transport, "deploy", args)
+			afterPreview, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(beforePreview, afterPreview) {
+				t.Fatalf("unconfirmed deploy preview mutated state.json:\nbefore: %s\nafter:  %s", beforePreview, afterPreview)
+			}
 			sf, err := state.Read(path)
-			mark.Answered = true
 			if !strings.Contains(text, mark.Name) || err != nil || !reflect.DeepEqual(sf.LostFloatingIPs, []state.LostFloatingIP{other, mark}) {
 				t.Fatalf("receipt after question: %s, %+v, %v", text, sf, err)
 			}
@@ -382,9 +392,26 @@ func TestProjectDeploymentAddressReceipt(t *testing.T) {
 			b.addresses = []*provision.FloatingIP{{ID: mark.ID, Name: mark.Name, VM: json.RawMessage(`{"id":"existing"}`), State: "in_use", IPAddress: "192.0.2.12"}}
 			args["confirmed"] = true
 			args["preview_token"] = pv["preview_token"]
+			// The address appeared after preview (auto/ask -> existing): the old
+			// token must return a refreshed preview with a new token and 0 writes.
+			driftText, driftFailed, _ := w.call(transport, "deploy", args)
+			if !driftFailed {
+				t.Fatalf("confirm with stale auto/ask token after address appeared unexpectedly succeeded: %s", driftText)
+			}
+			var pv2 map[string]any
+			if err := json.Unmarshal([]byte(driftText), &pv2); err != nil || pv2["status"] != "confirmation_required" || pv2["preview_token"] == "" || pv2["preview_token"] == pv["preview_token"] {
+				t.Fatalf("refreshed preview after address appeared = %s, want confirmation_required with fresh preview_token", driftText)
+			}
+			if afterDrift, rerr := os.ReadFile(path); rerr != nil || !bytes.Equal(beforePreview, afterDrift) {
+				t.Fatalf("stale confirm mutated state.json: err=%v", rerr)
+			}
+			if b.fipCreates != 0 || len(b.connections) != 0 {
+				t.Fatalf("stale confirm performed writes/connections: fipCreates=%d conns=%v", b.fipCreates, b.connections)
+			}
+			args["preview_token"] = pv2["preview_token"]
 			text, failed, _ := w.call(transport, "deploy", args)
 			sf, err = state.Read(path)
-			if failed || err != nil || !strings.Contains(text, "updated") || sf.Deployments[0].FloatingIPID != mark.ID || !reflect.DeepEqual(sf.LostFloatingIPs, []state.LostFloatingIP{other}) || b.fipCreates != 0 || !slices.Equal(b.addressProjects, []string{stateWest, stateWest}) {
+			if failed || err != nil || !strings.Contains(text, "updated") || sf.Deployments[0].FloatingIPID != mark.ID || !reflect.DeepEqual(sf.LostFloatingIPs, []state.LostFloatingIP{other}) || b.fipCreates != 0 || len(b.addressProjects) == 0 || slices.ContainsFunc(b.addressProjects, func(p string) bool { return p != stateWest }) {
 				t.Fatalf("receipt after update: %s, %+v, %v, projects %v", text, sf, err, b.addressProjects)
 			}
 		})

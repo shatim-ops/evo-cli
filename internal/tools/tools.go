@@ -1904,7 +1904,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				return s.deployTargetChangedPreview(ctx, args, eng)
 			}
 			if ask, ok := floatingip.AsAsk(deployErr); ok {
-				return s.addressQuestion(ctx, "deploy", eng, ask, map[string]any{"log": buf.String()}), false
+				return s.deployAddressAskAnswer(ctx, args, eng, ask, buf.String()), true
 			}
 
 			result := deployResultFields(deployment)
@@ -2186,6 +2186,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		var updateFIPAsk *floatingip.AskError
 		var shownChoice *engine.FIPChoice
 		var fipSig string
+		var lostFIPAsk string
 		if slices.Contains(u.Creates, "floating_ip") {
 			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, rec.VMID, rec.VMName, rec.FloatingIPID)
 			if fip.Name != "" {
@@ -2195,7 +2196,8 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 				answer["floating_ip_name_checked"] = false
 			}
 			updateFIPAsk = fip.Ask
-			if updateFIPAsk == nil {
+			lostFIPAsk = engine.LostFIPAskSig(updateFIPAsk)
+			if fip.Name != "" || fip.ID != "" {
 				fipSig = "update|" + fip.Sig()
 				ch := fip.Choice()
 				shownChoice = &ch
@@ -2247,6 +2249,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 			Cidr:                sgrules.Source(stringArg(args, "cidr")),
 			Force:               force,
 			FIPSig:              fipSig,
+			LostFIPAsk:          lostFIPAsk,
 		}
 		if shouldIssueToken() {
 			token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
@@ -2259,7 +2262,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 			answer["preview_token"] = token
 		}
 		if updateFIPAsk != nil {
-			return s.addressQuestion(ctx, "deploy", eng, updateFIPAsk, answer), nil, &target, nil
+			return addressQuestionReadOnly("deploy", updateFIPAsk, answer), shownChoice, &target, nil
 		}
 		if slices.Contains(u.Creates, "floating_ip") {
 			return toJSON(answer), shownChoice, &target, nil
@@ -2318,6 +2321,12 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 			sgID = p.SecurityGroup.ID
 		}
 	}
+	var createAsk *floatingip.AskError
+	if p != nil && p.BootFIP.Ask != nil {
+		createAsk = p.BootFIP.Ask
+	} else {
+		createAsk = eng.DeployAddressAsked(ctx)
+	}
 	target := engine.DeployTarget{
 		ProjectID:       projectscope.Canonical(createProject),
 		Action:          "create",
@@ -2334,6 +2343,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		SecurityGroupID: sgID,
 		Force:           force,
 		FIPSig:          fipSig,
+		LostFIPAsk:      engine.LostFIPAskSig(createAsk),
 	}
 	if shouldIssueToken() {
 		token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
@@ -2345,17 +2355,41 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		}
 		answer["preview_token"] = token
 	}
-	return s.deployAddressAnswer(ctx, eng, answer), shownChoice, &target, nil
+	if createAsk != nil {
+		return addressQuestionReadOnly("deploy", createAsk, answer), shownChoice, &target, nil
+	}
+	return toJSON(answer), shownChoice, &target, nil
 }
 
 // deployAddressAnswer is the answer of deploy's question: with the address
 // an earlier run asked for with no answer named in it when the list does
-// not show it (addressQuestion; D107, «Риск», conclusion 180, У2).
+// not show it (addressQuestionReadOnly; D107, «Риск», conclusion 180, У2).
 func (s *Registry) deployAddressAnswer(ctx context.Context, eng *engine.Engine, answer map[string]any) string {
 	if ask := eng.DeployAddressAsked(ctx); ask != nil {
-		return s.addressQuestion(ctx, "deploy", eng, ask, answer)
+		return addressQuestionReadOnly("deploy", ask, answer)
 	}
 	return toJSON(answer)
+}
+
+func (s *Registry) deployAddressAskAnswer(ctx context.Context, args map[string]any, eng *engine.Engine, ask *floatingip.AskError, logText string) string {
+	fresh, err := s.deployAnswerWithOptions(ctx, args, eng, true)
+	if err == nil {
+		var m map[string]any
+		if json.Unmarshal([]byte(fresh), &m) == nil && m != nil {
+			if logText != "" {
+				m["log"] = logText
+			}
+			if _, hasInterrupted := m["interrupted"]; !hasInterrupted && ask != nil {
+				return addressQuestionReadOnly("deploy", ask, m)
+			}
+			return toJSON(m)
+		}
+	}
+	base := map[string]any{}
+	if logText != "" {
+		base["log"] = logText
+	}
+	return addressQuestionReadOnly("deploy", ask, base)
 }
 
 func deployChoiceSigFIPName(sig string) string {
@@ -2523,7 +2557,7 @@ func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, forc
 // When unchanged and a prior FIP choice was pinned, it returns the confirmed
 // FIPChoice so createBootFIP / giveFloatingIP also verify it right before POST.
 func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args map[string]any, eng *engine.Engine, force bool, expectedTarget *engine.DeployTarget) (*engine.FIPChoice, string, bool) {
-	if expectedTarget == nil || expectedTarget.FIPSig == "" {
+	if expectedTarget == nil || (expectedTarget.FIPSig == "" && expectedTarget.LostFIPAsk == "") {
 		return nil, "", false
 	}
 	fallbackChoice := func() *engine.FIPChoice {
@@ -2545,14 +2579,13 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	}
 	priorSig := expectedTarget.FIPSig
 	var currentSig string
+	var currentAskSig string
 	var currentChoice engine.FIPChoice
 	var hasChoice bool
 	if u != nil {
 		if slices.Contains(u.Creates, "floating_ip") {
 			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, u.Deployment.VMID, u.Deployment.VMName, u.Deployment.FloatingIPID)
-			if fip.Ask != nil {
-				return nil, "", false
-			}
+			currentAskSig = engine.LostFIPAskSig(fip.Ask)
 			currentChoice = fip.Choice()
 			currentSig = "update|" + fip.Sig()
 			hasChoice = true
@@ -2561,14 +2594,15 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		}
 	} else {
 		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
+		currentAskSig = engine.LostFIPAskSig(fip.Ask)
 		currentChoice = fip.Choice()
 		currentSig = "create|" + fip.Sig()
 		hasChoice = true
 	}
-	if currentSig == "" {
+	if currentSig == "" && currentAskSig == "" {
 		return nil, "", false
 	}
-	if currentSig != priorSig {
+	if currentSig != priorSig || currentAskSig != expectedTarget.LostFIPAsk {
 		ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, deployChoiceSigFIPName(priorSig), currentChoice.Name)
 		return nil, ans, true
 	}
@@ -2608,6 +2642,7 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 	force, _ := args["force"].(bool)
 	var deployment engine.DeployResult
 	var shownFIP engine.FIPChoice
+	var shownTarget engine.DeployTarget
 	err = eng.Deploy(ctx, engine.DeployOptions{Result: &deployment,
 		ExpectedComposeHash: expectedComposeHash,
 		ComposeFile:         eng.Config.ComposeFile,
@@ -2618,6 +2653,7 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 		DryRun:              c.DryRun,
 		Cidr:                stringArg(args, "cidr"),
 		GateExpectedFIP:     &shownFIP,
+		GateExpectedTarget:  &shownTarget,
 		Gate: func(ctx context.Context, redeploy *confirm.Preview) (bool, error) {
 			answer, fipChoice, currentTarget, err := s.deployAnswerChoiceWithOptions(ctx, args, eng, false)
 			if err != nil {
@@ -2655,8 +2691,13 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 				}
 			}
 			ok, err := c.ask(ctx, answer, redeploy)
-			if ok && err == nil && fipChoice != nil {
-				shownFIP = *fipChoice
+			if ok && err == nil {
+				if fipChoice != nil {
+					shownFIP = *fipChoice
+				}
+				if currentTarget != nil {
+					shownTarget = *currentTarget
+				}
 			}
 			return ok, err
 		},
@@ -2669,6 +2710,23 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 		}
 		if changedErr, changed := engine.AsFIPChoiceChanged(err); changed {
 			return s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, changedErr.Expected.Name, changedErr.Actual.Name)
+		}
+		if stderrors.Is(err, engine.ErrDeployTargetChanged) {
+			ans, isErr := s.deployTargetChangedPreview(ctx, args, eng)
+			if isErr {
+				var m map[string]any
+				if json.Unmarshal([]byte(ans), &m) == nil && m != nil && m["status"] == "confirmation_required" {
+					if m["hint"] == nil {
+						nextName, _ := m["floating_ip_name"].(string)
+						m["hint"] = deployFIPChangedCLIHint(nextName)
+						ans = toJSON(m)
+					}
+				}
+			}
+			return ans, isErr
+		}
+		if ask, ok := floatingip.AsAsk(err); ok {
+			return s.deployAddressAskAnswer(ctx, args, eng, ask, ""), true
 		}
 		return failed(ctx, err, deployFields(err, fields)), true
 	}
@@ -4381,8 +4439,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					fipRec.FloatingIPOwned = d.FloatingIPOwned
 					fipRec.FloatingIPUnconfirmed = d.FloatingIPUnconfirmed
 					fipRec.FloatingIPExternal = false
-				} else if d.FloatingIPExternal && fipRec.FloatingIPID == "" {
-					fipRec.FloatingIPExternal = true
+					if d.ExplicitForeignFloatingIP() {
+						fipRec.MarkFloatingIPNotOwned()
+					}
+				} else if d.ExplicitForeignFloatingIP() && fipRec.FloatingIPID == "" {
+					fipRec.FloatingIPExternal = fipRec.FloatingIPExternal || d.FloatingIPExternal
+					fipRec.MarkFloatingIPNotOwned()
 				}
 				if d.FloatingIPConflict {
 					fipRec.FloatingIPConflict = true
@@ -4479,12 +4541,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
-	// An external (user-owned) floating IP observed when resuming a VM is kept
-	// by default on destroy unless release_ip=true was explicitly passed.
-	if fipRec.FloatingIPExternal && fipRec.FloatingIPID == "" && !hasPriorIPDecision {
+	// An external (user-owned) or explicitly unowned floating IP is kept by
+	// default on destroy unless release_ip=true was explicitly passed.
+	if fipRec.ExplicitForeignFloatingIP() && fipRec.FloatingIPID == "" && !hasPriorIPDecision {
 		addr := firstNonEmptyStr(fipRec.VMIP, target.FloatingIP, target.PublicIP)
 		if explicitRelease {
 			fipRec.FloatingIPExternal = false
+			fipRec.ClearExplicitForeignFloatingIP()
 			if fipRec.VMIP == "" {
 				fipRec.VMIP = addr
 			}

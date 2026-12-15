@@ -118,9 +118,41 @@ type DeploymentRecord struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 
-	vmAccessID     string
-	vmAccessIntent string
-	vmAccessPlanID string
+	vmAccessID                   string
+	vmAccessIntent               string
+	vmAccessPlanID               string
+	floatingIPOwnedExplicitFalse bool
+}
+
+// ExplicitForeignFloatingIP reports that the record explicitly marks its
+// floating IP as not evo-owned (either via floating_ip_external=true or an
+// explicit floating_ip_owned=false in state), distinguishing it from older
+// legacy records written before floating_ip_owned existed.
+func (d *DeploymentRecord) ExplicitForeignFloatingIP() bool {
+	if d == nil || d.FloatingIPOwned {
+		return false
+	}
+	return d.FloatingIPExternal || d.floatingIPOwnedExplicitFalse
+}
+
+// MarkFloatingIPNotOwned marks the record's floating IP as explicitly not
+// evo-owned so destroy keeps it by default and state.Write preserves
+// "floating_ip_owned": false.
+func (d *DeploymentRecord) MarkFloatingIPNotOwned() {
+	if d == nil {
+		return
+	}
+	d.FloatingIPOwned = false
+	d.floatingIPOwnedExplicitFalse = true
+}
+
+// ClearExplicitForeignFloatingIP clears an explicit non-ownership marker when
+// the caller explicitly requests release_ip=true.
+func (d *DeploymentRecord) ClearExplicitForeignFloatingIP() {
+	if d == nil {
+		return
+	}
+	d.floatingIPOwnedExplicitFalse = false
 }
 
 // RuleScanReceipt identifies the project and principal of an unfinished search.

@@ -805,7 +805,7 @@ func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *sta
 	if rec == nil {
 		return DestroyFIPPreviewDecision{}
 	}
-	if rec.FloatingIPExternal && rec.FloatingIPID == "" && !explicitRelease {
+	if rec.ExplicitForeignFloatingIP() && rec.FloatingIPID == "" && !explicitRelease {
 		if rec.VMIP == "" {
 			return DestroyFIPPreviewDecision{}
 		}
@@ -825,7 +825,7 @@ func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *sta
 			RetainWhy:   i18n.T("floating IP conflict blocks automatic release; the record is kept for retry", "конфликт floating IP блокирует автоматическое освобождение; запись сохраняется для повтора"),
 		}
 	}
-	if rec.FloatingIPID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending && (vm == nil || (vm.FloatingIP == "" && vm.PublicIP == "")) {
+	if rec.FloatingIPID == "" && rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
 		return DestroyFIPPreviewDecision{}
 	}
 	if e.Cloud == nil {
@@ -983,7 +983,7 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	if explicitRelease || rec.FloatingIPOwned {
 		return false, "", nil
 	}
-	requireProvenance := rec.Source == state.SourceDeployApply || rec.VMName != "" || rec.FloatingIPUnconfirmed
+	requireProvenance := rec.Source == state.SourceDeployApply || rec.VMName != "" || rec.FloatingIPUnconfirmed || rec.ExplicitForeignFloatingIP()
 	card, gerr := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
 	if refusedToken(gerr) && ctx.Err() == nil {
 		e.refreshTokenForRetry(ctx)
@@ -1013,7 +1013,10 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	if card.OnNATGateway() {
 		return true, i18n.T("it belongs to a NAT gateway", "он принадлежит NAT-шлюзу"), nil
 	}
-	if provision.IsRecordedEvoFIPOf(card.Name, rec.VMID, rec.VMName) {
+	if rec.ExplicitForeignFloatingIP() {
+		return true, i18n.T("evo ownership is not confirmed", "принадлежность evo не подтверждена"), nil
+	}
+	if !rec.FloatingIPUnconfirmed && provision.IsRecordedEvoFIPOf(card.Name, rec.VMID, rec.VMName) {
 		return false, "", nil
 	}
 	if len(lost) > 0 {
@@ -1095,7 +1098,7 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 	if rec.FloatingIPID != "" {
 		return e.CheckRecordedFIPReceiptConflict(ctx, rec, lost...)
 	}
-	if rec.FloatingIPExternal || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
+	if rec.ExplicitForeignFloatingIP() || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
 		return nil
 	}
 	fips, err := e.Cloud.ListFloatingIPs(ctx, e.projectOf(rec))
@@ -1134,7 +1137,7 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 		if vmName == "" && vm != nil && rec.VMID != "" && vm.ID == rec.VMID {
 			vmName = vm.Name
 		}
-		if provision.IsEvoFIPOf(proved.Name, rec.VMID, vmName) ||
+		if (!rec.FloatingIPUnconfirmed && provision.IsEvoFIPOf(proved.Name, rec.VMID, vmName)) ||
 			floatingip.ConfirmedByReceipt(fips, proved, lost, e.projectOf(rec), floatingip.FreeOrOf(rec.VMID)) {
 			rec.FloatingIPOwned = true
 		}

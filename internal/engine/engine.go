@@ -104,6 +104,7 @@ type DeployTarget struct {
 	SecurityGroupID     string // approved effective security group UUID resolved at preview for create
 	Force               bool   // approved force-redeploy flag
 	FIPSig              string // approved floating IP state/choice signature from preview
+	LostFIPAsk          string // approved unanswered lost_floating_ips prompt signature from preview
 }
 
 // DeployResult identifies the VM this call created, updated or found unchanged.
@@ -144,6 +145,10 @@ type DeployOptions struct {
 	// GateExpectedFIP, when non-nil, carries the floating IP choice displayed
 	// by Gate so createBootFIP / recoverFloatingIP verify it right before POST.
 	GateExpectedFIP *FIPChoice
+	// GateExpectedTarget, when non-nil, carries the DeployTarget displayed by
+	// Gate so Deploy re-verifies pending receipts and held floating IPs under
+	// state.Lock right after interactive confirmation before committing state.
+	GateExpectedTarget *DeployTarget
 	// Until bounds the waits of deploy for the cloud and the VM (D69: the
 	// budget of an MCP call); zero, the CLI: none. Past it, Deploy returns
 	// *InProgress with what goes on, and the stages on the VM go on.

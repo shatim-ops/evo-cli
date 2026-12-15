@@ -298,7 +298,9 @@ func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(contex
 			// for a cut call of a tool (invokeTool).
 			opts.PersonOnly = true
 			opts.Hint = cutCallHint(cmd, interrupted)
-			opts.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, tool, nil, interrupted) }
+			if m, _ := interrupted.(map[string]any); tool != "deploy" || m["floating_ip"] == nil {
+				opts.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, tool, nil, interrupted) }
+			}
 		}
 		return confirm.Ask(ctx, p, opts)
 	}

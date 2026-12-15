@@ -5,17 +5,20 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/compose"
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -697,11 +700,15 @@ func TestToolsCallDeploy_ExplicitPreviewTokenWithYes(t *testing.T) {
 
 type cliPendingRecoveryCloud struct {
 	provision.CloudAPI
-	mu         sync.Mutex
-	vm         *provision.VM
-	fips       []*provision.FloatingIP
-	vmCreates  int
-	fipCreates int
+	mu          sync.Mutex
+	vm          *provision.VM
+	fips        []*provision.FloatingIP
+	vmCreates   int
+	fipCreates  int
+	fipAttaches int
+	sgRuleAdds  int
+	vmDeletes   int
+	fipDeletes  int
 }
 
 func (*cliPendingRecoveryCloud) SetToken(string) {}
@@ -723,10 +730,28 @@ func (c *cliPendingRecoveryCloud) GetVM(_ context.Context, id string) (*provisio
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
 }
+func (c *cliPendingRecoveryCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.vm == nil || c.vm.ID != id {
+		return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+	}
+	return &provision.VMDetail{
+		ID: c.vm.ID, Name: c.vm.Name, State: c.vm.Status,
+		Interfaces: []provision.VMInterface{{ID: "iface-rec-1", IPAddress: "10.0.0.9", Primary: true, State: "created"}},
+	}, nil
+}
 func (c *cliPendingRecoveryCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]*provision.FloatingIP(nil), c.fips...), nil
+	out := make([]*provision.FloatingIP, 0, len(c.fips))
+	for _, f := range c.fips {
+		if f != nil {
+			cp := *f
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
 }
 func (c *cliPendingRecoveryCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
 	c.mu.Lock()
@@ -745,16 +770,53 @@ func (c *cliPendingRecoveryCloud) CreateFloatingIP(_ context.Context, req provis
 	c.mu.Unlock()
 	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-00000000c999", Name: req.Name, IPAddress: "203.0.113.99", State: "available"}, nil
 }
+func (c *cliPendingRecoveryCloud) AttachFloatingIP(_ context.Context, fipID, ifaceID, _, _ string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	c.fipAttaches++
+	var matched *provision.FloatingIP
+	for _, f := range c.fips {
+		if f != nil && f.ID == fipID {
+			f.State = "in_use"
+			f.Interface = json.RawMessage(`{"id":"` + ifaceID + `"}`)
+			if c.vm != nil {
+				f.VM = json.RawMessage(`{"id":"` + c.vm.ID + `"}`)
+			}
+			cp := *f
+			matched = &cp
+			break
+		}
+	}
+	c.mu.Unlock()
+	if matched != nil {
+		return matched, nil
+	}
+	return &provision.FloatingIP{ID: fipID, IPAddress: "203.0.113.99", State: "in_use"}, nil
+}
 func (c *cliPendingRecoveryCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.mu.Lock()
 	c.vmCreates++
 	c.mu.Unlock()
 	return &provision.VM{ID: "00000000-0000-4000-8000-00000000c998", Name: req.Name, Status: "creating"}, nil
 }
+func (c *cliPendingRecoveryCloud) DeleteVM(_ context.Context, _ string) error {
+	c.mu.Lock()
+	c.vmDeletes++
+	c.mu.Unlock()
+	return nil
+}
+func (c *cliPendingRecoveryCloud) DeleteFloatingIP(_ context.Context, _, _ string) error {
+	c.mu.Lock()
+	c.fipDeletes++
+	c.mu.Unlock()
+	return nil
+}
 func (*cliPendingRecoveryCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	return nil, nil
 }
-func (*cliPendingRecoveryCloud) AddSecurityGroupRule(_ context.Context, _, _ string, rule provision.SGRule) (*provision.SGRule, error) {
+func (c *cliPendingRecoveryCloud) AddSecurityGroupRule(_ context.Context, _, _ string, rule provision.SGRule) (*provision.SGRule, error) {
+	c.mu.Lock()
+	c.sgRuleAdds++
+	c.mu.Unlock()
 	rule.ID = "rule-rec-1"
 	return &rule, nil
 }
@@ -763,12 +825,22 @@ func (c *cliPendingRecoveryCloud) counts() (vms, fips int) {
 	defer c.mu.Unlock()
 	return c.vmCreates, c.fipCreates
 }
+func (c *cliPendingRecoveryCloud) totalMutations() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.vmCreates + c.fipCreates + c.fipAttaches + c.sgRuleAdds + c.vmDeletes + c.fipDeletes
+}
+func (c *cliPendingRecoveryCloud) setFIPs(fips []*provision.FloatingIP) {
+	c.mu.Lock()
+	c.fips = fips
+	c.mu.Unlock()
+}
 
 // CLI deploy (both 'evo deploy --confirm-preview' and 'evo tools call deploy
-// --arg preview_token=...') must fail closed with exit 3, 0 writes, and an
-// open receipt when a pending deploy attempt's held floating IP ID changes or
-// transitions between held (none) and new FIP selection (auto/existing), while
-// recovering cleanly when the held FIP is unchanged.
+// --arg preview_token=...') must fail closed with exit 3, a fresh preview_token,
+// 0 mutating cloud calls, and an open receipt when a pending deploy attempt's
+// held floating IP ID or IP changes or transitions between held (none) and new
+// FIP selection (auto/existing), while recovering cleanly when unchanged.
 func TestCLIDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 	const (
 		vmID   = "00000000-0000-4000-8000-00000000c201"
@@ -777,6 +849,29 @@ func TestCLIDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 		fipEx  = "00000000-0000-4000-8000-00000000c011"
 		marker = "evo-vm-cli-held-fip-consent"
 	)
+
+	makeCloudFIPs := func(heldID, heldIP string, reusable bool) []*provision.FloatingIP {
+		var out []*provision.FloatingIP
+		if heldID != "" {
+			out = append(out, &provision.FloatingIP{
+				ID:        heldID,
+				Name:      "fip-" + vmID,
+				IPAddress: heldIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			})
+		}
+		if reusable {
+			out = append(out, &provision.FloatingIP{
+				ID:        fipEx,
+				Name:      "fip-" + vmID,
+				IPAddress: "203.0.113.111",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			})
+		}
+		return out
+	}
 
 	setupPending := func(t *testing.T, heldID, heldIP string, reusableFIP bool) (string, *cliPendingRecoveryCloud, *cliDeployConsentDeployer) {
 		t.Helper()
@@ -797,24 +892,7 @@ func TestCLIDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 				CreatedAt:           time.Now().Add(-time.Minute),
 				CreationDescription: marker,
 			},
-		}
-		if heldID != "" {
-			cloud.fips = append(cloud.fips, &provision.FloatingIP{
-				ID:        heldID,
-				Name:      "fip-" + vmID,
-				IPAddress: heldIP,
-				State:     "in_use",
-				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
-			})
-		}
-		if reusableFIP {
-			cloud.fips = append(cloud.fips, &provision.FloatingIP{
-				ID:        fipEx,
-				Name:      "fip-" + vmID,
-				IPAddress: "203.0.113.111",
-				State:     "in_use",
-				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
-			})
+			fips: makeCloudFIPs(heldID, heldIP, reusableFIP),
 		}
 		dep := &cliDeployConsentDeployer{}
 		prev := toolEngine
@@ -899,7 +977,55 @@ func TestCLIDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 				}
 			}
 		}
+		if details, ok := out["details"].(map[string]any); ok {
+			if tok, _ := details["preview_token"].(string); tok != "" {
+				return status, tok
+			}
+		}
+		if errObj, ok := out["error"].(map[string]any); ok {
+			if details, ok := errObj["details"].(map[string]any); ok {
+				if tok, _ := details["preview_token"].(string); tok != "" {
+					if st, _ := details["status"].(string); st != "" {
+						status = st
+					}
+					return status, tok
+				}
+			}
+		}
 		return status, ""
+	}
+
+	extractRefusalToken := func(t *testing.T, stdout, stderr string) (string, string) {
+		t.Helper()
+		for _, raw := range []string{stdout, stderr} {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			var out map[string]any
+			if json.Unmarshal([]byte(raw), &out) != nil {
+				continue
+			}
+			st, tok := extractToken(t, raw)
+			if tok != "" {
+				return st, tok
+			}
+		}
+		return "", ""
+	}
+
+	inspectReused := func(t *testing.T, dir, recordedID string) bool {
+		t.Helper()
+		e, err := toolEngine(map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev := e.InspectVMFloatingIP(context.Background(), e.Config.ProjectID, e.Config.ProjectID, vmID, e.DeployVMName(), recordedID, sf)
+		return prev.Reused
 	}
 
 	for _, surface := range []string{"evo_deploy", "tools_call"} {
@@ -930,62 +1056,110 @@ func TestCLIDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 		}
 
 		for _, tc := range []struct {
-			name         string
-			initHeldID   string
-			initHeldIP   string
-			initReusable bool
-			nextHeldID   string
-			nextHeldIP   string
+			name           string
+			initHeldID     string
+			initHeldIP     string
+			initReusable   bool
+			nextHeldID     string
+			nextHeldIP     string
+			nextReusable   bool
+			checkInitReuse bool
+			wantInitReused bool
+			checkNextReuse bool
+			wantNextReused bool
 		}{
 			{
-				name:       "held_fip_id_changed",
+				name:       "held_fip_id_and_ip_changed",
 				initHeldID: fip009,
 				initHeldIP: "203.0.113.9",
 				nextHeldID: fip010,
 				nextHeldIP: "203.0.113.10",
 			},
 			{
-				name:       "transition_none_to_auto",
+				name:       "only_held_fip_id_changed",
 				initHeldID: fip009,
 				initHeldIP: "203.0.113.9",
-				nextHeldID: "",
-				nextHeldIP: "",
-			},
-			{
-				name:         "transition_none_to_existing",
-				initHeldID:   fip009,
-				initHeldIP:   "203.0.113.9",
-				initReusable: true,
-				nextHeldID:   "",
-				nextHeldIP:   "",
-			},
-			{
-				name:       "transition_auto_to_none",
-				initHeldID: "",
-				initHeldIP: "",
-				nextHeldID: fip009,
+				nextHeldID: fip010,
 				nextHeldIP: "203.0.113.9",
 			},
 			{
-				name:         "transition_existing_to_none",
-				initHeldID:   "",
-				initHeldIP:   "",
-				initReusable: true,
-				nextHeldID:   fip009,
-				nextHeldIP:   "203.0.113.9",
+				name:       "only_held_fip_ip_changed",
+				initHeldID: fip009,
+				initHeldIP: "203.0.113.9",
+				nextHeldID: fip009,
+				nextHeldIP: "203.0.113.10",
+			},
+			{
+				name:           "transition_none_to_auto",
+				initHeldID:     fip009,
+				initHeldIP:     "203.0.113.9",
+				initReusable:   false,
+				nextHeldID:     "",
+				nextHeldIP:     "",
+				nextReusable:   false,
+				checkNextReuse: true,
+				wantNextReused: false,
+			},
+			{
+				name:           "transition_none_to_existing",
+				initHeldID:     fip009,
+				initHeldIP:     "203.0.113.9",
+				initReusable:   false,
+				nextHeldID:     "",
+				nextHeldIP:     "",
+				nextReusable:   true,
+				checkNextReuse: true,
+				wantNextReused: true,
+			},
+			{
+				name:           "transition_auto_to_none",
+				initHeldID:     "",
+				initHeldIP:     "",
+				initReusable:   false,
+				nextHeldID:     fip009,
+				nextHeldIP:     "203.0.113.9",
+				nextReusable:   false,
+				checkInitReuse: true,
+				wantInitReused: false,
+			},
+			{
+				name:           "transition_existing_to_none",
+				initHeldID:     "",
+				initHeldIP:     "",
+				initReusable:   true,
+				nextHeldID:     fip009,
+				nextHeldIP:     "203.0.113.9",
+				nextReusable:   false,
+				checkInitReuse: true,
+				wantInitReused: true,
 			},
 		} {
 			t.Run(surface+"/"+tc.name, func(t *testing.T) {
 				dir, cloud, dep := setupPending(t, tc.initHeldID, tc.initHeldIP, tc.initReusable)
+				if tc.checkInitReuse {
+					if got := inspectReused(t, dir, tc.initHeldID); got != tc.wantInitReused {
+						t.Fatalf("%s/%s initial InspectVMFloatingIP.Reused = %t, want %t", surface, tc.name, got, tc.wantInitReused)
+					}
+				}
 				tok1 := previewCLI(t)
+				cloud.setFIPs(makeCloudFIPs(tc.nextHeldID, tc.nextHeldIP, tc.nextReusable))
 				writeAttemptFIP(t, dir, tc.nextHeldID, tc.nextHeldIP)
+				if tc.checkNextReuse {
+					if got := inspectReused(t, dir, tc.nextHeldID); got != tc.wantNextReused {
+						t.Fatalf("%s/%s next InspectVMFloatingIP.Reused = %t, want %t", surface, tc.name, got, tc.wantNextReused)
+					}
+				}
 
 				code, stdout, stderr := confirmCLI(tok1)
 				if code != clerrors.ExitConfirmationRequired {
 					t.Fatalf("%s/%s confirm exit = %d, want %d\nstdout=%s\nstderr=%s", surface, tc.name, code, clerrors.ExitConfirmationRequired, stdout, stderr)
 				}
-				if vms, fips := cloud.counts(); vms != 0 || fips != 0 || dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
-					t.Fatalf("%s/%s mutated on refusal: vms=%d fips=%d connects=%d uploads=%d", surface, tc.name, vms, fips, dep.connects.Load(), dep.uploads.Load())
+				_, tok2 := extractRefusalToken(t, stdout, stderr)
+				if len(tok2) != 32 || tok2 == tok1 {
+					t.Fatalf("%s/%s refusal missing fresh 32-hex preview_token (prev=%q, got=%q)\nstdout=%s\nstderr=%s", surface, tc.name, tok1, tok2, stdout, stderr)
+				}
+				if cloud.totalMutations() != 0 || dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
+					t.Fatalf("%s/%s mutated on refusal: mutations=%d connects=%d uploads=%d", surface, tc.name, cloud.totalMutations(), dep.connects.Load(), dep.uploads.Load())
 				}
 				sf, err := state.Read(state.DefaultPath(dir))
 				if err != nil {
@@ -1005,8 +1179,8 @@ func TestCLIDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("%s unchanged held FIP confirm exit = %d, want 0\nstdout=%s\nstderr=%s", surface, code, stdout, stderr)
 			}
-			if vms, fips := cloud.counts(); vms != 0 || fips != 0 || dep.uploads.Load() != 1 {
-				t.Fatalf("%s unchanged held FIP counts = (vms=%d, fips=%d, uploads=%d), want (0, 0, 1)", surface, vms, fips, dep.uploads.Load())
+			if vms, fips := cloud.counts(); vms != 0 || fips != 0 || cloud.fipAttaches != 0 || dep.uploads.Load() != 1 {
+				t.Fatalf("%s unchanged held FIP counts = (vms=%d, fips=%d, attaches=%d, uploads=%d), want (0, 0, 0, 1)", surface, vms, fips, cloud.fipAttaches, dep.uploads.Load())
 			}
 			sf, err := state.Read(state.DefaultPath(dir))
 			if err != nil {
@@ -1020,5 +1194,492 @@ func TestCLIDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 				t.Fatalf("%s recovered deployment = %+v, want vm=%s fip=%s", surface, rec, vmID, fip009)
 			}
 		})
+	}
+}
+
+type promptHookReader struct {
+	once   sync.Once
+	onRead func()
+	reader *strings.Reader
+}
+
+func (r *promptHookReader) Read(p []byte) (int, error) {
+	r.once.Do(func() {
+		if r.onRead != nil {
+			r.onRead()
+		}
+	})
+	return r.reader.Read(p)
+}
+
+// Interactive CLI 'evo deploy' (waiting at the PTY "Proceed?" prompt) must
+// re-read the local pending receipt and re-verify floating IP freshness under
+// state.Lock AFTER receiving "y" and BEFORE moving deploy_attempts into
+// deployments or performing any cloud write.
+func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *testing.T) {
+	const (
+		vmID   = "00000000-0000-4000-8000-00000000c301"
+		fip009 = "00000000-0000-4000-8000-00000000c309"
+		fip010 = "00000000-0000-4000-8000-00000000c310"
+		fipExA = "00000000-0000-4000-8000-00000000c311"
+		fipExB = "00000000-0000-4000-8000-00000000c312"
+		marker = "evo-vm-cli-pty-pending-check"
+	)
+
+	setupInteractive := func(t *testing.T, initHeldID, initHeldIP string, initFIPs []*provision.FloatingIP) (string, *cliPendingRecoveryCloud, *cliDeployConsentDeployer) {
+		t.Helper()
+		w, _ := withJSONWorld(t)
+		composeFile := filepath.Join(w.dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		absCompose, err := filepath.Abs(composeFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cloud := &cliPendingRecoveryCloud{
+			vm: &provision.VM{
+				ID:                  vmID,
+				Name:                "evo-app",
+				Status:              "active",
+				CreatedAt:           time.Now().Add(-time.Minute),
+				CreationDescription: marker,
+			},
+			fips: initFIPs,
+		}
+		dep := &cliDeployConsentDeployer{}
+		prev := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := prev(o)
+			if err != nil {
+				return nil, err
+			}
+			cloud.CloudAPI = e.Cloud
+			e.Cloud = cloud
+			e.Deployer = dep
+			e.Stages = dep
+			e.SSHKeyLoader = func() ([]byte, string, error) { return []byte("k"), "ssh-ed25519 AAAA", nil }
+			e.SSHDial = func(context.Context, string) error { return nil }
+			e.Config.ComposeFile = composeFile
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = prev })
+
+		e0, err := toolEngine(map[string]any{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		vmName := e0.DeployVMName()
+		cloud.vm.Name = vmName
+
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+			ProjectID:         e0.Config.ProjectID,
+			VMName:            vmName,
+			Description:       marker,
+			FloatingIPID:      initHeldID,
+			FloatingIP:        initHeldIP,
+			SSHUser:           "ubuntu",
+			Region:            e0.Config.Region,
+			VMFlavor:          "lowcost10-1-1",
+			SecurityGroupID:   "sg-1",
+			SecurityGroupName: "default",
+			ComposePath:       absCompose,
+			ComposeHash:       "previous-hash",
+			StartedAt:         time.Now().Add(-2 * time.Minute),
+		}, e0.Maker())
+		if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return w.dir, cloud, dep
+	}
+
+	writeAttemptFIP := func(t *testing.T, dir, heldID, heldIP string) {
+		t.Helper()
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempts := sf.AllPendingEngineDeployAttempts()
+		if len(attempts) != 1 {
+			t.Fatalf("pending attempts = %d, want 1", len(attempts))
+		}
+		a := attempts[0]
+		a.FloatingIPID = heldID
+		a.FloatingIP = heldIP
+		sf.NoteEngineDeployAttempt(a, a.CreatedBy)
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runInteractiveYes := func(t *testing.T, onPrompt func()) (int, string, string) {
+		t.Helper()
+		prevTTY := confirm.StdinIsTTY
+		prevIn := confirm.Stdin
+		confirm.StdinIsTTY = func() bool { return true }
+		confirm.Stdin = &promptHookReader{onRead: onPrompt, reader: strings.NewReader("y\n")}
+		t.Cleanup(func() {
+			confirm.StdinIsTTY = prevTTY
+			confirm.Stdin = prevIn
+		})
+		return runCLI(t, "", "deploy")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		initHeldID string
+		initHeldIP string
+		initFIPs   []*provision.FloatingIP
+		mutate     func(t *testing.T, dir string, cloud *cliPendingRecoveryCloud)
+	}{
+		{
+			name:       "F1_held_fip_id_009_to_010_during_prompt",
+			initHeldID: fip009,
+			initHeldIP: "203.0.113.9",
+			initFIPs: []*provision.FloatingIP{
+				{ID: fip009, Name: "fip-" + vmID, IPAddress: "203.0.113.9", State: "available"},
+				{ID: fip010, Name: "fip-" + vmID, IPAddress: "203.0.113.10", State: "available"},
+			},
+			mutate: func(t *testing.T, dir string, _ *cliPendingRecoveryCloud) {
+				writeAttemptFIP(t, dir, fip010, "203.0.113.10")
+			},
+		},
+		{
+			name:       "F1_transition_none_to_auto_during_prompt",
+			initHeldID: fip009,
+			initHeldIP: "203.0.113.9",
+			initFIPs: []*provision.FloatingIP{
+				{ID: fip009, Name: "fip-" + vmID, IPAddress: "203.0.113.9", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+			mutate: func(t *testing.T, dir string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs(nil)
+				writeAttemptFIP(t, dir, "", "")
+			},
+		},
+		{
+			name:       "F1_transition_none_to_existing_during_prompt",
+			initHeldID: fip009,
+			initHeldIP: "203.0.113.9",
+			initFIPs: []*provision.FloatingIP{
+				{ID: fip009, Name: "fip-" + vmID, IPAddress: "203.0.113.9", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+			mutate: func(t *testing.T, dir string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs([]*provision.FloatingIP{
+					{ID: fipExA, Name: "fip-" + vmID, IPAddress: "203.0.113.111", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+				})
+				writeAttemptFIP(t, dir, "", "")
+			},
+		},
+		{
+			name:       "F1_transition_auto_to_none_during_prompt",
+			initHeldID: "",
+			initHeldIP: "",
+			initFIPs:   nil,
+			mutate: func(t *testing.T, dir string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs([]*provision.FloatingIP{
+					{ID: fip009, Name: "fip-" + vmID, IPAddress: "203.0.113.9", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+				})
+				writeAttemptFIP(t, dir, fip009, "203.0.113.9")
+			},
+		},
+		{
+			name:       "F1_transition_existing_to_none_during_prompt",
+			initHeldID: "",
+			initHeldIP: "",
+			initFIPs: []*provision.FloatingIP{
+				{ID: fipExA, Name: "fip-" + vmID, IPAddress: "203.0.113.111", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+			mutate: func(t *testing.T, dir string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs([]*provision.FloatingIP{
+					{ID: fip009, Name: "fip-" + vmID, IPAddress: "203.0.113.9", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+				})
+				writeAttemptFIP(t, dir, fip009, "203.0.113.9")
+			},
+		},
+		{
+			name:       "F5_api_auto_to_existing_during_prompt",
+			initHeldID: "",
+			initHeldIP: "",
+			initFIPs:   nil,
+			mutate: func(_ *testing.T, _ string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs([]*provision.FloatingIP{
+					{ID: fipExA, Name: "fip-" + vmID, IPAddress: "203.0.113.111", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+				})
+			},
+		},
+		{
+			name:       "F5_api_auto_to_auto_r1_during_prompt",
+			initHeldID: "",
+			initHeldIP: "",
+			initFIPs:   nil,
+			mutate: func(_ *testing.T, _ string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs([]*provision.FloatingIP{
+					{ID: "fip-other-occupied", Name: "fip-" + vmID, IPAddress: "203.0.113.220", State: "in_use", VM: json.RawMessage(`{"id":"vm-unrelated"}`)},
+				})
+			},
+		},
+		{
+			name:       "F5_api_existing_to_auto_during_prompt",
+			initHeldID: "",
+			initHeldIP: "",
+			initFIPs: []*provision.FloatingIP{
+				{ID: fipExA, Name: "fip-" + vmID, IPAddress: "203.0.113.111", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+			mutate: func(_ *testing.T, _ string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs(nil)
+			},
+		},
+		{
+			name:       "F5_api_existing_a_to_existing_b_during_prompt",
+			initHeldID: "",
+			initHeldIP: "",
+			initFIPs: []*provision.FloatingIP{
+				{ID: fipExA, Name: "fip-" + vmID, IPAddress: "203.0.113.111", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+			mutate: func(_ *testing.T, _ string, cloud *cliPendingRecoveryCloud) {
+				cloud.setFIPs([]*provision.FloatingIP{
+					{ID: fipExB, Name: "fip-" + vmID + "-b", IPAddress: "203.0.113.112", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+				})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, cloud, dep := setupInteractive(t, tc.initHeldID, tc.initHeldIP, tc.initFIPs)
+			code, stdout, stderr := runInteractiveYes(t, func() {
+				tc.mutate(t, dir, cloud)
+			})
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("%s exit = %d, want %d\nstdout=%s\nstderr=%s", tc.name, code, clerrors.ExitConfirmationRequired, stdout, stderr)
+			}
+			if cloud.totalMutations() != 0 || dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
+				t.Fatalf("%s performed writes/SSH after prompt drift: mutations=%d connects=%d uploads=%d", tc.name, cloud.totalMutations(), dep.connects.Load(), dep.uploads.Load())
+			}
+			sf, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 {
+				t.Fatalf("%s prematurely committed pending attempt: attempts=%d deployments=%d", tc.name, len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments))
+			}
+		})
+	}
+}
+
+// CLI token flow with an unhandled lost_floating_ips receipt (answered=true,
+// answered=false, and omitted answered field):
+//   - preview must be strictly read-only on state.json (byte-for-byte equal);
+//   - A02-U (auto -> existing available FIP), A03-U (auto -> auto-r1), and
+//     A05-U (existing -> auto) must refuse with exit 3, fresh preview_token,
+//     0 cloud writes (0 AttachFloatingIP/CreateFloatingIP/CreateVM), 0 local
+//     recovery, and byte-for-byte unchanged state.json.
+func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T) {
+	const (
+		vmID        = "00000000-0000-4000-8000-00000000c401"
+		fipLostID   = "00000000-0000-4000-8000-00000000c409"
+		marker      = "evo-vm-cli-lost-fip-consent"
+		lostAttempt = "evo-fip-cli-lost-attempt"
+	)
+
+	baseFIP := "fip-" + vmID
+
+	writeRawStateWithLostFIP := func(t *testing.T, dir, projectID, vmName, absCompose, answeredMode string) []byte {
+		t.Helper()
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+			ProjectID:         projectID,
+			VMName:            vmName,
+			Description:       marker,
+			SSHUser:           "ubuntu",
+			Region:            "az-1",
+			VMFlavor:          "lowcost10-1-1",
+			SecurityGroupID:   "sg-1",
+			SecurityGroupName: "default",
+			ComposePath:       absCompose,
+			ComposeHash:       "previous-hash",
+			StartedAt:         time.Now().Add(-2 * time.Minute),
+		}, state.NewMaker("", "key-1"))
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		mark := map[string]any{
+			"name":         baseFIP,
+			"attempt":      lostAttempt,
+			"project_id":   projectID,
+			"vm_name":      vmName,
+			"vm_id":        vmID,
+			"requested_at": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+		}
+		switch answeredMode {
+		case "true":
+			mark["answered"] = true
+		case "false":
+			mark["answered"] = false
+		case "omitted":
+			// leave "answered" absent
+		}
+		doc["lost_floating_ips"] = []any{mark}
+		encoded, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(state.DefaultPath(dir), encoded, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+
+	extractTok := func(t *testing.T, raw string) (string, string) {
+		t.Helper()
+		var env map[string]any
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			t.Fatalf("invalid JSON %q: %v", raw, err)
+		}
+		st, _ := env["status"].(string)
+		if tok, _ := env["preview_token"].(string); tok != "" {
+			return st, tok
+		}
+		if prev, ok := env["preview"].(map[string]any); ok {
+			if details, ok := prev["details"].(map[string]any); ok {
+				if tok, _ := details["preview_token"].(string); tok != "" {
+					return st, tok
+				}
+			}
+		}
+		return st, ""
+	}
+
+	for _, answeredMode := range []string{"true", "false", "omitted"} {
+		for _, scenario := range []string{"A02-U_auto_to_existing", "A03-U_auto_to_auto_r1", "A05-U_existing_to_auto"} {
+			t.Run(answeredMode+"/"+scenario, func(t *testing.T) {
+				w, _ := withJSONWorld(t)
+				composeFile := filepath.Join(w.dir, "docker-compose.yml")
+				if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:alpine\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				absCompose, _ := filepath.Abs(composeFile)
+				cloud := &cliPendingRecoveryCloud{
+					vm: &provision.VM{
+						ID:                  vmID,
+						Name:                "evo-app",
+						Status:              "active",
+						CreatedAt:           time.Now().Add(-time.Minute),
+						CreationDescription: marker,
+					},
+				}
+				dep := &cliDeployConsentDeployer{}
+				prev := toolEngine
+				toolEngine = func(o map[string]any) (*engine.Engine, error) {
+					e, err := prev(o)
+					if err != nil {
+						return nil, err
+					}
+					cloud.CloudAPI = e.Cloud
+					e.Cloud = cloud
+					e.Deployer = dep
+					e.Stages = dep
+					e.SSHKeyLoader = func() ([]byte, string, error) { return []byte("k"), "ssh-ed25519 AAAA", nil }
+					e.SSHDial = func(context.Context, string) error { return nil }
+					e.Config.ComposeFile = composeFile
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prev })
+
+				e0, err := toolEngine(map[string]any{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cloud.vm.Name = e0.DeployVMName()
+
+				if scenario == "A05-U_existing_to_auto" {
+					cloud.setFIPs([]*provision.FloatingIP{{
+						ID:          fipLostID,
+						Name:        baseFIP,
+						Description: lostAttempt,
+						IPAddress:   "203.0.113.144",
+						State:       "available",
+					}})
+				}
+
+				beforeBytes := writeRawStateWithLostFIP(t, w.dir, e0.Config.ProjectID, cloud.vm.Name, absCompose, answeredMode)
+
+				// 1. Preview via CLI tools call deploy --json must not mutate state.json.
+				code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy", "--json")
+				if code != clerrors.ExitConfirmationRequired {
+					t.Fatalf("preview exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+				}
+				st, tok1 := extractTok(t, stdout)
+				if st != "confirmation_required" || len(tok1) != 32 {
+					t.Fatalf("preview missing confirmation_required/token: %s", stdout)
+				}
+				afterPreviewBytes, err := os.ReadFile(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(beforeBytes, afterPreviewBytes) {
+					t.Fatalf("preview mutated state.json (%s/%s):\nbefore: %s\nafter:  %s", answeredMode, scenario, beforeBytes, afterPreviewBytes)
+				}
+
+				// 2. Apply scenario drift between preview and confirm.
+				switch scenario {
+				case "A02-U_auto_to_existing":
+					cloud.setFIPs([]*provision.FloatingIP{{
+						ID:          fipLostID,
+						Name:        baseFIP,
+						Description: lostAttempt,
+						IPAddress:   "203.0.113.144",
+						State:       "available",
+					}})
+				case "A03-U_auto_to_auto_r1":
+					nextName := provision.NextFIPName(baseFIP, 1)
+					cloud.setFIPs([]*provision.FloatingIP{{
+						ID:        "fip-occupied-r1",
+						Name:      nextName,
+						IPAddress: "203.0.113.145",
+						State:     "in_use",
+						VM:        json.RawMessage(`{"id":"vm-unrelated"}`),
+					}})
+				case "A05-U_existing_to_auto":
+					cloud.setFIPs(nil)
+				}
+
+				// 3. Confirmed call with old preview_token must fail closed with exit 3,
+				// 0 cloud mutations (0 PUT/Attach, 0 POST), 0 local recovery, and fresh token.
+				code, stdout, stderr = runCLI(t, "", "tools", "call", "deploy", "--arg", "preview_token="+tok1, "--yes", "--json")
+				if code != clerrors.ExitConfirmationRequired {
+					t.Fatalf("confirm exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+				}
+				st2, tok2 := extractTok(t, stdout)
+				if st2 != "confirmation_required" || len(tok2) != 32 || tok2 == tok1 {
+					t.Fatalf("refusal missing fresh 32-hex token (prev=%q, got=%q): %s", tok1, tok2, stdout)
+				}
+				if cloud.totalMutations() != 0 || dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
+					t.Fatalf("refusal performed writes/SSH: mutations=%d attaches=%d creates=%d connects=%d uploads=%d",
+						cloud.totalMutations(), cloud.fipAttaches, cloud.fipCreates, dep.connects.Load(), dep.uploads.Load())
+				}
+				afterConfirmBytes, err := os.ReadFile(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(beforeBytes, afterConfirmBytes) {
+					t.Fatalf("refusal mutated state.json (%s/%s):\nbefore: %s\nafter:  %s", answeredMode, scenario, beforeBytes, afterConfirmBytes)
+				}
+				sf, err := state.Read(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 {
+					t.Fatalf("state prematurely recovered: attempts=%d deployments=%d", len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments))
+				}
+			})
+		}
 	}
 }

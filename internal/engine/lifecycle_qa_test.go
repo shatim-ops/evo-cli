@@ -305,13 +305,43 @@ func TestDestroy_RecordWithoutVMID(t *testing.T) {
 }
 
 // State without FIP ID and without an address (the FIP response was lost
-// on deploy): destroy finds the FIP by the name deploy gives it.
+// on deploy): destroy preview finds the FIP on a copy of state (without
+// mutating state.json) and shows release, and destroy finds and releases it.
 func TestDestroy_NoFIPIDNoAddress_FindsFIPByName(t *testing.T) {
 	rec := runningRecord()
 	rec.FloatingIPID, rec.VMIP = "", ""
 	eng, cloud, _ := destroyFixture(t, rec)
 	cloud.listFloatingIPsFn = func(context.Context, string) ([]*provision.FloatingIP, error) {
 		return []*provision.FloatingIP{{ID: "fip-x", Name: "fip-vm-1", IPAddress: "198.51.100.7", VM: json.RawMessage(`{"id":"vm-1"}`)}}, nil
+	}
+	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+		if id == "fip-x" && !cloud.releasedFIPs["fip-x"] {
+			return &provision.FloatingIP{ID: "fip-x", Name: "fip-vm-1", IPAddress: "198.51.100.7", State: "in_use", VM: json.RawMessage(`{"id":"vm-1"}`)}, nil
+		}
+		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+	}
+	statePath := state.DefaultPath(eng.StateDir)
+	beforePreview, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, ok, err := eng.DestroyPreview(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("DestroyPreview = (%+v, %t, %v), want ok preview", preview, ok, err)
+	}
+	joined := strings.Join(preview.Lines, "\n")
+	if !strings.Contains(joined, "release floating IP") || !strings.Contains(joined, "fip-x") || !strings.Contains(joined, "198.51.100.7") {
+		t.Fatalf("DestroyPreview lines missing legacy FIP release:\n%s", joined)
+	}
+	afterPreview, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforePreview) != string(afterPreview) {
+		t.Fatalf("DestroyPreview mutated state.json:\nbefore: %s\nafter:  %s", beforePreview, afterPreview)
+	}
+	if len(cloud.deletedFIPs) != 0 {
+		t.Fatalf("DestroyPreview deleted FIPs: %v", cloud.deletedFIPs)
 	}
 	if err := eng.Destroy(context.Background(), DestroyOptions{Force: true}); err != nil {
 		t.Fatalf("Destroy: %v", err)

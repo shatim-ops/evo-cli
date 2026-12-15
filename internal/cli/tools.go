@@ -908,7 +908,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			ask.Hint = cutCallHint(cmd, interrupted)
 			if retryToken != "" {
 				confirmed["retry_confirmation"] = retryToken
-			} else {
+			} else if m, _ := interrupted.(map[string]any); t.Name != "deploy" || m["floating_ip"] == nil {
 				ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
 			}
 		}

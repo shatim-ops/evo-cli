@@ -423,7 +423,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 // now (closeAsked does so for a cut call), so the call with confirmed that
 // follows reserves the address. A command of the CLI asks the person
 // itself and answers it when they do (CutCallAnswered).
-func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine.Engine, ask *floatingip.AskError, answer map[string]any) string {
+func addressQuestionReadOnly(tool string, ask *floatingip.AskError, answer map[string]any) string {
 	m := ask.Mark.Stored()
 	price := pricing.FloatingIPMonthlyRub()
 	out := map[string]any{}
@@ -441,6 +441,12 @@ func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine
 		message += " " + was
 	}
 	out["message"], out["interrupted"] = message, interrupted
+	return toJSON(out)
+}
+
+func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine.Engine, ask *floatingip.AskError, answer map[string]any) string {
+	m := ask.Mark.Stored()
+	res := addressQuestionReadOnly(tool, ask, answer)
 	if callerOf(ctx) == nil {
 		_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(f *state.File) error {
 			if r.projectBound {
@@ -453,7 +459,7 @@ func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine
 			return nil
 		})
 	}
-	return toJSON(out)
+	return res
 }
 
 // addressAnswered records that a person answered at the terminal the

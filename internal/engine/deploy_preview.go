@@ -248,6 +248,31 @@ func UpdateHeldFIPSig(fipID, vmIP string) string {
 	return fmt.Sprintf("update|held|id=%q|ip=%q", fipID, vmIP)
 }
 
+// LostFIPAskSig returns a stable comparison key for an unresolved
+// lost_floating_ips prompt so deploy preview consent binds to the exact
+// unanswered receipt shown to the caller.
+func LostFIPAskSig(ask *floatingip.AskError) string {
+	if ask == nil {
+		return ""
+	}
+	m := ask.Mark.Stored()
+	return fmt.Sprintf("project=%q|name=%q|id=%q|attempt=%q|vm_id=%q|vm_name=%q",
+		projectscope.Canonical(m.ProjectID), m.Name, m.ID, m.Attempt, m.VMID, m.VMName)
+}
+
+func answerLostFIPMark(sf *state.File, target state.LostFloatingIP) {
+	if sf == nil {
+		return
+	}
+	want := LostFIPAskSig(&floatingip.AskError{Mark: target})
+	for i := range sf.LostFloatingIPs {
+		if !sf.LostFloatingIPs[i].Answered && LostFIPAskSig(&floatingip.AskError{Mark: sf.LostFloatingIPs[i]}) == want {
+			sf.LostFloatingIPs[i].Answered = true
+			return
+		}
+	}
+}
+
 type expectedFIPKey struct{}
 
 // WithExpectedFIP binds ctx to the floating IP choice confirmed at the gate so

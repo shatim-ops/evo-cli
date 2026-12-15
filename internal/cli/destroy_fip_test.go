@@ -1109,6 +1109,8 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		rec                state.DeploymentRecord
+		markOwnedFalse     bool
+		vmFloatingIP       string
 		fips               []*provision.FloatingIP
 		getFIPNotFound     bool
 		wantFIPAction      string
@@ -1246,14 +1248,101 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			wantExecStatus:    "destroyed",
 			wantStateRetained: false,
 		},
+		{
+			name: "legacy_no_fip_id_no_ip_found_by_name",
+			rec: state.DeploymentRecord{
+				ID:           vmID,
+				VMID:         vmID,
+				VMName:       "evo-legacy-empty",
+				VMIP:         "",
+				FloatingIPID: "",
+			},
+			vmFloatingIP: "",
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "fip-" + vmID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			}},
+			wantFIPAction:     "release",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"release floating IP", fipID, fipIP, "remove the deployment from local state"},
+			forbidCLIText:     []string{"keep floating IP"},
+			wantTargetedFIP:   "will be released",
+			forbidTargetedFIP: "will be kept",
+			wantFIPDeletes:    1,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
+		{
+			name: "explicit_foreign_owned_false_with_id_evo_name",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "evo-foreign-id",
+				VMIP:            fipIP,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: false,
+			},
+			markOwnedFalse: true,
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      provision.DefaultBootFIPName("evo-foreign-id"),
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			}},
+			wantFIPAction:     "keep",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"keep floating IP", "remove the deployment from local state"},
+			forbidCLIText:     []string{"release floating IP"},
+			wantTargetedFIP:   "will be kept",
+			forbidTargetedFIP: "will be released",
+			wantFIPDeletes:    0,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
+		{
+			name: "explicit_foreign_owned_false_no_id_evo_name",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "evo-foreign-noid",
+				VMIP:            fipIP,
+				FloatingIPID:    "",
+				FloatingIPOwned: false,
+			},
+			markOwnedFalse: true,
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      provision.DefaultBootFIPName("evo-foreign-noid"),
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			}},
+			wantFIPAction:     "keep",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"keep floating IP", "remove the deployment from local state"},
+			forbidCLIText:     []string{"release floating IP"},
+			wantTargetedFIP:   "will be kept",
+			forbidTargetedFIP: "will be released",
+			wantFIPDeletes:    0,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := func(t *testing.T) (parityWorld, *parityDestroyCloud) {
 				t.Helper()
 				w := withParityWorld(t)
+				vmIP := fipIP
+				if tc.rec.VMIP == "" && tc.vmFloatingIP == "" {
+					vmIP = ""
+				}
 				cloud := &parityDestroyCloud{
 					cliDestroyUntrustedCloud: &cliDestroyUntrustedCloud{
-						vm:   &provision.VM{ID: vmID, Name: tc.rec.VMName, Status: "active", FloatingIP: fipIP},
+						vm:   &provision.VM{ID: vmID, Name: tc.rec.VMName, Status: "active", FloatingIP: vmIP},
 						fips: tc.fips,
 					},
 					getFIPNotFound: tc.getFIPNotFound,
@@ -1270,6 +1359,9 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 				t.Cleanup(func() { toolEngine = base })
 
 				rec := tc.rec
+				if tc.markOwnedFalse {
+					rec.MarkFloatingIPNotOwned()
+				}
 				rec.ProjectID = pvProject
 				rec.Region = "az-1"
 				rec.ZoneName = "ru.AZ-1"
@@ -1284,6 +1376,10 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			}
 
 			w, cloud := setup(t)
+			beforePreview, err := os.ReadFile(state.DefaultPath(w.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			// 1. CLI text --dry-run preview.
 			code, out, errOut := runCLI(t, "", "destroy", "--dry-run")
@@ -1345,6 +1441,16 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 				if !strings.Contains(msg, "kept for retry") {
 					t.Errorf("MCP targeted message = %q, want mention that local record is kept for retry", msg)
 				}
+			}
+			afterPreview, err := os.ReadFile(state.DefaultPath(w.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(beforePreview) != string(afterPreview) {
+				t.Fatalf("destroy previews mutated state.json:\nbefore: %s\nafter:  %s", beforePreview, afterPreview)
+			}
+			if cloud.vmDel != 0 || cloud.fipDel != 0 {
+				t.Fatalf("destroy previews issued deletes: vmDel=%d fipDel=%d", cloud.vmDel, cloud.fipDel)
 			}
 
 			// 5. CLI --yes --json execution matches preview.

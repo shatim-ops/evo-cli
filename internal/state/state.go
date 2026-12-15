@@ -37,6 +37,22 @@ type diskFile struct {
 	RuleScanKeys  map[string]string          `json:"rule_scan_keys,omitempty"`
 }
 
+type diskDeploymentRecord DeploymentRecord
+
+func (d diskDeploymentRecord) MarshalJSON() ([]byte, error) {
+	if d.floatingIPOwnedExplicitFalse && !d.FloatingIPOwned {
+		type explicitNotOwned struct {
+			DeploymentRecord
+			FloatingIPOwned bool `json:"floating_ip_owned"`
+		}
+		return json.Marshal(explicitNotOwned{
+			DeploymentRecord: DeploymentRecord(d),
+			FloatingIPOwned:  false,
+		})
+	}
+	return json.Marshal(DeploymentRecord(d))
+}
+
 // Read reads the state file. Returns empty File (version=1) if file doesn't exist.
 // Returns CLIError(STATE_CORRUPTED) if JSON is invalid.
 func Read(path string) (*File, error) {
@@ -73,6 +89,18 @@ func Read(path string) (*File, error) {
 					"(они продолжают работать и оплачиваются) или найдите их в консоли Cloud.ru.", path),
 			err,
 		)
+	}
+	var rawOwned struct {
+		Deployments []struct {
+			FloatingIPOwned *bool `json:"floating_ip_owned"`
+		} `json:"deployments"`
+	}
+	if json.Unmarshal(data, &rawOwned) == nil {
+		for i := 0; i < len(f.Deployments) && i < len(rawOwned.Deployments); i++ {
+			if rawOwned.Deployments[i].FloatingIPOwned != nil && !*rawOwned.Deployments[i].FloatingIPOwned {
+				f.Deployments[i].floatingIPOwnedExplicitFalse = true
+			}
+		}
 	}
 
 	switch {
@@ -161,7 +189,19 @@ func Write(path string, f *File) error {
 			disk.RuleScanKeys[d.ID] = r.StartedBy.ruleKeyDigest
 		}
 	}
-	data, err := json.MarshalIndent(disk, "", "  ")
+	writeDisk := struct {
+		diskFile
+		Deployments []diskDeploymentRecord `json:"deployments"`
+	}{
+		diskFile: disk,
+	}
+	if f.Deployments != nil {
+		writeDisk.Deployments = make([]diskDeploymentRecord, len(f.Deployments))
+		for i, d := range f.Deployments {
+			writeDisk.Deployments[i] = diskDeploymentRecord(d)
+		}
+	}
+	data, err := json.MarshalIndent(writeDisk, "", "  ")
 	if err != nil {
 		return clierr.Wrap(
 			clierr.CodeStateCorrupted,
