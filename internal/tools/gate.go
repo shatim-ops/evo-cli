@@ -343,7 +343,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				}
 			}
 			if !dryRun {
-				r.settleHeld(ctx, t.Name, args, text, isErr)
+				text = r.settleHeld(ctx, t.Name, args, text, isErr)
 				if !guarded {
 					text = r.questionNamesTheCut(ctx, t.Name, args, text)
 				}
@@ -424,7 +424,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		end(text, isErr)
 		// A held record the call names by another argument than its step
 		// (a name, where the record has the id).
-		r.settleHeld(ctx, t.Name, args, text, isErr)
+		text = r.settleHeld(ctx, t.Name, args, text, isErr)
 		return r.namedKept(ctx, t.Name, args, text), isErr
 	}
 }

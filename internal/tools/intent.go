@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -263,6 +264,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		if _, isDelete := deleteOf(name); isDelete && !isErr && answerFloatingIPRetained(answer) {
 			ret := answerRetainedFloatingIP(answer)
+			releasedIDs := answerReleasedFloatingIPIDs(answer)
 			rec.FloatingIPRetained = true
 			rec.RetainedFloatingIPIDs = slices.Clone(ret.IDs)
 			rec.RetainedFloatingIPUnknown = ret.Unknown || len(ret.IDs) == 0
@@ -271,9 +273,18 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 					rec.Target = "vm_id=" + vmID
 				}
 			}
+			// On a repeated destroy of an already-deleted VM, preserve an
+			// existing open retained-FIP receipt untouched (same file, Intent ID,
+			// SHA-256, StartedAt) instead of replacing it with a new receipt
+			// whenever the existing receipt already covers all retained FIPs
+			// and nothing new was released.
+			if out.Result == history.AlreadyDeleted && len(releasedIDs) == 0 && r.hasCoveringRetainedDestroy(dir, rec, ret) {
+				intent.Close(rec, out)
+				return
+			}
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.Keep(rec, out)
-			r.settleRetainedDestroy(ctx, dir, rec, answerReleasedFloatingIPIDs(answer), settledOf(out))
+			r.settleRetainedDestroy(ctx, dir, rec, releasedIDs, settledOf(out))
 			return
 		}
 		intent.Close(rec, out)
@@ -356,6 +367,99 @@ func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Inten
 		return
 	}
 	intent.Settle(dir, done, out, sameProject)
+}
+
+// hasCoveringRetainedDestroy reports whether dir already holds an open
+// retained-FIP destroy receipt for the same tool, target, project, and maker
+// that covers every retained floating IP ID and uncertainty flag in ret.
+func (r *Registry) hasCoveringRetainedDestroy(dir string, current intent.Intent, ret engine.PriorRetainedFIP) bool {
+	if current.Target == "" || !ret.Retained {
+		return false
+	}
+	sameProject := r.sameRecordProject(current.ProjectID)
+	records, err := intent.ReadRecords(dir, sameProject)
+	if err != nil {
+		return false
+	}
+	wantUnknown := ret.Unknown || len(ret.IDs) == 0
+	for _, in := range records {
+		if in.ID == current.ID || in.Tool != current.Tool || in.Target != current.Target || !in.FloatingIPRetained {
+			continue
+		}
+		if in.InFlight() || in.StartedAt.After(current.StartedAt) {
+			continue
+		}
+		if sameProject == nil && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(current.ProjectID) {
+			continue
+		}
+		if in.Key.Other(current.Key) || in.DifferentMaker(current.Key, current.KeyFingerprint) || !in.SameMaker(current.Key, current.KeyFingerprint) {
+			continue
+		}
+		if wantUnknown && !in.RetainedFloatingIPUnknown {
+			continue
+		}
+		coversAll := true
+		for _, id := range ret.IDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
+				return strings.EqualFold(strings.TrimSpace(existing), id)
+			}) {
+				coversAll = false
+				break
+			}
+		}
+		if coversAll {
+			return true
+		}
+	}
+	return false
+}
+
+// recordBoundHeldDeletedOutcome records the terminal deletion outcome for a
+// project-bound Held retained-FIP delete receipt once the allowed project's
+// list confirms the resource is gone (NOT_FOUND). When the receipt's retained
+// FIP set is unchanged it preserves the receipt file untouched on disk and
+// appends a single journal line only if the intent is still live in history.
+func (r *Registry) recordBoundHeldDeletedOutcome(dir string, in intent.Intent, remaining engine.PriorRetainedFIP, out history.Outcome) error {
+	wantUnknown := remaining.Unknown || len(remaining.IDs) == 0
+	sameRetained := in.FloatingIPRetained &&
+		in.RetainedFloatingIPUnknown == wantUnknown &&
+		len(in.RetainedFloatingIPIDs) == len(remaining.IDs)
+	if sameRetained {
+		for _, id := range remaining.IDs {
+			id = strings.TrimSpace(id)
+			if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
+				return strings.EqualFold(strings.TrimSpace(existing), id)
+			}) {
+				sameRetained = false
+				break
+			}
+		}
+	}
+	if !sameRetained {
+		return intent.KeepFloatingIPRetained(in, remaining.IDs, remaining.Unknown, out)
+	}
+	project := projectscope.Canonical(in.ProjectID)
+	j, err := history.ReadSelected(history.DirOf(dir), r.historyCheck, func(p string) bool {
+		return projectscope.Canonical(p) == project
+	})
+	if err == nil {
+		isLive := false
+		for _, l := range history.LiveByProject(j.Lines) {
+			if l.IntentID == in.ID && projectscope.Canonical(l.ProjectID) == project {
+				isLive = true
+				break
+			}
+		}
+		if !isLive {
+			return nil
+		}
+	}
+	intent.RecordOutcome(in, out)
+	return nil
 }
 
 // settleRetainedDestroy retires earlier Ended destroy intents for the same VM
@@ -1881,12 +1985,12 @@ func answerCreatedID(tool, answer string) string {
 	return createdID(tool, m)
 }
 
-func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]any, answer string, errFlag ...bool) {
+func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]any, answer string, errFlag ...bool) string {
 	isErr := len(errFlag) > 0 && errFlag[0]
 	resource, target := r.named(ctx, name, args)
 	root, ok := r.stateDir()
 	if !ok {
-		return
+		return answer
 	}
 	namelessCreate := isNamelessCreateByID(name)
 	createdAnsID := ""
@@ -1912,10 +2016,10 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 	}
 	if len(held) == 0 || answerOutcomeUnknown(answer) || answerAcceptedPollTimeout(answer) || answerStatus(answer) == "confirmation_required" ||
 		refusedTheCall[answerReason(answer)] || (isErr && answerReason(answer) == "") {
-		return
+		return answer
 	}
 	if _, goesOn := sameToolNext(name, answer); goesOn {
-		return
+		return answer
 	}
 	eng, _ := r.engineOfProjectCall(ctx, args)
 	out := historyOutcome(name, args, answer, isErr)
@@ -1952,10 +2056,25 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			}.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
 			remainingRet := priorRet.Merge(answerRetainedFloatingIP(answer))
 			if remainingRet.Retained {
+				var writeErr error
 				if !isErr && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
-					_ = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
+					writeErr = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
+				} else if r.projectBound && isErr && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
+					terminalOut := out
+					terminalOut.Result = history.Deleted
+					terminalOut.Reason = ""
+					terminalOut.CleanupPending = true
+					if terminalOut.ResourceID == "" {
+						if _, id, ok := strings.Cut(in.Target, "="); ok && id != "" {
+							terminalOut.ResourceID = id
+						}
+					}
+					writeErr = r.recordBoundHeldDeletedOutcome(dir, in, remainingRet, terminalOut)
 				} else {
-					_ = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
+					writeErr = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
+				}
+				if writeErr != nil {
+					answer = appendReceiptWriteWarning(answer, writeErr, r.projectBound)
 				}
 				forgetPending(ctx)
 				continue
@@ -1974,6 +2093,40 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		}
 		forgetPending(ctx)
 	}
+	return answer
+}
+
+func appendReceiptWriteWarning(answer string, err error, projectBound bool) string {
+	var warn string
+	if projectBound {
+		warn = i18n.T(
+			"could not update the retained floating IP receipt on disk; check write access to the state directory — the receipt remains open",
+			"не удалось обновить квитанцию удержанного floating IP на диске; проверьте права записи в каталог состояния — квитанция остаётся открытой",
+		)
+	} else {
+		warn = i18n.Tf(
+			"could not update the retained floating IP receipt on disk (%v); the receipt remains open",
+			"не удалось обновить квитанцию удержанного floating IP на диске (%v); квитанция остаётся открытой",
+			err,
+		)
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(answer), &m) != nil {
+		config.Warn(warn)
+		return answer
+	}
+	if prev, _ := m["warning"].(string); prev != "" {
+		m["warning"] = prev + "; " + warn
+	} else {
+		m["warning"] = warn
+	}
+	if msg, _ := m["message"].(string); msg != "" {
+		m["message"] = msg + i18n.T(
+			"; WARNING: could not update the retained floating IP receipt on disk (see warning)",
+			"; ВНИМАНИЕ: не удалось обновить квитанцию удержанного floating IP на диске (см. warning)",
+		)
+	}
+	return toJSON(m)
 }
 
 // goesOn tells a call of tool name on the resource args name whose

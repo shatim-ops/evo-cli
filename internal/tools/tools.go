@@ -3818,48 +3818,84 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		return cachedFIPs, cachedFIPErr
 	}
 	// The saved address, including its absence, is part of the receipt ID.
+	missingAddressID := fipRec.FloatingIPID == ""
 	targetAddrs := target.ExternalAddresses()
 	keptFIPID := ""
 	if fipRec.VMIP == "" && !hasPriorIPDecision {
 		addr := targetAddrs.FirstExternalIP()
 		// An address found only on a VM this directory did not record is
-		// released when evo made it; one the user reserved stays unless
-		// release_ip=true was asked for (release QA, B-lifecycle 5).
+		// released only when a single bound floating IP UUID is proven evo's
+		// with no conflicting UUID on the same external IP; any user address
+		// or conflicting UUID pair stays kept (release QA, B-lifecycle 5).
 		if addr != "" && !recordedHere && !explicitRelease && releaseIP {
-			evoAddr := ""
 			fips, e := listFIPs()
-			for _, candidateIP := range targetAddrs.ExternalIPs {
-				for _, f := range fips {
-					if f == nil || f.OnNATGateway() || f.BoundToOtherVM(target.ID) {
-						continue
-					}
-					if provision.SameExternalIP(f.IPAddress, candidateIP) && provision.IsEvoFIPOf(f.Name, target.ID, target.Name) {
-						evoAddr = candidateIP
-						break
-					}
-				}
-				if evoAddr != "" {
-					break
-				}
-			}
 			if e != nil {
 				keptFIPUnconfirmed = true
 				// The error carries what the cloud answered: quoted, one line.
 				keptWhy = i18n.Tf("could not check who made it (%s)", "не удалось проверить, кто его создал (%s)", quoteCloud(e.Error()))
-			}
-			if evoAddr != "" {
-				addr = evoAddr
+				keptFIP, addr = addr, ""
 			} else {
+				conflictingIPs := engine.ConflictingExternalIPs(fips, targetAddrs.IfaceFIPs...)
+				var boundEvoFIPs []*provision.FloatingIP
+				hasEvoNamedOnAddr := false
 				for _, f := range fips {
 					if f == nil || f.OnNATGateway() || f.BoundToOtherVM(target.ID) {
 						continue
 					}
-					if provision.SameExternalIP(f.IPAddress, addr) && strings.TrimSpace(f.ID) != "" {
-						keptFIPID = strings.TrimSpace(f.ID)
-						break
+					if provision.SameExternalIP(f.IPAddress, addr) && provision.IsEvoFIPOf(f.Name, target.ID, target.Name) {
+						hasEvoNamedOnAddr = true
+					}
+					if strings.TrimSpace(f.ID) == "" || !provision.IsEvoFIPOf(f.Name, target.ID, target.Name) || !engine.FIPBoundToVM(f, target) {
+						continue
+					}
+					for _, candidateIP := range targetAddrs.ExternalIPs {
+						if provision.SameExternalIP(f.IPAddress, candidateIP) {
+							boundEvoFIPs = append(boundEvoFIPs, f)
+							break
+						}
 					}
 				}
-				keptFIP, addr = addr, ""
+				_, addrCanon, _ := provision.ClassifyIP(addr)
+				evoConfirmed := false
+				if len(boundEvoFIPs) == 1 {
+					_, evoCanon, _ := provision.ClassifyIP(boundEvoFIPs[0].IPAddress)
+					if !conflictingIPs[evoCanon] {
+						fipRec.FloatingIPID = strings.TrimSpace(boundEvoFIPs[0].ID)
+						addr = strings.TrimSpace(boundEvoFIPs[0].IPAddress)
+						evoConfirmed = true
+					}
+				}
+				if !evoConfirmed {
+					if conflictingIPs[addrCanon] || hasEvoNamedOnAddr || len(boundEvoFIPs) > 1 {
+						// Fail closed on UUID conflicts or unverified evo-named
+						// candidates: never transfer evo ownership across UUIDs
+						// sharing the same IP, and let retainedCheck surface
+						// every UUID with its status.
+						addr = ""
+					} else {
+						for _, f := range fips {
+							if f == nil || f.OnNATGateway() || f.BoundToOtherVM(target.ID) {
+								continue
+							}
+							if provision.SameExternalIP(f.IPAddress, addr) && strings.TrimSpace(f.ID) != "" && engine.FIPBoundToVM(f, target) {
+								keptFIPID = strings.TrimSpace(f.ID)
+								break
+							}
+						}
+						if keptFIPID == "" {
+							for _, f := range fips {
+								if f == nil || f.OnNATGateway() || f.BoundToOtherVM(target.ID) {
+									continue
+								}
+								if provision.SameExternalIP(f.IPAddress, addr) && strings.TrimSpace(f.ID) != "" {
+									keptFIPID = strings.TrimSpace(f.ID)
+									break
+								}
+							}
+						}
+						keptFIP, addr = addr, ""
+					}
+				}
 			}
 		} else if addr == "" && len(targetAddrs.UnknownIPs) > 0 && !recordedHere && !explicitRelease && releaseIP {
 			// An unparseable non-empty IP on the VM card is kept conservatively
@@ -3872,7 +3908,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		fipRec.VMIP = addr
 	}
-	missingAddressID := fipRec.FloatingIPID == ""
 	var identifyErr error
 	// A destroyed VM with only rule receipts carries no authority to
 	// start a new floating-IP lookup by a generated name on a later retry.
@@ -3904,7 +3939,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 	}
 	var retainedCheck engine.RetainedFloatingIPCheck
-	if !onlyRuleReceipts && !alreadyGone && identifyErr == nil && !keptFIPUnconfirmed {
+	if !onlyRuleReceipts && !alreadyGone && cachedFIPErr == nil && !(identifyErr != nil && hasPriorIPDecision) && !keptFIPUnconfirmed {
 		opts := engine.RetainedFloatingIPOptions{
 			ReleaseIDs: plannedReleaseIDs,
 			ReleaseIPs: plannedReleaseIPs,
@@ -3946,8 +3981,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		previewHasFIP = false
 	}
 	preview := destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, releaseIP, previewHasFIP, &fipRec, keptFIP, keptWhy, identifyPreviewErr, rulesPlanned)
-	if !onlyRuleReceipts && identifyErr == nil {
-		applyRetainedFIPPreview(preview, releaseIP, retainedCheck, priorUnresolved, previewHasFIP || keptFIP != "")
+	if !onlyRuleReceipts && (identifyErr == nil || (cachedFIPErr == nil && !hasPriorIPDecision)) {
+		applyRetainedFIPPreview(preview, releaseIP, retainedCheck, priorUnresolved, previewHasFIP || keptFIP != "", identifyErr != nil)
 	}
 	previewMsg := destroyTargetMessage(alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
@@ -4183,9 +4218,25 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		var keptParts []string
 		execBounds, execCands := retainedCheck.Deduplicated()
 		if keptFIP != "" {
-			keptParts = append(keptParts, i18n.Tf("kept: %s — %s", "сохранён: %s — %s", keptFIP, keptWhy))
+			keptParts = append(keptParts, i18n.Tf("kept: %s — %s", "сохранён: %s — %s", addrLabel(keptFIP, keptFIPID), keptWhy))
 		}
-		if len(execBounds) > 0 && releaseIP {
+		if !releaseIP && !onlyRuleReceipts && keptFIP == "" && identifyErr == nil {
+			var keptList []*provision.FloatingIP
+			if fipRec.FloatingIPID != "" {
+				keptList = append(keptList, &provision.FloatingIP{
+					ID:        fipRec.FloatingIPID,
+					IPAddress: fipRec.VMIP,
+				})
+			} else if engine.RecordedExternalIP(fipRec.VMIP) && !retainedPreviewHasExternalIP(retainedCheck, fipRec.VMIP) {
+				keptList = append(keptList, &provision.FloatingIP{IPAddress: fipRec.VMIP})
+			}
+			keptList = append(keptList, execBounds...)
+			keptList = engine.DedupFloatingIPs(keptList)
+			if len(keptList) > 0 {
+				keptParts = append(keptParts, i18n.T("kept (release_ip=false): ",
+					"сохранён (release_ip=false, в команде — --release-ip=false): ")+addrLabels(keptList))
+			}
+		} else if len(execBounds) > 0 {
 			keptParts = append(keptParts, i18n.Tf("kept: %s — %s", "сохранён: %s — %s", addrLabels(execBounds), keptWhy))
 		}
 		hasConfirmedKept := len(keptParts) > 0
@@ -4201,8 +4252,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			keptFIPDetail = strings.Join(keptParts, "; ")
 		}
 		if hasConfirmedKept {
-			msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
-				"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
+			if releaseIP {
+				msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
+					"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
+			} else {
+				msg += i18n.T("; floating IP kept (release_ip=false; see floating_ip)",
+					"; floating IP сохранён (release_ip=false; см. floating_ip)")
+			}
 		}
 		fipLeft := false
 		var warnings []string
@@ -4236,7 +4292,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if ferr != nil {
 				fipLeft = true
 				warnings = append(warnings, i18n.Tf("release of floating IP %q is unconfirmed; if it was NOT released, charges may continue (%v)",
-					"освобождение floating IP %q не подтверждено, начисления могут продолжаться (%v)", firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID), ferr))
+					"освобождение floating IP %q не подтверждено, начисления могут продолжаться (%v)", firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID, targetAddrs.FirstExternalIP()), ferr))
 				msg += i18n.T("; WARNING: floating IP release is unconfirmed; if it was NOT released, charges may continue (see warning)",
 					"; ВНИМАНИЕ: освобождение floating IP не подтверждено, начисления могут продолжаться (см. warning)")
 			} else if fipRec.FloatingIPID != "" {
@@ -4359,16 +4415,28 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 
 		priorLeft := priorRetainedFIP.UnresolvedExcluding(releasedIDs...)
 		finalRetained := baseRetained.Merge(priorLeft)
-		if keptFIPDetail == "" && priorLeft.Retained && releaseIP {
-			if len(priorLeft.IDs) > 0 {
-				keptFIPDetail = i18n.Tf("may remain (observed on earlier delete attempt): %s",
-					"возможно, остался (обнаружен на предыдущей попытке удаления): %s", quoteIDList(priorLeft.IDs))
+		if keptFIPDetail == "" && priorLeft.Retained {
+			if releaseIP {
+				if len(priorLeft.IDs) > 0 {
+					keptFIPDetail = i18n.Tf("may remain (observed on earlier delete attempt): %s",
+						"возможно, остался (обнаружен на предыдущей попытке удаления): %s", quoteIDList(priorLeft.IDs))
+				} else {
+					keptFIPDetail = i18n.T("may remain: floating IP observed on earlier delete attempt (not released automatically)",
+						"возможно, остался: floating IP обнаружен на предыдущей попытке удаления (не освобождается автоматически)")
+				}
+				msg += i18n.T("; floating IP observed earlier may remain billed (see floating_ip)",
+					"; ранее обнаруженный floating IP может оставаться платным (см. floating_ip)")
 			} else {
-				keptFIPDetail = i18n.T("may remain: floating IP observed on earlier delete attempt (not released automatically)",
-					"возможно, остался: floating IP обнаружен на предыдущей попытке удаления (не освобождается автоматически)")
+				if len(priorLeft.IDs) > 0 {
+					keptFIPDetail = i18n.Tf("kept (release_ip=false; observed on earlier delete attempt): %s",
+						"сохранён (release_ip=false; обнаружен на предыдущей попытке удаления): %s", quoteIDList(priorLeft.IDs))
+				} else {
+					keptFIPDetail = i18n.T("kept (release_ip=false; observed on earlier delete attempt)",
+						"сохранён (release_ip=false; обнаружен на предыдущей попытке удаления)")
+				}
+				msg += i18n.T("; floating IP kept (release_ip=false; see floating_ip)",
+					"; floating IP сохранён (release_ip=false; см. floating_ip)")
 			}
-			msg += i18n.T("; floating IP observed earlier may remain billed (see floating_ip)",
-				"; ранее обнаруженный floating IP может оставаться платным (см. floating_ip)")
 		}
 		out := map[string]any{
 			"status":     "ok",
@@ -4487,7 +4555,7 @@ func retainedPreviewHasExternalIP(check engine.RetainedFloatingIPCheck, ip strin
 	return false
 }
 
-func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check engine.RetainedFloatingIPCheck, priorRetained engine.PriorRetainedFIP, hasPrimaryFIP bool) {
+func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check engine.RetainedFloatingIPCheck, priorRetained engine.PriorRetainedFIP, hasPrimaryFIP, afterIdentifyErr bool) {
 	bounds, cands := check.Deduplicated()
 	var parts []string
 	if len(bounds) > 0 {
@@ -4547,7 +4615,11 @@ func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check engin
 	}
 	if hasPrimaryFIP {
 		if existing, _ := preview["floating_ip"].(string); existing != "" {
-			preview["floating_ip"] = existing + "; " + i18n.T("additional floating IP ", "дополнительный floating IP ") + extra
+			if afterIdentifyErr {
+				preview["floating_ip"] = existing + "; " + extra
+			} else {
+				preview["floating_ip"] = existing + "; " + i18n.T("additional floating IP ", "дополнительный floating IP ") + extra
+			}
 			return
 		}
 	}

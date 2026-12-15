@@ -395,13 +395,21 @@ func SetFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
 	return nil
 }
 
-// KeepFloatingIPRetained records out in the journal while preserving the open
-// receipt with its updated retained floating IP set, original StartedAt,
-// project, and owner (for example when a Held VM delete finishes deleting the
-// VM while one or more floating IPs remain retained).
+// KeepFloatingIPRetained updates the open receipt with its retained floating IP
+// set (preserving original StartedAt, project, and owner) and records out in
+// the journal once the receipt update succeeds.
 func KeepFloatingIPRetained(in Intent, ids []string, unknown bool, out history.Outcome) error {
+	if err := SetFloatingIPRetainedInfo(in, ids, unknown); err != nil {
+		return err
+	}
 	journal(in, out)
-	return SetFloatingIPRetainedInfo(in, ids, unknown)
+	return nil
+}
+
+// RecordOutcome appends out to the journal for in without modifying or removing
+// the open receipt file on disk.
+func RecordOutcome(in Intent, out history.Outcome) {
+	journal(in, out)
 }
 
 // End marks the record in as a call that returned with its outcome not

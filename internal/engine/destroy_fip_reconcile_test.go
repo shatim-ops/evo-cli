@@ -88,6 +88,30 @@ func TestLegacyBinding_NormalizedIPsAndUnifiedRefs(t *testing.T) {
 			wantProved:  "",
 			wantMatched: true,
 		},
+		{
+			name: "conflicting UUIDs on same external IP fail closed [evoA, userB]",
+			rec:  state.DeploymentRecord{VMID: vmID, VMName: "qa-vm", VMIP: "192.0.2.13"},
+			vm:   &provision.VM{ID: vmID, Name: "qa-vm", InterfaceIDs: []string{iface1}, FloatingIP: "192.0.2.13"},
+			fips: []*provision.FloatingIP{
+				{ID: "33333333-3333-4333-8333-333333333333", Name: "fip-qa-vm-test", IPAddress: "192.0.2.13", State: "available"},
+				{ID: "44444444-4444-4444-8444-444444444444", Name: "user-ip", IPAddress: "192.0.2.13", State: "in_use", Interface: json.RawMessage(`{"id":"` + iface1 + `"}`)},
+			},
+			wantProved:  "",
+			wantMatched: true,
+			wantAmbig:   true,
+		},
+		{
+			name: "conflicting UUIDs on same external IP fail closed [userB, evoA]",
+			rec:  state.DeploymentRecord{VMID: vmID, VMName: "qa-vm", VMIP: "192.0.2.13"},
+			vm:   &provision.VM{ID: vmID, Name: "qa-vm", InterfaceIDs: []string{iface1}, FloatingIP: "192.0.2.13"},
+			fips: []*provision.FloatingIP{
+				{ID: "44444444-4444-4444-8444-444444444444", Name: "user-ip", IPAddress: "192.0.2.13", State: "in_use", Interface: json.RawMessage(`{"id":"` + iface1 + `"}`)},
+				{ID: "33333333-3333-4333-8333-333333333333", Name: "fip-qa-vm-test", IPAddress: "192.0.2.13", State: "available"},
+			},
+			wantProved:  "",
+			wantMatched: true,
+			wantAmbig:   true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -182,6 +206,50 @@ func TestFindRetainedFloatingIP_NormalizedAndContradictoryCases(t *testing.T) {
 			},
 			opts:         RetainedFloatingIPOptions{ReleaseIDs: []string{fipA}, ReleaseIPs: []string{"203.0.113.10"}},
 			wantRetained: false,
+		},
+		{
+			name: "recorded primary B in ReleaseIDs does not hide conflicting UUID A on same IP",
+			vm: &provision.VM{
+				ID:           vmID,
+				Name:         "web",
+				FloatingIP:   "203.0.113.20",
+				InterfaceIDs: []string{ifB},
+				InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+					{ID: fipB, IPAddress: "203.0.113.20"},
+				},
+			},
+			fips: []*provision.FloatingIP{
+				{ID: fipB, Name: "bound-b", IPAddress: "203.0.113.20", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+				{ID: fipA, Name: "conflict-a", IPAddress: "203.0.113.20", State: "in_use", VM: json.RawMessage(`{"id":"` + otherVM + `"}`)},
+			},
+			opts:         RetainedFloatingIPOptions{ReleaseIDs: []string{fipB}, ReleaseIPs: []string{"203.0.113.20"}},
+			wantRetained: true,
+			wantCandIDs:  []string{fipA},
+			wantUnknown:  true,
+		},
+		{
+			name: "second interface reporting UUID A while FIP list binds A to other VM keeps A strictly unconfirmed",
+			vm: &provision.VM{
+				ID:           vmID,
+				Name:         "web",
+				InterfaceIDs: []string{ifB, ifA},
+				InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+					{ID: fipB, IPAddress: "203.0.113.20"},
+					{ID: fipA, IPAddress: "203.0.113.10"},
+				},
+			},
+			fips: []*provision.FloatingIP{
+				{ID: fipB, Name: "bound-b", IPAddress: "203.0.113.20", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+				{ID: fipA, Name: "conflict-a", IPAddress: "203.0.113.10", State: "in_use", VM: json.RawMessage(`{"id":"` + otherVM + `"}`)},
+			},
+			ifaces: []*provision.Interface{
+				{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}, FloatingIP: &provision.IfaceFloatingIP{ID: fipB, IPAddress: "203.0.113.20"}},
+				{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: "203.0.113.10"}},
+			},
+			wantRetained: true,
+			wantBoundIDs: []string{fipB},
+			wantCandIDs:  []string{fipA},
+			wantUnknown:  true,
 		},
 	}
 
@@ -941,6 +1009,31 @@ func TestRetainedFloatingIPCheck_DeduplicatedAndPreviewPreserveBoundsCandidatesA
 	})
 	if len(conflictBounds) != 2 || conflictBounds[0].ID != fipB || conflictBounds[1].ID != fipC {
 		t.Fatalf("DedupFloatingIPs dropped conflicting UUID on same IP: %+v", conflictBounds)
+	}
+
+	// Same UUID appearing in both Bounds and Candidates must NOT be promoted to
+	// Bounds: contradictory/unconfirmed status wins and keeps the UUID once in Candidates.
+	contradicted := RetainedFloatingIPCheck{
+		Retained: true,
+		Bounds: []*provision.FloatingIP{
+			{ID: fipB, IPAddress: ipB},
+			{ID: fipA, IPAddress: ipA},
+		},
+		Candidates: []*provision.FloatingIP{
+			{ID: fipA, IPAddress: ipA},
+		},
+		Unknown: true,
+	}
+	cb, cc := contradicted.Deduplicated()
+	if len(cb) != 1 || cb[0].ID != fipB {
+		t.Fatalf("Deduplicated must exclude contradicted %s from bounds, got %+v", fipA, cb)
+	}
+	if len(cc) != 1 || cc[0].ID != fipA {
+		t.Fatalf("Deduplicated must keep contradicted %s once in candidates, got %+v", fipA, cc)
+	}
+	prior := contradicted.ToPrior()
+	if !prior.Retained || !prior.Unknown || !slices.Equal(prior.IDs, []string{fipB}) {
+		t.Fatalf("ToPrior must exclude contradicted %s from confirmed IDs and keep Unknown=true, got %+v", fipA, prior)
 	}
 
 	rec := &state.DeploymentRecord{

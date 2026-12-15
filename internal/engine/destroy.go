@@ -944,6 +944,70 @@ func (e *Engine) RecordLegacyFloatingIPFromList(rec *state.DeploymentRecord, vm 
 	return nil
 }
 
+// FIPBoundToVM reports whether f carries a live VM or interface binding to vm
+// without a contradictory binding to another VM or NAT gateway.
+func FIPBoundToVM(f *provision.FloatingIP, vm *provision.VM) bool {
+	if f == nil || vm == nil || f.OnNATGateway() {
+		return false
+	}
+	vmID := strings.TrimSpace(vm.ID)
+	if vmID == "" || f.BoundToOtherVM(vmID) {
+		return false
+	}
+	boundVMID, vmState := f.BoundVM()
+	if vmState == provision.RefID && strings.EqualFold(boundVMID, vmID) {
+		return true
+	}
+	boundIfID, ifState := f.BoundInterface()
+	if vmState == provision.RefEmpty && ifState == provision.RefID && containsFold(vm.InterfaceIDs, boundIfID) {
+		return true
+	}
+	fID := strings.TrimSpace(f.ID)
+	if fID != "" && vmState == provision.RefEmpty {
+		for _, in := range vm.ExternalAddresses().IfaceFIPs {
+			if in.ID != "" && strings.EqualFold(in.ID, fID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ConflictingExternalIPs returns the set of canonical external IP addresses
+// shared by two or more distinct non-empty floating IP UUIDs across fips and
+// ifaceFIPs.
+func ConflictingExternalIPs(fips []*provision.FloatingIP, ifaceFIPs ...provision.IfaceFloatingIP) map[string]bool {
+	uuidsByIP := map[string]map[string]bool{}
+	record := func(ip, id string) {
+		idKey := strings.ToLower(strings.TrimSpace(id))
+		if idKey == "" {
+			return
+		}
+		if kind, canon, _ := provision.ClassifyIP(ip); kind == provision.IPExternal {
+			if uuidsByIP[canon] == nil {
+				uuidsByIP[canon] = map[string]bool{}
+			}
+			uuidsByIP[canon][idKey] = true
+		}
+	}
+	for _, f := range fips {
+		if f == nil || f.OnNATGateway() {
+			continue
+		}
+		record(f.IPAddress, f.ID)
+	}
+	for _, in := range ifaceFIPs {
+		record(in.IPAddress, in.ID)
+	}
+	conflicts := map[string]bool{}
+	for canon, ids := range uuidsByIP {
+		if len(ids) > 1 {
+			conflicts[canon] = true
+		}
+	}
+	return conflicts
+}
+
 func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provision.FloatingIP, lost []state.LostFloatingIP, resolution *state.FloatingIPResolution) (proved *provision.FloatingIP, matched, ambiguous bool) {
 	// The oldest records have no VM name. An actual VM card read by
 	// the recorded ID may supply the name and interface IDs.
@@ -957,6 +1021,7 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 	if vmMatchesRec {
 		vmAddrs = vm.ExternalAddresses()
 	}
+	conflictingIPs := ConflictingExternalIPs(fips, vmAddrs.IfaceFIPs...)
 	for _, f := range fips {
 		if f == nil {
 			continue
@@ -992,6 +1057,11 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 		}
 		if !onVM || strings.TrimSpace(f.ID) == "" || f.OnNATGateway() {
 			continue
+		}
+		// Different non-empty UUIDs sharing the same external IP: never infer
+		// ownership across UUIDs by IP string match; fail closed as ambiguous.
+		if kind, canon, _ := provision.ClassifyIP(f.IPAddress); kind == provision.IPExternal && conflictingIPs[canon] {
+			return nil, true, true
 		}
 		if proved != nil && !strings.EqualFold(strings.TrimSpace(proved.ID), strings.TrimSpace(f.ID)) {
 			return nil, matched, true
@@ -1125,28 +1195,33 @@ func DedupFloatingIPs(fips []*provision.FloatingIP) []*provision.FloatingIP {
 
 // Deduplicated returns the deduplicated confirmed bounds and unconfirmed
 // candidates while preserving each entry's status and any UUID conflict on the
-// same external IP.
+// same external IP. When the same non-empty UUID has both confirmed and
+// contradictory/unconfirmed evidence, it is kept once as a candidate (never
+// promoted to confirmed).
 func (c RetainedFloatingIPCheck) Deduplicated() (bounds, candidates []*provision.FloatingIP) {
-	bounds = DedupFloatingIPs(c.AllBounds())
+	rawBounds := DedupFloatingIPs(c.AllBounds())
 	rawCands := DedupFloatingIPs(c.AllCandidates())
 	if len(rawCands) == 0 {
-		return bounds, nil
+		return rawBounds, nil
 	}
-	boundIDs := map[string]bool{}
-	boundIPs := map[string]bool{}
-	for _, b := range bounds {
-		if idKey := strings.ToLower(strings.TrimSpace(b.ID)); idKey != "" {
-			boundIDs[idKey] = true
+	candIDs := map[string]bool{}
+	for _, cand := range rawCands {
+		if idKey := strings.ToLower(strings.TrimSpace(cand.ID)); idKey != "" {
+			candIDs[idKey] = true
 		}
+	}
+	boundIPs := map[string]bool{}
+	for _, b := range rawBounds {
+		if idKey := strings.ToLower(strings.TrimSpace(b.ID)); idKey != "" && candIDs[idKey] {
+			continue
+		}
+		bounds = append(bounds, b)
 		if kind, canon, _ := provision.ClassifyIP(b.IPAddress); kind == provision.IPExternal {
 			boundIPs[canon] = true
 		}
 	}
 	for _, cand := range rawCands {
 		idKey := strings.ToLower(strings.TrimSpace(cand.ID))
-		if idKey != "" && boundIDs[idKey] {
-			continue
-		}
 		// Drop an IP-only candidate when the same external IP is already
 		// confirmed in bounds; keep candidates with a different non-empty UUID
 		// on the same IP so the conflict remains visible.
@@ -1165,11 +1240,12 @@ func (c RetainedFloatingIPCheck) ToPrior() PriorRetainedFIP {
 	if !c.Retained {
 		return PriorRetainedFIP{}
 	}
+	bounds, cands := c.Deduplicated()
 	out := PriorRetainedFIP{
 		Retained: true,
-		Unknown:  c.Unknown || c.Err != nil || len(c.AllCandidates()) > 0,
+		Unknown:  c.Unknown || c.Err != nil || len(cands) > 0,
 	}
-	for _, b := range c.AllBounds() {
+	for _, b := range bounds {
 		if b == nil {
 			continue
 		}
@@ -1207,17 +1283,31 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 			releaseIDSet[k] = true
 		}
 	}
+	// Keep two separate IP sets:
+	// 1) coveredIPSet: IPs already accounted for by ReleaseIDs/ExcludeIPs, used
+	//    only to suppress duplicate IP-only (empty-UUID) entries.
+	// 2) observedTargetIPs: every external IP observed on this target VM (even
+	//    when covered by a primary ReleaseID), used to detect contradictory
+	//    bindings or UUID conflicts involving a different non-empty UUID.
 	coveredIPSet := map[string]bool{}
+	observedTargetIPs := map[string]bool{}
+	noteObservedIP := func(raw string) {
+		if kind, canon, _ := provision.ClassifyIP(raw); kind == provision.IPExternal {
+			observedTargetIPs[canon] = true
+		}
+	}
 	if len(releaseIDSet) > 0 {
 		for _, raw := range opts.ReleaseIPs {
 			if kind, canon, _ := provision.ClassifyIP(raw); kind == provision.IPExternal {
 				coveredIPSet[canon] = true
+				observedTargetIPs[canon] = true
 			}
 		}
 	}
 	for _, raw := range opts.ExcludeIPs {
 		if kind, canon, _ := provision.ClassifyIP(raw); kind == provision.IPExternal {
 			coveredIPSet[canon] = true
+			observedTargetIPs[canon] = true
 		}
 	}
 
@@ -1229,6 +1319,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		if k := strings.ToLower(strings.TrimSpace(f.ID)); k != "" && releaseIDSet[k] {
 			if kind, canon, _ := provision.ClassifyIP(f.IPAddress); kind == provision.IPExternal {
 				coveredIPSet[canon] = true
+				observedTargetIPs[canon] = true
 			}
 			continue
 		}
@@ -1243,10 +1334,16 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		targetName = target.Name
 		vmIfaceIDs = slices.Clone(target.InterfaceIDs)
 		vmAddrs = target.ExternalAddresses()
+		for _, ip := range vmAddrs.ExternalIPs {
+			observedTargetIPs[ip] = true
+		}
 	}
 
 	var extraVMIFIPs []provision.IfaceFloatingIP
+	var allTargetIfaceFIPs []provision.IfaceFloatingIP
 	for _, in := range vmAddrs.IfaceFIPs {
+		noteObservedIP(in.IPAddress)
+		allTargetIfaceFIPs = append(allTargetIfaceFIPs, in)
 		if k := strings.ToLower(strings.TrimSpace(in.ID)); k != "" && releaseIDSet[k] {
 			if kind, canon, _ := provision.ClassifyIP(in.IPAddress); kind == provision.IPExternal {
 				coveredIPSet[canon] = true
@@ -1310,6 +1407,8 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 							IPAddress: strings.TrimSpace(in.FloatingIP.IPAddress),
 							State:     strings.TrimSpace(in.FloatingIP.State),
 						}
+						noteObservedIP(cp.IPAddress)
+						allTargetIfaceFIPs = append(allTargetIfaceFIPs, cp)
 						if k := strings.ToLower(cp.ID); k != "" && releaseIDSet[k] {
 							if kind, canon, _ := provision.ClassifyIP(cp.IPAddress); kind == provision.IPExternal {
 								coveredIPSet[canon] = true
@@ -1397,29 +1496,50 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		candidates = append(candidates, &cp)
 	}
 
-	matchesIfaceFIP := func(f *provision.FloatingIP) bool {
+	conflictingIPs := ConflictingExternalIPs(fips, allTargetIfaceFIPs...)
+
+	matchesIfaceByID := func(f *provision.FloatingIP) bool {
+		fID := strings.TrimSpace(f.ID)
+		if fID == "" {
+			return false
+		}
 		for _, in := range allIfaceFIPs {
-			if in.ID != "" && strings.EqualFold(strings.TrimSpace(f.ID), in.ID) {
-				return true
-			}
-			if provision.SameExternalIP(f.IPAddress, in.IPAddress) {
+			if in.ID != "" && strings.EqualFold(fID, in.ID) {
 				return true
 			}
 		}
 		return false
+	}
+	matchesIfaceByIPOnly := func(f *provision.FloatingIP) bool {
+		for _, in := range allIfaceFIPs {
+			if in.ID == "" && provision.SameExternalIP(f.IPAddress, in.IPAddress) {
+				return true
+			}
+		}
+		return false
+	}
+	matchesObservedTargetIP := func(f *provision.FloatingIP) bool {
+		kind, canon, _ := provision.ClassifyIP(f.IPAddress)
+		return kind == provision.IPExternal && observedTargetIPs[canon]
 	}
 
 	for _, f := range live {
 		fVMID, fVMState := f.BoundVM()
 		fIfID, fIfState := f.BoundInterface()
 		onTargetIface := fIfState == provision.RefID && containsFold(vmIfaceIDs, fIfID)
-		matchesTargetAddr := matchesIfaceFIP(f) || hasSameExternalIP(unaccountedExtIPs, f.IPAddress)
+		directIfaceID := matchesIfaceByID(f)
+		directBound := (fVMState == provision.RefID && targetID != "" && strings.EqualFold(fVMID, targetID)) ||
+			onTargetIface || directIfaceID
+		fKind, fCanon, _ := provision.ClassifyIP(f.IPAddress)
+		hasIPConflict := fKind == provision.IPExternal && conflictingIPs[fCanon]
+		matchesAnyTargetIP := matchesObservedTargetIP(f)
 
 		// Contradictory binding: f explicitly names another VM, yet also points
-		// to one of target's interfaces or matches an unaccounted external IP on
-		// target. Never auto-delete, never ignore: surface as unconfirmed.
+		// to one of target's interfaces, matches an interface FIP ID, or shares
+		// any external IP observed on target (even if another UUID covers that IP).
+		// Never auto-delete, never ignore: surface as unconfirmed candidate.
 		if f.BoundToOtherVM(targetID) {
-			if onTargetIface || matchesTargetAddr {
+			if onTargetIface || directIfaceID || matchesAnyTargetIP {
 				unknown = true
 				addCandidate(f)
 			}
@@ -1433,8 +1553,23 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 			continue
 		}
 
-		boundToTarget := (fVMState == provision.RefID && targetID != "" && strings.EqualFold(fVMID, targetID)) ||
-			onTargetIface || matchesTargetAddr
+		// When two distinct non-empty UUIDs share the same external IP, only a
+		// direct VM/interface/UUID binding confirms ownership; another UUID
+		// sharing the target's IP without a direct binding stays an unconfirmed
+		// conflicting candidate.
+		if hasIPConflict && strings.TrimSpace(f.ID) != "" {
+			if directBound {
+				addBound(f)
+				continue
+			}
+			if matchesAnyTargetIP {
+				unknown = true
+				addCandidate(f)
+				continue
+			}
+		}
+
+		boundToTarget := directBound || matchesIfaceByIPOnly(f) || hasSameExternalIP(unaccountedExtIPs, f.IPAddress)
 		if boundToTarget {
 			addBound(f)
 			continue
@@ -1461,11 +1596,12 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 	}
 
 	for _, in := range allIfaceFIPs {
-		if in.ID != "" && seenBoundIDs[strings.ToLower(in.ID)] {
+		idKey := strings.ToLower(strings.TrimSpace(in.ID))
+		if idKey != "" && (seenBoundIDs[idKey] || seenCandIDs[idKey]) {
 			continue
 		}
-		if in.ID == "" {
-			if kind, canon, _ := provision.ClassifyIP(in.IPAddress); kind == provision.IPExternal && seenBoundIPs[canon] {
+		if idKey == "" {
+			if kind, canon, _ := provision.ClassifyIP(in.IPAddress); kind == provision.IPExternal && (seenBoundIPs[canon] || hasCandidateIP(candidates, canon)) {
 				continue
 			}
 		}
@@ -1575,7 +1711,7 @@ func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File
 		}
 	}
 	plan.priorUnresolved = plan.prior.UnresolvedExcluding(releaseIDs...)
-	if plan.fipErr != nil {
+	if plan.fipErr != nil && (listErr != nil || len(plan.probe.FloatingIPResolutions) > 0) {
 		if !plan.probe.LegacyFloatingIPPending {
 			errToShow := plan.fipErr
 			if listErr != nil {

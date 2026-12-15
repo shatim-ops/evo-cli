@@ -63,6 +63,7 @@ type provisionReceiptCloud struct {
 	getVMErr             error
 	getVMCalls           int
 	failGetAfter         int
+	onGetVM              func()
 	createCount          int
 	createdIDs           []string
 	nextSeq              int
@@ -202,6 +203,7 @@ func (c *provisionReceiptCloud) GetVM(_ context.Context, id string) (*provision.
 	callNum := c.getVMCalls
 	getErr := c.getVMErr
 	failAfter := c.failGetAfter
+	hook := c.onGetVM
 	var found *provision.VM
 	for _, list := range c.vmsByProject {
 		for _, vm := range list {
@@ -213,6 +215,9 @@ func (c *provisionReceiptCloud) GetVM(_ context.Context, id string) (*provision.
 		}
 	}
 	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if getErr != nil && callNum > failAfter {
 		return nil, getErr
 	}
@@ -2207,6 +2212,27 @@ func TestDestroy_PrivateStateVMIPWithLiveUserFIPAndPurePrivateControl(t *testing
 			if strings.Contains(text, floatingIPRetainedField) {
 				t.Errorf("internal field leaked in answer: %s", text)
 			}
+			var finalAns map[string]any
+			if err := json.Unmarshal([]byte(text), &finalAns); err != nil {
+				t.Fatalf("decode final answer: %v\n%s", err, text)
+			}
+			fipFinal, _ := finalAns["floating_ip"].(string)
+			msgFinal, _ := finalAns["message"].(string)
+			if tc.withUserFIP {
+				if !strings.Contains(fipFinal, pubIP) || !strings.Contains(fipFinal, fipID) {
+					t.Errorf("final answer floating_ip = %q, want retained %s and %s (consistent with preview)", fipFinal, pubIP, fipID)
+				}
+				if tc.releaseIPSet && !tc.releaseIPVal {
+					if !strings.Contains(fipFinal, "release_ip=false") {
+						t.Errorf("final answer floating_ip = %q, want release_ip=false marker", fipFinal)
+					}
+					if !strings.Contains(msgFinal, "floating IP kept") {
+						t.Errorf("final answer message = %q, want floating IP kept note", msgFinal)
+					}
+				}
+			} else if fipFinal != "" {
+				t.Errorf("purely private VM final answer must not report floating_ip, got %q", fipFinal)
+			}
 			if tc.withUserFIP && !persistedBeforeDelete {
 				t.Errorf("expected FloatingIPRetained=true persisted before DeleteVMInProject")
 			}
@@ -2545,4 +2571,82 @@ func TestDestroyHeldContinuation_PersistsRetainedFIPBeforeDeleteAndFailsClosed(t
 			}
 		})
 	}
+
+	t.Run("final KeepFloatingIPRetained write error surfaces diagnostic warning without closing create receipt or repeating DELETE", func(t *testing.T) {
+		cloud, r, root, opened, held, _ := seedFixture(t, true)
+		dir := intent.Dir(root)
+		// Seed Held receipt as already carrying FloatingIPRetained=true from Step 1
+		// with VM in deleting state (so Step 2 sends 0 new VM DELETEs and only
+		// waits for 404 before settleHeld calls KeepFloatingIPRetained).
+		held.Held = true
+		if err := intent.MarkFloatingIPRetainedInfo(held, []string{fipID}, false); err != nil {
+			t.Fatal(err)
+		}
+		cloud.mu.Lock()
+		cloud.vmsByProject[projA][0].Status = "deleting"
+		cloud.getVMErr = clierrors.New(clierrors.CodeVMNotFound, "vm gone", "")
+		cloud.failGetAfter = 0
+		cloud.mu.Unlock()
+
+		heldPath := filepath.Join(dir, held.ID+".json")
+		var blockedPath string
+		t.Cleanup(func() {
+			if blockedPath != "" {
+				_ = os.RemoveAll(blockedPath)
+			}
+		})
+		// Block rewriting the Held receipt file after goesOn/listFIPs have run,
+		// right when WaitVMGone polls GetVM (so settleHeld hits a write error
+		// on KeepFloatingIPRetained).
+		cloud.onGetVM = func() {
+			if blockedPath != "" {
+				return
+			}
+			if err := os.Remove(heldPath); err != nil {
+				t.Errorf("remove held json %s: %v", heldPath, err)
+				return
+			}
+			if err := os.Mkdir(heldPath, 0o700); err != nil {
+				t.Errorf("mkdir at held json %s: %v", heldPath, err)
+				return
+			}
+			if err := os.WriteFile(filepath.Join(heldPath, "block"), []byte("x"), 0o600); err != nil {
+				t.Errorf("write blocker file: %v", err)
+				return
+			}
+			blockedPath = heldPath
+		}
+
+		text, isErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		if isErr {
+			t.Fatalf("expected non-error answer with diagnostic warning, got err=%v text=%s", isErr, text)
+		}
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(text), &ans); err != nil {
+			t.Fatalf("decode answer: %v\n%s", err, text)
+		}
+		warnStr, _ := ans["warning"].(string)
+		msgStr, _ := ans["message"].(string)
+		if !strings.Contains(warnStr, "could not update the retained floating IP receipt") {
+			t.Errorf("expected receipt write diagnostic in warning, got warning=%q full=%s", warnStr, text)
+		}
+		if !strings.Contains(msgStr, "WARNING:") {
+			t.Errorf("expected WARNING note in message, got message=%q", msgStr)
+		}
+		cloud.mu.Lock()
+		vmDeletes := cloud.deleteVMCalls
+		deletedFIPs := slices.Clone(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if vmDeletes != 0 {
+			t.Fatalf("expected 0 extra VM DELETE calls, got %d", vmDeletes)
+		}
+		if len(deletedFIPs) != 0 {
+			t.Fatalf("expected 0 FIP DELETE calls, got %v", deletedFIPs)
+		}
+		// The open provision create receipt must stay open (never closed when
+		// KeepFloatingIPRetained failed!).
+		if !slices.ContainsFunc(intent.Pending(dir), func(in intent.Intent) bool { return in.ID == opened.ID }) {
+			t.Fatalf("open create receipt %s must remain open after KeepFloatingIPRetained write error", opened.ID)
+		}
+	})
 }
