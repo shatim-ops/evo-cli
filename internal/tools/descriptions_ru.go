@@ -390,7 +390,9 @@ var toolsRU = map[string]toolRU{
 	},
 	"disk_delete": {
 		Short: "Удалить диск и все данные на нём (безвозвратно)",
-		Long:  "Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'.",
+		Long: "Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'. " +
+			"Живой диск требует подтверждения (1 DELETE); если диск уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); " +
+			"если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"disk_id": "UUID диска (список: evo disk list)",
 		},
@@ -466,7 +468,9 @@ var toolsRU = map[string]toolRU{
 	"vpc_route_delete": {
 		Short: "Удалить статический маршрут из VPC (асинхронно)",
 		Long: "Удалить статический маршрут из VPC по id маршрута (список: 'evo vpc routes <vpc-id>'). " +
-			"Операция асинхронная: ход — 'evo vpc operation <operation-id>'.",
+			"Операция асинхронная: ход — 'evo vpc operation <operation-id>'. " +
+			"Живой маршрут требует подтверждения (1 DELETE); если маршрут уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); " +
+			"если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"route_id": "UUID статического маршрута (список: evo vpc routes), обязательный",
 			"vpc_id":   "UUID VPC (обязательный)",
@@ -521,7 +525,9 @@ var toolsRU = map[string]toolRU{
 		Long: "Освободить (удалить) публичный IP: адрес уходит из проекта. Адрес задаётся аргументом <id> " +
 			"или флагом --ip-address. Адрес, занятый ВМ, не освобождается: сначала отвяжите его или удалите ВМ " +
 			"('evo vm delete'). Адрес SNAT-шлюза тоже не освобождается: он удаляется вместе со шлюзом " +
-			"('evo snat delete').",
+			"('evo snat delete'). Живой адрес требует подтверждения (1 DELETE); если адрес уже удаляется — " +
+			"status=deleting (already_deleting=true, 0 DELETE, без вопроса); если удалён или отсутствует — " +
+			"already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"id":         "UUID floating IP (список: evo vpc fips). Нужен id или ip_address, не оба",
 			"ip_address": "Публичный IP-адрес, например 203.0.113.11 (вместо аргумента <id>)",

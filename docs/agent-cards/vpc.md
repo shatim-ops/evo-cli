@@ -33,3 +33,4 @@ Filters of the lists (the rule of the `evo` skill): `list_subnets` — zone, sta
 ## Notes
 
 - After an interrupted `vpc_route_create`, check the destination CIDR in `vpc_routes` for the original `vpc_id`. An empty list immediately after an interruption does not prove that creation failed. Send `retry_confirmation` only after the person explicitly approves one additional send.
+- `release_floating_ip` and `vpc_route_delete`: live resource asks for consent (1 DELETE); `deleting` returns `status=deleting` (`already_deleting=true`, 0 DELETE, no prompt); `deleted` or absent returns `already_deleted` (0 DELETE, no prompt).

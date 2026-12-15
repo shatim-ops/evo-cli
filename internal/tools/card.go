@@ -130,8 +130,11 @@ const networkRetryCard = "An empty list immediately after an interruption does n
 // fact without which a call is wrong or dangerous is the tool's description
 // instead; a recipe of a task is neither.
 var cardNotes = map[string][]string{
-	"dns":  {"After an interrupted `dns_record_create`, check `dns_records` with the original `zone_id`, name and record type. " + networkRetryCard},
-	"vpc":  {"After an interrupted `vpc_route_create`, check the destination CIDR in `vpc_routes` for the original `vpc_id`. " + networkRetryCard},
+	"dns": {"After an interrupted `dns_record_create`, check `dns_records` with the original `zone_id`, name and record type. " + networkRetryCard},
+	"vpc": {
+		"After an interrupted `vpc_route_create`, check the destination CIDR in `vpc_routes` for the original `vpc_id`. " + networkRetryCard,
+		"`release_floating_ip` and `vpc_route_delete`: live resource asks for consent (1 DELETE); `deleting` returns `status=deleting` (`already_deleting=true`, 0 DELETE, no prompt); `deleted` or absent returns `already_deleted` (0 DELETE, no prompt).",
+	},
 	"snat": {"After an interrupted `snat_create`, check the gateway name, Public sNAT type and zone ID with `snat_list`. " + networkRetryCard},
 	"vm": {
 		"Give the owner the relative `access_file` path when present and do not read the password file. Over HTTP, supply the owner’s public SSH key in the image’s key field.",
@@ -141,6 +144,7 @@ var cardNotes = map[string][]string{
 	},
 	"disk": {
 		"`disk_get` takes a disk_id UUID. It reads one disk card, after checking project membership on a restricted server. Missing facts appear in not_checked. A reported false flag and an empty vms list are known values.",
+		"`disk_delete`: live disk asks for consent (1 DELETE); `deleting` returns `status=deleting` (`already_deleting=true`, 0 DELETE, no prompt); `deleted` or absent returns `already_deleted` (0 DELETE, no prompt).",
 	},
 	"stack": {"`access_files` lists local VM access files by step. Give these paths to the owner and do not read the password files. Poll `stack_status` with the same job ID to recover them."},
 	"auth": {

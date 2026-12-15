@@ -904,7 +904,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 				// exact VM.
 				ownedOrFree = unconfirmedFIPDeletable(fip, rec.VMID)
 			}
-			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !ownedOrFree {
+			if err != nil || fip == nil || fip.ID != fipID || DeletingState(fip.EffectiveState()) || fip.OnNATGateway() || !ownedOrFree {
 				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 			}
 		}
