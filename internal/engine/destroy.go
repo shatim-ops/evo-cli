@@ -574,6 +574,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		e.Printer.Warning(fipErr.Error())
 	}
 	if retainedNotice != "" {
+		e.Printer.StepDone(retainedNotice)
 		e.Printer.Warning(retainedNotice)
 	}
 	if addressHint != "" {

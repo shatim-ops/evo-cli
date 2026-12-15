@@ -3586,7 +3586,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// VMs with the name, the first the list gave used to be deleted (R-03).
 	var target *provision.VM
 	var byName []*provision.VM
+	allHaveID := true
 	for _, v := range vms {
+		if v == nil || strings.TrimSpace(v.ID) == "" {
+			allHaveID = false
+		}
+		if v == nil {
+			continue
+		}
 		if vmID != "" && v.ID == vmID {
 			target = v
 			break
@@ -3701,9 +3708,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// ListVMsInProject succeeded completely and did not contain vmID;
 			// mark the internal absence proof separately from public H9
 			// NOT_FOUND so settleHeld never confuses local errors (e.g.
-			// unreadable state.json) with confirmed deletion.
+			// unreadable state.json) or rows without IDs with confirmed deletion.
 			fields := map[string]any{}
-			if vmID != "" {
+			if vmID != "" && allHaveID {
 				fields[boundAbsentConfirmedField] = true
 			}
 			return answered(errAnswer(boundDeleteNotFound("destroy", ref), fields), true), nil

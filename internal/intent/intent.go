@@ -997,6 +997,14 @@ func CloseErr(in Intent, out history.Outcome) error {
 	return in.removeFilesErr()
 }
 
+// Discard removes an open intent receipt without appending a journal line.
+// Used when a repeated no-mutation call reuses an existing open cleanup receipt
+// so neither the receipt file nor its live journal entry is duplicated or cleared.
+func Discard(in Intent) {
+	defer releaseOwner(in)
+	_ = in.removeFilesErr()
+}
+
 // journal writes the line of what is known now of the record in, before
 // the record changes: a process killed between the two leaves the line
 // and the record, not neither («Риск», conclusion 296, У4). A line that

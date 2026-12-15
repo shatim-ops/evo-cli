@@ -273,13 +273,19 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 					rec.Target = "vm_id=" + vmID
 				}
 			}
-			// On a repeated destroy of an already-deleted VM, preserve an
-			// existing open retained-FIP receipt untouched (same file, Intent ID,
-			// SHA-256, StartedAt) instead of replacing it with a new receipt
-			// whenever the existing receipt already covers all retained FIPs
-			// and nothing new was released.
+			// On a repeated destroy of an already-deleted VM with no new cloud
+			// mutations, preserve an existing open retained-FIP receipt
+			// untouched (same file, Intent ID, SHA-256, StartedAt) instead of
+			// duplicating receipts or live unknown journal entries whenever
+			// the existing receipt already covers all retained FIPs.
 			if out.Result == history.AlreadyDeleted && len(releasedIDs) == 0 && r.hasCoveringRetainedDestroy(dir, rec, ret) {
 				intent.Close(rec, out)
+				return
+			}
+			if out.Result == history.Unknown && answerStatus(answer) == "already_deleted" &&
+				len(releasedIDs) == 0 && !rec.Sent && !callSent(ctx) &&
+				r.hasCoveringRetainedDestroy(dir, rec, ret) {
+				intent.Discard(rec)
 				return
 			}
 			rec.Sent = rec.Sent || callSent(ctx)
@@ -436,6 +442,19 @@ func sameRetainedFloatingIP(in intent.Intent, remaining engine.PriorRetainedFIP)
 	return true
 }
 
+func boundHeldDeletedOutcome(in intent.Intent, out history.Outcome) history.Outcome {
+	terminalOut := out
+	terminalOut.Result = history.Deleted
+	terminalOut.Reason = ""
+	terminalOut.CleanupPending = true
+	if terminalOut.ResourceID == "" {
+		if _, id, ok := strings.Cut(in.Target, "="); ok && id != "" {
+			terminalOut.ResourceID = id
+		}
+	}
+	return terminalOut
+}
+
 // recordBoundHeldDeletedOutcome records the terminal deletion outcome for a
 // project-bound Held retained-FIP delete receipt once the allowed project's
 // full list confirms the resource is gone. When the receipt's retained FIP set
@@ -445,6 +464,14 @@ func (r *Registry) recordBoundHeldDeletedOutcome(dir string, in intent.Intent, r
 	if !sameRetainedFloatingIP(in, remaining) {
 		return intent.KeepFloatingIPRetained(in, remaining.IDs, remaining.Unknown, out)
 	}
+	r.recordBoundHeldDeletedJournal(dir, in, out)
+	return nil
+}
+
+// recordBoundHeldDeletedJournal appends a single terminal deleted journal line
+// for a project-bound Held delete receipt only while it is still live in
+// history, leaving the receipt file untouched on disk.
+func (r *Registry) recordBoundHeldDeletedJournal(dir string, in intent.Intent, out history.Outcome) {
 	project := projectscope.Canonical(in.ProjectID)
 	j, err := history.ReadSelected(history.DirOf(dir), r.historyCheck, func(p string) bool {
 		return projectscope.Canonical(p) == project
@@ -458,11 +485,10 @@ func (r *Registry) recordBoundHeldDeletedOutcome(dir string, in intent.Intent, r
 			}
 		}
 		if !isLive {
-			return nil
+			return
 		}
 	}
 	intent.RecordOutcome(in, out)
-	return nil
 }
 
 // settleRetainedDestroy retires earlier Ended destroy intents for the same VM
@@ -2051,7 +2077,8 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		if c, isCreate := createdOf(name); isCreate && c.id != "" && out.ResourceID != "" {
 			done.AcceptedID = out.ResourceID
 		}
-		if _, isDelete := deleteOf(name); isDelete && (in.FloatingIPRetained || answerFloatingIPRetained(answer)) {
+		_, isDelete := deleteOf(name)
+		if isDelete && (in.FloatingIPRetained || answerFloatingIPRetained(answer)) {
 			priorRet := engine.PriorRetainedFIP{
 				Retained: in.FloatingIPRetained,
 				IDs:      in.RetainedFloatingIPIDs,
@@ -2063,16 +2090,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				if !isErr && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
 					writeErr = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
 				} else if r.projectBound && isErr && answerBoundAbsentConfirmed(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
-					terminalOut := out
-					terminalOut.Result = history.Deleted
-					terminalOut.Reason = ""
-					terminalOut.CleanupPending = true
-					if terminalOut.ResourceID == "" {
-						if _, id, ok := strings.Cut(in.Target, "="); ok && id != "" {
-							terminalOut.ResourceID = id
-						}
-					}
-					writeErr = r.recordBoundHeldDeletedOutcome(dir, in, remainingRet, terminalOut)
+					writeErr = r.recordBoundHeldDeletedOutcome(dir, in, remainingRet, boundHeldDeletedOutcome(in, out))
 				} else if !sameRetainedFloatingIP(in, remainingRet) {
 					writeErr = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
 				}
@@ -2082,6 +2100,13 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				forgetPending(ctx)
 				continue
 			}
+		}
+		if isDelete && r.projectBound && isErr && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
+			if answerBoundAbsentConfirmed(answer) {
+				r.recordBoundHeldDeletedJournal(dir, in, boundHeldDeletedOutcome(in, out))
+			}
+			forgetPending(ctx)
+			continue
 		}
 		intent.Close(in, out)
 		if !answerRulesOnlyDestroy(answer) {
