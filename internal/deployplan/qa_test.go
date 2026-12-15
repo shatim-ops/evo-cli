@@ -65,7 +65,12 @@ func (applyCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provisi
 	return &provision.VM{ID: testMadeVMID}, nil
 }
 func (applyCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{ID: id}, nil
+	return &provision.VMDetail{
+		ID: id,
+		Interfaces: []provision.VMInterface{
+			{ID: "00000000-0000-4000-8000-000000000101", Primary: true, Type: "regular"},
+		},
+	}, nil
 }
 
 // Cancelled while waiting for the new VM: the error must name it, or the

@@ -27,6 +27,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -2174,23 +2175,33 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 	}
 }
 
+type vmDetailOverrideCloud struct {
+	provision.CloudAPI
+	onGetVMDetail func(ctx context.Context, vmID string) (*provision.VMDetail, error)
+}
+
+func (c *vmDetailOverrideCloud) GetVMDetail(ctx context.Context, vmID string) (*provision.VMDetail, error) {
+	return c.onGetVMDetail(ctx, vmID)
+}
+
 // End-to-end regression matrix for the unambiguous primary interface invariant
 // in deploy_apply across MCP (wait=true, wait=false) and CLI (deploy apply --yes):
 //   - primary configurations: [false, false], [true, true], empty primary ID,
-//     and positive control [false, true]
+//     and positive control [false, true], plus private-plan unavailable-primary
+//     cases (GetVMDetail API error, nil detail, nil interfaces, empty interfaces)
 //   - network modes: public plan (FloatingIP=true) with existing FIP on an
 //     interface, public plan without FIP attached, and private plan
 //     (FloatingIP=false) with configured ports
 //   - lifecycle flows: initial VM creation (mock returns running) and
 //     continuation of an existing VM after deploy_apply(wait=false)
 //
-// Ambiguous configurations must fail immediately with API_ERROR (status=partial,
-// saved plan retained, no public_ip, no ssh, no status=running) with 0 TCP 22
-// probes, 0 SSH connects, 0 POST /api/v1/floating-ips, and 0 security group
-// rule opens; a single explicit primary=true interface must succeed across all
-// callers, open configured ports, remove the completed plan, and reserve any
-// new FIP strictly on the explicit primary interface (or 0 FIPs for a private
-// plan).
+// Ambiguous or unconfirmed configurations must fail immediately with API_ERROR
+// (status=partial, saved plan retained, no public_ip, no floating_ip_id, no ssh,
+// no status=running) with 0 TCP 22 probes, 0 SSH connects, 0 POST /api/v1/floating-ips,
+// and 0 security group rule opens; a single explicit primary=true interface must
+// succeed across all callers, open configured ports, remove the completed plan,
+// and reserve any new FIP strictly on the explicit primary interface (or 0 FIPs
+// for a private plan).
 func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 	prevLang := i18n.Lang()
 	prevWait := deployplan.SSHPortWait
@@ -2216,9 +2227,12 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 	)
 
 	primaryCases := []struct {
-		name      string
-		buildCard func(hasFIP bool) string
-		wantOK    bool
+		name        string
+		buildCard   func(hasFIP bool) string
+		detailErr   bool
+		nilDetail   bool
+		privateOnly bool
+		wantOK      bool
 	}{
 		{
 			name: "none_primary",
@@ -2275,6 +2289,34 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 			},
 			wantOK: true,
 		},
+		{
+			name:        "get_vm_detail_error",
+			detailErr:   true,
+			privateOnly: true,
+			wantOK:      false,
+		},
+		{
+			name:        "detail_nil",
+			nilDetail:   true,
+			privateOnly: true,
+			wantOK:      false,
+		},
+		{
+			name: "interfaces_nil",
+			buildCard: func(bool) string {
+				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running"}`
+			},
+			privateOnly: true,
+			wantOK:      false,
+		},
+		{
+			name: "interfaces_empty",
+			buildCard: func(bool) string {
+				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[]}`
+			},
+			privateOnly: true,
+			wantOK:      false,
+		},
 	}
 
 	networkModes := []struct {
@@ -2293,6 +2335,9 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 	for _, flow := range flows {
 		for _, nm := range networkModes {
 			for _, pc := range primaryCases {
+				if pc.privateOnly && nm.floatingIP {
+					continue
+				}
 				for _, caller := range callers {
 					t.Run(flow+"/"+nm.name+"/"+pc.name+"/"+caller, func(t *testing.T) {
 						w, _ := withJSONWorld(t)
@@ -2308,9 +2353,13 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 						var mu sync.Mutex
 						vmExists := false
 						vmState := "running"
-						tcp22, sshConnects, fipCreates, sgRuleLists, sgRuleCreates := 0, 0, 0, 0, 0
+						inVMDetail := false
+						tcp22, sshConnects, fipCreates, sgRuleLists, sgRuleCreates, detailCalls := 0, 0, 0, 0, 0, 0
 						var createdForIfaces []string
-						vmCard := pc.buildCard(nm.hasFIP)
+						vmCard := `{"id":"` + vmUUID + `","name":"web-qa","state":"running"}`
+						if pc.buildCard != nil {
+							vmCard = pc.buildCard(nm.hasFIP)
+						}
 
 						prevDial := deployplan.DialSSH
 						deployplan.DialSSH = func(context.Context, string, time.Duration) error {
@@ -2326,6 +2375,35 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 							e, err := prevEngine(o)
 							if err != nil {
 								return nil, err
+							}
+							if pc.nilDetail || pc.detailErr {
+								baseCloud := e.Cloud
+								e.Cloud = &vmDetailOverrideCloud{
+									CloudAPI: baseCloud,
+									onGetVMDetail: func(ctx context.Context, id string) (*provision.VMDetail, error) {
+										mu.Lock()
+										st := vmState
+										if st == "running" {
+											detailCalls++
+										}
+										mu.Unlock()
+										if st != "running" {
+											return baseCloud.GetVMDetail(ctx, id)
+										}
+										if pc.nilDetail {
+											return nil, nil
+										}
+										mu.Lock()
+										inVMDetail = true
+										mu.Unlock()
+										defer func() {
+											mu.Lock()
+											inVMDetail = false
+											mu.Unlock()
+										}()
+										return baseCloud.GetVMDetail(ctx, id)
+									},
+								}
 							}
 							e.SSHDial = func(context.Context, string) error {
 								mu.Lock()
@@ -2363,9 +2441,16 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 									mu.Lock()
 									st := vmState
+									failDetail := pc.detailErr && inVMDetail
+									if st == "running" && !pc.detailErr && !pc.nilDetail {
+										detailCalls++
+									}
 									mu.Unlock()
 									if st != "running" {
 										return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`"}`), nil
+									}
+									if failDetail {
+										return consentJSON(http.StatusBadRequest, `{"message":"compute API unavailable"}`), nil
 									}
 									return consentJSON(http.StatusOK, vmCard), nil
 								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
@@ -2440,8 +2525,8 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
 									t.Fatalf("MCP %s got isErr=%v %s, want API_ERROR + status=partial", caller, reply.isErr, reply.text)
 								}
-								if got["public_ip"] != nil || got["ssh"] != nil || got["status"] == "running" {
-									t.Fatalf("MCP %s leaked public_ip/ssh/running on ambiguous primary: %s", caller, reply.text)
+								if got["public_ip"] != nil || got["ssh"] != nil || got["floating_ip_id"] != nil || got["status"] == "running" {
+									t.Fatalf("MCP %s leaked public_ip/floating_ip_id/ssh/running on ambiguous primary: %s", caller, reply.text)
 								}
 							} else if nm.floatingIP {
 								if reply.isErr || got["status"] != "running" || got["public_ip"] != vmIP {
@@ -2476,8 +2561,8 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != "partial" {
 									t.Fatalf("CLI envelope=%+v ok=%v, want API_ERROR + status=partial\nstderr=%s", env, ok, stderr)
 								}
-								if env.Details["public_ip"] != nil || env.Details["ssh"] != nil {
-									t.Fatalf("CLI leaked public_ip/ssh on ambiguous primary: %+v", env.Details)
+								if env.Details["public_ip"] != nil || env.Details["ssh"] != nil || env.Details["floating_ip_id"] != nil {
+									t.Fatalf("CLI leaked public_ip/floating_ip_id/ssh on ambiguous primary: %+v", env.Details)
 								}
 							} else if nm.floatingIP {
 								if code != 0 {
@@ -2509,9 +2594,12 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 
 						mu.Lock()
 						gotTCP, gotSSH, gotFIPs := tcp22, sshConnects, fipCreates
-						gotSGLists, gotSGCreates := sgRuleLists, sgRuleCreates
+						gotSGLists, gotSGCreates, gotDetailCalls := sgRuleLists, sgRuleCreates, detailCalls
 						gotIfaces := append([]string(nil), createdForIfaces...)
 						mu.Unlock()
+						if gotDetailCalls == 0 {
+							t.Fatalf("expected GetVMDetail to be called at least once")
+						}
 						if !pc.wantOK {
 							if gotTCP != 0 || gotSSH != 0 || gotFIPs != 0 || gotSGLists != 0 || gotSGCreates != 0 {
 								t.Fatalf("ambiguous primary side effects tcp22=%d ssh=%d createFIP=%d sgList=%d sgAdd=%d, want all 0",

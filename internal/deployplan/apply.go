@@ -728,6 +728,10 @@ poll:
 	}
 	show.done(i18n.Tf("VM %s is running", "ВМ %s запущена", plan.VM.Name))
 
+	if ctx.Err() != nil {
+		return interrupted("", "", false)
+	}
+
 	// --- Floating IP ---
 	var lostFIP state.LostFloatingIP
 	fip := ensureFloatingIP(ctx, cloud, plan, vm.ID, &lostFIP, cli)
@@ -735,6 +739,19 @@ poll:
 	var lostName string
 	if lostFIP.ID == "" {
 		lostName = lostFIP.Name
+	}
+	if ctx.Err() != nil {
+		// The steps below would only fail on the cancelled context and
+		// report a half-done VM as "running".
+		pubIP := ""
+		if fip.verified {
+			pubIP = ip
+		}
+		r, err := interrupted(pubIP, fipID, fip.verified)
+		if r != nil {
+			r.LostFloatingIP, r.FIPReceipt = lostName, lostFIP
+		}
+		return r, err
 	}
 	if fip.err != nil {
 		var needApproval *FloatingIPApprovalRequiredError
@@ -753,19 +770,6 @@ poll:
 	}
 	if fip.verified && ip != "" {
 		show.done(i18n.Tf("Public IP %s", "Публичный IP %s", ip))
-	}
-	if ctx.Err() != nil {
-		// The steps below would only fail on the cancelled context and
-		// report a half-done VM as "running".
-		pubIP := ""
-		if fip.verified {
-			pubIP = ip
-		}
-		r, err := interrupted(pubIP, fipID, fip.verified)
-		if r != nil {
-			r.LostFloatingIP, r.FIPReceipt = lostName, lostFIP
-		}
-		return r, err
 	}
 
 	// --- Wait until SSH (port 22) is actually reachable, so the agent's very
@@ -1206,7 +1210,17 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		}
 	}
 	if !plan.Network.FloatingIP {
-		return fipOutcome{verified: true}
+		if err != nil {
+			return fipOutcome{
+				err: clierrors.Wrap(clierrors.CodeAPIError,
+					i18n.Tf("could not confirm primary interface of VM %s",
+						"не удалось подтвердить основной интерфейс ВМ %s", strconv.Quote(vmID)),
+					primaryUnconfirmedHint(plan.PlanID, vmID, cli), err),
+			}
+		}
+		return fipOutcome{
+			err: noPrimaryInterfaceError(vmID, "", plan.PlanID, cli, false),
+		}
 	}
 
 	// Reuse a floating IP already recorded for this plan's VM (e.g. discovered
