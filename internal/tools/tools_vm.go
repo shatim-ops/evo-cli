@@ -443,6 +443,10 @@ func (s *Registry) handleVMList(ctx context.Context, args map[string]any) (strin
 	}
 	out := make([]map[string]any, 0, len(vms))
 	for _, v := range vms {
+		if v == nil {
+			out = append(out, map[string]any{})
+			continue
+		}
 		row := map[string]any{
 			"id":    v.ID,
 			"name":  v.Name,

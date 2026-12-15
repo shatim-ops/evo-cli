@@ -3575,32 +3575,42 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	tok, err := eng.Auth.Token(ctx)
 	if err != nil {
-		return nil, err
+		return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 	}
 	eng.Cloud.SetToken(tok.Value)
 	vms, err := eng.Cloud.ListVMsInProject(ctx, projectID)
 	if err != nil {
-		return nil, err
+		return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 	}
 	// vm_id wins; a name is taken only when one VM has it. Of several
 	// VMs with the name, the first the list gave used to be deleted (R-03).
 	var target *provision.VM
+	var matchedTargets []*provision.VM
 	var byName []*provision.VM
-	allHaveID := true
+	idScan := newListIDScan(vmID, len(vms))
 	for _, v := range vms {
-		if v == nil || strings.TrimSpace(v.ID) == "" {
-			allHaveID = false
-		}
 		if v == nil {
+			idScan.markInvalid()
 			continue
 		}
-		if vmID != "" && v.ID == vmID {
-			target = v
-			break
+		if vmID != "" {
+			if idScan.observe(v.ID, true) {
+				matchedTargets = append(matchedTargets, v)
+				continue
+			}
 		}
 		if name != "" && v.Name == name {
 			byName = append(byName, v)
 		}
+	}
+	if len(matchedTargets) > 1 {
+		return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("ambiguous VM list: %d VMs match ID %s; nothing was deleted", "неоднозначный список ВМ: %d ВМ совпадают с ID %s; ничего не удалено", len(matchedTargets), quoteCloud(vmID)),
+			i18n.T("List the project's VMs with vm_list and try again.", "Проверьте список ВМ проекта через vm_list и повторите попытку.")),
+			map[string]any{stateReadErrorField: true}), true), nil
+	}
+	if len(matchedTargets) == 1 {
+		target = matchedTargets[0]
 	}
 	if target == nil && len(byName) > 1 {
 		cands := make([]map[string]any, 0, len(byName))
@@ -3672,8 +3682,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				target, alreadyGone = &provision.VM{ID: vmID}, true
 			case gerr != nil:
 				// Not "no VM matching": the cloud did not say the VM is gone.
-				return nil, fmt.Errorf("VM %s is not in this project's VM list, and asking for it by ID failed (%w); "+
-					"nothing was deleted and its local record is kept — call destroy again", vmID, gerr)
+				return answered(errAnswer(fmt.Errorf("VM %s is not in this project's VM list, and asking for it by ID failed (%w); "+
+					"nothing was deleted and its local record is kept — call destroy again", vmID, gerr),
+					map[string]any{stateReadErrorField: true}), true), nil
 			}
 		}
 		if target == nil && vmID != "" {
@@ -3708,9 +3719,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// ListVMsInProject succeeded completely and did not contain vmID;
 			// mark the internal absence proof separately from public H9
 			// NOT_FOUND so settleHeld never confuses local errors (e.g.
-			// unreadable state.json) or rows without IDs with confirmed deletion.
+			// unreadable state.json) or rows without valid unique IDs with
+			// confirmed deletion.
 			fields := map[string]any{}
-			if vmID != "" && allHaveID {
+			if vmID != "" && idScan.canConfirmAbsence() {
 				fields[boundAbsentConfirmedField] = true
 			}
 			return answered(errAnswer(boundDeleteNotFound("destroy", ref), fields), true), nil
@@ -3737,9 +3749,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	sf, readErr := state.Read(statePath)
 	if readErr != nil {
 		if s.projectBound {
-			return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
+			return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
 		}
-		if vmID != "" && target.ID == vmID && !alreadyGone {
+		if vmID != "" && sameResourceID(target.ID, vmID) && !alreadyGone {
 			// The exact VM was listed in this project. Its card can be shown
 			// without assuming anything about the unreadable local receipts.
 			preview := destroyTargetPreview(target, false, projectID, releaseIP, false, &fipRec, "", "", nil)
@@ -3747,15 +3759,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			preview["message"] = i18n.T("The VM is visible in the project. Ask the person to restore this directory's state before deleting it so its address and port rules can be checked.",
 				"ВМ видна в проекте. Попросите пользователя восстановить состояние этого каталога перед удалением, чтобы проверить адрес и правила портов.")
 			preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, nil, readErr)
-			return &Plan{Preview: preview, Execute: func(context.Context) (string, bool) { return errResult(readErr), true }}, nil
+			return &Plan{Preview: preview, Execute: func(context.Context) (string, bool) {
+				return errAnswer(readErr, map[string]any{stateReadErrorField: true}), true
+			}}, nil
 		}
-		return nil, readErr
+		return answered(errAnswer(readErr, map[string]any{stateReadErrorField: true}), true), nil
 	}
 	{
 		var ids []string
 		hasResolution, otherMaker := false, false
 		for _, d := range sf.Deployments {
-			if d.VMID == target.ID {
+			if sameResourceID(d.VMID, target.ID) {
 				if d.ProjectID != "" && d.ProjectID != projectID {
 					if s.projectBound {
 						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
@@ -4713,7 +4727,7 @@ func pinLegacyDestroyProject(path, vmID, project string) error {
 	changed := false
 	for i := range sf.Deployments {
 		d := &sf.Deployments[i]
-		if d.VMID == vmID && d.ProjectID == "" && d.CleanupProjectID == "" {
+		if sameResourceID(d.VMID, vmID) && d.ProjectID == "" && d.CleanupProjectID == "" {
 			d.CleanupProjectID = project
 			changed = true
 		}
@@ -4730,7 +4744,7 @@ func checkTargetDestroySnapshot(eng *engine.Engine, before, now *state.File, pro
 	records := func(sf *state.File) []state.DeploymentRecord {
 		var matches []state.DeploymentRecord
 		for _, d := range sf.Deployments {
-			if d.VMID == target.VMID {
+			if sameResourceID(d.VMID, target.VMID) {
 				matches = append(matches, d)
 			}
 		}
@@ -5067,7 +5081,7 @@ func markDestroying(statePath, projectID string, target *provision.VM, fipRec *s
 	stateErr := state.Update(statePath, stateLockWait, func(sf *state.File) error {
 		marked := false
 		for _, d := range sf.Deployments {
-			if d.VMID != target.ID {
+			if !sameResourceID(d.VMID, target.ID) {
 				continue
 			}
 			d.Status, d.UpdatedAt = "destroying", now
@@ -5131,7 +5145,7 @@ func recordedVM(statePath, vmID string) (bool, state.DeploymentRecord) {
 		return false, state.DeploymentRecord{}
 	}
 	for _, d := range sf.Deployments {
-		if d.VMID == vmID {
+		if sameResourceID(d.VMID, vmID) {
 			return true, d
 		}
 	}
@@ -5759,6 +5773,9 @@ func errAnswer(err error, fields map[string]any) string {
 	// takes it out, so 409 and 422 answer alike (CMP-7).
 	if st >= 400 && st < 600 {
 		res[apiStatusField] = st
+	}
+	if provision.IsIncompleteList(err) {
+		res[stateReadErrorField] = true
 	}
 	if _, ok := res["hint"]; !ok {
 		if h := uncodedHint(err, reason); h != "" {

@@ -389,7 +389,7 @@ func (r *Registry) hasCoveringRetainedDestroy(dir string, current intent.Intent,
 	}
 	wantUnknown := ret.Unknown || len(ret.IDs) == 0
 	for _, in := range records {
-		if in.ID == current.ID || in.Tool != current.Tool || in.Target != current.Target || !in.FloatingIPRetained {
+		if in.ID == current.ID || in.Tool != current.Tool || !sameIntentTarget(in.Target, current.Target) || !in.FloatingIPRetained {
 			continue
 		}
 		if in.InFlight() || in.StartedAt.After(current.StartedAt) {
@@ -662,7 +662,7 @@ func (r *Registry) hasRetainedFIPDestroyIntent(ctx context.Context, projectID, v
 		if in.Counts && !in.Sent && !in.Ended && !in.Held && !in.InFlight() {
 			continue
 		}
-		if !((wantTarget != "" && in.Target == wantTarget) || (in.Target == "" && vmName != "" && in.Name == vmName)) {
+		if !((wantTarget != "" && sameIntentTarget(in.Target, wantTarget)) || (in.Target == "" && vmName != "" && in.Name == vmName)) {
 			continue
 		}
 		if !r.matchesRecord(matchCtx, in, eng) {
@@ -2036,14 +2036,14 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		// operation makes (a restore: the copy and the new disk) is of
 		// the call that names the same — another disk of the same copy
 		// is another operation («Риск», conclusion 176, У4).
-		if (in.Name == resource && in.Target == target && (resource != "" || target != "")) ||
+		if (in.Name == resource && sameIntentTarget(in.Target, target) && (resource != "" || target != "")) ||
 			(in.Name == "" && answerNames(answer, in.Target)) ||
 			(in.Name == resource && resource != "" && target == "" && answerNames(answer, in.Target)) ||
-			(namelessCreate && (in.Name == "" || resource == "" || in.Name == resource) && in.Target == target && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
+			(namelessCreate && (in.Name == "" || resource == "" || in.Name == resource) && sameIntentTarget(in.Target, target) && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
 			held = append(held, in)
 		}
 	}
-	if len(held) == 0 || answerOutcomeUnknown(answer) || answerAcceptedPollTimeout(answer) || answerStatus(answer) == "confirmation_required" ||
+	if len(held) == 0 || answerOutcomeUnknown(answer) || answerAcceptedPollTimeout(answer) || answerStateReadError(answer) || answerStatus(answer) == "confirmation_required" ||
 		refusedTheCall[answerReason(answer)] || (isErr && answerReason(answer) == "") {
 		return answer
 	}
@@ -2101,8 +2101,8 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				continue
 			}
 		}
-		if isDelete && r.projectBound && isErr && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
-			if answerBoundAbsentConfirmed(answer) {
+		if isDelete && isErr {
+			if r.projectBound && answerBoundAbsentConfirmed(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
 				r.recordBoundHeldDeletedJournal(dir, in, boundHeldDeletedOutcome(in, out))
 			}
 			forgetPending(ctx)
@@ -2167,7 +2167,7 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 		return intent.Intent{}, false
 	}
 	for _, in := range r.pendingIn(ctx, root) {
-		if in.Held && in.Tool == name && in.Name == resource && in.Target == target {
+		if in.Held && in.Tool == name && in.Name == resource && sameIntentTarget(in.Target, target) {
 			eng, _ := r.engineOfProjectCall(ctx, args)
 			if !r.matchesRecord(ctx, in, eng) {
 				continue
@@ -2215,7 +2215,7 @@ func (r *Registry) heldSince(ctx context.Context, eng *engine.Engine, tool, arg,
 	}
 	target := arg + "=" + id
 	for _, in := range r.pendingIn(ctx, root) {
-		if in.Held && in.Tool == tool && in.Target == target && r.matchesRecord(ctx, in, eng) {
+		if in.Held && in.Tool == tool && sameIntentTarget(in.Target, target) && r.matchesRecord(ctx, in, eng) {
 			return in.StartedAt, true
 		}
 	}
@@ -2244,7 +2244,7 @@ func answerNames(answer, target string) bool {
 		return false
 	}
 	got, _ := m[arg].(string)
-	return got == id
+	return got != "" && projectscope.Canonical(got) == projectscope.Canonical(id)
 }
 
 // answerStatus is the status of a tool's answer, "" when it has none.
@@ -2374,8 +2374,84 @@ const releasedFloatingIPIDsField = "_released_floating_ip_ids"
 const retainedFIPOnlyCleanupField = "_retained_fip_only_cleanup"
 const vmAlreadyDeletedField = "_vm_already_deleted"
 const boundAbsentConfirmedField = "_bound_absent_confirmed"
+const stateReadErrorField = "_state_read_error"
 
 const s3VersionIDField = "_s3_version_id"
+
+// sameResourceID reports whether a and b refer to the same non-empty resource
+// identifier, comparing trimmed values case-insensitively so UUIDs differing
+// only in letter case match consistently across destroy, intent tracking, and
+// doctor checks.
+func sameResourceID(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
+// sameIntentTarget reports whether two "arg=id" target strings address the
+// same resource, folding UUID case via projectscope.Canonical.
+func sameIntentTarget(a, b string) bool {
+	if a == b {
+		return true
+	}
+	aArg, aID, aOK := strings.Cut(a, "=")
+	bArg, bID, bOK := strings.Cut(b, "=")
+	if !aOK || !bOK || aArg != bArg {
+		return false
+	}
+	return projectscope.Canonical(aID) == projectscope.Canonical(bID)
+}
+
+// validListRowID validates a list row's ID when checking whether targetID is
+// absent from a list response. Blank IDs and non-UUID IDs (when targetID is a
+// UUID) are rejected so incomplete or malformed rows never confirm absence.
+func validListRowID(rawID, targetID string) (canonical string, ok bool) {
+	id := strings.TrimSpace(rawID)
+	if id == "" {
+		return "", false
+	}
+	if isUUID(strings.TrimSpace(targetID)) && !isUUID(id) {
+		return "", false
+	}
+	return strings.ToLower(id), true
+}
+
+// listIDScan tracks ID validity and uniqueness across a resource list so
+// destroy and doctor apply the same rule when deciding whether targetID is
+// confirmed absent.
+type listIDScan struct {
+	targetID string
+	valid    bool
+	seen     map[string]bool
+}
+
+func newListIDScan(targetID string, n int) listIDScan {
+	targetID = strings.TrimSpace(targetID)
+	return listIDScan{
+		targetID: targetID,
+		valid:    targetID != "",
+		seen:     make(map[string]bool, n),
+	}
+}
+
+func (s *listIDScan) markInvalid() { s.valid = false }
+
+// observe validates one list row's ID and reports whether it matches targetID.
+func (s *listIDScan) observe(rawID string, present bool) bool {
+	if !present {
+		s.valid = false
+		return false
+	}
+	canon, ok := validListRowID(rawID, s.targetID)
+	if !ok || s.seen[canon] {
+		s.valid = false
+	} else {
+		s.seen[canon] = true
+	}
+	return sameResourceID(rawID, s.targetID)
+}
+
+func (s *listIDScan) canConfirmAbsence() bool { return s.valid }
 
 func answerBoundAbsentConfirmed(answer string) bool {
 	if !strings.Contains(answer, `"`+boundAbsentConfirmedField+`"`) {
@@ -2385,6 +2461,16 @@ func answerBoundAbsentConfirmed(answer string) bool {
 		Confirmed bool `json:"_bound_absent_confirmed"`
 	}
 	return json.Unmarshal([]byte(answer), &result) == nil && result.Confirmed
+}
+
+func answerStateReadError(answer string) bool {
+	if !strings.Contains(answer, `"`+stateReadErrorField+`"`) {
+		return false
+	}
+	var result struct {
+		ReadErr bool `json:"_state_read_error"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.ReadErr
 }
 
 func answerRulesOnlyDestroy(answer string) bool {
@@ -2545,6 +2631,7 @@ func withoutAPIStatus(answer string) string {
 		!strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) &&
 		!strings.Contains(answer, `"`+vmAlreadyDeletedField+`"`) &&
 		!strings.Contains(answer, `"`+boundAbsentConfirmedField+`"`) &&
+		!strings.Contains(answer, `"`+stateReadErrorField+`"`) &&
 		!strings.Contains(answer, `"`+s3VersionIDField+`"`) {
 		return answer
 	}
@@ -2562,6 +2649,7 @@ func withoutAPIStatus(answer string) string {
 	delete(m, retainedFIPOnlyCleanupField)
 	delete(m, vmAlreadyDeletedField)
 	delete(m, boundAbsentConfirmedField)
+	delete(m, stateReadErrorField)
 	delete(m, s3VersionIDField)
 	return toJSON(m)
 }
@@ -3162,7 +3250,11 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
 		return "", false, ""
 	}
-	items, _ := m[c.field].([]any)
+	items, hasItems := m[c.field].([]any)
+	if !isCreate && !hasItems {
+		return i18n.Tf("%s returned an incomplete list: absence of %s could not be confirmed; the record remains open",
+			"%s вернул неполный список: отсутствие %s не удалось подтвердить; запись остаётся открытой", c.list, quoteCloud(targetID)), false, ""
+	}
 	// Count matching rows even for lists that omit IDs, such as PostgreSQL users.
 	matches := 0
 	listed := ""
@@ -3172,14 +3264,28 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	if !isCreate {
 		wantedID = targetID
 	}
+	idScan := newListIDScan(wantedID, len(items))
 	for _, it := range items {
-		o, _ := it.(map[string]any)
-		id, _ := o["id"].(string)
+		o, ok := it.(map[string]any)
+		if !ok || o == nil {
+			if !isCreate {
+				idScan.markInvalid()
+			}
+			continue
+		}
+		id, hasID := o["id"].(string)
 		name, _ := o["name"].(string)
 		if isCreate && statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {
 			continue
 		}
-		if !isCreate || wantedID != "" {
+		if !isCreate {
+			if idScan.observe(id, hasID) {
+				matches, listed, listedName = 1, id, name
+				break
+			}
+			continue
+		}
+		if wantedID != "" {
 			if projectscope.Canonical(id) == projectscope.Canonical(wantedID) {
 				matches, listed, listedName = 1, id, name
 				break
@@ -3217,6 +3323,9 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 			"в %s нет ресурса с сохранённым ID %s. Запись остаётся открытой.", c.list, quoteCloud(recordedVMID)), false, ""
 	case isCreate:
 		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
+	case matches == 0 && !idScan.canConfirmAbsence():
+		return i18n.Tf("%s returned rows without valid IDs: absence of %s could not be confirmed; the record remains open",
+			"%s вернул строки без корректных ID: отсутствие %s не удалось подтвердить; запись остаётся открытой", c.list, quoteCloud(targetID)), false, ""
 	case matches == 0:
 		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, ""
 	}
