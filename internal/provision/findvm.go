@@ -32,10 +32,30 @@ const createdVMClockSkew = 5 * time.Minute
 func FindCreatedVM(cloud CloudAPI, projectID, name string, since time.Time, description ...string) *VM {
 	ctx, cancel := context.WithTimeout(context.Background(), createdVMLookupTimeout)
 	defer cancel()
+	vm, _ := findCreatedVM(ctx, cloud, projectID, name, since, description...)
+	return vm
+}
+
+// FindCreatedVMChecked looks for the VM a CreateVM call may have made and
+// reports any list lookup error so callers can distinguish a confirmed
+// absence from an inconclusive read.
+func FindCreatedVMChecked(ctx context.Context, cloud CloudAPI, projectID, name string, since time.Time, description ...string) (*VM, error) {
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), createdVMLookupTimeout)
+	defer cancel()
+	return findCreatedVM(lookupCtx, cloud, projectID, name, since, description...)
+}
+
+func findCreatedVM(ctx context.Context, cloud CloudAPI, projectID, name string, since time.Time, description ...string) (*VM, error) {
 	vms, err := cloud.ListVMsInProject(ctx, projectID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
+	return MatchCreatedVM(vms, name, since, description...), nil
+}
+
+// MatchCreatedVM finds the unique VM in vms matching name, creation time
+// (>= since minus clock skew), and optional exact creation description marker.
+func MatchCreatedVM(vms []*VM, name string, since time.Time, description ...string) *VM {
 	var found *VM
 	for _, vm := range vms {
 		if vm == nil || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
@@ -80,17 +100,24 @@ func CreateVMChecked(ctx context.Context, cloud CloudAPI, req CreateVMRequest) (
 }
 
 // CreateRejected reports whether a failed create was answered by the API
-// with a refusal (HTTP 4xx: 409 vm_with_this_data_already_exists, 422, a
-// rate limit, …): then this call made nothing, and a VM FindCreatedVM
-// would find by the name is another one — taking it for the new VM left
-// the retry's boot FIP billed and overwrote that VM's record (release
-// audit, L-01). A lost answer, a cancel or a 5xx is not a refusal.
+// with a definite refusal (HTTP 4xx other than 408 Request Timeout: 409
+// vm_with_this_data_already_exists, 422, a rate limit, …): then this call
+// made nothing, and a VM FindCreatedVM would find by the name is another one.
+// HTTP 408, a lost answer, a cancel or a 5xx is not a definite refusal.
 func CreateRejected(err error) bool {
-	if st := HTTPStatus(err); st >= 400 && st < 500 {
-		return true
+	if st := HTTPStatus(err); st != 0 {
+		// Same rule as intent.DefiniteRefusal: HTTP 4xx except 408 Request Timeout.
+		return st >= 400 && st < 500 && st != http.StatusRequestTimeout
 	}
 	var ce *clierrors.CLIError
-	return errors.As(err, &ce) && (ce.Code == clierrors.CodeAPIRateLimited || ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound)
+	if errors.As(err, &ce) {
+		return ce.Code == clierrors.CodeAPIRateLimited || ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound ||
+			ce.Code == clierrors.CodeAuthFailed || ce.Code == clierrors.CodeAuthExpired || ce.Code == clierrors.CodeAuthRequired
+	}
+	// Only proven HTTP 4xx (except 408) or structured rejection codes prove
+	// no VM was created. Arbitrary untyped errors (even if their message
+	// contains "quota") are unknown outcomes so boot FIPs stay retained.
+	return false
 }
 
 // IsNameTaken reports the 409 of a create whose name is already used in

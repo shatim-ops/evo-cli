@@ -19,7 +19,7 @@ import (
 func TestWithApprovalNote(t *testing.T) {
 	in := `{"status":"confirmation_required","message":"call again with confirmed=true","will_create":{"disk_gb":12345678901234567}}`
 	var got map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(withApprovalNote(in)), &got); err != nil {
+	if err := json.Unmarshal([]byte(withApprovalNoteFor("", nil, in)), &got); err != nil {
 		t.Fatal(err)
 	}
 	if string(got["approval"]) != mustJSON(t, approvalNote) {
@@ -35,9 +35,33 @@ func TestWithApprovalNote(t *testing.T) {
 		`not json "confirmation_required"`,
 		`{"status":"confirmation_required","approval":"own"}`,
 	} {
-		if out := withApprovalNote(keep); out != keep {
-			t.Errorf("withApprovalNote(%s) = %s, want it unchanged", keep, out)
+		if out := withApprovalNoteFor("", nil, keep); out != keep {
+			t.Errorf("withApprovalNoteFor(%s) = %s, want it unchanged", keep, out)
 		}
+	}
+}
+
+func TestWithApprovalNoteForDeployPreviewToken(t *testing.T) {
+	withToken := `{"status":"confirmation_required","preview_token":"tok-123","will_deploy":{"project_id":"p"}}`
+	var got map[string]any
+	if err := json.Unmarshal([]byte(withApprovalNoteFor("deploy", nil, withToken)), &got); err != nil {
+		t.Fatal(err)
+	}
+	approval, _ := got["approval"].(string)
+	if approval != approvalNoteDeployPreview {
+		t.Fatalf("deploy preview approval = %q, want %q", approval, approvalNoteDeployPreview)
+	}
+	if !strings.Contains(approval, "confirmed=true") || !strings.Contains(approval, "preview_token") {
+		t.Errorf("deploy preview approval %q must mention both confirmed=true and preview_token", approval)
+	}
+
+	withoutToken := `{"status":"confirmation_required","will_deploy":{"project_id":"p"}}`
+	var gotNoTok map[string]any
+	if err := json.Unmarshal([]byte(withApprovalNoteFor("deploy", nil, withoutToken)), &gotNoTok); err != nil {
+		t.Fatal(err)
+	}
+	if gotNoTok["approval"] != approvalNote {
+		t.Errorf("deploy without preview_token approval = %q, want standard approvalNote", gotNoTok["approval"])
 	}
 }
 

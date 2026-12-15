@@ -931,6 +931,9 @@ func handleError(p *output.Printer, err error) {
 	if path, _ := details["access_file"].(string); path != "" {
 		p.Errorf("%s", vmAccessFileLine(path))
 	}
+	for _, line := range vmAccessFilesLines(details["access_files"]) {
+		p.Errorf("%s", line)
+	}
 	if line := portRulePartialLine(details); line != "" {
 		p.Errorf("%s", line)
 		if warn, _ := details["warning"].(string); warn != "" {

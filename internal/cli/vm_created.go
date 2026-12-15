@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -35,6 +37,9 @@ func renderVMCreated(p *output.Printer, w io.Writer, text string) error {
 		if v != "" {
 			delete(m, k) // shown below the table
 		}
+	}
+	if accessFile != "" {
+		delete(m, "access_file_note") // included in vmAccessFileLine below the table
 	}
 	rest, err := json.Marshal(m)
 	if err != nil {
@@ -68,6 +73,50 @@ func vmPasswordLine(password string) string {
 }
 
 func vmAccessFileLine(path string) string {
-	return i18n.Tf("VM owner's password file: %s (relative to the evo configuration directory %s)",
-		"Файл с паролем для владельца ВМ: %s (относительно каталога настроек evo %s)", path, config.Dir())
+	return i18n.Tf("VM owner's password file: %s (relative to the evo configuration directory %s; give this path to the person and do not read the file)",
+		"Файл с паролем для владельца ВМ: %s (относительно каталога настроек evo %s; передайте этот путь человеку и не читайте файл)", path, config.Dir())
+}
+
+func validVMAccessPath(path string) bool {
+	if !strings.HasPrefix(path, "vm-access/") || !strings.HasSuffix(path, ".txt") {
+		return false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(path, "vm-access/"), ".txt")
+	return config.VMAccessPath(id) == path
+}
+
+func vmAccessFilesLines(v any) []string {
+	files := map[string]string{}
+	switch m := v.(type) {
+	case map[string]string:
+		for step, path := range m {
+			if validVMAccessPath(path) {
+				files[step] = path
+			}
+		}
+	case map[string]any:
+		for step, raw := range m {
+			if path, ok := raw.(string); ok && validVMAccessPath(path) {
+				files[step] = path
+			}
+		}
+	default:
+		return nil
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	steps := make([]string, 0, len(files))
+	for step := range files {
+		steps = append(steps, step)
+	}
+	sort.Strings(steps)
+	lines := make([]string, 0, len(steps)+1)
+	for _, step := range steps {
+		lines = append(lines, i18n.Tf("VM owner's password file (%s): %s",
+			"Файл с паролем для владельца ВМ (%s): %s", step, files[step]))
+	}
+	lines = append(lines, i18n.Tf("Paths are relative to the evo configuration directory %s; give them to the person and do not read the password files.",
+		"Пути указаны относительно каталога настроек evo %s; передайте их человеку и не читайте файлы с паролями.", config.Dir()))
+	return lines
 }

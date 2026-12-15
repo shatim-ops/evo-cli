@@ -887,16 +887,52 @@ type FloatingIP struct {
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
 }
 
-// BoundTo reports whether the answer names vmID — a VM, or its interface —
-// as the address's: in vm, or in the interface it is attached to. The
-// shapes (VmMiniResponse, InterfaceMiniResponse) are read loosely, so the
-// ID is looked for as a JSON string in either.
-func (f FloatingIP) BoundTo(vmID string) bool {
-	if vmID == "" {
+// BoundTo reports whether the answer structurally names id — a VM ID in vm,
+// or an interface ID / VM ID in interface — as the address's owner. Text fields
+// such as vm.name or interface.description never match.
+func (f FloatingIP) BoundTo(id string) bool {
+	if id == "" {
 		return false
 	}
-	q := []byte(strconv.Quote(vmID))
-	return bytes.Contains(f.VM, q) || bytes.Contains(f.Interface, q)
+	return rawRefMatchesID(f.VM, id) || rawIfaceRefMatchesID(f.Interface, id)
+}
+
+func rawRefMatchesID(raw json.RawMessage, id string) bool {
+	if isEmptyRaw(raw) {
+		return false
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.TrimSpace(str) == id
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(obj.ID) == id
+	}
+	return false
+}
+
+func rawIfaceRefMatchesID(raw json.RawMessage, id string) bool {
+	if isEmptyRaw(raw) {
+		return false
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.TrimSpace(str) == id
+	}
+	var obj struct {
+		ID   string          `json:"id"`
+		VMID string          `json:"vm_id"`
+		VM   json.RawMessage `json:"vm"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(obj.ID) == id ||
+			strings.TrimSpace(obj.VMID) == id ||
+			rawRefMatchesID(obj.VM, id)
+	}
+	return false
 }
 
 // Bound reports an address the answer binds to a VM or its interface.
@@ -919,20 +955,18 @@ func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
 // deleting, error*): an address stuck in error_deleting has no binding but
 // can be neither attached nor deleted (cloud-e2e 17.10.2026, register NET-7).
 func (f FloatingIP) Available() bool {
-	if f.OnNATGateway() {
+	if f.OnNATGateway() || f.Bound() {
 		return false
 	}
 	switch f.State {
-	case "available":
+	case "available", "":
 		return true
-	case "":
-		return isEmptyRaw(f.Interface) && isEmptyRaw(f.VM)
 	}
 	return false
 }
 
 func isEmptyRaw(r json.RawMessage) bool {
-	s := string(r)
+	s := strings.TrimSpace(string(r))
 	return s == "" || s == "null" || s == "\"\"" || s == "{}" || s == "[]"
 }
 

@@ -47,7 +47,7 @@ func probeReturning(healthy map[int]bool) func(context.Context, string, []int, t
 }
 
 var verifyRecord = state.DeploymentRecord{ID: "vm-1", VMID: "vm-1", VMIP: "198.51.100.10", SSHUser: "user1",
-	Status: "running", ExposedPorts: []int{80, 8080}}
+	SSHHostKeyFingerprint: "SHA256:known", Status: "running", ExposedPorts: []int{80, 8080}}
 
 // verify used to exit 0 with "no" in the table; scripts could not tell.
 func TestVerify_UnhealthyIsError(t *testing.T) {

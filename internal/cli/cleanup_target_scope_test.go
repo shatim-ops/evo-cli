@@ -156,12 +156,34 @@ func TestCleanup_AddressedDestroyBeforeVMReceipt(t *testing.T) {
 					http.roHTTP = httptest.NewServer(h)
 					defer http.roHTTP.Close()
 				}
+				if which == "old project by name" {
+					// MCP requires confirming by vm_id from the preview, not directly by name.
+					call := func(args map[string]any) (roAnswer, map[string]any) {
+						params := map[string]any{"name": "destroy", "arguments": args}
+						var a roAnswer
+						if wire == "HTTP" {
+							a, _ = http.http(t, "tools/call", params)
+						} else {
+							a, _ = http.stdio(t, agent, "tools/call", params)
+						}
+						var res map[string]any
+						if err := json.Unmarshal([]byte(a.text), &res); err != nil {
+							t.Fatal(err, a)
+						}
+						return a, res
+					}
+					aPrev, prevRes := call(map[string]any{"name": "evo-web"})
+					target, _ := prevRes["target"].(map[string]any)
+					if !aPrev.isErr || prevRes["status"] != "confirmation_required" || target["id"] != parityVM {
+						t.Fatalf("preview by name: want confirmation_required for %s, got %s", parityVM, aPrev.text)
+					}
+					aName, nameRes := call(map[string]any{"name": "evo-web", "confirmed": true})
+					if !aName.isErr || nameRes["reason"] != "USAGE" || deletes.Load() != 0 {
+						t.Fatalf("confirmed by name over MCP: want USAGE and 0 deletes, got %s", aName.text)
+					}
+				}
 				for attempt := 0; attempt < 2; attempt++ {
 					args := map[string]any{"confirmed": true, "vm_id": parityVM}
-					if which == "old project by name" && attempt == 0 {
-						delete(args, "vm_id")
-						args["name"] = "evo-web"
-					}
 					params := map[string]any{"name": "destroy", "arguments": args}
 					var a roAnswer
 					if wire == "HTTP" {

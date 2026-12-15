@@ -7,12 +7,14 @@ package cli
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -120,12 +122,52 @@ func TestDestroyMCP_FailedRuleReceipt(t *testing.T) {
 		for _, selector := range []struct{ key, value string }{{"vm_id", parityVM}, {"name", "web"}} {
 			t.Run(surface+"/"+selector.key, func(t *testing.T) {
 				w := withRefusedRule(t)
-				args := map[string]any{"confirmed": true, selector.key: selector.value}
+				args := map[string]any{"confirmed": true, "vm_id": parityVM}
+				if selector.key == "name" {
+					// MCP previews by name and refuses direct confirmation by name;
+					// confirmation pins target.id as vm_id.
+					prevRaw := callDestroyMCPExpectErr(t, surface, map[string]any{"name": selector.value})
+					var prev map[string]any
+					if err := json.Unmarshal([]byte(prevRaw), &prev); err != nil {
+						t.Fatalf("preview JSON: %v\n%s", err, prevRaw)
+					}
+					target, _ := prev["target"].(map[string]any)
+					if prev["status"] != "confirmation_required" || target["id"] != parityVM {
+						t.Fatalf("preview by name = %s, want confirmation_required for %s", prevRaw, parityVM)
+					}
+					refusedRaw := callDestroyMCPExpectErr(t, surface, map[string]any{"name": selector.value, "confirmed": true})
+					var refused map[string]any
+					if err := json.Unmarshal([]byte(refusedRaw), &refused); err != nil || refused["reason"] != "USAGE" {
+						t.Fatalf("confirmed by name = %s, want USAGE", refusedRaw)
+					}
+					args["vm_id"] = target["id"]
+				}
 				checkFailedRuleAnswer(t, w, callDestroyMCP(t, surface, args), "ok")
 				checkFailedRuleAnswer(t, w, callDestroyMCP(t, surface, map[string]any{"confirmed": true}), "rules_pending")
 			})
 		}
 	}
+}
+
+func callDestroyMCPExpectErr(t *testing.T, surface string, args map[string]any) string {
+	t.Helper()
+	agent := mcp.New(toolEngine, "fixture")
+	declareStateDir(agent)
+	params := map[string]any{"name": "destroy", "arguments": args}
+	var a roAnswer
+	if surface == "HTTP" {
+		h := mcp.NewHTTPHandler(agent, mcp.HTTPOptions{BearerToken: "parity-token"})
+		defer h.Close()
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+		a, _ = (roServers{roHTTP: srv}).http(t, "tools/call", params)
+	} else {
+		a, _ = (roServers{}).stdio(t, agent, "tools/call", params)
+	}
+	if !a.isErr {
+		t.Fatalf("destroy MCP expected error/preview, got ok: %+v", a)
+	}
+	return a.text
 }
 
 func TestDestroyJSON_SaveFailureKeepsRuleReceipt(t *testing.T) {

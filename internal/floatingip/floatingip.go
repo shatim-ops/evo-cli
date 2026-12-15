@@ -186,6 +186,9 @@ func Free(f provision.FloatingIP) bool { return !f.Bound() && !f.OnNATGateway() 
 // interface) of these ids: the one a create for that VM made.
 func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 	return func(f provision.FloatingIP) bool {
+		if f.OnNATGateway() {
+			return false
+		}
 		if Free(f) {
 			return true
 		}

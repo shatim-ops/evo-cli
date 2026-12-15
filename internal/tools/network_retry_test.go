@@ -2258,7 +2258,7 @@ func TestD119_DoctorObservedSNATPreservesPaidRetryProtection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		checks, _ := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 		var pendingCheck *DoctorCheck
 		for i := range checks {
 			if checks[i].Name == "pending operation" {
@@ -2340,7 +2340,7 @@ func TestD119_DoctorObservedSNATPreservesPaidRetryProtection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		checks, _ := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 		var pendingCheck *DoctorCheck
 		for i := range checks {
 			if checks[i].Name == "pending operation" {
@@ -2414,7 +2414,7 @@ func TestD119_DoctorObservedSNATPreservesPaidRetryProtection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		checks, _ := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 		var pendingCheck *DoctorCheck
 		for i := range checks {
 			if checks[i].Name == "pending operation" {
@@ -2977,7 +2977,7 @@ func TestD119_DoctorProjectlessSNATNotClosedByOtherProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checks := rB.doctorRecords(t.Context(), root, engB, projectB)
+	checks, _ := rB.doctorRecords(t.Context(), root, engB, projectB)
 	var pendingCheck *DoctorCheck
 	for i := range checks {
 		if checks[i].Name == "pending operation" {
@@ -3100,7 +3100,7 @@ func verifyDoctorStateBoundaryLinkRejected(t *testing.T, makeLink func(t *testin
 		dataDir := filepath.Dir(intent.Dir(root))
 		makeLink(t, outsideData, dataDir)
 
-		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		checks, _ := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 		assertDoctorWarn(t, checks)
 		assertDirInventoryEqual(t, "doctor outsideData", beforeInv, snapshotDirInventory(t, outsideData))
 		afterReceipt, err := os.ReadFile(receiptPath)
@@ -3134,7 +3134,7 @@ func verifyDoctorStateBoundaryLinkRejected(t *testing.T, makeLink func(t *testin
 		}
 		makeLink(t, outsideIntents, intent.Dir(root))
 
-		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		checks, _ := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 		assertDoctorWarn(t, checks)
 		assertDirInventoryEqual(t, "doctor outsideIntents", beforeInv, snapshotDirInventory(t, outsideIntents))
 		afterReceipt, err := os.ReadFile(receiptPath)
@@ -3163,7 +3163,7 @@ func verifyDoctorStateBoundaryLinkRejected(t *testing.T, makeLink func(t *testin
 		beforeOutside := snapshotDirInventory(t, outsideObserved)
 		makeLink(t, outsideObserved, readyGatewayDir(root))
 
-		checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+		checks, _ := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 		assertDoctorWarn(t, checks)
 		assertDirInventoryEqual(t, "doctor outsideObserved", beforeOutside, snapshotDirInventory(t, outsideObserved))
 		afterReceipt, err := os.ReadFile(receiptPath)
@@ -3235,7 +3235,7 @@ func verifyDoctorJSONRemoveFailureReturnsWarnAndRetries(t *testing.T, blockRemov
 		}
 	})
 
-	checks := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+	checks, _ := r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 	var firstCheck *DoctorCheck
 	for i := range checks {
 		if checks[i].Name == "pending operation" {
@@ -3254,7 +3254,7 @@ func verifyDoctorJSONRemoveFailureReturnsWarnAndRetries(t *testing.T, blockRemov
 	// Unblock removal and retry doctor: must settle cleanly with CheckOK and consistent journal.
 	unblocked = true
 	unblock()
-	checks = r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
+	checks, _ = r.doctorRecords(t.Context(), root, eng, eng.Config.ProjectID)
 	var secondCheck *DoctorCheck
 	for i := range checks {
 		if checks[i].Name == "pending operation" {
@@ -3507,7 +3507,7 @@ func verifyDoctorAbandonedUnsentRemoveFailureReturnsWarnAndRetries(t *testing.T,
 				}
 			})
 
-			checks := r.doctorRecords(t.Context(), root, eng, projectA)
+			checks, _ := r.doctorRecords(t.Context(), root, eng, projectA)
 			var warnCheck *DoctorCheck
 			for i := range checks {
 				if checks[i].Name == "pending operation" {
@@ -3531,7 +3531,7 @@ func verifyDoctorAbandonedUnsentRemoveFailureReturnsWarnAndRetries(t *testing.T,
 
 			unblocked = true
 			unblock()
-			checks = r.doctorRecords(t.Context(), root, eng, projectA)
+			checks, _ = r.doctorRecords(t.Context(), root, eng, projectA)
 			for _, c := range checks {
 				if c.Name == "pending operation" {
 					t.Fatalf("unexpected pending operation check after recovery: %+v", checks)

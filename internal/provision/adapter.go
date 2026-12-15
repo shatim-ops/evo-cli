@@ -493,6 +493,7 @@ func hintStatusPage() string {
 type StatusError struct {
 	Status int
 	Body   string
+	Quota  bool
 }
 
 func (e *StatusError) Error() string {
@@ -652,18 +653,36 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		hint := hintStatusPage()
 		switch {
 		case resp.StatusCode == http.StatusRequestTimeout:
+			// 408 Request Timeout has an unknown outcome (intent.OutcomeUnknown):
+			// a write such as CreateVM may have succeeded on the server, so tell
+			// the caller to verify the actual result before retrying rather than
+			// advising a blind retry or framing it as a parameter rejection.
 			if strings.TrimSpace(respBody) == "" {
-				msg = i18n.Tf("API request timed out (HTTP %d)", "Истёк таймаут запроса к API (HTTP %d)", resp.StatusCode)
+				msg = i18n.Tf("API request timed out (HTTP %d) with no details", "Истёк таймаут запроса к API (HTTP %d) без деталей", resp.StatusCode)
 			} else {
 				msg = i18n.Tf("API request timed out (HTTP %d): %s", "Истёк таймаут запроса к API (HTTP %d): %s", resp.StatusCode, respBody)
 			}
 			hint = clierrors.RequestTimeoutHint()
 		case resp.StatusCode < 500:
 			// 400/409/422: this request is refused; waiting will not help.
-			hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
+			if strings.TrimSpace(respBody) == "" {
+				msg = i18n.Tf("API returned status %d with no details", "API вернул статус %d без деталей", resp.StatusCode)
+				hint = i18n.T("Cloud.ru rejected the request without details. Do not repeat the same call unchanged: check the request parameters and resource state.",
+					"Cloud.ru отклонил запрос без деталей. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов.")
+			} else {
+				hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
+			}
 		}
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, msg, hint, &StatusError{Status: resp.StatusCode, Body: respBody})
 	}
+}
+
+// IsRejectedSeeMessageHint reports whether hint points the caller to the
+// service's own refusal text above. Callers that hide the service's text
+// replace it so the hint stays consistent with what is visible.
+func IsRejectedSeeMessageHint(hint string) bool {
+	return hint == "Cloud.ru rejected the request; the message above says why." ||
+		hint == "Cloud.ru отклонил запрос; причина — в сообщении выше."
 }
 
 // notFoundCode is the code of a 404 on path: VM_NOT_FOUND for a VM
