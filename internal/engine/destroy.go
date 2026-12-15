@@ -527,6 +527,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		if shown.VMName != "" {
 			out["vm_name"] = shown.VMName
 		}
+		if fipErr == nil && activeFIPID != "" {
+			out["released_floating_ip_id"] = activeFIPID
+		}
 		if ipPending {
 			out["floating_ip_unconfirmed"] = fipID
 			out["floating_ip_warning"] = fipErr.Error()
@@ -858,6 +861,7 @@ func (e *Engine) printDestroyJSON(out map[string]any) error {
 		"lost_floating_ips_not_found",
 		"lost_floating_ips_released",
 		"ports_left_open",
+		"released_floating_ip_id",
 		"security_group_rules",
 		"vm_id",
 		"vm_ip",

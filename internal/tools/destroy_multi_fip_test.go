@@ -251,7 +251,7 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 			if isErr || answerStatus(text) != "ok" {
 				t.Fatalf("destroy failed: err=%v text=%s", isErr, text)
 			}
-			for _, internal := range []string{floatingIPRetainedField, retainedFloatingIPIDsField, retainedFloatingIPUnknownField, releasedFloatingIPIDsField, retainedFIPOnlyCleanupField} {
+			for _, internal := range []string{floatingIPRetainedField, retainedFloatingIPIDsField, retainedFloatingIPUnknownField, releasedFloatingIPIDsField, retainedFIPOnlyCleanupField, boundAbsentConfirmedField} {
 				if strings.Contains(text, internal) {
 					t.Errorf("internal field %s leaked in output: %s", internal, text)
 				}

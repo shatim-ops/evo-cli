@@ -3697,6 +3697,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if vmID == "" {
 			key, ref = "name", name
 		}
+		if s.projectBound {
+			// ListVMsInProject succeeded completely and did not contain vmID;
+			// mark the internal absence proof separately from public H9
+			// NOT_FOUND so settleHeld never confuses local errors (e.g.
+			// unreadable state.json) with confirmed deletion.
+			fields := map[string]any{}
+			if vmID != "" {
+				fields[boundAbsentConfirmedField] = true
+			}
+			return answered(errAnswer(boundDeleteNotFound("destroy", ref), fields), true), nil
+		}
 		return answered(s.deleteFailedAs("destroy", key, ref, clierrors.New(clierrors.CodeVMNotFound,
 			i18n.Tf("no VM %s in project %s; nothing was deleted", "ВМ %s в проекте %s нет; ничего не удалено", ref, projectID),
 			i18n.T("List the project's VMs with vm_list (evo vm list).", "ВМ проекта — в выводе vm_list (evo vm list).")))), nil
@@ -4279,7 +4290,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			msg += i18n.T("; floating IP cleanup decision is unresolved (see warning)",
 				"; решение об уборке floating IP не урегулировано (см. warning)")
 		}
-		var releasedFIP string
+		var releasedFIP, releasedFIPID string
 		var releasedIDs []string
 		if releaseIP && hasFIP {
 			ferr := identifyErr
@@ -4297,6 +4308,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					"; ВНИМАНИЕ: освобождение floating IP не подтверждено, начисления могут продолжаться (см. warning)")
 			} else if fipRec.FloatingIPID != "" {
 				releasedFIP = firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID)
+				releasedFIPID = fipRec.FloatingIPID
 				releasedIDs = append(releasedIDs, fipRec.FloatingIPID)
 				msg += i18n.T("; released floating IP (see released_floating_ip)",
 					"; освобождён floating IP (см. released_floating_ip)")
@@ -4448,6 +4460,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		if releasedFIP != "" {
 			out["released_floating_ip"] = releasedFIP
+		}
+		if releasedFIPID != "" {
+			out["released_floating_ip_id"] = releasedFIPID
 		}
 		if len(releasedIDs) > 0 {
 			out[releasedFloatingIPIDsField] = releasedIDs

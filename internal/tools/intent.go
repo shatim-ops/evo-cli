@@ -418,28 +418,31 @@ func (r *Registry) hasCoveringRetainedDestroy(dir string, current intent.Intent,
 	return false
 }
 
-// recordBoundHeldDeletedOutcome records the terminal deletion outcome for a
-// project-bound Held retained-FIP delete receipt once the allowed project's
-// list confirms the resource is gone (NOT_FOUND). When the receipt's retained
-// FIP set is unchanged it preserves the receipt file untouched on disk and
-// appends a single journal line only if the intent is still live in history.
-func (r *Registry) recordBoundHeldDeletedOutcome(dir string, in intent.Intent, remaining engine.PriorRetainedFIP, out history.Outcome) error {
+func sameRetainedFloatingIP(in intent.Intent, remaining engine.PriorRetainedFIP) bool {
 	wantUnknown := remaining.Unknown || len(remaining.IDs) == 0
-	sameRetained := in.FloatingIPRetained &&
-		in.RetainedFloatingIPUnknown == wantUnknown &&
-		len(in.RetainedFloatingIPIDs) == len(remaining.IDs)
-	if sameRetained {
-		for _, id := range remaining.IDs {
-			id = strings.TrimSpace(id)
-			if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
-				return strings.EqualFold(strings.TrimSpace(existing), id)
-			}) {
-				sameRetained = false
-				break
-			}
+	if !in.FloatingIPRetained ||
+		in.RetainedFloatingIPUnknown != wantUnknown ||
+		len(in.RetainedFloatingIPIDs) != len(remaining.IDs) {
+		return false
+	}
+	for _, id := range remaining.IDs {
+		id = strings.TrimSpace(id)
+		if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
+			return strings.EqualFold(strings.TrimSpace(existing), id)
+		}) {
+			return false
 		}
 	}
-	if !sameRetained {
+	return true
+}
+
+// recordBoundHeldDeletedOutcome records the terminal deletion outcome for a
+// project-bound Held retained-FIP delete receipt once the allowed project's
+// full list confirms the resource is gone. When the receipt's retained FIP set
+// is unchanged it preserves the receipt file untouched on disk and appends a
+// single journal line only if the intent is still live in history.
+func (r *Registry) recordBoundHeldDeletedOutcome(dir string, in intent.Intent, remaining engine.PriorRetainedFIP, out history.Outcome) error {
+	if !sameRetainedFloatingIP(in, remaining) {
 		return intent.KeepFloatingIPRetained(in, remaining.IDs, remaining.Unknown, out)
 	}
 	project := projectscope.Canonical(in.ProjectID)
@@ -2059,7 +2062,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				var writeErr error
 				if !isErr && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
 					writeErr = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
-				} else if r.projectBound && isErr && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
+				} else if r.projectBound && isErr && answerBoundAbsentConfirmed(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
 					terminalOut := out
 					terminalOut.Result = history.Deleted
 					terminalOut.Reason = ""
@@ -2070,7 +2073,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 						}
 					}
 					writeErr = r.recordBoundHeldDeletedOutcome(dir, in, remainingRet, terminalOut)
-				} else {
+				} else if !sameRetainedFloatingIP(in, remainingRet) {
 					writeErr = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
 				}
 				if writeErr != nil {
@@ -2345,8 +2348,19 @@ const retainedFloatingIPUnknownField = "_retained_floating_ip_unknown"
 const releasedFloatingIPIDsField = "_released_floating_ip_ids"
 const retainedFIPOnlyCleanupField = "_retained_fip_only_cleanup"
 const vmAlreadyDeletedField = "_vm_already_deleted"
+const boundAbsentConfirmedField = "_bound_absent_confirmed"
 
 const s3VersionIDField = "_s3_version_id"
+
+func answerBoundAbsentConfirmed(answer string) bool {
+	if !strings.Contains(answer, `"`+boundAbsentConfirmedField+`"`) {
+		return false
+	}
+	var result struct {
+		Confirmed bool `json:"_bound_absent_confirmed"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.Confirmed
+}
 
 func answerRulesOnlyDestroy(answer string) bool {
 	if !strings.Contains(answer, `"`+rulesOnlyDestroyField+`"`) {
@@ -2505,6 +2519,7 @@ func withoutAPIStatus(answer string) string {
 		!strings.Contains(answer, `"`+releasedFloatingIPIDsField+`"`) &&
 		!strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) &&
 		!strings.Contains(answer, `"`+vmAlreadyDeletedField+`"`) &&
+		!strings.Contains(answer, `"`+boundAbsentConfirmedField+`"`) &&
 		!strings.Contains(answer, `"`+s3VersionIDField+`"`) {
 		return answer
 	}
@@ -2521,6 +2536,7 @@ func withoutAPIStatus(answer string) string {
 	delete(m, releasedFloatingIPIDsField)
 	delete(m, retainedFIPOnlyCleanupField)
 	delete(m, vmAlreadyDeletedField)
+	delete(m, boundAbsentConfirmedField)
 	delete(m, s3VersionIDField)
 	return toJSON(m)
 }
