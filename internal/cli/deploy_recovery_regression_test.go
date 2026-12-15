@@ -3155,3 +3155,659 @@ func TestLogsAndVerify_AmbiguousPrimaryInterface_CLIAndMCP(t *testing.T) {
 		})
 	}
 }
+
+// End-to-end regression matrix verifying primary-interface validation precedes
+// ConflictingFloatingIPInterface in deploy_apply across CLI (--yes --json) and
+// MCP (wait=true, wait=false), both with and without a recorded floating IP:
+//   - missing primary + conflicting floating_ip_id/floating_ip.id -> primaryUnconfirmedHint
+//   - two primary interfaces + conflicting FIP IDs -> primaryUnconfirmedHint
+//   - empty primary interface ID + conflicting FIP IDs -> primaryUnconfirmedHint
+//   - single explicit non-empty primary + conflicting FIP IDs -> fipUnconfirmedHint
+//
+// Every case must fail with API_ERROR, status=partial, retained saved plan,
+// 0 SG calls, 0 FIP creates/reads, and 0 TCP 22 / SSH connects.
+func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevLookup := deployplan.FIPLookupInterval
+	deployplan.FIPLookupInterval = time.Millisecond
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.FIPLookupInterval = prevLookup
+	})
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	const (
+		planID      = "plan-9494949494ab"
+		vmUUID      = "00000000-0000-4000-8000-00000000d941"
+		fipA        = "00000000-0000-4000-8000-00000000d94a"
+		fipConflict = "00000000-0000-4000-8000-00000000d94b"
+		iface1ID    = "00000000-0000-4000-8000-00000000d943"
+		iface2ID    = "00000000-0000-4000-8000-00000000d944"
+		vmIP        = "203.0.113.96"
+	)
+
+	conflictFields := `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipConflict + `","ip_address":"` + vmIP + `","state":"in_use"}`
+
+	cases := []struct {
+		name            string
+		vmCard          string
+		wantPrimaryHint bool
+	}{
+		{
+			name: "no_primary_with_fip_conflict",
+			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
+				`{"id":"` + iface2ID + `","primary":false,"state":"created"` + conflictFields + `}` +
+				`]}`,
+			wantPrimaryHint: true,
+		},
+		{
+			name: "double_primary_with_fip_conflict",
+			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				`{"id":"` + iface1ID + `","primary":true,"state":"created"},` +
+				`{"id":"` + iface2ID + `","primary":true,"state":"created"` + conflictFields + `}` +
+				`]}`,
+			wantPrimaryHint: true,
+		},
+		{
+			name: "empty_primary_id_with_fip_conflict",
+			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				`{"id":"","primary":true,"state":"created"` + conflictFields + `}` +
+				`]}`,
+			wantPrimaryHint: true,
+		},
+		{
+			name: "single_explicit_primary_with_fip_conflict",
+			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
+				`{"id":"` + iface2ID + `","primary":true,"state":"created"` + conflictFields + `}` +
+				`]}`,
+			wantPrimaryHint: false,
+		},
+	}
+
+	fipModes := []struct {
+		name        string
+		recordedFIP string
+	}{
+		{name: "with_recorded_fip", recordedFIP: fipA},
+		{name: "without_recorded_fip", recordedFIP: ""},
+	}
+
+	callers := []string{"cli_yes", "mcp_wait_true", "mcp_wait_false"}
+
+	for _, fm := range fipModes {
+		for _, tc := range cases {
+			for _, caller := range callers {
+				t.Run(fm.name+"/"+tc.name+"/"+caller, func(t *testing.T) {
+					w, _ := withJSONWorld(t)
+					unwrapJSONWorldCloud(t)
+					prevSSHWait := deployplan.SSHPortWait
+					deployplan.SSHPortWait = 100 * time.Millisecond
+					t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
+					dir := w.dir
+
+					plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+					plan.Network.FloatingIP = true
+					plan.Ports = []int{8080}
+					plan.Continuation = &deployplan.ContinuationBinding{
+						VMID:          vmUUID,
+						FloatingIPID:  fm.recordedFIP,
+						CreatedByPlan: true,
+					}
+					if err := deployplan.Save(dir, plan); err != nil {
+						t.Fatal(err)
+					}
+					if err := state.Write(state.DefaultPath(dir), &state.File{
+						Version: state.CurrentVersion,
+						Deployments: []state.DeploymentRecord{{
+							ID:           vmUUID,
+							VMID:         vmUUID,
+							VMName:       "web-qa",
+							FloatingIPID: fm.recordedFIP,
+							ProjectID:    pvProject,
+							Region:       pvZone,
+							Status:       "provisioned",
+							Source:       state.SourceDeployApply,
+							PlanID:       planID,
+						}},
+					}); err != nil {
+						t.Fatal(err)
+					}
+
+					var mu sync.Mutex
+					tcp22, sshConnects, fipCreates, getFIPCalls, listFIPCalls, sgRuleLists, sgRuleCreates, detailCalls := 0, 0, 0, 0, 0, 0, 0, 0
+
+					prevDial := deployplan.DialSSH
+					deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+						mu.Lock()
+						tcp22++
+						mu.Unlock()
+						return nil
+					}
+					t.Cleanup(func() { deployplan.DialSSH = prevDial })
+
+					prevEngine := toolEngine
+					toolEngine = func(o map[string]any) (*engine.Engine, error) {
+						e, err := prevEngine(o)
+						if err != nil {
+							return nil, err
+						}
+						e.SSHDial = func(context.Context, string) error {
+							mu.Lock()
+							tcp22++
+							mu.Unlock()
+							return nil
+						}
+						e.Deployer = countingParityDeployer{onConnect: func() {
+							mu.Lock()
+							sshConnects++
+							mu.Unlock()
+						}}
+						return e, nil
+					}
+					t.Cleanup(func() { toolEngine = prevEngine })
+
+					world := w.rt.extra
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						if r.URL.Host == "compute.api.cloud.ru" {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+								return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+								mu.Lock()
+								detailCalls++
+								mu.Unlock()
+								return consentJSON(http.StatusOK, tc.vmCard), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+								mu.Lock()
+								listFIPCalls++
+								mu.Unlock()
+								return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/floating-ips/"):
+								mu.Lock()
+								getFIPCalls++
+								mu.Unlock()
+								return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"}}`), nil
+							case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+								mu.Lock()
+								fipCreates++
+								mu.Unlock()
+								return consentJSON(http.StatusInternalServerError, `{"message":"unexpected FIP create"}`), nil
+							case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") && strings.HasSuffix(r.URL.Path, "/rules"):
+								mu.Lock()
+								sgRuleLists++
+								mu.Unlock()
+								return consentJSON(http.StatusOK, `{"items":[],"total":0,"offset":0,"limit":100}`), nil
+							case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") && strings.HasSuffix(r.URL.Path, "/rules"):
+								mu.Lock()
+								sgRuleCreates++
+								mu.Unlock()
+								return consentJSON(http.StatusCreated, `{"id":"rule-8080","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"8080:8080","state":"created"}`), nil
+							}
+						}
+						return world(r)
+					}
+
+					srv := parityServers(t).stdio
+					switch caller {
+					case "mcp_wait_true", "mcp_wait_false":
+						raw := stdioRaw(t, srv, "deploy_apply", map[string]any{
+							"plan_id":   planID,
+							"vm_id":     vmUUID,
+							"confirmed": true,
+							"wait":      caller == "mcp_wait_true",
+						})
+						reply, _ := roDecode(t, raw)
+						got := parseObject(reply.text)
+						if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
+							t.Fatalf("MCP %s got isErr=%v %s, want API_ERROR + status=partial", caller, reply.isErr, reply.text)
+						}
+						if got["plan_id"] != planID || got["vm_id"] != vmUUID {
+							t.Fatalf("MCP %s missing plan_id/vm_id: %s", caller, reply.text)
+						}
+						if fm.recordedFIP != "" {
+							if got["floating_ip_id"] != fm.recordedFIP {
+								t.Fatalf("MCP %s floating_ip_id=%v, want preserved %s (%s)", caller, got["floating_ip_id"], fm.recordedFIP, reply.text)
+							}
+						} else if got["floating_ip_id"] != nil {
+							t.Fatalf("MCP %s unexpected floating_ip_id=%v without recorded FIP (%s)", caller, got["floating_ip_id"], reply.text)
+						}
+						if got["public_ip"] != nil || got["ssh"] != nil || got["status"] == "running" {
+							t.Fatalf("MCP %s leaked public_ip/ssh/running: %s", caller, reply.text)
+						}
+						hint, _ := got["hint"].(string)
+						if tc.wantPrimaryHint {
+							if !strings.Contains(hint, "Check vm_get") || strings.Contains(hint, "Check list_floating_ips") {
+								t.Fatalf("MCP %s hint=%q, want primaryUnconfirmedHint (Check vm_get), not fipUnconfirmedHint", caller, hint)
+							}
+						} else {
+							if !strings.Contains(hint, "Check list_floating_ips") || strings.Contains(hint, "Check vm_get") {
+								t.Fatalf("MCP %s hint=%q, want fipUnconfirmedHint (Check list_floating_ips), not primaryUnconfirmedHint", caller, hint)
+							}
+						}
+					case "cli_yes":
+						newProcess()
+						code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--vm-id", vmUUID, "--yes", "--json")
+						if code != clerrors.ExitAPI || stdout != "" {
+							t.Fatalf("CLI exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, stdout, stderr)
+						}
+						env, ok := errorEnvelope(stderr)
+						if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != "partial" {
+							t.Fatalf("CLI envelope=%+v ok=%v, want API_ERROR + status=partial\nstderr=%s", env, ok, stderr)
+						}
+						if env.Details["plan_id"] != planID || env.Details["vm_id"] != vmUUID {
+							t.Fatalf("CLI missing plan_id/vm_id in details: %+v", env.Details)
+						}
+						if fm.recordedFIP != "" {
+							if env.Details["floating_ip_id"] != fm.recordedFIP {
+								t.Fatalf("CLI floating_ip_id=%v, want preserved %s (details=%+v)", env.Details["floating_ip_id"], fm.recordedFIP, env.Details)
+							}
+						} else if env.Details["floating_ip_id"] != nil {
+							t.Fatalf("CLI unexpected floating_ip_id=%v without recorded FIP (details=%+v)", env.Details["floating_ip_id"], env.Details)
+						}
+						if env.Details["public_ip"] != nil || env.Details["ssh"] != nil {
+							t.Fatalf("CLI leaked public_ip/ssh: %+v", env.Details)
+						}
+						if tc.wantPrimaryHint {
+							if !strings.Contains(env.Hint, "Check the VM interfaces") || strings.Contains(env.Hint, "Check evo vpc fips") {
+								t.Fatalf("CLI hint=%q, want primaryUnconfirmedHint (Check the VM interfaces), not fipUnconfirmedHint", env.Hint)
+							}
+						} else {
+							if !strings.Contains(env.Hint, "Check evo vpc fips") || strings.Contains(env.Hint, "Check the VM interfaces") {
+								t.Fatalf("CLI hint=%q, want fipUnconfirmedHint (Check evo vpc fips), not primaryUnconfirmedHint", env.Hint)
+							}
+						}
+					}
+
+					mu.Lock()
+					gotTCP, gotSSH := tcp22, sshConnects
+					gotFIPCreates, gotGetFIP, gotListFIP := fipCreates, getFIPCalls, listFIPCalls
+					gotSGLists, gotSGCreates, gotDetailCalls := sgRuleLists, sgRuleCreates, detailCalls
+					mu.Unlock()
+					if gotDetailCalls == 0 {
+						t.Fatalf("expected GetVMDetail to be called at least once")
+					}
+					if gotTCP != 0 || gotSSH != 0 || gotFIPCreates != 0 || gotGetFIP != 0 || gotListFIP != 0 || gotSGLists != 0 || gotSGCreates != 0 {
+						t.Fatalf("side effects tcp22=%d ssh=%d createFIP=%d getFIP=%d listFIP=%d sgList=%d sgAdd=%d, want all 0",
+							gotTCP, gotSSH, gotFIPCreates, gotGetFIP, gotListFIP, gotSGLists, gotSGCreates)
+					}
+					savedPlan, lerr := deployplan.Load(dir, planID)
+					if lerr != nil || savedPlan == nil {
+						t.Fatalf("saved plan must remain on disk after partial error: err=%v", lerr)
+					}
+					if fm.recordedFIP != "" && (savedPlan.Continuation == nil || savedPlan.Continuation.FloatingIPID != fm.recordedFIP) {
+						t.Fatalf("saved plan continuation=%+v, want preserved FloatingIPID=%s", savedPlan.Continuation, fm.recordedFIP)
+					}
+					sf, serr := state.Read(state.DefaultPath(dir))
+					if serr != nil || sf == nil {
+						t.Fatalf("state.Read failed: %v", serr)
+					}
+					rec := sf.FindDeployment(vmUUID)
+					if rec == nil || rec.FloatingIPID != fm.recordedFIP || rec.VMIP != "" {
+						t.Fatalf("state record=%+v, want FloatingIPID=%q and empty VMIP", rec, fm.recordedFIP)
+					}
+				})
+			}
+		}
+	}
+}
+
+// End-to-end regression test verifying that when continuing an already-created
+// deployment plan and the VERY FIRST VM card read (GET /api/v1/vms/{id})
+// persistently returns HTTP 500 across all 6 callers/modes:
+//  1. CLI `evo deploy apply <plan-id> --yes --json` (with recorded FIP)
+//  2. CLI `evo deploy apply <plan-id> --yes --json` (public plan, no recorded FIP)
+//  3. CLI `evo deploy apply <plan-id> --yes --json` (private plan, FloatingIP=false)
+//  4. CLI `evo deploy apply <plan-id> --vm-id <vm-id> --yes --json`
+//  5. MCP `deploy_apply` with explicit `vm_id`, `wait=true`
+//  6. MCP `deploy_apply` with explicit `vm_id`, `wait=false`
+//
+// every scenario returns API_ERROR (CLI exit 5) with status="partial", plan_id,
+// vm_id, known floating_ip_id (when recorded), primaryUnconfirmedHint, 0 SG and
+// 0 POST FIP side effects, and retains the saved continuation plan — and then
+// recovers cleanly to status="running" once GET /api/v1/vms/{id} returns 200.
+func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevLookup := deployplan.FIPLookupInterval
+	deployplan.FIPLookupInterval = time.Millisecond
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.FIPLookupInterval = prevLookup
+	})
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	const (
+		planID   = "plan-9595959595ab"
+		vmUUID   = "00000000-0000-4000-8000-00000000d951"
+		fipA     = "00000000-0000-4000-8000-00000000d95a"
+		fipNew   = "00000000-0000-4000-8000-00000000d95b"
+		iface1ID = "00000000-0000-4000-8000-00000000d953"
+		iface2ID = "00000000-0000-4000-8000-00000000d954"
+		vmIP     = "203.0.113.97"
+	)
+
+	scenarios := []struct {
+		name        string
+		caller      string // "cli", "mcp_wait_true", "mcp_wait_false"
+		passVMID    bool
+		floatingIP  bool
+		recordedFIP string
+	}{
+		{name: "cli_yes_recorded_fip", caller: "cli", passVMID: false, floatingIP: true, recordedFIP: fipA},
+		{name: "cli_yes_without_fip", caller: "cli", passVMID: false, floatingIP: true, recordedFIP: ""},
+		{name: "cli_yes_private", caller: "cli", passVMID: false, floatingIP: false, recordedFIP: ""},
+		{name: "cli_yes_explicit_vm_id", caller: "cli", passVMID: true, floatingIP: true, recordedFIP: fipA},
+		{name: "mcp_explicit_vm_id_wait_true", caller: "mcp_wait_true", passVMID: true, floatingIP: true, recordedFIP: fipA},
+		{name: "mcp_explicit_vm_id_wait_false", caller: "mcp_wait_false", passVMID: true, floatingIP: true, recordedFIP: fipA},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			unwrapJSONWorldCloud(t)
+			prevSSHWait := deployplan.SSHPortWait
+			deployplan.SSHPortWait = 100 * time.Millisecond
+			t.Cleanup(func() { deployplan.SSHPortWait = prevSSHWait })
+			dir := w.dir
+
+			plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			plan.Network.FloatingIP = sc.floatingIP
+			plan.Ports = []int{8080}
+			plan.Continuation = &deployplan.ContinuationBinding{
+				VMID:          vmUUID,
+				FloatingIPID:  sc.recordedFIP,
+				CreatedByPlan: true,
+			}
+			plan.CreatedVM = &deployplan.CreatedVMBinding{
+				VMID: vmUUID,
+			}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			if err := state.Write(state.DefaultPath(dir), &state.File{
+				Version: state.CurrentVersion,
+				Deployments: []state.DeploymentRecord{{
+					ID:           vmUUID,
+					VMID:         vmUUID,
+					VMName:       "web-qa",
+					FloatingIPID: sc.recordedFIP,
+					ProjectID:    pvProject,
+					Region:       pvZone,
+					Status:       "provisioned",
+					Source:       state.SourceDeployApply,
+					PlanID:       planID,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var mu sync.Mutex
+			failVMCard := true
+			vmCard500s, tcp22, sshConnects, fipCreates, getFIPCalls, sgRuleLists, sgRuleCreates := 0, 0, 0, 0, 0, 0, 0
+
+			fipExtra := ""
+			if sc.recordedFIP != "" {
+				fipExtra = `,"floating_ip_id":"` + sc.recordedFIP + `","floating_ip":{"id":"` + sc.recordedFIP + `","ip_address":"` + vmIP + `","state":"in_use"}`
+			}
+			healthyVMCard := `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
+				`{"id":"` + iface2ID + `","primary":true,"state":"created"` + fipExtra + `}` +
+				`]}`
+
+			prevDial := deployplan.DialSSH
+			deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+				mu.Lock()
+				tcp22++
+				mu.Unlock()
+				return nil
+			}
+			t.Cleanup(func() { deployplan.DialSSH = prevDial })
+
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.SSHDial = func(context.Context, string) error {
+					mu.Lock()
+					tcp22++
+					mu.Unlock()
+					return nil
+				}
+				e.Deployer = countingParityDeployer{onConnect: func() {
+					mu.Lock()
+					sshConnects++
+					mu.Unlock()
+				}}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			world := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+						return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+						mu.Lock()
+						shouldFail := failVMCard
+						if shouldFail {
+							vmCard500s++
+						}
+						mu.Unlock()
+						if shouldFail {
+							return consentJSON(http.StatusInternalServerError, `{"message":"compute backend unavailable"}`), nil
+						}
+						return consentJSON(http.StatusOK, healthyVMCard), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+						return consentJSON(http.StatusOK, `{"items":[]}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+						mu.Lock()
+						getFIPCalls++
+						mu.Unlock()
+						return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+iface2ID+`"}}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipNew:
+						mu.Lock()
+						getFIPCalls++
+						mu.Unlock()
+						return consentJSON(http.StatusOK, `{"id":"`+fipNew+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+iface2ID+`"}}`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+						mu.Lock()
+						fipCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `{"id":"`+fipNew+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+iface2ID+`"}}`), nil
+					case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") && strings.HasSuffix(r.URL.Path, "/rules"):
+						mu.Lock()
+						sgRuleLists++
+						mu.Unlock()
+						return consentJSON(http.StatusOK, `{"items":[],"total":0,"offset":0,"limit":100}`), nil
+					case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") && strings.HasSuffix(r.URL.Path, "/rules"):
+						mu.Lock()
+						sgRuleCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `{"id":"rule-8080","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"8080:8080","state":"created"}`), nil
+					}
+				}
+				return world(r)
+			}
+
+			srv := parityServers(t).stdio
+			runOnce := func() (cliCode int, cliOut, cliErr string, mcpReply roAnswer, mcpObj map[string]any) {
+				if sc.caller == "cli" {
+					args := []string{"deploy", "apply", planID}
+					if sc.passVMID {
+						args = append(args, "--vm-id", vmUUID)
+					}
+					args = append(args, "--yes", "--json")
+					newProcess()
+					cliCode, cliOut, cliErr = runCLI(t, "", args...)
+					return
+				}
+				args := map[string]any{
+					"plan_id":   planID,
+					"confirmed": true,
+					"wait":      sc.caller == "mcp_wait_true",
+				}
+				if sc.passVMID {
+					args["vm_id"] = vmUUID
+				}
+				raw := stdioRaw(t, srv, "deploy_apply", args)
+				mcpReply, _ = roDecode(t, raw)
+				mcpObj = parseObject(mcpReply.text)
+				return
+			}
+
+			// Phase 1: persistent HTTP 500 on every GET /api/v1/vms/{id}.
+			code, stdout, stderr, reply, got := runOnce()
+			if sc.caller == "cli" {
+				if code != clerrors.ExitAPI || stdout != "" {
+					t.Fatalf("phase 1 CLI exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, stdout, stderr)
+				}
+				env, ok := errorEnvelope(stderr)
+				if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != "partial" {
+					t.Fatalf("phase 1 CLI envelope=%+v ok=%v, want API_ERROR + status=partial\nstderr=%s", env, ok, stderr)
+				}
+				if env.Details["plan_id"] != planID || env.Details["vm_id"] != vmUUID {
+					t.Fatalf("phase 1 CLI details missing plan_id/vm_id: %+v", env.Details)
+				}
+				if sc.recordedFIP != "" {
+					if env.Details["floating_ip_id"] != sc.recordedFIP {
+						t.Fatalf("phase 1 CLI floating_ip_id=%v, want %s (details=%+v)", env.Details["floating_ip_id"], sc.recordedFIP, env.Details)
+					}
+				} else if env.Details["floating_ip_id"] != nil {
+					t.Fatalf("phase 1 CLI unexpected floating_ip_id=%v (details=%+v)", env.Details["floating_ip_id"], env.Details)
+				}
+				if env.Details["public_ip"] != nil || env.Details["ssh"] != nil {
+					t.Fatalf("phase 1 CLI leaked public_ip/ssh: %+v", env.Details)
+				}
+				if !strings.Contains(env.Hint, "Check the VM interfaces") {
+					t.Fatalf("phase 1 CLI hint=%q, want primaryUnconfirmedHint", env.Hint)
+				}
+			} else {
+				if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
+					t.Fatalf("phase 1 MCP %s got isErr=%v %s, want API_ERROR + status=partial", sc.caller, reply.isErr, reply.text)
+				}
+				if got["plan_id"] != planID || got["vm_id"] != vmUUID {
+					t.Fatalf("phase 1 MCP %s missing plan_id/vm_id: %s", sc.caller, reply.text)
+				}
+				if sc.recordedFIP != "" {
+					if got["floating_ip_id"] != sc.recordedFIP {
+						t.Fatalf("phase 1 MCP %s floating_ip_id=%v, want %s (%s)", sc.caller, got["floating_ip_id"], sc.recordedFIP, reply.text)
+					}
+				} else if got["floating_ip_id"] != nil {
+					t.Fatalf("phase 1 MCP %s unexpected floating_ip_id=%v (%s)", sc.caller, got["floating_ip_id"], reply.text)
+				}
+				if got["public_ip"] != nil || got["ssh"] != nil || got["status"] == "running" {
+					t.Fatalf("phase 1 MCP %s leaked public_ip/ssh/running: %s", sc.caller, reply.text)
+				}
+				if hint, _ := got["hint"].(string); !strings.Contains(hint, "Check vm_get") {
+					t.Fatalf("phase 1 MCP %s hint=%q, want primaryUnconfirmedHint", sc.caller, hint)
+				}
+			}
+
+			mu.Lock()
+			p1Card500s, p1TCP, p1SSH, p1FIPCreates, p1GetFIP := vmCard500s, tcp22, sshConnects, fipCreates, getFIPCalls
+			p1SGLists, p1SGCreates := sgRuleLists, sgRuleCreates
+			mu.Unlock()
+			if p1Card500s == 0 {
+				t.Fatalf("phase 1 expected at least one HTTP 500 on GET /api/v1/vms/%s", vmUUID)
+			}
+			if p1TCP != 0 || p1SSH != 0 || p1FIPCreates != 0 || p1GetFIP != 0 || p1SGLists != 0 || p1SGCreates != 0 {
+				t.Fatalf("phase 1 side effects tcp22=%d ssh=%d createFIP=%d getFIP=%d sgList=%d sgAdd=%d, want all 0",
+					p1TCP, p1SSH, p1FIPCreates, p1GetFIP, p1SGLists, p1SGCreates)
+			}
+			savedPlan, lerr := deployplan.Load(dir, planID)
+			if lerr != nil || savedPlan == nil {
+				t.Fatalf("phase 1 saved plan must remain on disk: err=%v", lerr)
+			}
+			if sc.recordedFIP != "" && (savedPlan.Continuation == nil || savedPlan.Continuation.FloatingIPID != sc.recordedFIP) {
+				t.Fatalf("phase 1 saved plan continuation=%+v, want FloatingIPID=%s", savedPlan.Continuation, sc.recordedFIP)
+			}
+
+			// Phase 2: VM card read returns 200 OK -> continuation recovers cleanly to running.
+			mu.Lock()
+			failVMCard = false
+			mu.Unlock()
+
+			code, stdout, stderr, reply, got = runOnce()
+			wantFIPID := sc.recordedFIP
+			if sc.floatingIP && wantFIPID == "" {
+				wantFIPID = fipNew
+			}
+			if sc.caller == "cli" {
+				if code != 0 {
+					t.Fatalf("phase 2 CLI recovery exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+				}
+				got = parseObject(stdout)
+			} else if reply.isErr {
+				t.Fatalf("phase 2 MCP %s recovery failed: %s", sc.caller, reply.text)
+			}
+			if got["status"] != "running" || got["vm_id"] != vmUUID {
+				t.Fatalf("phase 2 recovery got=%v, want status=running vm_id=%s", got, vmUUID)
+			}
+			if sc.floatingIP {
+				if got["public_ip"] != vmIP || got["floating_ip_id"] != wantFIPID {
+					t.Fatalf("phase 2 recovery public_ip=%v floating_ip_id=%v, want %s / %s", got["public_ip"], got["floating_ip_id"], vmIP, wantFIPID)
+				}
+			} else {
+				if pub, _ := got["public_ip"].(string); pub != "" {
+					t.Fatalf("phase 2 private recovery leaked public_ip=%q", pub)
+				}
+				if fid, _ := got["floating_ip_id"].(string); fid != "" {
+					t.Fatalf("phase 2 private recovery leaked floating_ip_id=%q", fid)
+				}
+			}
+			if _, lerr := deployplan.Load(dir, planID); lerr == nil {
+				t.Fatalf("phase 2 completed recovery should delete plan %s from disk", planID)
+			}
+			mu.Lock()
+			p2FIPCreates, p2SGCreates := fipCreates, sgRuleCreates
+			mu.Unlock()
+			wantFIPCreates := 0
+			if sc.floatingIP && sc.recordedFIP == "" {
+				wantFIPCreates = 1
+			}
+			if p2FIPCreates != wantFIPCreates || p2SGCreates != 1 {
+				t.Fatalf("phase 2 recovery side effects createFIP=%d (want %d) sgAdd=%d (want 1)", p2FIPCreates, wantFIPCreates, p2SGCreates)
+			}
+		})
+	}
+
+	// Negative control: an unaccepted fresh plan with an arbitrary explicit vm_id
+	// and HTTP 500 on GET /api/v1/vms/{id} must still return a normal API_ERROR
+	// (status="error", not "partial"), without fabricating continuation state.
+	t.Run("negative_control_unaccepted_plan_explicit_vm_id_500_stays_error", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID {
+				return consentJSON(http.StatusInternalServerError, `{"message":"compute backend unavailable"}`), nil
+			}
+			return world(r)
+		}
+
+		srv := parityServers(t).stdio
+		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{
+			"plan_id":   planID,
+			"vm_id":     vmUUID,
+			"confirmed": true,
+		})
+		reply, _ := roDecode(t, raw)
+		got := parseObject(reply.text)
+		if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "error" {
+			t.Fatalf("negative control got isErr=%v %s, want API_ERROR + status=error", reply.isErr, reply.text)
+		}
+		if got["vm_id"] != vmUUID {
+			t.Fatalf("negative control vm_id=%v, want %s", got["vm_id"], vmUUID)
+		}
+	})
+}

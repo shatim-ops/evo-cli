@@ -615,7 +615,22 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	}
 	allowRenamed := argVM != "" && rec != nil && rec.VMID == argVM
 	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name, allowRenamed); err != nil {
-		return answered(s.deployApplyErr(err, argVM), true), nil
+		// For an already-confirmed VM created by this plan, a transient API
+		// failure reading the VM card here (e.g. HTTP 500 on GET /vms/{id})
+		// must not short-circuit into a bare status="error" without plan_id or
+		// recorded floating_ip_id: defer to ApplyWithOptions so ensureFloatingIP
+		// reports the canonical partial result (status=partial, plan_id, vm_id,
+		// floating_ip_id, primaryUnconfirmedHint) while cancellations, 404s,
+		// auth refusals, and name mismatches still fail immediately.
+		reason := clierrors.Reason(err)
+		deferCardReadErr := hasConfirmedVM && argVM == confirmedVMID &&
+			ctx.Err() == nil &&
+			!stderrors.Is(err, context.Canceled) &&
+			!stderrors.Is(err, context.DeadlineExceeded) &&
+			(reason == clierrors.CodeAPIError || reason == clierrors.CodeAPIUnreachable)
+		if !deferCardReadErr {
+			return answered(s.deployApplyErr(err, argVM), true), nil
+		}
 	}
 	continuedVMID := argVM
 	if continuedVMID == "" && hasConfirmedVM {

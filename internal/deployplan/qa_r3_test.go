@@ -1104,3 +1104,161 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 		})
 	}
 }
+
+// Primary interface confirmation must run strictly before ConflictingFloatingIPInterface:
+// when a VM card simultaneously has an ambiguous/missing/empty-ID primary interface
+// AND conflicting floating_ip_id vs floating_ip.id, ensureFloatingIP must report
+// primaryUnconfirmedHint (EN and RU) rather than fipUnconfirmedHint; when a single
+// explicit primary interface with a non-empty ID is present alongside the FIP conflict,
+// it must continue to report fipUnconfirmedHint.
+func TestEnsureFloatingIP_PrimaryConfirmedBeforeFIPConflictHint(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		planID      = "plan-primary-before-fip-conflict"
+		vmID        = "00000000-0000-4000-8000-00000000a801"
+		fipA        = "00000000-0000-4000-8000-00000000a80a"
+		fipConflict = "00000000-0000-4000-8000-00000000a80b"
+		fipNew      = "00000000-0000-4000-8000-00000000a80c"
+		fipIP       = "203.0.113.88"
+	)
+
+	cases := []struct {
+		name               string
+		ifaces             []provision.VMInterface
+		wantPrimaryHint    bool
+		wantFIPConflictErr bool
+	}{
+		{
+			name: "no_primary_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{ID: "iface-1", Primary: false},
+				{
+					ID:           "iface-2",
+					Primary:      false,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint: true,
+		},
+		{
+			name: "double_primary_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{ID: "iface-1", Primary: true},
+				{
+					ID:           "iface-2",
+					Primary:      true,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint: true,
+		},
+		{
+			name: "empty_primary_id_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{
+					ID:           "",
+					Primary:      true,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint: true,
+		},
+		{
+			name: "single_explicit_primary_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{ID: "iface-1", Primary: false},
+				{
+					ID:           "iface-2",
+					Primary:      true,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint:    false,
+			wantFIPConflictErr: true,
+		},
+	}
+
+	for _, recorded := range []string{"", fipA} {
+		recName := "no_recorded_fip"
+		if recorded != "" {
+			recName = "with_recorded_fip"
+		}
+		for _, tc := range cases {
+			for _, cliMode := range []bool{false, true} {
+				sub := recName + "/" + tc.name + "/cli_" + strconv.FormatBool(cliMode)
+				t.Run(sub, func(t *testing.T) {
+					c := &explicitPrimaryCreateCloud{
+						multiIfaceFIPCloud: multiIfaceFIPCloud{
+							ifaces: tc.ifaces,
+							cards: map[string]*provision.FloatingIP{
+								fipA: {ID: fipA, IPAddress: fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+							},
+						},
+						vmID:         vmID,
+						createdFIPID: fipNew,
+						createdIP:    fipIP,
+					}
+					plan := &Plan{
+						PlanID:        planID,
+						ProjectID:     "p-1",
+						Owned:         []string{vmID},
+						VM:            VMSpec{Name: "x"},
+						Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+						RecordedFIPID: recorded,
+						Ports:         []int{80},
+					}
+
+					for _, lang := range []string{i18n.EN, i18n.RU} {
+						i18n.SetLang(lang)
+						res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{CLI: cliMode})
+						if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+							t.Fatalf("%s err=%v (reason=%s), want API_ERROR", lang, err, clierrors.Reason(err))
+						}
+						if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != recorded || res.FIPConfirmed || res.SSH != "" {
+							t.Fatalf("%s res=%+v, want partial without public_ip/ssh and preserved FloatingIPID=%q", lang, res, recorded)
+						}
+						var ce *clierrors.CLIError
+						if !errors.As(err, &ce) {
+							t.Fatalf("%s err=%T, want *clierrors.CLIError", lang, err)
+						}
+						var wantHint, forbidHint string
+						switch {
+						case tc.wantPrimaryHint && lang == i18n.EN && cliMode:
+							wantHint, forbidHint = "Check the VM interfaces", "Check evo vpc fips"
+						case tc.wantPrimaryHint && lang == i18n.EN && !cliMode:
+							wantHint, forbidHint = "Check vm_get", "Check list_floating_ips"
+						case tc.wantPrimaryHint && lang == i18n.RU && cliMode:
+							wantHint, forbidHint = "Проверьте интерфейсы ВМ", "Проверьте evo vpc fips"
+						case tc.wantPrimaryHint && lang == i18n.RU && !cliMode:
+							wantHint, forbidHint = "Проверьте vm_get", "Проверьте list_floating_ips"
+						case !tc.wantPrimaryHint && lang == i18n.EN && cliMode:
+							wantHint, forbidHint = "Check evo vpc fips", "Check the VM interfaces"
+						case !tc.wantPrimaryHint && lang == i18n.EN && !cliMode:
+							wantHint, forbidHint = "Check list_floating_ips", "Check vm_get"
+						case !tc.wantPrimaryHint && lang == i18n.RU && cliMode:
+							wantHint, forbidHint = "Проверьте evo vpc fips", "Проверьте интерфейсы ВМ"
+						default:
+							wantHint, forbidHint = "Проверьте list_floating_ips", "Проверьте vm_get"
+						}
+						if !strings.Contains(ce.Hint, wantHint) || strings.Contains(ce.Hint, forbidHint) {
+							t.Fatalf("%s hint=%q, want %q and not %q", lang, ce.Hint, wantHint, forbidHint)
+						}
+						if tc.wantFIPConflictErr && !strings.Contains(err.Error(), fipA) && !strings.Contains(err.Error(), fipConflict) {
+							t.Fatalf("%s err=%q, want conflicting FIP IDs", lang, err.Error())
+						}
+					}
+					if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+						t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgList=%d sgAdd=%d, want all 0",
+							c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgListCalls, c.sgAddCalls)
+					}
+				})
+			}
+		}
+	}
+}

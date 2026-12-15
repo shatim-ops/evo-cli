@@ -1147,18 +1147,6 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			err: noPrimaryInterfaceError(vmID, expectedFIPID, plan.PlanID, cli),
 		}
 	}
-	if plan.Network.FloatingIP {
-		if conflict := detail.ConflictingFloatingIPInterface(); conflict != nil {
-			return fipOutcome{
-				id: expectedFIPID,
-				err: clierrors.New(clierrors.CodeAPIError,
-					i18n.Tf("VM %[1]s interface %[2]s reports conflicting floating IP IDs %[3]s and %[4]s",
-						"интерфейс %[2]s ВМ %[1]s содержит противоречивые ID floating IP %[3]s и %[4]s",
-						strconv.Quote(vmID), strconv.Quote(conflict.InterfaceID), strconv.Quote(conflict.FlatID), strconv.Quote(conflict.NestedID)),
-					fipUnconfirmedHint(plan.PlanID, vmID, cli)),
-			}
-		}
-	}
 	if detail.PrimaryInterfaceCount() > 1 {
 		return fipOutcome{
 			id:  expectedFIPID,
@@ -1176,6 +1164,17 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 
 	if !plan.Network.FloatingIP {
 		return fipOutcome{verified: true}
+	}
+
+	if conflict := detail.ConflictingFloatingIPInterface(); conflict != nil {
+		return fipOutcome{
+			id: expectedFIPID,
+			err: clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("VM %[1]s interface %[2]s reports conflicting floating IP IDs %[3]s and %[4]s",
+					"интерфейс %[2]s ВМ %[1]s содержит противоречивые ID floating IP %[3]s и %[4]s",
+					strconv.Quote(vmID), strconv.Quote(conflict.InterfaceID), strconv.Quote(conflict.FlatID), strconv.Quote(conflict.NestedID)),
+				fipUnconfirmedHint(plan.PlanID, vmID, cli)),
+		}
 	}
 
 	if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, false); missingID {
