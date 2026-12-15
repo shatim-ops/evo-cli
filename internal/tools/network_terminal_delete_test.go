@@ -892,7 +892,7 @@ func TestVpcRouteDelete_StandaloneReceiptPreservesOperationAndNextTool(t *testin
 
 func deleteReceiptEntries(t *testing.T, root string) []string {
 	t.Helper()
-	entries, err := os.ReadDir(deleteReceiptDir(root))
+	entries, err := os.ReadDir(networkDeleteDir(root))
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -940,7 +940,7 @@ func TestDeleteStandaloneVpcRouteReceiptRetirement(t *testing.T) {
 					if deletes == 2 {
 						entries := deleteReceiptEntries(t, root)
 						if len(entries) == 1 {
-							if raw, err := os.ReadFile(filepath.Join(deleteReceiptDir(root), entries[0])); err == nil {
+							if raw, err := os.ReadFile(filepath.Join(networkDeleteDir(root), entries[0])); err == nil {
 								var inFlight madeCall
 								if json.Unmarshal(raw, &inFlight) == nil {
 									sawCleanDirBeforeSecondDelete = inFlight.DeleteOperation == "" && inFlight.DeleteSender != "" && inFlight.DeleteStartedAt != 0
@@ -1066,7 +1066,7 @@ func TestDeleteStandaloneVpcRouteReceiptRetirement(t *testing.T) {
 			if len(files) != 1 {
 				t.Fatalf("expected 1 new deleting receipt after second DELETE, got %v", files)
 			}
-			data, err := os.ReadFile(filepath.Join(deleteReceiptDir(root), files[0]))
+			data, err := os.ReadFile(filepath.Join(networkDeleteDir(root), files[0]))
 			if err != nil {
 				t.Fatalf("read new deleting receipt: %v", err)
 			}
@@ -1146,7 +1146,7 @@ func TestDeleteStandaloneVpcRouteReceiptRetirement(t *testing.T) {
 			if len(files) != 1 {
 				t.Fatalf("expected 1 receipt after step 1, got %v", files)
 			}
-			receiptPath = filepath.Join(deleteReceiptDir(root), files[0])
+			receiptPath = filepath.Join(networkDeleteDir(root), files[0])
 
 			if caller == "vpc_route_delete" {
 				m, reply, bad := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
@@ -1182,7 +1182,7 @@ func TestDeleteForgetMadeOfGuards(t *testing.T) {
 	journal := intent.Dir(root)
 	validName := "0123456789abcdef01234567.json"
 
-	delDir := deleteReceiptDir(root)
+	delDir := networkDeleteDir(root)
 	otherDir := filepath.Join(journal, "other")
 	for _, dir := range []string{delDir, otherDir} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -1831,7 +1831,7 @@ func TestNetworkDeletePreviewImmutableReceipts(t *testing.T) {
 				if bad1 || m1["status"] != "deleting" || m1["operation_id"] != resOther || deletes != 1 {
 					t.Fatalf("seed delete: deletes=%d %s", deletes, reply1)
 				}
-				delDir := deleteReceiptDir(root)
+				delDir := networkDeleteDir(root)
 				genDir := standaloneDeleteGenDir(intent.Dir(root))
 				if files := deleteReceiptEntries(t, root); len(files) != 1 {
 					t.Fatalf("expected 1 receipt after seed delete, got %v", files)
@@ -1983,7 +1983,7 @@ func TestNetworkDeletePreviewImmutableReceipts(t *testing.T) {
 				if !bad1 || deletes != 1 {
 					t.Fatalf("seed interrupted delete: deletes=%d bad=%v %s", deletes, bad1, reply1)
 				}
-				delDir := deleteReceiptDir(root)
+				delDir := networkDeleteDir(root)
 				genDir := standaloneDeleteGenDir(intent.Dir(root))
 				files := deleteReceiptEntries(t, root)
 				if len(files) != 1 {
@@ -2342,7 +2342,7 @@ func TestNetworkDeletePreviewImmutableReceipts(t *testing.T) {
 			t.Run(tc.tool+"/"+tc.state, func(t *testing.T) {
 				faultToolsIsolate(t)
 				root := t.TempDir()
-				delDir := deleteReceiptDir(root)
+				delDir := networkDeleteDir(root)
 				genDir := standaloneDeleteGenDir(intent.Dir(root))
 				if err := os.MkdirAll(delDir, 0o700); err != nil {
 					t.Fatal(err)

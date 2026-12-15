@@ -1109,11 +1109,11 @@ func TestVpcRouteDelete_ConcurrentStandaloneCallsSendSingleDelete(t *testing.T) 
 			if winners != 1 || inProgressOrStopped != callers-1 {
 				t.Fatalf("winners=%d inProgressOrStopped=%d, want 1 and %d", winners, inProgressOrStopped, callers-1)
 			}
-			entries, err := os.ReadDir(deleteReceiptDir(dir))
+			entries, err := os.ReadDir(networkDeleteDir(dir))
 			if err != nil || len(entries) != 1 {
 				t.Fatalf("expected 1 standalone receipt, got %v (%v)", entries, err)
 			}
-			raw, err := os.ReadFile(filepath.Join(deleteReceiptDir(dir), entries[0].Name()))
+			raw, err := os.ReadFile(filepath.Join(networkDeleteDir(dir), entries[0].Name()))
 			if err != nil {
 				t.Fatalf("read receipt: %v", err)
 			}
@@ -1164,12 +1164,12 @@ func TestVpcRouteDelete_ConcurrentStandaloneCallsSendSingleDelete(t *testing.T) 
 		}()
 
 		<-firstDelHit
-		entries, err := os.ReadDir(deleteReceiptDir(dir))
+		entries, err := os.ReadDir(networkDeleteDir(dir))
 		if err != nil || len(entries) != 1 {
 			close(releaseDel)
 			t.Fatalf("expected pre-send standalone receipt on disk before DELETE completes, got %v (%v)", entries, err)
 		}
-		receiptFile := filepath.Join(deleteReceiptDir(dir), entries[0].Name())
+		receiptFile := filepath.Join(networkDeleteDir(dir), entries[0].Name())
 		raw, err := os.ReadFile(receiptFile)
 		if err != nil {
 			close(releaseDel)
@@ -1922,7 +1922,7 @@ func TestVpcRouteDelete_ConcurrentStaleGETBarrierSendsSingleDelete(t *testing.T)
 					}
 				}
 
-				entries, err := os.ReadDir(deleteReceiptDir(dir))
+				entries, err := os.ReadDir(networkDeleteDir(dir))
 				switch outcome.name {
 				case "done_false":
 					if err != nil || len(entries) != 1 {
@@ -1932,7 +1932,7 @@ func TestVpcRouteDelete_ConcurrentStaleGETBarrierSendsSingleDelete(t *testing.T)
 					if err != nil || len(entries) != 1 {
 						t.Fatalf("http_503: expected 1 standalone receipt, got %v (%v)", entries, err)
 					}
-					raw, rErr := os.ReadFile(filepath.Join(deleteReceiptDir(dir), entries[0].Name()))
+					raw, rErr := os.ReadFile(filepath.Join(networkDeleteDir(dir), entries[0].Name()))
 					var saved madeCall
 					if rErr != nil || json.Unmarshal(raw, &saved) != nil || saved.DeleteSender != deleteReturnedUnknown {
 						t.Fatalf("http_503: expected deleteReturnedUnknown receipt, got %s (%v)", raw, rErr)
@@ -1944,7 +1944,7 @@ func TestVpcRouteDelete_ConcurrentStaleGETBarrierSendsSingleDelete(t *testing.T)
 					if err != nil || len(entries) != 1 {
 						t.Fatalf("done_true: expected 1 signed deleteSucceededMarker receipt while list lags, got %v (%v)", entries, err)
 					}
-					raw, rErr := os.ReadFile(filepath.Join(deleteReceiptDir(dir), entries[0].Name()))
+					raw, rErr := os.ReadFile(filepath.Join(networkDeleteDir(dir), entries[0].Name()))
 					var saved madeCall
 					eng, engErr := r.newEngine(nil)
 					if rErr != nil || engErr != nil || json.Unmarshal(raw, &saved) != nil ||
@@ -2372,7 +2372,7 @@ func TestVpcRouteDelete_StandaloneImmediateDoneTrueRetainsSucceededMarkerAcrossR
 		t.Fatalf("expected standalone scenario (0 made/ receipts), got %v", madeFiles)
 	}
 
-	receiptPath := filepath.Join(deleteReceiptDir(dir), fileKey)
+	receiptPath := filepath.Join(networkDeleteDir(dir), fileKey)
 	raw1, err := os.ReadFile(receiptPath)
 	if err != nil {
 		t.Fatalf("expected signed deleteSucceededMarker receipt after immediate done:true: %v", err)
@@ -2542,7 +2542,7 @@ func TestVpcRouteDelete_StaleCallerRechecksGenAfterOperationPoll(t *testing.T) {
 
 			dir := t.TempDir()
 			fileKey := standaloneDeleteKey("vpc_route_create", dbaasProject, "vpc_id="+vpcID, routeID)
-			receiptPath := filepath.Join(deleteReceiptDir(dir), fileKey)
+			receiptPath := filepath.Join(networkDeleteDir(dir), fileKey)
 			delArgs := map[string]any{"vpc_id": vpcID, "route_id": routeID, "confirmed": true}
 
 			// Step 1: initial DELETE #1 creates standalone receipt with op1 (done:false).
@@ -2699,7 +2699,7 @@ func TestVpcRouteDelete_StaleCallerDoesNotOverwriteWinnerReceiptOnSucceededPoll(
 
 	dir := t.TempDir()
 	fileKey := standaloneDeleteKey("vpc_route_create", dbaasProject, "vpc_id="+vpcID, routeID)
-	receiptPath := filepath.Join(deleteReceiptDir(dir), fileKey)
+	receiptPath := filepath.Join(networkDeleteDir(dir), fileKey)
 	delArgs := map[string]any{"vpc_id": vpcID, "route_id": routeID, "confirmed": true}
 
 	// Step 1: start caller A when deleting-gen == 0; pause A inside its pre-delete GET.
@@ -2880,7 +2880,7 @@ func TestVpcRouteDelete_StaleCallerMadeSuccessPollStopsOnAdvancedGenWithoutNewRe
 			}
 			madePath := filepath.Join(MadeDir(dir), madeKey)
 			fileKey := standaloneDeleteKey("vpc_route_create", dbaasProject, target, routeID)
-			deletingPath := filepath.Join(deleteReceiptDir(dir), fileKey)
+			deletingPath := filepath.Join(networkDeleteDir(dir), fileKey)
 
 			var (
 				resAMap  map[string]any

@@ -47,10 +47,6 @@ type networkDeletion struct {
 	eng             *engine.Engine
 }
 
-// deleteReceiptDir is an alias for networkDeleteDir so callers and tests
-// share the same deleting/ directory inside the intent journal.
-func deleteReceiptDir(root string) string { return networkDeleteDir(root) }
-
 func standaloneDeleteGenDir(intentDir string) string {
 	return filepath.Join(intentDir, "deleting-gen")
 }
@@ -685,10 +681,6 @@ func (r *Registry) standaloneDeletionReceipts(ctx context.Context, create string
 		})
 	}
 	return receipts
-}
-
-func (r *Registry) loadStandaloneDeleteLocked(ctx context.Context, root string, rooted bool, eng *engine.Engine, projectID, create, target, id string) (madeCall, []byte, bool, error) {
-	return r.loadStandaloneDeleteWithPolicy(ctx, root, rooted, eng, projectID, create, target, id, false)
 }
 
 func (r *Registry) loadStandaloneDeleteReadOnly(ctx context.Context, root string, rooted bool, eng *engine.Engine, projectID, create, target, id string) (madeCall, []byte, bool, error) {
