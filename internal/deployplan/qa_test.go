@@ -64,6 +64,9 @@ func (applyCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, er
 func (applyCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
 	return &provision.VM{ID: testMadeVMID}, nil
 }
+func (applyCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: id}, nil
+}
 
 // Cancelled while waiting for the new VM: the error must name it, or the
 // caller (deploy_apply) records nothing and the VM is billed unseen.

@@ -1566,7 +1566,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	// remain as long as the failed VM exists in the cloud.
 	expectedFIP := firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID)
 	fipMatches := expectedFIP == "" || provision.SameFloatingIPID(res.FloatingIPID, expectedFIP)
-	fipResolved := !plan.Network.FloatingIP || (res.FIPConfirmed && res.PublicIP != "" && res.LostFloatingIP == "" && fipMatches)
+	fipResolved := (!plan.Network.FloatingIP && res.FIPConfirmed) || (res.FIPConfirmed && res.PublicIP != "" && res.LostFloatingIP == "" && fipMatches)
 	switch res.Status {
 	case "running":
 		if fipResolved {

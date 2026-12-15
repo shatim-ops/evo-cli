@@ -518,6 +518,16 @@ type explicitPrimaryCreateCloud struct {
 	createdIP      string
 	createdIfaces  []string
 	listFIPsCalled int
+	sgListCalls    int
+	sgAddCalls     int
+}
+
+func (c *explicitPrimaryCreateCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{{ID: c.vmID, Name: "x", Status: "running"}}, nil
+}
+
+func (c *explicitPrimaryCreateCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	return &provision.VM{ID: c.vmID, Name: "x", Status: "running"}, nil
 }
 
 func (c *explicitPrimaryCreateCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
@@ -535,6 +545,17 @@ func (c *explicitPrimaryCreateCloud) CreateFloatingIP(_ context.Context, req pro
 		VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
 		Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
 	}, nil
+}
+
+func (c *explicitPrimaryCreateCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
+	c.sgListCalls++
+	return nil, nil
+}
+
+func (c *explicitPrimaryCreateCloud) AddSecurityGroupRule(_ context.Context, _, _ string, r provision.SGRule) (*provision.SGRule, error) {
+	c.sgAddCalls++
+	r.ID = "rule-" + r.PortRange
+	return &r, nil
 }
 
 // Verify that ensureFloatingIP and attachedFloatingIP require a single
@@ -672,6 +693,102 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 		}
 		if c.fipCreates != 1 || len(c.createdIfaces) != 1 || c.createdIfaces[0] != iface2 {
 			t.Fatalf("createdIfaces=%v fipCreates=%d, want [%s] / 1", c.createdIfaces, c.fipCreates, iface2)
+		}
+	})
+
+	for _, tc := range ambiguousCases {
+		for _, cliMode := range []bool{false, true} {
+			sub := "private_plan/" + tc.name + "/cli_" + strconv.FormatBool(cliMode)
+			t.Run(sub, func(t *testing.T) {
+				c := &explicitPrimaryCreateCloud{
+					multiIfaceFIPCloud: multiIfaceFIPCloud{
+						ifaces: tc.ifaces,
+					},
+					vmID: vmID,
+				}
+				plan := &Plan{
+					PlanID:    planID,
+					ProjectID: "p-1",
+					Owned:     []string{vmID},
+					VM:        VMSpec{Name: "x"},
+					Network:   NetworkSpec{FloatingIP: false, SecurityGroupID: "sg-1"},
+					Ports:     []int{80},
+				}
+				i18n.SetLang(i18n.EN)
+				res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{CLI: cliMode})
+				if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("EN err=%v (reason=%s), want API_ERROR", err, clierrors.Reason(err))
+				}
+				if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != "" || res.FIPConfirmed {
+					t.Fatalf("res=%+v, want partial without public IP/FIP", res)
+				}
+				if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+					t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgList=%d sgAdd=%d, want all 0",
+						c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgListCalls, c.sgAddCalls)
+				}
+
+				i18n.SetLang(i18n.RU)
+				gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+				if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
+					t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+				}
+				if !strings.Contains(gotRU.err.Error(), "нет подтверждённого основного интерфейса") {
+					t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.err.Error())
+				}
+			})
+		}
+	}
+
+	t.Run("private_plan/positive_single_explicit_primary_opens_ports_without_fip", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &explicitPrimaryCreateCloud{
+			multiIfaceFIPCloud: multiIfaceFIPCloud{
+				ifaces: []provision.VMInterface{
+					{ID: iface1, Primary: false, Type: "regular"},
+					{ID: iface2, Primary: true, Type: "regular"},
+				},
+			},
+			vmID: vmID,
+		}
+		plan := &Plan{
+			PlanID:    planID,
+			ProjectID: "p-1",
+			Owned:     []string{vmID},
+			VM:        VMSpec{Name: "x"},
+			Network:   NetworkSpec{FloatingIP: false, SecurityGroupID: "sg-1"},
+			Ports:     []int{80},
+		}
+		res, err := ApplyWithTimeout(context.Background(), c, plan, 0, time.Time{}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res == nil || res.Status != "running" || !res.FIPConfirmed || res.PublicIP != "" || res.FloatingIPID != "" {
+			t.Fatalf("res=%+v, want running private VM with FIPConfirmed=true and no public IP", res)
+		}
+		if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgAddCalls != 1 {
+			t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgAdd=%d, want 0/[]/0/1",
+				c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgAddCalls)
+		}
+	})
+
+	t.Run("private_plan/empty_interfaces_preserves_positive_path", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &explicitPrimaryCreateCloud{
+			vmID: vmID,
+		}
+		plan := &Plan{
+			PlanID:    planID,
+			ProjectID: "p-1",
+			VM:        VMSpec{Name: "x"},
+			Network:   NetworkSpec{FloatingIP: false},
+		}
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got.err != nil || !got.verified || got.ip != "" || got.id != "" {
+			t.Fatalf("got %+v, want verified empty outcome", got)
+		}
+		if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 {
+			t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d, want all 0",
+				c.fipCreates, c.getFIPIDs, c.listFIPsCalled)
 		}
 	})
 }

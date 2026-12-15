@@ -1090,59 +1090,80 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, 
 	}
 }
 
-func noPrimaryInterfaceError(vmID, expectedFIPID, planID string, cli bool) error {
+func primaryUnconfirmedHint(planID, vmID string, cli bool) string {
+	retryCLI, retryMCP := fipRetryCommands(planID, vmID)
+	_, retryMCPRU := fipRetryCommandsRU(planID, vmID)
+	if cli {
+		return i18n.Tf("Check the VM interfaces and retry %s once a single primary interface is confirmed, or ask the person before deleting the VM.",
+			"Проверьте интерфейсы ВМ и повторите %s, когда подтвердится единственный основной интерфейс, либо спросите человека перед удалением ВМ.", retryCLI)
+	}
+	return i18n.Tf("Check vm_get and run %s once a single primary interface is confirmed, or ask the person before deleting the VM.",
+		"Проверьте vm_get и повторите %s, когда подтвердится единственный основной интерфейс, либо спросите человека перед удалением ВМ.", i18n.T(retryMCP, retryMCPRU))
+}
+
+func noPrimaryInterfaceError(vmID, expectedFIPID, planID string, cli, floatingIP bool) error {
+	hint := primaryUnconfirmedHint(planID, vmID, cli)
+	if floatingIP {
+		hint = fipUnconfirmedHint(planID, vmID, cli)
+	}
 	if strings.TrimSpace(expectedFIPID) != "" {
 		return clierrors.New(clierrors.CodeAPIError,
 			i18n.Tf("VM %s has no confirmed primary interface to verify floating IP %s",
 				"у ВМ %s нет подтверждённого основного интерфейса для проверки floating IP %s",
 				strconv.Quote(vmID), strconv.Quote(expectedFIPID)),
-			fipUnconfirmedHint(planID, vmID, cli))
+			hint)
 	}
 	return clierrors.New(clierrors.CodeAPIError,
 		i18n.Tf("VM %s has no confirmed primary interface",
 			"у ВМ %s нет подтверждённого основного интерфейса",
 			strconv.Quote(vmID)),
-		fipUnconfirmedHint(planID, vmID, cli))
+		hint)
 }
 
 // lostMark records the attempt when its create got no answer.
 func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP, cliFlag ...bool) fipOutcome {
 	cli := len(cliFlag) > 0 && cliFlag[0]
-	if !plan.Network.FloatingIP {
-		return fipOutcome{verified: true}
-	}
 	retryCLI, retryMCP := fipRetryCommands(plan.PlanID, vmID)
 	_, retryMCPRU := fipRetryCommandsRU(plan.PlanID, vmID)
 
-	expectedFIPID := firstNonEmpty(plan.RecordedFIPID, plan.Network.AttachFIPID)
+	expectedFIPID := ""
+	if plan.Network.FloatingIP {
+		expectedFIPID = firstNonEmpty(plan.RecordedFIPID, plan.Network.AttachFIPID)
+	}
 	detail, err := cloud.GetVMDetail(ctx, vmID)
 	var primaryIface *provision.VMInterface
 	var ifaceID string
 	if err == nil && detail != nil && len(detail.Interfaces) > 0 {
-		if conflict := detail.ConflictingFloatingIPInterface(); conflict != nil {
-			return fipOutcome{
-				id: expectedFIPID,
-				err: clierrors.New(clierrors.CodeAPIError,
-					i18n.Tf("VM %[1]s interface %[2]s reports conflicting floating IP IDs %[3]s and %[4]s",
-						"интерфейс %[2]s ВМ %[1]s содержит противоречивые ID floating IP %[3]s и %[4]s",
-						strconv.Quote(vmID), strconv.Quote(conflict.InterfaceID), strconv.Quote(conflict.FlatID), strconv.Quote(conflict.NestedID)),
-					fipUnconfirmedHint(plan.PlanID, vmID, cli)),
+		if plan.Network.FloatingIP {
+			if conflict := detail.ConflictingFloatingIPInterface(); conflict != nil {
+				return fipOutcome{
+					id: expectedFIPID,
+					err: clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("VM %[1]s interface %[2]s reports conflicting floating IP IDs %[3]s and %[4]s",
+							"интерфейс %[2]s ВМ %[1]s содержит противоречивые ID floating IP %[3]s и %[4]s",
+							strconv.Quote(vmID), strconv.Quote(conflict.InterfaceID), strconv.Quote(conflict.FlatID), strconv.Quote(conflict.NestedID)),
+						fipUnconfirmedHint(plan.PlanID, vmID, cli)),
+				}
 			}
 		}
 		if detail.PrimaryInterfaceCount() > 1 {
 			return fipOutcome{
 				id:  expectedFIPID,
-				err: noPrimaryInterfaceError(vmID, expectedFIPID, plan.PlanID, cli),
+				err: noPrimaryInterfaceError(vmID, expectedFIPID, plan.PlanID, cli, plan.Network.FloatingIP),
 			}
 		}
 		primaryIface = detail.ExplicitPrimaryInterface()
 		if primaryIface == nil || strings.TrimSpace(primaryIface.ID) == "" {
 			return fipOutcome{
 				id:  expectedFIPID,
-				err: noPrimaryInterfaceError(vmID, expectedFIPID, plan.PlanID, cli),
+				err: noPrimaryInterfaceError(vmID, expectedFIPID, plan.PlanID, cli, plan.Network.FloatingIP),
 			}
 		}
 		ifaceID = primaryIface.ID
+
+		if !plan.Network.FloatingIP {
+			return fipOutcome{verified: true}
+		}
 
 		if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, false); missingID {
 			return fipOutcome{
@@ -1183,6 +1204,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			return verifyFIPCard(card, firstNonEmpty(expectedFIPID, gotID), vmID, ifaceID, ifaceIP, plan.PlanID, cli,
 				i18n.T("public IP attached", "публичный IP подключён"))
 		}
+	}
+	if !plan.Network.FloatingIP {
+		return fipOutcome{verified: true}
 	}
 
 	// Reuse a floating IP already recorded for this plan's VM (e.g. discovered

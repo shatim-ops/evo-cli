@@ -2178,15 +2178,19 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 // in deploy_apply across MCP (wait=true, wait=false) and CLI (deploy apply --yes):
 //   - primary configurations: [false, false], [true, true], empty primary ID,
 //     and positive control [false, true]
-//   - floating IP states: FIP already on an interface vs no FIP attached
+//   - network modes: public plan (FloatingIP=true) with existing FIP on an
+//     interface, public plan without FIP attached, and private plan
+//     (FloatingIP=false) with configured ports
 //   - lifecycle flows: initial VM creation (mock returns running) and
 //     continuation of an existing VM after deploy_apply(wait=false)
 //
 // Ambiguous configurations must fail immediately with API_ERROR (status=partial,
-// no public_ip, no ssh, no status=running) with 0 TCP 22 probes, 0 SSH
-// connects, and 0 POST /api/v1/floating-ips; a single explicit primary=true
-// interface must succeed across all callers and reserve any new FIP strictly on
-// the explicit primary interface.
+// saved plan retained, no public_ip, no ssh, no status=running) with 0 TCP 22
+// probes, 0 SSH connects, 0 POST /api/v1/floating-ips, and 0 security group
+// rule opens; a single explicit primary=true interface must succeed across all
+// callers, open configured ports, remove the completed plan, and reserve any
+// new FIP strictly on the explicit primary interface (or 0 FIPs for a private
+// plan).
 func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 	prevLang := i18n.Lang()
 	prevWait := deployplan.SSHPortWait
@@ -2273,29 +2277,40 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 		},
 	}
 
+	networkModes := []struct {
+		name       string
+		floatingIP bool
+		hasFIP     bool
+	}{
+		{name: "with_fip", floatingIP: true, hasFIP: true},
+		{name: "without_fip", floatingIP: true, hasFIP: false},
+		{name: "private_no_fip", floatingIP: false, hasFIP: false},
+	}
+
 	callers := []string{"mcp_wait_true", "mcp_wait_false", "cli_yes"}
 	flows := []string{"create", "continue"}
 
 	for _, flow := range flows {
-		for _, hasFIP := range []bool{true, false} {
-			fipLabel := "without_fip"
-			if hasFIP {
-				fipLabel = "with_fip"
-			}
+		for _, nm := range networkModes {
 			for _, pc := range primaryCases {
 				for _, caller := range callers {
-					t.Run(flow+"/"+fipLabel+"/"+pc.name+"/"+caller, func(t *testing.T) {
+					t.Run(flow+"/"+nm.name+"/"+pc.name+"/"+caller, func(t *testing.T) {
 						w, _ := withJSONWorld(t)
 						unwrapJSONWorldCloud(t)
 						dir := w.dir
-						saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+						plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+						plan.Network.FloatingIP = nm.floatingIP
+						plan.Ports = []int{8080}
+						if err := deployplan.Save(dir, plan); err != nil {
+							t.Fatal(err)
+						}
 
 						var mu sync.Mutex
 						vmExists := false
 						vmState := "running"
-						tcp22, sshConnects, fipCreates := 0, 0, 0
+						tcp22, sshConnects, fipCreates, sgRuleLists, sgRuleCreates := 0, 0, 0, 0, 0
 						var createdForIfaces []string
-						vmCard := pc.buildCard(hasFIP)
+						vmCard := pc.buildCard(nm.hasFIP)
 
 						prevDial := deployplan.DialSSH
 						deployplan.DialSSH = func(context.Context, string, time.Duration) error {
@@ -2370,6 +2385,16 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 									createdForIfaces = append(createdForIfaces, req.InterfaceID)
 									mu.Unlock()
 									return consentJSON(http.StatusCreated, `{"id":"`+fipNew+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+req.InterfaceID+`"}}`), nil
+								case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") && strings.HasSuffix(r.URL.Path, "/rules"):
+									mu.Lock()
+									sgRuleLists++
+									mu.Unlock()
+									return consentJSON(http.StatusOK, `{"items":[],"total":0,"offset":0,"limit":100}`), nil
+								case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/security-groups/") && strings.HasSuffix(r.URL.Path, "/rules"):
+									mu.Lock()
+									sgRuleCreates++
+									mu.Unlock()
+									return consentJSON(http.StatusCreated, `{"id":"rule-8080","direction":"ingress","ether_type":"IPv4","ip_protocol":"tcp","port_range":"8080:8080","state":"created"}`), nil
 								}
 							}
 							return world(r)
@@ -2418,12 +2443,22 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								if got["public_ip"] != nil || got["ssh"] != nil || got["status"] == "running" {
 									t.Fatalf("MCP %s leaked public_ip/ssh/running on ambiguous primary: %s", caller, reply.text)
 								}
-							} else {
+							} else if nm.floatingIP {
 								if reply.isErr || got["status"] != "running" || got["public_ip"] != vmIP {
 									t.Fatalf("MCP %s positive control failed: isErr=%v %s", caller, reply.isErr, reply.text)
 								}
 								if sshCmd, _ := got["ssh"].(string); sshCmd == "" {
 									t.Fatalf("MCP %s positive control missing ssh command: %s", caller, reply.text)
+								}
+							} else {
+								if reply.isErr || got["status"] != "running" {
+									t.Fatalf("MCP %s private positive control failed: isErr=%v %s", caller, reply.isErr, reply.text)
+								}
+								if pub, _ := got["public_ip"].(string); pub != "" {
+									t.Fatalf("MCP %s private positive control leaked public_ip: %s", caller, reply.text)
+								}
+								if sshCmd, _ := got["ssh"].(string); sshCmd != "" {
+									t.Fatalf("MCP %s private positive control leaked ssh: %s", caller, reply.text)
 								}
 							}
 						case "cli_yes":
@@ -2444,7 +2479,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								if env.Details["public_ip"] != nil || env.Details["ssh"] != nil {
 									t.Fatalf("CLI leaked public_ip/ssh on ambiguous primary: %+v", env.Details)
 								}
-							} else {
+							} else if nm.floatingIP {
 								if code != 0 {
 									t.Fatalf("CLI positive control exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 								}
@@ -2455,28 +2490,64 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								if sshCmd, _ := got["ssh"].(string); sshCmd == "" {
 									t.Fatalf("CLI positive control missing ssh command: %s", stdout)
 								}
+							} else {
+								if code != 0 {
+									t.Fatalf("CLI private positive control exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+								}
+								got := parseObject(stdout)
+								if got["status"] != "running" {
+									t.Fatalf("CLI private positive control unexpected stdout=%s", stdout)
+								}
+								if pub, _ := got["public_ip"].(string); pub != "" {
+									t.Fatalf("CLI private positive control leaked public_ip: %s", stdout)
+								}
+								if sshCmd, _ := got["ssh"].(string); sshCmd != "" {
+									t.Fatalf("CLI private positive control leaked ssh: %s", stdout)
+								}
 							}
 						}
 
 						mu.Lock()
 						gotTCP, gotSSH, gotFIPs := tcp22, sshConnects, fipCreates
+						gotSGLists, gotSGCreates := sgRuleLists, sgRuleCreates
 						gotIfaces := append([]string(nil), createdForIfaces...)
 						mu.Unlock()
 						if !pc.wantOK {
-							if gotTCP != 0 || gotSSH != 0 || gotFIPs != 0 {
-								t.Fatalf("ambiguous primary side effects tcp22=%d ssh=%d createFIP=%d, want all 0",
-									gotTCP, gotSSH, gotFIPs)
+							if gotTCP != 0 || gotSSH != 0 || gotFIPs != 0 || gotSGLists != 0 || gotSGCreates != 0 {
+								t.Fatalf("ambiguous primary side effects tcp22=%d ssh=%d createFIP=%d sgList=%d sgAdd=%d, want all 0",
+									gotTCP, gotSSH, gotFIPs, gotSGLists, gotSGCreates)
+							}
+							savedPlan, lerr := deployplan.Load(dir, planID)
+							if lerr != nil || savedPlan == nil {
+								t.Fatalf("saved plan must remain on disk after ambiguous primary partial error: err=%v", lerr)
+							}
+							sf, serr := state.Read(state.DefaultPath(dir))
+							if serr != nil || sf == nil || sf.FindDeployment(vmUUID) == nil {
+								t.Fatalf("VM %s must remain recorded in state.json after ambiguous primary partial error: err=%v", vmUUID, serr)
 							}
 						} else {
-							if hasFIP {
-								if gotFIPs != 0 {
-									t.Fatalf("positive control with existing FIP unexpectedly created %d FIP(s)", gotFIPs)
+							if nm.floatingIP {
+								if nm.hasFIP {
+									if gotFIPs != 0 {
+										t.Fatalf("positive control with existing FIP unexpectedly created %d FIP(s)", gotFIPs)
+									}
+								} else {
+									if gotFIPs != 1 || len(gotIfaces) != 1 || gotIfaces[0] != iface2ID {
+										t.Fatalf("positive control without FIP createFIP=%d ifaces=%v, want 1 and [%s]",
+											gotFIPs, gotIfaces, iface2ID)
+									}
 								}
 							} else {
-								if gotFIPs != 1 || len(gotIfaces) != 1 || gotIfaces[0] != iface2ID {
-									t.Fatalf("positive control without FIP createFIP=%d ifaces=%v, want 1 and [%s]",
-										gotFIPs, gotIfaces, iface2ID)
+								if gotFIPs != 0 || gotTCP != 0 || gotSSH != 0 {
+									t.Fatalf("private positive control unexpected side effects createFIP=%d tcp22=%d ssh=%d, want all 0",
+										gotFIPs, gotTCP, gotSSH)
 								}
+							}
+							if gotSGCreates != 1 {
+								t.Fatalf("positive control expected 1 SG rule created for port 8080, got %d", gotSGCreates)
+							}
+							if _, lerr := deployplan.Load(dir, planID); lerr == nil {
+								t.Fatalf("completed positive control should delete plan %s from disk", planID)
 							}
 						}
 					})
