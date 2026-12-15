@@ -2200,6 +2200,8 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 				ch := fip.Choice()
 				shownChoice = &ch
 			}
+		} else {
+			fipSig = engine.UpdateHeldFIPSig(rec.FloatingIPID, rec.VMIP)
 		}
 		// What the update needs of this host's network, and port 22 of
 		// the VM probed from here before the question (M2). A warning,
@@ -2235,14 +2237,16 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 				quoteCloud(firstNonEmptyStr(rec.VMName, rec.VMID)))
 		}
 		target := engine.DeployTarget{
-			ProjectID:   projectscope.Canonical(u.ProjectID),
-			Action:      "update",
-			VMID:        rec.VMID,
-			Attempt:     u.AttemptDescription,
-			ComposeHash: previewComposeHash,
-			Cidr:        sgrules.Source(stringArg(args, "cidr")),
-			Force:       force,
-			FIPSig:      fipSig,
+			ProjectID:           projectscope.Canonical(u.ProjectID),
+			Action:              "update",
+			VMID:                rec.VMID,
+			Attempt:             u.AttemptDescription,
+			AttemptFloatingIPID: u.AttemptFloatingIPID,
+			AttemptFloatingIP:   u.AttemptFloatingIP,
+			ComposeHash:         previewComposeHash,
+			Cidr:                sgrules.Source(stringArg(args, "cidr")),
+			Force:               force,
+			FIPSig:              fipSig,
 		}
 		if shouldIssueToken() {
 			token, perr := s.issueDeployPreview(s.deployPinKey(ctx, args, eng), target, requireToken)
@@ -2458,11 +2462,15 @@ func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, forc
 	actualVMID := ""
 	actualVMName := ""
 	actualAttempt := ""
+	actualAttemptFIPID := ""
+	actualAttemptFIP := ""
 	actualProject := projectscope.Canonical(eng.Config.ProjectID)
 	if u != nil {
 		actualAction = "update"
 		actualVMID = u.Deployment.VMID
 		actualAttempt = u.AttemptDescription
+		actualAttemptFIPID = u.AttemptFloatingIPID
+		actualAttemptFIP = u.AttemptFloatingIP
 		actualProject = projectscope.Canonical(u.ProjectID)
 	} else {
 		if eng.HasPendingDeployAttempts() {
@@ -2473,6 +2481,8 @@ func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, forc
 	if want.Action != actualAction ||
 		want.VMID != actualVMID ||
 		want.Attempt != actualAttempt ||
+		want.AttemptFloatingIPID != actualAttemptFIPID ||
+		want.AttemptFloatingIP != actualAttemptFIP ||
 		(want.ProjectID != "" && projectscope.Canonical(want.ProjectID) != actualProject) ||
 		(want.Cidr != "" && sgrules.Source(stringArg(args, "cidr")) != want.Cidr) ||
 		want.Force != force {
@@ -2536,16 +2546,24 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	priorSig := expectedTarget.FIPSig
 	var currentSig string
 	var currentChoice engine.FIPChoice
+	var hasChoice bool
 	if u != nil {
 		if slices.Contains(u.Creates, "floating_ip") {
 			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, u.Deployment.VMID, u.Deployment.VMName, u.Deployment.FloatingIPID)
+			if fip.Ask != nil {
+				return nil, "", false
+			}
 			currentChoice = fip.Choice()
 			currentSig = "update|" + fip.Sig()
+			hasChoice = true
+		} else {
+			currentSig = engine.UpdateHeldFIPSig(u.Deployment.FloatingIPID, u.Deployment.VMIP)
 		}
 	} else {
 		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
 		currentChoice = fip.Choice()
 		currentSig = "create|" + fip.Sig()
+		hasChoice = true
 	}
 	if currentSig == "" {
 		return nil, "", false
@@ -2553,6 +2571,9 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	if currentSig != priorSig {
 		ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, deployChoiceSigFIPName(priorSig), currentChoice.Name)
 		return nil, ans, true
+	}
+	if !hasChoice {
+		return nil, "", false
 	}
 	return &currentChoice, "", false
 }
@@ -4012,7 +4033,7 @@ func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
 	}
 	eng.Printer = c.Printer
 	var result engine.DestroyResult
-	err = eng.Destroy(ctx, engine.DestroyOptions{Result: &result, DryRun: c.DryRun,
+	err = eng.Destroy(ctx, engine.DestroyOptions{Result: &result, DryRun: c.DryRun, Force: c.Yes,
 		Gate: func(ctx context.Context, p confirm.Preview) (bool, error) {
 			return c.ask(ctx, destroyAnswer(p, s.deploymentProject(ctx)), &p)
 		}})
@@ -4318,7 +4339,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if vmID != "" && target.ID == vmID && !alreadyGone {
 			// The exact VM was listed in this project. Its card can be shown
 			// without assuming anything about the unreadable local receipts.
-			preview := destroyTargetPreview(target, false, projectID, releaseIP, false, &fipRec, "", "", nil)
+			preview := destroyTargetPreview(target, false, projectID, releaseIP, false, &fipRec, engine.DestroyFIPPreviewDecision{}, nil)
 			preview["floating_ip"] = i18n.T("unknown until the directory's state can be read", "неизвестно до чтения состояния каталога")
 			preview["message"] = i18n.T("The VM is visible in the project. Ask the person to restore this directory's state before deleting it so its address and port rules can be checked.",
 				"ВМ видна в проекте. Попросите пользователя восстановить состояние этого каталога перед удалением, чтобы проверить адрес и правила портов.")
@@ -4533,79 +4554,96 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if attemptReleaseConflict && matchedAttempt != nil && matchedAttempt.DestroyReleaseIP != nil {
 		previewReleaseIP = *matchedAttempt.DestroyReleaseIP
 	}
-	previewKeptFIP, previewKeptWhy := keptFIP, keptWhy
-	if previewReleaseIP && hasFIP && previewKeptFIP == "" && identifyErr == nil && (fipRec.FloatingIPID != "" || fipRec.FloatingIPConflict) {
-		keepExternal, provWhy, provErr := eng.CheckRecordedFIPProvenance(ctx, &fipRec, explicitRelease, trackedRequests...)
-		if provErr != nil {
-			previewKeptFIP = firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID, fipRec.PendingFloatingIPID)
-			if fipRec.FloatingIPConflict {
-				previewKeptWhy = i18n.T("conflicting evidence — automatic release is blocked", "данные об адресе расходятся — автоматическое освобождение заблокировано")
-			} else {
-				previewKeptWhy = i18n.T("evo ownership could not be verified", "не удалось подтвердить принадлежность evo")
+	buildPreview := func(pctx context.Context) (map[string]any, error) {
+		var fipDecision engine.DestroyFIPPreviewDecision
+		switch {
+		case keptFIP != "":
+			fipDecision = engine.DestroyFIPPreviewDecision{
+				Action:  engine.DestroyFIPKeep,
+				Address: keptFIP,
+				Reason:  keptWhy,
 			}
-		} else if keepExternal && provWhy != "" {
-			previewKeptFIP = firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID)
-			previewKeptWhy = provWhy
+		case !hasFIP:
+		case !previewReleaseIP:
+			fipDecision = engine.DestroyFIPPreviewDecision{
+				Action:      engine.DestroyFIPKeep,
+				ID:          fipRec.FloatingIPID,
+				Address:     fipRec.VMIP,
+				RetainState: fipRec.LegacyFloatingIPPending && identifyErr != nil,
+			}
+		case identifyErr != nil:
+			fipDecision = engine.DestroyFIPPreviewDecision{
+				Action:      engine.DestroyFIPConflict,
+				ID:          firstNonEmptyStr(fipRec.FloatingIPID, fipRec.PendingFloatingIPID),
+				Address:     fipRec.VMIP,
+				Reason:      i18n.T("floating IP binding could not be verified — automatic release is blocked", "не удалось подтвердить привязку floating IP — автоматическое освобождение заблокировано"),
+				RetainState: true,
+				RetainWhy:   i18n.T("floating IP binding could not be verified; the record is kept for retry", "привязку floating IP не удалось подтвердить; запись сохраняется для повтора"),
+			}
+		default:
+			fipDecision = eng.PreviewDestroyFIP(pctx, sf, &fipRec, target, explicitRelease, trackedRequests...)
 		}
-	}
-	preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, previewKeptFIP, previewKeptWhy, rulesPlanned)
-	previewMsg := destroyTargetMessage(alreadyGone)
-	// What this delete leaves open to the internet in the VM's groups
-	// (engine.OpenLeft): the groups its records here name, else those of
-	// its interfaces.
-	var groupIDs []string
-	seenGroups := map[string]bool{}
-	if readErr == nil {
-		for _, d := range sf.Deployments {
-			if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) {
-				if gid := strings.TrimSpace(d.SecurityGroupID); gid != "" {
-					key := strings.ToLower(gid)
-					if !seenGroups[key] {
-						seenGroups[key] = true
-						groupIDs = append(groupIDs, gid)
+		preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, fipDecision, rulesPlanned)
+		previewMsg := destroyTargetMessage(alreadyGone)
+		var previewFacts []string
+		if fipDecision.RetainState && recordedHere {
+			previewFacts = append(previewFacts, i18n.T(
+				"The local deployment record will be kept for retry because floating IP cleanup is blocked or unverified",
+				"Локальная запись развёртывания будет сохранена для повтора, так как уборка floating IP заблокирована или не подтверждена"))
+		}
+		// What this delete leaves open to the internet in the VM's groups
+		// (engine.OpenLeft): the groups its records here name, else those of
+		// its interfaces.
+		var groupIDs []string
+		seenGroups := map[string]bool{}
+		if readErr == nil {
+			for _, d := range sf.Deployments {
+				if strings.EqualFold(strings.TrimSpace(d.VMID), strings.TrimSpace(target.ID)) {
+					if gid := strings.TrimSpace(d.SecurityGroupID); gid != "" {
+						key := strings.ToLower(gid)
+						if !seenGroups[key] {
+							seenGroups[key] = true
+							groupIDs = append(groupIDs, gid)
+						}
 					}
 				}
 			}
 		}
-	}
-	if left := eng.OpenLeft(ctx, projectID, target.ID, groupIDs, engine.ClosingRules(rulesPlanned)); left != nil {
-		preview["open_to_internet_left"] = left
-		// Before the call for approval: a neutral warning from evo;
-		// cloud security group names and rule details stay in open_to_internet_left under "_untrusted".
-		var parts []string
-		if len(left.Groups) > 0 {
-			parts = append(parts, i18n.T("Security group rules in open_to_internet_left stay open to the internet after the delete",
-				"После удаления в интернет останутся открыты правила групп безопасности из поля open_to_internet_left"))
+		if left := eng.OpenLeft(pctx, projectID, target.ID, groupIDs, engine.ClosingRules(rulesPlanned)); left != nil {
+			preview["open_to_internet_left"] = left
+			// Before the call for approval: a neutral warning from evo;
+			// cloud security group names and rule details stay in open_to_internet_left under "_untrusted".
+			if len(left.Groups) > 0 {
+				previewFacts = append(previewFacts, i18n.T("Security group rules in open_to_internet_left stay open to the internet after the delete",
+					"После удаления в интернет останутся открыты правила групп безопасности из поля open_to_internet_left"))
+			}
+			if left.Unread != "" {
+				previewFacts = append(previewFacts, i18n.Tf("Evo could not read what stays open to the internet in the VM's security group (%s; see open_to_internet_left)",
+					"Что останется открытым в интернет в группе безопасности ВМ, evo не узнал (%s; см. open_to_internet_left)", left.Unread))
+			}
 		}
-		if left.Unread != "" {
-			parts = append(parts, i18n.Tf("Evo could not read what stays open to the internet in the VM's security group (%s; see open_to_internet_left)",
-				"Что останется открытым в интернет в группе безопасности ВМ, evo не узнал (%s; см. open_to_internet_left)", left.Unread))
-		}
-		if len(parts) > 0 {
-			fact := strings.Join(parts, "; ") + "."
+		if len(previewFacts) > 0 {
+			fact := strings.Join(previewFacts, "; ") + "."
 			previewMsg = destroyTargetMessage(alreadyGone, fact)
 			preview["message"] = previewMsg
 		}
-	}
-	preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)
-	if uncheckedErr != nil {
-		preview["labelled_rules_unchecked"] = clierrors.Reason(uncheckedErr)
-		previewMsg = previewMsg + "; " + engine.UncheckedRules(uncheckedErr)
-		preview["message"] = previewMsg
-	}
-	if attemptReleaseConflict {
-		markDestroyReleaseConflict(preview)
-	}
-	plan := &Plan{Preview: preview}
-	if vmID == "" && name != "" {
-		// Pin the target UUID on preview so confirming a name-previewed destroy
-		// must pass vm_id (protecting against rename/recreate swaps).
-		plan.Preview = nil
-		plan.PreviewOf = func(context.Context) (map[string]any, error) {
-			s.pinDestroyPreview(projectID, name, target.ID)
-			return preview, nil
+		preview["provenance"] = engine.ProvenanceOf(engine.ProvenanceVM, target.ID, target.CreatedAt, nil, sf, readErr)
+		if uncheckedErr != nil {
+			preview["labelled_rules_unchecked"] = clierrors.Reason(uncheckedErr)
+			previewMsg = previewMsg + "; " + engine.UncheckedRules(uncheckedErr)
+			preview["message"] = previewMsg
 		}
+		if attemptReleaseConflict {
+			markDestroyReleaseConflict(preview)
+		}
+		if vmID == "" && name != "" {
+			// Pin the target UUID on preview so confirming a name-previewed destroy
+			// must pass vm_id (protecting against rename/recreate swaps).
+			s.pinDestroyPreview(projectID, name, target.ID)
+		}
+		return preview, nil
 	}
+	plan := &Plan{PreviewOf: buildPreview}
 	plan.Execute = func(ctx context.Context) (string, bool) {
 		if vmID == "" && name != "" {
 			pinnedID, pinned := s.pinnedDestroyPreview(projectID, name)
@@ -5286,7 +5324,7 @@ func destroyTargetMessage(alreadyGone bool, extra ...string) string {
 // rules evo opened for it (release audit, R-04). The person approving sees
 // which VM goes, not only an instruction.
 func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
-	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, rules []sgrules.Planned) map[string]any {
+	fipRec *state.DeploymentRecord, fipDecision engine.DestroyFIPPreviewDecision, rules []sgrules.Planned) map[string]any {
 	tgt := map[string]any{"id": target.ID, "name": target.Name, "zone": vmZone(target), "status": target.Status,
 		"public_ip": firstNonEmptyStr(target.FloatingIP, target.PublicIP, fipRec.VMIP)}
 	if !target.CreatedAt.IsZero() {
@@ -5294,17 +5332,36 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	}
 	msg := destroyTargetMessage(alreadyGone)
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
-	switch {
-	case keptFIP != "":
-		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
-			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)
-	case hasFIP && releaseIP:
+	fipAddr := firstNonEmptyStr(fipDecision.Address, fipRec.VMIP)
+	fipID := firstNonEmptyStr(fipDecision.ID, fipRec.FloatingIPID)
+	switch fipDecision.Action {
+	case engine.DestroyFIPAlreadyGone:
+		fip = i18n.T("already absent in the cloud (no release needed): ", "уже отсутствует в облаке (освобождение не требуется): ") +
+			addrLabel(fipAddr, fipID)
+	case engine.DestroyFIPConflict:
+		fip = i18n.Tf("will be kept (automatic release blocked): %s — %s",
+			"будет сохранён (автоматическое освобождение заблокировано): %s — %s",
+			addrLabel(fipAddr, firstNonEmptyStr(fipID, fipRec.PendingFloatingIPID)), fipDecision.Reason)
+	case engine.DestroyFIPKeep:
+		if !releaseIP && fipDecision.Reason == "" {
+			fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") +
+				addrLabel(fipAddr, fipID)
+		} else {
+			keptAddr := firstNonEmptyStr(fipAddr, fipID)
+			fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
+				"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)",
+				engine.PreviewText(keptAddr), fipDecision.Reason)
+		}
+	case engine.DestroyFIPRelease:
 		// Future tense: the preview is before consent; "released:" read as
 		// already done (G130-36). The answer after confirmed=true still says
 		// "released floating IP …".
-		fip = i18n.T("will be released: ", "будет освобождён: ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
-	case hasFIP:
-		fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		fip = i18n.T("will be released: ", "будет освобождён: ") + addrLabel(fipAddr, fipID)
+	default:
+		if hasFIP && !releaseIP {
+			fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") +
+				addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		}
 	}
 	out := map[string]any{
 		"message":     msg,

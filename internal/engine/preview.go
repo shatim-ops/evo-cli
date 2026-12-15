@@ -439,12 +439,8 @@ func pendingRulesPreview(sf *state.File, pending []string, unchecked error) conf
 	}
 }
 
-// destroyPreview lists what destroy deletes and what it leaves behind.
-func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error) confirm.Preview {
-	return destroyPreviewWithFIP(rec, sf, pending, labeled, unchecked, left, project, from, made, madeErr, false, "")
-}
-
-func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, keepFIP bool, keepFIPWhy string) confirm.Preview {
+// destroyPreviewWithFIP lists what destroy deletes and what it leaves behind.
+func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, fip DestroyFIPPreviewDecision) confirm.Preview {
 	res := []destroyResource{
 		{Type: "vm", ID: rec.VMID, Name: rec.VMName, Address: rec.VMIP, Action: "delete",
 			Note: i18n.T("all data on its disks is lost", "все данные на её дисках будут потеряны")},
@@ -457,20 +453,24 @@ func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending 
 	// boundary.
 	prov := ProvenanceOf(ProvenanceVM, rec.VMID, made, madeErr, sf, nil)
 	lines = append(lines, ProvenanceLine(prov))
-	if rec.FloatingIPExternal && rec.FloatingIPID == "" {
-		if rec.VMIP != "" {
-			note := i18n.T("evo did not make it", "его создал не evo")
-			res = append(res, destroyResource{Type: "floating_ip", Address: rec.VMIP, Action: "keep", Note: note})
-			lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", PreviewText(rec.VMIP), note))
+	fipID := firstNonEmpty(fip.ID, rec.FloatingIPID)
+	fipAddr := firstNonEmpty(fip.Address, rec.VMIP)
+	switch fip.Action {
+	case DestroyFIPKeep, DestroyFIPConflict:
+		if fipAddr != "" || fipID != "" {
+			res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "keep", Note: fip.Reason})
+			lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", fipLabel(fipAddr, fipID), fip.Reason))
 		}
-	} else if keepFIP && (rec.VMIP != "" || rec.FloatingIPID != "") {
-		res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "keep", Note: keepFIPWhy})
-		lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", fipLabel(rec.VMIP, rec.FloatingIPID), keepFIPWhy))
-	} else if rec.VMIP != "" || rec.FloatingIPID != "" {
-		// The public address of a deployed VM is a floating IP; destroy
-		// releases it after the VM (by floating_ip_id, else by address).
-		res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})
-		lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(rec.VMIP, rec.FloatingIPID)))
+	case DestroyFIPAlreadyGone:
+		if fipAddr != "" || fipID != "" {
+			res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "already_gone", Note: fip.Reason})
+			lines = append(lines, i18n.Tf("floating IP %s is already absent in the cloud (no release needed)", "floating IP %s уже отсутствует в облаке (освобождение не требуется)", fipLabel(fipAddr, fipID)))
+		}
+	case DestroyFIPRelease:
+		if fipAddr != "" || fipID != "" {
+			res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "release"})
+			lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(fipAddr, fipID)))
+		}
 	}
 	// The addresses asked for this VM with no answer (floatingip): each
 	// is released if the list shows it by its name, else named.
@@ -496,8 +496,14 @@ func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending 
 	// What this destroy does not delete and stays open to the internet in
 	// the VM's group (OpenLeft): a fact, not an advice.
 	lines = append(lines, left.Lines()...)
-	res = append(res, destroyResource{Type: "state_record", ID: rec.ID, Action: "remove"})
-	lines = append(lines, i18n.T("remove the deployment from local state", "удалить запись о развёртывании из локального state"))
+	if fip.RetainState {
+		note := firstNonEmpty(fip.RetainWhy, fip.Reason)
+		res = append(res, destroyResource{Type: "state_record", ID: rec.ID, Action: "keep", Note: note})
+		lines = append(lines, i18n.Tf("keep the deployment in local state for retry (%s)", "сохранить запись о развёртывании в локальном state для повтора (%s)", note))
+	} else {
+		res = append(res, destroyResource{Type: "state_record", ID: rec.ID, Action: "remove"})
+		lines = append(lines, i18n.T("remove the deployment from local state", "удалить запись о развёртывании из локального state"))
+	}
 
 	summary := i18n.T("destroy VM ", "удалить ВМ ") + vmText(rec)
 	if z := zoneText(rec.ZoneName, rec.Region); z != "" {

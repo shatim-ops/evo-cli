@@ -177,6 +177,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		actualVMID := ""
 		actualVMName := ""
 		actualAttempt := ""
+		actualAttemptFIPID := ""
+		actualAttemptFIP := ""
 		actualProject := projectscope.Canonical(e.Config.ProjectID)
 		if existing != nil {
 			actualAction = "update"
@@ -184,13 +186,28 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			actualProject = projectscope.Canonical(e.projectOf(existing))
 			if reconciledMatch != nil {
 				actualAttempt = reconciledMatch.attempt.Description
+				actualAttemptFIPID = reconciledMatch.attempt.FloatingIPID
+				actualAttemptFIP = reconciledMatch.attempt.FloatingIP
 			}
 		} else {
 			actualVMName = e.deployVMName()
 		}
+		heldSigMismatch := false
+		if want.Action == "update" && existing != nil && want.FIPSig != "" {
+			wantHeld := strings.HasPrefix(want.FIPSig, "update|held|")
+			actualNeedsFIP := needsFloatingIP(existing)
+			if wantHeld {
+				heldSigMismatch = actualNeedsFIP || UpdateHeldFIPSig(existing.FloatingIPID, existing.VMIP) != want.FIPSig
+			} else {
+				heldSigMismatch = !actualNeedsFIP
+			}
+		}
 		if want.Action != actualAction ||
 			want.VMID != actualVMID ||
 			want.Attempt != actualAttempt ||
+			want.AttemptFloatingIPID != actualAttemptFIPID ||
+			want.AttemptFloatingIP != actualAttemptFIP ||
+			heldSigMismatch ||
 			(want.ProjectID != "" && projectscope.Canonical(want.ProjectID) != actualProject) ||
 			want.ComposeHash == "" || project == nil || project.Hash != want.ComposeHash ||
 			(want.Cidr != "" && sgrules.Source(opts.Cidr) != want.Cidr) ||
@@ -785,7 +802,9 @@ type DeployUpdate struct {
 	Creates []string
 	// AttemptDescription is set when this update target came from a pending
 	// Engine.Deploy attempt receipt rather than an already-recorded deployment.
-	AttemptDescription string
+	AttemptDescription  string
+	AttemptFloatingIPID string
+	AttemptFloatingIP   string
 }
 
 func (e *Engine) deployStateError(err error) error {
@@ -903,13 +922,15 @@ func (e *Engine) ResolveDeployUpdateWithCompose(ctx context.Context, force bool,
 		changed = match.attempt.ComposeHash != project.Hash
 	}
 	return &DeployUpdate{
-		state:              sf,
-		compose:            project,
-		Deployment:         rec,
-		ProjectID:          e.projectOf(&rec),
-		ComposeChanged:     &changed,
-		Creates:            redeployCreates(&rec),
-		AttemptDescription: match.attempt.Description,
+		state:               sf,
+		compose:             project,
+		Deployment:          rec,
+		ProjectID:           e.projectOf(&rec),
+		ComposeChanged:      &changed,
+		Creates:             redeployCreates(&rec),
+		AttemptDescription:  match.attempt.Description,
+		AttemptFloatingIPID: match.attempt.FloatingIPID,
+		AttemptFloatingIP:   match.attempt.FloatingIP,
 	}, nil
 }
 

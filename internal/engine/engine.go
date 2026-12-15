@@ -85,23 +85,25 @@ type Engine struct {
 // compose hash, and side-effect parameters shown in the preview so Deploy can
 // re-verify them under state.Lock before any cloud write, SSH connect, or upload.
 type DeployTarget struct {
-	ProjectID       string
-	Action          string // "create" or "update"
-	VMID            string // approved VM UUID when Action == "update"
-	VMName          string // approved planned VM name when Action == "create"
-	Attempt         string // pending deployAttempt description when Action == "update" from a receipt
-	ComposeHash     string // SHA-256 hash of the compose file shown at preview
-	Cidr            string // canonical port-rule source CIDR approved at preview (sgrules.Source)
-	Flavor          string // approved flavor for create
-	Region          string // approved region/zone for create
-	Image           string // approved image name for create
-	ImageID         string // approved image UUID for create
-	DiskSize        int    // approved boot disk size (GB) for create
-	SecurityGroup   string // approved configured security_group for create
-	SubnetID        string // approved effective subnet UUID resolved at preview for create
-	SecurityGroupID string // approved effective security group UUID resolved at preview for create
-	Force           bool   // approved force-redeploy flag
-	FIPSig          string // approved floating IP choice signature from preview (when creating/assigning a FIP)
+	ProjectID           string
+	Action              string // "create" or "update"
+	VMID                string // approved VM UUID when Action == "update"
+	VMName              string // approved planned VM name when Action == "create"
+	Attempt             string // pending deployAttempt description when Action == "update" from a receipt
+	AttemptFloatingIPID string // held floating_ip_id from pending deployAttempt receipt (when Attempt != "")
+	AttemptFloatingIP   string // held floating_ip address from pending deployAttempt receipt (when Attempt != "")
+	ComposeHash         string // SHA-256 hash of the compose file shown at preview
+	Cidr                string // canonical port-rule source CIDR approved at preview (sgrules.Source)
+	Flavor              string // approved flavor for create
+	Region              string // approved region/zone for create
+	Image               string // approved image name for create
+	ImageID             string // approved image UUID for create
+	DiskSize            int    // approved boot disk size (GB) for create
+	SecurityGroup       string // approved configured security_group for create
+	SubnetID            string // approved effective subnet UUID resolved at preview for create
+	SecurityGroupID     string // approved effective security group UUID resolved at preview for create
+	Force               bool   // approved force-redeploy flag
+	FIPSig              string // approved floating IP state/choice signature from preview
 }
 
 // DeployResult identifies the VM this call created, updated or found unchanged.

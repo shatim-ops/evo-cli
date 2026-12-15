@@ -116,8 +116,8 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 	labeled, uncheckedErr := e.labeledRules(ctx, sf, active)
 	_, pendingErr := e.retryRuleScans(ctx, sf, pending)
 	uncheckedErr = stderrors.Join(uncheckedErr, pendingErr)
-	keepFIP, keepFIPWhy := e.previewRecordedFIP(ctx, sf, active)
-	return destroyPreviewWithFIP(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, keepFIP, keepFIPWhy), true, nil
+	fipDecision := e.PreviewDestroyFIP(ctx, sf, active, vm, false, floatingip.Of(sf, e.projectOf(active), active.VMName, active.VMID)...)
+	return destroyPreviewWithFIP(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipDecision), true, nil
 }
 
 // Destroy tears down the active deployment.
@@ -179,8 +179,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	labeled, activeScanErr := e.labeledRules(ctx, stateFile, active)
 	completedScans, pendingErr := e.retryRuleScans(ctx, stateFile, pending)
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
-	keepFIP, keepFIPWhy := e.previewRecordedFIP(ctx, stateFile, active)
-	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithFIP(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, keepFIP, keepFIPWhy))
+	var fipDecision DestroyFIPPreviewDecision
+	if opts.DryRun || !opts.Force {
+		fipDecision = e.PreviewDestroyFIP(ctx, stateFile, active, vm, false, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
+	}
+	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithFIP(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipDecision))
 	if err != nil {
 		return err
 	}
@@ -771,31 +774,190 @@ func (e *Engine) printDestroyJSON(out map[string]any) error {
 // deleted the platform may still report the FIP as attached.
 const fipReleaseAttempts = 5
 
-// previewRecordedFIP runs the same provenance check as Destroy execution so
-// folder destroy previews (CLI and MCP) report keeping an unconfirmed foreign
-// or conflicted floating IP instead of promising its release.
-func (e *Engine) previewRecordedFIP(ctx context.Context, sf *state.File, rec *state.DeploymentRecord) (keep bool, why string) {
-	if rec == nil || (rec.FloatingIPID == "" && !rec.FloatingIPConflict) || e.Cloud == nil {
-		return false, ""
+// DestroyFIPPreviewAction classifies what destroy will do with the
+// deployment's floating IP across CLI text, CLI JSON, untargeted MCP, and
+// targeted MCP previews so every preview matches execution.
+type DestroyFIPPreviewAction string
+
+const (
+	DestroyFIPNone        DestroyFIPPreviewAction = ""
+	DestroyFIPRelease     DestroyFIPPreviewAction = "release"
+	DestroyFIPKeep        DestroyFIPPreviewAction = "keep"
+	DestroyFIPAlreadyGone DestroyFIPPreviewAction = "already_gone"
+	DestroyFIPConflict    DestroyFIPPreviewAction = "conflict"
+)
+
+// DestroyFIPPreviewDecision is the unified preview decision for a deployment's
+// floating IP and whether the local deployment record will be retained for retry.
+type DestroyFIPPreviewDecision struct {
+	Action      DestroyFIPPreviewAction
+	ID          string
+	Address     string
+	Reason      string
+	RetainState bool
+	RetainWhy   string
+}
+
+// PreviewDestroyFIP runs the same legacy-binding, provenance, and cloud card
+// checks as destroy execution (without mutating rec or sf) so CLI text, CLI
+// JSON, untargeted MCP, and targeted MCP previews stay aligned with execution.
+func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *state.DeploymentRecord, vm *provision.VM, explicitRelease bool, lost ...state.LostFloatingIP) DestroyFIPPreviewDecision {
+	if rec == nil {
+		return DestroyFIPPreviewDecision{}
 	}
+	if rec.FloatingIPExternal && rec.FloatingIPID == "" && !explicitRelease {
+		if rec.VMIP == "" {
+			return DestroyFIPPreviewDecision{}
+		}
+		return DestroyFIPPreviewDecision{
+			Action:  DestroyFIPKeep,
+			Address: rec.VMIP,
+			Reason:  i18n.T("evo did not make it", "его создал не evo"),
+		}
+	}
+	if rec.FloatingIPConflict {
+		return DestroyFIPPreviewDecision{
+			Action:      DestroyFIPConflict,
+			ID:          firstNonEmpty(rec.FloatingIPID, rec.PendingFloatingIPID),
+			Address:     rec.VMIP,
+			Reason:      i18n.T("conflicting evidence — automatic release is blocked", "данные об адресе расходятся — автоматическое освобождение заблокировано"),
+			RetainState: true,
+			RetainWhy:   i18n.T("floating IP conflict blocks automatic release; the record is kept for retry", "конфликт floating IP блокирует автоматическое освобождение; запись сохраняется для повтора"),
+		}
+	}
+	if rec.FloatingIPID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending && (vm == nil || (vm.FloatingIP == "" && vm.PublicIP == "")) {
+		return DestroyFIPPreviewDecision{}
+	}
+	if e.Cloud == nil {
+		if rec.VMIP == "" && rec.FloatingIPID == "" {
+			return DestroyFIPPreviewDecision{}
+		}
+		return DestroyFIPPreviewDecision{
+			Action:  DestroyFIPRelease,
+			ID:      rec.FloatingIPID,
+			Address: rec.VMIP,
+		}
+	}
+
 	pctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	if e.Auth != nil {
-		if tok, err := e.Auth.Token(pctx); err == nil {
-			e.Cloud.SetToken(tok.Value)
+		tok, err := e.Auth.Token(pctx)
+		if err != nil {
+			if rec.FloatingIPID == "" && rec.VMIP == "" {
+				return DestroyFIPPreviewDecision{}
+			}
+			return DestroyFIPPreviewDecision{
+				Action:      DestroyFIPConflict,
+				ID:          rec.FloatingIPID,
+				Address:     rec.VMIP,
+				Reason:      i18n.T("floating IP ownership could not be verified — automatic release is blocked", "принадлежность floating IP не удалось проверить — автоматическое освобождение заблокировано"),
+				RetainState: true,
+				RetainWhy:   i18n.T("floating IP ownership could not be verified; the record is kept for retry", "принадлежность floating IP не удалось проверить; запись сохраняется для повтора"),
+			}
+		}
+		e.Cloud.SetToken(tok.Value)
+	}
+
+	workRec := *rec
+	workRec.FloatingIPResolutions = slices.Clone(rec.FloatingIPResolutions)
+	if workRec.FloatingIPID == "" {
+		if workRec.VMID == "" && workRec.VMIP == "" && !workRec.LegacyFloatingIPPending {
+			return DestroyFIPPreviewDecision{}
+		}
+		if lerr := e.RecordLegacyFloatingIP(pctx, &workRec, vm, lost...); lerr != nil {
+			return DestroyFIPPreviewDecision{
+				Action:      DestroyFIPConflict,
+				Address:     workRec.VMIP,
+				Reason:      i18n.T("floating IP binding could not be verified — automatic release is blocked", "не удалось подтвердить привязку floating IP — автоматическое освобождение заблокировано"),
+				RetainState: true,
+				RetainWhy:   i18n.T("floating IP binding could not be verified; the record is kept for retry", "привязку floating IP не удалось подтвердить; запись сохраняется для повтора"),
+			}
+		}
+		if workRec.FloatingIPID == "" {
+			return DestroyFIPPreviewDecision{}
 		}
 	}
-	keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(pctx, rec, false, floatingip.Of(sf, e.projectOf(rec), rec.VMName, rec.VMID)...)
+
+	keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(pctx, &workRec, explicitRelease, lost...)
 	if provErr != nil {
-		if rec.FloatingIPConflict {
-			return true, i18n.T("conflicting evidence — automatic release is blocked", "данные об адресе расходятся — автоматическое освобождение заблокировано")
+		return DestroyFIPPreviewDecision{
+			Action:      DestroyFIPConflict,
+			ID:          workRec.FloatingIPID,
+			Address:     workRec.VMIP,
+			Reason:      i18n.T("evo ownership could not be verified — automatic release is blocked", "не удалось подтвердить принадлежность evo — автоматическое освобождение заблокировано"),
+			RetainState: true,
+			RetainWhy:   i18n.T("floating IP ownership could not be verified; the record is kept for retry", "принадлежность floating IP не удалось подтвердить; запись сохраняется для повтора"),
 		}
-		return true, i18n.T("evo ownership could not be verified", "не удалось подтвердить принадлежность evo")
 	}
-	if keepExternal && keptWhy != "" {
-		return true, keptWhy
+	if keepExternal {
+		if keptWhy == "" {
+			return DestroyFIPPreviewDecision{
+				Action:  DestroyFIPAlreadyGone,
+				ID:      workRec.FloatingIPID,
+				Address: workRec.VMIP,
+				Reason:  i18n.T("already absent in the cloud", "уже отсутствует в облаке"),
+			}
+		}
+		return DestroyFIPPreviewDecision{
+			Action:  DestroyFIPKeep,
+			ID:      workRec.FloatingIPID,
+			Address: workRec.VMIP,
+			Reason:  keptWhy,
+		}
 	}
-	return false, ""
+
+	// Execution calls releaseFloatingIP, which verifies the current cloud card
+	// before DELETE: 404 means already absent, while NAT gateway / deleting /
+	// foreign VM attachment / incomplete unconfirmed card / read failure keep
+	// the address and retain the deployment record for retry.
+	fip, rerr := e.readFloatingIPForCleanup(pctx, workRec.FloatingIPID)
+	if floatingip.ServiceNotFound(rerr) {
+		return DestroyFIPPreviewDecision{
+			Action:  DestroyFIPAlreadyGone,
+			ID:      workRec.FloatingIPID,
+			Address: workRec.VMIP,
+			Reason:  i18n.T("already absent in the cloud", "уже отсутствует в облаке"),
+		}
+	}
+	if rerr != nil || fip == nil || fip.ID != workRec.FloatingIPID {
+		return DestroyFIPPreviewDecision{
+			Action:      DestroyFIPConflict,
+			ID:          workRec.FloatingIPID,
+			Address:     workRec.VMIP,
+			Reason:      i18n.T("floating IP state could not be verified — automatic release is blocked", "состояние floating IP не удалось проверить — автоматическое освобождение заблокировано"),
+			RetainState: true,
+			RetainWhy:   i18n.T("floating IP state could not be verified; the record is kept for retry", "состояние floating IP не удалось проверить; запись сохраняется для повтора"),
+		}
+	}
+	ownedOrFree := floatingip.FreeOrOf(workRec.VMID)(*fip)
+	if workRec.FloatingIPUnconfirmed {
+		ownedOrFree = unconfirmedFIPDeletable(fip, workRec.VMID)
+	}
+	if fip.OnNATGateway() || strings.EqualFold(fip.State, "deleting") || !ownedOrFree {
+		reason := i18n.T("floating IP state blocks automatic release", "состояние floating IP блокирует автоматическое освобождение")
+		switch {
+		case fip.OnNATGateway():
+			reason = i18n.T("it belongs to a NAT gateway — automatic release is blocked", "он принадлежит NAT-шлюзу — автоматическое освобождение заблокировано")
+		case strings.EqualFold(fip.State, "deleting"):
+			reason = i18n.T("floating IP is currently deleting — release cannot be confirmed yet", "floating IP сейчас удаляется — освобождение пока нельзя подтвердить")
+		case fip.Bound() && !fip.BoundTo(workRec.VMID):
+			reason = i18n.T("attached to another VM — automatic release is blocked", "привязан к другой ВМ — автоматическое освобождение заблокировано")
+		}
+		return DestroyFIPPreviewDecision{
+			Action:      DestroyFIPConflict,
+			ID:          workRec.FloatingIPID,
+			Address:     firstNonEmpty(workRec.VMIP, fip.IPAddress),
+			Reason:      reason,
+			RetainState: true,
+			RetainWhy:   i18n.T("floating IP cannot be released automatically; the record is kept for retry", "floating IP нельзя освободить автоматически; запись сохраняется для повтора"),
+		}
+	}
+	return DestroyFIPPreviewDecision{
+		Action:  DestroyFIPRelease,
+		ID:      workRec.FloatingIPID,
+		Address: firstNonEmpty(workRec.VMIP, fip.IPAddress),
+	}
 }
 
 // CheckRecordedFIPProvenance verifies both receipt consistency and evo

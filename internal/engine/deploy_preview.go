@@ -242,6 +242,12 @@ func (c FIPChoice) Sig() string {
 	return fmt.Sprintf("action=%s|id=%q|name=%q", action, c.ID, c.Name)
 }
 
+// UpdateHeldFIPSig returns the preview signature for an update target that
+// already holds a floating IP ID or public IP (no new FIP selection required).
+func UpdateHeldFIPSig(fipID, vmIP string) string {
+	return fmt.Sprintf("update|held|id=%q|ip=%q", fipID, vmIP)
+}
+
 type expectedFIPKey struct{}
 
 // WithExpectedFIP binds ctx to the floating IP choice confirmed at the gate so

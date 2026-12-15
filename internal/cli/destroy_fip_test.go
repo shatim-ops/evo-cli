@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -1011,6 +1012,383 @@ func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.
 			}
 			if cloud.vmDel != 1 || cloud.fipDel != tc.wantFIPDels {
 				t.Fatalf("destroy --yes deletes = (VM:%d, FIP:%d), want (1, %d)", cloud.vmDel, cloud.fipDel, tc.wantFIPDels)
+			}
+		})
+	}
+}
+
+type parityDestroyCloud struct {
+	*cliDestroyUntrustedCloud
+	getFIPNotFound bool
+}
+
+func (*parityDestroyCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
+	return []*provision.AvailabilityZone{{ID: "az-1", Name: "ru.AZ-1"}}, nil
+}
+
+func (c *parityDestroyCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	notFoundErr := clerrors.Wrap(clerrors.CodeNotFound, "floating IP not found", "", &provision.StatusError{Status: http.StatusNotFound, Body: `{"code":"floating_ip_not_found","message":"floating IP not found"}`})
+	if c.getFIPNotFound || id == c.releasedFIP {
+		return nil, notFoundErr
+	}
+	for _, f := range c.fips {
+		if f != nil && f.ID == id {
+			cp := *f
+			return &cp, nil
+		}
+	}
+	return nil, notFoundErr
+}
+
+func (c *parityDestroyCloud) DeleteFloatingIP(ctx context.Context, id, project string) error {
+	c.fipDel++
+	c.releasedFIP = id
+	return nil
+}
+
+// Parity between all 4 destroy preview surfaces (CLI text, CLI JSON with
+// parsed resources[type=floating_ip] and resources[type=state_record],
+// untargeted MCP, targeted MCP by vm_id) and actual execution across:
+//   - already absent floating IP (HTTP 404),
+//   - conflicting record (floating IP attached to another VM -> record kept, partial),
+//   - legacy/foreign record with IP and no floating_ip_id (kept everywhere, 0 FIP DELETEs),
+//   - confirmed owned floating IP (released everywhere, 1 FIP DELETE).
+func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
+	const (
+		vmID      = "22222222-2222-4222-8222-222222229c01"
+		otherVMID = "22222222-2222-4222-8222-222222229c02"
+		fipID     = "33333333-3333-4333-8333-333333339d01"
+		fipIP     = "203.0.113.95"
+	)
+
+	type previewResource struct {
+		Type    string `json:"type"`
+		ID      string `json:"id"`
+		Address string `json:"address"`
+		Action  string `json:"action"`
+		Note    string `json:"note"`
+	}
+
+	findResource := func(t *testing.T, resources []previewResource, typ string) previewResource {
+		t.Helper()
+		for _, r := range resources {
+			if r.Type == typ {
+				return r
+			}
+		}
+		t.Fatalf("resource type %q not found in %+v", typ, resources)
+		return previewResource{}
+	}
+
+	parseCLIJSONResources := func(t *testing.T, raw string) []previewResource {
+		t.Helper()
+		var env struct {
+			Preview struct {
+				Details struct {
+					Resources []previewResource `json:"resources"`
+				} `json:"details"`
+			} `json:"preview"`
+		}
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			t.Fatalf("decode CLI --json preview: %v\n%s", err, raw)
+		}
+		return env.Preview.Details.Resources
+	}
+
+	parseMCPFolderResources := func(t *testing.T, raw string) []previewResource {
+		t.Helper()
+		var env struct {
+			Resources []previewResource `json:"resources"`
+		}
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			t.Fatalf("decode MCP folder preview: %v\n%s", err, raw)
+		}
+		return env.Resources
+	}
+
+	for _, tc := range []struct {
+		name               string
+		rec                state.DeploymentRecord
+		fips               []*provision.FloatingIP
+		getFIPNotFound     bool
+		wantFIPAction      string
+		wantStateAction    string
+		wantCLIText        []string
+		forbidCLIText      []string
+		wantTargetedFIP    string
+		forbidTargetedFIP  string
+		wantTargetedRetain bool
+		wantFIPDeletes     int
+		wantExecStatus     string
+		wantStateRetained  bool
+	}{
+		{
+			name: "already_absent_fip_404_unowned",
+			rec: state.DeploymentRecord{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "web-gone",
+				VMIP:                  fipIP,
+				FloatingIPID:          fipID,
+				FloatingIPOwned:       false,
+				FloatingIPUnconfirmed: true,
+			},
+			getFIPNotFound:    true,
+			wantFIPAction:     "already_gone",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"already absent in the cloud", "remove the deployment from local state"},
+			forbidCLIText:     []string{"release floating IP"},
+			wantTargetedFIP:   "already absent in the cloud",
+			forbidTargetedFIP: "will be released",
+			wantFIPDeletes:    0,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
+		{
+			name: "already_absent_fip_404_owned",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "web-gone-owned",
+				VMIP:            fipIP,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+			},
+			getFIPNotFound:    true,
+			wantFIPAction:     "already_gone",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"already absent in the cloud", "remove the deployment from local state"},
+			forbidCLIText:     []string{"release floating IP"},
+			wantTargetedFIP:   "already absent in the cloud",
+			forbidTargetedFIP: "will be released",
+			wantFIPDeletes:    0,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
+		{
+			name: "conflict_fip_attached_to_other_vm",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "web-conflict",
+				VMIP:            fipIP,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+			},
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "fip-" + vmID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + otherVMID + `"}`),
+			}},
+			wantFIPAction:      "keep",
+			wantStateAction:    "keep",
+			wantCLIText:        []string{"keep floating IP", "keep the deployment in local state for retry"},
+			forbidCLIText:      []string{"release floating IP", "remove the deployment from local state"},
+			wantTargetedFIP:    "will be kept",
+			forbidTargetedFIP:  "will be released",
+			wantTargetedRetain: true,
+			wantFIPDeletes:     0,
+			wantExecStatus:     "partial",
+			wantStateRetained:  true,
+		},
+		{
+			name: "legacy_foreign_ip_without_fip_id",
+			rec: state.DeploymentRecord{
+				ID:           vmID,
+				VMID:         vmID,
+				VMName:       "web-legacy",
+				VMIP:         fipIP,
+				FloatingIPID: "",
+			},
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "corp-static-fip",
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			}},
+			wantFIPAction:     "keep",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"keep floating IP", "remove the deployment from local state"},
+			forbidCLIText:     []string{"release floating IP"},
+			wantTargetedFIP:   "will be kept",
+			forbidTargetedFIP: "will be released",
+			wantFIPDeletes:    0,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
+		{
+			name: "owned_valid_fip_released",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "web-owned",
+				VMIP:            fipIP,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+			},
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "fip-" + vmID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			}},
+			wantFIPAction:     "release",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"release floating IP", "remove the deployment from local state"},
+			forbidCLIText:     []string{"keep floating IP"},
+			wantTargetedFIP:   "will be released",
+			forbidTargetedFIP: "will be kept",
+			wantFIPDeletes:    1,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := func(t *testing.T) (parityWorld, *parityDestroyCloud) {
+				t.Helper()
+				w := withParityWorld(t)
+				cloud := &parityDestroyCloud{
+					cliDestroyUntrustedCloud: &cliDestroyUntrustedCloud{
+						vm:   &provision.VM{ID: vmID, Name: tc.rec.VMName, Status: "active", FloatingIP: fipIP},
+						fips: tc.fips,
+					},
+					getFIPNotFound: tc.getFIPNotFound,
+				}
+				base := toolEngine
+				toolEngine = func(o map[string]any) (*engine.Engine, error) {
+					e, err := base(o)
+					if err != nil {
+						return nil, err
+					}
+					e.Cloud = cloud
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = base })
+
+				rec := tc.rec
+				rec.ProjectID = pvProject
+				rec.Region = "az-1"
+				rec.ZoneName = "ru.AZ-1"
+				rec.Status = "running"
+				rec.CreatedAt = time.Now().Add(-time.Minute)
+				sf := &state.File{Version: state.CurrentVersion}
+				sf.UpsertDeployment(rec)
+				if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+					t.Fatal(err)
+				}
+				return w, cloud
+			}
+
+			w, cloud := setup(t)
+
+			// 1. CLI text --dry-run preview.
+			code, out, errOut := runCLI(t, "", "destroy", "--dry-run")
+			combined := out + errOut
+			if code != 0 {
+				t.Fatalf("CLI text preview exit=%d:\n%s", code, combined)
+			}
+			for _, want := range tc.wantCLIText {
+				if !strings.Contains(combined, want) {
+					t.Errorf("CLI text preview missing %q:\n%s", want, combined)
+				}
+			}
+			for _, forbid := range tc.forbidCLIText {
+				if strings.Contains(combined, forbid) {
+					t.Errorf("CLI text preview must not contain %q:\n%s", forbid, combined)
+				}
+			}
+
+			// 2. CLI JSON --dry-run preview (parsed resources[type=floating_ip] and resources[type=state_record]).
+			code, out, errOut = runCLI(t, "", "destroy", "--dry-run", "--json")
+			if code != 0 {
+				t.Fatalf("CLI JSON preview exit=%d: %s %s", code, out, errOut)
+			}
+			cliRes := parseCLIJSONResources(t, out)
+			if got := findResource(t, cliRes, "floating_ip"); got.Action != tc.wantFIPAction {
+				t.Errorf("CLI JSON floating_ip resource = %+v, want action=%q", got, tc.wantFIPAction)
+			}
+			if got := findResource(t, cliRes, "state_record"); got.Action != tc.wantStateAction {
+				t.Errorf("CLI JSON state_record resource = %+v, want action=%q", got, tc.wantStateAction)
+			}
+
+			// 3. Untargeted MCP destroy({}) preview.
+			reg := newRegistry()
+			tool, ok := reg.Lookup("destroy")
+			if !ok {
+				t.Fatal("destroy tool not found")
+			}
+			mcpFolderText, _ := tool.Handler(context.Background(), map[string]any{})
+			mcpRes := parseMCPFolderResources(t, mcpFolderText)
+			if got := findResource(t, mcpRes, "floating_ip"); got.Action != tc.wantFIPAction {
+				t.Errorf("MCP folder floating_ip resource = %+v, want action=%q", got, tc.wantFIPAction)
+			}
+			if got := findResource(t, mcpRes, "state_record"); got.Action != tc.wantStateAction {
+				t.Errorf("MCP folder state_record resource = %+v, want action=%q", got, tc.wantStateAction)
+			}
+
+			// 4. Targeted MCP destroy({vm_id}) preview.
+			mcpTargetText, _ := tool.Handler(context.Background(), map[string]any{"vm_id": vmID})
+			var mcpTarget map[string]any
+			if err := json.Unmarshal([]byte(mcpTargetText), &mcpTarget); err != nil {
+				t.Fatalf("decode MCP targeted preview: %v\n%s", err, mcpTargetText)
+			}
+			targetFIP, _ := mcpTarget["floating_ip"].(string)
+			if !strings.Contains(targetFIP, tc.wantTargetedFIP) || strings.Contains(targetFIP, tc.forbidTargetedFIP) {
+				t.Errorf("MCP targeted floating_ip = %q, want %q and forbid %q", targetFIP, tc.wantTargetedFIP, tc.forbidTargetedFIP)
+			}
+			if tc.wantTargetedRetain {
+				msg, _ := mcpTarget["message"].(string)
+				if !strings.Contains(msg, "kept for retry") {
+					t.Errorf("MCP targeted message = %q, want mention that local record is kept for retry", msg)
+				}
+			}
+
+			// 5. CLI --yes --json execution matches preview.
+			code, out, errOut = runCLI(t, "", "destroy", "--yes", "--json")
+			if code != 0 {
+				t.Fatalf("CLI destroy --yes --json exit=%d: %s %s", code, out, errOut)
+			}
+			var execOut map[string]any
+			if err := json.Unmarshal([]byte(out), &execOut); err != nil {
+				t.Fatalf("decode CLI destroy --yes --json: %v\n%s", err, out)
+			}
+			if execOut["status"] != tc.wantExecStatus {
+				t.Errorf("CLI destroy status = %v, want %q (out=%s)", execOut["status"], tc.wantExecStatus, out)
+			}
+			if cloud.vmDel != 1 || cloud.fipDel != tc.wantFIPDeletes {
+				t.Errorf("CLI destroy deletes = (VM:%d, FIP:%d), want (1, %d)", cloud.vmDel, cloud.fipDel, tc.wantFIPDeletes)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(w.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasActive := sfAfter.ActiveDeployment() != nil
+			if hasActive != tc.wantStateRetained {
+				t.Errorf("CLI destroy retained state = %t, want %t (deployments=%+v)", hasActive, tc.wantStateRetained, sfAfter.Deployments)
+			}
+
+			// 6. Targeted MCP confirmed=true execution matches preview.
+			w2, cloud2 := setup(t)
+			reg2 := newRegistry()
+			tool2, _ := reg2.Lookup("destroy")
+			execTargetText, execTargetErr := tool2.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			if execTargetErr {
+				t.Fatalf("MCP targeted destroy confirmed failed: %s", execTargetText)
+			}
+			if cloud2.vmDel != 1 || cloud2.fipDel != tc.wantFIPDeletes {
+				t.Errorf("MCP targeted destroy deletes = (VM:%d, FIP:%d), want (1, %d)", cloud2.vmDel, cloud2.fipDel, tc.wantFIPDeletes)
+			}
+			sfAfter2, err := state.Read(state.DefaultPath(w2.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasActive2 := sfAfter2.ActiveDeployment() != nil
+			if hasActive2 != tc.wantStateRetained {
+				t.Errorf("MCP targeted destroy retained state = %t, want %t (deployments=%+v)", hasActive2, tc.wantStateRetained, sfAfter2.Deployments)
 			}
 		})
 	}
