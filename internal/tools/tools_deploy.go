@@ -587,7 +587,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	if continuedVMID == "" && rec != nil && isUUID(rec.VMID) {
 		continuedVMID = rec.VMID
 	}
-	if continuedVMID == "" && callerYes(ctx) && plan.Continuation != nil && isUUID(plan.Continuation.VMID) {
+	if continuedVMID == "" && plan.Continuation != nil && isUUID(plan.Continuation.VMID) {
 		continuedVMID = plan.Continuation.VMID
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
@@ -630,16 +630,21 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			if id := strings.TrimSpace(rec.FloatingIPID); id != "" {
 				recordedFIPID = id
 			}
+		} else if rec == nil && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
+			if id := strings.TrimSpace(plan.Continuation.FloatingIPID); id != "" && recordedFIPID == "" {
+				recordedFIPID = id
+			}
 		}
 		var creates []string
 		answer, creates = buildDeployApplyContinuationPreview(plan, continuedVMID, recordedFIPID, approvedKeys, cli, false)
 		allowCreateFIP := len(creates) > 0
-		if callerYes(ctx) && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID &&
+		if (callerYes(ctx) || rec == nil) && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID &&
 			plan.Continuation.AllowCreateFIP != nil && !*plan.Continuation.AllowCreateFIP {
 			// A prior preview approved continuation with creates: [] (no new FIP).
-			// Do not let CLI --yes silently upgrade the binding to allow creating a
-			// paid floating IP in step 1; let step 2 verify under LockApply and stop
-			// with confirmation_required (exit 3) if a new FIP would be reserved.
+			// Do not let CLI --yes or a re-preview after local state was cleared
+			// silently upgrade the binding to allow creating a paid floating IP;
+			// let step 2 verify under LockApply and stop with confirmation_required
+			// if a new FIP would be reserved.
 			preserveNoCreateFIP = true
 			allowCreateFIP = false
 			if recordedFIPID == "" {
@@ -671,20 +676,15 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		}
 	}
 	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
-	isYes := callerYes(ctx)
 	persistPreview := func(shown previewTarget) {
-		if shown.VMID != "" {
-			if preserveNoCreateFIP {
-				return
-			}
-			s.persistPlanContinuation(eng.StateDir, plan, &deployplan.ContinuationBinding{
-				VMID:           shown.VMID,
-				FloatingIPID:   shown.FloatingIPID,
-				AllowCreateFIP: shown.AllowCreateFIP,
-			})
-		} else if !isYes {
-			s.persistPlanContinuation(eng.StateDir, plan, nil)
+		if shown.VMID == "" || preserveNoCreateFIP {
+			return
 		}
+		s.persistPlanContinuation(eng.StateDir, plan, &deployplan.ContinuationBinding{
+			VMID:           shown.VMID,
+			FloatingIPID:   shown.FloatingIPID,
+			AllowCreateFIP: shown.AllowCreateFIP,
+		})
 	}
 	// The address an earlier apply asked for with no answer, not listed
 	// now: the question, with or without consent (D107; «Риск»,
@@ -737,23 +737,19 @@ func continuationEqual(a, b *deployplan.ContinuationBinding) bool {
 }
 
 func (s *Registry) persistPlanContinuation(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding) {
-	if s.readOnly || plan == nil || stateDir == "" {
+	if s.readOnly || plan == nil || stateDir == "" || b == nil || strings.TrimSpace(b.VMID) == "" {
 		return
 	}
 	if continuationEqual(plan.Continuation, b) {
 		return
 	}
 	cp := *plan
-	if b != nil {
-		cb := *b
-		if b.AllowCreateFIP != nil {
-			v := *b.AllowCreateFIP
-			cb.AllowCreateFIP = &v
-		}
-		cp.Continuation = &cb
-	} else {
-		cp.Continuation = nil
+	cb := *b
+	if b.AllowCreateFIP != nil {
+		v := *b.AllowCreateFIP
+		cb.AllowCreateFIP = &v
 	}
+	cp.Continuation = &cb
 	_ = deployplan.Save(stateDir, &cp)
 }
 
@@ -1015,6 +1011,10 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		} else {
 			// Do not borrow a recorded FIP from a different VM record.
 			plan.RecordedFIPID = ""
+		}
+	} else if plan.RecordedFIPID == "" && continuedID != "" && plan.Continuation != nil && plan.Continuation.VMID == continuedID {
+		if id := strings.TrimSpace(plan.Continuation.FloatingIPID); id != "" {
+			plan.RecordedFIPID = id
 		}
 	}
 	var access provisionAccess

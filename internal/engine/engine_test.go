@@ -92,6 +92,8 @@ type mockCloudAPI struct {
 	createReq    provision.CreateVMRequest
 	lastVMID     string
 	lastIfaceID  string
+	lastFIPID    string
+	lastFIPIP    string
 	getCalls     int
 	deletedFIPs  []string
 	releasedFIPs map[string]bool
@@ -122,6 +124,15 @@ func (m *mockCloudAPI) CreateVM(ctx context.Context, req provision.CreateVMReque
 	if err == nil && vm != nil && vm.ID != "" {
 		m.mu.Lock()
 		m.lastVMID = vm.ID
+		for _, iface := range req.Interfaces {
+			if iface.AttachExternalIPID != "" {
+				m.lastFIPID = iface.AttachExternalIPID
+				if m.lastFIPIP == "" {
+					m.lastFIPIP = firstNonEmpty(vm.PublicIP, "127.0.0.1")
+				}
+				break
+			}
+		}
 		m.mu.Unlock()
 	}
 	return vm, err
@@ -269,13 +280,21 @@ func (m *mockCloudAPI) GetVMDetail(ctx context.Context, id string) (*provision.V
 	if m.getVMDetailFn != nil {
 		return m.getVMDetailFn(ctx, id)
 	}
+	m.mu.Lock()
+	fipID := m.lastFIPID
+	fipIP := firstNonEmpty(m.lastFIPIP, "127.0.0.1")
+	released := m.releasedFIPs[fipID]
+	m.mu.Unlock()
+	iface := provision.VMInterface{ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created"}
+	if fipID != "" && !released {
+		iface.FloatingIPID = fipID
+		iface.FloatingIP = &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"}
+	}
 	return &provision.VMDetail{
-		ID:    id,
-		Name:  "test-vm",
-		State: "running",
-		Interfaces: []provision.VMInterface{
-			{ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created"},
-		},
+		ID:         id,
+		Name:       "test-vm",
+		State:      "running",
+		Interfaces: []provision.VMInterface{iface},
 	}, nil
 }
 
@@ -286,7 +305,16 @@ func (m *mockCloudAPI) CreateFloatingIP(ctx context.Context, req provision.Creat
 		m.mu.Unlock()
 	}
 	if m.createFloatingIPFn != nil {
-		return m.createFloatingIPFn(ctx, req)
+		fip, err := m.createFloatingIPFn(ctx, req)
+		if err == nil && fip != nil && fip.ID != "" && req.InterfaceID != "" {
+			m.mu.Lock()
+			m.lastFIPID = fip.ID
+			if fip.IPAddress != "" {
+				m.lastFIPIP = fip.IPAddress
+			}
+			m.mu.Unlock()
+		}
+		return fip, err
 	}
 	fip := &provision.FloatingIP{
 		ID:        "fip-1",
@@ -296,6 +324,10 @@ func (m *mockCloudAPI) CreateFloatingIP(ctx context.Context, req provision.Creat
 	}
 	if req.InterfaceID != "" {
 		fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`)
+		m.mu.Lock()
+		m.lastFIPID = fip.ID
+		m.lastFIPIP = fip.IPAddress
+		m.mu.Unlock()
 	}
 	return fip, nil
 }
@@ -311,7 +343,7 @@ func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision
 	}
 	fip := &provision.FloatingIP{
 		ID:        id,
-		IPAddress: "127.0.0.1",
+		IPAddress: firstNonEmpty(m.lastFIPIP, "127.0.0.1"),
 		State:     "in_use",
 	}
 	if m.lastVMID != "" {
@@ -324,10 +356,18 @@ func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision
 }
 
 func (m *mockCloudAPI) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, name string) (*provision.FloatingIP, error) {
+	m.mu.Lock()
+	m.lastFIPID = fipID
+	m.lastIfaceID = ifaceID
+	if m.lastFIPIP == "" {
+		m.lastFIPIP = "127.0.0.1"
+	}
+	ip := m.lastFIPIP
+	m.mu.Unlock()
 	return &provision.FloatingIP{
 		ID:        fipID,
 		Name:      name,
-		IPAddress: "127.0.0.1",
+		IPAddress: ip,
 		State:     "in_use",
 		Interface: json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`),
 	}, nil

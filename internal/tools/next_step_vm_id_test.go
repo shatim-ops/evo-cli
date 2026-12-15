@@ -438,15 +438,37 @@ func TestNextStep_TOCTOU_TargetLostBetweenPreCheckAndExecution(t *testing.T) {
 			}
 		}
 
-		// 4. Requesting a fresh preview (without confirmed) now shows a new-VM
-		//    creation preview (and clears the stale continuation binding).
-		freshText, freshErr := r.handlers["deploy_apply"](sessCtx, map[string]any{"plan_id": planID})
-		var fresh map[string]any
-		if err := json.Unmarshal([]byte(freshText), &fresh); err != nil || !freshErr {
-			t.Fatalf("fresh preview: isErr=%v %s", freshErr, freshText)
+		// 4. Requesting a preview again (without confirmed) after local state
+		//    is cleared must preserve plan.Continuation (vm_id, continue_existing_vm,
+		//    creates) on disk rather than silently resetting to new-VM creation;
+		//    a subsequent confirmed call still refuses with VM_NOT_FOUND.
+		for attempt := 1; attempt <= 2; attempt++ {
+			freshText, freshErr := r.handlers["deploy_apply"](sessCtx, map[string]any{"plan_id": planID})
+			var fresh map[string]any
+			if err := json.Unmarshal([]byte(freshText), &fresh); err != nil || !freshErr {
+				t.Fatalf("fresh preview #%d: isErr=%v %s", attempt, freshErr, freshText)
+			}
+			if fresh["status"] != "confirmation_required" || fresh["continue_existing_vm"] != true || fresh["vm_id"] != existingVMID {
+				t.Fatalf("fresh preview #%d must preserve continuation bound to %s, got %s", attempt, existingVMID, freshText)
+			}
+			loaded, err := deployplan.Load(dir, planID, false)
+			if err != nil || loaded.Continuation == nil || loaded.Continuation.VMID != existingVMID {
+				t.Fatalf("fresh preview #%d corrupted plan.Continuation: err=%v cont=%+v", attempt, err, loaded)
+			}
 		}
-		if fresh["status"] != "confirmation_required" || fresh["preview"] == nil || fresh["continue_existing_vm"] != nil {
-			t.Fatalf("expected fresh new-VM creation preview, got %s", freshText)
+		afterText, afterErr := r.handlers["deploy_apply"](sessCtx, map[string]any{"plan_id": planID, "confirmed": true})
+		var after map[string]any
+		if err := json.Unmarshal([]byte(afterText), &after); err != nil || !afterErr || after["reason"] != clerrors.CodeVMNotFound {
+			t.Fatalf("confirmed call after repeated previews must still refuse VM_NOT_FOUND, got isErr=%v %s", afterErr, afterText)
+		}
+		base.mu.Lock()
+		vmsFinal, fipsFinal := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+		if vmsFinal != vmsBefore || fipsFinal != fipsBefore || sshCalls != 0 {
+			t.Fatalf("after repeated previews: CreateVM %d→%d, CreateFloatingIP %d→%d, DialSSH=%d", vmsBefore, vmsFinal, fipsBefore, fipsFinal, sshCalls)
+		}
+		if deployplan.Gone(dir, planID) {
+			t.Fatalf("plan %s was deleted after refused continuation", planID)
 		}
 	})
 

@@ -1898,7 +1898,8 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 	if fields == nil {
 		fields = map[string]any{}
 	}
-	if fields["deployment"] == nil && !(s.projectBound && clierrors.Reason(err) == clierrors.CodeNotFound) {
+	hideOtherProject := s.projectBound && clierrors.Reason(err) == clierrors.CodeNotFound
+	if fields["deployment"] == nil && !hideOtherProject {
 		if sf, readErr := eng.ReadDeploymentView(); readErr == nil {
 			rec := sf.ActiveComposeDeployment()
 			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && rec.ProjectID == eng.Config.ProjectID)) {
@@ -1910,7 +1911,11 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 			}
 		}
 	}
-	return errAnswer(err, deployFields(err, fields))
+	out := deployFields(err, fields)
+	if hideOtherProject {
+		delete(out, "vm_id")
+	}
+	return errAnswer(err, out)
 }
 
 // deployPortsOnlyFromGroups puts into the answer of deploy the ports the
@@ -2219,6 +2224,11 @@ func deployFields(err error, fields map[string]any) map[string]any {
 	if stderrors.As(err, &ce) {
 		if status, _ := ce.Details["status"].(string); status == "partial" {
 			add("status", status)
+		}
+		if id, _ := ce.Details["vm_id"].(string); isUUID(id) {
+			if existing, _ := fields["vm_id"].(string); existing == "" {
+				add("vm_id", id)
+			}
 		}
 		if out, _ := ce.Details["output"].(string); out != "" {
 			add("output", out)

@@ -334,7 +334,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			_ = state.Write(statePath, stateFile)
 		} else if rec.VMID != "" && rec.VMIP != "" {
 			if ferr := e.verifyExistingVMFloatingIP(ctx, &rec, false); ferr != nil {
-				e.decided = true
+				if ctx.Err() == nil {
+					e.decided = true
+				}
 				return ferr
 			}
 		}
@@ -1881,11 +1883,12 @@ func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string
 }
 
 // VerifyDeployFloatingIP checks an existing deployment VM's interface card
-// before TCP 22 probing or SSH connection when rec.VMIP is already recorded.
-// On a flat/nested floating IP ID conflict, an unexpected floating IP on the
-// primary interface, or a primary floating IP address that disagrees with
-// rec.VMIP, it stops with API_ERROR and status=partial without reserving
-// another address or mutating state.
+// and recorded floating IP before TCP 22 probing or SSH connection when
+// rec.VMIP is already recorded. When rec.FloatingIPID is set, it requires a
+// confirmed active/in_use floating IP bound to the VM and present on its
+// primary interface (waiting through creating/attaching within the settle poll
+// budget, cancellation, and D69 bound). Otherwise it stops with API_ERROR and
+// status=partial without reserving another address or mutating state.
 func (e *Engine) VerifyDeployFloatingIP(ctx context.Context, rec *state.DeploymentRecord) error {
 	return e.verifyExistingVMFloatingIP(ctx, rec, true)
 }
@@ -1896,35 +1899,221 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 	}
 	vctx := ctx
 	if needAuth {
+		deadline := time.Now().Add(PreviewLookupTimeout)
+		if !e.until.IsZero() && e.until.Before(deadline) {
+			deadline = e.until
+		}
 		var cancel context.CancelFunc
-		vctx, cancel = context.WithTimeout(ctx, PreviewLookupTimeout)
+		vctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 		if e.Auth != nil {
 			tok, err := e.Auth.Token(vctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return nil
 			}
 			e.Cloud.SetToken(tok.Value)
 		}
 	}
-	detail, err := e.Cloud.GetVMDetail(vctx, rec.VMID)
-	if err != nil || detail == nil || len(detail.Interfaces) == 0 {
+	expectedFIPID := strings.TrimSpace(rec.FloatingIPID)
+	wantIP := strings.TrimSpace(rec.VMIP)
+	if expectedFIPID == "" {
+		detail, err := e.Cloud.GetVMDetail(vctx, rec.VMID)
+		if err != nil || detail == nil || len(detail.Interfaces) == 0 {
+			return nil
+		}
+		if ierr := checkVMInterfacesFIP(detail, rec.VMID, ""); ierr != nil {
+			return e.deployNoPublicIPError(rec.VMID, "", ierr)
+		}
+		if primary := detail.PrimaryInterface(); primary != nil && primary.FloatingIP != nil {
+			if ifaceIP := strings.TrimSpace(primary.FloatingIP.IPAddress); ifaceIP != "" && ifaceIP != wantIP {
+				ierr := clerrors.New(clerrors.CodeAPIError,
+					i18n.Tf("VM %[1]s interface %[2]s reports public IP %[3]s instead of recorded %[4]s",
+						"интерфейс %[2]s ВМ %[1]s сообщает публичный IP %[3]s вместо записанного %[4]s",
+						vmDisplay(rec.VMID), quoteCloud(primary.ID), quoteCloud(ifaceIP), quoteCloud(wantIP)),
+					"")
+				return e.deployNoPublicIPError(rec.VMID, "", ierr)
+			}
+		}
 		return nil
 	}
-	if ierr := checkVMInterfacesFIP(detail, rec.VMID, rec.FloatingIPID); ierr != nil {
-		return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, ierr)
-	}
-	if primary := detail.PrimaryInterface(); primary != nil && primary.FloatingIP != nil {
-		if ifaceIP := strings.TrimSpace(primary.FloatingIP.IPAddress); ifaceIP != "" && ifaceIP != strings.TrimSpace(rec.VMIP) {
-			ierr := clerrors.New(clerrors.CodeAPIError,
-				i18n.Tf("VM %[1]s interface %[2]s reports public IP %[3]s instead of recorded %[4]s",
-					"интерфейс %[2]s ВМ %[1]s сообщает публичный IP %[3]s вместо записанного %[4]s",
-					vmDisplay(rec.VMID), quoteCloud(primary.ID), quoteCloud(ifaceIP), quoteCloud(rec.VMIP)),
-				"")
-			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, ierr)
+
+	t := e.timings()
+	maxPolls := t.settlePolls()
+	lastPendingState := ""
+	var refused refusals
+	retryRefused := func(err error) bool {
+		if !refusedToken(err) || refused.keyRefused(err) {
+			return false
 		}
+		if e.Auth != nil {
+			if tok, terr := e.Auth.Token(vctx); terr == nil {
+				e.Cloud.SetToken(tok.Value)
+			}
+		}
+		return true
 	}
-	return nil
+	checkContext := func(pendingState string) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if vctx.Err() != nil && e.past() {
+			return &InProgress{Phase: "vm", Detail: firstNonEmpty(pendingState, "floating_ip")}
+		}
+		return nil
+	}
+
+	for poll := 0; ; poll++ {
+		fip, ferr := e.Cloud.GetFloatingIP(vctx, expectedFIPID)
+		if ferr != nil {
+			if cerr := checkContext(lastPendingState); cerr != nil {
+				return cerr
+			}
+			if retryRefused(ferr) {
+				poll--
+				continue
+			}
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ferr)
+		}
+		refused.keyRefused(nil)
+		if fip == nil {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s attachment to VM %s was not confirmed",
+					"привязка floating IP %s к ВМ %s не подтверждена",
+					quoteCloud(expectedFIPID), vmDisplay(rec.VMID)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		if fipIDMismatch(fip, expectedFIPID) {
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, fipIDMismatchError(fip.ID, expectedFIPID, rec.VMID))
+		}
+
+		detail, derr := e.Cloud.GetVMDetail(vctx, rec.VMID)
+		if derr != nil {
+			if cerr := checkContext(firstNonEmpty(fip.State, lastPendingState)); cerr != nil {
+				return cerr
+			}
+			if retryRefused(derr) {
+				poll--
+				continue
+			}
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, derr)
+		}
+		refused.keyRefused(nil)
+		var primary *provision.VMInterface
+		var primaryID string
+		if detail != nil && len(detail.Interfaces) > 0 {
+			if ierr := checkVMInterfacesFIP(detail, rec.VMID, expectedFIPID); ierr != nil {
+				return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+			}
+			primary = detail.PrimaryInterface()
+			if primary != nil {
+				primaryID = primary.ID
+				if primary.FloatingIP != nil {
+					if ifaceIP := strings.TrimSpace(primary.FloatingIP.IPAddress); ifaceIP != "" && ifaceIP != wantIP {
+						ierr := clerrors.New(clerrors.CodeAPIError,
+							i18n.Tf("VM %[1]s interface %[2]s reports public IP %[3]s instead of recorded %[4]s",
+								"интерфейс %[2]s ВМ %[1]s сообщает публичный IP %[3]s вместо записанного %[4]s",
+								vmDisplay(rec.VMID), quoteCloud(primary.ID), quoteCloud(ifaceIP), quoteCloud(wantIP)),
+							"")
+						return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+					}
+				}
+			}
+		}
+		if fipBoundElsewhere(fip, rec.VMID, primaryID) {
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, fipBoundElsewhereError(fipDisplay(fip), rec.VMID))
+		}
+
+		pendingState := ""
+		if fip.State == "creating" || fip.State == "attaching" {
+			pendingState = fip.State
+		} else if primary != nil && primary.FloatingIP != nil && (primary.FloatingIP.State == "creating" || primary.FloatingIP.State == "attaching") {
+			pendingState = primary.FloatingIP.State
+		}
+		if pendingState != "" {
+			if poll < maxPolls {
+				if pendingState != lastPendingState {
+					lastPendingState = pendingState
+					e.Printer.Step(0, 0, i18n.Tf("Floating IP %s: %s, waiting until it is attached to the VM…",
+						"Floating IP %s: %s, жду, пока он привяжется к ВМ…", fipDisplay(fip), strconv.Quote(pendingState)))
+				}
+				select {
+				case <-vctx.Done():
+					if cerr := checkContext(pendingState); cerr != nil {
+						return cerr
+					}
+					ierr := clerrors.New(clerrors.CodeAPIError,
+						i18n.Tf("floating IP %s is still %s and not confirmed attached to VM %s",
+							"floating IP %s ещё в состоянии %s и привязка к ВМ %s не подтверждена",
+							fipDisplay(fip), quoteCloud(pendingState), vmDisplay(rec.VMID)),
+						"")
+					return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+				case <-time.After(t.FIPPollInterval):
+					continue
+				}
+			}
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s is still %s and not confirmed attached to VM %s",
+					"floating IP %s ещё в состоянии %s и привязка к ВМ %s не подтверждена",
+					fipDisplay(fip), quoteCloud(pendingState), vmDisplay(rec.VMID)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+
+		if detail == nil || len(detail.Interfaces) == 0 {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("VM %s has no network interfaces to confirm floating IP %s",
+					"у ВМ %s отсутствуют сетевые интерфейсы для подтверждения floating IP %s",
+					vmDisplay(rec.VMID), quoteCloud(expectedFIPID)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		if primary == nil || (primary.FloatingIP == nil && strings.TrimSpace(primary.FloatingIPID) == "") {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("VM %[1]s primary interface %[2]s does not report floating IP %[3]s",
+					"основной интерфейс %[2]s ВМ %[1]s не содержит floating IP %[3]s",
+					vmDisplay(rec.VMID), quoteCloud(primaryID), quoteCloud(expectedFIPID)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		if primary.FloatingIP != nil && primary.FloatingIP.State != "" && primary.FloatingIP.State != "in_use" && primary.FloatingIP.State != "active" {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %[1]s on VM %[2]s interface %[3]s is in state %[4]s",
+					"floating IP %[1]s на интерфейсе %[3]s ВМ %[2]s находится в состоянии %[4]s",
+					quoteCloud(expectedFIPID), vmDisplay(rec.VMID), quoteCloud(primary.ID), quoteCloud(primary.FloatingIP.State)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		if !fipConfirmedOnVM(fip, expectedFIPID, rec.VMID, primary.ID) {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s attachment to VM %s was not confirmed (state %s)",
+					"привязка floating IP %s к ВМ %s не подтверждена (состояние %s)",
+					fipDisplay(fip), vmDisplay(rec.VMID), quoteCloud(fip.State)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		gotIP := strings.TrimSpace(fip.IPAddress)
+		if gotIP == "" {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s did not report a public IP address for VM %s",
+					"floating IP %s не сообщил публичный IP-адрес для ВМ %s",
+					quoteCloud(expectedFIPID), vmDisplay(rec.VMID)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		if gotIP != wantIP {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %[1]s reports public IP %[2]s instead of recorded %[3]s for VM %[4]s",
+					"floating IP %[1]s сообщает публичный IP %[2]s вместо записанного %[3]s для ВМ %[4]s",
+					quoteCloud(expectedFIPID), quoteCloud(gotIP), quoteCloud(wantIP), vmDisplay(rec.VMID)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		return nil
+	}
 }
 
 func (e *Engine) primaryInterfaceID(ctx context.Context, vmID, expectedFIPID string) (string, bool, error) {

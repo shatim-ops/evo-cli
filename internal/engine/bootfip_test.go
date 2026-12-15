@@ -1491,3 +1491,342 @@ func TestDeploy_IncompletePUTIPNotTrustedWithoutControlGETConfirmation(t *testin
 		}
 	})
 }
+
+// Existing deployment with recorded VMID + VMIP + FloatingIPID must require a
+// confirmed active/in_use floating IP on the VM's primary interface before any
+// TCP 22 probe or SSH connection. In all three non-confirmed cases (attaching,
+// empty interfaces, primary interface without FIP), deploy must stop with
+// API_ERROR (exit 5) + status=partial, 0 TCP 22 probes, 0 SSH connects, 0
+// CreateFloatingIP, and preserved FloatingIPID; once confirmed active/in_use on
+// the primary interface, rerun succeeds without reserving another address.
+// Cancellation and D69 budget semantics during attaching are preserved.
+func TestDeploy_ExistingVMIPWithFloatingIPID_RequiresConfirmedActiveFIP(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000d701"
+		fipUUID = "00000000-0000-4000-8000-00000000d702"
+		ifaceID = "00000000-0000-4000-8000-00000000d703"
+		vmIP    = "192.0.2.72"
+	)
+
+	cases := []struct {
+		name      string
+		fipState  string
+		ifaces    []provision.VMInterface
+		readyStat string
+	}{
+		{
+			name:     "fip_attaching",
+			fipState: "attaching",
+			ifaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				IPAddress:    "10.0.0.8",
+				Primary:      true,
+				State:        "created",
+				FloatingIPID: fipUUID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "attaching"},
+			}},
+			readyStat: "in_use",
+		},
+		{
+			name:      "empty_vm_interfaces",
+			fipState:  "in_use",
+			ifaces:    nil,
+			readyStat: "active",
+		},
+		{
+			name:     "primary_interface_without_fip",
+			fipState: "in_use",
+			ifaces: []provision.VMInterface{{
+				ID:        ifaceID,
+				IPAddress: "10.0.0.8",
+				Primary:   true,
+				State:     "created",
+			}},
+			readyStat: "in_use",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			ready := false
+			fipCreates := 0
+			tcpProbes := 0
+
+			cloud := &mockCloudAPI{
+				getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+					mu.Lock()
+					isReady := ready
+					mu.Unlock()
+					if isReady {
+						return &provision.VMDetail{
+							ID:    id,
+							Name:  "test-vm",
+							State: "running",
+							Interfaces: []provision.VMInterface{{
+								ID:           ifaceID,
+								IPAddress:    "10.0.0.8",
+								Primary:      true,
+								State:        "created",
+								FloatingIPID: fipUUID,
+								FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: tc.readyStat},
+							}},
+						}, nil
+					}
+					return &provision.VMDetail{
+						ID:         id,
+						Name:       "test-vm",
+						State:      "running",
+						Interfaces: tc.ifaces,
+					}, nil
+				},
+				getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+					mu.Lock()
+					isReady := ready
+					mu.Unlock()
+					st := tc.fipState
+					if isReady {
+						st = tc.readyStat
+					}
+					return &provision.FloatingIP{
+						ID:        id,
+						IPAddress: vmIP,
+						State:     st,
+						VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+						Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+					}, nil
+				},
+				createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					mu.Lock()
+					fipCreates++
+					mu.Unlock()
+					return &provision.FloatingIP{ID: "fip-unexpected", IPAddress: "192.0.2.99", State: "in_use"}, nil
+				},
+			}
+			dep := newMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			eng.SSHDial = func(_ context.Context, _ string) error {
+				mu.Lock()
+				tcpProbes++
+				mu.Unlock()
+				return nil
+			}
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:           vmUUID,
+				VMID:         vmUUID,
+				VMIP:         vmIP,
+				FloatingIPID: fipUUID,
+				ProjectID:    eng.Config.ProjectID,
+				Region:       testZoneID,
+				SSHUser:      "user1",
+				Status:       "provisioned",
+				ComposeHash:  "old-hash",
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			// Step 1: non-confirmed FIP must stop before TCP 22 and SSH.
+			err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+			if err == nil {
+				t.Fatalf("%s: deploy succeeded despite unconfirmed FIP state", tc.name)
+			}
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" || clerrors.ExitCode(err) != clerrors.ExitAPI {
+				t.Fatalf("%s: err = %v, want API_ERROR (exit 5) + status=partial", tc.name, err)
+			}
+			if ce.Details["vm_id"] != vmUUID || ce.Details["floating_ip_id"] != fipUUID {
+				t.Fatalf("%s: details = %+v, want vm_id=%s floating_ip_id=%s", tc.name, ce.Details, vmUUID, fipUUID)
+			}
+			if tcpProbes != 0 || dep.connectCalled || dep.connectCalls != 0 || fipCreates != 0 {
+				t.Fatalf("%s: side effects tcpProbes=%d sshCalls=%d fipCreates=%d, want 0/0/0", tc.name, tcpProbes, dep.connectCalls, fipCreates)
+			}
+			a := readActive(t, dir)
+			if a == nil || a.FloatingIPID != fipUUID || a.VMID != vmUUID {
+				t.Fatalf("%s: state = %+v, want preserved FloatingIPID=%s", tc.name, a, fipUUID)
+			}
+
+			// Step 2: once cloud confirms active/in_use on primary interface, rerun succeeds with 0 new FIPs.
+			mu.Lock()
+			ready = true
+			mu.Unlock()
+			if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+				t.Fatalf("%s: rerun after FIP confirmation failed: %v", tc.name, err)
+			}
+			if fipCreates != 0 {
+				t.Fatalf("%s: rerun reserved %d new floating IPs, want 0", tc.name, fipCreates)
+			}
+			if !dep.connectCalled || dep.connectHost != vmIP {
+				t.Fatalf("%s: rerun SSH connect = (%v, %q), want (true, %s)", tc.name, dep.connectCalled, dep.connectHost, vmIP)
+			}
+			a = readActive(t, dir)
+			if a == nil || a.FloatingIPID != fipUUID || a.VMIP != vmIP || a.Status != "running" {
+				t.Fatalf("%s: state after rerun = %+v, want running with preserved FloatingIPID=%s", tc.name, a, fipUUID)
+			}
+		})
+	}
+
+	t.Run("cancel_and_d69_during_attaching", func(t *testing.T) {
+		for _, mode := range []string{"cancel", "d69"} {
+			t.Run(mode, func(t *testing.T) {
+				tcpProbes := 0
+				fipCreates := 0
+				cloud := &mockCloudAPI{
+					getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+						return &provision.VMDetail{
+							ID:    id,
+							Name:  "test-vm",
+							State: "running",
+							Interfaces: []provision.VMInterface{{
+								ID:           ifaceID,
+								IPAddress:    "10.0.0.8",
+								Primary:      true,
+								State:        "created",
+								FloatingIPID: fipUUID,
+								FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "attaching"},
+							}},
+						}, nil
+					},
+					getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+						return &provision.FloatingIP{
+							ID:        id,
+							IPAddress: vmIP,
+							State:     "attaching",
+							VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+						}, nil
+					},
+					createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+						fipCreates++
+						return nil, stderrors.New("must not reserve")
+					},
+				}
+				dep := newMockDeployer()
+				eng, dir := newTestEngine(t, cloud, dep)
+				eng.Timings.FIPPollInterval = 100 * time.Millisecond
+				eng.Timings.FIPSettleTimeout = 5 * time.Second
+				eng.SSHDial = func(_ context.Context, _ string) error {
+					tcpProbes++
+					return nil
+				}
+				sf := &state.File{Version: 1}
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID:           vmUUID,
+					VMID:         vmUUID,
+					VMIP:         vmIP,
+					FloatingIPID: fipUUID,
+					ProjectID:    eng.Config.ProjectID,
+					Region:       testZoneID,
+					SSHUser:      "user1",
+					Status:       "provisioned",
+					ComposeHash:  "old-hash",
+				})
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+
+				opts := newDeployOpts(t, dir)
+				ctx := context.Background()
+				if mode == "cancel" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					go func() {
+						time.Sleep(50 * time.Millisecond)
+						cancel()
+					}()
+				} else {
+					opts.Until = time.Now().Add(500 * time.Millisecond)
+				}
+
+				err := eng.Deploy(ctx, opts)
+				if mode == "cancel" {
+					if !stderrors.Is(err, context.Canceled) {
+						t.Fatalf("cancel err = %v, want context.Canceled", err)
+					}
+				} else {
+					var going *InProgress
+					if !stderrors.As(err, &going) || going.Phase != "vm" {
+						t.Fatalf("d69 err = %v, want *InProgress(phase=vm)", err)
+					}
+				}
+				if tcpProbes != 0 || dep.connectCalled || fipCreates != 0 {
+					t.Fatalf("%s side effects tcpProbes=%d ssh=%v fipCreates=%d, want 0/false/0", mode, tcpProbes, dep.connectCalled, fipCreates)
+				}
+			})
+		}
+	})
+}
+
+// One refused token (e.g. after machine sleep) during verifyExistingVMFloatingIP
+// polling must not end the wait: the retry refreshes the token and completes
+// once the floating IP transitions to in_use. Two consecutive refusals stop.
+func TestSleep_VerifyExistingVMFloatingIP_OneRefusedTokenGoesOn(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000d711"
+		fipUUID = "00000000-0000-4000-8000-00000000d712"
+		ifaceID = "00000000-0000-4000-8000-00000000d713"
+		vmIP    = "192.0.2.74"
+	)
+
+	var mu sync.Mutex
+	fipCalls := 0
+	cloud := &mockCloudAPI{
+		getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+			mu.Lock()
+			fipCalls++
+			n := fipCalls
+			mu.Unlock()
+			switch n {
+			case 1:
+				return &provision.FloatingIP{
+					ID: id, IPAddress: vmIP, State: "attaching",
+					VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+				}, nil
+			case 2:
+				return nil, clerrors.New(clerrors.CodeAuthExpired, "token refused after sleep", "")
+			default:
+				return &provision.FloatingIP{
+					ID: id, IPAddress: vmIP, State: "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+				}, nil
+			}
+		},
+		getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+			mu.Lock()
+			n := fipCalls
+			mu.Unlock()
+			st := "attaching"
+			if n >= 3 {
+				st = "in_use"
+			}
+			return &provision.VMDetail{
+				ID: id, Name: "test-vm", State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID: ifaceID, IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIPID: fipUUID,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: st},
+				}},
+			}, nil
+		},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud, dep)
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID: vmUUID, VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipUUID,
+		ProjectID: eng.Config.ProjectID, Region: testZoneID, SSHUser: "user1",
+		Status: "provisioned", ComposeHash: "old-hash",
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+		t.Fatalf("deploy failed after single refused token during FIP wait: %v", err)
+	}
+	if !dep.connectCalled || dep.connectHost != vmIP {
+		t.Fatalf("SSH connect = (%v, %q), want (true, %s)", dep.connectCalled, dep.connectHost, vmIP)
+	}
+}
