@@ -1241,3 +1241,178 @@ func TestHasUnresolvedLegacyFloatingIP_PreservesExplicitPendingWithFloatingIPID(
 		t.Fatalf("StateHasUnresolvedDestroyAddressReceipts must be false once LegacyFloatingIPPending=false and no LostFloatingIP remains")
 	}
 }
+
+func TestPriorRetainedFIP_UnresolvedExcludingAndClearUnknown_Matrix(t *testing.T) {
+	const (
+		fipALower = "00000021-abcd-4111-8111-000000000921"
+		fipAUpper = "00000021-ABCD-4111-8111-000000000921"
+		fipB      = "00000022-abcd-4111-8111-000000000922"
+	)
+
+	cases := []struct {
+		name           string
+		prior          PriorRetainedFIP
+		releasedIDs    []string
+		canClear       bool
+		wantAfterExcl  PriorRetainedFIP
+		wantAfterClear PriorRetainedFIP
+		wantCleared    bool
+	}{
+		{
+			name:           "B_plus_Unknown_release_A_safe_list_keeps_B_and_Unknown",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+			releasedIDs:    []string{fipALower},
+			canClear:       true,
+			wantAfterExcl:  PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+			wantAfterClear: PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+			wantCleared:    false,
+		},
+		{
+			name:           "A_plus_Unknown_release_A_safe_list_clears_all",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipAUpper}, Unknown: true},
+			releasedIDs:    []string{fipALower},
+			canClear:       true,
+			wantAfterExcl:  PriorRetainedFIP{Retained: true, IDs: nil, Unknown: true},
+			wantAfterClear: PriorRetainedFIP{},
+			wantCleared:    true,
+		},
+		{
+			name:           "A_and_B_plus_Unknown_release_A_safe_list_drops_A_keeps_B_and_Unknown",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipAUpper, fipB}, Unknown: true},
+			releasedIDs:    []string{fipALower},
+			canClear:       true,
+			wantAfterExcl:  PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+			wantAfterClear: PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+			wantCleared:    false,
+		},
+		{
+			name:           "A_plus_Unknown_release_A_unsafe_list_drops_A_keeps_Unknown",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipAUpper}, Unknown: true},
+			releasedIDs:    []string{fipALower},
+			canClear:       false,
+			wantAfterExcl:  PriorRetainedFIP{Retained: true, IDs: nil, Unknown: true},
+			wantAfterClear: PriorRetainedFIP{Retained: true, IDs: nil, Unknown: true},
+			wantCleared:    false,
+		},
+		{
+			name:           "B_without_Unknown_release_A_safe_list_keeps_known_B",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: false},
+			releasedIDs:    []string{fipALower},
+			canClear:       true,
+			wantAfterExcl:  PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: false},
+			wantAfterClear: PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: false},
+			wantCleared:    false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			excl := tc.prior.UnresolvedExcluding(tc.releasedIDs...)
+			if excl.Retained != tc.wantAfterExcl.Retained || excl.Unknown != tc.wantAfterExcl.Unknown || !slices.Equal(excl.IDs, tc.wantAfterExcl.IDs) {
+				t.Fatalf("UnresolvedExcluding = %+v, want %+v", excl, tc.wantAfterExcl)
+			}
+			got, cleared := excl.ClearUnknown(tc.canClear)
+			if cleared != tc.wantCleared || got.Retained != tc.wantAfterClear.Retained || got.Unknown != tc.wantAfterClear.Unknown || !slices.Equal(got.IDs, tc.wantAfterClear.IDs) {
+				t.Fatalf("ClearUnknown(%v) = (%+v, %v), want (%+v, %v)", tc.canClear, got, cleared, tc.wantAfterClear, tc.wantCleared)
+			}
+		})
+	}
+}
+
+func TestReconcileDestroyFloatingIPs_PreviewPriorMatrix(t *testing.T) {
+	const (
+		projID  = "00000000-0000-4000-8000-000000000931"
+		vmID    = "00000019-1111-4111-8111-000000000931"
+		otherVM = "00000019-1111-4111-8111-000000000932"
+		fipA    = "00000021-abcd-4111-8111-000000000931"
+		fipB    = "00000022-abcd-4111-8111-000000000932"
+		fipFree = "00000023-abcd-4111-8111-000000000933"
+	)
+
+	safeFIPS := []*provision.FloatingIP{
+		{ID: fipA, Name: "evo-preview-vm", IPAddress: "192.0.2.31", State: "available"},
+		{ID: fipB, Name: "other-in-use", IPAddress: "192.0.2.32", State: "in_use", VM: json.RawMessage(`{"id":"` + otherVM + `"}`)},
+	}
+	unsafeFIPS := []*provision.FloatingIP{
+		{ID: fipA, Name: "evo-preview-vm", IPAddress: "192.0.2.31", State: "available"},
+		{ID: fipFree, Name: "free-unknown", IPAddress: "192.0.2.33", State: "available"},
+	}
+
+	cases := []struct {
+		name           string
+		prior          PriorRetainedFIP
+		fips           []*provision.FloatingIP
+		legacyPending  bool
+		wantUnresolved PriorRetainedFIP
+	}{
+		{
+			name:           "B_plus_Unknown_safe_list",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+			fips:           safeFIPS,
+			wantUnresolved: PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+		},
+		{
+			name:           "A_plus_Unknown_safe_list_clears_preview_unknown",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{strings.ToUpper(fipA)}, Unknown: true},
+			fips:           safeFIPS,
+			wantUnresolved: PriorRetainedFIP{},
+		},
+		{
+			name:           "A_plus_Unknown_safe_list_with_unresolved_address_receipt_keeps_Unknown",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipA}, Unknown: true},
+			fips:           safeFIPS,
+			legacyPending:  true,
+			wantUnresolved: PriorRetainedFIP{Retained: true, IDs: nil, Unknown: true},
+		},
+		{
+			name:           "A_and_B_plus_Unknown_safe_list_drops_A_keeps_B_and_Unknown",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipA, fipB}, Unknown: true},
+			fips:           safeFIPS,
+			wantUnresolved: PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: true},
+		},
+		{
+			name:           "A_plus_Unknown_unsafe_list_drops_A_keeps_Unknown",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipA}, Unknown: true},
+			fips:           unsafeFIPS,
+			wantUnresolved: PriorRetainedFIP{Retained: true, IDs: nil, Unknown: true},
+		},
+		{
+			name:           "B_without_Unknown_safe_list_keeps_B",
+			prior:          PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: false},
+			fips:           safeFIPS,
+			wantUnresolved: PriorRetainedFIP{Retained: true, IDs: []string{fipB}, Unknown: false},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &mockCloudAPI{
+				listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+					return tc.fips, nil
+				},
+			}
+			eng := &Engine{
+				Config: config.Config{ProjectID: projID},
+				Cloud:  cloud,
+			}
+			active := &state.DeploymentRecord{
+				ID:                      "dep-preview-matrix",
+				ProjectID:               projID,
+				VMID:                    vmID,
+				VMName:                  "preview-vm",
+				VMIP:                    "192.0.2.31",
+				FloatingIPID:            fipA,
+				LegacyFloatingIPPending: tc.legacyPending,
+				Status:                  "destroying",
+			}
+			sf := &state.File{Deployments: []state.DeploymentRecord{*active}}
+			plan := eng.reconcileDestroyFloatingIPs(context.Background(), sf, active, nil, true, active.VMName, func(string, string, string) PriorRetainedFIP {
+				return tc.prior
+			}, true)
+			got := plan.priorUnresolved
+			if got.Retained != tc.wantUnresolved.Retained || got.Unknown != tc.wantUnresolved.Unknown || !slices.Equal(got.IDs, tc.wantUnresolved.IDs) {
+				t.Fatalf("plan.priorUnresolved = %+v, want %+v", got, tc.wantUnresolved)
+			}
+		})
+	}
+}

@@ -2285,17 +2285,22 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				Unknown:  in.RetainedFloatingIPUnknown || (in.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0),
 			}
 			priorRet = priorRet.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
-			if unknownCleared && priorRet.Unknown && len(priorRet.IDs) == 0 {
-				priorRet.Unknown = false
-				priorRet.Retained = false
-			}
+			priorRet, _ = priorRet.ClearUnknown(unknownCleared)
 			remainingRet := priorRet.Merge(answerRetainedFloatingIP(answer))
 			if remainingRet.Retained {
 				var writeErr error
 				if !isErr && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
-					writeErr = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
+					if !withDestroyAddressReceiptCheck(root, done.ProjectID, heldDestroyVMID(in, out), eng, func() {
+						writeErr = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
+					}) && !sameRetainedFloatingIP(in, remainingRet) {
+						writeErr = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
+					}
 				} else if r.projectBound && isErr && answerBoundAbsentConfirmed(answer) && !answerBoundCleanupPending(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
-					writeErr = r.recordBoundHeldDeletedOutcome(dir, in, remainingRet, boundHeldDeletedOutcome(in, out))
+					if !withDestroyAddressReceiptCheck(root, done.ProjectID, heldDestroyVMID(in, out), eng, func() {
+						writeErr = r.recordBoundHeldDeletedOutcome(dir, in, remainingRet, boundHeldDeletedOutcome(in, out))
+					}) && !sameRetainedFloatingIP(in, remainingRet) {
+						writeErr = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
+					}
 				} else if !sameRetainedFloatingIP(in, remainingRet) {
 					writeErr = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
 				}
@@ -2308,14 +2313,15 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		}
 		if isDelete && isErr {
 			if r.projectBound && answerBoundAbsentConfirmed(answer) && !answerBoundCleanupPending(answer) &&
-				(out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) &&
-				!hasUnresolvedDestroyAddressReceipts(root, done.ProjectID, heldDestroyVMID(in, out), eng) {
-				terminalOut := boundHeldDeletedOutcome(in, out)
-				terminalOut.CleanupPending = false
-				intent.Close(in, terminalOut)
-				if !answerRulesOnlyDestroy(answer) {
-					r.settleCreatedByDelete(ctx, dir, done, args, terminalOut, eng)
-				}
+				(out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
+				withDestroyAddressReceiptCheck(root, done.ProjectID, heldDestroyVMID(in, out), eng, func() {
+					terminalOut := boundHeldDeletedOutcome(in, out)
+					terminalOut.CleanupPending = false
+					intent.Close(in, terminalOut)
+					if !answerRulesOnlyDestroy(answer) {
+						r.settleCreatedByDelete(ctx, dir, done, args, terminalOut, eng)
+					}
+				})
 			}
 			forgetPending(ctx)
 			continue
@@ -2324,21 +2330,24 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			forgetPending(ctx)
 			continue
 		}
-		if isDelete && hasUnresolvedDestroyAddressReceipts(root, done.ProjectID, heldDestroyVMID(in, out), eng) {
+		if isDelete {
+			withDestroyAddressReceiptCheck(root, done.ProjectID, heldDestroyVMID(in, out), eng, func() {
+				intent.Close(in, out)
+				if !answerRulesOnlyDestroy(answer) {
+					createOut := out
+					if in.FloatingIPRetained {
+						clearedAll := unknownCleared && len(in.RetainedFloatingIPIDs) == 0
+						if !clearedAll && !answerReleasedFloatingIP(answer, in.RetainedFloatingIPIDs, in.RetainedFloatingIPUnknown && !unknownCleared) {
+							createOut.CleanupPending = true
+						}
+					}
+					r.settleCreatedByDelete(ctx, dir, done, args, createOut, eng)
+				}
+			})
 			forgetPending(ctx)
 			continue
 		}
 		intent.Close(in, out)
-		if !answerRulesOnlyDestroy(answer) {
-			createOut := out
-			if in.FloatingIPRetained {
-				clearedAll := unknownCleared && len(in.RetainedFloatingIPIDs) == 0
-				if !clearedAll && !answerReleasedFloatingIP(answer, in.RetainedFloatingIPIDs, in.RetainedFloatingIPUnknown && !unknownCleared) {
-					createOut.CleanupPending = true
-				}
-			}
-			r.settleCreatedByDelete(ctx, dir, done, args, createOut, eng)
-		}
 		if isNamelessCreateByID(name) {
 			r.settleCall(ctx, dir, done, settledOf(out))
 		}
@@ -2472,15 +2481,32 @@ func stateHasUnresolvedDestroyAddressReceipts(sf *state.File, projectID, vmID st
 	return eng.StateHasUnresolvedDestroyAddressReceipts(sf, projectID, vmID)
 }
 
-func hasUnresolvedDestroyAddressReceipts(root, projectID, vmID string, eng *engine.Engine) bool {
+// withDestroyAddressReceiptCheck acquires state.lock (non-blocking, fail-closed),
+// re-reads state.json under the lock, verifies there are no unresolved destroy
+// address receipts for vmID in projectID, and executes fn while still holding
+// state.lock so a concurrent state writer cannot race an address receipt
+// between the check and settling/closing the Held intent. Non-VM deletes (empty
+// root or canonical vmID) run fn directly without touching state.lock.
+func withDestroyAddressReceiptCheck(root, projectID, vmID string, eng *engine.Engine, fn func()) bool {
 	if root == "" || projectscope.Canonical(vmID) == "" {
-		return false
-	}
-	sf, err := state.Read(state.DefaultPath(root))
-	if err != nil {
+		fn()
 		return true
 	}
-	return stateHasUnresolvedDestroyAddressReceipts(sf, projectID, vmID, eng)
+	statePath := state.DefaultPath(root)
+	unlock, err := state.Lock(statePath)
+	if err != nil {
+		return false
+	}
+	defer unlock()
+	sf, err := state.Read(statePath)
+	if err != nil {
+		return false
+	}
+	if stateHasUnresolvedDestroyAddressReceipts(sf, projectID, vmID, eng) {
+		return false
+	}
+	fn()
+	return true
 }
 
 // answerNames tells an answer that names the resource of target

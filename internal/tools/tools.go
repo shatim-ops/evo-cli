@@ -3740,7 +3740,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// and state.json) instead of closing history while leaving FIP A unreleased.
 	boundCleanupPending := false
 	if target == nil && s.projectBound && vmID != "" && idScan.canConfirmAbsence() && s.hasOpenDeleteForTarget(ctx, projectID, vmID, "", eng) {
+		unlockBound, lockErr := state.Lock(statePath)
+		if lockErr != nil {
+			return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
+		}
 		sfBound, sfErr := state.Read(statePath)
+		unlockBound()
 		if sfErr != nil {
 			return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
 		}
@@ -4071,6 +4076,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		retainedCheck = engine.FindRetainedFloatingIPWithOptions(ctx, eng.Cloud, projectID, target, listFIPs, opts)
 	}
 	priorUnresolved := priorRetainedFIP.UnresolvedExcluding(plannedReleaseIDs...)
+	if alreadyGone && !onlyRuleReceipts && releaseIP && keptFIP == "" && identifyErr == nil && !keptFIPUnconfirmed &&
+		priorUnresolved.Unknown && len(priorUnresolved.IDs) == 0 {
+		unresolvedPreviewReceipts := fipRec.LegacyFloatingIPPending || len(trackedRequests) > 0 || readErr != nil ||
+			stateHasUnresolvedDestroyAddressReceipts(sf, projectID, target.ID, eng)
+		if !unresolvedPreviewReceipts {
+			fips, lerr := listFIPs()
+			canClear := engine.PriorUnknownClearedByList(target.ID, fips, lerr, plannedReleaseIDs...)
+			priorUnresolved, _ = priorUnresolved.ClearUnknown(canClear)
+		}
+	}
 
 	identifyPreviewErr := identifyErr
 	if identifyErr != nil && cachedFIPErr != nil {
@@ -4528,19 +4543,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		priorLeft := priorRetainedFIP.UnresolvedExcluding(releasedIDs...)
 		finalRetained := baseRetained.Merge(priorLeft)
 		computeFinalRetained := func(hasReceiptPending bool) (engine.PriorRetainedFIP, engine.PriorRetainedFIP, bool) {
-			cleared := false
-			priorForResolve := priorRetainedFIP
-			if alreadyGone && !onlyRuleReceipts && releaseIP && !fipLeft && !extraPending && !hasReceiptPending && !fipListPending && !keptFIPUnconfirmed && identifyErr == nil && postListChecked &&
+			left := priorRetainedFIP.UnresolvedExcluding(releasedIDs...)
+			canClear := alreadyGone && !onlyRuleReceipts && releaseIP && !fipLeft && !extraPending && !hasReceiptPending && !fipListPending && !keptFIPUnconfirmed && identifyErr == nil && postListChecked &&
 				!baseRetained.Retained &&
-				len(priorForResolve.UnresolvedExcluding(releasedIDs...).IDs) == 0 &&
-				engine.PriorUnknownClearedByList(target.ID, postListFIPS, postListErr, releasedIDs...) {
-				cleared = true
-				if priorForResolve.Unknown {
-					priorForResolve.Unknown = false
-					priorForResolve.Retained = false
-				}
-			}
-			left := priorForResolve.UnresolvedExcluding(releasedIDs...)
+				engine.PriorUnknownClearedByList(target.ID, postListFIPS, postListErr, releasedIDs...)
+			left, cleared := left.ClearUnknown(canClear)
 			return left, baseRetained.Merge(left), cleared
 		}
 		stateErr := state.Update(statePath, stateLockWait, func(sf *state.File) error {

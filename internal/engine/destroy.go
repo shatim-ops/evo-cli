@@ -52,28 +52,41 @@ type PriorRetainedFIP struct {
 	Unknown  bool
 }
 
-// UnresolvedExcluding returns the portion of p not accounted for by
-// releasedIDs. If Unknown is true or Retained is true with no IDs, releasing
-// known IDs alone never clears the prior remainder.
+// UnresolvedExcluding removes confirmed-released known IDs from p.IDs (using
+// canonical UUID matching) while preserving p's Unknown uncertainty until a
+// separate complete-list proof clears it via ClearUnknown.
 func (p PriorRetainedFIP) UnresolvedExcluding(releasedIDs ...string) PriorRetainedFIP {
 	if !p.Retained {
 		return PriorRetainedFIP{}
 	}
-	if p.Unknown || len(p.IDs) == 0 {
-		return PriorRetainedFIP{Retained: true, IDs: slices.Clone(p.IDs), Unknown: true}
-	}
+	unknown := p.Unknown || len(p.IDs) == 0
 	var left []string
 	for _, id := range p.IDs {
 		id = strings.TrimSpace(id)
 		if id == "" || containsFold(releasedIDs, id) {
 			continue
 		}
-		left = append(left, id)
+		if !containsFold(left, id) {
+			left = append(left, id)
+		}
+	}
+	if unknown {
+		return PriorRetainedFIP{Retained: true, IDs: left, Unknown: true}
 	}
 	if len(left) == 0 {
 		return PriorRetainedFIP{}
 	}
 	return PriorRetainedFIP{Retained: true, IDs: left}
+}
+
+// ClearUnknown drops Unknown uncertainty only when canClear is true and no
+// unresolved known floating IP IDs remain in p. It returns the resulting
+// PriorRetainedFIP and reports whether Unknown clearing was proven.
+func (p PriorRetainedFIP) ClearUnknown(canClear bool) (PriorRetainedFIP, bool) {
+	if !canClear || len(p.IDs) > 0 {
+		return p, false
+	}
+	return PriorRetainedFIP{}, true
 }
 
 // Merge combines two retained-FIP summaries without losing IDs or uncertainty.
@@ -501,19 +514,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		}
 	}
 	fipListPending := vmGone && vmID != "" && fipPlan.listErr != nil
-	unknownCleared := false
-	priorForResolve := fipPlan.prior
-	if vmGone && vmID != "" && fipErr == nil && !ipPending && extraErr == nil && !unresolvedAddressReceipts && fipPlan.checked &&
+	priorLeft := fipPlan.prior.UnresolvedExcluding(releasedIDs...)
+	canClearUnknown := vmGone && vmID != "" && fipErr == nil && !ipPending && extraErr == nil && !unresolvedAddressReceipts && fipPlan.checked &&
 		!retainedCheck.Retained &&
-		len(priorForResolve.UnresolvedExcluding(releasedIDs...).IDs) == 0 &&
-		PriorUnknownClearedByList(vmID, fipPlan.fips, fipPlan.listErr, releasedIDs...) {
-		unknownCleared = true
-		if priorForResolve.Unknown {
-			priorForResolve.Unknown = false
-			priorForResolve.Retained = false
-		}
-	}
-	priorLeft := priorForResolve.UnresolvedExcluding(releasedIDs...)
+		PriorUnknownClearedByList(vmID, fipPlan.fips, fipPlan.listErr, releasedIDs...)
+	priorLeft, unknownCleared := priorLeft.ClearUnknown(canClearUnknown)
 	finalRetained := retainedCheck.ToPrior().Merge(priorLeft)
 	if activeFIPID == "" && fipErr != nil && !activeLegacyPending {
 		finalRetained = finalRetained.Merge(PriorRetainedFIP{Retained: true, Unknown: true})
@@ -1932,17 +1937,11 @@ func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File
 			releaseIPs = []string{plan.probe.VMIP}
 		}
 	}
-	priorForPreview := plan.prior
+	priorLeft := plan.prior.UnresolvedExcluding(releaseIDs...)
 	unresolvedPreviewReceipts := plan.probe.LegacyFloatingIPPending || len(lost) > 0 || e.StateHasUnresolvedDestroyAddressReceipts(sf, e.projectOf(&plan.probe), plan.probe.VMID)
-	if vmGone && plan.probe.VMID != "" && plan.fipErr == nil && !unresolvedPreviewReceipts &&
-		len(priorForPreview.UnresolvedExcluding(releaseIDs...).IDs) == 0 &&
-		PriorUnknownClearedByList(plan.probe.VMID, fips, listErr, releaseIDs...) {
-		if priorForPreview.Unknown {
-			priorForPreview.Unknown = false
-			priorForPreview.Retained = false
-		}
-	}
-	plan.priorUnresolved = priorForPreview.UnresolvedExcluding(releaseIDs...)
+	canClearUnknown := vmGone && plan.probe.VMID != "" && plan.fipErr == nil && !unresolvedPreviewReceipts &&
+		PriorUnknownClearedByList(plan.probe.VMID, fips, listErr, releaseIDs...)
+	plan.priorUnresolved, _ = priorLeft.ClearUnknown(canClearUnknown)
 	if plan.fipErr != nil && (listErr != nil || len(plan.probe.FloatingIPResolutions) > 0) {
 		if !plan.probe.LegacyFloatingIPPending {
 			errToShow := plan.fipErr

@@ -7,14 +7,17 @@ package tools
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -494,4 +497,333 @@ func TestResourceIDComparators_UnifiedCanonicalSemantics(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSettleHeld_FailsClosedWhileStateLockHeld_ThenResolvesOrPreservesOnUnlock(t *testing.T) {
+	const (
+		vmID = "00000019-abcd-4111-8111-000000000841"
+		fipB = "00000022-abcd-4111-8111-000000000842"
+	)
+
+	cases := []struct {
+		name         string
+		projectBound bool
+		retainedIDs  []string
+		answer       string
+		isErr        bool
+		wantOutcome  string
+		wantClosed   bool
+	}{
+		{
+			name:         "direct_already_deleted",
+			projectBound: false,
+			answer:       toJSON(map[string]any{"status": "already_deleted", "deleted_vm": vmID, "cleanup_pending": false}),
+			isErr:        false,
+			wantOutcome:  history.AlreadyDeleted,
+			wantClosed:   true,
+		},
+		{
+			name:         "project_bound_NOT_FOUND_absent_confirmed",
+			projectBound: true,
+			answer:       toJSON(map[string]any{"status": "error", "reason": "NOT_FOUND", "error": "not found", boundAbsentConfirmedField: true}),
+			isErr:        true,
+			wantOutcome:  history.Deleted,
+			wantClosed:   true,
+		},
+		{
+			name:         "project_bound_NOT_FOUND_with_known_retained_B",
+			projectBound: true,
+			retainedIDs:  []string{fipB},
+			answer:       toJSON(map[string]any{"status": "error", "reason": "NOT_FOUND", "error": "not found", boundAbsentConfirmedField: true}),
+			isErr:        true,
+			wantOutcome:  history.Deleted,
+			wantClosed:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := intent.Dir(root)
+			statePath := state.DefaultPath(root)
+			eng := &engine.Engine{Config: config.Config{ProjectID: ownProject, KeyID: "test-key-id"}}
+			r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+			r.SetStateDir(root)
+			callCtx := context.Background()
+			if tc.projectBound {
+				r.SetProjectBound()
+				r.SetProjectPolicy(projectscope.New([]string{ownProject}))
+				callCtx = withCallProject(callCtx, ownProject)
+			}
+
+			in, err := intent.Open(dir, intent.Intent{
+				Tool:                  "destroy",
+				Target:                "vm_id=" + vmID,
+				ProjectID:             ownProject,
+				Key:                   eng.Maker(),
+				KeyFingerprint:        makerFingerprint(eng),
+				FloatingIPRetained:    len(tc.retainedIDs) > 0,
+				RetainedFloatingIPIDs: slices.Clone(tc.retainedIDs),
+				Sent:                  true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent.Hold(in, history.Outcome{Result: history.Unknown, Kind: "VM", ResourceID: vmID, CleanupPending: true})
+
+			// 1. Hold state.lock -> settleHeld must fail closed: preserve Held and keep live unknown.
+			unlock, err := state.Lock(statePath)
+			if err != nil {
+				t.Fatalf("acquire state.lock: %v", err)
+			}
+			r.settleHeld(callCtx, "destroy", map[string]any{"vm_id": vmID, "confirmed": true}, tc.answer, tc.isErr)
+
+			leftLocked := intent.Pending(dir)
+			if len(leftLocked) != 1 || leftLocked[0].ID != in.ID || !leftLocked[0].Held {
+				t.Fatalf("while state.lock held, want 1 original Held %s, got %+v", in.ID, leftLocked)
+			}
+			jLocked, err := history.ReadAll(history.DirOf(dir), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, l := range jLocked.Lines {
+				if l.IntentID == in.ID && (l.Outcome == history.AlreadyDeleted || l.Outcome == history.Deleted) {
+					t.Fatalf("while state.lock held, unexpected terminal line %s: %+v", l.Outcome, jLocked.Lines)
+				}
+			}
+			liveLocked := false
+			for _, l := range history.LiveByProject(jLocked.Lines) {
+				if l.IntentID == in.ID && l.Outcome == history.Unknown {
+					liveLocked = true
+				}
+			}
+			if !liveLocked {
+				t.Fatalf("while state.lock held, expected live unknown line for %s, got %+v", in.ID, history.LiveByProject(jLocked.Lines))
+			}
+
+			// 2. Release state.lock and write an unresolved address receipt -> must still preserve Held and live unknown.
+			unlock()
+			unresolvedSF := &state.File{
+				Deployments: []state.DeploymentRecord{{
+					ID:                      "dep-lock-test",
+					VMID:                    vmID,
+					VMName:                  "lock-vm",
+					ProjectID:               ownProject,
+					Status:                  "destroying",
+					LegacyFloatingIPPending: true,
+					CreatedAt:               time.Now(),
+				}},
+			}
+			if err := state.Write(statePath, unresolvedSF); err != nil {
+				t.Fatal(err)
+			}
+			r.settleHeld(callCtx, "destroy", map[string]any{"vm_id": vmID, "confirmed": true}, tc.answer, tc.isErr)
+			leftUnresolved := intent.Pending(dir)
+			if len(leftUnresolved) != 1 || leftUnresolved[0].ID != in.ID || !leftUnresolved[0].Held {
+				t.Fatalf("with unresolved address receipt, want 1 original Held %s, got %+v", in.ID, leftUnresolved)
+			}
+			jUnresolved, err := history.ReadAll(history.DirOf(dir), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, l := range jUnresolved.Lines {
+				if l.IntentID == in.ID && (l.Outcome == history.AlreadyDeleted || l.Outcome == history.Deleted) {
+					t.Fatalf("with unresolved address receipt, unexpected terminal line %s: %+v", l.Outcome, jUnresolved.Lines)
+				}
+			}
+
+			// 3. Resolve state (clear unresolved address receipts) -> must settle Held and write terminal line.
+			if err := state.Write(statePath, &state.File{Version: state.CurrentVersion, Deployments: []state.DeploymentRecord{}}); err != nil {
+				t.Fatal(err)
+			}
+			r.settleHeld(callCtx, "destroy", map[string]any{"vm_id": vmID, "confirmed": true}, tc.answer, tc.isErr)
+			leftResolved := intent.Pending(dir)
+			if tc.wantClosed {
+				if len(leftResolved) != 0 {
+					t.Fatalf("with resolved state, want Held closed, got %+v", leftResolved)
+				}
+			} else {
+				if len(leftResolved) != 1 || leftResolved[0].ID != in.ID || !slices.Equal(leftResolved[0].RetainedFloatingIPIDs, tc.retainedIDs) {
+					t.Fatalf("with resolved state and retained B, want Held preserved with %v, got %+v", tc.retainedIDs, leftResolved)
+				}
+			}
+			jResolved, err := history.ReadAll(history.DirOf(dir), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			termCount := 0
+			for _, l := range jResolved.Lines {
+				if l.IntentID == in.ID && l.Outcome == tc.wantOutcome {
+					termCount++
+				}
+			}
+			if termCount != 1 {
+				t.Fatalf("with resolved state, want 1 %s line for %s, got %d: %+v", tc.wantOutcome, in.ID, termCount, jResolved.Lines)
+			}
+			for _, l := range history.LiveByProject(jResolved.Lines) {
+				if l.IntentID == in.ID {
+					t.Fatalf("with resolved state, %s must not stay live in history: %+v", in.ID, jResolved.Lines)
+				}
+			}
+		})
+	}
+}
+
+func TestSettleHeld_MixedRetainedFIPMatrix(t *testing.T) {
+	const (
+		vmID      = "00000019-abcd-4111-8111-000000000851"
+		fipALower = "00000021-abcd-4111-8111-000000000851"
+		fipAUpper = "00000021-ABCD-4111-8111-000000000851"
+		fipB      = "00000022-abcd-4111-8111-000000000852"
+	)
+
+	cases := []struct {
+		name           string
+		initIDs        []string
+		initUnknown    bool
+		answer         map[string]any
+		wantClosed     bool
+		wantIDs        []string
+		wantUnknown    bool
+		wantTermResult string
+	}{
+		{
+			name:        "B_plus_Unknown_release_A_safe_list_keeps_B_and_Unknown",
+			initIDs:     []string{fipB},
+			initUnknown: true,
+			answer: map[string]any{
+				"status":                       "already_deleted",
+				"deleted_vm":                   vmID,
+				"cleanup_pending":              true,
+				releasedFloatingIPIDsField:     []string{fipALower},
+				unknownRetainedFIPClearedField: true,
+			},
+			wantClosed:  false,
+			wantIDs:     []string{fipB},
+			wantUnknown: true,
+		},
+		{
+			name:        "A_plus_Unknown_release_A_safe_list_closes_Held",
+			initIDs:     []string{fipAUpper},
+			initUnknown: true,
+			answer: map[string]any{
+				"status":                       "already_deleted",
+				"deleted_vm":                   vmID,
+				"cleanup_pending":              false,
+				releasedFloatingIPIDsField:     []string{fipALower},
+				unknownRetainedFIPClearedField: true,
+			},
+			wantClosed:     true,
+			wantTermResult: history.AlreadyDeleted,
+		},
+		{
+			name:        "A_and_B_plus_Unknown_release_A_safe_list_drops_A_keeps_B_and_Unknown",
+			initIDs:     []string{fipAUpper, fipB},
+			initUnknown: true,
+			answer: map[string]any{
+				"status":                       "already_deleted",
+				"deleted_vm":                   vmID,
+				"cleanup_pending":              true,
+				releasedFloatingIPIDsField:     []string{fipALower},
+				unknownRetainedFIPClearedField: true,
+			},
+			wantClosed:  false,
+			wantIDs:     []string{fipB},
+			wantUnknown: true,
+		},
+		{
+			name:        "A_plus_Unknown_release_A_unsafe_list_drops_A_keeps_Unknown",
+			initIDs:     []string{fipAUpper},
+			initUnknown: true,
+			answer: map[string]any{
+				"status":                   "already_deleted",
+				"deleted_vm":               vmID,
+				"cleanup_pending":          true,
+				releasedFloatingIPIDsField: []string{fipALower},
+			},
+			wantClosed:  false,
+			wantIDs:     nil,
+			wantUnknown: true,
+		},
+		{
+			name:        "B_without_Unknown_release_A_safe_list_keeps_known_B_with_terminal_history",
+			initIDs:     []string{fipB},
+			initUnknown: false,
+			answer: map[string]any{
+				"status":                    "already_deleted",
+				"deleted_vm":                vmID,
+				"cleanup_pending":           true,
+				retainedFIPOnlyCleanupField: true,
+				releasedFloatingIPIDsField:  []string{fipALower},
+			},
+			wantClosed:     false,
+			wantIDs:        []string{fipB},
+			wantUnknown:    false,
+			wantTermResult: history.AlreadyDeleted,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := intent.Dir(root)
+			eng := &engine.Engine{Config: config.Config{ProjectID: ownProject}}
+			r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+			r.SetStateDir(root)
+
+			in, err := intent.Open(dir, intent.Intent{
+				Tool:                      "destroy",
+				Target:                    "vm_id=" + vmID,
+				ProjectID:                 ownProject,
+				FloatingIPRetained:        true,
+				RetainedFloatingIPIDs:     slices.Clone(tc.initIDs),
+				RetainedFloatingIPUnknown: tc.initUnknown,
+				Sent:                      true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent.Hold(in, history.Outcome{Result: history.Unknown, Kind: "VM", ResourceID: vmID, CleanupPending: true})
+
+			r.settleHeld(context.Background(), "destroy", map[string]any{"vm_id": vmID, "confirmed": true}, toJSON(tc.answer), false)
+
+			left := intent.Pending(dir)
+			if tc.wantClosed {
+				if len(left) != 0 {
+					t.Fatalf("expected Held closed, got %+v", left)
+				}
+			} else {
+				if len(left) != 1 || left[0].ID != in.ID || !left[0].Held || !left[0].FloatingIPRetained ||
+					left[0].RetainedFloatingIPUnknown != tc.wantUnknown || !slices.Equal(left[0].RetainedFloatingIPIDs, tc.wantIDs) {
+					t.Fatalf("want 1 Held %s (IDs=%v Unknown=%v), got %+v", in.ID, tc.wantIDs, tc.wantUnknown, left)
+				}
+			}
+			j, err := history.ReadAll(history.DirOf(dir), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantTermResult != "" {
+				found := 0
+				for _, l := range j.Lines {
+					if l.IntentID == in.ID && l.Outcome == tc.wantTermResult {
+						found++
+					}
+				}
+				if found != 1 {
+					t.Fatalf("want 1 %s line for %s, got %d: %+v", tc.wantTermResult, in.ID, found, j.Lines)
+				}
+				for _, l := range history.LiveByProject(j.Lines) {
+					if l.IntentID == in.ID {
+						t.Fatalf("expected %s not live in history, got %+v", in.ID, j.Lines)
+					}
+				}
+			} else {
+				for _, l := range j.Lines {
+					if l.IntentID == in.ID && (l.Outcome == history.AlreadyDeleted || l.Outcome == history.Deleted) {
+						t.Fatalf("unexpected premature terminal line %s for %s: %+v", l.Outcome, in.ID, j.Lines)
+					}
+				}
+			}
+		})
+	}
 }
