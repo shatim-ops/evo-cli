@@ -245,19 +245,10 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 
 	apply := i18n.T("On explicit approval, call deploy_apply with this plan_id.",
 		"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
-	if callerOf(ctx) != nil {
-		apply = i18n.T("On explicit approval, run evo deploy apply with this plan_id.",
-			"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
-	}
 	if plan.ComposeRequired {
 		// deploy_apply makes the VM and nothing on it (G13-7).
-		if callerOf(ctx) != nil {
-			apply += i18n.T(" evo deploy apply creates the VM without the application: to deploy the compose project, run evo deploy instead.",
-				" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
-		} else {
-			apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
-				" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
-		}
+		apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
+			" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
 	}
 	// Compact, user-facing view (omit internal fields like meta_fields/public_key).
 	view := map[string]any{
@@ -664,10 +655,6 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		}
 		previewMsg := i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
 			"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name)
-		if cli {
-			previewMsg = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
-				"evo deploy apply %s выполнит этот план: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал evo deploy plan.", plan.PlanID, plan.VM.Name)
-		}
 		answer = map[string]any{
 			"message":    previewMsg,
 			"plan_id":    plan.PlanID,
@@ -697,6 +684,10 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 				s.clearPreviewTarget(previewKey)
 			}
 			persistPreview(target)
+			if cli && continuedVMID == "" {
+				answer["message"] = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
+					"evo deploy apply %s выполнит этот план: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал evo deploy plan.", plan.PlanID, plan.VM.Name)
+			}
 			return answered(s.addressQuestion(ctx, "deploy_apply", eng, ask, answer), false), nil
 		}
 	}

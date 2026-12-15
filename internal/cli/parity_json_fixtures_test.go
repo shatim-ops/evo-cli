@@ -285,15 +285,26 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 		case p == "/api/v1/images" && r.Method == http.MethodPost:
 			return write(`{"id":"` + parityVM + `","name":"golden"}`)
 		case p == "/api/v1/floating-ips" && r.Method == http.MethodPost:
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				InterfaceID string `json:"interface_id"`
+			}
+			_ = json.Unmarshal(body, &req)
 			f.mu.Lock()
 			delete(f.releasedFIPs, parityVM)
+			if req.InterfaceID != "" {
+				f.fipBound = true
+			}
 			f.mu.Unlock()
+			if req.InterfaceID != "" {
+				return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + req.InterfaceID + `"}}`)
+			}
 			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"available"}`)
 		case p == "/api/v1/floating-ips/"+parityVM && r.Method == http.MethodPut:
 			f.mu.Lock()
 			f.fipBound = true
 			f.mu.Unlock()
-			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use"}`)
+			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + parityNIC + `"}}`)
 		case knownFIP && r.Method == http.MethodDelete:
 			f.mu.Lock()
 			if f.releasedFIPs == nil {

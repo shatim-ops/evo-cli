@@ -1943,9 +1943,9 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 	t := e.timings()
 	maxPolls := t.settlePolls()
 	lastPendingState := ""
-	var refused refusals
-	retryRefused := func(err error) bool {
-		if !refusedToken(err) || refused.keyRefused(err) {
+	var fipRefused, vmRefused refusals
+	retryRefused := func(r *refusals, err error) bool {
+		if !refusedToken(err) || r.keyRefused(err) {
 			return false
 		}
 		if e.Auth != nil {
@@ -1971,13 +1971,13 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 			if cerr := checkContext(lastPendingState); cerr != nil {
 				return cerr
 			}
-			if retryRefused(ferr) {
+			if retryRefused(&fipRefused, ferr) {
 				poll--
 				continue
 			}
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ferr)
 		}
-		refused.keyRefused(nil)
+		fipRefused.keyRefused(nil)
 		if fip == nil {
 			ierr := clerrors.New(clerrors.CodeAPIError,
 				i18n.Tf("floating IP %s attachment to VM %s was not confirmed",
@@ -1995,13 +1995,13 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 			if cerr := checkContext(firstNonEmpty(fip.State, lastPendingState)); cerr != nil {
 				return cerr
 			}
-			if retryRefused(derr) {
+			if retryRefused(&vmRefused, derr) {
 				poll--
 				continue
 			}
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, derr)
 		}
-		refused.keyRefused(nil)
+		vmRefused.keyRefused(nil)
 		var primary *provision.VMInterface
 		var primaryID string
 		if detail != nil && len(detail.Interfaces) > 0 {
