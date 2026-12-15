@@ -33,7 +33,8 @@ type DeploymentRecord struct {
 	// observed bound to another VM or NAT gateway. A subsequent 404 on that ID
 	// keeps the conflict and original ID intact until explicit reconciliation
 	// instead of creating a new floating IP.
-	FloatingIPConflict bool `json:"floating_ip_conflict,omitempty"`
+	FloatingIPConflict    bool `json:"floating_ip_conflict,omitempty"`
+	FloatingIPUnconfirmed bool `json:"floating_ip_unconfirmed,omitempty"` // held/boot FIP binding not yet verified on this VM
 	// A legacy receipt that was ambiguous stays pending across empty lists.
 	LegacyFloatingIPPending bool `json:"legacy_floating_ip_pending,omitempty"`
 	// Each entry records the human's independent evidence for one exact receipt.
@@ -192,6 +193,9 @@ type File struct {
 	// Keep the receipt until its own address is identified and adopted or
 	// confirmed gone.
 	LostFloatingIPs []LostFloatingIP `json:"lost_floating_ips,omitempty"`
+	// DeployAttemptResolutions preserves operator-verified closure outcomes and
+	// evidence references for unresolved Engine.Deploy attempt receipts.
+	DeployAttemptResolutions []FloatingIPResolution `json:"deploy_attempt_resolutions,omitempty"`
 
 	pendingAccess map[string]accessAttempt
 	pendingDeploy map[string]deployAttempt

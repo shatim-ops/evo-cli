@@ -74,6 +74,15 @@ func TestFloatingIP_AvailableStates(t *testing.T) {
 			t.Errorf("%q: %v, want %v", state, got, want)
 		}
 	}
+	for name, fip := range map[string]FloatingIP{
+		"available_with_vm":        {State: "available", VM: []byte(`{"id":"vm-foreign"}`)},
+		"available_with_interface": {State: "available", Interface: []byte(`{"id":"iface-foreign"}`)},
+		"available_with_nat":       {State: "available", NATGateway: []byte(`{"id":"nat-1"}`)},
+	} {
+		if fip.Available() {
+			t.Errorf("%s: Available() = true, want false", name)
+		}
+	}
 }
 
 // Имя по шаблону compute (^[a-zA-Z][a-zA-Z0-9.\-_]*$, 1–64) — до создания

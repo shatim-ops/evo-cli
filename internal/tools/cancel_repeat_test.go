@@ -62,11 +62,15 @@ func (*listingCancelCloud) ListDiskTypes(context.Context, string) ([]*provision.
 }
 
 // GetFloatingIP: загрузочный адрес привязан к ВМ.
-func (*listingCancelCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+func (c *listingCancelCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &provision.FloatingIP{ID: id, IPAddress: "203.0.113.9", State: "in_use"}, nil
+	f := &provision.FloatingIP{ID: id, IPAddress: "203.0.113.9", State: "in_use"}
+	if len(c.made) > 0 {
+		f.VM = json.RawMessage(`{"id":"` + c.made[0].ID + `"}`)
+	}
+	return f, nil
 }
 
 // AddSecurityGroupRule: запрос с отменённым контекстом не уходит, как у

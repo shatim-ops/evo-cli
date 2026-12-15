@@ -64,13 +64,13 @@ func TestSecretWriteAnswer_HTTP408UsesNeutralTimeoutPhrasing(t *testing.T) {
 	}{
 		{
 			lang:       i18n.EN,
-			wantErrSub: "provision timed out (API_ERROR, HTTP 408): the service's text is not shown, the call carried a secret",
+			wantErrSub: "provision timed out, outcome is unknown (API_ERROR, HTTP 408): the service's text is not shown, the call carried a secret",
 			wantHint:   "outcome is unknown",
 			forbid:     []string{"refused", "rejected", "Отказ", "отклонил запрос", "P@ss12345"},
 		},
 		{
 			lang:       i18n.RU,
-			wantErrSub: "Таймаут provision (API_ERROR, HTTP 408): текст сервиса не показан — вызов нёс секрет",
+			wantErrSub: "Таймаут provision, исход неизвестен (API_ERROR, HTTP 408): текст сервиса не показан — вызов нёс секрет",
 			wantHint:   "исход операции неизвестен",
 			forbid:     []string{"Отказ", "отклонил запрос", "refused", "rejected", "P@ss12345"},
 		},

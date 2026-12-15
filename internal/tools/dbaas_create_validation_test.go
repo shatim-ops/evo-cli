@@ -262,7 +262,7 @@ func TestDoctor_BackupListRealResourceObjectClosesIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	checks := r.doctorRecords(context.Background(), root, eng, raProject)
+	checks, _ := r.doctorRecords(context.Background(), root, eng, raProject)
 	var pending *DoctorCheck
 	for i := range checks {
 		if checks[i].Name == "pending operation" {

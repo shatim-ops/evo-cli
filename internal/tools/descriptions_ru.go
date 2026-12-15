@@ -1174,8 +1174,7 @@ var toolsRU = map[string]toolRU{
 			"L4 TCP и TLS не завершает, поэтому HTTPS завершается на ВМ (веб-сервер вроде Caddy или nginx держит " +
 			"сертификат или выпускает свой). Зоны " +
 			"доменов должны быть заранее делегированы в Evolution DNS, иначе — ошибка ERROR_CODE_NOT_DELEGATED. " +
-			"Операция асинхронная: ответ содержит id операции, ход — 'evo cert operation <operation-id>' (до " +
-			"done=true).",
+			"Операция асинхронная: следуйте next_tool/next_args — при наличии UUID операции опрашивайте 'evo cert operation <operation-id>' (до done=true), иначе проверяйте состояние через 'evo cert get' или 'evo cert list'.",
 		Args: map[string]string{
 			"description": "Описание (необязательно)",
 			"dns_names":   "Домены для CN и SAN, например example.com и www.example.com (обязательный)",
@@ -1197,8 +1196,9 @@ var toolsRU = map[string]toolRU{
 	},
 	"cert_renew": {
 		Short: "Перевыпустить сертификат Let's Encrypt (асинхронно)",
-		Long: "Запустить перевыпуск сертификата Let's Encrypt. Операция асинхронная: ответ содержит id операции, " +
-			"ход — 'evo cert operation <operation-id>'. Каждый вызов отправляет запрос на перевыпуск: повтор отправит ещё один.",
+		Long: "Запустить перевыпуск сертификата Let's Encrypt. Операция асинхронная: следуйте next_tool/next_args — " +
+			"при наличии UUID операции опрашивайте 'evo cert operation <operation-id>', иначе проверяйте состояние через 'evo cert get'. " +
+			"Каждый вызов отправляет запрос на перевыпуск: повтор отправит ещё один.",
 		Args: map[string]string{
 			"certificate_id": "id сертификата (обязательный)",
 		},
@@ -2022,18 +2022,19 @@ var toolsRU = map[string]toolRU{
 		Long: "Развернуть локальный проект docker-compose на ВМ Cloud.ru evo-<project_name> (project_name из .evo.yaml, " +
 			"иначе имя каталога), платно, если создаёт ВМ (с публичным floating IP): загрузить файлы compose по SSH и запустить их; порты compose открываются для --cidr в " +
 			"общей группе безопасности зоны. Проект — каталог, где запущен evo (у сервера MCP — каталог его запуска); " +
-			"compose-файл другого развёртывания отклоняется. Подтверждение нужно и для обновления (в превью — compose_changed).",
+			"compose-файл другого развёртывания отклоняется. Подтверждение нужно и для обновления (в превью — compose_changed); в CLI выполняется интерактивно или через --yes, а при повторном вызове по превью передаётся preview_token.",
 		Args: map[string]string{
-			"compose_file": "Файл compose (по умолчанию docker-compose.yml)",
-			"compose_hash": "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
-			"cidr":         "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
-			"disk_size":    "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
-			"flavor":       "Flavor ВМ или auto (по умолчанию)",
-			"force":        "Развернуть заново неизменный compose",
-			"image":        "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
-			"image_id":     "UUID загрузочного образа",
-			"project_id":   "UUID проекта",
-			"region":       "UUID зоны",
+			"compose_file":  "Файл compose (по умолчанию docker-compose.yml)",
+			"compose_hash":  "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
+			"preview_token": "Одноразовый токен превью из ответа с запросом подтверждения; передаётся при подтверждении превью",
+			"cidr":          "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
+			"disk_size":     "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
+			"flavor":        "Flavor ВМ или auto (по умолчанию)",
+			"force":         "Развернуть заново неизменный compose",
+			"image":         "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
+			"image_id":      "UUID загрузочного образа",
+			"project_id":    "UUID проекта",
+			"region":        "UUID зоны",
 		},
 	},
 	"status": {

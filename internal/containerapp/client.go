@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -215,6 +216,120 @@ func (c *Client) Get(ctx context.Context, name string) (map[string]any, error) {
 	return m, nil
 }
 
+func isZeroStatusOpError(v any) bool {
+	switch e := v.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(e) == ""
+	case map[string]any:
+		if len(e) == 0 {
+			return true
+		}
+		for k, val := range e {
+			switch k {
+			case "code":
+				switch c := val.(type) {
+				case nil:
+				case float64:
+					if c != 0 {
+						return false
+					}
+				case int:
+					if c != 0 {
+						return false
+					}
+				case string:
+					s := strings.TrimSpace(c)
+					if s != "" && s != "0" && !strings.EqualFold(s, "OK") {
+						return false
+					}
+				default:
+					return false
+				}
+			default:
+				switch x := val.(type) {
+				case nil:
+				case string:
+					if strings.TrimSpace(x) != "" {
+						return false
+					}
+				case []any:
+					if len(x) != 0 {
+						return false
+					}
+				case map[string]any:
+					if len(x) != 0 {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) sanitizeOperation(ctx context.Context, raw []byte, op *Operation) {
+	if op == nil || isZeroStatusOpError(op.Error) {
+		return
+	}
+	origID := op.ID
+	origResID := op.ResourceID
+	var origNumericCode any
+	if errMap, ok := op.Error.(map[string]any); ok {
+		if code, hasCode := errMap["code"]; hasCode {
+			switch n := code.(type) {
+			case float64, int, int64, json.Number:
+				origNumericCode = n
+			}
+		}
+	}
+	extra := append([]string{c.token}, httpretry.ActiveSecretsFromContext(ctx)...)
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(raw), extra...)
+	if clierrors.IsOmittedBody(clean) {
+		errOut := map[string]any{"message": clean}
+		if clierrors.IsBodyRedacted(clean) {
+			if origNumericCode != nil && !clierrors.EchoesActiveSecret(fmt.Sprint(origNumericCode), extra...) {
+				errOut["code"] = origNumericCode
+			}
+			op.Error = errOut
+			if trimmed := strings.TrimSpace(origID); clierrors.IsUUID(trimmed) && !clierrors.EchoesActiveSecret(trimmed, extra...) {
+				op.ID = trimmed
+			} else {
+				op.ID = ""
+			}
+			if trimmed := strings.TrimSpace(origResID); clierrors.IsUUID(trimmed) && !clierrors.EchoesActiveSecret(trimmed, extra...) {
+				op.ResourceID = trimmed
+			} else {
+				op.ResourceID = ""
+			}
+			return
+		}
+		op.Error = errOut
+		op.ID = ""
+		op.ResourceID = ""
+		return
+	}
+	var sanitized Operation
+	if err := json.Unmarshal([]byte(clean), &sanitized); err != nil {
+		op.Error = map[string]any{"message": clean}
+		op.ID = ""
+		op.ResourceID = ""
+		return
+	}
+	*op = sanitized
+	if origID != "" {
+		op.ID = clierrors.SanitizeCloudIdentifier(origID, extra...)
+	}
+	if origResID != "" {
+		op.ResourceID = clierrors.SanitizeCloudIdentifier(origResID, extra...)
+	}
+}
+
 func (c *Client) Create(ctx context.Context, req CreateContainerReq) (*Operation, error) {
 	// The env of an app carries its passwords and tokens: a refusal that
 	// echoes the request shows by its class only (secretsent).
@@ -235,6 +350,7 @@ func (c *Client) Create(ctx context.Context, req CreateContainerReq) (*Operation
 	if err := json.Unmarshal(data, &op); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
 	}
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 
@@ -248,6 +364,7 @@ func (c *Client) Delete(ctx context.Context, name string) (*Operation, error) {
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 
@@ -264,6 +381,7 @@ func (c *Client) StartStop(ctx context.Context, name, action string) (*Operation
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 

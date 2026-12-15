@@ -1362,7 +1362,7 @@ func TestStackSNAT408_FullLifecycleToDestroyed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newEngine: %v", err)
 		}
-		_ = r.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+		_, _ = r.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
 	}
 
 	assertCleanReplan := func(t *testing.T, r *Registry, stackName string) {
@@ -1903,7 +1903,7 @@ func TestStackDNS408_FullLifecycleClosesIntentAndIsolatesOthers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+			_, _ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
 			checkPending("after doctorRecords")
 
 			// 6. New stack_plan with the same stack name must not warn of duplicates.
@@ -1937,7 +1937,7 @@ func TestStackSNAT408_SameZoneForeignGatewayUntouchedAfterDoctor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newEngine: %v", err)
 		}
-		_ = r.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+		_, _ = r.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
 	}
 
 	for _, legacy := range []bool{false, true} {
@@ -2202,7 +2202,7 @@ func TestStackSNAT408_TransientEmptyListAfterDoctorNeverMarksDestroyed(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+	_, _ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
 	if pending := intent.Pending(intent.Dir(stateDir)); len(pending) != 0 {
 		t.Fatalf("expected pending=0 after doctorRecords, got %d", len(pending))
 	}
@@ -2443,7 +2443,7 @@ func TestStackDNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
+		_, _ = rDoc.doctorRecords(context.Background(), stateDir, eng, eng.Config.ProjectID)
 		checkPending("after doctorRecords")
 	}
 

@@ -8,6 +8,8 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -175,6 +177,13 @@ func noReceipt(err error, read string) error {
 	return clierrors.Wrap(ce.Code, ce.Message, read, err)
 }
 
+// strictCreateReconcile reports tools whose lostCreate lookup callback performs
+// strict domain reconciliation (matching source identity, uniqueness, and a
+// usable resource ID) rather than matching by name alone.
+func strictCreateReconcile(tool string) bool {
+	return tool == "backup_create"
+}
+
 // lostCreate answers a create that sent its request but got no usable
 // answer — an error after the request went out, or a success without an
 // operation id; createErr says which. The service may have made the
@@ -240,7 +249,8 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	}
 	// A server-assigned identity must actually be in the recovered row.
 	// A resource keyed by its input (such as a secret path) is identified by that match.
-	if err != nil || (ok && c.arg == "" && strings.TrimSpace(id) == "") {
+	cleanID, hasValidID := validCloudID(id)
+	if err != nil || (ok && c.arg == "" && !hasValidID) {
 		return errAnswer(createErr, map[string]any{"warning": i18n.Tf(
 			"the %s %q may have been made and be billed: check %s by its name before any repeat — a repeat while it is not listed there may make a second",
 			"%s %q мог быть создан и оплачиваться: до любого повтора проверьте %s по имени — повтор, пока его там нет, может создать второй",
@@ -253,6 +263,18 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 			"the create request was sent and got no answer: the %s %q may have been made though %s does not show it now — check %s again before any repeat",
 			"запрос на создание отправлен, ответ не получен: %s %q мог быть создан, хотя %s сейчас его не показывает — до любого повтора проверьте %s ещё раз",
 			kind, name, listTool, listTool)}), true
+	}
+	if !network && !strictCreateReconcile(tool) && statusCode == http.StatusRequestTimeout {
+		// On HTTP 408 the create outcome is unknown: finding an entry with the
+		// same name does not prove this attempt created it. Report the timeout
+		// error with a read-only check hint instead of attributing creation.
+		return errAnswer(createErr, map[string]any{"warning": i18n.Tf(
+			"The create request timed out (HTTP 408). %s now lists %s %q, but a matching name alone does not confirm this attempt created it — inspect it with %s before retrying.",
+			"Запрос на создание завершился по таймауту (HTTP 408). В %s теперь есть %s %q, но совпадение имени само по себе не подтверждает, что ресурс создала эта попытка — проверьте его через %s перед повтором.",
+			listTool, kind, name, getHint)}), true
+	}
+	if hasValidID {
+		id = cleanID
 	}
 	answer := "creating"
 	if resourceFailed(status) {
@@ -267,10 +289,136 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 		out["existing_id"] = id
 		out["warning"] = i18n.Tf("The create response was lost. %s now lists the requested %s (id %s). Its creator is unknown.", "Ответ на создание потерян. Теперь %s показывает запрошенный ресурс (%s, id %s). Кто его создал, неизвестно.", listTool, kind, quoteCloud(id))
 	}
+	if answer == "creating" {
+		if stepTool, stepArgs, cloudArg := lostCreateNextStep(tool, id, name, getHint, c); stepTool != "" {
+			nextStep(out, stepTool, stepArgs)
+			if cloudArg {
+				cloudText(out, "next_args")
+			}
+		}
+	}
 	// The state is the list's word, the service's: marked as goingOn marks
 	// it (Астра, #1952).
 	cloudText(out, "resource_status")
 	return toJSON(out), false
+}
+
+// lostCreateNextStep returns the machine read step (next_tool, next_args) for
+// a resource recovered in lostCreate, and whether next_args carries a
+// cloud-returned identifier that must be marked in _untrusted.
+func lostCreateNextStep(tool, id, name, getHint string, c created) (string, map[string]any, bool) {
+	trimmedID, _ := validCloudID(id)
+	switch tool {
+	case "ca_deploy":
+		return "ca_get", map[string]any{"name": name}, false
+	case "secret_create":
+		return "secret_get", map[string]any{"path": name}, false
+	case "cert_issue_le", "cert_import":
+		if uid, ok := validCloudUUID(trimmedID); ok {
+			return "cert_get", map[string]any{"id": uid}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "cert_list", map[string]any{"name": trimmedName}, false
+		}
+	case "image_create":
+		if uid, ok := validCloudUUID(trimmedID); ok {
+			return "image_get", map[string]any{"image_id": uid}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "image_list", map[string]any{"query": trimmedName, "type": provision.ImageTypePrivate, "all": true}, false
+		}
+	case "ar_create":
+		if trimmedID != "" {
+			return "ar_get", map[string]any{"id": trimmedID}, true
+		}
+	case "backup_create":
+		if trimmedID != "" {
+			return "backup_get", map[string]any{"backup_id": trimmedID}, true
+		}
+	case "disk_create":
+		if trimmedID != "" {
+			return "disk_get", map[string]any{"disk_id": trimmedID}, true
+		}
+	case "dns_zone_create":
+		if trimmedID != "" {
+			args := map[string]any{"id": trimmedID}
+			for _, field := range strings.Fields(getHint) {
+				if k, v, ok := strings.Cut(field, "="); ok && k == "type" && (v == "private" || v == "public") {
+					args["type"] = v
+				}
+			}
+			return "dns_zone_get", args, true
+		}
+	case "dns_record_create":
+		if trimmedID != "" {
+			return "dns_record_get", map[string]any{"record_id": trimmedID}, true
+		}
+	case "k8s_create":
+		if trimmedID != "" {
+			return "k8s_get", map[string]any{"cluster_id": trimmedID}, true
+		}
+	case "k8s_add_nodepool":
+		if trimmedID != "" {
+			return "k8s_nodepool_get", map[string]any{"nodepool_id": trimmedID}, true
+		}
+	case "kafka_create":
+		if trimmedID != "" {
+			return "kafka_get", map[string]any{"cluster_id": trimmedID}, true
+		}
+	case "lb_create":
+		if trimmedID != "" {
+			return "lb_get", map[string]any{"id": trimmedID}, true
+		}
+	case "pg_create":
+		if trimmedID != "" {
+			return "pg_get", map[string]any{"id": trimmedID}, true
+		}
+	case "redis_create":
+		if trimmedID != "" {
+			return "redis_get", map[string]any{"cluster_id": trimmedID}, true
+		}
+	case "tg_create":
+		if trimmedID != "" {
+			return "tg_get", map[string]any{"id": trimmedID}, true
+		}
+	case "subnet_create":
+		if isUUID(trimmedID) {
+			return "list_subnets", map[string]any{"ids": []any{trimmedID}}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "list_subnets", map[string]any{"name": trimmedName}, false
+		}
+	case "snat_create":
+		if isUUID(trimmedID) {
+			return "snat_list", map[string]any{"ids": []any{trimmedID}}, true
+		}
+		if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+			return "snat_list", map[string]any{"name": trimmedName}, false
+		}
+	case "vpc_create":
+		if trimmedID != "" {
+			return "vpc_get", map[string]any{"id": trimmedID}, true
+		}
+	}
+	args := map[string]any{}
+	if len(c.listArgs) > 0 {
+		for _, field := range strings.Fields(getHint) {
+			if k, v, ok := strings.Cut(field, "="); ok && slices.Contains(c.listArgs, k) && v != "" {
+				args[k] = v
+			}
+		}
+	}
+	if len(args) == 0 {
+		if spec, ok := listSpecs[c.list]; ok {
+			if isUUID(trimmedID) && spec.noIDs == "" {
+				return c.list, map[string]any{"ids": []any{trimmedID}}, true
+			}
+			if trimmedName := strings.TrimSpace(name); trimmedName != "" && !strings.ContainsRune(trimmedName, '\x00') && slices.Contains(spec.args(), "name") {
+				return c.list, map[string]any{"name": trimmedName}, false
+			}
+		}
+	}
+	return c.list, args, false
 }
 
 // needSpecResult is the answer of pg_create, kafka_create and redis_create

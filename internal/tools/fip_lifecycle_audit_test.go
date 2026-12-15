@@ -911,7 +911,7 @@ func TestFIP_PreExistingFreeBootFIP_NotHijackedOrDeleted_ProvisionAndDeploy(t *t
 		wantNext := provision.NextFIPName(base, 1)
 		cloud := &failCreateVMCloud{
 			faultCloud: &faultCloud{},
-			vmErr:      errors.New("the VM creation request failed"),
+			vmErr:      clierrors.Wrap(clierrors.CodeAPIError, "unprocessable entity", "", &provision.StatusError{Status: 422, Body: "invalid"}),
 		}
 		cloud.fips = append(cloud.fips, faultFIP{
 			ID:    "fip-taken-1",
@@ -981,7 +981,7 @@ func TestFIP_PreExistingFreeBootFIP_NotHijackedOrDeleted_ProvisionAndDeploy(t *t
 		wantNext := provision.NextFIPName(base, 1)
 		cloud := &failCreateVMCloud{
 			faultCloud: &faultCloud{},
-			vmErr:      errors.New("the VM creation request failed"),
+			vmErr:      clierrors.Wrap(clierrors.CodeAPIError, "unprocessable entity", "", &provision.StatusError{Status: 422, Body: "invalid"}),
 		}
 		cloud.fips = append(cloud.fips, faultFIP{
 			ID:    "fip-shop-1",

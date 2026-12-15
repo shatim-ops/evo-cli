@@ -56,7 +56,7 @@ func TestDeploy_AnotherProjectsComposeIsRefused(t *testing.T) {
 	})
 
 	t.Run("a record from before 1.6", func(t *testing.T) {
-		cloud := &mockCloudAPI{}
+		cloud := &mockCloudAPI{fipVM: map[string]string{"fip-9": "vm-1"}}
 		eng, dir := newTestEngine(t, cloud, newMockDeployer())
 		var out bytes.Buffer
 		eng.Printer = output.NewWithWriters(&out, &out, output.ModePlain, false)

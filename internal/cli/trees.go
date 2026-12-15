@@ -317,11 +317,11 @@ var (
 func (c treeCmd) flagArgs(t tools.Tool) []param {
 	if c.Tool != "" && c.Tool == t.Name {
 		flagArgsCacheMu.RLock()
-		if cached, ok := flagArgsCache[t.Name]; ok {
-			flagArgsCacheMu.RUnlock()
+		cached, ok := flagArgsCache[c.Tool]
+		flagArgsCacheMu.RUnlock()
+		if ok {
 			return cached
 		}
-		flagArgsCacheMu.RUnlock()
 	}
 	pos := map[string]bool{}
 	for _, p := range parsePositionals(c.Args) {
@@ -338,7 +338,7 @@ func (c treeCmd) flagArgs(t tools.Tool) []param {
 	}
 	if c.Tool != "" && c.Tool == t.Name {
 		flagArgsCacheMu.Lock()
-		flagArgsCache[t.Name] = out
+		flagArgsCache[c.Tool] = out
 		flagArgsCacheMu.Unlock()
 	}
 	return out
@@ -842,6 +842,9 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 // hasPreviewTokenPattern reports whether the tool schema accepts preview_token
 // via patternProperties (without exposing it in the main properties list).
 func hasPreviewTokenPattern(t tools.Tool) bool {
+	if props, _ := t.InputSchema["properties"].(map[string]any); props != nil && props["preview_token"] != nil {
+		return true
+	}
 	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
 	return patterns != nil && patterns["^preview_token$"] != nil
 }
@@ -1108,7 +1111,8 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	}
 	accessFile, _ := m["access_file"].(string)
 	if accessFile != "" {
-		delete(m, "access_file") // shown below the table with config.Dir()
+		delete(m, "access_file")      // shown below the table with config.Dir()
+		delete(m, "access_file_note") // included in vmAccessFileLine below the table
 	}
 	// A resource (it has an id or a name) is one FIELD/VALUE table. A
 	// composite answer without one (k8s_options: versions, flavors, zones)

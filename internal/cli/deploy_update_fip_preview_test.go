@@ -195,7 +195,7 @@ func (c *occupiedFIPAuditCloud) CreateVM(ctx context.Context, req provision.Crea
 	fail := c.failCreateV
 	c.mu.Unlock()
 	if fail {
-		return nil, errors.New("the VM creation request failed")
+		return nil, clerrors.Wrap(clerrors.CodeAPIError, "unprocessable entity", "", &provision.StatusError{Status: 422, Body: "invalid"})
 	}
 	return c.CloudAPI.CreateVM(ctx, req)
 }
@@ -665,7 +665,8 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 		return nil, false
 	}
 
-	// Capture the initial preview token when baseDeployFIP is still free.
+	// Verify dry-run shows baseDeployFIP, then capture a confirmable one-use
+	// preview_token from non-interactive preview while baseDeployFIP is still free.
 	cloud.reset(0, false)
 	t.Setenv("EVO_LANG", "en")
 	i18n.SetLang(i18n.EN)
@@ -683,14 +684,27 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 	if got, _ := previewParam(t, dryDetails["preview"], "floating_ip_name"); got != baseDeployFIP {
 		t.Fatalf("initial dry-run floating_ip_name = %#v, want %q", got, baseDeployFIP)
 	}
-	oldToken, _ := dryDetails["preview_token"].(string)
-	if oldToken == "" {
-		t.Fatalf("initial dry-run missing preview_token: %s", dryOut)
+	newProcess()
+	code, prevOut, prevErr := runCLI(t, "", "tools", "call", "deploy", "--json")
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("tools call deploy --json exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, prevOut, prevErr)
+	}
+	var prevEnv struct {
+		Preview struct {
+			Details map[string]any `json:"details"`
+		} `json:"preview"`
+	}
+	if err := json.Unmarshal([]byte(prevOut), &prevEnv); err != nil {
+		t.Fatalf("unmarshal tools call deploy preview JSON: %v\n%s", err, prevOut)
+	}
+	oldToken, _ := prevEnv.Preview.Details["preview_token"].(string)
+	if !isValidDeployPreviewToken(oldToken) {
+		t.Fatalf("initial confirmable preview missing valid preview_token: %q\n%s", oldToken, prevOut)
 	}
 
 	// 1a. Native 'evo deploy --yes --json' when GET #1 is free and GET #2 is occupied:
 	//     must stop before any POST with exit 3, CONFIRMATION_REQUIRED, updated preview
-	//     naming shiftedDeployFIP and a new preview_token.
+	//     naming shiftedDeployFIP and a fresh one-use preview_token.
 	var newToken string
 	t.Run("deploy_yes_drift_json", func(t *testing.T) {
 		cloud.reset(2, false)
@@ -729,10 +743,27 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 			t.Fatalf("updated preview floating_ip_name = %#v, want %q\n%s", got, shiftedDeployFIP, errOut)
 		}
 		newToken, _ = env.Error.Details["preview_token"].(string)
-		if newToken == "" || newToken == oldToken {
-			t.Fatalf("updated preview_token = %q (old=%q), want distinct non-empty token", newToken, oldToken)
+		if !isValidDeployPreviewToken(newToken) || newToken == oldToken {
+			t.Fatalf("updated preview_token = %q (old=%q), want distinct valid 32-hex token", newToken, oldToken)
 		}
 	})
+
+	extractTokenLine := func(t *testing.T, text, label string) string {
+		t.Helper()
+		idx := strings.Index(text, label)
+		if idx < 0 {
+			t.Fatalf("output missing token label %q:\n%s", label, text)
+		}
+		rest := text[idx+len(label):]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[:nl]
+		}
+		tok := strings.TrimSpace(rest)
+		if !isValidDeployPreviewToken(tok) {
+			t.Fatalf("output token after %q = %q, want valid 32-hex token:\n%s", label, tok, text)
+		}
+		return tok
+	}
 
 	// 1b. Native 'evo deploy --yes' in EN and RU text modes on FIP drift:
 	//     must stop with exit 3, 0 POSTs, updated preview with shiftedDeployFIP and preview_token.
@@ -757,8 +788,12 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 			if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
 				t.Fatalf("expected 0 writes on drift (%s), got fipPosts=%d vmPosts=%d", tc.lang, cloud.fipPosts.Load(), cloud.vmPosts.Load())
 			}
-			if !strings.Contains(errOut, tc.wantWarn) || !strings.Contains(errOut, shiftedDeployFIP) || !strings.Contains(errOut, tc.wantTokLbl+newToken) {
-				t.Fatalf("stderr (%s) missing drift warning, shifted FIP %q, or token %q:\n%s", tc.lang, shiftedDeployFIP, newToken, errOut)
+			if !strings.Contains(errOut, tc.wantWarn) || !strings.Contains(errOut, shiftedDeployFIP) {
+				t.Fatalf("stderr (%s) missing drift warning or shifted FIP %q:\n%s", tc.lang, shiftedDeployFIP, errOut)
+			}
+			tok := extractTokenLine(t, errOut, tc.wantTokLbl)
+			if tok == oldToken {
+				t.Fatalf("stderr (%s) returned stale token %q", tc.lang, tok)
 			}
 		})
 	}
@@ -795,8 +830,8 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 		if got, _ := previewParam(t, env.Error.Details["preview"], "floating_ip_name"); got != shiftedDeployFIP {
 			t.Fatalf("stale --confirm-preview updated floating_ip_name = %#v, want %q", got, shiftedDeployFIP)
 		}
-		if tok, _ := env.Error.Details["preview_token"].(string); tok != newToken {
-			t.Fatalf("stale --confirm-preview returned token = %q, want %q", tok, newToken)
+		if tok, _ := env.Error.Details["preview_token"].(string); !isValidDeployPreviewToken(tok) || tok == oldToken {
+			t.Fatalf("stale --confirm-preview returned token = %q (old=%q), want fresh valid 32-hex token", tok, oldToken)
 		}
 	})
 
@@ -821,8 +856,12 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 			if cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
 				t.Fatalf("stale --confirm-preview (%s) sent writes: fipPosts=%d vmPosts=%d", tc.lang, cloud.fipPosts.Load(), cloud.vmPosts.Load())
 			}
-			if !strings.Contains(errOut, tc.wantWarn) || !strings.Contains(errOut, shiftedDeployFIP) || !strings.Contains(errOut, tc.wantTokLbl+newToken) {
-				t.Fatalf("stale --confirm-preview stderr (%s) missing warning, shifted FIP %q, or token %q:\n%s", tc.lang, shiftedDeployFIP, newToken, errOut)
+			if !strings.Contains(errOut, tc.wantWarn) || !strings.Contains(errOut, shiftedDeployFIP) {
+				t.Fatalf("stale --confirm-preview stderr (%s) missing warning or shifted FIP %q:\n%s", tc.lang, shiftedDeployFIP, errOut)
+			}
+			tok := extractTokenLine(t, errOut, tc.wantTokLbl)
+			if tok == oldToken {
+				t.Fatalf("stale --confirm-preview stderr (%s) returned stale token %q", tc.lang, tok)
 			}
 		})
 	}
@@ -852,11 +891,23 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 		if env.Error.Reason != clerrors.CodeConfirmationRequired {
 			t.Fatalf("tools call deploy error.reason = %q, want %q", env.Error.Reason, clerrors.CodeConfirmationRequired)
 		}
-		if got, _ := previewParam(t, env.Error.Details["preview"], "floating_ip_name"); got != shiftedDeployFIP {
-			t.Fatalf("tools call deploy updated floating_ip_name = %#v, want %q", got, shiftedDeployFIP)
+		var outEnv struct {
+			Status  string `json:"status"`
+			Preview struct {
+				Details map[string]any `json:"details"`
+			} `json:"preview"`
 		}
-		if tok, _ := env.Error.Details["preview_token"].(string); tok != newToken {
-			t.Fatalf("tools call deploy updated preview_token = %q, want %q", tok, newToken)
+		if err := json.Unmarshal([]byte(out), &outEnv); err != nil {
+			t.Fatalf("unmarshal tools call deploy stdout JSON: %v\n%s", err, out)
+		}
+		if outEnv.Status != "confirmation_required" {
+			t.Fatalf("tools call deploy stdout status = %q, want confirmation_required\n%s", outEnv.Status, out)
+		}
+		if got, _ := previewParam(t, outEnv.Preview.Details["preview"], "floating_ip_name"); got != shiftedDeployFIP {
+			t.Fatalf("tools call deploy updated floating_ip_name = %#v, want %q\n%s", got, shiftedDeployFIP, out)
+		}
+		if tok, _ := outEnv.Preview.Details["preview_token"].(string); !isValidDeployPreviewToken(tok) || tok == oldToken {
+			t.Fatalf("tools call deploy updated preview_token = %q (old=%q), want fresh valid 32-hex token\n%s", tok, oldToken, out)
 		}
 	})
 

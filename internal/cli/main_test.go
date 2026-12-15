@@ -42,6 +42,8 @@ func TestMain(m *testing.M) {
 		return
 	}
 	i18n.SetLang("en")
+	// S3 retries on cut or 5xx answers do not sleep production backoff in tests.
+	minio.DefaultRetryUnit = 0
 	// No test opens a browser or signs in to Cloud.ru: evo login of a test
 	// that sets no world (setupCLI, the world of B-2) ends at a discovery
 	// nothing serves.

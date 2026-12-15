@@ -41,7 +41,7 @@ func stoppedDeployment(t *testing.T, vmState string) (*Registry, *faultCloud, st
 		t.Fatal(err)
 	}
 	writeRecords(t, dir, state.DeploymentRecord{ID: vm.ID, VMID: vm.ID, VMName: "web", VMIP: "203.0.113.9",
-		ProjectID: stoppedProject, SSHUser: "user1", Status: "running", ComposePath: compose, ComposeHash: "another"})
+		ProjectID: stoppedProject, SSHUser: "user1", SSHHostKeyFingerprint: "SHA256:known", Status: "running", ComposePath: compose, ComposeHash: "another"})
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		return &engine.Engine{
 			Config: config.Config{ProjectID: stoppedProject, Region: "z", ImageID: "img-1", KeyID: "k", Secret: "s", ComposeFile: compose},

@@ -115,8 +115,36 @@ func TestDestroyTargeted_SaysWhatStaysOpenToTheInternet(t *testing.T) {
 			if m["status"] != "confirmation_required" || !strings.Contains(string(raw), `"r-ssh"`) || strings.Contains(string(raw), "r-private") {
 				t.Fatalf("destroy by vm_id: open_to_internet_left = %s in %s", raw, text)
 			}
-			if !strings.Contains(string(raw), `"22:22"`) || !strings.Contains(string(raw), `"interfaces":2`) || !strings.Contains(string(raw), `"shared":true`) {
-				t.Errorf("open_to_internet_left missing rule or shared details: %s", raw)
+			var decoded struct {
+				Groups []struct {
+					ID         string `json:"id"`
+					Name       string `json:"name"`
+					Shared     bool   `json:"shared"`
+					Interfaces int    `json:"interfaces"`
+					Rules      []struct {
+						ID        string `json:"id"`
+						Protocol  string `json:"protocol"`
+						PortRange string `json:"port_range"`
+					} `json:"rules"`
+				} `json:"groups"`
+			}
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal open_to_internet_left: %v (%s)", err, raw)
+			}
+			if len(decoded.Groups) != 1 || decoded.Groups[0].Name != sgName || !decoded.Groups[0].Shared || decoded.Groups[0].Interfaces != 2 {
+				t.Fatalf("open_to_internet_left groups = %+v, want %q shared=true interfaces=2", decoded.Groups, sgName)
+			}
+			foundSSH := false
+			for _, rule := range decoded.Groups[0].Rules {
+				if rule.ID == "r-ssh" {
+					foundSSH = true
+					if rule.Protocol != "tcp" || rule.PortRange != "22:22" {
+						t.Errorf("r-ssh rule = %+v, want protocol=tcp port_range=22:22", rule)
+					}
+				}
+			}
+			if !foundSSH {
+				t.Fatalf("open_to_internet_left missing r-ssh rule: %s", raw)
 			}
 			untrusted := stringList(m["_untrusted"])
 			if !slices.Contains(untrusted, "open_to_internet_left") {
@@ -136,9 +164,9 @@ func TestDestroyTargeted_SaysWhatStaysOpenToTheInternet(t *testing.T) {
 			if said < 0 || asked < 0 || said > asked {
 				t.Errorf("message %q must place neutral open-left warning (%q) before approval (%q)", msg, tc.wantNotice, tc.wantAsk)
 			}
-			for _, forbidden := range []string{sgName, cloudMark, "prod-sg", quoteCloud(sgName)} {
+			for _, forbidden := range []string{"web", openLeftVM, sgName, cloudMark, "prod-sg", quoteCloud(sgName), "22:22", "r-ssh"} {
 				if strings.Contains(msg, forbidden) {
-					t.Errorf("unmarked message %q must not contain cloud SG name %q", msg, forbidden)
+					t.Errorf("unmarked message %q must not contain cloud value %q", msg, forbidden)
 				}
 			}
 			for _, bad := range []string{"sg_rule_delete", "close_ports"} {
@@ -167,5 +195,46 @@ func TestDestroyTargeted_SaysWhatStaysOpenToTheInternet(t *testing.T) {
 				t.Errorf("nothing stays open (deletes=%d): %s", cloud.deletes, text)
 			}
 		})
+	}
+}
+
+func TestDestroyTargeted_OpenLeftCloudDataStrictlyInUntrusted(t *testing.T) {
+	cloud := &openLeftCloud{rules: []*provision.SGRule{
+		{ID: "r-ssh", Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22", RemoteIPPrefix: "0.0.0.0/0", State: "created"},
+	}}
+	r, _ := targetRegistry(t, cloud)
+	m, text, isErr := callNamed(t, r, "destroy", map[string]any{"vm_id": openLeftVM})
+	if !isErr || m["status"] != "confirmation_required" {
+		t.Fatalf("destroy by vm_id = %v (isErr=%v), want confirmation_required: %s", m, isErr, text)
+	}
+	untrusted := stringList(m["_untrusted"])
+	for _, want := range []string{"project_id", "target", "open_to_internet_left", "floating_ip"} {
+		if !slices.Contains(untrusted, want) {
+			t.Errorf("destroy targeted preview _untrusted = %v, missing %q: %s", untrusted, want, text)
+		}
+	}
+	for _, clean := range []string{"message", "approval"} {
+		if slices.Contains(untrusted, clean) {
+			t.Errorf("destroy targeted preview _untrusted must not taint static field %q: %v", clean, untrusted)
+		}
+	}
+	cloudNeedles := []string{"web", "SSH-access_ru.AZ-1", "r-ssh", "22:22", "0.0.0.0/0", "203.0.113.5", "fip-1"}
+	for k, v := range m {
+		if k == "_untrusted" || slices.Contains(untrusted, k) {
+			continue
+		}
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, needle := range cloudNeedles {
+			if strings.Contains(string(raw), needle) {
+				t.Errorf("trusted field %q carries cloud datum %q outside _untrusted (%v): %s", k, needle, untrusted, raw)
+			}
+		}
+	}
+	msg, _ := m["message"].(string)
+	if !strings.Contains(msg, "open_to_internet_left") {
+		t.Errorf("destroy targeted preview message should point to open_to_internet_left: %q", msg)
 	}
 }
