@@ -2655,3 +2655,115 @@ func TestVpcRouteDelete_StaleCallerRechecksGenAfterOperationPoll(t *testing.T) {
 		})
 	}
 }
+
+func TestVpcRouteDelete_StaleCallerDoesNotOverwriteWinnerReceiptOnSucceededPoll(t *testing.T) {
+	const (
+		vpcID   = "44444444-4444-4444-8444-444444444481"
+		routeID = "44444444-4444-4444-8444-444444444482"
+		op1     = "44444444-4444-4444-8444-444444444483"
+	)
+
+	var (
+		routeGets  atomic.Int32
+		deletes    atomic.Int32
+		op1Polls   atomic.Int32
+		aInGET     = make(chan struct{})
+		releaseA   = make(chan struct{})
+		aInGETOnce sync.Once
+	)
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID:
+			return jsonResponse(http.StatusOK, map[string]any{"id": vpcID, "name": "v1", "projectId": dbaasProject}), nil
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static":
+			if routeGets.Add(1) == 1 {
+				// Delay caller A's pre-delete GET after it snapshotted deleting-gen == 0.
+				aInGETOnce.Do(func() { close(aInGET) })
+				<-releaseA
+			}
+			return jsonResponse(http.StatusOK, map[string]any{
+				"routes": []any{map[string]any{"id": routeID, "subnet": "192.0.2.0/24", "status": "ROUTE_STATUS_CREATED", "vpcId": vpcID}},
+				"total":  1,
+			}), nil
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static/"+routeID:
+			deletes.Add(1)
+			return jsonResponse(http.StatusOK, map[string]any{"id": op1, "done": false, "resourceId": routeID}), nil
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/operations/"+op1:
+			op1Polls.Add(1)
+			return jsonResponse(http.StatusOK, map[string]any{"id": op1, "done": true, "resourceId": routeID}), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+		}
+	})
+
+	dir := t.TempDir()
+	fileKey := standaloneDeleteKey("vpc_route_create", dbaasProject, "vpc_id="+vpcID, routeID)
+	receiptPath := filepath.Join(deleteReceiptDir(dir), fileKey)
+	delArgs := map[string]any{"vpc_id": vpcID, "route_id": routeID, "confirmed": true}
+
+	// Step 1: start caller A when deleting-gen == 0; pause A inside its pre-delete GET.
+	var (
+		resAMap  map[string]any
+		resAText string
+		resAErr  bool
+		doneA    = make(chan struct{})
+	)
+	rA := newDeleteRegressionRegistry(t, rt, dir)
+	go func() {
+		defer close(doneA)
+		resAMap, resAText, resAErr = callNamed(t, rA, "vpc_route_delete", delArgs)
+	}()
+	<-aInGET
+
+	// Step 2: winner B runs from gen == 0, sends DELETE #1 (done:false), and writes receipt at gen == 2.
+	rB := newDeleteRegressionRegistry(t, rt, dir)
+	mB, textB, errB := callNamed(t, rB, "vpc_route_delete", delArgs)
+	if errB || mB["status"] != "deleting" || mB["operation_id"] != op1 || deletes.Load() != 1 {
+		close(releaseA)
+		<-doneA
+		t.Fatalf("winner B: err=%v deletes=%d text=%s", errB, deletes.Load(), textB)
+	}
+	genAfterB, ok := readStandaloneDeleteGen(intent.Dir(dir), fileKey)
+	if !ok || genAfterB != 2 {
+		close(releaseA)
+		<-doneA
+		t.Fatalf("expected deleting-gen == 2 after winner B, got gen=%d ok=%v", genAfterB, ok)
+	}
+	receiptAfterB, err := os.ReadFile(receiptPath)
+	if err != nil {
+		close(releaseA)
+		<-doneA
+		t.Fatalf("read winner B receipt: %v", err)
+	}
+	var savedB madeCall
+	if err := json.Unmarshal(receiptAfterB, &savedB); err != nil || savedB.DeleteOperation != op1 || savedB.DeleteSender != "" {
+		close(releaseA)
+		<-doneA
+		t.Fatalf("unexpected winner B receipt: %s (%v)", receiptAfterB, err)
+	}
+
+	// Step 3: resume stale caller A; A loads B's receipt, polls op1 -> done:true,
+	// re-acquires the lock, detects curGen (2) != expectedGen (0), and MUST NOT
+	// overwrite B's receipt or advance deleting-gen/.
+	close(releaseA)
+	<-doneA
+
+	if got := op1Polls.Load(); got != 1 {
+		t.Fatalf("expected caller A to poll op1 once, got %d", got)
+	}
+	if got := deletes.Load(); got != 1 {
+		t.Fatalf("expected strictly 1 DELETE total, got %d", got)
+	}
+	if !resAErr || resAMap["reason"] != clerrors.CodeConfirmationRequired {
+		t.Fatalf("stale caller A: want CONFIRMATION_REQUIRED, got err=%v text=%s", resAErr, resAText)
+	}
+	genAfterA, ok := readStandaloneDeleteGen(intent.Dir(dir), fileKey)
+	if !ok || genAfterA != 2 {
+		t.Fatalf("stale caller A mutated deleting-gen/: afterB=%d afterA=%d ok=%v", genAfterB, genAfterA, ok)
+	}
+	receiptAfterA, err := os.ReadFile(receiptPath)
+	if err != nil || !bytes.Equal(receiptAfterA, receiptAfterB) {
+		t.Fatalf("stale caller A mutated winner B receipt: err=%v\ngot:  %s\nwant: %s", err, receiptAfterA, receiptAfterB)
+	}
+}

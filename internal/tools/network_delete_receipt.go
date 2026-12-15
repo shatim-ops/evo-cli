@@ -142,6 +142,37 @@ func (r *Registry) snapshotStandaloneDeleteGensBeforePlan(ctx context.Context) (
 	return gens, true
 }
 
+// standaloneDeleteGensForCall returns the per-key standalone delete generation
+// snapshot for this call. For a non-dry-run CLI invocation whose preview and
+// confirmed execution phases share a Caller, the snapshot captured before the
+// first preview read is reused in the execution phase so a concurrent delete
+// during preview cannot be masked by a fresh generation read.
+func (r *Registry) standaloneDeleteGensForCall(ctx context.Context) (map[string]uint64, bool) {
+	c := callerOf(ctx)
+	if c == nil || c.DryRun {
+		return r.snapshotStandaloneDeleteGensBeforePlan(ctx)
+	}
+	c.standaloneDeleteGenMu.Lock()
+	if c.standaloneDeleteGenSet {
+		gens, ok := c.standaloneDeleteGens, c.standaloneDeleteGenOK
+		c.standaloneDeleteGenMu.Unlock()
+		return gens, ok
+	}
+	c.standaloneDeleteGenMu.Unlock()
+
+	gens, ok := r.snapshotStandaloneDeleteGensBeforePlan(ctx)
+
+	c.standaloneDeleteGenMu.Lock()
+	if !c.standaloneDeleteGenSet {
+		c.standaloneDeleteGenSet = true
+		c.standaloneDeleteGenOK = ok
+		c.standaloneDeleteGens = gens
+	}
+	resGens, resOK := c.standaloneDeleteGens, c.standaloneDeleteGenOK
+	c.standaloneDeleteGenMu.Unlock()
+	return resGens, resOK
+}
+
 // An unknown return after a counted DELETE (deleteReturnedUnknown) proves an
 // attempt on a live ID whose call finished without an operation ID or cloud
 // acceptance (EOF, 5xx, 408, cancellation). Across both made/ and deleting/:
@@ -1241,7 +1272,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		if standalone {
 			standaloneTarget = "vpc_id=" + projectscope.Canonical(stringArg(args, "vpc_id"))
 			prePlanSnapshots, prePlanDirErr = r.snapshotStandaloneTargetBeforePlan(ctx, create, standaloneTarget, id)
-			prePlanGens, hasPrePlanGens = r.snapshotStandaloneDeleteGensBeforePlan(ctx)
+			prePlanGens, hasPrePlanGens = r.standaloneDeleteGensForCall(ctx)
 		}
 		p, err := plan(ctx, args)
 		if err != nil {
@@ -1597,7 +1628,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								return deleteProgress(cur, id, "deleting"), false
 							}
 							curGen, curGenOK := readGenLocked()
-							genUnchanged := !rooted || (prePollGenOK && curGenOK && curGen == prePollGen)
+							genUnchanged := !rooted || (hasExpectedGen && prePollGenOK && curGenOK && curGen == expectedGen && curGen == prePollGen)
 							if genUnchanged {
 								doneMC := mc
 								doneMC.DeleteSender = deleteSucceededMarker
@@ -1607,6 +1638,10 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 									return deleteSucceededAnswer(mc, id), false
 								}
 							}
+							if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
+								unlockAcquire()
+								return safeRetryStop(false), true
+							}
 							curMC, _, curActive, curErr := r.loadStandaloneDeleteReadOnly(ctx, root, rooted, standaloneEng, standaloneProject, create, standaloneTarget, id)
 							unlockAcquire()
 							if curErr == nil && curActive && curMC.DeleteSender != deleteReturnedUnknown {
@@ -1614,9 +1649,6 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 									return deleteSucceededAnswer(curMC, id), false
 								}
 								return deleteProgress(curMC, id, "deleting"), false
-							}
-							if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
-								return safeRetryStop(false), true
 							}
 							return deleteReadProgress(create, standaloneTarget, id), false
 						}
@@ -1724,7 +1756,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 									return deleteProgress(cur, id, "deleting"), false
 								}
 								curGen, curGenOK := readGenLocked()
-								genUnchanged := !rooted || (madePrePollGenOK && curGenOK && curGen == madePrePollGen)
+								genUnchanged := !rooted || (hasExpectedGen && madePrePollGenOK && curGenOK && curGen == expectedGen && curGen == madePrePollGen)
 								curMade, madeErr := config.ReadFileNoFollowLimit(d.file, maxReceiptFileBytes)
 								madeUnchanged := madeErr == nil && bytes.Equal(curMade, prePollMadeBefore)
 								delUnchanged := !rooted
@@ -1750,6 +1782,9 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								if curErr == nil && curActive && curMC.DeleteSender != deleteReturnedUnknown {
 									unlockAcquire()
 									if curMC.DeleteSender == deleteSucceededMarker {
+										if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
+											return safeRetryStop(false), true
+										}
 										return deleteSucceededAnswer(curMC, id), false
 									}
 									return deleteProgress(curMC, id, "deleting"), false
@@ -1762,22 +1797,44 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 										nextMade.sameNetworkMaker(standaloneEng) && nextMade.deleting(standaloneEng) {
 										unlockAcquire()
 										if nextMade.DeleteSender == deleteSucceededMarker {
+											if rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
+												return safeRetryStop(false), true
+											}
 											return deleteSucceededAnswer(nextMade, id), false
 										}
 										return deleteProgress(nextMade, id, "deleting"), false
 									}
 								}
 								unlockAcquire()
+								if curErr == nil && rooted && (!hasExpectedGen || !curGenOK || curGen != expectedGen) {
+									return safeRetryStop(false), true
+								}
 								return deleteReadProgress(create, standaloneTarget, id), false
 							}
 							if state != deleteRefused && !(state == deleteMissing && previous.deleteWaitExpired(state)) {
 								return deleteProgress(previous, id, "deleting"), false
 							}
+							if err := lockAcquire(); err != nil {
+								return errResult(fmt.Errorf(i18n.T("cannot lock route deletion receipt: %w", "не удалось заблокировать квитанцию удаления маршрута: %w"), err)), true
+							}
+							if active, ok := r.standaloneDeletes[flightKey]; ok && active.mc.sameNetworkMaker(standaloneEng) {
+								cur := active.mc
+								unlockAcquire()
+								return deleteProgress(cur, id, "deleting"), false
+							}
+							curGen, curGenOK := readGenLocked()
+							genUnchanged := !rooted || (hasExpectedGen && madePrePollGenOK && curGenOK && curGen == expectedGen && curGen == madePrePollGen)
+							curMade, madeErr := config.ReadFileNoFollowLimit(d.file, maxReceiptFileBytes)
+							madeUnchanged := madeErr == nil && bytes.Equal(curMade, prePollMadeBefore)
+							delUnchanged := !rooted
 							if rooted {
-								curGen, curGenOK := readStandaloneDeleteGen(intent.Dir(root), fileKey)
-								if !hasExpectedGen || !curGenOK || curGen != expectedGen || !madePrePollGenOK || curGen != madePrePollGen {
-									return safeRetryStop(false), true
-								}
+								curDel, delErr := config.ReadFileNoFollowLimit(delFile, maxReceiptFileBytes)
+								delUnchanged = (errors.Is(prePollDelErr, os.ErrNotExist) && errors.Is(delErr, os.ErrNotExist)) ||
+									(prePollDelErr == nil && delErr == nil && bytes.Equal(curDel, prePollDelData))
+							}
+							unlockAcquire()
+							if !genUnchanged || !madeUnchanged || !delUnchanged {
+								return safeRetryStop(false), true
 							}
 							rolledBack := previous.withoutDelete()
 							if !d.replace(ctx, &rolledBack) {

@@ -6,6 +6,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -14,12 +15,18 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -1626,6 +1633,252 @@ func TestDryRunVpcRouteDeleteReceiptImmutableCLI(t *testing.T) {
 				if mRetry["status"] != "deleting" || mRetry["operation_id"] != opID2 || mRetry["next_tool"] != "vpc_operation" {
 					t.Fatalf("confirmed retry unexpected answer: %s", outRetry)
 				}
+			}
+		})
+	}
+}
+
+func readSingleStandaloneDeleteGen(t *testing.T, stateRoot string) uint64 {
+	t.Helper()
+	genDir := filepath.Join(intent.Dir(stateRoot), "deleting-gen")
+	entries, err := os.ReadDir(genDir)
+	if err != nil {
+		t.Fatalf("read deleting-gen dir: %v", err)
+	}
+	var genFiles []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".gen") {
+			genFiles = append(genFiles, e.Name())
+		}
+	}
+	if len(genFiles) != 1 {
+		t.Fatalf("expected 1 deleting-gen file, got %v", genFiles)
+	}
+	raw, err := os.ReadFile(filepath.Join(genDir, genFiles[0]))
+	if err != nil {
+		t.Fatalf("read deleting-gen file: %v", err)
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		t.Fatalf("parse deleting-gen %q: %v", raw, err)
+	}
+	return v
+}
+
+func TestVpcRouteDelete_CLIYesDelayedFirstOpPollStopsAfterConcurrentHTTP400(t *testing.T) {
+	const (
+		vpcID   = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa81"
+		routeID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa82"
+		opID1   = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa83"
+		opID3   = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa85"
+	)
+
+	cases := []struct {
+		name              string
+		competitor        string
+		thirdDeleteStatus int
+		thirdDeleteBody   string
+	}{
+		{
+			name:              "cli_a_and_cli_b/third_delete_rejected",
+			competitor:        "cli",
+			thirdDeleteStatus: http.StatusConflict,
+			thirdDeleteBody:   `{"code":9,"message":"unexpected third delete"}`,
+		},
+		{
+			name:              "cli_a_and_cli_b/third_delete_accepted",
+			competitor:        "cli",
+			thirdDeleteStatus: http.StatusOK,
+			thirdDeleteBody:   fmt.Sprintf(`{"id":%q,"done":false,"resourceId":%q}`, opID3, routeID),
+		},
+		{
+			name:              "cli_a_and_mcp_b/third_delete_rejected",
+			competitor:        "mcp",
+			thirdDeleteStatus: http.StatusConflict,
+			thirdDeleteBody:   `{"code":9,"message":"unexpected third delete"}`,
+		},
+		{
+			name:              "cli_a_and_mcp_b/third_delete_accepted",
+			competitor:        "mcp",
+			thirdDeleteStatus: http.StatusOK,
+			thirdDeleteBody:   fmt.Sprintf(`{"id":%q,"done":false,"resourceId":%q}`, opID3, routeID),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := withParityWorld(t)
+			t.Setenv("CLOUDRU_KEY_ID", "test-key-id")
+			t.Setenv("CLOUDRU_SECRET", "test-key-secret")
+
+			var (
+				deletes             atomic.Int32
+				op1Polls            atomic.Int32
+				delayNextOp1Poll    atomic.Bool
+				op1Failed           atomic.Bool
+				routeStatusMu       sync.Mutex
+				routeStatus         = "ROUTE_STATUS_CREATED"
+				aInFirstOpPoll      = make(chan struct{})
+				releaseAFirstOpPoll = make(chan struct{})
+				aInPollOnce         sync.Once
+			)
+
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host != "vpc.api.cloud.ru" {
+					return nil, nil
+				}
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID:
+					return contractRT{status: http.StatusOK, body: fmt.Sprintf(`{"id":%q,"name":"default","projectId":%q}`, vpcID, pvProject)}.RoundTrip(r)
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static":
+					routeStatusMu.Lock()
+					st := routeStatus
+					routeStatusMu.Unlock()
+					body := fmt.Sprintf(
+						`{"routes":[{"id":%q,"subnet":"192.0.2.0/24","status":%q,"vpcId":%q}],"total":1}`,
+						routeID, st, vpcID,
+					)
+					return contractRT{status: http.StatusOK, body: body}.RoundTrip(r)
+				case r.Method == http.MethodDelete && r.URL.Path == "/v1/vpcs/"+vpcID+"/routes/static/"+routeID:
+					switch deletes.Add(1) {
+					case 1:
+						return contractRT{status: http.StatusOK, body: fmt.Sprintf(`{"id":%q,"done":false,"resourceId":%q}`, opID1, routeID)}.RoundTrip(r)
+					case 2:
+						return contractRT{status: http.StatusBadRequest, body: `{"code":3,"message":"invalid route state"}`}.RoundTrip(r)
+					default:
+						return contractRT{status: tc.thirdDeleteStatus, body: tc.thirdDeleteBody}.RoundTrip(r)
+					}
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/vpcs/operations/"+opID1:
+					n := op1Polls.Add(1)
+					if delayNextOp1Poll.Load() && n == 1 {
+						// Delay CLI A's 1st GET op1 inside its preview/plan phase.
+						aInPollOnce.Do(func() { close(aInFirstOpPoll) })
+						<-releaseAFirstOpPoll
+					}
+					op := map[string]any{"id": opID1, "done": op1Failed.Load(), "resourceId": routeID}
+					if op1Failed.Load() {
+						op["error"] = map[string]any{"code": 13, "message": "delete failed"}
+					}
+					b, _ := json.Marshal(op)
+					return contractRT{status: http.StatusOK, body: string(b)}.RoundTrip(r)
+				}
+				return nil, nil
+			}
+
+			// Step 1: initial confirmed CLI DELETE creates op1 (done:false) at gen == 2.
+			code1, out1, errOut1 := runCLI(t, "", "vpc", "route-delete", vpcID, routeID, "--yes", "--json")
+			if code1 != 0 || deletes.Load() != 1 {
+				t.Fatalf("initial delete: code=%d deletes=%d out=%q err=%q", code1, deletes.Load(), out1, errOut1)
+			}
+			genBeforeRace := readSingleStandaloneDeleteGen(t, w.dir)
+			if genBeforeRace == 0 {
+				t.Fatalf("expected non-zero deleting-gen after initial delete")
+			}
+
+			// Transition op1 to refused while route remains live, and arm delay on A's 1st GET op1.
+			op1Failed.Store(true)
+			delayNextOp1Poll.Store(true)
+
+			// Step 2: start CLI A (`evo vpc route-delete ... --yes --json`) and pause it in its 1st GET op1.
+			var (
+				codeA   int
+				outA    string
+				errOutA string
+				doneA   = make(chan struct{})
+			)
+			go func() {
+				defer close(doneA)
+				codeA, outA, errOutA = runCLI(t, "", "vpc", "route-delete", vpcID, routeID, "--yes", "--json")
+			}()
+			<-aInFirstOpPoll
+
+			// Step 3: while A is paused in its 1st GET op1, competitor B observes op1 refused,
+			// sends DELETE #2 -> HTTP 400 (removing receipt and advancing deleting-gen/), and exits.
+			regB := newRegistry()
+			tlB, ok := regB.Lookup("vpc_route_delete")
+			if !ok {
+				close(releaseAFirstOpPoll)
+				<-doneA
+				t.Fatal("missing vpc_route_delete tool")
+			}
+			switch tc.competitor {
+			case "cli":
+				cmdB := &cobra.Command{Use: "route-delete"}
+				var outB, errBufB bytes.Buffer
+				cmdB.SetOut(&outB)
+				cmdB.SetErr(&errBufB)
+				cmdB.SetContext(withRegistry(context.Background(), regB))
+				textB, errB := invokeTool(cmdB.Context(), cmdB, tlB, map[string]any{"vpc_id": vpcID, "route_id": routeID}, true, toolHints{})
+				if errB == nil {
+					close(releaseAFirstOpPoll)
+					<-doneA
+					t.Fatalf("CLI B expected HTTP 400 error, got nil text=%q out=%q err=%q", textB, outB.String(), errBufB.String())
+				}
+			case "mcp":
+				textB, isErrB := tlB.Handler(context.Background(), map[string]any{"vpc_id": vpcID, "route_id": routeID, "confirmed": true})
+				if !isErrB {
+					close(releaseAFirstOpPoll)
+					<-doneA
+					t.Fatalf("MCP B expected HTTP 400 error, got ok text=%q", textB)
+				}
+			default:
+				close(releaseAFirstOpPoll)
+				<-doneA
+				t.Fatalf("unknown competitor %q", tc.competitor)
+			}
+
+			if got := deletes.Load(); got != 2 {
+				close(releaseAFirstOpPoll)
+				<-doneA
+				t.Fatalf("after competitor B: expected 2 DELETEs, got %d", got)
+			}
+			genAfterB := readSingleStandaloneDeleteGen(t, w.dir)
+			if genAfterB <= genBeforeRace {
+				close(releaseAFirstOpPoll)
+				<-doneA
+				t.Fatalf("expected deleting-gen to advance after competitor B: before=%d after=%d", genBeforeRace, genAfterB)
+			}
+			if entries, err := os.ReadDir(filepath.Join(intent.Dir(w.dir), "deleting")); err == nil && len(entries) != 0 {
+				close(releaseAFirstOpPoll)
+				<-doneA
+				t.Fatalf("expected deleting/ empty after competitor B HTTP 400, got %v", entries)
+			}
+
+			// Step 4: release CLI A; A MUST preserve its pre-preview generation snapshot into
+			// the --yes execution phase, stop with CONFIRMATION_REQUIRED, and send NO 3rd DELETE.
+			close(releaseAFirstOpPoll)
+			<-doneA
+
+			if got := deletes.Load(); got != 2 {
+				t.Fatalf("stale CLI A sent a 3rd DELETE: total deletes=%d, want 2 (codeA=%d outA=%q errA=%q)", got, codeA, outA, errOutA)
+			}
+			if codeA != clerrors.ExitConfirmationRequired {
+				t.Fatalf("stale CLI A exit code=%d, want %d (CONFIRMATION_REQUIRED); out=%q err=%q", codeA, clerrors.ExitConfirmationRequired, outA, errOutA)
+			}
+			var errObj map[string]any
+			dec := json.NewDecoder(strings.NewReader(errOutA))
+			for dec.More() {
+				var obj map[string]any
+				if err := dec.Decode(&obj); err != nil {
+					t.Fatalf("stale CLI A emitted invalid JSON on stderr: %q (%v)", errOutA, err)
+				}
+				if e, ok := obj["error"].(map[string]any); ok {
+					errObj = e
+				}
+			}
+			if errObj == nil || errObj["reason"] != clerrors.CodeConfirmationRequired {
+				t.Fatalf("stale CLI A expected CONFIRMATION_REQUIRED error payload, got out=%q err=%q", outA, errOutA)
+			}
+			details, _ := errObj["details"].(map[string]any)
+			if details["status"] != "confirmation_required" {
+				t.Fatalf("stale CLI A expected confirmation_required details, got out=%q err=%q", outA, errOutA)
+			}
+			genAfterA := readSingleStandaloneDeleteGen(t, w.dir)
+			if genAfterA != genAfterB {
+				t.Fatalf("stale CLI A mutated deleting-gen/: afterB=%d afterA=%d", genAfterB, genAfterA)
+			}
+			if entries, err := os.ReadDir(filepath.Join(intent.Dir(w.dir), "deleting")); err == nil && len(entries) != 0 {
+				t.Fatalf("stale CLI A recreated receipt in deleting/: %v", entries)
 			}
 		})
 	}
