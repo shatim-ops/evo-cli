@@ -94,6 +94,17 @@ type SSHSpec struct {
 	KeyName string `json:"key_name"` // "user-key" | "generated-password" | "image-default"
 }
 
+// ContinuationBinding persists the VM and floating-IP scope established by
+// an earlier apply attempt or a continuation preview for this plan. It survives
+// process restarts, separate CLI invocations, and stateless HTTP calls so a
+// confirmed call cannot silently escalate from continuing an existing VM (or
+// reusing an existing floating IP) to creating a new billed resource.
+type ContinuationBinding struct {
+	VMID           string `json:"vm_id,omitempty"`
+	FloatingIPID   string `json:"floating_ip_id,omitempty"`
+	AllowCreateFIP *bool  `json:"allow_create_fip,omitempty"`
+}
+
 // Plan is a fully-resolved, costed deploy plan.
 type Plan struct {
 	PlanID    string    `json:"plan_id"`
@@ -129,6 +140,14 @@ type Plan struct {
 	// this plan's VM (e.g. discovered while attaching on a previous attempt).
 	// Filled by the caller, not saved in the plan file.
 	RecordedFIPID string `json:"-"`
+	// DisallowCreateFIP forbids reserving a new paid floating IP when the
+	// approved continuation preview declared creates: []. Runtime-only, never
+	// persisted in the plan file.
+	DisallowCreateFIP bool `json:"-"`
+
+	// Continuation persists the VM and floating-IP scope bound to this plan by
+	// a prior apply attempt or continuation preview (no secrets).
+	Continuation *ContinuationBinding `json:"continuation,omitempty"`
 
 	// Internal fields needed by Apply (persisted, no secrets).
 	ComposeFile string            `json:"compose_file,omitempty"`

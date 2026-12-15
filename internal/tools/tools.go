@@ -2078,6 +2078,9 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 			return "", err
 		}
 		if !u.Unchanged {
+			if err := eng.VerifyDeployFloatingIP(ctx, &rec); err != nil {
+				return "", err
+			}
 			ports, err := eng.UpdatePortPreview(ctx, u, stringArg(args, "cidr"), s.projectBound)
 			if err != nil {
 				return "", err

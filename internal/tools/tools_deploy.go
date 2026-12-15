@@ -587,6 +587,9 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	if continuedVMID == "" && rec != nil && isUUID(rec.VMID) {
 		continuedVMID = rec.VMID
 	}
+	if continuedVMID == "" && callerYes(ctx) && plan.Continuation != nil && isUUID(plan.Continuation.VMID) {
+		continuedVMID = plan.Continuation.VMID
+	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
 	// The keys deploy_apply appends are the ones the plan showed (R-68):
 	// a key added since gets no SSH login nobody saw — refused before
@@ -619,6 +622,8 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		}
 	}
 	var answer map[string]any
+	var target previewTarget
+	preserveNoCreateFIP := false
 	if continuedVMID != "" {
 		recordedFIPID := strings.TrimSpace(firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID))
 		if rec != nil && rec.VMID == continuedVMID {
@@ -626,79 +631,25 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 				recordedFIPID = id
 			}
 		}
-		fipMonthly := pricing.FloatingIPMonthlyRub()
-		creates := []string{}
-		actions := []string{
-			i18n.Tf("adopt existing VM %s (no new VM is created)", "подхватить существующую ВМ %s (новая ВМ не создаётся)", quoteCloud(continuedVMID)),
-		}
-		if plan.Network.FloatingIP {
-			if recordedFIPID != "" {
-				actions = append(actions, i18n.Tf("confirm attachment of floating IP %s without reserving a second address",
-					"подтвердить привязку floating IP %s без резервирования второго адреса", quoteCloud(recordedFIPID)))
-			} else {
-				creates = append(creates, "floating_ip")
-				actions = append(actions, i18n.Tf("verify or attach a floating IP if not yet attached (billed at about %.2f ₽/month if a new address is reserved)",
-					"проверить или привязать floating IP, если ещё не привязан (около %.2f ₽/мес при резервировании нового адреса)", fipMonthly))
-			}
-			actions = append(actions, i18n.T("wait for SSH port 22 after the floating IP is confirmed",
-				"дождаться SSH на порту 22 после подтверждения floating IP"))
-		}
-		if len(plan.Ports) > 0 {
-			portStrs := make([]string, len(plan.Ports))
-			for i, p := range plan.Ports {
-				portStrs[i] = strconv.Itoa(p)
-			}
-			actions = append(actions, i18n.Tf("open planned security group ports (%s)",
-				"открыть запланированные порты в группе безопасности (%s)", strings.Join(portStrs, ", ")))
-		}
-		if len(approvedKeys) > 0 {
-			actions = append(actions, i18n.T("install approved user SSH keys", "установить одобренные ключи SSH пользователя"))
-		}
-
-		var previewMsg string
-		if cli {
-			cmdLabel := "evo deploy apply " + plan.PlanID
-			if isUUID(continuedVMID) {
-				cmdLabel += " --vm-id " + continuedVMID
-			}
-			if len(creates) > 0 {
-				previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
-					"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
-					cmdLabel, quoteCloud(continuedVMID), fipMonthly)
-			} else {
-				previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; only the remaining steps of the plan are completed).",
-					"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
-					cmdLabel, quoteCloud(continuedVMID))
-			}
-		} else {
-			if len(creates) > 0 {
-				previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
-					"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
-					quoteCloud(continuedVMID), plan.PlanID, fipMonthly)
-			} else {
-				previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; only the remaining steps of the plan are completed).",
-					"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
-					quoteCloud(continuedVMID), plan.PlanID)
+		var creates []string
+		answer, creates = buildDeployApplyContinuationPreview(plan, continuedVMID, recordedFIPID, approvedKeys, cli, false)
+		allowCreateFIP := len(creates) > 0
+		if callerYes(ctx) && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID &&
+			plan.Continuation.AllowCreateFIP != nil && !*plan.Continuation.AllowCreateFIP {
+			// A prior preview approved continuation with creates: [] (no new FIP).
+			// Do not let CLI --yes silently upgrade the binding to allow creating a
+			// paid floating IP in step 1; let step 2 verify under LockApply and stop
+			// with confirmation_required (exit 3) if a new FIP would be reserved.
+			preserveNoCreateFIP = true
+			allowCreateFIP = false
+			if recordedFIPID == "" {
+				recordedFIPID = plan.Continuation.FloatingIPID
 			}
 		}
-		answer = map[string]any{
-			"message":              previewMsg,
-			"continue_existing_vm": true,
-			"vm_id":                continuedVMID,
-			"project_id":           plan.ProjectID,
-			"plan_id":              plan.PlanID,
-			"expires_at":           plan.ExpiresAt,
-			"actions":              actions,
-			"creates":              creates,
-		}
-		if recordedFIPID != "" {
-			answer["floating_ip_id"] = recordedFIPID
-		}
-		if len(creates) > 0 {
-			answer["floating_ip_monthly_rub"] = fipMonthly
-		}
-		if len(approvedKeys) > 0 {
-			answer["user_ssh_public_keys"] = userKeyNames(approvedKeys)
+		target = previewTarget{
+			VMID:           continuedVMID,
+			FloatingIPID:   recordedFIPID,
+			AllowCreateFIP: allowCreateFIPPtr(allowCreateFIP),
 		}
 	} else {
 		preview := engine.PlanPreview(plan)
@@ -720,16 +671,32 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		}
 	}
 	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+	isYes := callerYes(ctx)
+	persistPreview := func(shown previewTarget) {
+		if shown.VMID != "" {
+			if preserveNoCreateFIP {
+				return
+			}
+			s.persistPlanContinuation(eng.StateDir, plan, &deployplan.ContinuationBinding{
+				VMID:           shown.VMID,
+				FloatingIPID:   shown.FloatingIPID,
+				AllowCreateFIP: shown.AllowCreateFIP,
+			})
+		} else if !isYes {
+			s.persistPlanContinuation(eng.StateDir, plan, nil)
+		}
+	}
 	// The address an earlier apply asked for with no answer, not listed
 	// now: the question, with or without consent (D107; «Риск»,
 	// conclusion 180, У2).
 	if plan.Network.FloatingIP {
 		if ask := addressAsked(ctx, eng, plan.ProjectID, plan.VM.Name); ask != nil {
-			if continuedVMID != "" {
-				s.recordPreviewTarget(previewSession, previewKey, continuedVMID)
+			if target.VMID != "" {
+				s.recordPreviewTarget(previewSession, previewKey, target)
 			} else {
 				s.clearPreviewTarget(previewKey)
 			}
+			persistPreview(target)
 			return answered(s.addressQuestion(ctx, "deploy_apply", eng, ask, answer), false), nil
 		}
 	}
@@ -738,11 +705,151 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		Preview:              answer,
 		PreviewTargetSession: previewSession,
 		PreviewTargetKey:     previewKey,
-		PreviewTargetVMID:    continuedVMID,
+		PreviewTarget:        target,
+		OnPreviewShown:       persistPreview,
 		Execute: func(ctx context.Context) (string, bool) {
 			return s.applyWithPlanLock(ctx, args, eng, plan, plannedContinuedVMID, approvedKeys, approvedFile)
 		},
 	}, nil
+}
+
+func allowCreateFIPPtr(v bool) *bool { return &v }
+
+func callerYes(ctx context.Context) bool {
+	c := callerOf(ctx)
+	return c != nil && c.Yes && !c.DryRun
+}
+
+func continuationEqual(a, b *deployplan.ContinuationBinding) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.VMID != b.VMID || a.FloatingIPID != b.FloatingIPID {
+		return false
+	}
+	if (a.AllowCreateFIP == nil) != (b.AllowCreateFIP == nil) {
+		return false
+	}
+	return a.AllowCreateFIP == nil || *a.AllowCreateFIP == *b.AllowCreateFIP
+}
+
+func (s *Registry) persistPlanContinuation(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding) {
+	if s.readOnly || plan == nil || stateDir == "" {
+		return
+	}
+	if continuationEqual(plan.Continuation, b) {
+		return
+	}
+	cp := *plan
+	if b != nil {
+		cb := *b
+		if b.AllowCreateFIP != nil {
+			v := *b.AllowCreateFIP
+			cb.AllowCreateFIP = &v
+		}
+		cp.Continuation = &cb
+	} else {
+		cp.Continuation = nil
+	}
+	_ = deployplan.Save(stateDir, &cp)
+}
+
+func planContinuationVMID(plan *deployplan.Plan) string {
+	if plan == nil || plan.Continuation == nil || !isUUID(plan.Continuation.VMID) {
+		return ""
+	}
+	return plan.Continuation.VMID
+}
+
+func buildDeployApplyContinuationPreview(plan *deployplan.Plan, continuedVMID, recordedFIPID string, approvedKeys []string, cli, fipMissingReconfirm bool) (map[string]any, []string) {
+	fipMonthly := pricing.FloatingIPMonthlyRub()
+	creates := []string{}
+	actions := []string{
+		i18n.Tf("adopt existing VM %s (no new VM is created)", "подхватить существующую ВМ %s (новая ВМ не создаётся)", quoteCloud(continuedVMID)),
+	}
+	if plan.Network.FloatingIP {
+		if recordedFIPID != "" {
+			actions = append(actions, i18n.Tf("confirm attachment of floating IP %s without reserving a second address",
+				"подтвердить привязку floating IP %s без резервирования второго адреса", quoteCloud(recordedFIPID)))
+		} else {
+			creates = append(creates, "floating_ip")
+			actions = append(actions, i18n.Tf("verify or attach a floating IP if not yet attached (billed at about %.2f ₽/month if a new address is reserved)",
+				"проверить или привязать floating IP, если ещё не привязан (около %.2f ₽/мес при резервировании нового адреса)", fipMonthly))
+		}
+		actions = append(actions, i18n.T("wait for SSH port 22 after the floating IP is confirmed",
+			"дождаться SSH на порту 22 после подтверждения floating IP"))
+	}
+	if len(plan.Ports) > 0 {
+		portStrs := make([]string, len(plan.Ports))
+		for i, p := range plan.Ports {
+			portStrs[i] = strconv.Itoa(p)
+		}
+		actions = append(actions, i18n.Tf("open planned security group ports (%s)",
+			"открыть запланированные порты в группе безопасности (%s)", strings.Join(portStrs, ", ")))
+	}
+	if len(approvedKeys) > 0 {
+		actions = append(actions, i18n.T("install approved user SSH keys", "установить одобренные ключи SSH пользователя"))
+	}
+
+	var previewMsg string
+	if cli {
+		cmdLabel := "evo deploy apply " + plan.PlanID
+		if isUUID(continuedVMID) {
+			cmdLabel += " --vm-id " + continuedVMID
+		}
+		switch {
+		case fipMissingReconfirm:
+			previewMsg = i18n.Tf("The previously recorded floating IP is no longer present for VM %s: %s would reserve a new floating IP (about %.2f ₽/month). Fresh confirmation is required; no floating IP was reserved.",
+				"Ранее записанный floating IP больше не найден для ВМ %s: %s может зарезервировать новый floating IP (около %.2f ₽/мес). Требуется новое подтверждение; floating IP не резервировался.",
+				quoteCloud(continuedVMID), cmdLabel, fipMonthly)
+		case len(creates) > 0:
+			previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
+				"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
+				cmdLabel, quoteCloud(continuedVMID), fipMonthly)
+		default:
+			previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; only the remaining steps of the plan are completed).",
+				"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
+				cmdLabel, quoteCloud(continuedVMID))
+		}
+	} else {
+		switch {
+		case fipMissingReconfirm:
+			previewMsg = i18n.Tf("The previously recorded floating IP is no longer present for VM %s from plan %s: deploy_apply would reserve a new floating IP (about %.2f ₽/month). Fresh confirmation is required; no floating IP was reserved.",
+				"Ранее записанный floating IP больше не найден для ВМ %s по плану %s: deploy_apply может зарезервировать новый floating IP (около %.2f ₽/мес). Требуется новое подтверждение; floating IP не резервировался.",
+				quoteCloud(continuedVMID), plan.PlanID, fipMonthly)
+		case len(creates) > 0:
+			previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
+				"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
+				quoteCloud(continuedVMID), plan.PlanID, fipMonthly)
+		default:
+			previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; only the remaining steps of the plan are completed).",
+				"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
+				quoteCloud(continuedVMID), plan.PlanID)
+		}
+	}
+	answer := map[string]any{
+		"message":              previewMsg,
+		"continue_existing_vm": true,
+		"vm_id":                continuedVMID,
+		"project_id":           plan.ProjectID,
+		"plan_id":              plan.PlanID,
+		"expires_at":           plan.ExpiresAt,
+		"actions":              actions,
+		"creates":              creates,
+	}
+	if recordedFIPID != "" {
+		answer["floating_ip_id"] = recordedFIPID
+	}
+	if len(creates) > 0 {
+		answer["floating_ip_monthly_rub"] = fipMonthly
+	}
+	if len(approvedKeys) > 0 {
+		answer["user_ssh_public_keys"] = userKeyNames(approvedKeys)
+	}
+	return answer, creates
 }
 
 func deployApplyPreviewKey(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan) (session, key string) {
@@ -821,11 +928,20 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		until = time.Now().Add(left)
 	}
 	populatePlanState(eng, plan)
+	memTarget, hasMemTarget := previewTargetFrom(ctx)
 	continuedID := stringArg(args, continuedVMArg)
 	if continuedID == "" {
-		continuedID = firstNonEmptyStr(previewTargetVMID(ctx), plannedContinuedVMID)
+		continuedID = firstNonEmptyStr(memTarget.VMID, plannedContinuedVMID, planContinuationVMID(plan))
 	}
-	return s.applyDeployPlan(ctx, eng, plan, continuedID, approvedKeys, approvedFile, until, show, localKey)
+	disallowCreateFIP := false
+	if plan.Network.FloatingIP && continuedID != "" {
+		if hasMemTarget && memTarget.VMID == continuedID && memTarget.AllowCreateFIP != nil {
+			disallowCreateFIP = !*memTarget.AllowCreateFIP
+		} else if plan.Continuation != nil && plan.Continuation.VMID == continuedID && plan.Continuation.AllowCreateFIP != nil {
+			disallowCreateFIP = !*plan.Continuation.AllowCreateFIP
+		}
+	}
+	return s.applyDeployPlan(ctx, eng, plan, continuedID, disallowCreateFIP, approvedKeys, approvedFile, until, show, localKey)
 }
 
 // planRecordedDeployment returns the active local deployment record created by
@@ -883,7 +999,7 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 	}
 }
 
-func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
+func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, disallowCreateFIP bool, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
 	planID := plan.PlanID
 	cli := callerOf(ctx) != nil
 	allowRenamed := false
@@ -923,6 +1039,15 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	onAccepted := func(vmID string) error {
 		recErr := recordAcceptedVM(ctx, vmID)
 		stateErr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, &deployplan.ApplyResult{VMID: vmID, Status: "creating"}, "creating", access.fileID)
+		if isUUID(vmID) {
+			nextBinding := &deployplan.ContinuationBinding{VMID: vmID}
+			if plan.Continuation != nil && plan.Continuation.VMID == vmID {
+				nextBinding.FloatingIPID = plan.Continuation.FloatingIPID
+				nextBinding.AllowCreateFIP = plan.Continuation.AllowCreateFIP
+			}
+			s.persistPlanContinuation(eng.StateDir, plan, nextBinding)
+			plan.Continuation = nextBinding
+		}
 		if stateErr == nil && recordedAttempt != "" {
 			forgetDeployAttempt(eng.StateDir, recordedAttempt)
 			recordedAttempt = ""
@@ -996,6 +1121,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			AdoptNote:               i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
 			ContinuedVMID:           continuedID,
 			AllowRenamedContinuedVM: allowRenamed,
+			DisallowCreateFIP:       disallowCreateFIP,
 			PollInterval:            eng.Timings.VMPollInterval,
 			CLI:                     cli,
 		})
@@ -1003,6 +1129,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
 			ContinuedVMID:           continuedID,
 			AllowRenamedContinuedVM: allowRenamed,
+			DisallowCreateFIP:       disallowCreateFIP,
 			CLI:                     cli,
 			BeforeCreate: func() (string, string, error) {
 				delivery, filled, _, derr := deployPlanDelivery(ctx, eng, plan)
@@ -1069,6 +1196,24 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	var mismatch *deployplan.ContinuedVMNameMismatchError
 	if stderrors.As(err, &mismatch) {
 		return errResult(continuedVMNameMismatchError("deploy_apply", mismatch.ID, mismatch.ActualName, mismatch.WantName, cli)), true
+	}
+	var fipApproval *deployplan.FloatingIPApprovalRequiredError
+	if stderrors.As(err, &fipApproval) {
+		targetVM := firstNonEmptyStr(fipApproval.VMID, continuedID)
+		updated, _ := buildDeployApplyContinuationPreview(plan, targetVM, "", approvedKeys, cli, true)
+		updated["status"] = "confirmation_required"
+		updated["reason"] = clierrors.CodeConfirmationRequired
+		updatedTarget := previewTarget{
+			VMID:           targetVM,
+			AllowCreateFIP: allowCreateFIPPtr(true),
+		}
+		previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+		s.recordPreviewTarget(previewSession, previewKey, updatedTarget)
+		s.persistPlanContinuation(eng.StateDir, plan, &deployplan.ContinuationBinding{
+			VMID:           targetVM,
+			AllowCreateFIP: allowCreateFIPPtr(true),
+		})
+		return toJSON(updated), true
 	}
 
 	// On adopt (no new password generated), recover the proven access_file link

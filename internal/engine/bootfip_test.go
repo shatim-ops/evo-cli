@@ -228,21 +228,25 @@ func TestAssignFloatingIP_AfterAYesAnotherName(t *testing.T) {
 
 type fipAttachTestCloud struct {
 	*mockCloudAPI
-	mu           sync.Mutex
-	vmID         string
-	vmDetail     *provision.VMDetail
-	fip          *provision.FloatingIP
-	afterPut     *provision.FloatingIP
-	afterPutSeq  []*provision.FloatingIP
-	putResp      *provision.FloatingIP
-	attachErr    error
-	puts         int
-	createVMs    int
-	createFIPs   int
-	getsAfterPut int
+	mu            sync.Mutex
+	vmID          string
+	vmDetail      *provision.VMDetail
+	fip           *provision.FloatingIP
+	afterPut      *provision.FloatingIP
+	afterPutSeq   []*provision.FloatingIP
+	putResp       *provision.FloatingIP
+	attachErr     error
+	puts          int
+	createVMs     int
+	createFIPs    int
+	getsAfterPut  int
+	vmDetailCalls int
 }
 
 func (c *fipAttachTestCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	c.mu.Lock()
+	c.vmDetailCalls++
+	c.mu.Unlock()
 	if c.vmDetail != nil {
 		return c.vmDetail, nil
 	}
@@ -635,6 +639,7 @@ func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP
 
 	for _, tc := range []struct {
 		name     string
+		vmIP     string
 		fip      *provision.FloatingIP
 		vmDetail *provision.VMDetail
 		wantPuts int
@@ -699,6 +704,53 @@ func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP
 			},
 			wantPuts: 0,
 		},
+		{
+			name: "filled_vmip_conflicting_flat_and_nested_fip_ids",
+			vmIP: "192.0.2.17",
+			fip: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.17",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"iface-1"}`),
+			},
+			vmDetail: &provision.VMDetail{
+				ID:    vmUUID,
+				Name:  "evo-app",
+				State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID:           "iface-1",
+					Primary:      true,
+					State:        "created",
+					FloatingIPID: fipUUID,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: otherFIP, IPAddress: "192.0.2.17", State: "in_use"},
+				}},
+			},
+			wantPuts: 0,
+		},
+		{
+			name: "filled_vmip_unexpected_fip_id",
+			vmIP: "192.0.2.17",
+			fip: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.17",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"iface-1"}`),
+			},
+			vmDetail: &provision.VMDetail{
+				ID:    vmUUID,
+				Name:  "evo-app",
+				State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID:         "iface-1",
+					Primary:    true,
+					State:      "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: otherFIP, IPAddress: "192.0.2.99", State: "in_use"},
+				}},
+			},
+			wantPuts: 0,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud := &fipAttachTestCloud{
@@ -711,10 +763,16 @@ func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP
 			dep := newMockDeployer()
 			eng, dir := newTestEngine(t, cloud.mockCloudAPI, dep)
 			eng.Cloud = cloud
+			tcp22Probes := 0
+			eng.SSHDial = func(context.Context, string) error {
+				tcp22Probes++
+				return nil
+			}
 			sf := &state.File{Version: 1}
 			sf.UpsertDeployment(state.DeploymentRecord{
 				ID:           vmUUID,
 				VMID:         vmUUID,
+				VMIP:         tc.vmIP,
 				FloatingIPID: fipUUID,
 				ProjectID:    eng.Config.ProjectID,
 				Region:       testZoneID,
@@ -730,6 +788,12 @@ func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP
 			if err == nil {
 				t.Fatalf("deploy succeeded on %s", tc.name)
 			}
+			if tc.vmDetail != nil && cloud.vmDetailCalls < 1 {
+				t.Fatalf("GetVMDetail calls = %d, want >= 1", cloud.vmDetailCalls)
+			}
+			if tcp22Probes != 0 {
+				t.Fatalf("TCP 22 probe calls = %d, want 0 (must stop before SSH reachability probe)", tcp22Probes)
+			}
 			if cloud.createFIPs != 0 {
 				t.Fatalf("CreateFloatingIP calls = %d, want 0 (must not reserve a second FIP)", cloud.createFIPs)
 			}
@@ -743,9 +807,15 @@ func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP
 			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
 				t.Fatalf("err = %v, want API_ERROR + status=partial", err)
 			}
+			if gotExit := clerrors.ExitCode(err); gotExit != clerrors.ExitAPI {
+				t.Fatalf("exit code = %d, want %d (API_ERROR)", gotExit, clerrors.ExitAPI)
+			}
 			a := readActive(t, dir)
-			if a == nil || a.FloatingIPID != fipUUID || a.VMIP != "" || a.Status != "provisioned" {
-				t.Fatalf("state = %+v, want saved FloatingIPID, empty VMIP, status=provisioned", a)
+			if a == nil || a.FloatingIPID != fipUUID || a.Status != "provisioned" {
+				t.Fatalf("state = %+v, want preserved FloatingIPID=%s, status=provisioned", a, fipUUID)
+			}
+			if tc.vmIP == "" && a.VMIP != "" {
+				t.Fatalf("state.VMIP = %q, want empty", a.VMIP)
 			}
 		})
 	}

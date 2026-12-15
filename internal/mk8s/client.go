@@ -178,15 +178,17 @@ func sanitizeMK8sControlChars(s string) string {
 
 // sanitizeErrorPayload extracts a readable, sanitized diagnostic message from a
 // gRPC-gateway Status JSON payload (HTTP error body or Operation.error),
-// masking secrets (Bearer, password=..., secret=..., token=..., api_key=...)
-// and stripping control characters (ESC, BEL, CR/LF, etc.) before CLI/JSON/MCP
-// error formatting.
+// masking secrets (Bearer, kubeconfig fields, password, secret, token, api_key,
+// private_key, access_key, secret_key) and stripping control characters (ESC,
+// BEL, CR/LF, etc.) before CLI/JSON/MCP error formatting.
 func (c *Client) sanitizeErrorPayload(body []byte) string {
 	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
 	msg := clean
 	if !clierrors.IsOmittedBody(clean) {
 		var e struct {
-			Message string `json:"message"`
+			Message string          `json:"message"`
+			Detail  json.RawMessage `json:"detail"`
+			Error   json.RawMessage `json:"error"`
 			Details []struct {
 				FieldViolations []struct {
 					Field       string `json:"field"`
@@ -195,8 +197,19 @@ func (c *Client) sanitizeErrorPayload(body []byte) string {
 			} `json:"details"`
 		}
 		if json.Unmarshal([]byte(clean), &e) == nil {
-			if e.Message != "" {
-				msg = e.Message
+			extracted := strings.TrimSpace(e.Message)
+			if extracted == "" {
+				extracted = extractMK8sJSONMessage(e.Detail)
+			}
+			if extracted == "" {
+				extracted = extractMK8sJSONMessage(e.Error)
+			}
+			if extracted != "" {
+				msg = extracted
+			} else if strings.Contains(clean, "[REDACTED]") {
+				// Valid JSON without a message/detail/error string that
+				// contained sensitive fields: omit the raw JSON fail-closed.
+				return clierrors.RedactedBody()
 			}
 			var viol []string
 			for _, d := range e.Details {
@@ -217,6 +230,27 @@ func (c *Client) sanitizeErrorPayload(body []byte) string {
 		msg = sanitizeMK8sControlChars(msg)
 	}
 	return msg
+}
+
+func extractMK8sJSONMessage(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		if m := strings.TrimSpace(obj.Message); m != "" {
+			return m
+		}
+		return strings.TrimSpace(obj.Detail)
+	}
+	return ""
 }
 
 // apiError extracts a readable message from a gRPC-gateway error body.

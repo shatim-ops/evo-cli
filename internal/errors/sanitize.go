@@ -127,19 +127,34 @@ var secretJSONKeySet = map[string]bool{
 	"bearertoken":                          true,
 	"secret_key":                           true,
 	"secretkey":                            true,
+	"secret-key":                           true,
+	"access_key":                           true,
+	"accesskey":                            true,
+	"access-key":                           true,
 	"api_secret":                           true,
 	"apisecret":                            true,
 	"api_key":                              true,
 	"apikey":                               true,
 	"private_key":                          true,
 	"privatekey":                           true,
+	"private-key":                          true,
 	"x-api-key":                            true,
 	"x_api_key":                            true,
 	"api-key":                              true,
+	"client-key-data":                      true,
+	"client_key_data":                      true,
+	"clientkeydata":                        true,
+	"client-certificate-data":              true,
+	"client_certificate_data":              true,
+	"clientcertificatedata":                true,
+	"certificate-authority-data":           true,
+	"certificate_authority_data":           true,
+	"certificateauthoritydata":             true,
 	"password":                             true,
 	"passwd":                               true,
 	"passphrase":                           true,
 	"secret":                               true,
+	"token":                                true,
 }
 
 // OmittedBodyTooLarge returns the localized fail-closed placeholder used when
@@ -153,6 +168,10 @@ func OmittedBodyIncomplete() string { return i18n.T(bodyOmittedIncompEN, bodyOmi
 func bodyRedacted() string         { return i18n.T(bodyRedactedEN, bodyRedactedRU) }
 func bodyOmittedAmbiguous() string { return i18n.T(bodyOmittedAmbigEN, bodyOmittedAmbigRU) }
 func bodyOmittedOther() string     { return i18n.T(bodyOmittedGenEN, bodyOmittedGenRU) }
+
+// RedactedBody returns the localized fail-closed placeholder used when an error
+// response body cannot be safely displayed without risking credential leakage.
+func RedactedBody() string { return bodyRedacted() }
 
 // IsOmittedBody reports whether s is one of the fail-closed response body
 // placeholders produced by the error sanitizer (in either CLI language).
@@ -228,14 +247,16 @@ func addBoundedFIFO(list *[]string, set map[string]struct{}, val string, limit i
 
 const secretPairKeys = `CLOUDRU_SECRET|CLOUDRU_KEY_SECRET|CLOUDRU_API_KEY|CLOUDRU_ACCESS_TOKEN|CLOUDRU_S3_SECRET_KEY|EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET|MCP_BEARER_TOKEN|` +
 	`client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|bearer_token|bearerToken|` +
-	`secret_key|secretKey|api_secret|apiSecret|api_key|apiKey|api-key|private_key|privateKey|x-api-key|x_api_key`
+	`secret_key|secretKey|secret-key|access_key|accessKey|access-key|api_secret|apiSecret|api_key|apiKey|api-key|private_key|privateKey|private-key|x-api-key|x_api_key|` +
+	`client-key-data|client_key_data|clientKeyData|client-certificate-data|client_certificate_data|clientCertificateData|certificate-authority-data|certificate_authority_data|certificateAuthorityData`
 
 // secretAssignKeys are generic credential parameter names matched on explicit
-// "=" assignments (password=..., secret=..., token=...) so ordinary English
-// prose with ":" (e.g. "invalid Bearer token: expired") remains untouched.
+// "=" assignments (password=..., secret=..., token=...) and non-prose ":"
+// assignments (password: <val>, token: <val>, secret: <val>) so ordinary
+// English prose (e.g. "invalid Bearer token: expired") remains untouched.
 const secretAssignKeys = `password|passwd|passphrase|secret|token`
 
-const secretJSONKeys = secretPairKeys + `|password|passwd|passphrase|secret`
+const secretJSONKeys = secretPairKeys + `|password|passwd|passphrase|secret|token`
 
 var (
 	// JSON "authorization": "..." (plain and escaped).
@@ -262,6 +283,8 @@ var (
 	secretPairDecodedRe   = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s\x00-\x1f\x7f',;&}\])<>]+))`)
 	secretAssignRawRe     = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*=[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;&}\])<>\\])+))`)
 	secretAssignDecodedRe = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*=[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s\x00-\x1f\x7f',;&}\])<>]+))`)
+	secretColonRawRe      = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*:[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;&}\])<>\\])+))`)
+	secretColonDecodedRe  = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*:[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s\x00-\x1f\x7f',;&}\])<>]+))`)
 
 	// Fallback scanner for truncated JSON validation payloads with detail[].input.
 	detailArrayStartRe = regexp.MustCompile(`(?i)"detail"\s*:\s*\[`)
@@ -291,6 +314,37 @@ var bearerProseWords = map[string]bool{
 	"expired":        true,
 	"is":             true,
 	"not":            true,
+}
+
+// secretColonProseWords are ordinary prose words that follow "token:",
+// "password:", or "secret:" in error descriptions ("invalid Bearer token:
+// expired") and are not reflected credential values.
+var secretColonProseWords = map[string]bool{
+	"expired":      true,
+	"invalid":      true,
+	"missing":      true,
+	"required":     true,
+	"denied":       true,
+	"empty":        true,
+	"failed":       true,
+	"mismatch":     true,
+	"rejected":     true,
+	"revoked":      true,
+	"unknown":      true,
+	"unsupported":  true,
+	"not":          true,
+	"is":           true,
+	"was":          true,
+	"must":         true,
+	"cannot":       true,
+	"none":         true,
+	"null":         true,
+	"true":         true,
+	"false":        true,
+	"ok":           true,
+	"error":        true,
+	"unauthorized": true,
+	"forbidden":    true,
 }
 
 type jsonParseStatus int
@@ -1155,12 +1209,14 @@ func maskSecretPairs(s string, decodedJSON bool) string {
 
 	pairRe := secretPairRawRe
 	assignRe := secretAssignRawRe
+	colonRe := secretColonRawRe
 	if decodedJSON {
 		pairRe = secretPairDecodedRe
 		assignRe = secretAssignDecodedRe
+		colonRe = secretColonDecodedRe
 	}
 
-	redactPairs := func(in string, re *regexp.Regexp) string {
+	redactPairs := func(in string, re *regexp.Regexp, skipProse bool) string {
 		return replaceSubmatchIndexes(in, re, func(in string, loc []int) string {
 			key := in[loc[2]:loc[3]]
 			sep := in[loc[4]:loc[5]]
@@ -1182,6 +1238,9 @@ func maskSecretPairs(s string, decodedJSON bool) string {
 				if val == "" || val == redactedPlaceholder {
 					return in[loc[0]:loc[1]]
 				}
+				if skipProse && secretColonProseWords[strings.TrimRight(strings.ToLower(val), ":.,;!?")] {
+					return in[loc[0]:loc[1]]
+				}
 				suffix := ""
 				if decodedJSON && loc[0] > 0 && in[loc[0]-1] == '"' && strings.HasSuffix(val, `"`) {
 					suffix = `"`
@@ -1192,8 +1251,9 @@ func maskSecretPairs(s string, decodedJSON bool) string {
 			}
 		})
 	}
-	s = redactPairs(s, pairRe)
-	s = redactPairs(s, assignRe)
+	s = redactPairs(s, pairRe, false)
+	s = redactPairs(s, assignRe, false)
+	s = redactPairs(s, colonRe, true)
 	return s
 }
 
@@ -1237,14 +1297,16 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 	bearerRe := bearerTokenRawRe
 	pairRe := secretPairRawRe
 	assignRe := secretAssignRawRe
+	colonRe := secretColonRawRe
 	if decodedJSON {
 		authRe = authHeaderDecodedRe
 		bearerRe = bearerTokenDecodedRe
 		pairRe = secretPairDecodedRe
 		assignRe = secretAssignDecodedRe
+		colonRe = secretColonDecodedRe
 	}
 
-	scan := func(text string, aRe, bRe, pRe, asRe *regexp.Regexp) {
+	scan := func(text string, aRe, bRe, pRe, asRe, cRe *regexp.Regexp) {
 		if *overflow {
 			return
 		}
@@ -1322,20 +1384,35 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 				}
 			}
 		}
+		for _, m := range cRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
+				return
+			}
+			if len(m) == 6 {
+				for _, idx := range []int{3, 4} {
+					if m[idx] != "" {
+						add(m[idx])
+					}
+				}
+				if m[5] != "" && !secretColonProseWords[strings.TrimRight(strings.ToLower(m[5]), ":.,;!?")] {
+					add(m[5])
+				}
+			}
+		}
 	}
 
-	scan(s, authRe, bearerRe, pairRe, assignRe)
+	scan(s, authRe, bearerRe, pairRe, assignRe, colonRe)
 
 	// Also scan HTML/XML-decoded and JSON-unescaped views so secrets extracted
 	// from raw XML (&quot;) or raw JSON (\/, \", \uXXXX) are normalized to raw form.
 	if !*overflow && strings.IndexByte(s, '&') >= 0 {
 		if unesc := html.UnescapeString(s); unesc != s {
-			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, secretAssignDecodedRe)
+			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, secretAssignDecodedRe, secretColonDecodedRe)
 		}
 	}
 	if !*overflow && strings.IndexByte(s, '\\') >= 0 {
 		if v := decodeJSONEscapeView(s); v.decoded != s {
-			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, secretAssignDecodedRe)
+			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, secretAssignDecodedRe, secretColonDecodedRe)
 		}
 	}
 }

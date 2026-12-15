@@ -176,6 +176,12 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				e.Printer.Warning(w)
 			}
 		}
+		// Verify the VM's floating IP interface card before probing TCP 22
+		// or asking to redeploy, so a conflicting or unexpected floating IP
+		// stops before any SSH probe or connect.
+		if err := e.VerifyDeployFloatingIP(ctx, existing); err != nil {
+			return err
+		}
 		// Port 22 from here, before the question (M2): the update uploads
 		// over SSH and would wait for it after consent.
 		probed, reach := e.ReachSSH(ctx, existing.VMIP)
@@ -326,6 +332,11 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				return e.writeDecided(statePath, stateFile, ferr)
 			}
 			_ = state.Write(statePath, stateFile)
+		} else if rec.VMID != "" && rec.VMIP != "" {
+			if ferr := e.verifyExistingVMFloatingIP(ctx, &rec, false); ferr != nil {
+				e.decided = true
+				return ferr
+			}
 		}
 		// An earlier run may have stopped before the ports were opened, or
 		// the compose file publishes new ones: open what is missing. Records
@@ -1865,6 +1876,53 @@ func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string
 				"на интерфейсе %[2]s ВМ %[1]s обнаружен floating IP %[3]s вместо ожидаемого %[4]s",
 				vmDisplay(vmID), quoteCloud(misIfaceID), quoteCloud(gotID), quoteCloud(expectedFIPID)),
 			"")
+	}
+	return nil
+}
+
+// VerifyDeployFloatingIP checks an existing deployment VM's interface card
+// before TCP 22 probing or SSH connection when rec.VMIP is already recorded.
+// On a flat/nested floating IP ID conflict, an unexpected floating IP on the
+// primary interface, or a primary floating IP address that disagrees with
+// rec.VMIP, it stops with API_ERROR and status=partial without reserving
+// another address or mutating state.
+func (e *Engine) VerifyDeployFloatingIP(ctx context.Context, rec *state.DeploymentRecord) error {
+	return e.verifyExistingVMFloatingIP(ctx, rec, true)
+}
+
+func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.DeploymentRecord, needAuth bool) error {
+	if rec == nil || rec.VMID == "" || rec.VMIP == "" || e.Cloud == nil {
+		return nil
+	}
+	vctx := ctx
+	if needAuth {
+		var cancel context.CancelFunc
+		vctx, cancel = context.WithTimeout(ctx, PreviewLookupTimeout)
+		defer cancel()
+		if e.Auth != nil {
+			tok, err := e.Auth.Token(vctx)
+			if err != nil {
+				return nil
+			}
+			e.Cloud.SetToken(tok.Value)
+		}
+	}
+	detail, err := e.Cloud.GetVMDetail(vctx, rec.VMID)
+	if err != nil || detail == nil || len(detail.Interfaces) == 0 {
+		return nil
+	}
+	if ierr := checkVMInterfacesFIP(detail, rec.VMID, rec.FloatingIPID); ierr != nil {
+		return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, ierr)
+	}
+	if primary := detail.PrimaryInterface(); primary != nil && primary.FloatingIP != nil {
+		if ifaceIP := strings.TrimSpace(primary.FloatingIP.IPAddress); ifaceIP != "" && ifaceIP != strings.TrimSpace(rec.VMIP) {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("VM %[1]s interface %[2]s reports public IP %[3]s instead of recorded %[4]s",
+					"интерфейс %[2]s ВМ %[1]s сообщает публичный IP %[3]s вместо записанного %[4]s",
+					vmDisplay(rec.VMID), quoteCloud(primary.ID), quoteCloud(ifaceIP), quoteCloud(rec.VMIP)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, ierr)
+		}
 	}
 	return nil
 }

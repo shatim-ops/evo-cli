@@ -112,6 +112,12 @@ type ApplyOptions struct {
 	OnAccepted func(vmID string) error
 	// PollInterval overrides the VM polling interval when positive (defaults to pollInterval).
 	PollInterval time.Duration
+	// DisallowCreateFIP forbids reserving a new paid floating IP during
+	// continuation when the approved preview declared creates: [] (relying on
+	// an existing recorded or attached floating IP). If no existing floating IP
+	// is found on the VM or in state, Apply stops with
+	// *FloatingIPApprovalRequiredError before calling CreateFloatingIP.
+	DisallowCreateFIP bool
 	// CLI reports that the caller is the CLI (not MCP), so recovery messages
 	// emit CLI commands (evo deploy apply, evo vm get, evo vm delete, evo vm list)
 	// instead of MCP tool names.
@@ -187,6 +193,12 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	start := clock.Now()
 	if show != nil && show.Wait != nil {
 		defer show.Wait.Done()
+	}
+
+	if opts.DisallowCreateFIP && !plan.DisallowCreateFIP {
+		cp := *plan
+		cp.DisallowCreateFIP = true
+		plan = &cp
 	}
 
 	adoptVM := func(existing *provision.VM, note string) (*ApplyResult, error) {
@@ -725,6 +737,10 @@ poll:
 		lostName = lostFIP.Name
 	}
 	if fip.err != nil {
+		var needApproval *FloatingIPApprovalRequiredError
+		if errors.As(fip.err, &needApproval) {
+			return nil, fip.err
+		}
 		return &ApplyResult{
 			VMID:           vm.ID,
 			Status:         "partial",
@@ -764,12 +780,18 @@ poll:
 			sshWait = min(sshWait, time.Until(until))
 		}
 		if open, seen := waitForSSHPort(ctx, ip, sshWait, show); open {
-			sshNote = "SSH port 22 is open — connect now with the ssh command above."
+			sshNote = i18n.T(
+				"SSH port 22 is open — connect now with the ssh command above",
+				"порт SSH 22 открыт — можно подключаться командой ssh выше",
+			)
 			if show != nil && show.OperatorSSH {
-				sshNote = "SSH port 22 is open."
+				sshNote = i18n.T("SSH port 22 is open", "порт SSH 22 открыт")
 			}
 		} else if show != nil && show.OperatorSSH {
-			sshNote = "SSH port 22 was not confirmed reachable. Ask the server operator to check access."
+			sshNote = i18n.T(
+				"SSH port 22 was not confirmed reachable; ask the server operator to check access",
+				"порт SSH 22 не подтверждён как доступный; попросите оператора сервера проверить доступ",
+			)
 		} else {
 			sshNote = sshUnreachedNote(ip, sshWait, seen)
 		}
@@ -1192,6 +1214,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			i18n.T("public IP attached (matched the requested floating IP)",
 				"публичный IP подключён (подтверждён запрошенный floating IP)"))
 	}
+	if plan.DisallowCreateFIP {
+		return fipOutcome{err: &FloatingIPApprovalRequiredError{VMID: vmID}}
+	}
 	// One create: with no answer it is looked for by its name, and not
 	// sent again (floatingip.Reserve; conclusion 180, У1).
 	f, e := floatingip.Reserve(ctx, cloud, provision.CreateFloatingIPRequest{
@@ -1315,6 +1340,19 @@ type ContinuedVMNameMismatchError struct {
 func (e *ContinuedVMNameMismatchError) Error() string {
 	return i18n.Tf("vm_id %q is VM %q, and the call names %q: the step goes on with the VM it was given, under its name",
 		"vm_id %q — это ВМ %q, а вызов называет %q: шаг продолжает ту ВМ, что ему дана, под её именем", e.ID, e.ActualName, e.WantName)
+}
+
+// FloatingIPApprovalRequiredError stops continuation before calling
+// CreateFloatingIP when the approved preview declared creates: [] (relying on
+// an existing floating IP), no existing floating IP is attached or recorded
+// anymore, and reserving a new billed floating IP requires fresh confirmation.
+type FloatingIPApprovalRequiredError struct {
+	VMID string
+}
+
+func (e *FloatingIPApprovalRequiredError) Error() string {
+	return i18n.Tf("reserving a new floating IP for VM %q requires fresh confirmation because the approved preview did not include floating_ip in creates",
+		"резервирование нового floating IP для ВМ %q требует нового подтверждения, так как одобренное превью не включало floating_ip в creates", e.VMID)
 }
 
 // findVMByID looks up the exact VM UUID in the plan's project.

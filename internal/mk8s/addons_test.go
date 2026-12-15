@@ -463,12 +463,18 @@ func TestMK8sErrors_MaskPasswordSecretsAndStripControlChars(t *testing.T) {
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
 	const (
-		authToken  = "mk8s-active-bearer-998877"
-		bearerLeak = "mk8s-bearer-canary-112233"
-		passLeak   = "mk8s-pass-secret-445566"
-		secretLeak = "mk8s-secret-val-778899"
-		tokenLeak  = "mk8s-raw-val-334455"
-		apiKeyLeak = "mk8s-apikey-val-667788"
+		authToken   = "mk8s-active-bearer-998877"
+		bearerLeak  = "mk8s-bearer-canary-112233"
+		passLeak    = "mk8s-pass-secret-445566"
+		secretLeak  = "mk8s-secret-val-778899"
+		tokenLeak   = "mk8s-raw-val-334455"
+		apiKeyLeak  = "mk8s-apikey-val-667788"
+		keyDataLeak = "LS0tLS1CRUdJTi1QUklWQVRFDUtFWS1DQU5BUlk5OTg4"
+		certLeak    = "LS0tLS1CRUdJTi1DRVJUSUZJQ0FURS1DQU5BUlk3NzY2"
+		caLeak      = "LS0tLS1CRUdJTi1DQS1DQU5BUlk1NTQ0"
+		privKeyLeak = "mk8s-privkey-canary-123123"
+		accKeyLeak  = "mk8s-acckey-canary-456456"
+		secKeyLeak  = "mk8s-seckey-canary-789789"
 	)
 
 	payloads := []struct {
@@ -487,10 +493,38 @@ func TestMK8sErrors_MaskPasswordSecretsAndStripControlChars(t *testing.T) {
 		},
 		{
 			name:         "token_assignment",
-			body:         `{"message":"bad request \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + `"}`,
-			leaks:        []string{authToken, tokenLeak},
-			wantExact:    []string{"token=[REDACTED]"},
+			body:         `{"message":"bad request \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + ` password=` + passLeak + `"}`,
+			leaks:        []string{authToken, tokenLeak, passLeak},
+			wantExact:    []string{"token=[REDACTED]", "password=[REDACTED]"},
 			allowOmitted: true, // sibling tests register 3-byte "tok" in the process secret registry
+		},
+		{
+			name:         "message_authorization_bearer",
+			body:         `{"message":"Authorization: Bearer ` + bearerLeak + `"}`,
+			leaks:        []string{authToken, bearerLeak},
+			wantExact:    []string{"Authorization: Bearer [REDACTED]"},
+			allowOmitted: false,
+		},
+		{
+			name:         "kubeconfig_fields_in_message",
+			body:         `{"message":"invalid kubeconfig client-key-data: ` + keyDataLeak + ` client-certificate-data: ` + certLeak + ` certificate-authority-data: ` + caLeak + ` private_key: ` + privKeyLeak + ` access_key: ` + accKeyLeak + ` secret_key: ` + secKeyLeak + `"}`,
+			leaks:        []string{authToken, keyDataLeak, certLeak, caLeak, privKeyLeak, accKeyLeak, secKeyLeak},
+			wantExact:    []string{"client-key-data: [REDACTED]", "client-certificate-data: [REDACTED]", "certificate-authority-data: [REDACTED]", "private_key: [REDACTED]", "access_key: [REDACTED]", "secret_key: [REDACTED]"},
+			allowOmitted: false,
+		},
+		{
+			name:         "json_detail_and_token_without_message",
+			body:         `{"detail":"cluster spec rejected","token":"` + tokenLeak + `","client-key-data":"` + keyDataLeak + `"}`,
+			leaks:        []string{authToken, tokenLeak, keyDataLeak},
+			wantExact:    []string{"cluster spec rejected"},
+			allowOmitted: true,
+		},
+		{
+			name:         "invalid_json_with_secret",
+			body:         `{"detail":"malformed","token":"` + tokenLeak + `", "client-key-data": "` + keyDataLeak + `"`,
+			leaks:        []string{authToken, tokenLeak, keyDataLeak},
+			wantExact:    []string{`"[REDACTED]"`},
+			allowOmitted: true,
 		},
 	}
 

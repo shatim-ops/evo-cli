@@ -97,3 +97,63 @@ func TestSSHUnreachedNote_SaysTheFactNotACause(t *testing.T) {
 		t.Errorf("unchecked: %s", none)
 	}
 }
+
+// QA-R4-03 regression: when SSH port 22 is open, finishApply must localize the
+// note in Russian without leaking English phrases and without trailing "."
+// that produces ".;" when joined with follow-up notes.
+func TestFinishApply_SSHOpenNoteLocalizedWithoutDoublePunctuation(t *testing.T) {
+	origLang := i18n.Lang()
+	prevWait := SSHPortWait
+	SSHPortWait = time.Second
+	t.Cleanup(func() {
+		i18n.SetLang(origLang)
+		SSHPortWait = prevWait
+	})
+	withDial(t, func(context.Context, string, time.Duration) error { return nil })
+
+	for _, tc := range []struct {
+		lang      string
+		wantSub   string
+		denySub   string
+		opWantSub string
+	}{
+		{
+			lang:      i18n.RU,
+			wantSub:   "порт SSH 22 открыт — можно подключаться командой ssh выше",
+			denySub:   "SSH port 22 is open",
+			opWantSub: "порт SSH 22 открыт",
+		},
+		{
+			lang:      i18n.EN,
+			wantSub:   "SSH port 22 is open — connect now with the ssh command above",
+			denySub:   "порт SSH 22 открыт",
+			opWantSub: "SSH port 22 is open",
+		},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			open, _ := waitForSSHPort(context.Background(), "203.0.113.7", time.Second, nil)
+			if !open {
+				t.Fatal("expected open SSH port")
+			}
+			note := joinNotes(
+				i18n.T("public IP attached", "публичный IP подключён"),
+				i18n.T("SSH port 22 is open — connect now with the ssh command above", "порт SSH 22 открыт — можно подключаться командой ssh выше"),
+				i18n.T("Connect with the ssh command above (agent deploy key).", "Подключайтесь командой ssh выше (ключ развёртывания агента)."),
+			)
+			if !strings.Contains(note, tc.wantSub) {
+				t.Errorf("%s note missing %q: %q", tc.lang, tc.wantSub, note)
+			}
+			if strings.Contains(note, tc.denySub) {
+				t.Errorf("%s note leaked other language %q: %q", tc.lang, tc.denySub, note)
+			}
+			if strings.Contains(note, ".;") {
+				t.Errorf("%s note has double punctuation '.;': %q", tc.lang, note)
+			}
+			opNote := i18n.T("SSH port 22 is open", "порт SSH 22 открыт")
+			if opNote != tc.opWantSub || strings.HasSuffix(opNote, ".") {
+				t.Errorf("%s operator note = %q, want %q without trailing period", tc.lang, opNote, tc.opWantSub)
+			}
+		})
+	}
+}

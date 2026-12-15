@@ -56,14 +56,18 @@ type Plan struct {
 	PreviewBinding string
 	PreviewSession string
 	PreviewVerify  func(finalPreview map[string]any) bool
-	// PreviewTargetSession, PreviewTargetKey, and PreviewTargetVMID bind a
+	// PreviewTargetSession, PreviewTargetKey, and PreviewTarget bind a
 	// continuation preview (e.g. deploy_apply continuing an existing VM from
-	// state) to that VM across preview and confirmed execution within the
-	// consent session. Showing a continuation preview (non-empty VMID) records
-	// the target; showing a fresh creation preview (empty VMID) clears it.
+	// state) to that VM and its approved floating-IP creates scope across
+	// preview and confirmed execution within the consent session. Showing a
+	// continuation preview (non-empty VMID) records the target; showing a fresh
+	// creation preview (empty VMID) clears it. OnPreviewShown, when non-nil,
+	// runs after a preview is returned so the tool can also persist or clear
+	// the binding on disk across restarts and stateless calls.
 	PreviewTargetSession string
 	PreviewTargetKey     string
-	PreviewTargetVMID    string
+	PreviewTarget        previewTarget
+	OnPreviewShown       func(previewTarget)
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
@@ -151,10 +155,13 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		} else if !confirmed && NeedsConsent(t, args) {
 			text, isErr, ok := previewResponse(ctx, p, false, "")
 			if ok && p.PreviewTargetKey != "" {
-				if p.PreviewTargetVMID != "" {
-					r.recordPreviewTarget(p.PreviewTargetSession, p.PreviewTargetKey, p.PreviewTargetVMID)
+				if p.PreviewTarget.VMID != "" {
+					r.recordPreviewTarget(p.PreviewTargetSession, p.PreviewTargetKey, p.PreviewTarget)
 				} else {
 					r.clearPreviewTarget(p.PreviewTargetKey)
+				}
+				if p.OnPreviewShown != nil {
+					p.OnPreviewShown(p.PreviewTarget)
 				}
 			}
 			return text, isErr
@@ -163,8 +170,8 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			return errResult(errDeleteDeadline), true
 		}
 		if p.PreviewTargetKey != "" {
-			if boundVMID := r.lookupPreviewTarget(p.PreviewTargetKey); boundVMID != "" {
-				ctx = withPreviewTargetVMID(ctx, boundVMID)
+			if bound, ok := r.lookupPreviewTarget(p.PreviewTargetKey); ok && bound.VMID != "" {
+				ctx = withPreviewTarget(ctx, bound)
 			}
 		}
 		if tr != nil {
@@ -521,15 +528,32 @@ const (
 type consentSessionKey struct{}
 type consentSessionStatelessKey struct{}
 type confirmAttemptedKey struct{}
-type previewTargetVMIDKey struct{}
-
-func withPreviewTargetVMID(ctx context.Context, vmID string) context.Context {
-	return context.WithValue(ctx, previewTargetVMIDKey{}, vmID)
+type previewTarget struct {
+	VMID           string
+	FloatingIPID   string
+	AllowCreateFIP *bool
 }
 
-func previewTargetVMID(ctx context.Context) string {
-	v, _ := ctx.Value(previewTargetVMIDKey{}).(string)
-	return v
+type previewTargetKey struct{}
+
+func withPreviewTarget(ctx context.Context, target previewTarget) context.Context {
+	return context.WithValue(ctx, previewTargetKey{}, clonePreviewTarget(target))
+}
+
+func previewTargetFrom(ctx context.Context) (previewTarget, bool) {
+	v, ok := ctx.Value(previewTargetKey{}).(previewTarget)
+	if !ok || v.VMID == "" {
+		return previewTarget{}, false
+	}
+	return clonePreviewTarget(v), true
+}
+
+func clonePreviewTarget(t previewTarget) previewTarget {
+	if t.AllowCreateFIP != nil {
+		v := *t.AllowCreateFIP
+		t.AllowCreateFIP = &v
+	}
+	return t
 }
 
 func withConfirmAttempted(ctx context.Context) context.Context {
@@ -589,7 +613,7 @@ type previewBindingEntry struct {
 
 type previewTargetEntry struct {
 	session string
-	vmID    string
+	target  previewTarget
 	expires time.Time
 }
 
@@ -705,8 +729,8 @@ func (b *previewBindings) pruneTargetsLocked(now time.Time) {
 	}
 }
 
-func (r *Registry) recordPreviewTarget(session, key, vmID string) {
-	if key == "" || vmID == "" {
+func (r *Registry) recordPreviewTarget(session, key string, target previewTarget) {
+	if key == "" || target.VMID == "" {
 		return
 	}
 	r.previews.mu.Lock()
@@ -718,27 +742,27 @@ func (r *Registry) recordPreviewTarget(session, key, vmID string) {
 	r.previews.pruneTargetsLocked(now)
 	r.previews.targets[key] = previewTargetEntry{
 		session: session,
-		vmID:    vmID,
+		target:  clonePreviewTarget(target),
 		expires: now.Add(previewBindingTTL),
 	}
 }
 
-func (r *Registry) lookupPreviewTarget(key string) string {
+func (r *Registry) lookupPreviewTarget(key string) (previewTarget, bool) {
 	if key == "" {
-		return ""
+		return previewTarget{}, false
 	}
 	r.previews.mu.Lock()
 	defer r.previews.mu.Unlock()
 	now := clock.Now()
 	e, ok := r.previews.targets[key]
 	if !ok {
-		return ""
+		return previewTarget{}, false
 	}
 	if !e.expires.After(now) {
 		delete(r.previews.targets, key)
-		return ""
+		return previewTarget{}, false
 	}
-	return e.vmID
+	return clonePreviewTarget(e.target), true
 }
 
 func (r *Registry) clearPreviewTarget(key string) {
