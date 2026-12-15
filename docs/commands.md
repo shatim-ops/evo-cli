@@ -1976,7 +1976,7 @@ evo cert import <name> [flags]
 ```text
 Выпустить бесплатный сертификат Let's Encrypt (асинхронно).
 
-Выпустить бесплатный TLS-сертификат Let's Encrypt для одного или нескольких доменов. Так включают HTTPS на сайте (например, example.com). Сертификат ставится в приложение: балансировщик (evo lb create) — L4 TCP и TLS не завершает, поэтому HTTPS завершается на ВМ (веб-сервер вроде Caddy или nginx держит сертификат или выпускает свой). Зоны доменов должны быть заранее делегированы в Evolution DNS, иначе — ошибка ERROR_CODE_NOT_DELEGATED. Операция асинхронная: ответ содержит id операции, ход — 'evo cert operation <operation-id>' (до done=true).
+Выпустить бесплатный TLS-сертификат Let's Encrypt для одного или нескольких доменов. Так включают HTTPS на сайте (например, example.com). Сертификат ставится в приложение: балансировщик (evo lb create) — L4 TCP и TLS не завершает, поэтому HTTPS завершается на ВМ (веб-сервер вроде Caddy или nginx держит сертификат или выпускает свой). Зоны доменов должны быть заранее делегированы в Evolution DNS, иначе — ошибка ERROR_CODE_NOT_DELEGATED. Операция асинхронная: следуйте next_tool/next_args — при наличии UUID операции опрашивайте 'evo cert operation <operation-id>' (до done=true), иначе проверяйте состояние через 'evo cert get' или 'evo cert list'.
 
 Вызывает инструмент cert_issue_le (подробнее: 'evo tools describe cert_issue_le').
 
@@ -2184,7 +2184,7 @@ evo cert private-key <certificate-id> [flags]
 ```text
 Перевыпустить сертификат Let's Encrypt (асинхронно).
 
-Запустить перевыпуск сертификата Let's Encrypt. Операция асинхронная: ответ содержит id операции, ход — 'evo cert operation <operation-id>'. Каждый вызов отправляет запрос на перевыпуск: повтор отправит ещё один.
+Запустить перевыпуск сертификата Let's Encrypt. Операция асинхронная: следуйте next_tool/next_args — при наличии UUID операции опрашивайте 'evo cert operation <operation-id>', иначе проверяйте состояние через 'evo cert get'. Каждый вызов отправляет запрос на перевыпуск: повтор отправит ещё один.
 
 Вызывает инструмент cert_renew (подробнее: 'evo tools describe cert_renew').
 

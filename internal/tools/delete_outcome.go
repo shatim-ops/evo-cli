@@ -11,11 +11,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -97,7 +101,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 	}
 	if err == nil && m != nil {
 		if msg, code, failed := opFailure(m["error"]); failed {
-			return deleteOperationRefused(w, msg, code)
+			return deleteOperationRefused(ctx, w, msg, code)
 		}
 		if done, _ := m["done"].(bool); done && isOpOKError(m["error"]) {
 			fields["status"] = "deleted"
@@ -109,8 +113,8 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 
 // A service-reported refusal settles the deletion. A transport or polling
 // error leaves the earlier create protected while the outcome is unknown.
-func deleteOperationRefused(w deleteWatch, msg, code any) (string, bool) {
-	err := deleteRefusal(w, msg, code)
+func deleteOperationRefused(ctx context.Context, w deleteWatch, msg, code any) (string, bool) {
+	err := deleteRefusal(ctx, w, msg, code)
 	if w.tool == "dns_record_delete" || w.tool == "vpc_route_delete" {
 		return errAnswer(err, map[string]any{apiRefusedField: true}), true
 	}
@@ -242,26 +246,231 @@ func isEmptyOpErrorVal(v any) bool {
 	}
 }
 
+// nonPlaceholderCloudID trims a cloud-supplied identifier and rejects
+// empty/blank values and stringified nil/null placeholders ("<nil>", "null",
+// "nil", "undefined", case-insensitive).
+func nonPlaceholderCloudID(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	switch strings.ToLower(s) {
+	case "<nil>", "null", "nil", "undefined":
+		return "", false
+	}
+	return s, true
+}
+
+// validCloudID trims a cloud-supplied identifier and rejects empty/blank
+// values, control characters, and stringified nil/null placeholders
+// ("<nil>", "null", "nil", "undefined", case-insensitive).
+func validCloudID(raw string) (string, bool) {
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	return nonPlaceholderCloudID(raw)
+}
+
+// validCloudUUID validates that a cloud-supplied identifier is non-empty, free
+// of control characters/placeholders, and matches the UUID format enforced by
+// CheckArgs (isUUID).
+func validCloudUUID(raw string) (string, bool) {
+	s, ok := validCloudID(raw)
+	if !ok || !isUUID(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// sanitizeOpID trims, validates, and masks reflected active secrets in a
+// cloud-supplied operation ID before it is shown in user diagnostics or error
+// fields. Invalid placeholder IDs ("<nil>", "null", "nil", "undefined") and
+// control characters are rejected.
+func sanitizeOpID(ctx context.Context, rawID string) string {
+	id, ok := validCloudID(rawID)
+	if !ok {
+		return ""
+	}
+	return clierrors.SanitizeCloudIdentifier(id, httpretry.ActiveSecretsFromContext(ctx)...)
+}
+
+// safeOpID returns rawID only when it is a valid, single-token cloud
+// identifier free of placeholders, control characters, redaction markers, and
+// active/pattern secrets.
+func safeOpID(ctx context.Context, rawID string) string {
+	id, ok := validCloudID(rawID)
+	if !ok {
+		return ""
+	}
+	if strings.ContainsAny(id, " \t\r\n") || strings.Contains(id, "[REDACTED]") || clierrors.IsOmittedBody(id) {
+		return ""
+	}
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	if clierrors.EchoesActiveSecret(id, extra...) {
+		return ""
+	}
+	return id
+}
+
+// safeOpErrorCode returns code only when it is a safe non-zero numeric code or
+// short identifier token (^[A-Za-z0-9_]{1,64}$) that does not echo secrets or
+// placeholder strings. Arbitrary untrusted error values are dropped.
+func safeOpErrorCode(ctx context.Context, code any) any {
+	if code == nil || isZeroOpErrorCode(code) {
+		return nil
+	}
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	if n, ok := opCodeInt64(code); ok {
+		if n == 0 || clierrors.EchoesActiveSecret(strconv.FormatInt(n, 10), extra...) {
+			return nil
+		}
+		return code
+	}
+	if s, ok := code.(string); ok {
+		clean, valid := validCloudID(s)
+		if !valid || !operationToken.MatchString(clean) || clierrors.EchoesActiveSecret(clean, extra...) {
+			return nil
+		}
+		return clean
+	}
+	return nil
+}
+
+// formatSafeOpFailureDetail returns a deterministic, localized platform
+// failure description that never reflects untrusted operation error messages
+// or details, optionally including a verified safe error code.
+func formatSafeOpFailureDetail(ctx context.Context, code any) (string, any) {
+	cleanCode := safeOpErrorCode(ctx, code)
+	if cleanCode != nil {
+		if n, ok := opCodeInt64(cleanCode); ok {
+			return i18n.Tf("operation failed with code %d", "операция завершилась ошибкой, код %d", n), cleanCode
+		}
+		return i18n.Tf("operation failed with code %s", "операция завершилась ошибкой, код %s", quoteCloud(fmt.Sprint(cleanCode))), cleanCode
+	}
+	return i18n.T("operation failed", "операция завершилась ошибкой"), nil
+}
+
+// sanitizeOpCode masks reflected secrets in an operation error code while
+// preserving safe numeric codes for machine fields (platform_code).
+func sanitizeOpCode(ctx context.Context, code any) any {
+	if code == nil {
+		return nil
+	}
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	switch c := code.(type) {
+	case string:
+		s := strings.TrimSpace(c)
+		if s == "" {
+			return nil
+		}
+		clean := clierrors.SanitizeCloudBodyWithExtra(s, extra...)
+		if clierrors.IsOmittedBody(clean) || clierrors.EchoesActiveSecret(clean, extra...) {
+			return "[REDACTED]"
+		}
+		return clean
+	default:
+		rendered := fmt.Sprint(code)
+		if rendered != "" && clierrors.SanitizeCloudBodyWithExtra(rendered, extra...) != rendered {
+			return "[REDACTED]"
+		}
+		return code
+	}
+}
+
+func opCodeInt64(code any) (int64, bool) {
+	switch c := code.(type) {
+	case int:
+		return int64(c), true
+	case int64:
+		return c, true
+	case float64:
+		if !math.IsNaN(c) && !math.IsInf(c, 0) && c == math.Trunc(c) && c >= math.MinInt64 && c <= math.MaxInt64 {
+			return int64(c), true
+		}
+	case json.Number:
+		if n, err := c.Int64(); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// formatOpFailureDetail sanitizes a cloud operation's error message and code
+// and returns a safe, localized failure description that never prints "<nil>".
+func formatOpFailureDetail(ctx context.Context, msg, code any) (string, any) {
+	cleanCode := sanitizeOpCode(ctx, code)
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	var msgText string
+	switch m := msg.(type) {
+	case nil:
+	case string:
+		msgText = strings.TrimSpace(m)
+	default:
+		msgText = strings.TrimSpace(fmt.Sprint(m))
+	}
+	if msgText != "" {
+		return quoteCloud(clierrors.SanitizeCloudBodyWithExtra(msgText, extra...)), cleanCode
+	}
+	if cleanCode != nil && !isZeroOpErrorCode(cleanCode) {
+		if n, ok := opCodeInt64(cleanCode); ok {
+			return i18n.Tf("operation failed with code %d", "операция завершилась ошибкой, код %d", n), cleanCode
+		}
+		return i18n.Tf("operation failed with code %s", "операция завершилась ошибкой, код %s", quoteCloud(fmt.Sprint(cleanCode))), cleanCode
+	}
+	return i18n.T("operation failed", "операция завершилась ошибкой"), cleanCode
+}
+
 // deleteRefusal is the error of a delete Cloud.ru's operation ended with.
 // The platform's words and code are data, quoted on one line in the
 // sentence of evo (quoteCloud), as at k8s_nodepool_scale (FB19I-8).
-func deleteRefusal(w deleteWatch, msg, code any) error {
-	quoted := quoteCloud(fmt.Sprint(msg))
+func deleteRefusal(ctx context.Context, w deleteWatch, msg, code any) error {
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	cleanMsg := ""
+	switch m := msg.(type) {
+	case nil:
+	case string:
+		cleanMsg = strings.TrimSpace(m)
+	default:
+		cleanMsg = strings.TrimSpace(fmt.Sprint(m))
+	}
+	quoted := i18n.T("operation failed", "операция завершилась ошибкой")
+	if cleanMsg != "" {
+		quoted = quoteCloud(clierrors.SanitizeCloudBodyWithExtra(cleanMsg, extra...))
+	}
+	cleanCode := sanitizeOpCode(ctx, code)
+	opID := sanitizeOpID(ctx, w.opID)
 	t := decls[w.tool].Delete
 	what := i18n.T(t.what, t.whRU)
 	hint := i18n.T(w.hintEN, w.hintRU)
 	if w.hintEN == "" {
-		hint = i18n.Tf("Delete it in the console; if Cloud.ru keeps refusing, contact Cloud.ru support with its id %s and the operation %s.",
-			"Удалите его в личном кабинете; если Cloud.ru снова откажет, обратитесь в поддержку Cloud.ru с его id %s и операцией %s.", quoteCloud(w.ref), quoteCloud(w.opID))
+		if opID != "" {
+			hint = i18n.Tf("Delete it in the console; if Cloud.ru keeps refusing, contact Cloud.ru support with its id %s and the operation %s.",
+				"Удалите его в личном кабинете; если Cloud.ru снова откажет, обратитесь в поддержку Cloud.ru с его id %s и операцией %s.", quoteCloud(w.ref), quoteCloud(opID))
+		} else {
+			hint = i18n.Tf("Delete it in the console; if Cloud.ru keeps refusing, contact Cloud.ru support with its id %s.",
+				"Удалите его в личном кабинете; если Cloud.ru снова откажет, обратитесь в поддержку Cloud.ru с его id %s.", quoteCloud(w.ref))
+		}
 	}
-	if code == nil {
+	switch {
+	case cleanCode == nil && opID != "":
 		return clierrors.New(clierrors.CodeAPIError,
 			i18n.Tf("Cloud.ru did not delete %s %s: %s (operation %s)", "Cloud.ru не удалил %s %s: %s (операция %s)",
-				what, w.ref, quoted, quoteCloud(w.opID)), hint)
+				what, w.ref, quoted, quoteCloud(opID)), hint)
+	case cleanCode == nil:
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("Cloud.ru did not delete %s %s: %s", "Cloud.ru не удалил %s %s: %s",
+				what, w.ref, quoted), hint)
+	case opID != "":
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("Cloud.ru did not delete %s %s: %s (code %s, operation %s)", "Cloud.ru не удалил %s %s: %s (код %s, операция %s)",
+				what, w.ref, quoted, quoteCloud(fmt.Sprint(cleanCode)), quoteCloud(opID)), hint)
+	default:
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("Cloud.ru did not delete %s %s: %s (code %s)", "Cloud.ru не удалил %s %s: %s (код %s)",
+				what, w.ref, quoted, quoteCloud(fmt.Sprint(cleanCode))), hint)
 	}
-	return clierrors.New(clierrors.CodeAPIError,
-		i18n.Tf("Cloud.ru did not delete %s %s: %s (code %s, operation %s)", "Cloud.ru не удалил %s %s: %s (код %s, операция %s)",
-			what, w.ref, quoted, quoteCloud(fmt.Sprint(code)), quoteCloud(w.opID)), hint)
 }
 
 // opWatch is a deleteWatch whose operation is read by get and later by the

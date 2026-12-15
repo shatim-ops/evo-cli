@@ -167,10 +167,12 @@ func (s *Registry) handleVpcRoutes(ctx context.Context, args map[string]any) (st
 	if err != nil {
 		return errResult(err), true
 	}
+	candidates := s.snapshotStandaloneRouteDeletes(ctx, vpcID)
 	items, err := cli.ListRoutes(ctx, vpcID)
 	if err != nil {
 		return errResult(err), true
 	}
+	s.reconcileStandaloneRouteDeletes(ctx, vpcID, items, candidates)
 	out := make([]map[string]any, 0, len(items))
 	for _, m := range items {
 		out = append(out, map[string]any{"id": m["id"], "subnet": m["subnet"], "next_hop_type": m["nextHopType"], "status": m["status"]})
@@ -279,17 +281,28 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 			body["description"] = d
 		}
 		op, err := cli.CreateRoute(ctx, vpcID, body)
-		if err != nil || op.ID == "" {
-			if err == nil {
-				err = noID("operation")
-			}
+		var rawOpID, rawResID string
+		if op != nil {
+			rawOpID, rawResID = op.ID, op.ResourceID
+		}
+		if err != nil {
 			return lostCreate(ctx, "vpc_route_create", list, i18n.T("static route", "статический маршрут"), subnet, nil, "vpc_routes vpc_id="+vpcID, fmt.Errorf(i18n.T("create route: %w", "создание маршрута: %w"), err))
 		}
-		out := map[string]any{"status": "creating", "operation_id": op.ID, "note": i18n.T("Async — poll vpc_operation(operation_id).", "Асинхронно — опрашивайте evo vpc operation <operation_id>.")}
-		if op.ResourceID != "" {
-			out["route_id"] = op.ResourceID
+		if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
+			return lostCreate(ctx, "vpc_route_create", list, i18n.T("static route", "статический маршрут"), subnet, nil, "vpc_routes vpc_id="+vpcID, fmt.Errorf(i18n.T("create route: %w", "создание маршрута: %w"), noID("operation")))
 		}
-		nextStep(out, "vpc_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
+		out := map[string]any{"status": "creating", "operation_id": rawOpID}
+		if strings.TrimSpace(rawResID) != "" {
+			out["route_id"] = rawResID
+		}
+		if opID, ok := validCloudUUID(rawOpID); ok {
+			out["operation_id"] = opID
+			out["note"] = i18n.T("Async — poll vpc_operation(operation_id).", "Асинхронно — опрашивайте evo vpc operation <operation_id>.")
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		} else {
+			out["note"] = i18n.T("Async — check static routes with vpc_routes(vpc_id).", "Асинхронно — проверяйте маршруты через evo vpc routes.")
+			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+		}
 		return toJSON(out), false
 	}}, nil
 }
@@ -405,14 +418,18 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		if err != nil {
 			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
 		}
+		opID, _ := validCloudUUID(op.ID)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: op.ID}
-			return deleteOperationRefused(watch, msg, code)
+			diagOpID, _ := validCloudID(op.ID)
+			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: diagOpID}
+			return deleteOperationRefused(ctx, watch, msg, code)
 		}
-		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
-		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}
-		if op.ID != "" {
-			nextStep(out, "vpc_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
+		p.deleteDone = opID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
+		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": opID}
+		if opID != "" {
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		} else {
+			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
 		}
 		return toJSON(out), false
 	}

@@ -33,6 +33,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/verify"
 	"github.com/shatim-ops/evo-cli/internal/vmstage"
 )
 
@@ -908,6 +909,14 @@ func (d *noopToolsDeployer) Read(_ context.Context, name string) (vmstage.Stage,
 func (d *noopToolsDeployer) HostKeyFingerprint() string { return "SHA256:test" }
 func (d *noopToolsDeployer) Close() error               { return nil }
 
+func noopToolsProbe(_ context.Context, _ string, ports []int, _ time.Duration) []verify.ProbeResult {
+	res := make([]verify.ProbeResult, len(ports))
+	for i, p := range ports {
+		res[i] = verify.ProbeResult{Port: p, StatusCode: 200, Healthy: true, Protocol: "http"}
+	}
+	return res
+}
+
 type late408MCPCloud struct {
 	progressCloud
 	vm          *provision.VM
@@ -994,6 +1003,7 @@ func TestMCPDeploy_LateVisible408_PreviewAndExecutionShareSameUUID(t *testing.T)
 			Auth:      staticToken{},
 			Cloud:     cloud,
 			Deployer:  dep,
+			Probe:     noopToolsProbe,
 			StateDir:  dir,
 			SSHKeyPEM: []byte("fake-key"),
 			SSHPubKey: "ssh-ed25519 AAAA",

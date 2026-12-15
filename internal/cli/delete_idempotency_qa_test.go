@@ -271,6 +271,18 @@ func TestVpcRouteDelete_StandaloneReceiptCLI(t *testing.T) {
 
 			// Step 1: initial DELETE with --yes in the shared HOME/workdir.
 			code1, out1, errOut1 := runCLI(t, "", "vpc", "route-delete", vpcID, routeID, "--yes", "--json")
+			if omitVPCProject {
+				// PR #2909 hardened standaloneDeleteScope: a VPC response that omits
+				// projectId must stop before sending DELETE rather than trusting the
+				// mutable default project from config.
+				if code1 != 5 || deletes != 0 || len(w.rt.takeWrites()) != 0 {
+					t.Fatalf("minimal VPC without projectId must stop DELETE: code=%d deletes=%d out=%q err=%q", code1, deletes, out1, errOut1)
+				}
+				if !strings.Contains(errOut1, `"reason":"API_ERROR"`) || !strings.Contains(errOut1, "projectId") {
+					t.Fatalf("minimal VPC without projectId: want API_ERROR mentioning projectId, got err=%q", errOut1)
+				}
+				return
+			}
 			if code1 != 0 || deletes != 1 {
 				t.Fatalf("step 1: code=%d deletes=%d out=%q err=%q", code1, deletes, out1, errOut1)
 			}

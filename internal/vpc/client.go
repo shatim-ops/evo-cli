@@ -120,6 +120,25 @@ func (c *Client) apiError(status int, body []byte) error {
 	return ce
 }
 
+func (c *Client) sanitizeOperation(ctx context.Context, _ []byte, op *Operation) {
+	if op == nil || op.Error == nil {
+		return
+	}
+	if op.Error.Code == 0 && strings.TrimSpace(op.Error.Message) == "" {
+		return
+	}
+	extra := append([]string{c.token}, httpretry.ActiveSecretsFromContext(ctx)...)
+	if op.Error.Message != "" {
+		op.Error.Message = clierrors.SanitizeCloudBodyWithExtra(op.Error.Message, extra...)
+	}
+	if op.ID != "" {
+		op.ID = clierrors.SanitizeCloudIdentifier(op.ID, extra...)
+	}
+	if op.ResourceID != "" {
+		op.ResourceID = clierrors.SanitizeCloudIdentifier(op.ResourceID, extra...)
+	}
+}
+
 func (c *Client) doOperation(ctx context.Context, method, path string, body any) (*Operation, error) {
 	data, status, err := c.do(ctx, method, path, url.Values{}, body)
 	if err != nil {
@@ -132,6 +151,7 @@ func (c *Client) doOperation(ctx context.Context, method, path string, body any)
 	if err := json.Unmarshal(data, &op); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
 	}
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 
@@ -313,6 +333,7 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 	if err := json.Unmarshal(data, &op); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
 	}
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 

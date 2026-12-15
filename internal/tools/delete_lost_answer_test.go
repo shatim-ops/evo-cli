@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -53,6 +54,10 @@ func (w *lostDeleteWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if r.Method == http.MethodGet {
 		switch {
+		case r.URL.Path == "/v1/vpcs/"+lostDeleteParentID:
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(rec, `{"id":"`+lostDeleteParentID+`","name":"`+lostDeleteParentName+`","projectId":"`+dbaasProject+`"}`)
+			return rec.Result(), nil
 		case (w.tool == "sg_rule_delete" || w.tool == "close_ports") && r.URL.Path == "/api/v1/security-groups":
 			rec.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"fixture-group"}],"total":1}`, lostDeleteParentID)

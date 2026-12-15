@@ -2370,7 +2370,7 @@ func TestNetworkDeletePreviewImmutableReceipts(t *testing.T) {
 					StartedAt:       time.Now().Add(-time.Minute),
 				}
 				seedMC.DeleteMAC = seedMC.deleteMAC(eng)
-				seedKey := standaloneDeleteKey(seedMC)
+				seedKey := standaloneDeleteKey(seedMC.Tool, seedMC.ProjectID, seedMC.Target, seedMC.ID)
 				seedJSON, err := json.Marshal(seedMC)
 				if err != nil {
 					t.Fatal(err)
