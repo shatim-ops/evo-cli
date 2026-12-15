@@ -184,7 +184,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if _, isDelete := deleteOf(name); isDelete {
 			writes, counted := httpretry.Writes(ctx)
 			noMutation := counted && writes == 0 && !rec.Sent && !callSent(ctx)
-			if isErr && answerStateReadError(answer) {
+			if isErr && (answerStateReadError(answer) || answerBoundCleanupPending(answer)) {
 				if noMutation && r.hasOpenDeleteReceipt(ctx, dir, rec, eng) {
 					intent.Discard(rec)
 					return
@@ -2242,7 +2242,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 				var writeErr error
 				if !isErr && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
 					writeErr = intent.KeepFloatingIPRetained(in, remainingRet.IDs, remainingRet.Unknown, out)
-				} else if r.projectBound && isErr && answerBoundAbsentConfirmed(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
+				} else if r.projectBound && isErr && answerBoundAbsentConfirmed(answer) && !answerBoundCleanupPending(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
 					writeErr = r.recordBoundHeldDeletedOutcome(dir, in, remainingRet, boundHeldDeletedOutcome(in, out))
 				} else if !sameRetainedFloatingIP(in, remainingRet) {
 					writeErr = intent.SetFloatingIPRetainedInfo(in, remainingRet.IDs, remainingRet.Unknown)
@@ -2255,7 +2255,7 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			}
 		}
 		if isDelete && isErr {
-			if r.projectBound && answerBoundAbsentConfirmed(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
+			if r.projectBound && answerBoundAbsentConfirmed(answer) && !answerBoundCleanupPending(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
 				terminalOut := boundHeldDeletedOutcome(in, out)
 				terminalOut.CleanupPending = false
 				intent.Close(in, terminalOut)
@@ -2263,6 +2263,10 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 					r.settleCreatedByDelete(ctx, dir, done, args, terminalOut, eng)
 				}
 			}
+			forgetPending(ctx)
+			continue
+		}
+		if isDelete && out.CleanupPending {
 			forgetPending(ctx)
 			continue
 		}
@@ -2532,6 +2536,7 @@ const releasedFloatingIPIDsField = "_released_floating_ip_ids"
 const retainedFIPOnlyCleanupField = "_retained_fip_only_cleanup"
 const vmAlreadyDeletedField = "_vm_already_deleted"
 const boundAbsentConfirmedField = "_bound_absent_confirmed"
+const boundCleanupPendingField = "_bound_cleanup_pending"
 const stateReadErrorField = "_state_read_error"
 
 const s3VersionIDField = "_s3_version_id"
@@ -2619,6 +2624,16 @@ func answerBoundAbsentConfirmed(answer string) bool {
 		Confirmed bool `json:"_bound_absent_confirmed"`
 	}
 	return json.Unmarshal([]byte(answer), &result) == nil && result.Confirmed
+}
+
+func answerBoundCleanupPending(answer string) bool {
+	if !strings.Contains(answer, `"`+boundCleanupPendingField+`"`) {
+		return false
+	}
+	var result struct {
+		Pending bool `json:"_bound_cleanup_pending"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.Pending
 }
 
 func answerStateReadError(answer string) bool {
@@ -2789,6 +2804,7 @@ func withoutAPIStatus(answer string) string {
 		!strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) &&
 		!strings.Contains(answer, `"`+vmAlreadyDeletedField+`"`) &&
 		!strings.Contains(answer, `"`+boundAbsentConfirmedField+`"`) &&
+		!strings.Contains(answer, `"`+boundCleanupPendingField+`"`) &&
 		!strings.Contains(answer, `"`+stateReadErrorField+`"`) &&
 		!strings.Contains(answer, `"`+s3VersionIDField+`"`) {
 		return answer
@@ -2807,6 +2823,7 @@ func withoutAPIStatus(answer string) string {
 	delete(m, retainedFIPOnlyCleanupField)
 	delete(m, vmAlreadyDeletedField)
 	delete(m, boundAbsentConfirmedField)
+	delete(m, boundCleanupPendingField)
 	delete(m, stateReadErrorField)
 	delete(m, s3VersionIDField)
 	return toJSON(m)

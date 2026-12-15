@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -511,6 +512,9 @@ func TestDestroy_ActiveVMDelete404StillListed_RequiresCompleteListConfirmation(t
 	err1 := eng.Destroy(ctx, DestroyOptions{Force: true, Result: &res1})
 	if err1 == nil || !stderrors.Is(err1, ErrDeletionUnconfirmed) {
 		t.Fatalf("step 1 want ErrDeletionUnconfirmed on contradictory DELETE 404 + LIST running, got %v (res=%+v)", err1, res1)
+	}
+	if errMsg := err1.Error(); !strings.Contains(errMsg, "404") || strings.Contains(errMsg, "accepted the deletion") || strings.Contains(errMsg, "after 40ms") {
+		t.Fatalf("step 1 contradictory DELETE 404 must report 404 contradiction rather than accepted poll timeout, got: %s", errMsg)
 	}
 	if res1.VMAlreadyDeleted {
 		t.Fatalf("step 1 must not mark VMAlreadyDeleted when list still contains VM: %+v", res1)

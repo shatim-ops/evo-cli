@@ -3734,6 +3734,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// project VM list plus GET 404 confirm the VM is now gone, continue deferred
 	// cleanup of the allowed project's own recorded resources (e.g. evo FIP A
 	// and state.json) instead of closing history while leaving FIP A unreleased.
+	boundCleanupPending := false
 	if target == nil && s.projectBound && vmID != "" && idScan.canConfirmAbsence() && s.hasOpenDeleteForTarget(ctx, projectID, vmID, "", eng) {
 		sfBound, sfErr := state.Read(statePath)
 		if sfErr != nil {
@@ -3741,13 +3742,20 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		var rec state.DeploymentRecord
 		recorded := false
+		hasUnresolvedAddress := len(floatingip.Of(sfBound, projectID, "", vmID)) > 0
 		for _, d := range sfBound.Deployments {
 			if sameResourceID(d.VMID, vmID) {
-				recorded, rec = true, d
-				break
+				if !recorded {
+					recorded, rec = true, d
+				}
+				if d.LegacyFloatingIPPending || eng.HasUnresolvedLegacyFloatingIP(&d) || len(floatingip.Of(sfBound, projectID, d.VMName, vmID)) > 0 {
+					hasUnresolvedAddress = true
+				}
 			}
 		}
-		if recorded && len(floatingip.Of(sfBound, projectID, rec.VMName, vmID)) == 0 && !rec.LegacyFloatingIPPending {
+		if hasUnresolvedAddress {
+			boundCleanupPending = true
+		} else if recorded {
 			if engine.RecordedCleanupProject(sfBound, &rec) != projectID ||
 				eng.CheckDestroyReceipt(sfBound, &rec, projectID) != nil ||
 				eng.VisibleToThisKey(ctx, rec) != nil {
@@ -3782,10 +3790,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// mark the internal absence proof separately from public H9
 			// NOT_FOUND so settleHeld never confuses local errors (e.g.
 			// unreadable state.json) or rows without valid unique IDs with
-			// confirmed deletion.
+			// confirmed deletion. Keep cleanup completion separate from VM
+			// absence when unresolved local address records remain.
 			fields := map[string]any{}
 			if vmID != "" && idScan.canConfirmAbsence() {
 				fields[boundAbsentConfirmedField] = true
+				if boundCleanupPending {
+					fields[boundCleanupPendingField] = true
+				}
 			}
 			return answered(errAnswer(boundDeleteNotFound("destroy", ref), fields), true), nil
 		}
@@ -4260,7 +4272,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				} else if _, confirmedAbsent := eng.ListedVMInProject(ctx, projectID, target.ID); confirmedAbsent {
 					alreadyGone = true
 				} else {
-					return s.destroyUnconfirmed(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, beforeDeleteRetained, args), true
+					return s.destroyDelete404Unconfirmed(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, beforeDeleteRetained, args), true
 				}
 			} else if engine.IsNotDeletableYet(err) {
 				// Cloud.ru refused the delete in the VM's state: the state it
@@ -5093,9 +5105,19 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 // release_ip=true would release the address the user kept (Cursor review of
 // PR #89).
 func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, retained engine.PriorRetainedFIP, args map[string]any) string {
-	recorded, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
 	msg := i18n.Tf("Cloud.ru accepted deletion of VM %q but it is still listed. Its floating IP and port rules have been kept.",
 		"Cloud.ru принял запрос на удаление ВМ %q, но ВМ по-прежнему в списке. Её floating IP и правила портов сохранены.", target.ID)
+	return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, fipRec, keepFIP, retained, args, msg)
+}
+
+func (s *Registry) destroyDelete404Unconfirmed(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, retained engine.PriorRetainedFIP, args map[string]any) string {
+	msg := i18n.Tf("Cloud.ru returned 404 (not found) on DELETE for VM %q, but the project VM list could not confirm that the VM is gone. Its floating IP, port rules, and local records have been kept.",
+		"Cloud.ru вернул 404 (не найдена) на DELETE ВМ %q, но по списку ВМ проекта не удалось подтвердить её отсутствие. Её floating IP, правила портов и локальные записи сохранены.", target.ID)
+	return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, fipRec, keepFIP, retained, args, msg)
+}
+
+func (s *Registry) destroyUnconfirmedWithMessage(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, retained engine.PriorRetainedFIP, args map[string]any, msg string) string {
+	recorded, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
 	check := s.checkVMHint(ctx, target.ID)
 	hint := check + " " + destroyRetry(ctx, target.ID, args, false)
 	switch {

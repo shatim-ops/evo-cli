@@ -351,14 +351,13 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 					}
 					e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
 				} else {
-					t := e.timings()
-					e.Printer.StepDone(i18n.Tf("VM deletion requested (not confirmed within %s)",
-						"Удаление ВМ запрошено (подтверждения за %s не было)", t.DestroyPollTimeout))
+					e.Printer.Warning(i18n.T("DELETE VM returned 404, but the project VM list could not confirm that the VM is gone",
+						"DELETE ВМ вернул 404, но по списку ВМ проекта не удалось подтвердить отсутствие ВМ"))
 					stateFile.UpsertDeployment(*active)
 					if err := state.Write(statePath, stateFile); err != nil {
 						return err
 					}
-					return deletionUnconfirmed(active.VMID, t.DestroyPollTimeout)
+					return deletion404Unconfirmed(active.VMID)
 				}
 			} else {
 				// The VM is still there: the record keeps saying what it was.
@@ -669,6 +668,15 @@ func deletionUnconfirmed(vmID string, waited time.Duration) error {
 			"Cloud.ru принял удаление ВМ %s, но через %s она всё ещё есть; её floating IP и правила портов оставлены, запись о развёртывании сохранена (destroying)", vmID, waited),
 		i18n.Tf("While the VM exists, it and its floating IP are billed. Check it with 'evo vm get %s' and re-run 'evo destroy': once the VM is gone it releases the floating IP and closes the ports.",
 			"Пока ВМ существует, она и её floating IP оплачиваются. Проверьте её: 'evo vm get %s' — и повторите 'evo destroy': когда ВМ не станет, он освободит floating IP и закроет порты.", vmID),
+		ErrDeletionUnconfirmed)
+}
+
+func deletion404Unconfirmed(vmID string) error {
+	return clerrors.Wrap(clerrors.CodeAPIError,
+		i18n.Tf("Cloud.ru returned 404 (not found) on DELETE for VM %s, but the project VM list could not confirm that the VM is gone; its floating IP, port rules, and local deployment record are kept (destroying)",
+			"Cloud.ru вернул 404 (не найдена) на DELETE ВМ %s, но по списку ВМ проекта не удалось подтвердить её отсутствие; её floating IP, правила портов и локальная запись о развёртывании сохранены (destroying)", vmID),
+		i18n.Tf("Check VM %s with 'evo vm list' and 'evo vm get %s', then re-run 'evo destroy' once the cloud state converges.",
+			"Проверьте ВМ %s командами 'evo vm list' и 'evo vm get %s', затем повторите 'evo destroy', когда состояние облака стабилизируется.", vmID, vmID),
 		ErrDeletionUnconfirmed)
 }
 

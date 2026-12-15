@@ -214,3 +214,45 @@ func TestIntent_HeldThroughADeclaredContinuation(t *testing.T) {
 		t.Errorf("after the repeat finished the VM: %+v", left)
 	}
 }
+
+// A held destroy receipt must remain open whenever a continuation reports
+// cleanup_pending=true (even when no separate retained user floating IP is
+// tracked) and close only after cleanup completes.
+func TestIntent_HeldDestroyRemainsOpenWhileCleanupPending(t *testing.T) {
+	const goesOn = `{"status":"deleting","vm_id":"` + resMine + `","cleanup_pending":true,"next_tool":"destroy","next_args":{"vm_id":"` + resMine + `","confirmed":true}}`
+	step := map[string]any{"vm_id": resMine, "confirmed": true}
+	for _, pendingAns := range []struct {
+		name, answer string
+	}{
+		{"already_deleted with cleanup_pending", `{"status":"already_deleted","deleted_vm":"` + resMine + `","vm_id":"` + resMine + `","cleanup_pending":true}`},
+		{"ok with cleanup_pending", `{"status":"ok","deleted_vm":"` + resMine + `","vm_id":"` + resMine + `","cleanup_pending":true}`},
+	} {
+		t.Run(pendingAns.name, func(t *testing.T) {
+			r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+			eng, _ := r.newEngine(nil)
+			t.Chdir(eng.StateDir)
+			dir := intent.Dir(eng.StateDir)
+			end, err := r.beginIntent(context.Background(), "destroy", step)
+			if err != nil {
+				t.Fatal(err)
+			}
+			end(goesOn)
+			before := intent.Pending(dir)
+			if len(before) != 1 || !before[0].Held {
+				t.Fatalf("expected 1 held destroy receipt, got %+v", before)
+			}
+			heldID := before[0].ID
+
+			r.settleHeld(context.Background(), "destroy", step, pendingAns.answer, false)
+			mid := intent.Pending(dir)
+			if len(mid) != 1 || mid[0].ID != heldID || !mid[0].Held {
+				t.Fatalf("held destroy receipt closed prematurely on cleanup_pending=true: got %+v", mid)
+			}
+
+			r.settleHeld(context.Background(), "destroy", step, `{"status":"already_deleted","deleted_vm":"`+resMine+`"}`, false)
+			if after := intent.Pending(dir); len(after) != 0 {
+				t.Fatalf("held destroy receipt did not close after cleanup completed: got %+v", after)
+			}
+		})
+	}
+}
