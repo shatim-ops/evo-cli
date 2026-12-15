@@ -2404,6 +2404,55 @@ func (s *Registry) deployFloatingIPChangedAnswerWithNames(ctx context.Context, a
 	return toJSON(m), true
 }
 
+// deployTargetMismatchBeforeFIP reports whether the confirmed deploy target
+// already differs from expectedTarget (action, VM ID/name, project, compose
+// hash, or create/update parameters). When true, deployFloatingIPChangedSincePreview
+// defers to eng.Deploy so ErrDeployTargetChanged produces the canonical
+// target_changed_since_consent=true preview even if the floating IP also changed.
+func deployTargetMismatchBeforeFIP(args map[string]any, eng *engine.Engine, force bool, want *engine.DeployTarget, u *engine.DeployUpdate) bool {
+	if want == nil {
+		return false
+	}
+	actualAction := "create"
+	actualVMID := ""
+	actualVMName := ""
+	actualProject := projectscope.Canonical(eng.Config.ProjectID)
+	if u != nil {
+		actualAction = "update"
+		actualVMID = u.Deployment.VMID
+		actualProject = projectscope.Canonical(u.ProjectID)
+	} else {
+		if eng.HasPendingDeployAttempts() {
+			return true
+		}
+		actualVMName = eng.DeployVMName()
+	}
+	if want.Action != actualAction ||
+		want.VMID != actualVMID ||
+		(want.ProjectID != "" && projectscope.Canonical(want.ProjectID) != actualProject) ||
+		(want.Cidr != "" && sgrules.Source(stringArg(args, "cidr")) != want.Cidr) ||
+		want.Force != force {
+		return true
+	}
+	if want.Action == "create" {
+		if want.VMName == "" || want.VMName != actualVMName ||
+			want.Flavor != eng.Config.Flavor ||
+			want.Region != eng.Config.Region ||
+			want.Image != eng.Config.Image ||
+			want.ImageID != eng.Config.ImageID ||
+			want.DiskSize != eng.Config.DiskSize ||
+			want.SecurityGroup != eng.Config.SecurityGroup {
+			return true
+		}
+	}
+	if want.ComposeHash != "" {
+		if proj, err := compose.Parse(eng.Config.ComposeFile); err != nil || proj.Hash != want.ComposeHash {
+			return true
+		}
+	}
+	return false
+}
+
 // deployFloatingIPChangedSincePreview checks whether the floating IP choice
 // for a confirmed deploy drifted from the preview approved by expectedTarget
 // (for example, when the preview's ListFloatingIPs timed out and the confirmed
@@ -2415,10 +2464,14 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	if expectedTarget == nil || expectedTarget.FIPSig == "" {
 		return nil, "", false
 	}
+	u := eng.DeployUpdateOf(force)
+	if deployTargetMismatchBeforeFIP(args, eng, force, expectedTarget, u) {
+		return nil, "", false
+	}
 	priorSig := expectedTarget.FIPSig
 	var currentSig string
 	var currentChoice engine.FIPChoice
-	if u := eng.DeployUpdateOf(force); u != nil {
+	if u != nil {
 		if slices.Contains(u.Creates, "floating_ip") {
 			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, u.Deployment.VMID, u.Deployment.VMName, u.Deployment.FloatingIPID)
 			currentChoice = fip.Choice()
@@ -3170,10 +3223,14 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		}
 	}
 	fipID := ""
+	fipOwned := adoptRec != nil && adoptRec.FloatingIPOwned
 	fipExternal := adoptRec != nil && adoptRec.FloatingIPExternal
 	if bootFIP != nil {
 		fipID = bootFIP.ID
 		fipExternal = false
+		if adopted == nil {
+			fipOwned = true
+		}
 	}
 
 	// saveState records the VM in the local state, so status and destroy
@@ -3205,7 +3262,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				SSHKeyFingerprint:  localKeyFingerprint,
 				Status:             status,
 				FloatingIPID:       fipID,
-				FloatingIPOwned:    fipID != "" && !fipExternal,
+				FloatingIPOwned:    fipID != "" && !fipExternal && fipOwned,
 				FloatingIPExternal: fipExternal,
 				SecurityGroupID:    ports.SecurityGroupID,
 				SecurityGroupPorts: ports.SecurityGroupPorts,
@@ -3431,6 +3488,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if persist, ok := floatingip.AsPersist(err); ok {
 						if persist.FIP != nil && persist.FIP.ID != "" {
 							fipID = persist.FIP.ID
+							fipOwned = true
 							fipExternal = false
 						}
 						serr := saveState(vm.ID, "provisioned", assigned.IP)
@@ -3449,9 +3507,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 						return errAnswer(clierrors.New(reason, msg, ""), fields), true
 					}
 					if assigned.External {
-						publicIP, fipID, fipExternal, fipErr = assigned.IP, "", true, err
+						publicIP, fipID, fipOwned, fipExternal, fipErr = assigned.IP, "", false, true, err
 					} else {
-						publicIP, fipID, fipExternal, fipErr = assigned.IP, assigned.ID, false, err
+						publicIP, fipID, fipOwned, fipExternal, fipErr = assigned.IP, assigned.ID, assigned.ID != "", false, err
 					}
 				}
 				if ctx.Err() != nil {
@@ -4235,6 +4293,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if d.FloatingIPID != "" {
 					fipRec.FloatingIPID = d.FloatingIPID
 					fipRec.FloatingIPOwned = d.FloatingIPOwned
+					fipRec.FloatingIPUnconfirmed = d.FloatingIPUnconfirmed
 					fipRec.FloatingIPExternal = false
 				} else if d.FloatingIPExternal && fipRec.FloatingIPID == "" {
 					fipRec.FloatingIPExternal = true
@@ -4351,10 +4410,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// The saved address, including its absence, is part of the receipt ID.
 	if fipRec.VMIP == "" && keptFIP == "" && !hasPriorIPDecision {
 		addr := firstNonEmptyStr(target.FloatingIP, target.PublicIP)
-		// An address found only on a VM this directory did not record is
-		// released when evo made it; one the user reserved stays unless
-		// release_ip=true was asked for (release QA, B-lifecycle 5).
-		if addr != "" && !recordedHere && !explicitRelease && releaseIP {
+		// An address observed only on the VM without a recorded floating IP in
+		// local state (whether the VM is unrecorded here or was saved without
+		// a floating IP, e.g. provision with a refused boot FIP) is released
+		// only when evo provenance is proved; otherwise it stays unless
+		// release_ip=true was asked for explicitly (release QA, B-lifecycle 5).
+		if addr != "" && fipRec.FloatingIPID == "" && !explicitRelease && releaseIP {
 			evoMade := false
 			receiptBlocked := false
 			fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
@@ -4367,7 +4428,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					evoMade = false
 					break
 				}
-				if provision.IsEvoFIPOf(f.Name, target.ID, target.Name) || floatingip.ConfirmedByReceipt(fips, f, trackedRequests, projectID, floatingip.FreeOrOf(target.ID)) {
+				if provision.IsEvoFIPOf(f.Name, target.ID, target.Name) ||
+					(fipRec.VMName != "" && fipRec.VMName != target.Name && provision.IsEvoFIPOf(f.Name, target.ID, fipRec.VMName)) ||
+					floatingip.ConfirmedByReceipt(fips, f, trackedRequests, projectID, floatingip.FreeOrOf(target.ID)) {
 					evoMade = true
 				}
 			}

@@ -184,7 +184,7 @@ var (
 	deployPinDiskMu     sync.Mutex
 )
 
-const deployPreviewTokenTTL = 30 * time.Minute
+const deployPreviewTokenTTL = defaultPreviewSigTTL
 
 type deployPinKey struct {
 	scope       string
@@ -335,7 +335,7 @@ func (r *Registry) issueDeployPreview(key deployPinKey, target engine.DeployTarg
 	if err != nil {
 		return "", err
 	}
-	now := time.Now().UTC()
+	now := clock.Now().UTC()
 	r.deployPinMu.Lock()
 	if r.deployPins == nil {
 		r.deployPins = make(map[deployPinKey]deployPinEntry)
@@ -402,7 +402,7 @@ func (r *Registry) issueDeployPreview(key deployPinKey, target engine.DeployTarg
 // preview pin) and removes the persisted disk marker when no unconsumed
 // previews remain for that disk key. Any filesystem error fails closed.
 func (r *Registry) redeemDeployPreview(key deployPinKey, token string, hasComposeHash bool) (target *engine.DeployTarget, needFresh bool, fsErr error) {
-	now := time.Now().UTC()
+	now := clock.Now().UTC()
 	if token != "" {
 		r.deployPinMu.Lock()
 		r.pruneExpiredDeployTokensLocked(now)
@@ -487,10 +487,12 @@ func (r *Registry) redeemDeployPreview(key deployPinKey, token string, hasCompos
 		}
 		return nil, false, nil
 	}
+	tokenAlive := true
 	if entry.token != "" {
+		_, tokenAlive = r.deployTokens[entry.token]
 		delete(r.deployTokens, entry.token)
 	}
-	if entry.ambiguous || entry.requireToken {
+	if !tokenAlive || entry.ambiguous || entry.requireToken {
 		r.deployPins[key] = deployPinEntry{ambiguous: true, requireToken: true}
 		r.deployPinMu.Unlock()
 		return nil, true, nil
@@ -693,7 +695,7 @@ func saveCLIDeployToken(stateDir, token string, entry persistedCLIDeployToken) e
 	if err := config.WriteFileAtomic(filepath.Join(dir, cliDeployTokenFile(token)), data, 0o600); err != nil {
 		return err
 	}
-	pruneExpiredCLIDeployTokensLocked(dir, time.Now().UTC())
+	pruneExpiredCLIDeployTokensLocked(dir, clock.Now().UTC())
 	return nil
 }
 

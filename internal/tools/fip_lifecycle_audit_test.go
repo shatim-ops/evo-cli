@@ -22,6 +22,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -1108,4 +1109,277 @@ func TestDeployApply_MCPDirectConfirmed_OccupiedFIP_StopsBeforeCreateVM(t *testi
 	if len(fips) != 2 || fips[1].Name != wantNext {
 		t.Fatalf("cloud FIPs = %+v, want second FIP named %q", fips, wantNext)
 	}
+}
+
+type bootFIP400ProvisionCloud struct {
+	*vmListWithFIPCloud
+	failCreateFIP atomic.Bool
+}
+
+func (c *bootFIP400ProvisionCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	if c.failCreateFIP.Load() {
+		return nil, clierrors.Wrap(clierrors.CodeAPIError, "bad request", "", &provision.StatusError{Status: 400, Body: `{"message":"bad request"}`})
+	}
+	return c.vmListWithFIPCloud.CreateFloatingIP(ctx, req)
+}
+
+// MCP provision(wait=false) when boot FIP creation returns HTTP 400 creates
+// the VM without attach_external_ip_id and saves a local record without
+// FloatingIPID or FloatingIPOwned. If a foreign user FIP is later attached to
+// that VM, default MCP destroy (without explicit release_ip=true) must delete
+// the VM (1) and keep the foreign FIP (0 DELETEs), whereas explicit
+// release_ip=true or an evo-owned FIP releases it (1 DELETE).
+func TestProvisionWaitFalseBootFIP400_ForeignFIPPreservedOnDestroy(t *testing.T) {
+	runScenario := func(t *testing.T, attachedFIPName string, destroyArgs map[string]any, wantFIPDeletes int, wantPreviewSubstr string) {
+		t.Helper()
+		base := &faultCloud{}
+		cloud := &bootFIP400ProvisionCloud{vmListWithFIPCloud: &vmListWithFIPCloud{faultCloud: base}}
+		cloud.failCreateFIP.Store(true)
+		r, dir := faultToolsRegistryOver(t, cloud)
+
+		provText, provErr := r.handlers["provision"](context.Background(), map[string]any{
+			"name":      "web",
+			"wait":      false,
+			"confirmed": true,
+		})
+		if provErr {
+			t.Fatalf("provision(wait=false) failed: %s", provText)
+		}
+		var provOut map[string]any
+		if err := json.Unmarshal([]byte(provText), &provOut); err != nil {
+			t.Fatal(err)
+		}
+		vmID, _ := provOut["vm_id"].(string)
+		if vmID == "" {
+			t.Fatalf("provision returned empty vm_id: %s", provText)
+		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := sf.FindDeployment(vmID)
+		if rec == nil || rec.FloatingIPID != "" || rec.FloatingIPOwned {
+			t.Fatalf("state after boot-FIP-400 provision = %+v, want empty FloatingIPID and FloatingIPOwned=false", rec)
+		}
+
+		// Later, a floating IP is attached to this VM in the cloud.
+		attachedFIPID := faultID(0x88)
+		base.mu.Lock()
+		for i := range base.vms {
+			if base.vms[i].ID == vmID {
+				base.vms[i].Status = "active"
+				base.vms[i].FIPID = attachedFIPID
+			}
+		}
+		base.fips = append(base.fips, faultFIP{
+			ID:    attachedFIPID,
+			Name:  attachedFIPName,
+			IP:    "203.0.113.77",
+			State: "in_use",
+			VMID:  vmID,
+		})
+		base.mu.Unlock()
+
+		prevArgs := maps.Clone(destroyArgs)
+		prevArgs["vm_id"] = vmID
+		prevText, _ := r.handlers["destroy"](context.Background(), prevArgs)
+		if !strings.Contains(prevText, wantPreviewSubstr) {
+			t.Fatalf("destroy preview = %s, want substring %q", prevText, wantPreviewSubstr)
+		}
+
+		execArgs := maps.Clone(prevArgs)
+		execArgs["confirmed"] = true
+		delText, delErr := r.handlers["destroy"](context.Background(), execArgs)
+		if delErr {
+			t.Fatalf("destroy failed: %s", delText)
+		}
+
+		vmDeletes, fipDeletes := 0, 0
+		for _, call := range base.callLog() {
+			switch call {
+			case "DeleteVM":
+				vmDeletes++
+			case "DeleteFloatingIP":
+				fipDeletes++
+			}
+		}
+		if vmDeletes != 1 || fipDeletes != wantFIPDeletes {
+			t.Fatalf("DELETE counts = (VM:%d, FIP:%d), want (VM:1, FIP:%d); calls=%v; answer=%s",
+				vmDeletes, fipDeletes, wantFIPDeletes, base.callLog(), delText)
+		}
+	}
+
+	t.Run("default_destroy_keeps_foreign_fip", func(t *testing.T) {
+		runScenario(t, "corp-user-fip", map[string]any{}, 0, "will be kept")
+	})
+
+	t.Run("explicit_release_ip_true_deletes_foreign_fip", func(t *testing.T) {
+		runScenario(t, "corp-user-fip", map[string]any{"release_ip": true}, 1, "will be released")
+	})
+
+	t.Run("default_destroy_deletes_evo_named_fip", func(t *testing.T) {
+		runScenario(t, provision.DefaultBootFIPName("web"), map[string]any{}, 1, "will be released")
+	})
+}
+
+// D135: MCP deploy preview tokens expire at exactly 15 minutes for both create
+// and update flows — valid at 14m59s, expired at 15m01s returning
+// confirmation_required with a refreshed preview, new 32-hex preview_token,
+// and 0 paid writes.
+func TestMCPDeploy_PreviewTokenTTL15Minutes_CreateAndUpdate(t *testing.T) {
+	baseNow := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	newDeployWorld := func(t *testing.T, composeBody string) (*Registry, *createConfirmMCPCloud, *countingDeployer, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		composeFile := filepath.Join(dir, "docker-compose.yml")
+		if err := os.WriteFile(composeFile, []byte(composeBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := provisionCfg
+		cfg.ProjectName = "ttl-app"
+		cfg.ComposeFile = composeFile
+		cfg.ImageID = "img-1"
+		cfg.Region = faultZone
+		cloud := &createConfirmMCPCloud{progressCloud: progressCloud{id: faultID(0x91), fields: keyImageFields}}
+		dep := &countingDeployer{}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:    cfg,
+				Auth:      staticToken{},
+				Cloud:     cloud,
+				Deployer:  dep,
+				Probe:     noopToolsProbe,
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: "ssh-ed25519 AAAA",
+				Printer:   output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				Timings:   engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, SettleDelay: time.Millisecond, VerifyTimeout: time.Millisecond},
+			}, nil
+		})
+		r.SetStateDir(dir)
+		return r, cloud, dep, dir, composeFile
+	}
+
+	t.Run("create_valid_at_14m59s_and_expired_at_15m01s", func(t *testing.T) {
+		now := baseNow
+		oldNow := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldNow })
+
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		// 14m59s: token is still valid and create succeeds.
+		rValid, cloudValid, _, _, _ := newDeployWorld(t, "services:\n  web:\n    image: nginx:alpine\n")
+		prevText, prevErr := rValid.handlers["deploy"](ctx, map[string]any{})
+		prevObj := decode(t, prevText)
+		tokValid, _ := prevObj["preview_token"].(string)
+		if !prevErr || prevObj["status"] != "confirmation_required" || !isHexDeployToken(tokValid) {
+			t.Fatalf("create preview = %s (err=%t)", prevText, prevErr)
+		}
+		now = baseNow.Add(14*time.Minute + 59*time.Second)
+		okText, okErr := rValid.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tokValid})
+		if okErr || cloudValid.createCalls != 1 {
+			t.Fatalf("create confirm at 14m59s = %s (err=%t, createCalls=%d), want success with 1 VM", okText, okErr, cloudValid.createCalls)
+		}
+
+		// 15m01s: token is expired -> confirmation_required, refreshed preview, new 32-hex token, 0 writes.
+		now = baseNow
+		rExp, cloudExp, _, _, _ := newDeployWorld(t, "services:\n  web:\n    image: nginx:alpine\n")
+		expPrevText, expPrevErr := rExp.handlers["deploy"](ctx, map[string]any{})
+		expPrevObj := decode(t, expPrevText)
+		tok1, _ := expPrevObj["preview_token"].(string)
+		if !expPrevErr || expPrevObj["status"] != "confirmation_required" || !isHexDeployToken(tok1) {
+			t.Fatalf("create preview 2 = %s (err=%t)", expPrevText, expPrevErr)
+		}
+		now = baseNow.Add(15*time.Minute + time.Second)
+		expiredText, expiredErr := rExp.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		expiredObj := decode(t, expiredText)
+		tok2, _ := expiredObj["preview_token"].(string)
+		if !expiredErr || expiredObj["status"] != "confirmation_required" || !isHexDeployToken(tok2) || tok2 == tok1 {
+			t.Fatalf("create confirm at 15m01s = %s (err=%t), want expired confirmation_required with fresh 32-hex token", expiredText, expiredErr)
+		}
+		if cloudExp.createCalls != 0 {
+			t.Fatalf("expired create preview made %d CreateVM calls, want 0", cloudExp.createCalls)
+		}
+	})
+
+	t.Run("update_valid_at_14m59s_and_expired_at_15m01s", func(t *testing.T) {
+		now := baseNow
+		oldNow := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldNow })
+
+		ctx := WithDeployScope(context.Background(), "stdio")
+		r, cloud, dep, dir, composeFile := newDeployWorld(t, "services:\n  web:\n    image: nginx:1.26\n")
+		sf := &state.File{
+			Version: state.CurrentVersion,
+			Deployments: []state.DeploymentRecord{{
+				ID:                    cloud.id,
+				VMID:                  cloud.id,
+				VMName:                "evo-ttl-app",
+				VMIP:                  "203.0.113.50",
+				FloatingIPID:          "fip-existing",
+				FloatingIPOwned:       true,
+				ProjectID:             provisionCfg.ProjectID,
+				Region:                faultZone,
+				SSHUser:               "ubuntu",
+				SSHHostKeyFingerprint: "SHA256:fake",
+				Status:                "running",
+				ComposePath:           composeFile,
+				ComposeHash:           "old-hash-v1",
+				DeployedHash:          "old-hash-v1",
+				CreatedAt:             baseNow.Add(-time.Hour),
+				UpdatedAt:             baseNow.Add(-time.Hour),
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		// 14m59s: update preview token is valid and deploys.
+		prev1Text, prev1Err := r.handlers["deploy"](ctx, map[string]any{})
+		prev1 := decode(t, prev1Text)
+		tok1, _ := prev1["preview_token"].(string)
+		if !prev1Err || prev1["status"] != "confirmation_required" || prev1["update"] != true || !isHexDeployToken(tok1) {
+			t.Fatalf("update preview 1 = %s (err=%t)", prev1Text, prev1Err)
+		}
+		now = baseNow.Add(14*time.Minute + 59*time.Second)
+		okText, okErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		if okErr || dep.uploads.Load() != 1 {
+			t.Fatalf("update confirm at 14m59s = %s (err=%t, uploads=%d), want success with 1 upload", okText, okErr, dep.uploads.Load())
+		}
+
+		// Modify compose for second update; at 15m01s the preview token is expired.
+		if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:1.27\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		now = baseNow.Add(20 * time.Minute)
+		prev2Text, prev2Err := r.handlers["deploy"](ctx, map[string]any{})
+		prev2 := decode(t, prev2Text)
+		tok2, _ := prev2["preview_token"].(string)
+		if !prev2Err || prev2["status"] != "confirmation_required" || prev2["update"] != true || !isHexDeployToken(tok2) {
+			t.Fatalf("update preview 2 = %s (err=%t)", prev2Text, prev2Err)
+		}
+		now = baseNow.Add(35*time.Minute + time.Second)
+		expText, expErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok2})
+		expObj := decode(t, expText)
+		tok3, _ := expObj["preview_token"].(string)
+		if !expErr || expObj["status"] != "confirmation_required" || expObj["update"] != true || !isHexDeployToken(tok3) || tok3 == tok2 {
+			t.Fatalf("update confirm at 15m01s = %s (err=%t), want expired confirmation_required with fresh 32-hex token", expText, expErr)
+		}
+		if dep.uploads.Load() != 1 || cloud.createCalls != 0 {
+			t.Fatalf("expired update preview performed writes: uploads=%d createCalls=%d", dep.uploads.Load(), cloud.createCalls)
+		}
+	})
+}
+
+type countingDeployer struct {
+	noopToolsDeployer
+	uploads atomic.Int32
+}
+
+func (d *countingDeployer) Upload(ctx context.Context, files []deploy.FileEntry) error {
+	d.uploads.Add(1)
+	return d.noopToolsDeployer.Upload(ctx, files)
 }

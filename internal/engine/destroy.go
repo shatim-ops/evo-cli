@@ -789,10 +789,10 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	if err := e.CheckRecordedFIPReceiptConflict(ctx, rec, lost...); err != nil {
 		return false, "", err
 	}
-	if explicitRelease || rec.FloatingIPOwned || rec.FloatingIPUnconfirmed {
+	if explicitRelease || rec.FloatingIPOwned {
 		return false, "", nil
 	}
-	requireProvenance := rec.Source == state.SourceDeployApply || rec.VMName != ""
+	requireProvenance := rec.Source == state.SourceDeployApply || rec.VMName != "" || rec.FloatingIPUnconfirmed
 	card, gerr := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
 	if refusedToken(gerr) && ctx.Err() == nil {
 		e.refreshTokenForRetry(ctx)
@@ -939,7 +939,14 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 	if proved != nil {
 		rec.LegacyFloatingIPPending = false
 		rec.FloatingIPID, rec.VMIP = proved.ID, proved.IPAddress
-		rec.FloatingIPOwned = true
+		vmName := rec.VMName
+		if vmName == "" && vm != nil && rec.VMID != "" && vm.ID == rec.VMID {
+			vmName = vm.Name
+		}
+		if provision.IsEvoFIPOf(proved.Name, rec.VMID, vmName) ||
+			floatingip.ConfirmedByReceipt(fips, proved, lost, e.projectOf(rec), floatingip.FreeOrOf(rec.VMID)) {
+			rec.FloatingIPOwned = true
+		}
 		return nil
 	}
 	if resolution != nil {

@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -2285,6 +2286,7 @@ func TestDestroy_FirstDeleteOfUnconfirmedFIPVerifiesOwnershipBeforeDelete(t *tes
 				VMName:                "evo-app",
 				VMIP:                  "203.0.113.214",
 				FloatingIPID:          fipID,
+				FloatingIPOwned:       true,
 				FloatingIPUnconfirmed: true,
 				ProjectID:             eng.Config.ProjectID,
 				SSHUser:               "ubuntu",
@@ -3025,6 +3027,7 @@ func TestDeployThenDestroy_AttachConflictingOwnerRefsBlocksSSHAndFIPDelete(t *te
 					VMName:                "evo-app",
 					VMIP:                  ip,
 					FloatingIPID:          fipID,
+					FloatingIPOwned:       true,
 					FloatingIPUnconfirmed: true,
 					ProjectID:             eng.Config.ProjectID,
 					Region:                eng.Config.Region,
@@ -3113,4 +3116,192 @@ func TestDeployThenDestroy_AttachConflictingOwnerRefsBlocksSSHAndFIPDelete(t *te
 			})
 		}
 	}
+}
+
+// FloatingIPUnconfirmed means the binding was not yet confirmed before SSH; it
+// is NOT proof of evo ownership. Default destroy must keep a foreign FIP with
+// FloatingIPUnconfirmed=true and FloatingIPOwned=false (0 DELETE FIP), SSH
+// success must never promote an unproven FIP to FloatingIPOwned=true, while
+// proven evo ownership (FloatingIPOwned=true or a matching LostFloatingIP
+// receipt) still cleans up normally (1 DELETE FIP).
+func TestDestroy_UnconfirmedFIPRequiresOwnershipProvenance(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000a120"
+		fipID = "00000000-0000-4000-8000-00000000f120"
+		ip    = "203.0.113.230"
+	)
+
+	newFixture := func(t *testing.T, fipName string, fipOwned bool, receipt *state.LostFloatingIP) (*Engine, *mockCloudAPI, string, *atomic.Int32) {
+		t.Helper()
+		var vmDeleted atomic.Bool
+		var fipDeleted atomic.Bool
+		var vmDeletes atomic.Int32
+		card := &provision.FloatingIP{
+			ID:        fipID,
+			Name:      fipName,
+			IPAddress: ip,
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			Interface: json.RawMessage(`{"id":"iface-1","vm_id":"` + vmID + `"}`),
+		}
+		cloud := &mockCloudAPI{
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				if vmDeleted.Load() {
+					return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+				}
+				return &provision.VM{ID: vmID, Name: "evo-app", Status: "active", PublicIP: ip}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return &provision.VMDetail{
+					ID:    vmID,
+					Name:  "evo-app",
+					State: "active",
+					Interfaces: []provision.VMInterface{{
+						ID:        "iface-1",
+						IPAddress: "10.0.0.10",
+						FloatingIP: &provision.IfaceFloatingIP{
+							ID:        fipID,
+							IPAddress: ip,
+							State:     "in_use",
+						},
+					}},
+				}, nil
+			},
+			deleteVMFn: func(context.Context, string) error {
+				vmDeletes.Add(1)
+				vmDeleted.Store(true)
+				return nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				if fipDeleted.Load() {
+					return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
+				}
+				cp := *card
+				return &cp, nil
+			},
+			listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+				if fipDeleted.Load() {
+					return nil, nil
+				}
+				cp := *card
+				return []*provision.FloatingIP{&cp}, nil
+			},
+			deleteFloatingIPFn: func(context.Context, string, string) error {
+				fipDeleted.Store(true)
+				return nil
+			},
+		}
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		opts := newDeployOpts(t, dir)
+		now := time.Now().Add(-time.Minute)
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:                    vmID,
+			VMID:                  vmID,
+			VMName:                "evo-app",
+			VMIP:                  ip,
+			FloatingIPID:          fipID,
+			FloatingIPOwned:       fipOwned,
+			FloatingIPUnconfirmed: true,
+			ProjectID:             eng.Config.ProjectID,
+			Region:                eng.Config.Region,
+			SSHUser:               "ubuntu",
+			SecurityGroupID:       "sg-1",
+			ComposePath:           composePath(opts.ComposeFile),
+			Status:                "provisioned",
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		})
+		if receipt != nil {
+			r := *receipt
+			r.ProjectID = eng.Config.ProjectID
+			floatingip.Note(sf, r)
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return eng, cloud, dir, &vmDeletes
+	}
+
+	t.Run("unconfirmed_without_ownership_keeps_foreign_fip", func(t *testing.T) {
+		eng, cloud, _, vmDeletes := newFixture(t, "corp-prod-ip", false, nil)
+		var res DestroyResult
+		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &res}); err != nil {
+			t.Fatalf("Destroy returned error: %v", err)
+		}
+		if vmDeletes.Load() != 1 {
+			t.Fatalf("DeleteVM calls = %d, want 1", vmDeletes.Load())
+		}
+		cloud.mu.Lock()
+		gotDeletes := len(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if gotDeletes != 0 {
+			t.Fatalf("DeleteFloatingIP calls = %d, want 0 for foreign unconfirmed FIP", gotDeletes)
+		}
+	})
+
+	t.Run("ssh_success_does_not_promote_unproven_fip_to_owned", func(t *testing.T) {
+		eng, cloud, dir, vmDeletes := newFixture(t, "corp-prod-ip", false, nil)
+		opts := newDeployOpts(t, dir)
+		if err := eng.Deploy(context.Background(), opts); err != nil {
+			t.Fatalf("Deploy returned error: %v", err)
+		}
+		after := readActive(t, dir)
+		if after == nil || after.FloatingIPUnconfirmed || after.FloatingIPOwned {
+			t.Fatalf("record after SSH = %+v, want FloatingIPUnconfirmed=false and FloatingIPOwned=false", after)
+		}
+		var res DestroyResult
+		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &res}); err != nil {
+			t.Fatalf("Destroy returned error: %v", err)
+		}
+		if vmDeletes.Load() != 1 {
+			t.Fatalf("DeleteVM calls = %d, want 1", vmDeletes.Load())
+		}
+		cloud.mu.Lock()
+		gotDeletes := len(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if gotDeletes != 0 {
+			t.Fatalf("DeleteFloatingIP calls after SSH = %d, want 0 for foreign FIP", gotDeletes)
+		}
+	})
+
+	t.Run("unconfirmed_with_proven_evo_ownership_deletes_fip", func(t *testing.T) {
+		eng, cloud, _, vmDeletes := newFixture(t, "evo-fip-evo-app", true, nil)
+		var res DestroyResult
+		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &res}); err != nil {
+			t.Fatalf("Destroy returned error: %v", err)
+		}
+		if vmDeletes.Load() != 1 || res.Status != "destroyed" || res.CleanupPending {
+			t.Fatalf("Destroy result = %+v (vmDeletes=%d), want destroyed with 1 VM delete", res, vmDeletes.Load())
+		}
+		cloud.mu.Lock()
+		gotDeletes := len(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if gotDeletes != 1 {
+			t.Fatalf("DeleteFloatingIP calls = %d, want 1 for proven evo-owned FIP", gotDeletes)
+		}
+	})
+
+	t.Run("unconfirmed_confirmed_by_receipt_deletes_fip", func(t *testing.T) {
+		eng, cloud, _, vmDeletes := newFixture(t, "evo-fip-custom-receipt", false, &state.LostFloatingIP{
+			ID:          fipID,
+			Name:        "evo-fip-custom-receipt",
+			VMID:        vmID,
+			VMName:      "evo-app",
+			RequestedAt: time.Now().Add(-time.Minute),
+		})
+		var res DestroyResult
+		if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &res}); err != nil {
+			t.Fatalf("Destroy returned error: %v", err)
+		}
+		if vmDeletes.Load() != 1 || res.Status != "destroyed" || res.CleanupPending {
+			t.Fatalf("Destroy result = %+v (vmDeletes=%d), want destroyed with 1 VM delete", res, vmDeletes.Load())
+		}
+		cloud.mu.Lock()
+		gotDeletes := len(cloud.deletedFIPs)
+		cloud.mu.Unlock()
+		if gotDeletes != 1 {
+			t.Fatalf("DeleteFloatingIP calls = %d, want 1 for receipt-confirmed FIP", gotDeletes)
+		}
+	})
 }

@@ -470,7 +470,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			}
 		} else if needStrictFIP && rec.VMIP != "" {
 			fipID, ferr := e.verifyVMIPReadOnly(ctx, rec.VMID, rec.VMIP)
-			if ferr == nil && fipID != "" && rec.FloatingIPID == "" {
+			if ferr == nil && fipID != "" && rec.FloatingIPID == "" && !rec.FloatingIPExternal {
 				rec.FloatingIPID = fipID
 			}
 			rec.FloatingIPUnconfirmed = true
@@ -600,9 +600,6 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		rec.SSHHostKeyFingerprint = e.Deployer.HostKeyFingerprint()
 	}
 	rec.ComposeHash = project.Hash
-	if rec.FloatingIPUnconfirmed && rec.FloatingIPID != "" && !rec.FloatingIPExternal {
-		rec.FloatingIPOwned = true
-	}
 	rec.FloatingIPUnconfirmed = false
 	rec.Status = "deploying"
 	rec.UpdatedAt = time.Now()

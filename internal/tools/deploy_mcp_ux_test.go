@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -403,12 +404,35 @@ func (c *deployAccessStatusCloud) GetVMDetail(_ context.Context, id string) (*pr
 	}, nil
 }
 
-func (c *deployAccessStatusCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "fip-deploy-1", IPAddress: "203.0.113.55", State: "available"}, nil
+func (c *deployAccessStatusCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{ID: "fip-deploy-1", Name: req.Name, IPAddress: "203.0.113.55", State: "available"}, nil
 }
 
-func (c *deployAccessStatusCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "fip-deploy-1", IPAddress: "203.0.113.55", State: "in_use"}, nil
+func (c *deployAccessStatusCloud) AttachFloatingIP(_ context.Context, id, _, ifaceID, name string) (*provision.FloatingIP, error) {
+	if id == "" {
+		id = "fip-deploy-1"
+	}
+	if ifaceID == "" {
+		ifaceID = "iface-1"
+	}
+	return &provision.FloatingIP{
+		ID:        id,
+		Name:      name,
+		IPAddress: "203.0.113.55",
+		State:     "in_use",
+		VM:        json.RawMessage(fmt.Sprintf(`{"id":%q}`, c.id)),
+		Interface: json.RawMessage(fmt.Sprintf(`{"id":%q}`, ifaceID)),
+	}, nil
+}
+
+func (c *deployAccessStatusCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        id,
+		IPAddress: "203.0.113.55",
+		State:     "in_use",
+		VM:        json.RawMessage(fmt.Sprintf(`{"id":%q}`, c.id)),
+		Interface: json.RawMessage(`{"id":"iface-1"}`),
+	}, nil
 }
 
 func assertTrustedAccessFileNote(t *testing.T, label, text string, m map[string]any, wantGive, wantNoRead string) {

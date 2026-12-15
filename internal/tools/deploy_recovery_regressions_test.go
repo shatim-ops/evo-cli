@@ -1825,3 +1825,79 @@ func TestD138_MCPDestroyConfirmedByNameWithoutVMIDRefused(t *testing.T) {
 		}
 	})
 }
+
+// When both the deploy target (e.g. compose file or planned VM name) and the
+// floating IP choice change between preview and confirm, MCP deploy must
+// preserve target_changed_since_consent=true, warning, refreshed preview, and
+// a fresh 32-hex preview_token with 0 paid writes.
+func TestMCPDeploy_TargetAndFIPChangedSimultaneouslyKeepsTargetChangedFlag(t *testing.T) {
+	dir := t.TempDir()
+	composeFile := filepath.Join(dir, "docker-compose.yml")
+	if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	projectName := "combo-one"
+	cfg := provisionCfg
+	cfg.ComposeFile = composeFile
+	cfg.ImageID = "img-1"
+	cfg.Region = faultZone
+	base := &faultCloud{}
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		c := cfg
+		c.ProjectName = projectName
+		return &engine.Engine{
+			Config:    c,
+			Auth:      staticToken{},
+			Cloud:     base,
+			Deployer:  &noopToolsDeployer{},
+			Probe:     noopToolsProbe,
+			StateDir:  dir,
+			SSHKeyPEM: []byte("fake-key"),
+			SSHPubKey: "ssh-ed25519 AAAA",
+			Printer:   output.NewWithWriter(io.Discard, output.ModeText, false),
+			Timings:   engine.Timings{VMPollInterval: time.Millisecond, FIPPollInterval: time.Millisecond, SettleDelay: time.Millisecond, VerifyTimeout: time.Millisecond},
+		}, nil
+	})
+	r.SetStateDir(dir)
+	ctx := WithDeployScope(context.Background(), "stdio")
+
+	prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
+	prevObj := decode(t, prevText)
+	tok1, _ := prevObj["preview_token"].(string)
+	if !prevErr || prevObj["status"] != "confirmation_required" || !isHexDeployToken(tok1) {
+		t.Fatalf("preview = %s (err=%t)", prevText, prevErr)
+	}
+
+	// Change both target (project name + compose) AND occupy the base FIP name.
+	projectName = "combo-two"
+	if err := os.WriteFile(composeFile, []byte("services:\n  web:\n    image: nginx:1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base.mu.Lock()
+	base.fips = append(base.fips, faultFIP{
+		ID:    "fip-occupied",
+		Name:  provision.DefaultBootFIPName("evo-combo-two"),
+		IP:    "203.0.113.88",
+		State: "in_use",
+		VMID:  "vm-other",
+	})
+	base.mu.Unlock()
+
+	staleText, staleErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+	stale := decode(t, staleText)
+	tok2, _ := stale["preview_token"].(string)
+	if !staleErr || stale["status"] != "confirmation_required" || stale["target_changed_since_consent"] != true {
+		t.Fatalf("simultaneous target+FIP change answer = %s (err=%t), want confirmation_required target_changed_since_consent=true", staleText, staleErr)
+	}
+	if warning, _ := stale["warning"].(string); warning == "" {
+		t.Fatalf("expected non-empty warning: %s", staleText)
+	}
+	if !isHexDeployToken(tok2) || tok2 == tok1 {
+		t.Fatalf("expected fresh 32-hex preview_token != %q, got %q (%s)", tok1, tok2, staleText)
+	}
+	for _, call := range base.callLog() {
+		if call == "CreateVM" || call == "CreateFloatingIP" {
+			t.Fatalf("simultaneous target+FIP change issued write %q (calls=%v)", call, base.callLog())
+		}
+	}
+}
