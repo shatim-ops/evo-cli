@@ -26,7 +26,7 @@ func TestDeploy_UpdateNeedsConsent(t *testing.T) {
 		t.Helper()
 		sf := &state.File{Version: 1}
 		sf.UpsertDeployment(state.DeploymentRecord{ID: "vm-1", VMID: "vm-1", VMIP: "127.0.0.1", Region: "az-1",
-			SSHUser: "user1", Status: "running", ComposeHash: hash, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+			SSHUser: "user1", SSHHostKeyFingerprint: "SHA256:known", Status: "running", ComposeHash: hash, CreatedAt: time.Now(), UpdatedAt: time.Now()})
 		if err := state.Write(state.DefaultPath(eng.StateDir), sf); err != nil {
 			t.Fatal(err)
 		}

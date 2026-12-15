@@ -8,6 +8,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -176,6 +177,13 @@ func noReceipt(err error, read string) error {
 	return clierrors.Wrap(ce.Code, ce.Message, read, err)
 }
 
+// strictCreateReconcile reports tools whose lostCreate lookup callback performs
+// strict domain reconciliation (matching source identity, uniqueness, and a
+// usable resource ID) rather than matching by name alone.
+func strictCreateReconcile(tool string) bool {
+	return tool == "backup_create"
+}
+
 // lostCreate answers a create that sent its request but got no usable
 // answer — an error after the request went out, or a success without an
 // operation id; createErr says which. The service may have made the
@@ -255,6 +263,15 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 			"the create request was sent and got no answer: the %s %q may have been made though %s does not show it now — check %s again before any repeat",
 			"запрос на создание отправлен, ответ не получен: %s %q мог быть создан, хотя %s сейчас его не показывает — до любого повтора проверьте %s ещё раз",
 			kind, name, listTool, listTool)}), true
+	}
+	if !network && !strictCreateReconcile(tool) && statusCode == http.StatusRequestTimeout {
+		// On HTTP 408 the create outcome is unknown: finding an entry with the
+		// same name does not prove this attempt created it. Report the timeout
+		// error with a read-only check hint instead of attributing creation.
+		return errAnswer(createErr, map[string]any{"warning": i18n.Tf(
+			"The create request timed out (HTTP 408). %s now lists %s %q, but a matching name alone does not confirm this attempt created it — inspect it with %s before retrying.",
+			"Запрос на создание завершился по таймауту (HTTP 408). В %s теперь есть %s %q, но совпадение имени само по себе не подтверждает, что ресурс создала эта попытка — проверьте его через %s перед повтором.",
+			listTool, kind, name, getHint)}), true
 	}
 	if hasValidID {
 		id = cleanID

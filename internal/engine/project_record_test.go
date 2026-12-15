@@ -123,7 +123,7 @@ func TestDeploy_ExistingDeploymentInOtherProject(t *testing.T) {
 	sf := &state.File{Version: 1}
 	sf.UpsertDeployment(state.DeploymentRecord{
 		ID: "vm-a", VMID: "vm-a", VMIP: "198.51.100.10", ProjectID: projectA,
-		SSHUser: "user1", Status: "running", ComposeHash: "old", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		SSHUser: "user1", SSHHostKeyFingerprint: "SHA256:known", Status: "running", ComposeHash: "old", CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	})
 	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 		t.Fatal(err)
