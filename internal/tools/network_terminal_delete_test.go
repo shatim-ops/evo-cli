@@ -7,6 +7,8 @@ package tools
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -1025,16 +1028,19 @@ func TestDeleteStandaloneVpcRouteReceiptRetirement(t *testing.T) {
 					t.Fatalf("outcome 3 retry delete: %s", reply3)
 				}
 			case "preview_then_retry":
-				// Outcome 2: preview call retires the stale receipt from deleting/ without sending DELETE.
+				// Outcome 2: unconfirmed preview leaves deleting/ and deleting-gen/ untouched
+				// while returning confirmation_required with 0 additional DELETEs.
+				beforePreview := snapshotDirFiles(t, intent.Dir(root))
 				mPrev, replyPrev, badPrev := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(false))
 				if !badPrev || mPrev["status"] != "confirmation_required" || deletes != 1 {
 					t.Fatalf("outcome 2 preview: deletes=%d %s", deletes, replyPrev)
 				}
-				if files := deleteReceiptEntries(t, root); len(files) != 0 {
-					t.Fatalf("outcome 2 expected deleting receipt removed after preview, got %v", files)
+				assertDirFilesUnchanged(t, "preview_then_retry unconfirmed preview", beforePreview, snapshotDirFiles(t, intent.Dir(root)))
+				if files := deleteReceiptEntries(t, root); len(files) != 1 {
+					t.Fatalf("outcome 2 expected deleting receipt preserved after unconfirmed preview, got %v", files)
 				}
 
-				// Outcome 3: confirmed delete sends exactly 1 new DELETE (total 2).
+				// Outcome 3: confirmed delete retires the refused receipt and sends exactly 1 new DELETE (total 2).
 				m3, reply3, bad3 := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
 				next3, _ := m3["next_args"].(map[string]any)
 				if bad3 || m3["status"] != "deleting" || m3["operation_id"] != zoneOther || m3["next_tool"] != "vpc_operation" || next3["operation_id"] != zoneOther {
@@ -1603,16 +1609,18 @@ func TestDryRunStandaloneVpcRouteReceiptImmutable(t *testing.T) {
 			assertDirFilesUnchanged(t, "dry-run "+tc.name, before, after)
 
 			if tc.verifyNormalRetry {
-				// Normal non-dry-run preview retires the refused standalone receipt with 0 additional DELETEs.
+				// Unconfirmed MCP preview must leave receipts and generation counters untouched with 0 additional DELETEs.
+				beforePrev := snapshotDirFiles(t, intent.Dir(root))
 				mPrev, replyPrev, badPrev := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(false))
 				if !badPrev || mPrev["status"] != "confirmation_required" || deletes != 1 {
 					t.Fatalf("normal preview: deletes=%d %s", deletes, replyPrev)
 				}
-				if files := deleteReceiptEntries(t, root); len(files) != 0 {
-					t.Fatalf("normal preview expected refused receipt retired, got %v", files)
+				assertDirFilesUnchanged(t, "unconfirmed preview "+tc.name, beforePrev, snapshotDirFiles(t, intent.Dir(root)))
+				if files := deleteReceiptEntries(t, root); len(files) != 1 {
+					t.Fatalf("normal preview expected refused receipt preserved on disk, got %v", files)
 				}
 
-				// Subsequent confirmed delete sends exactly 1 new DELETE and stores the new receipt.
+				// Subsequent confirmed delete retires the refused receipt, sends 1 new DELETE, and stores the new receipt.
 				mRetry, replyRetry, badRetry := callNamed(t, fresh(), "vpc_route_delete", deleteArgs(true))
 				nextRetry, _ := mRetry["next_args"].(map[string]any)
 				if badRetry || mRetry["status"] != "deleting" || mRetry["operation_id"] != zoneOther ||
@@ -1622,4 +1630,854 @@ func TestDryRunStandaloneVpcRouteReceiptImmutable(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fileTreeEntry struct {
+	isDir   bool
+	mode    os.FileMode
+	size    int64
+	modTime time.Time
+	sha256  string
+	data    []byte
+}
+
+func snapshotDirTree(t *testing.T, root string) map[string]fileTreeEntry {
+	t.Helper()
+	snap := make(map[string]fileTreeEntry)
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			snap[rel+"/"] = fileTreeEntry{
+				isDir:   true,
+				mode:    info.Mode(),
+				modTime: info.ModTime(),
+			}
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		snap[rel] = fileTreeEntry{
+			mode:    info.Mode(),
+			size:    info.Size(),
+			modTime: info.ModTime(),
+			sha256:  hex.EncodeToString(sum[:]),
+			data:    data,
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("snapshot tree %s: %v", root, err)
+	}
+	return snap
+}
+
+func assertDirTreeUnchanged(t *testing.T, label string, before, after map[string]fileTreeEntry) {
+	t.Helper()
+	if len(before) != len(after) {
+		t.Fatalf("%s changed file set:\nbefore=%v\nafter =%v", label, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
+	}
+	for k, bv := range before {
+		av, ok := after[k]
+		if !ok {
+			t.Fatalf("%s removed entry %q", label, k)
+		}
+		if bv.isDir != av.isDir || bv.mode != av.mode || bv.size != av.size || !bv.modTime.Equal(av.modTime) ||
+			bv.sha256 != av.sha256 || !bytes.Equal(bv.data, av.data) {
+			t.Fatalf("%s modified entry %q:\nbefore={dir:%v mode:%v size:%d mtime:%s sha256:%s data:%q}\nafter ={dir:%v mode:%v size:%d mtime:%s sha256:%s data:%q}",
+				label, k,
+				bv.isDir, bv.mode, bv.size, bv.modTime.UTC().Format(time.RFC3339Nano), bv.sha256, bv.data,
+				av.isDir, av.mode, av.size, av.modTime.UTC().Format(time.RFC3339Nano), av.sha256, av.data)
+		}
+	}
+}
+
+func TestNetworkDeletePreviewImmutableReceipts(t *testing.T) {
+	t.Run("vpc_route_delete/after_delete_202", func(t *testing.T) {
+		postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+		operationPath := "/v1/vpcs/operations/"
+
+		cases := []struct {
+			name         string
+			routeAbsent  bool
+			routeStatus  string
+			opDone       bool
+			opFailed     bool
+			wantStatus   string
+			wantErr      bool
+			settleOnYes  bool
+			wantOpID     string
+			wantNextTool string
+		}{
+			{
+				name:        "absent_op_succeeded",
+				routeAbsent: true,
+				opDone:      true,
+				wantStatus:  "already_deleted",
+				settleOnYes: true,
+			},
+			{
+				name:        "deleted_status_op_succeeded",
+				routeStatus: "ROUTE_STATUS_DELETED",
+				opDone:      true,
+				wantStatus:  "already_deleted",
+				settleOnYes: true,
+			},
+			{
+				name:        "absent_op_refused",
+				routeAbsent: true,
+				opDone:      true,
+				opFailed:    true,
+				wantStatus:  "already_deleted",
+				settleOnYes: true,
+			},
+			{
+				name:        "deleted_status_op_refused",
+				routeStatus: "ROUTE_STATUS_DELETED",
+				opDone:      true,
+				opFailed:    true,
+				wantStatus:  "already_deleted",
+				settleOnYes: true,
+			},
+			{
+				name:         "deleting_status_op_pending",
+				routeStatus:  "ROUTE_STATUS_DELETING",
+				opDone:       false,
+				wantStatus:   "deleting",
+				wantOpID:     resOther,
+				wantNextTool: "vpc_operation",
+			},
+			{
+				name:        "deleting_status_op_refused",
+				routeStatus: "ROUTE_STATUS_DELETING",
+				opDone:      true,
+				opFailed:    true,
+				wantStatus:  "deleting",
+			},
+			{
+				name:        "live_op_refused",
+				routeStatus: "ROUTE_STATUS_CREATED",
+				opDone:      true,
+				opFailed:    true,
+				wantStatus:  "confirmation_required",
+				wantErr:     true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				faultToolsIsolate(t)
+				root := t.TempDir()
+				routeAbsent := false
+				routeStatus := "ROUTE_STATUS_CREATED"
+				opDone := false
+				opFailed := false
+				deletes := 0
+
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+						deletes++
+						routeStatus = "ROUTE_STATUS_DELETING"
+						w.WriteHeader(http.StatusAccepted)
+						fmt.Fprintf(w, `{"id":%q,"done":false,"resourceId":%q}`, resOther, resMine)
+					case req.Method == http.MethodGet && req.URL.Path == operationPath+resOther:
+						op := map[string]any{"id": resOther, "done": opDone, "resourceId": resMine}
+						if opFailed {
+							op["error"] = map[string]any{"code": 13, "message": "delete failed"}
+						}
+						_ = json.NewEncoder(w).Encode(op)
+					case req.Method == http.MethodGet && req.URL.Path == postPath:
+						routes := []map[string]any{}
+						if !routeAbsent {
+							routes = append(routes, map[string]any{
+								"id":     resMine,
+								"subnet": "192.0.2.0/24",
+								"status": routeStatus,
+								"vpcId":  faultVPC,
+							})
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes})
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+resMine:
+						http.Error(w, `{"code":5,"message":"not a VPC"}`, http.StatusNotFound)
+					default:
+						t.Fatalf("unexpected %s %s", req.Method, req.URL)
+					}
+					return true
+				}}
+				fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+
+				// Seed standalone delete receipt and generation counter via confirmed DELETE 202.
+				m1, reply1, bad1 := callNamed(t, fresh(), "vpc_route_delete", map[string]any{
+					"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+				})
+				if bad1 || m1["status"] != "deleting" || m1["operation_id"] != resOther || deletes != 1 {
+					t.Fatalf("seed delete: deletes=%d %s", deletes, reply1)
+				}
+				delDir := deleteReceiptDir(root)
+				genDir := standaloneDeleteGenDir(intent.Dir(root))
+				if files := deleteReceiptEntries(t, root); len(files) != 1 {
+					t.Fatalf("expected 1 receipt after seed delete, got %v", files)
+				}
+
+				routeAbsent = tc.routeAbsent
+				routeStatus = tc.routeStatus
+				opDone = tc.opDone
+				opFailed = tc.opFailed
+
+				beforeDel := snapshotDirTree(t, delDir)
+				beforeGen := snapshotDirTree(t, genDir)
+				beforeAll := snapshotDirFiles(t, intent.Dir(root))
+
+				previewCalls := []struct {
+					label string
+					ctx   context.Context
+					args  map[string]any
+				}{
+					{
+						label: "mcp_confirmed_false",
+						ctx:   context.Background(),
+						args:  map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": false},
+					},
+					{
+						label: "mcp_confirmed_omitted",
+						ctx:   context.Background(),
+						args:  map[string]any{"vpc_id": faultVPC, "route_id": resMine},
+					},
+					{
+						label: "cli_dry_run",
+						ctx:   WithCaller(context.Background(), &Caller{DryRun: true}),
+						args:  map[string]any{"vpc_id": faultVPC, "route_id": resMine},
+					},
+					{
+						label: "cli_unconfirmed",
+						ctx:   WithCaller(context.Background(), &Caller{Yes: false, DryRun: false}),
+						args:  map[string]any{"vpc_id": faultVPC, "route_id": resMine},
+					},
+				}
+
+				for _, pc := range previewCalls {
+					m, reply, bad := callNamedWithCtx(t, pc.ctx, fresh(), "vpc_route_delete", pc.args)
+					if bad != tc.wantErr || m["status"] != tc.wantStatus {
+						t.Fatalf("%s: bad=%v status=%v (want bad=%v status=%s): %s", pc.label, bad, m["status"], tc.wantErr, tc.wantStatus, reply)
+					}
+					if tc.wantOpID != "" && (m["operation_id"] != tc.wantOpID || m["next_tool"] != tc.wantNextTool) {
+						t.Fatalf("%s: expected operation_id=%s next_tool=%s, got %s", pc.label, tc.wantOpID, tc.wantNextTool, reply)
+					}
+					if deletes != 1 {
+						t.Fatalf("%s sent extra DELETE: deletes=%d, want 1", pc.label, deletes)
+					}
+					assertDirTreeUnchanged(t, pc.label+" deleting/", beforeDel, snapshotDirTree(t, delDir))
+					assertDirTreeUnchanged(t, pc.label+" deleting-gen/", beforeGen, snapshotDirTree(t, genDir))
+					assertDirFilesUnchanged(t, pc.label+" intents/", beforeAll, snapshotDirFiles(t, intent.Dir(root)))
+				}
+
+				if tc.settleOnYes {
+					// Confirmed call (confirmed=true) is allowed to retire the receipt.
+					mConf, replyConf, badConf := callNamed(t, fresh(), "vpc_route_delete", map[string]any{
+						"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+					})
+					if badConf || mConf["status"] != "already_deleted" || deletes != 1 {
+						t.Fatalf("confirmed settle: deletes=%d %s", deletes, replyConf)
+					}
+					if files := deleteReceiptEntries(t, root); len(files) != 0 {
+						t.Fatalf("expected receipt retired on confirmed=true, got %v", files)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("vpc_route_delete/after_interrupted_delete", func(t *testing.T) {
+		postPath := "/v1/vpcs/" + faultVPC + "/routes/static"
+
+		cases := []struct {
+			name        string
+			routeAbsent bool
+			routeStatus string
+			wantStatus  string
+			wantErr     bool
+			settleOnYes bool
+		}{
+			{
+				name:        "absent",
+				routeAbsent: true,
+				wantStatus:  "already_deleted",
+				settleOnYes: true,
+			},
+			{
+				name:        "deleted_status",
+				routeStatus: "ROUTE_STATUS_DELETED",
+				wantStatus:  "already_deleted",
+				settleOnYes: true,
+			},
+			{
+				name:        "deleting_status",
+				routeStatus: "ROUTE_STATUS_DELETING",
+				wantStatus:  "deleting",
+			},
+			{
+				name:        "live",
+				routeStatus: "ROUTE_STATUS_CREATED",
+				wantStatus:  "confirmation_required",
+				wantErr:     true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				faultToolsIsolate(t)
+				root := t.TempDir()
+				routeAbsent := false
+				routeStatus := "ROUTE_STATUS_CREATED"
+				deletes := 0
+
+				api := &apiFake{own: func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodDelete && req.URL.Path == postPath+"/"+resMine:
+						deletes++
+						http.Error(w, `{"code":14,"message":"upstream unavailable"}`, http.StatusServiceUnavailable)
+					case req.Method == http.MethodGet && req.URL.Path == postPath:
+						routes := []map[string]any{}
+						if !routeAbsent {
+							routes = append(routes, map[string]any{
+								"id":     resMine,
+								"subnet": "192.0.2.0/24",
+								"status": routeStatus,
+								"vpcId":  faultVPC,
+							})
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"routes": routes})
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+faultVPC:
+						fmt.Fprintf(w, `{"id":%q,"projectId":%q}`, faultVPC, dbaasProject)
+					case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+resMine:
+						http.Error(w, `{"code":5,"message":"not a VPC"}`, http.StatusNotFound)
+					default:
+						t.Fatalf("unexpected %s %s", req.Method, req.URL)
+					}
+					return true
+				}}
+				fresh := func() *Registry { r := apiFakeRegistry(t, api); r.SetStateDir(root); return r }
+
+				// Seed standalone receipt left behind by an interrupted/unknown DELETE (HTTP 503).
+				_, reply1, bad1 := callNamed(t, fresh(), "vpc_route_delete", map[string]any{
+					"vpc_id": faultVPC, "route_id": resMine, "confirmed": true,
+				})
+				if !bad1 || deletes != 1 {
+					t.Fatalf("seed interrupted delete: deletes=%d bad=%v %s", deletes, bad1, reply1)
+				}
+				delDir := deleteReceiptDir(root)
+				genDir := standaloneDeleteGenDir(intent.Dir(root))
+				files := deleteReceiptEntries(t, root)
+				if len(files) != 1 {
+					t.Fatalf("expected 1 receipt after interrupted delete, got %v", files)
+				}
+				rawReceipt, err := os.ReadFile(filepath.Join(delDir, files[0]))
+				if err != nil {
+					t.Fatalf("read receipt: %v", err)
+				}
+				var mc madeCall
+				if err := json.Unmarshal(rawReceipt, &mc); err != nil || mc.DeleteSender != deleteReturnedUnknown {
+					t.Fatalf("expected DeleteSender=%q in receipt, got %s (%v)", deleteReturnedUnknown, rawReceipt, err)
+				}
+
+				routeAbsent = tc.routeAbsent
+				routeStatus = tc.routeStatus
+
+				beforeDel := snapshotDirTree(t, delDir)
+				beforeGen := snapshotDirTree(t, genDir)
+				beforeAll := snapshotDirFiles(t, intent.Dir(root))
+
+				previewCalls := []struct {
+					label string
+					ctx   context.Context
+					args  map[string]any
+				}{
+					{
+						label: "mcp_confirmed_false",
+						ctx:   context.Background(),
+						args:  map[string]any{"vpc_id": faultVPC, "route_id": resMine, "confirmed": false},
+					},
+					{
+						label: "cli_dry_run",
+						ctx:   WithCaller(context.Background(), &Caller{DryRun: true}),
+						args:  map[string]any{"vpc_id": faultVPC, "route_id": resMine},
+					},
+					{
+						label: "cli_unconfirmed",
+						ctx:   WithCaller(context.Background(), &Caller{Yes: false, DryRun: false}),
+						args:  map[string]any{"vpc_id": faultVPC, "route_id": resMine},
+					},
+				}
+
+				for _, pc := range previewCalls {
+					m, reply, bad := callNamedWithCtx(t, pc.ctx, fresh(), "vpc_route_delete", pc.args)
+					if bad != tc.wantErr || m["status"] != tc.wantStatus {
+						t.Fatalf("%s: bad=%v status=%v (want bad=%v status=%s): %s", pc.label, bad, m["status"], tc.wantErr, tc.wantStatus, reply)
+					}
+					if deletes != 1 {
+						t.Fatalf("%s sent extra DELETE: deletes=%d, want 1", pc.label, deletes)
+					}
+					assertDirTreeUnchanged(t, pc.label+" deleting/", beforeDel, snapshotDirTree(t, delDir))
+					assertDirTreeUnchanged(t, pc.label+" deleting-gen/", beforeGen, snapshotDirTree(t, genDir))
+					assertDirFilesUnchanged(t, pc.label+" intents/", beforeAll, snapshotDirFiles(t, intent.Dir(root)))
+				}
+
+				if tc.settleOnYes {
+					// CLI --yes without --dry-run on already_deleted is confirmed and may retire the receipt.
+					yesCtx := WithCaller(context.Background(), &Caller{Yes: true, DryRun: false})
+					mYes, replyYes, badYes := callNamedWithCtx(t, yesCtx, fresh(), "vpc_route_delete", map[string]any{
+						"vpc_id": faultVPC, "route_id": resMine,
+					})
+					if badYes || mYes["status"] != "already_deleted" || deletes != 1 {
+						t.Fatalf("cli --yes settle: deletes=%d %s", deletes, replyYes)
+					}
+					if remaining := deleteReceiptEntries(t, root); len(remaining) != 0 {
+						t.Fatalf("expected receipt retired on CLI --yes already_deleted, got %v", remaining)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("all_network_delete_tools", func(t *testing.T) {
+		const (
+			sgID   = "66666666-6666-4666-8666-666666666666"
+			ruleID = "77777777-7777-4777-8777-777777777777"
+			fipIP  = "203.0.113.55"
+		)
+
+		type toolCase struct {
+			tool       string
+			state      string
+			args       map[string]any
+			wantStatus string
+			wantErr    bool
+			rt         http.RoundTripper
+		}
+
+		makeRT := func(fn func(r *http.Request) (*http.Response, error)) http.RoundTripper {
+			return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodDelete || r.Method == http.MethodPost || r.Method == http.MethodPut {
+					t.Errorf("unexpected write %s %s during preview", r.Method, r.URL.Path)
+					return jsonResponse(http.StatusConflict, `{"message":"unexpected write"}`), nil
+				}
+				return fn(r)
+			})
+		}
+
+		cases := []toolCase{
+			// 1. vpc_delete
+			{
+				tool: "vpc_delete", state: "absent",
+				args:       map[string]any{"id": faultVPC},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+				}),
+			},
+			{
+				tool: "vpc_delete", state: "deleted",
+				args:       map[string]any{"id": faultVPC},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": faultVPC, "name": "v", "status": "DELETED", "projectId": dbaasProject}), nil
+				}),
+			},
+			{
+				tool: "vpc_delete", state: "deleting",
+				args:       map[string]any{"id": faultVPC},
+				wantStatus: "deleting",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": faultVPC, "name": "v", "status": "DELETING", "projectId": dbaasProject}), nil
+				}),
+			},
+			{
+				tool: "vpc_delete", state: "live",
+				args:       map[string]any{"id": faultVPC},
+				wantStatus: "confirmation_required", wantErr: true,
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": faultVPC, "name": "v", "status": "ACTIVE", "projectId": dbaasProject}), nil
+				}),
+			},
+			// 2. subnet_delete
+			{
+				tool: "subnet_delete", state: "absent",
+				args:       map[string]any{"subnet_id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusNotFound, `{"message":"not found"}`), nil
+				}),
+			},
+			{
+				tool: "subnet_delete", state: "deleted",
+				args:       map[string]any{"subnet_id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": resMine, "name": "sub", "state": "deleted", "can_delete": true}), nil
+				}),
+			},
+			{
+				tool: "subnet_delete", state: "deleting",
+				args:       map[string]any{"subnet_id": resMine},
+				wantStatus: "deleting",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": resMine, "name": "sub", "state": "deleting", "can_delete": true}), nil
+				}),
+			},
+			{
+				tool: "subnet_delete", state: "live",
+				args:       map[string]any{"subnet_id": resMine},
+				wantStatus: "confirmation_required", wantErr: true,
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": resMine, "name": "sub", "state": "created", "can_delete": true}), nil
+				}),
+			},
+			// 3. release_floating_ip
+			{
+				tool: "release_floating_ip", state: "absent",
+				args:       map[string]any{"id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusNotFound, `{"message":"not found"}`), nil
+				}),
+			},
+			{
+				tool: "release_floating_ip", state: "deleted",
+				args:       map[string]any{"id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": resMine, "ip_address": fipIP, "state": "deleted", "project_id": dbaasProject}), nil
+				}),
+			},
+			{
+				tool: "release_floating_ip", state: "deleting",
+				args:       map[string]any{"id": resMine},
+				wantStatus: "deleting",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": resMine, "ip_address": fipIP, "state": "deleting", "project_id": dbaasProject}), nil
+				}),
+			},
+			{
+				tool: "release_floating_ip", state: "live",
+				args:       map[string]any{"id": resMine},
+				wantStatus: "confirmation_required", wantErr: true,
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"id": resMine, "ip_address": fipIP, "state": "created", "project_id": dbaasProject}), nil
+				}),
+			},
+			// 4. sg_rule_delete
+			{
+				tool: "sg_rule_delete", state: "absent",
+				args:       map[string]any{"security_group": sgID, "rule_id": ruleID},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/api/v1/security-groups":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"items": []any{map[string]any{"id": sgID, "name": "web-sg", "project_id": dbaasProject}},
+							"total": 1,
+						}), nil
+					case "/api/v1/security-groups/" + sgID + "/rules":
+						return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+					default:
+						return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+					}
+				}),
+			},
+			{
+				tool: "sg_rule_delete", state: "deleted",
+				args:       map[string]any{"security_group": sgID, "rule_id": ruleID},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/api/v1/security-groups":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"items": []any{map[string]any{"id": sgID, "name": "web-sg", "project_id": dbaasProject}},
+							"total": 1,
+						}), nil
+					case "/api/v1/security-groups/" + sgID + "/rules":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"items": []any{map[string]any{"id": ruleID, "direction": "ingress", "ether_type": "IPv4", "ip_protocol": "tcp", "port_range": "80", "remote_ip_prefix": "0.0.0.0/0", "state": "deleted"}},
+							"total": 1,
+						}), nil
+					default:
+						return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+					}
+				}),
+			},
+			{
+				tool: "sg_rule_delete", state: "deleting",
+				args:       map[string]any{"security_group": sgID, "rule_id": ruleID},
+				wantStatus: "deleting",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/api/v1/security-groups":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"items": []any{map[string]any{"id": sgID, "name": "web-sg", "project_id": dbaasProject}},
+							"total": 1,
+						}), nil
+					case "/api/v1/security-groups/" + sgID + "/rules":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"items": []any{map[string]any{"id": ruleID, "direction": "ingress", "ether_type": "IPv4", "ip_protocol": "tcp", "port_range": "80", "remote_ip_prefix": "0.0.0.0/0", "state": "deleting"}},
+							"total": 1,
+						}), nil
+					default:
+						return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+					}
+				}),
+			},
+			{
+				tool: "sg_rule_delete", state: "live",
+				args:       map[string]any{"security_group": sgID, "rule_id": ruleID},
+				wantStatus: "confirmation_required", wantErr: true,
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/api/v1/security-groups":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"items": []any{map[string]any{"id": sgID, "name": "web-sg", "project_id": dbaasProject}},
+							"total": 1,
+						}), nil
+					case "/api/v1/security-groups/" + sgID + "/rules":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"items": []any{map[string]any{"id": ruleID, "direction": "ingress", "ether_type": "IPv4", "ip_protocol": "tcp", "port_range": "80", "remote_ip_prefix": "0.0.0.0/0", "state": "created"}},
+							"total": 1,
+						}), nil
+					default:
+						return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+					}
+				}),
+			},
+			// 5. vpc_route_delete
+			{
+				tool: "vpc_route_delete", state: "absent",
+				args:       map[string]any{"vpc_id": faultVPC, "route_id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/v1/vpcs/" + faultVPC:
+						return jsonResponse(http.StatusOK, map[string]any{"id": faultVPC, "projectId": dbaasProject}), nil
+					case "/v1/vpcs/" + faultVPC + "/routes/static":
+						return jsonResponse(http.StatusOK, map[string]any{"routes": []any{}}), nil
+					default:
+						return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+					}
+				}),
+			},
+			{
+				tool: "vpc_route_delete", state: "deleted",
+				args:       map[string]any{"vpc_id": faultVPC, "route_id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/v1/vpcs/" + faultVPC:
+						return jsonResponse(http.StatusOK, map[string]any{"id": faultVPC, "projectId": dbaasProject}), nil
+					case "/v1/vpcs/" + faultVPC + "/routes/static":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"routes": []any{map[string]any{"id": resMine, "subnet": "192.0.2.0/24", "status": "ROUTE_STATUS_DELETED"}},
+						}), nil
+					default:
+						return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+					}
+				}),
+			},
+			// 6. snat_delete (uses networkDeletePlan)
+			{
+				tool: "snat_delete", state: "absent",
+				args:       map[string]any{"id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+				}),
+			},
+			{
+				tool: "snat_delete", state: "deleted",
+				args:       map[string]any{"id": resMine},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					return jsonResponse(http.StatusOK, map[string]any{
+						"items": []any{map[string]any{"id": resMine, "name": "gw", "state": "deleted", "availability_zone": map[string]any{"id": zoneOther}}},
+						"total": 1,
+					}), nil
+				}),
+			},
+			// 7. dns_record_delete (uses networkDeletePlan)
+			{
+				tool: "dns_record_delete", state: "absent",
+				args:       map[string]any{"record_id": resMine, "type": "public"},
+				wantStatus: "already_deleted",
+				rt: makeRT(func(r *http.Request) (*http.Response, error) {
+					switch r.URL.Path {
+					case "/v1/publicZones":
+						return jsonResponse(http.StatusOK, map[string]any{
+							"zones": []any{map[string]any{"id": receiptZone, "domain": "east.example."}},
+						}), nil
+					case "/v1/publicRecordsSole":
+						return jsonResponse(http.StatusOK, map[string]any{"records": []any{}}), nil
+					default:
+						return jsonResponse(http.StatusNotFound, `{"code":5,"message":"not found"}`), nil
+					}
+				}),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.tool+"/"+tc.state, func(t *testing.T) {
+				faultToolsIsolate(t)
+				root := t.TempDir()
+				delDir := deleteReceiptDir(root)
+				genDir := standaloneDeleteGenDir(intent.Dir(root))
+				if err := os.MkdirAll(delDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(genDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+
+				// Seed a valid signed standalone deleting receipt and generation counter so any
+				// unintended mutation or retirement by preview calls is immediately caught.
+				rSeed := newDeleteRegressionRegistry(t, tc.rt, root)
+				eng, err := rSeed.engineFor(context.Background(), nil)
+				if err != nil {
+					t.Fatalf("seed engine: %v", err)
+				}
+				seedMC := madeCall{
+					Tool:            "vpc_route_create",
+					Target:          "vpc_id=" + faultVPC,
+					ProjectID:       eng.Config.ProjectID,
+					Key:             eng.Maker(),
+					KeyFingerprint:  makerFingerprint(eng),
+					ID:              resMine,
+					DeleteStartedAt: time.Now().Add(-time.Minute).UnixNano(),
+					DeleteSender:    deleteReturnedUnknown,
+					StartedAt:       time.Now().Add(-time.Minute),
+				}
+				seedMC.DeleteMAC = seedMC.deleteMAC(eng)
+				seedKey := standaloneDeleteKey(seedMC)
+				seedJSON, err := json.Marshal(seedMC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(delDir, seedKey), seedJSON, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(standaloneDeleteGenFile(intent.Dir(root), seedKey), []byte("2"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				// For snat_delete / dns_record_delete, also seed a matching signed receipt that
+				// a confirmed already_deleted call would retire, proving preview keeps it intact.
+				madeDir := MadeDir(root)
+				obsDir := readyGatewayDir(root)
+				var expectedRetireFile string
+				if tc.tool == "snat_delete" || tc.tool == "dns_record_delete" {
+					var targetDir string
+					var madeMC madeCall
+					if tc.tool == "snat_delete" {
+						targetDir = obsDir
+						madeMC = madeCall{
+							Tool:           "snat_create",
+							Name:           "gw",
+							Target:         "availability_zone_id=" + zoneOther,
+							ProjectID:      eng.Config.ProjectID,
+							Key:            eng.Maker(),
+							KeyFingerprint: makerFingerprint(eng),
+							ID:             resMine,
+							StartedAt:      time.Now().Add(-time.Minute),
+						}
+					} else {
+						targetDir = madeDir
+						madeMC = madeCall{
+							Tool:            "dns_record_create",
+							Name:            "www\x00a",
+							Target:          "zone_id=" + receiptZone,
+							ProjectID:       eng.Config.ProjectID,
+							Key:             eng.Maker(),
+							KeyFingerprint:  makerFingerprint(eng),
+							ID:              resMine,
+							DeleteStartedAt: time.Now().Add(-time.Minute).UnixNano(),
+							DeleteSender:    deleteReturnedUnknown,
+							StartedAt:       time.Now().Add(-time.Minute),
+						}
+						madeMC.DeleteMAC = madeMC.deleteMAC(eng)
+					}
+					if err := os.MkdirAll(targetDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					madeBytes, err := json.Marshal(madeMC)
+					if err != nil {
+						t.Fatal(err)
+					}
+					expectedRetireFile = filepath.Join(targetDir, networkMadeKey(madeMC))
+					if err := os.WriteFile(expectedRetireFile, madeBytes, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				beforeDel := snapshotDirTree(t, delDir)
+				beforeGen := snapshotDirTree(t, genDir)
+				beforeMade := snapshotDirTree(t, madeDir)
+				beforeObs := snapshotDirTree(t, obsDir)
+				beforeAll := snapshotDirFiles(t, intent.Dir(root))
+
+				channels := []struct {
+					name      string
+					ctx       context.Context
+					confirmed bool
+					setFlag   bool
+				}{
+					{name: "mcp_confirmed_false", ctx: context.Background(), confirmed: false, setFlag: true},
+					{name: "cli_dry_run", ctx: WithCaller(context.Background(), &Caller{DryRun: true})},
+				}
+
+				for _, ch := range channels {
+					args := maps.Clone(tc.args)
+					if ch.setFlag {
+						args["confirmed"] = ch.confirmed
+					}
+					r := newDeleteRegressionRegistry(t, tc.rt, root)
+					m, reply, bad := callNamedWithCtx(t, ch.ctx, r, tc.tool, args)
+					if bad != tc.wantErr || m["status"] != tc.wantStatus {
+						t.Fatalf("%s (%s): bad=%v status=%v (want bad=%v status=%s): %s",
+							tc.tool, ch.name, bad, m["status"], tc.wantErr, tc.wantStatus, reply)
+					}
+					assertDirTreeUnchanged(t, tc.tool+"/"+tc.state+"/"+ch.name+" deleting/", beforeDel, snapshotDirTree(t, delDir))
+					assertDirTreeUnchanged(t, tc.tool+"/"+tc.state+"/"+ch.name+" deleting-gen/", beforeGen, snapshotDirTree(t, genDir))
+					assertDirTreeUnchanged(t, tc.tool+"/"+tc.state+"/"+ch.name+" made/", beforeMade, snapshotDirTree(t, madeDir))
+					assertDirTreeUnchanged(t, tc.tool+"/"+tc.state+"/"+ch.name+" observed/", beforeObs, snapshotDirTree(t, obsDir))
+					assertDirFilesUnchanged(t, tc.tool+"/"+tc.state+"/"+ch.name+" intents/", beforeAll, snapshotDirFiles(t, intent.Dir(root)))
+				}
+
+				if expectedRetireFile != "" {
+					args := maps.Clone(tc.args)
+					args["confirmed"] = true
+					r := newDeleteRegressionRegistry(t, tc.rt, root)
+					m, reply, bad := callNamed(t, r, tc.tool, args)
+					if bad || m["status"] != "already_deleted" {
+						t.Fatalf("%s confirmed settle: bad=%v %s", tc.tool, bad, reply)
+					}
+					if _, err := os.Lstat(expectedRetireFile); !os.IsNotExist(err) {
+						t.Fatalf("%s confirmed=true expected receipt %s retired, err=%v", tc.tool, expectedRetireFile, err)
+					}
+				}
+			})
+		}
+	})
 }

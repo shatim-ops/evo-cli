@@ -111,15 +111,15 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if tr != nil {
 			tr.usedGate = true
 		}
-		p, err := plan(ctx, args)
+		t, _ := r.Lookup(name)
+		confirmed, _ := args["confirmed"].(bool)
+		p, err := plan(withDeleteReceiptMode(ctx, t, args, confirmed), args)
 		if err != nil {
 			return errResult(err), true
 		}
 		if p.Execute == nil {
 			return p.answer, p.answerErr
 		}
-		t, _ := r.Lookup(name)
-		confirmed, _ := args["confirmed"].(bool)
 		if p.PreviewBinding != "" {
 			suppliedPreviewID, _ := args["preview_id"].(string)
 			if !confirmed || !r.consumePreviewBinding(p.PreviewBinding, suppliedPreviewID) {
@@ -150,7 +150,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if tr != nil {
 			tr.executed = true
 		}
-		text, isErr := p.Execute(ctx)
+		text, isErr := p.Execute(withDeleteReceiptMode(ctx, t, args, true))
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
 			text = deleteDeadlineAnswer(name, args, text)
 		}
@@ -220,6 +220,55 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 func isDryRun(ctx context.Context) bool {
 	c := callerOf(ctx)
 	return c != nil && c.DryRun
+}
+
+type deleteReceiptModeKey struct{}
+
+type deleteReceiptMode uint8
+
+const (
+	deleteReceiptWritable deleteReceiptMode = iota
+	deleteReceiptReadOnly
+	deleteReceiptSettleOnly
+)
+
+// withDeleteReceiptMode attaches the local delete-receipt mutation policy for
+// a gated tool call. Unconfirmed preview calls (CLI --dry-run, CLI without
+// --yes, and MCP without confirmed=true) are strictly read-only; CLI --yes
+// without --dry-run may settle receipts only when the plan finishes without
+// asking for consent (p.Execute == nil).
+func withDeleteReceiptMode(ctx context.Context, t Tool, args map[string]any, confirmed bool) context.Context {
+	if isDryRun(ctx) {
+		return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptReadOnly)
+	}
+	if !confirmed && NeedsConsent(t, args) {
+		if c := callerOf(ctx); c != nil && c.consented() {
+			return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptSettleOnly)
+		}
+		return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptReadOnly)
+	}
+	return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptWritable)
+}
+
+func deleteReceiptModeOf(ctx context.Context) deleteReceiptMode {
+	if isDryRun(ctx) {
+		return deleteReceiptReadOnly
+	}
+	mode, _ := ctx.Value(deleteReceiptModeKey{}).(deleteReceiptMode)
+	return mode
+}
+
+// deleteReceiptReadOnlyInPreview reports whether a delete planner must leave
+// local delete receipts and generation files untouched on disk.
+func deleteReceiptReadOnlyInPreview(ctx context.Context, settledWithoutPrompt bool) bool {
+	switch deleteReceiptModeOf(ctx) {
+	case deleteReceiptReadOnly:
+		return true
+	case deleteReceiptSettleOnly:
+		return !settledWithoutPrompt
+	default:
+		return false
+	}
 }
 
 // intended is the handler of a tool that takes consent, under its intent:

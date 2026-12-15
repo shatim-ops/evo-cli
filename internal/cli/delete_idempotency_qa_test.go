@@ -1582,21 +1582,27 @@ func TestDryRunVpcRouteDeleteReceiptImmutableCLI(t *testing.T) {
 			}
 
 			if tc.verifyNormalRetry {
-				// Normal non-dry-run preview (without --yes) retires the refused receipt with 0 additional DELETEs.
+				// Unconfirmed CLI preview (without --yes) leaves receipts and generation files untouched with 0 additional DELETEs.
+				beforePrev := snapshotCLIDirFiles(t, intent.Dir(w.dir))
 				codePrev, outPrev, errPrev := runCLI(t, "", "--json", "vpc", "route-delete", vpcID, routeID)
 				if codePrev != 3 || deletes != 1 || len(w.rt.takeWrites()) != 0 {
 					t.Fatalf("normal preview: code=%d deletes=%d out=%q err=%q", codePrev, deletes, outPrev, errPrev)
+				}
+				afterPrev := snapshotCLIDirFiles(t, intent.Dir(w.dir))
+				if !maps.EqualFunc(beforePrev, afterPrev, bytes.Equal) {
+					t.Fatalf("normal preview %s mutated local state:\nbefore keys=%v\nafter  keys=%v",
+						tc.name, slices.Sorted(maps.Keys(beforePrev)), slices.Sorted(maps.Keys(afterPrev)))
 				}
 				deletingDir := filepath.Join(intent.Dir(w.dir), "deleting")
 				entries, err := os.ReadDir(deletingDir)
 				if err != nil {
 					t.Fatalf("read deleting dir: %v", err)
 				}
-				if len(entries) != 0 {
-					t.Fatalf("normal preview expected refused receipt retired, got %d files", len(entries))
+				if len(entries) != 1 {
+					t.Fatalf("normal preview expected refused receipt preserved, got %d files", len(entries))
 				}
 
-				// Subsequent confirmed delete sends 1 new DELETE and stores the new receipt.
+				// Subsequent confirmed delete retires the refused receipt, sends 1 new DELETE, and stores the new receipt.
 				codeRetry, outRetry, errRetry := runCLI(t, "", "--yes", "--json", "vpc", "route-delete", vpcID, routeID)
 				if codeRetry != 0 || deletes != 2 {
 					t.Fatalf("confirmed retry: code=%d deletes=%d out=%q err=%q", codeRetry, deletes, outRetry, errRetry)

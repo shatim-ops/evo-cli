@@ -202,6 +202,9 @@ func (r *Registry) reserveStandaloneRouteDelete(
 	hasExpectedGen bool,
 	resolvePending func(context.Context, *networkDeletion, string) (string, bool, bool),
 ) (reserved *networkDeletion, created bool, answer string, isErr, handled bool) {
+	if deleteReceiptModeOf(ctx) == deleteReceiptReadOnly {
+		return nil, false, "", false, false
+	}
 	root, ok := r.stateDir()
 	if !ok || routeID == "" {
 		return nil, false, "", false, false
@@ -437,7 +440,7 @@ func (d networkDeletion) senderOwnsLock() bool {
 }
 
 func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
-	if isDryRun(ctx) {
+	if deleteReceiptModeOf(ctx) == deleteReceiptReadOnly {
 		return false
 	}
 	mc := d.made
@@ -705,7 +708,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 					}
 					return deleteProgress(previous, id, "deleting"), false, true
 				}
-				if isDryRun(ctx) {
+				if deleteReceiptReadOnlyInPreview(ctx, priorAnswer != "") {
 					if d.standalone {
 						retireReceipt(d)
 					} else {
@@ -744,7 +747,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 							}
 							switch state := r.readDeleteOperation(ctx, d.made); state {
 							case deleteRefused:
-								if !isDryRun(ctx) {
+								if !deleteReceiptReadOnlyInPreview(ctx, true) {
 									if d.standalone {
 										if d.replace(ctx, nil) {
 											retireReceipt(d)
@@ -763,7 +766,7 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 								}
 							}
 						}
-						if !isDryRun(ctx) && d.replace(ctx, nil) {
+						if !deleteReceiptReadOnlyInPreview(ctx, true) && d.replace(ctx, nil) {
 							retireReceipt(d)
 						}
 					}
