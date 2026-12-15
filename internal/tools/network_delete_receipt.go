@@ -164,6 +164,9 @@ func (d networkDeletion) senderOwnsLock() bool {
 }
 
 func (d *networkDeletion) replace(ctx context.Context, next *madeCall) bool {
+	if isDryRun(ctx) {
+		return false
+	}
 	mc := d.made
 	lock, err := intent.LockCreate(ctx, d.intentDir, networkLockScope(mc.Tool, projectscope.Canonical(mc.ProjectID), mc.Target))
 	if err != nil {
@@ -287,24 +290,13 @@ func (r *Registry) networkDeletePlan(create string, plan Planner) Planner {
 		if p.Execute == nil {
 			if !p.answerErr && answerStatus(p.answer) == "already_deleted" {
 				if d := match(ctx, true); d != nil {
-					if d.made.DeleteOperation != "" {
-						if !d.made.deleting(d.eng) {
-							return p, nil
-						}
-						switch state := r.readDeleteOperation(ctx, d.made); state {
-						case deleteRefused:
-							previous := d.made.withoutDelete()
-							d.replace(ctx, &previous)
-							return p, nil
-						case deletePending, deleteUnreadable:
-							return answered(deleteProgress(d.made, "", "deleting"), false), nil
-						case deleteMissing:
-							if !d.made.deleteWaitExpired(state) {
-								return answered(deleteProgress(d.made, "", "deleting"), false), nil
-							}
-						}
+					answer, next, update := r.reconcileAlreadyDeleted(ctx, d)
+					if answer != "" {
+						return answered(answer, false), nil
 					}
-					d.replace(ctx, nil)
+					if update && !isDryRun(ctx) {
+						d.replace(ctx, next)
+					}
 				}
 			}
 			return p, nil
@@ -704,6 +696,80 @@ func (r *Registry) networkOperationProof(ctx context.Context, create, id string)
 	return proof
 }
 
+// reconcileAlreadyDeleted computes the reconciliation outcome for a delete
+// whose target is already gone without mutating intents/made on disk.
+func (r *Registry) reconcileAlreadyDeleted(ctx context.Context, d *networkDeletion) (answer string, next *madeCall, update bool) {
+	if d == nil {
+		return "", nil, false
+	}
+	if d.made.DeleteOperation != "" {
+		if !d.made.deleting(d.eng) {
+			return "", nil, false
+		}
+		switch state := r.readDeleteOperation(ctx, d.made); state {
+		case deleteRefused:
+			previous := d.made.withoutDelete()
+			return "", &previous, true
+		case deletePending, deleteUnreadable:
+			return deleteProgress(d.made, "", "deleting"), nil, false
+		case deleteMissing:
+			if !d.made.deleteWaitExpired(state) {
+				return deleteProgress(d.made, "", "deleting"), nil, false
+			}
+		}
+	}
+	return "", nil, true
+}
+
+// reconcileNetworkOperation computes the next madeCall state for a completed
+// network operation without touching intents/made on disk.
+func reconcileNetworkOperation(proof *networkDeletion, id, answer string) (next *madeCall, update bool) {
+	var op struct {
+		ID              string
+		Done            bool
+		Error           json.RawMessage
+		ResourceID      string `json:"resource_id"`
+		ResourceIDCamel string `json:"resourceId"`
+	}
+	if json.Unmarshal([]byte(answer), &op) != nil || op.ID != id || !op.Done {
+		return nil, false
+	}
+	mc := proof.made
+	resource := firstNonEmptyStr(op.ResourceID, op.ResourceIDCamel)
+	if mc.DeleteOperation == id && resource != "" && resource != mc.ID {
+		return nil, false
+	}
+	if _, _, denied := opFailure(op.Error); denied {
+		if mc.DeleteOperation == id {
+			mc = mc.withoutDelete()
+			return &mc, true
+		}
+		return nil, false
+	}
+	if !isOpOKError(op.Error) {
+		return nil, false
+	}
+	if mc.OperationID == id && resource == "" {
+		// The create already signed this resource ID together with the
+		// operation. A successful poll may omit the optional resource ID.
+		resource = mc.ID
+	}
+	if mc.DeleteOperation == id {
+		return nil, true
+	}
+	if len(mc.DeleteMAC) == 0 && strings.TrimSpace(resource) != "" && (mc.ID == "" || mc.ID == resource) {
+		if len(mc.CreateDoneMAC) > 0 && hmac.Equal(mc.CreateDoneMAC, mc.createDoneMAC(proof.eng)) {
+			return nil, false
+		}
+		mc.CreateDoneAt = clock.Now().UnixNano()
+		mc.ID = resource
+		mc.OperationMAC = mc.operationMAC(proof.eng)
+		mc.CreateDoneMAC = mc.createDoneMAC(proof.eng)
+		return &mc, true
+	}
+	return nil, false
+}
+
 func (r *Registry) networkOperation(ctx context.Context, create string, args map[string]any, get func(context.Context) (any, error)) (string, bool) {
 	if ctx.Value(deleteReceiptRead{}) != nil {
 		op, err := get(ctx)
@@ -721,47 +787,8 @@ func (r *Registry) networkOperation(ctx context.Context, create string, args map
 	if proof == nil || failed {
 		return answer, failed
 	}
-	var op struct {
-		ID              string
-		Done            bool
-		Error           json.RawMessage
-		ResourceID      string `json:"resource_id"`
-		ResourceIDCamel string `json:"resourceId"`
-	}
-	if json.Unmarshal([]byte(answer), &op) != nil || op.ID != id || !op.Done {
-		return answer, failed
-	}
-	mc := proof.made
-	resource := firstNonEmptyStr(op.ResourceID, op.ResourceIDCamel)
-	if mc.DeleteOperation == id && resource != "" && resource != mc.ID {
-		return answer, failed
-	}
-	if _, _, denied := opFailure(op.Error); denied {
-		if mc.DeleteOperation == id {
-			mc = mc.withoutDelete()
-			proof.replace(ctx, &mc)
-		}
-		return answer, failed
-	}
-	if !isOpOKError(op.Error) {
-		return answer, failed
-	}
-	if mc.OperationID == id && resource == "" {
-		// The create already signed this resource ID together with the
-		// operation. A successful poll may omit the optional resource ID.
-		resource = mc.ID
-	}
-	if mc.DeleteOperation == id {
-		proof.replace(ctx, nil)
-	} else if len(mc.DeleteMAC) == 0 && strings.TrimSpace(resource) != "" && (mc.ID == "" || mc.ID == resource) {
-		if len(mc.CreateDoneMAC) > 0 && hmac.Equal(mc.CreateDoneMAC, mc.createDoneMAC(proof.eng)) {
-			return answer, failed
-		}
-		mc.CreateDoneAt = clock.Now().UnixNano()
-		mc.ID = resource
-		mc.OperationMAC = mc.operationMAC(proof.eng)
-		mc.CreateDoneMAC = mc.createDoneMAC(proof.eng)
-		proof.replace(ctx, &mc)
+	if next, update := reconcileNetworkOperation(proof, id, answer); update && !isDryRun(ctx) {
+		proof.replace(ctx, next)
 	}
 	return answer, failed
 }

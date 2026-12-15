@@ -118,6 +118,12 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 	if !ok {
 		return "", fmt.Errorf("no tool %s", tool)
 	}
+	if c == nil {
+		c = &tools.Caller{}
+	}
+	if flagDryRun {
+		c.DryRun = true
+	}
 	text, isErr := t.Handler(tools.WithCaller(cmd.Context(), c), args)
 	if isErr {
 		// evo deploy at a terminal asks for the zone it lacks, as evo vm

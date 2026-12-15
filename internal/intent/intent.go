@@ -953,10 +953,15 @@ func PendingForChecked(dir string, admit func(string) bool) ([]Intent, error) {
 	return out, cleanupErr
 }
 
-// PendingForReadOnly returns the same pending intents as PendingFor without
-// removing abandoned unsent receipts or creating any lock files on disk.
-func PendingForReadOnly(dir string, admit func(string) bool) []Intent {
-	all, _ := ReadRecords(dir, admit)
+// PendingForCheckedReadOnly selects projects and filters out abandoned unsent
+// calls without removing files or creating lock files on disk, preserving
+// directory boundary and receipt read errors (including ErrReceiptRead). A
+// missing directory returns nil, nil.
+func PendingForCheckedReadOnly(dir string, admit func(string) bool) ([]Intent, error) {
+	all, err := ReadRecords(dir, admit)
+	if err != nil && !errors.Is(err, ErrReceiptRead) {
+		return nil, err
+	}
 	var out []Intent
 	for _, in := range all {
 		if isAbandonedUnsent(in) {
@@ -964,6 +969,13 @@ func PendingForReadOnly(dir string, admit func(string) bool) []Intent {
 		}
 		out = append(out, in)
 	}
+	return out, err
+}
+
+// PendingForReadOnly returns the same pending intents as PendingFor without
+// removing abandoned unsent receipts or creating any lock files on disk.
+func PendingForReadOnly(dir string, admit func(string) bool) []Intent {
+	out, _ := PendingForCheckedReadOnly(dir, admit)
 	return out
 }
 

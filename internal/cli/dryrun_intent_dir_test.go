@@ -7,6 +7,9 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,8 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 // #2517: CLI --dry-run must propagate into tools.Caller.DryRun so previewing a
@@ -396,5 +403,326 @@ func TestCLI_NetworkDryRunPreservesAbandonedUnsentIntent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func snapshotDirTreeBytes(t *testing.T, root string) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	if _, err := os.Stat(root); os.IsNotExist(err) {
+		return out
+	}
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			out[rel+"/"] = nil
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		out[rel] = data
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func assertTreeUnchanged(t *testing.T, label string, before, after map[string][]byte) {
+	t.Helper()
+	var beforeKeys, afterKeys []string
+	for k := range before {
+		beforeKeys = append(beforeKeys, k)
+	}
+	for k := range after {
+		afterKeys = append(afterKeys, k)
+	}
+	slices.Sort(beforeKeys)
+	slices.Sort(afterKeys)
+	if !slices.Equal(beforeKeys, afterKeys) {
+		t.Fatalf("%s: entries changed: before=%v after=%v", label, beforeKeys, afterKeys)
+	}
+	for _, k := range afterKeys {
+		if strings.HasSuffix(k, ".meta.lock") || strings.Contains(filepath.Base(k), "create-") {
+			if _, existed := before[k]; !existed {
+				t.Errorf("%s: created unexpected lock file %q", label, k)
+			}
+		}
+		if !bytes.Equal(before[k], after[k]) {
+			t.Errorf("%s: modified %q: before=%q after=%q", label, k, before[k], after[k])
+		}
+	}
+}
+
+// Direct 'evo history --dry-run', 'evo history --check --dry-run', and
+// 'evo tools call history --dry-run' must propagate DryRun so abandoned unsent
+// receipts are never deleted and no .meta.lock / create-*.lock files appear.
+func TestCLI_HistoryDryRunPreservesAbandonedUnsentIntent(t *testing.T) {
+	t.Setenv("EVO_NO_UPDATE_CHECK", "1")
+	w, fake := withJSONWorld(t)
+	intentsDir := intent.Dir(w.dir)
+	_ = os.RemoveAll(intentsDir)
+
+	abandoned, err := intent.Open(intentsDir, intent.Intent{
+		Tool:      "dns_record_create",
+		Name:      "abandoned\x00a",
+		Target:    "zone_id=" + parityVM,
+		ProjectID: pvProject,
+		Counts:    true,
+		Sent:      false,
+		Ended:     false,
+		Held:      false,
+		PID:       99999999,
+		StartedAt: time.Now().UTC().Add(-2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("intent.Open: %v", err)
+	}
+	receiptName := abandoned.ID + ".json"
+	before := snapshotDirTreeBytes(t, intentsDir)
+	if _, ok := before[receiptName]; !ok {
+		t.Fatalf("expected receipt %s in %v", receiptName, before)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "history_dry_run", args: []string{"--json", "--dry-run", "history"}},
+		{name: "history_check_dry_run", args: []string{"--json", "--dry-run", "history", "--check"}},
+		{name: "tools_call_history_dry_run", args: []string{"--json", "--dry-run", "tools", "call", "history"}},
+		{name: "tools_call_history_check_dry_run", args: []string{"--json", "--dry-run", "tools", "call", "history", "--arg", "check=true"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake.reset()
+			newProcess()
+			code, stdout, stderr := runCLI(t, "", tc.args...)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+			}
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Fatalf("sent %d cloud writes, want 0 (%v)", len(writes), writes)
+			}
+			assertTreeUnchanged(t, tc.name, before, snapshotDirTreeBytes(t, intentsDir))
+		})
+	}
+
+	// Normal mode without --dry-run still cleans up the abandoned unsent receipt.
+	fake.reset()
+	newProcess()
+	code, stdout, stderr := runCLI(t, "", "--json", "history")
+	if code != 0 {
+		t.Fatalf("normal history exit code = %d, want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(intentsDir, receiptName)); !os.IsNotExist(err) {
+		t.Fatalf("normal history should remove abandoned unsent receipt %s, stat err=%v", receiptName, err)
+	}
+}
+
+// Direct 'evo doctor --dry-run' and 'evo tools call doctor --dry-run' must keep
+// abandoned unsent receipts, API-confirmed DNS receipts, SNAT readiness
+// evidence, and the history journal byte-for-byte unchanged while clearly
+// indicating dry-run status; normal 'evo doctor' must still settle and close them.
+func TestCLI_DoctorDryRunPreservesReceiptsAndReadiness(t *testing.T) {
+	t.Setenv("EVO_NO_UPDATE_CHECK", "1")
+	w, fake := withJSONWorld(t)
+
+	prevExtra := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/v1/publicZones":
+				fake.record(r)
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{"zones":[{"id":"`+parityVM+`","name":"example","domain":"example.com.","projectId":"`+pvProject+`","state":"ok"}]}`)
+				return rec.Result(), nil
+			case "/v1/privateZones":
+				fake.record(r)
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{"zones":[]}`)
+				return rec.Result(), nil
+			case "/v1/publicRecordsSole":
+				fake.record(r)
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{"records":[{"id":"`+parityVM+`","name":"api","type":"A","ttl":300,"values":["192.0.2.20"]}]}`)
+				return rec.Result(), nil
+			case "/api/v1/nat-gateways":
+				fake.record(r)
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{"items":[{"id":"`+parityVM+`","name":"nat-doctor","state":"created","status":"RUNNING","nat_type":"`+provision.NATTypePublicSNAT+`","availability_zone":{"id":"`+pvZone+`","name":"ru.AZ-1"}}],"total":1}`)
+				return rec.Result(), nil
+			}
+		}
+		return prevExtra(r)
+	}
+
+	eng, err := toolEngine(nil)
+	if err != nil {
+		t.Fatalf("toolEngine: %v", err)
+	}
+	dataDir := config.DataDir(w.dir)
+	intentsDir := intent.Dir(w.dir)
+	_ = os.RemoveAll(dataDir)
+
+	abandoned, err := intent.Open(intentsDir, intent.Intent{
+		Tool:      "dns_record_create",
+		Name:      "unsent\x00a",
+		Target:    "zone_id=" + parityVM,
+		ProjectID: eng.Config.ProjectID,
+		Counts:    true,
+		Sent:      false,
+		Ended:     false,
+		Held:      false,
+		PID:       99999999,
+		StartedAt: time.Now().UTC().Add(-3 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("open abandoned: %v", err)
+	}
+	dnsSent, err := intent.Open(intentsDir, intent.Intent{
+		Tool:           "dns_record_create",
+		Name:           "api\x00a",
+		Target:         "zone_id=" + parityVM,
+		ProjectID:      eng.Config.ProjectID,
+		Key:            eng.Maker(),
+		KeyFingerprint: intent.KeyFingerprint(eng.Config.KeyID),
+		Counts:         true,
+		Sent:           true,
+		Ended:          true,
+		PID:            99999999,
+		StartedAt:      time.Now().UTC().Add(-2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("open dnsSent: %v", err)
+	}
+	snatSent, err := intent.Open(intentsDir, intent.Intent{
+		Tool:           "snat_create",
+		Name:           "nat-doctor",
+		Target:         "availability_zone_id=" + pvZone,
+		ProjectID:      eng.Config.ProjectID,
+		Key:            eng.Maker(),
+		KeyFingerprint: intent.KeyFingerprint(eng.Config.KeyID),
+		Counts:         true,
+		Sent:           true,
+		Ended:          true,
+		PID:            99999999,
+		StartedAt:      time.Now().UTC().Add(-1 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("open snatSent: %v", err)
+	}
+
+	beforeData := snapshotDirTreeBytes(t, dataDir)
+	beforeIntents := snapshotDirTreeBytes(t, intentsDir)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "doctor_dry_run", args: []string{"--json", "--dry-run", "doctor"}},
+		{name: "tools_call_doctor_dry_run", args: []string{"--json", "--dry-run", "tools", "call", "doctor"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake.reset()
+			newProcess()
+			code, stdout, stderr := runCLI(t, "", tc.args...)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+			}
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Fatalf("sent %d cloud writes, want 0 (%v)", len(writes), writes)
+			}
+			var answer struct {
+				Checks []tools.DoctorCheck `json:"checks"`
+				OK     bool                `json:"ok"`
+			}
+			if err := json.Unmarshal([]byte(stdout), &answer); err != nil {
+				t.Fatalf("unmarshal doctor JSON: %v (stdout=%s)", err, stdout)
+			}
+			if !answer.OK {
+				t.Fatalf("doctor dry-run ok=false: %s", stdout)
+			}
+			var pendingChecks []tools.DoctorCheck
+			for _, ch := range answer.Checks {
+				if ch.Name == "pending operation" {
+					pendingChecks = append(pendingChecks, ch)
+				}
+			}
+			if len(pendingChecks) != 2 {
+				t.Fatalf("want 2 pending operation checks (dns + snat), got %d: %+v", len(pendingChecks), pendingChecks)
+			}
+			for _, ch := range pendingChecks {
+				if ch.Status != tools.CheckWarn {
+					t.Errorf("dry-run pending check status = %q, want %q (detail=%q)", ch.Status, tools.CheckWarn, ch.Detail)
+				}
+				if !strings.Contains(ch.Detail, "dry-run") {
+					t.Errorf("dry-run pending check detail %q should mention dry-run", ch.Detail)
+				}
+				if strings.Contains(ch.Detail, "record is closed") || strings.Contains(ch.Detail, "запись закрыта") {
+					t.Errorf("dry-run pending check detail %q must not claim record is closed", ch.Detail)
+				}
+			}
+			assertTreeUnchanged(t, tc.name+"/dataDir", beforeData, snapshotDirTreeBytes(t, dataDir))
+			assertTreeUnchanged(t, tc.name+"/intentsDir", beforeIntents, snapshotDirTreeBytes(t, intentsDir))
+		})
+	}
+
+	// Normal doctor without --dry-run must still remove abandoned receipt,
+	// settle and close both DNS and SNAT receipts, persist SNAT readiness, and
+	// record journal lines.
+	fake.reset()
+	newProcess()
+	code, stdout, stderr := runCLI(t, "", "--json", "doctor")
+	if code != 0 {
+		t.Fatalf("normal doctor exit code = %d, want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+	}
+	if writes := fake.takeWrites(); len(writes) != 0 {
+		t.Fatalf("normal doctor sent %d cloud writes, want 0 (%v)", len(writes), writes)
+	}
+	var normal struct {
+		Checks []tools.DoctorCheck `json:"checks"`
+		OK     bool                `json:"ok"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &normal); err != nil {
+		t.Fatalf("unmarshal normal doctor JSON: %v (stdout=%s)", err, stdout)
+	}
+	okPending := 0
+	for _, ch := range normal.Checks {
+		if ch.Name == "pending operation" && ch.Status == tools.CheckOK && !strings.Contains(ch.Detail, "dry-run") {
+			okPending++
+		}
+	}
+	if okPending != 2 {
+		t.Fatalf("normal doctor want 2 CheckOK settled pending checks without dry-run marker, got %d (checks=%+v)", okPending, normal.Checks)
+	}
+	for _, id := range []string{abandoned.ID, dnsSent.ID, snatSent.ID} {
+		if _, err := os.Stat(filepath.Join(intentsDir, id+".json")); !os.IsNotExist(err) {
+			t.Errorf("normal doctor should have removed/closed receipt %s.json, stat err=%v", id, err)
+		}
+	}
+	j, err := history.ReadAll(history.DirOf(intentsDir), nil)
+	if err != nil || len(j.Lines) < 2 {
+		t.Fatalf("normal doctor should record closed DNS+SNAT journal lines, got len=%d err=%v", len(j.Lines), err)
+	}
+	readyEntries, err := os.ReadDir(filepath.Join(intentsDir, "observed"))
+	if err != nil || len(readyEntries) != 1 {
+		t.Fatalf("normal doctor should persist SNAT readiness evidence in intents/observed, got %d entries err=%v", len(readyEntries), err)
 	}
 }

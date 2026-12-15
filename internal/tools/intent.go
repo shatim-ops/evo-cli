@@ -1527,6 +1527,13 @@ func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engi
 	return r.checkListedResourceObserved(ctx, in, eng.Config.ProjectID, recordedVMID)
 }
 
+func settledRecordSuffix(ctx context.Context) string {
+	if isDryRun(ctx) {
+		return i18n.T("; dry-run: record remains open", "; dry-run: запись оставлена открытой")
+	}
+	return i18n.T("; the record is closed", "; запись закрыта")
+}
+
 // checkByID checks a cut delete of the resource id by reading it by id
 // (readByID). found is "" when doctor has nothing to add to the record's
 // words.
@@ -1553,8 +1560,8 @@ func (r *Registry) checkByID(ctx context.Context, in intent.Intent, k *ownerKind
 		return i18n.Tf("%s %s is still there (status %s): the delete did not take effect, or is still going — run doctor again, or the same %s",
 			"%s %s ещё есть (статус %s): удаление не прошло или ещё идёт — повторите doctor или тот же %s", k.what, what, quoteCloud(status), tool), false, ""
 	case isGone:
-		return i18n.Tf("the read of %s %s by id, with the key that sent the delete, answers that it is not there: the delete took effect; the record is closed",
-			"чтение ресурса «%s» %s по id ключом, который отправил удаление, отвечает, что его нет: удаление прошло; запись закрыта", k.what, what), true, ""
+		return i18n.Tf("the read of %s %s by id, with the key that sent the delete, answers that it is not there: the delete took effect%s",
+			"чтение ресурса «%s» %s по id ключом, который отправил удаление, отвечает, что его нет: удаление прошло%s", k.what, what, settledRecordSuffix(ctx)), true, ""
 	}
 	reason, _, _ := errReason(err, nil)
 	return i18n.Tf("could not read %s %s by id (%s): not checked — run doctor again",
@@ -1677,6 +1684,10 @@ func (r *Registry) checkListedResourceObserved(ctx context.Context, in intent.In
 			return "", false, "", nil
 		}
 		list := decls[in.Tool].Created.list
+		if isDryRun(ctx) {
+			return i18n.Tf("%s lists the resource with ID %s (dry-run: record remains open).",
+				"%s показывает ресурс с ID %s (dry-run: запись оставлена открытой).", list, quoteCloud(id)), true, id, row
+		}
 		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, row
 	}
 	found, settled, listedID = r.checkListedResourceFallback(ctx, in, recordedVMID)
@@ -1768,14 +1779,14 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 		}
 		return detail, false, ""
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
-		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
+		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", c.list, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed
 	case recordedVMID != "":
 		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
 			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
 	case isCreate:
 		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
 	case matches == 0:
-		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, ""
+		return i18n.Tf("%s no longer lists %s: the delete took effect%s", "%s больше не показывает %s: удаление прошло%s", c.list, quoteCloud(targetID), settledRecordSuffix(ctx)), true, ""
 	}
 	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, ""
 }
@@ -1835,8 +1846,8 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 		}
 		idPart := i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
 		if strings.ToLower(strings.TrimSpace(listedState)) == "created" {
-			return i18n.Tf("backup_list lists %s%s: the create took effect; the record is closed",
-				"backup_list показывает %s%s: создание прошло; запись закрыта", quoteCloud(in.Name), idPart), true, listed
+			return i18n.Tf("backup_list lists %s%s: the create took effect%s",
+				"backup_list показывает %s%s: создание прошло%s", quoteCloud(in.Name), idPart, settledRecordSuffix(ctx)), true, listed
 		}
 		st := strings.TrimSpace(listedState)
 		switch strings.ToLower(st) {

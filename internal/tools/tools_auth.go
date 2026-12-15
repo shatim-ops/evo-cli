@@ -508,8 +508,15 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	}
 	var pending []intent.Intent
 	badDirs := map[string]bool{}
+	dryRun := isDryRun(ctx)
 	for _, dir := range intent.Dirs(root) {
-		recs, err := intent.PendingForChecked(dir, s.admitRecordProject)
+		var recs []intent.Intent
+		var err error
+		if dryRun {
+			recs, err = intent.PendingForCheckedReadOnly(dir, s.admitRecordProject)
+		} else {
+			recs, err = intent.PendingForChecked(dir, s.admitRecordProject)
+		}
 		if err != nil {
 			if errors.Is(err, intent.ErrCleanupPending) {
 				detail := i18n.T("could not remove an abandoned unsent operation record; check state directory permissions and run doctor again",
@@ -519,6 +526,12 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 						"не удалось удалить брошенную неотправленную запись операции в %s (%s); проверьте права доступа к каталогу состояния и повторите doctor", quoteCloud(dir), quoteCloud(err.Error()))
 				}
 				checks = append(checks, pendingCheck(CheckWarn, detail))
+				pending = append(pending, recs...)
+				continue
+			}
+			if errors.Is(err, intent.ErrReceiptRead) {
+				// Valid receipts were still returned; foreign/unreadable *.json
+				// files are reported separately below in unbound mode.
 				pending = append(pending, recs...)
 				continue
 			}
@@ -563,6 +576,11 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id, row := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
+			if dryRun {
+				found += s.pendingAccessHint(in, eng)
+				checks = append(checks, pendingCheck(CheckWarn, found))
+				continue
+			}
 			if !s.settleObservedIntent(in, id, row, eng) {
 				detail := s.pendingNote(in, eng)
 				if found != "" {
