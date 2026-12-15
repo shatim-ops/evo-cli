@@ -38,6 +38,18 @@ func TestListedVMInProject_AndWaitVMGone_RealHTTPMatrix(t *testing.T) {
 		wantConfirmedGone bool
 	}{
 		{
+			name:              "bare_empty_array",
+			pages:             []string{`[]`},
+			wantListed:        false,
+			wantConfirmedGone: false,
+		},
+		{
+			name:              "bare_non_empty_array",
+			pages:             []string{`[{"id":"` + otherID + `","name":"other","state":"running"}]`},
+			wantListed:        false,
+			wantConfirmedGone: false,
+		},
+		{
 			name:              "empty_items_without_total",
 			pages:             []string{`{"items":[]}`},
 			wantListed:        false,
@@ -173,6 +185,26 @@ func TestCheckedRecord_ThreeStatesAndDestroySafety_RealHTTP(t *testing.T) {
 			wantErr:          false,
 			wantDestroyErr:   false,
 			wantFIPDeleted:   true,
+		},
+		{
+			name:             "unknown_bare_empty_array",
+			pages:            []string{`[]`},
+			wantListed:       false,
+			wantVMGone:       false,
+			wantContradicted: false,
+			wantErr:          true,
+			wantDestroyErr:   true,
+			wantFIPDeleted:   false,
+		},
+		{
+			name:             "unknown_bare_non_empty_array",
+			pages:            []string{`[{"id":"` + otherID + `","name":"other","state":"running"}]`},
+			wantListed:       false,
+			wantVMGone:       false,
+			wantContradicted: false,
+			wantErr:          true,
+			wantDestroyErr:   true,
+			wantFIPDeleted:   false,
 		},
 		{
 			name:             "unknown_missing_total_empty_items",
@@ -363,7 +395,150 @@ func TestCheckedRecord_ThreeStatesAndDestroySafety_RealHTTP(t *testing.T) {
 				if !res.VMAlreadyDeleted {
 					t.Fatalf("expected VMAlreadyDeleted=true after confirmed absence, got %+v", res)
 				}
+				if vmDeletes.Load() != 0 {
+					t.Fatalf("Destroy must not resend DELETE VM when checkedRecord already confirmed absence, sent %d", vmDeletes.Load())
+				}
 			}
 		})
+	}
+}
+
+// Active deployment receiving GET 404 -> LIST running -> DELETE 404 -> LIST running
+// must not bypass complete project VM list verification or release FIP A; once
+// the list confirms absence with {"items":[],"total":0}, retry releases FIP A
+// without sending a second DELETE VM.
+func TestDestroy_ActiveVMDelete404StillListed_RequiresCompleteListConfirmation(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-0000000000cc"
+		vmID   = "00000019-1111-4111-8111-000000000511"
+		fipA   = "00000021-1111-4111-8111-000000000531"
+		fipB   = "00000022-1111-4111-8111-000000000532"
+		ifA    = "00000031-1111-4111-8111-000000000531"
+		ifB    = "00000032-1111-4111-8111-000000000532"
+		ipA    = "203.0.113.51"
+		ipB    = "203.0.113.52"
+	)
+
+	var vmAbsent atomic.Bool
+	var vmDeletes, fipADeletes, fipBDeletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		absent := vmAbsent.Load()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmID:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+vmID:
+			vmDeletes.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+			if absent {
+				_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[{"id":"`+vmID+`","name":"web","state":"running","interfaces":[`+
+				`{"id":"`+ifA+`","name":"eth0","primary":true,"floating_ip":{"id":"`+fipA+`","name":"evo-web","ip_address":"`+ipA+`","state":"in_use"}},`+
+				`{"id":"`+ifB+`","name":"eth1","primary":false,"floating_ip":{"id":"`+fipB+`","name":"user-b","ip_address":"`+ipB+`","state":"in_use"}}`+
+				`]}],"total":1}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+			if fipADeletes.Load() > 0 {
+				_, _ = io.WriteString(w, `{"items":[{"id":"`+fipB+`","name":"user-b","ip_address":"`+ipB+`","state":"available"}],"total":1}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[`+
+				`{"id":"`+fipA+`","name":"evo-web","ip_address":"`+ipA+`","state":"available"},`+
+				`{"id":"`+fipB+`","name":"user-b","ip_address":"`+ipB+`","state":"available"}`+
+				`],"total":2}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+			if fipADeletes.Load() > 0 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `[{"message":"floating IP not found"}]`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"`+fipA+`","name":"evo-web","ip_address":"`+ipA+`","state":"available"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+			_, _ = io.WriteString(w, `{"id":"`+fipB+`","name":"user-b","ip_address":"`+ipB+`","state":"available"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+			fipADeletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipB:
+			fipBDeletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/interfaces" || r.URL.Path == "/api/v1/security-groups"):
+			_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	rec := state.DeploymentRecord{
+		ID:           "dep-active-delete-404",
+		VMID:         vmID,
+		VMName:       "web",
+		VMIP:         ipA,
+		FloatingIPID: fipA,
+		ProjectID:    projID,
+		Status:       "active",
+		CreatedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
+	}
+	if err := state.Write(state.DefaultPath(dir), &state.File{Version: 1, Deployments: []state.DeploymentRecord{rec}}); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+	var out bytes.Buffer
+	eng := &Engine{
+		Config:   config.Config{ProjectID: projID},
+		Auth:     &mockTokenProvider{token: auth.Token{Value: "test-token"}},
+		Cloud:    adapter,
+		Printer:  output.NewWithWriter(&out, output.ModePlain, false),
+		StateDir: dir,
+		Timings: Timings{
+			DestroyPollInterval: 5 * time.Millisecond,
+			DestroyPollTimeout:  40 * time.Millisecond,
+			FIPRetryInterval:    time.Millisecond,
+		},
+	}
+
+	ctx := httpretry.Once(t.Context())
+	// Step 1: active -> GET 404 -> LIST running -> DELETE 404 -> LIST running.
+	var res1 DestroyResult
+	err1 := eng.Destroy(ctx, DestroyOptions{Force: true, Result: &res1})
+	if err1 == nil || !stderrors.Is(err1, ErrDeletionUnconfirmed) {
+		t.Fatalf("step 1 want ErrDeletionUnconfirmed on contradictory DELETE 404 + LIST running, got %v (res=%+v)", err1, res1)
+	}
+	if res1.VMAlreadyDeleted {
+		t.Fatalf("step 1 must not mark VMAlreadyDeleted when list still contains VM: %+v", res1)
+	}
+	if vmDeletes.Load() != 1 || fipADeletes.Load() != 0 || fipBDeletes.Load() != 0 {
+		t.Fatalf("step 1 DELETE counts: vm=%d (want 1) fipA=%d (want 0) fipB=%d (want 0)",
+			vmDeletes.Load(), fipADeletes.Load(), fipBDeletes.Load())
+	}
+	after1 := readState(t, dir)
+	if active1 := after1.ActiveDeployment(); active1 == nil || active1.Status != "destroying" {
+		t.Fatalf("step 1 must keep deployment record in destroying status, got %+v", active1)
+	}
+
+	// Step 2: once list returns {"items":[],"total":0}, retry releases FIP A
+	// cleanly without sending a second DELETE VM or touching FIP B.
+	vmAbsent.Store(true)
+	var res2 DestroyResult
+	if err2 := eng.Destroy(ctx, DestroyOptions{Force: true, Result: &res2}); err2 != nil {
+		t.Fatalf("step 2 want cleanup success after total=0, got %v (res=%+v)", err2, res2)
+	}
+	if !res2.VMAlreadyDeleted {
+		t.Fatalf("step 2 want VMAlreadyDeleted=true, got %+v", res2)
+	}
+	if vmDeletes.Load() != 1 || fipADeletes.Load() != 1 || fipBDeletes.Load() != 0 {
+		t.Fatalf("step 2 DELETE counts: vm=%d (want 1 total) fipA=%d (want 1) fipB=%d (want 0)",
+			vmDeletes.Load(), fipADeletes.Load(), fipBDeletes.Load())
+	}
+	if after2 := readState(t, dir); after2.ActiveDeployment() != nil {
+		t.Fatalf("step 2 must retire deployment record, got %+v", after2.ActiveDeployment())
 	}
 }

@@ -53,6 +53,9 @@ func (c *targetCloud) ListVMsInProject(context.Context, string) ([]*provision.VM
 }
 func (c *targetCloud) DeleteVMInProject(context.Context, string, string) error {
 	if c.deleteErr != nil {
+		if clerrors.Reason(c.deleteErr) == clerrors.CodeVMNotFound {
+			c.vmGone = true
+		}
 		return c.deleteErr
 	}
 	c.vmGone = true

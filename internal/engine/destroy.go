@@ -307,13 +307,20 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		// No ID to delete by: DELETE /vms/ with an empty ID is not a VM.
 		e.Printer.Warning(i18n.T("No VM ID in state; nothing to delete in the cloud", "В state нет ID ВМ; удалять в облаке нечего"))
 	} else {
-		skipDelete := listContradictedGet && vm != nil && strings.EqualFold(vm.Status, "deleting")
+		otherProject := active.ProjectID != "" && e.Config.ProjectID != "" && active.ProjectID != e.Config.ProjectID
+		confirmedAbsentByList := strings.EqualFold(prevStatus, "destroying") && vmGone && e.projectOf(active) != "" && !otherProject
+		skipDelete := confirmedAbsentByList || (listContradictedGet && vm != nil && strings.EqualFold(vm.Status, "deleting"))
+		alreadyGone := confirmedAbsentByList
 		var delErr error
 		if !skipDelete {
 			delErr = e.deleteVMWhenDeletable(ctx, active.VMID, e.projectOf(active))
 		}
-		alreadyGone := false
-		if delErr != nil {
+		if alreadyGone {
+			if opts.Result != nil {
+				opts.Result.VMAlreadyDeleted = true
+			}
+			e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
+		} else if delErr != nil {
 			// If VM is already gone (VM_NOT_FOUND), that's fine — unless the
 			// record is of another project than the active one: DELETE
 			// /vms/{id} carries no project, so a key that does not see that
@@ -321,7 +328,6 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 			// would drop the record of a billed VM (ревью Fable, A2; status and
 			// the MCP destroy refuse the same way).
 			var cliErr *clerrors.CLIError
-			otherProject := active.ProjectID != "" && e.Config.ProjectID != "" && active.ProjectID != e.Config.ProjectID
 			if stderrors.As(delErr, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound && otherProject {
 				active.Status = prevStatus
 				stateFile.UpsertDeployment(*active)
@@ -334,9 +340,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 						"Переключитесь на проект записи ('evo project use %s' или CLOUDRU_PROJECT_ID) и повторите 'evo destroy'.",
 						active.ProjectID), delErr)
 			} else if stderrors.As(delErr, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound {
-				if !strings.EqualFold(prevStatus, "destroying") {
-					alreadyGone = true
-				} else if projectID := e.projectOf(active); projectID == "" {
+				if projectID := e.projectOf(active); projectID == "" {
 					alreadyGone = true
 				} else if _, confirmedAbsent := e.ListedVMInProject(ctx, projectID, active.VMID); confirmedAbsent {
 					alreadyGone = true
@@ -346,6 +350,15 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 						opts.Result.VMAlreadyDeleted = true
 					}
 					e.Printer.StepDone(i18n.T("VM already deleted", "ВМ уже удалена"))
+				} else {
+					t := e.timings()
+					e.Printer.StepDone(i18n.Tf("VM deletion requested (not confirmed within %s)",
+						"Удаление ВМ запрошено (подтверждения за %s не было)", t.DestroyPollTimeout))
+					stateFile.UpsertDeployment(*active)
+					if err := state.Write(statePath, stateFile); err != nil {
+						return err
+					}
+					return deletionUnconfirmed(active.VMID, t.DestroyPollTimeout)
 				}
 			} else {
 				// The VM is still there: the record keeps saying what it was.

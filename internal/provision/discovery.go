@@ -473,16 +473,21 @@ func offsetPageEnd(items, fresh, read, offset, total, pageSize int) (bool, error
 }
 
 // ListVMsInProject lists VMs scoped to a project (the /vms endpoint requires
-// project_id in this tenant). When WithCompleteList(ctx) is set, every
-// paginated envelope must carry explicit total metadata (listComplete) and
+// project_id in this tenant). When WithCompleteList(ctx) is set, every page
+// must use the paginated {items, total} envelope (listCompleteEnvelope) and
 // every row must carry a usable ID.
 func (a *CloudRuAdapter) ListVMsInProject(ctx context.Context, projectID string) ([]*VM, error) {
 	const path = "/api/v1/vms"
-	vms, err := listProjectScoped[VM](a, ctx, path, projectID)
+	shape := listCompatible
+	complete := completeListRequested(ctx)
+	if complete {
+		shape = listCompleteEnvelope
+	}
+	vms, err := listProjectPages[VM](a, ctx, path, projectID, shape)
 	if err != nil {
 		return nil, err
 	}
-	if completeListRequested(ctx) {
+	if complete {
 		for _, vm := range vms {
 			if vm == nil || strings.TrimSpace(vm.ID) == "" {
 				return nil, invalidListPage(path)

@@ -1260,6 +1260,7 @@ func TestDestroyPreview_ReleaseIPFalseShowsFloatingIPFromList_CLIAndMCP(t *testi
 									"ip_address": "10.0.0.15", "primary": true, "state": "created",
 								}},
 							}},
+							"total": 1,
 						})
 						return rec.Result(), nil
 					case r.Method == http.MethodGet && p == "/api/v1/floating-ips":

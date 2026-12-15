@@ -62,6 +62,9 @@ func (c *destroyUntrustedCloud) ListSecurityGroupRules(context.Context, string) 
 func (c *destroyUntrustedCloud) DeleteVMInProject(ctx context.Context, id, project string) error {
 	c.vmDel++
 	if c.delVMErr != nil {
+		if clerrors.Reason(c.delVMErr) == clerrors.CodeVMNotFound {
+			c.vmGone = true
+		}
 		return c.delVMErr
 	}
 	return c.targetCloud.DeleteVMInProject(ctx, id, project)

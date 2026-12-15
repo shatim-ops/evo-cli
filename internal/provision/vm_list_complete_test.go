@@ -26,6 +26,20 @@ func TestListVMsInProject_WithCompleteListMatrix(t *testing.T) {
 		wantCompatRows int // -1 means error
 	}{
 		{
+			name:           "bare empty JSON array without envelope rejected in strict mode",
+			pages:          []string{`[]`},
+			lastStatus:     http.StatusOK,
+			wantStrictRows: -1,
+			wantCompatRows: 0,
+		},
+		{
+			name:           "bare non-empty JSON array without envelope rejected in strict mode",
+			pages:          []string{`[` + vm1 + `]`},
+			lastStatus:     http.StatusOK,
+			wantStrictRows: -1,
+			wantCompatRows: 1,
+		},
+		{
 			name:           "empty envelope without total rejected in strict mode",
 			pages:          []string{`{"items":[]}`},
 			lastStatus:     http.StatusOK,

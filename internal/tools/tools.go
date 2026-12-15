@@ -3581,7 +3581,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 	}
 	eng.Cloud.SetToken(tok.Value)
-	vms, err := eng.Cloud.ListVMsInProject(ctx, projectID)
+	vms, err := eng.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
 		return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 	}
@@ -3653,9 +3653,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// (404), so the record, its FIP and port rules are cleaned up as after
 	// a delete; "no VM matching" left the record for status to show forever.
 	alreadyGone := false
-	// Without a listed VM a project-bound server cannot establish membership.
-	// Only an unrestricted call can recover by record or rule label.
+	// When the target VM is absent from the project list, require both a
+	// complete list envelope (enforced above via WithCompleteList) and valid
+	// unique row IDs before treating the target as absent.
 	if target == nil && !s.projectBound {
+		if vmID != "" && !idScan.canConfirmAbsence() {
+			return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
+				i18n.T("The project's VM list is incomplete or contains invalid VM IDs; nothing was deleted.",
+					"Список ВМ проекта неполон или содержит некорректные ID ВМ; ничего не удалено."),
+				i18n.T("List the project's VMs with vm_list and try again.",
+					"Проверьте список ВМ проекта через vm_list и повторите попытку.")),
+				map[string]any{stateReadErrorField: true}), true), nil
+		}
 		recorded, rec := false, state.DeploymentRecord{}
 		if vmID != "" {
 			recorded, rec = recordedVM(statePath, vmID)
@@ -3672,7 +3681,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			_, gerr := eng.Cloud.GetVM(ctx, vmID)
 			var ce *clierrors.CLIError
 			switch {
-			case stderrors.As(gerr, &ce) && ce.Code == clierrors.CodeVMNotFound:
+			case stderrors.As(gerr, &ce) && (ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound):
 				sf, err := state.Read(statePath)
 				if err != nil {
 					return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
@@ -3687,6 +3696,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				// Not "no VM matching": the cloud did not say the VM is gone.
 				return answered(errAnswer(fmt.Errorf("VM %s is not in this project's VM list, and asking for it by ID failed (%w); "+
 					"nothing was deleted and its local record is kept — call destroy again", vmID, gerr),
+					map[string]any{stateReadErrorField: true}), true), nil
+			default:
+				// Contradictory read: GET returned a live VM even though the project list omitted it.
+				return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("VM %s is not in this project's VM list, but reading it by ID still returned a live VM; nothing was deleted and its local record is kept",
+						"ВМ %s нет в списке ВМ проекта, но чтение по ID всё ещё возвращает активную ВМ; ничего не удалено, локальная запись сохранена", vmID),
+					i18n.T("Wait a moment and repeat destroy once the cloud state converges.",
+						"Подождите немного и повторите destroy, когда состояние облака стабилизируется.")),
 					map[string]any{stateReadErrorField: true}), true), nil
 			}
 		}
@@ -3708,6 +3725,48 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// verified released, even after local deployment state is retired.
 			if prior := s.hasRetainedFIPDestroyIntent(ctx, projectID, vmID, name, eng); prior.Retained {
 				target, alreadyGone = &provision.VM{ID: vmID, Name: name}, true
+			}
+		}
+	}
+	// Under --allow-project, unknown or foreign IDs always answer NOT_FOUND (H9).
+	// When this server already has its own open delete receipt AND a verified
+	// local deployment record for vmID in the allowed project, and the complete
+	// project VM list plus GET 404 confirm the VM is now gone, continue deferred
+	// cleanup of the allowed project's own recorded resources (e.g. evo FIP A
+	// and state.json) instead of closing history while leaving FIP A unreleased.
+	if target == nil && s.projectBound && vmID != "" && idScan.canConfirmAbsence() && s.hasOpenDeleteForTarget(ctx, projectID, vmID, "", eng) {
+		sfBound, sfErr := state.Read(statePath)
+		if sfErr != nil {
+			return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
+		}
+		var rec state.DeploymentRecord
+		recorded := false
+		for _, d := range sfBound.Deployments {
+			if sameResourceID(d.VMID, vmID) {
+				recorded, rec = true, d
+				break
+			}
+		}
+		if recorded && len(floatingip.Of(sfBound, projectID, rec.VMName, vmID)) == 0 && !rec.LegacyFloatingIPPending {
+			if engine.RecordedCleanupProject(sfBound, &rec) != projectID ||
+				eng.CheckDestroyReceipt(sfBound, &rec, projectID) != nil ||
+				eng.VisibleToThisKey(ctx, rec) != nil {
+				return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
+			}
+			_, gerr := eng.Cloud.GetVM(ctx, vmID)
+			var ce *clierrors.CLIError
+			switch {
+			case stderrors.As(gerr, &ce) && (ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound):
+				target, alreadyGone = &provision.VM{ID: vmID, Name: rec.VMName}, true
+			case gerr != nil:
+				return answered(errAnswer(gerr, map[string]any{stateReadErrorField: true}), true), nil
+			default:
+				return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("VM %s is not in this project's VM list, but reading it by ID still returned a live VM; nothing was deleted and its local record is kept",
+						"ВМ %s нет в списке ВМ проекта, но чтение по ID всё ещё возвращает активную ВМ; ничего не удалено, локальная запись сохранена", vmID),
+					i18n.T("Wait a moment and repeat destroy once the cloud state converges.",
+						"Подождите немного и повторите destroy, когда состояние облака стабилизируется.")),
+					map[string]any{stateReadErrorField: true}), true), nil
 			}
 		}
 	}
@@ -4185,7 +4244,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			return eng.Cloud.DeleteVMInProject(ctx, target.ID, projectID)
 		}
-		hasPriorOpenDelete := s.hasOpenDeleteForTarget(ctx, projectID, target.ID, target.Name, eng)
 		if err := deleteVM(); err != nil {
 			fields := map[string]any{"vm_id": target.ID, "cleanup_pending": true}
 			if fipRec.FloatingIPID != "" {
@@ -4194,16 +4252,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			setRetainedFIPFields(fields, beforeDeleteRetained)
 			var gone *clierrors.CLIError
 			if stderrors.As(err, &gone) && gone.Code == clierrors.CodeVMNotFound {
-				// Gone between the list and the DELETE, which names the
-				// project, so the 404 is this project's: already deleted, as
-				// the engine's destroy takes it, and the rest is cleaned up
-				// (D26). When a prior open delete exists, confirm the complete
-				// project VM list no longer contains the VM before treating
-				// 404 as gone.
-				if !hasPriorOpenDelete {
+				// Never treat DELETE 404 alone as confirmed deletion when the
+				// project is known: require confirmation from the complete
+				// project VM list before proceeding to floating IP release.
+				if projectID == "" {
 					alreadyGone = true
 				} else if _, confirmedAbsent := eng.ListedVMInProject(ctx, projectID, target.ID); confirmedAbsent {
 					alreadyGone = true
+				} else {
+					return s.destroyUnconfirmed(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, beforeDeleteRetained, args), true
 				}
 			} else if engine.IsNotDeletableYet(err) {
 				// Cloud.ru refused the delete in the VM's state: the state it
@@ -4325,7 +4382,35 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		var releasedIDs []string
 		if releaseIP && hasFIP {
 			ferr := identifyErr
-			if ferr == nil {
+			alreadyReleasedInBound := false
+			if ferr == nil && s.projectBound && alreadyGone && fipRec.FloatingIPID != "" {
+				// Under --allow-project, verify the recorded floating IP belongs
+				// to the allowed project before issuing DELETE /floating-ips/{id}.
+				fips, lerr := eng.Cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+				if lerr != nil {
+					ferr = lerr
+				} else {
+					inProject := false
+					for _, f := range fips {
+						if f != nil && sameResourceID(f.ID, fipRec.FloatingIPID) {
+							inProject = true
+							break
+						}
+					}
+					if !inProject {
+						if _, gerr := provision.ReadFloatingIPForCleanup(ctx, eng.Cloud, fipRec.FloatingIPID); floatingip.ServiceNotFound(gerr) {
+							alreadyReleasedInBound = true
+						} else {
+							ferr = clierrors.New(clierrors.CodeAPIError,
+								i18n.T("could not verify that the recorded floating IP belongs to the allowed project; nothing was released",
+									"не удалось подтвердить принадлежность сохранённого floating IP разрешённому проекту; адрес не освобождён"),
+								i18n.T("Check the floating IP in the allowed project and retry destroy.",
+									"Проверьте floating IP в разрешённом проекте и повторите destroy."))
+						}
+					}
+				}
+			}
+			if ferr == nil && !alreadyReleasedInBound {
 				if alreadyGone && fipRec.Status != "destroying" {
 					fipRec.Status = "destroying"
 				}

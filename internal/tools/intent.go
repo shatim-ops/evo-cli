@@ -2256,7 +2256,12 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		}
 		if isDelete && isErr {
 			if r.projectBound && answerBoundAbsentConfirmed(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
-				r.recordBoundHeldDeletedJournal(dir, in, boundHeldDeletedOutcome(in, out))
+				terminalOut := boundHeldDeletedOutcome(in, out)
+				terminalOut.CleanupPending = false
+				intent.Close(in, terminalOut)
+				if !answerRulesOnlyDestroy(answer) {
+					r.settleCreatedByDelete(ctx, dir, done, args, terminalOut, eng)
+				}
 			}
 			forgetPending(ctx)
 			continue

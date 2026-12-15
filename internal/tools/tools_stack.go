@@ -2731,7 +2731,7 @@ func (s *Registry) stackVMGone(ctx context.Context, project, id string) bool {
 	if err != nil || authorize(ctx, eng) != nil {
 		return false
 	}
-	vms, err := eng.Cloud.ListVMsInProject(ctx, project)
+	vms, err := eng.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), project)
 	if err != nil {
 		return false
 	}
@@ -2854,6 +2854,12 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 						strings.Contains(strings.ToLower(msg), "not found") || strings.Contains(msg, "не найден")
 				}
 				if !gone {
+					if s.projectBound && tool == "destroy" {
+						vmDeletionUnverified = true
+						failed = append(failed, label+": "+i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
+							"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
+						return
+					}
 					failed = append(failed, label+": "+msg)
 					return
 				}
@@ -2861,7 +2867,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			}
 			switch status {
 			case "already_deleted":
-				if s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
+				if e != nil && s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
 					vmDeletionUnverified = true
 					failed = append(failed, label+": "+i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
 						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
