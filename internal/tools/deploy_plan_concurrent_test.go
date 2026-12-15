@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -446,11 +448,29 @@ func TestDeployApply_ConcurrentPreviewAndApplyPreservesConfirmedBinding(t *testi
 		}
 
 		// Release preview(vmB) while apply(A) holds LockApply: preview must be refused
-		// without overwriting the plan file on disk.
+		// with a lock error (never confirmation_required) without overwriting the plan
+		// file on disk before apply releases the lock.
 		close(cloud.releaseCh)
 		prevRes := <-prevDone
-		if !prevRes.isErr {
-			t.Fatalf("preview(vmB) while apply holds LockApply must fail, got: %s", prevRes.text)
+		prevObj := faultJSON(t, prevRes.text)
+		prevErrMsg, _ := prevObj["error"].(string)
+		if !prevRes.isErr || prevObj["status"] == "confirmation_required" || prevObj["status"] != "error" {
+			t.Fatalf("preview(vmB) while apply holds LockApply must fail with status=error (not confirmation_required), got err=%v %s", prevRes.isErr, prevRes.text)
+		}
+		if prevObj["reason"] != clierrors.CodeVMProvisionFailed || !strings.Contains(prevErrMsg, "another deploy_apply for VM") {
+			t.Fatalf("preview(vmB) expected lock refusal (reason=VM_PROVISION_FAILED + running deploy_apply message), got: %s", prevRes.text)
+		}
+		// Verify disk plan content BEFORE releasing apply's lock.
+		diskWhileLocked, err := deployplan.Load(dir, planID)
+		if err != nil {
+			t.Fatalf("load plan before releasing apply lock: %v", err)
+		}
+		lockedVM, lockedDesc, lockedOK := diskWhileLocked.ConfirmedCreatedVM()
+		if !lockedOK || lockedVM != vmA || lockedDesc == "" ||
+			diskWhileLocked.Continuation == nil ||
+			diskWhileLocked.Continuation.VMID != vmA ||
+			!diskWhileLocked.Continuation.CreatedByPlan {
+			t.Fatalf("plan on disk modified while apply held lock: created=%+v cont=%+v", diskWhileLocked.CreatedVM, diskWhileLocked.Continuation)
 		}
 
 		close(cloud.vmaReleaseCh)
@@ -489,6 +509,240 @@ func TestDeployApply_ConcurrentPreviewAndApplyPreservesConfirmedBinding(t *testi
 		cloud.mu.Unlock()
 		if vmCreates != 1 || fipCreates != 1 {
 			t.Fatalf("expected 1 POST /vms and 1 POST /floating-ips total, got vms=%d fips=%d", vmCreates, fipCreates)
+		}
+	})
+}
+
+type saveFailurePlanCloud struct {
+	provision.CloudAPI
+	vmID        string
+	vmName      string
+	vmDesc      string
+	onGetDetail func()
+	vmCreates   int
+	fipCreates  int
+}
+
+func (c *saveFailurePlanCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if id == c.vmID {
+		return &provision.VM{
+			ID:                  c.vmID,
+			Name:                c.vmName,
+			Status:              "running",
+			CreationDescription: c.vmDesc,
+			CreatedAt:           time.Now(),
+		}, nil
+	}
+	return nil, clierrors.New(clierrors.CodeNotFound, "vm not found", "")
+}
+
+func (c *saveFailurePlanCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	if c.onGetDetail != nil {
+		c.onGetDetail()
+	}
+	return &provision.VMDetail{
+		ID:    id,
+		Name:  c.vmName,
+		State: "running",
+		Interfaces: []provision.VMInterface{{
+			ID:      "00000000-0000-4000-8000-00000000cc21",
+			Primary: true,
+			State:   "created",
+		}},
+	}, nil
+}
+
+func (c *saveFailurePlanCloud) ListVMsInProject(_ context.Context, _ string) ([]*provision.VM, error) {
+	return []*provision.VM{{
+		ID:                  c.vmID,
+		Name:                c.vmName,
+		Status:              "running",
+		CreationDescription: c.vmDesc,
+		CreatedAt:           time.Now(),
+	}}, nil
+}
+
+func (c *saveFailurePlanCloud) ListFloatingIPs(_ context.Context, _ string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+
+func (c *saveFailurePlanCloud) CreateVM(_ context.Context, _ provision.CreateVMRequest) (*provision.VM, error) {
+	c.vmCreates++
+	return nil, clierrors.New(clierrors.CodeAPIError, "unexpected CreateVM", "")
+}
+
+func (c *saveFailurePlanCloud) CreateFloatingIP(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipCreates++
+	return nil, clierrors.New(clierrors.CodeAPIError, "unexpected CreateFloatingIP", "")
+}
+
+// Cross-platform regression test verifying that persistPlanContinuationLocked
+// checks deployplan.Save errors, leaves the in-memory Plan untouched on write
+// failure, and causes deploy_apply to report an explicit error instead of
+// claiming the continuation update succeeded.
+func TestPersistPlanContinuationLocked_SaveFailure(t *testing.T) {
+	const (
+		vmA  = "00000000-0000-4000-8000-00000000d501"
+		vmB  = "00000000-0000-4000-8000-00000000d502"
+		fipA = "00000000-0000-4000-8000-00000000d50a"
+	)
+
+	t.Run("direct_save_failure_preserves_in_memory_plan", func(t *testing.T) {
+		for _, obstacle := range []string{"dir_at_plan_file", "file_at_plans_dir"} {
+			t.Run(obstacle, func(t *testing.T) {
+				faultToolsIsolate(t)
+				dir := t.TempDir()
+				plan := withOwnerSSHKey(faultPlan())
+				plan.Continuation = &deployplan.ContinuationBinding{
+					VMID:           vmA,
+					FloatingIPID:   fipA,
+					AllowCreateFIP: allowCreateFIPPtr(false),
+					Description:    "initial-desc",
+				}
+				plansDir := filepath.Join(config.DataDir(dir), "plans")
+				switch obstacle {
+				case "dir_at_plan_file":
+					if err := os.MkdirAll(filepath.Join(plansDir, plan.PlanID+".json"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					// Put a child entry inside the obstacle directory so rename
+					// fails uniformly on Linux, macOS, and Windows.
+					if err := os.WriteFile(filepath.Join(plansDir, plan.PlanID+".json", "keep"), []byte("x"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "file_at_plans_dir":
+					if err := os.MkdirAll(config.DataDir(dir), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(plansDir, []byte("not-a-dir"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				r := &Registry{}
+				updated, err := r.persistPlanContinuationLocked(dir, plan, &deployplan.ContinuationBinding{
+					VMID:           vmB,
+					AllowCreateFIP: allowCreateFIPPtr(true),
+					CreatedByPlan:  true,
+					Description:    "new-desc",
+				}, false)
+				if updated || err == nil {
+					t.Fatalf("persistPlanContinuationLocked = (%v, %v), want (false, non-nil error)", updated, err)
+				}
+				if plan.CreatedVM != nil {
+					t.Fatalf("plan.CreatedVM mutated on save failure: %+v", plan.CreatedVM)
+				}
+				if plan.Continuation == nil ||
+					plan.Continuation.VMID != vmA ||
+					plan.Continuation.FloatingIPID != fipA ||
+					plan.Continuation.CreatedByPlan ||
+					plan.Continuation.Description != "initial-desc" ||
+					plan.Continuation.AllowCreateFIP == nil || *plan.Continuation.AllowCreateFIP {
+					t.Fatalf("plan.Continuation mutated on save failure: %+v", plan.Continuation)
+				}
+			})
+		}
+	})
+
+	t.Run("deploy_apply_fip_reconfirm_save_failure_returns_error", func(t *testing.T) {
+		for _, projectBound := range []bool{false, true} {
+			name := "unrestricted"
+			if projectBound {
+				name = "project_bound"
+			}
+			t.Run(name, func(t *testing.T) {
+				faultToolsIsolate(t)
+				dir := t.TempDir()
+				plan := withOwnerSSHKey(faultPlan())
+				plan.Network.FloatingIP = true
+				plan.CreatedVM = &deployplan.CreatedVMBinding{VMID: vmA, Description: "evo-vm-save-fail"}
+				plan.Continuation = &deployplan.ContinuationBinding{
+					VMID:           vmA,
+					AllowCreateFIP: allowCreateFIPPtr(false),
+					CreatedByPlan:  true,
+					Description:    "evo-vm-save-fail",
+				}
+				if err := deployplan.Save(dir, plan); err != nil {
+					t.Fatal(err)
+				}
+				planPath := filepath.Join(config.DataDir(dir), "plans", plan.PlanID+".json")
+				origBytes, err := os.ReadFile(planPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var blockOnce sync.Once
+				cloud := &saveFailurePlanCloud{
+					CloudAPI: &faultCloud{},
+					vmID:     vmA,
+					vmName:   plan.VM.Name,
+					vmDesc:   "evo-vm-save-fail",
+					onGetDetail: func() {
+						blockOnce.Do(func() {
+							// Replace plan file with a non-empty directory after
+							// LockApply and reloadPlanLocked have succeeded so
+							// deployplan.Save fails cross-platform on rename.
+							_ = os.Remove(planPath)
+							_ = os.Mkdir(planPath, 0o700)
+							_ = os.WriteFile(filepath.Join(planPath, "keep"), []byte("x"), 0o600)
+						})
+					},
+				}
+
+				reg := newRegistryForDir(dir, cloud)
+				ctx := context.Background()
+				if projectBound {
+					reg.SetProjectBound()
+					reg.SetStateDir(dir)
+					saved, lerr := reg.loadCallPlan("deploy_apply", plan.PlanID, plan.ProjectID)
+					if lerr != nil {
+						t.Fatalf("loadCallPlan: %v", lerr)
+					}
+					ctx = withCallProject(context.WithValue(ctx, admittedPlanKey{}, saved), plan.ProjectID)
+				}
+
+				text, isErr := reg.handlers["deploy_apply"](ctx, map[string]any{
+					"plan_id":   plan.PlanID,
+					"confirmed": true,
+				})
+				obj := faultJSON(t, text)
+				if !isErr || obj["status"] != "error" || obj["status"] == "confirmation_required" {
+					t.Fatalf("deploy_apply on plan save failure must return status=error, got isErr=%v %s", isErr, text)
+				}
+				wantReason := clierrors.CodeStateCorrupted
+				if projectBound {
+					wantReason = clierrors.CodeConfigInvalid
+				}
+				if obj["reason"] != wantReason {
+					t.Fatalf("reason = %v, want %s: %s", obj["reason"], wantReason, text)
+				}
+				if projectBound && strings.Contains(text, dir) {
+					t.Fatalf("project-bound save failure disclosed local path %q: %s", dir, text)
+				}
+				if cloud.vmCreates != 0 || cloud.fipCreates != 0 {
+					t.Fatalf("unexpected creates vm=%d fip=%d, want 0/0", cloud.vmCreates, cloud.fipCreates)
+				}
+				// In-memory previewTarget must not have been upgraded to AllowCreateFIP=true.
+				eng, eerr := reg.localEngine(ctx, nil)
+				if eerr != nil {
+					t.Fatal(eerr)
+				}
+				_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+				if bound, ok := reg.lookupPreviewTarget(previewKey); ok && bound.AllowCreateFIP != nil && *bound.AllowCreateFIP {
+					t.Fatalf("in-memory previewTarget upgraded despite Save failure: %+v", bound)
+				}
+				// Original saved plan content snapshot must be restorable and unaffected.
+				if err := os.RemoveAll(planPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(planPath, origBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				restored, rerr := deployplan.Load(dir, plan.PlanID)
+				if rerr != nil || restored.Continuation == nil || restored.Continuation.AllowCreateFIP == nil || *restored.Continuation.AllowCreateFIP {
+					t.Fatalf("original plan snapshot invalid: %+v err=%v", restored, rerr)
+				}
+			})
 		}
 	})
 }

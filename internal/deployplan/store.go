@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -278,11 +279,15 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 	cli := len(cliFlag) > 0 && cliFlag[0]
 	if !validPlanID(planID) {
 		if cli {
-			return nil, fmt.Errorf(i18n.T("plan %q not found: a plan_id looks like plan-0123456789ab (run evo deploy plan to get one)",
-				"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт evo deploy plan)"), planID)
+			return nil, clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("plan %q not found: a plan_id looks like plan-0123456789ab (run evo deploy plan to get one)",
+					"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт evo deploy plan)", planID),
+				"")
 		}
-		return nil, fmt.Errorf(i18n.T("plan %q not found: a plan_id looks like plan-0123456789ab (run deploy_plan to get one)",
-			"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)"), planID)
+		return nil, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("plan %q not found: a plan_id looks like plan-0123456789ab (run deploy_plan to get one)",
+				"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)", planID),
+			"")
 	}
 	read := os.ReadFile
 	if admits != nil {
@@ -290,23 +295,26 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 	}
 	data, err := read(filepath.Join(plansPath(stateDir), planID+".json"))
 	if err != nil {
-		return nil, planNotFound(planID, cli)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, planNotFound(planID, cli)
+		}
+		return nil, planUnreadable(planID, admits != nil, err)
 	}
 	if admits != nil {
 		var owner struct {
 			PlanID    string `json:"plan_id"`
 			ProjectID string `json:"project_id"`
 		}
-		if json.Unmarshal(data, &owner) != nil || owner.PlanID != planID || !admits(owner.ProjectID) {
+		if err := json.Unmarshal(data, &owner); err != nil {
+			return nil, planCorrupt(planID, true, err)
+		}
+		if owner.PlanID != planID || !admits(owner.ProjectID) {
 			return nil, planNotFound(planID, cli)
 		}
 	}
 	var p Plan
 	if err := json.Unmarshal(data, &p); err != nil {
-		if admits != nil {
-			return nil, planNotFound(planID, cli)
-		}
-		return nil, fmt.Errorf(i18n.T("plan %q is corrupt: %w", "план %q повреждён: %w"), planID, err)
+		return nil, planCorrupt(planID, admits != nil, err)
 	}
 	if admits != nil {
 		p.ProjectID = projectscope.Canonical(p.ProjectID)
@@ -335,11 +343,45 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 
 func planNotFound(planID string, cli bool) error {
 	if cli {
-		return fmt.Errorf(i18n.T("plan %q not found (it may have expired; run evo deploy plan again)",
-			"план %q не найден (возможно, истёк срок; снова выполните evo deploy plan)"), planID)
+		return clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("plan %q not found (it may have expired; run evo deploy plan again)",
+				"план %q не найден (возможно, истёк срок; снова выполните evo deploy plan)", planID),
+			"")
 	}
-	return fmt.Errorf(i18n.T("plan %q not found (it may have expired; run deploy_plan again)",
-		"план %q не найден (возможно, истёк срок; снова выполните deploy_plan)"), planID)
+	return clierrors.New(clierrors.CodeNotFound,
+		i18n.Tf("plan %q not found (it may have expired; run deploy_plan again)",
+			"план %q не найден (возможно, истёк срок; снова выполните deploy_plan)", planID),
+		"")
+}
+
+func planCorrupt(planID string, bound bool, err error) error {
+	if bound {
+		return clierrors.New(clierrors.CodeStateCorrupted,
+			i18n.T("saved deployment plan is corrupt or unreadable",
+				"сохранённый план развёртывания повреждён или нечитаем"),
+			i18n.T("Ask the server operator to check and restore local deployment plans before retrying.",
+				"Попросите оператора сервера проверить и восстановить локальные планы развёртывания перед повтором."))
+	}
+	corruptErr := fmt.Errorf(i18n.T("plan %q is corrupt: %w", "план %q повреждён: %w"), planID, err)
+	return clierrors.Wrap(clierrors.CodeStateCorrupted, corruptErr.Error(),
+		i18n.T("Inspect or restore .evo/plans and check existing VMs in the cloud before retrying; do not assume the plan expired.",
+			"Проверьте или восстановите каталог .evo/plans и проверьте существующие ВМ в облаке перед повтором; не считайте план истёкшим."),
+		corruptErr)
+}
+
+func planUnreadable(planID string, bound bool, err error) error {
+	if bound {
+		return clierrors.New(clierrors.CodeStateCorrupted,
+			i18n.T("saved deployment plan is unavailable or unreadable",
+				"сохранённый план развёртывания недоступен или нечитаем"),
+			i18n.T("Ask the server operator to check and restore local deployment plans before retrying.",
+				"Попросите оператора сервера проверить и восстановить локальные планы развёртывания перед повтором."))
+	}
+	return clierrors.Wrap(clierrors.CodeStateCorrupted,
+		i18n.Tf("cannot read plan %q: %v", "не удалось прочитать план %q: %v", planID, err),
+		i18n.T("Check permissions and integrity of .evo/plans and check existing VMs in the cloud before retrying; do not assume the plan expired.",
+			"Проверьте права доступа и целостность каталога .evo/plans и проверьте существующие ВМ в облаке перед повтором; не считайте план истёкшим."),
+		err)
 }
 
 // Gone reports whether planID has the form of a plan's id and no plan file:

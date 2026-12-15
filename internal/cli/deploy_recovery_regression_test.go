@@ -48,18 +48,21 @@ func untrustedContains(got map[string]any, field string) bool {
 }
 
 // End-to-end CLI and MCP regression test for floating IP verification when
-// interfaces omit primary=true (foreign FIP, missing FIP ID, and consistent
-// card) and when Auth.Token fails for a deployment with a recorded FloatingIPID.
+// interfaces omit primary=true (foreign FIP, missing FIP ID, single or dual
+// non-primary interfaces even when one reports the recorded FIP, ambiguous
+// primary), when an explicit primary=true interface succeeds, and when
+// Auth.Token fails for a deployment with a recorded FloatingIPID.
 func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
 	const (
-		vmUUID  = "00000000-0000-4000-8000-00000000c101"
-		fipA    = "00000000-0000-4000-8000-00000000c10a"
-		fipB    = "00000000-0000-4000-8000-00000000c10b"
-		ifaceID = "00000000-0000-4000-8000-00000000c103"
-		vmIP    = "203.0.113.81"
+		vmUUID   = "00000000-0000-4000-8000-00000000c101"
+		fipA     = "00000000-0000-4000-8000-00000000c10a"
+		fipB     = "00000000-0000-4000-8000-00000000c10b"
+		ifaceID  = "00000000-0000-4000-8000-00000000c103"
+		iface2ID = "00000000-0000-4000-8000-00000000c104"
+		vmIP     = "203.0.113.81"
 	)
 
 	cases := []struct {
@@ -82,8 +85,32 @@ func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
 			expectStatus: "partial",
 		},
 		{
-			name:       "no_primary_consistent_card_succeeds",
-			vmCardJSON: `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","primary":false,"state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
+			name:         "single_no_primary_matching_fip_refused_before_ssh",
+			vmCardJSON:   `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","primary":false,"state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
+			expectFail:   true,
+			expectStatus: "partial",
+		},
+		{
+			name:         "two_interfaces_omitting_primary_with_saved_fip_on_first_refused_before_ssh",
+			vmCardJSON:   `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}},{"id":"` + iface2ID + `","state":"created"}]}`,
+			expectFail:   true,
+			expectStatus: "partial",
+		},
+		{
+			name:         "two_interfaces_primary_false_with_saved_fip_on_second_refused_before_ssh",
+			vmCardJSON:   `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + iface2ID + `","primary":false,"state":"created"},{"id":"` + ifaceID + `","primary":false,"state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
+			expectFail:   true,
+			expectStatus: "partial",
+		},
+		{
+			name:         "two_interfaces_ambiguous_double_primary_refused_before_ssh",
+			vmCardJSON:   `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}},{"id":"` + iface2ID + `","primary":true,"state":"created"}]}`,
+			expectFail:   true,
+			expectStatus: "partial",
+		},
+		{
+			name:       "explicit_primary_consistent_card_succeeds",
+			vmCardJSON: `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + iface2ID + `","primary":false,"state":"created"},{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
 			expectFail: false,
 		},
 		{
@@ -1371,4 +1398,271 @@ func TestDeploy_UnreadableOrCorruptPlanFileBlocksDuplicate_CLIAndMCP(t *testing.
 			}
 		})
 	}
+}
+
+// Cross-platform regression test for deploy_apply plan-file error classification
+// across CLI, standard MCP, and --allow-project bound MCP:
+//   - corrupt JSON or unreadable plan file (directory at file path) => STATE_CORRUPTED
+//     on every combination of state.json present/absent × vm_id present/absent,
+//     without misleading "not found / run deploy_plan again" hints, with 0 HTTP and 0 SSH;
+//   - absent plan file => NOT_FOUND (0 HTTP, 0 SSH);
+//   - empty or malformed plan_id => USAGE (0 HTTP, 0 SSH).
+func TestDeployApply_PlanFileErrors_ClassificationAndParity(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	const (
+		planID         = "plan-9090909090ab"
+		vmUUID         = "00000000-0000-4000-8000-00000000c910"
+		otherProjectID = "00000000-0000-4000-8000-00000000c999"
+		secretMarker   = "secret-plan-payload-marker"
+	)
+
+	type fileCase struct {
+		name      string
+		setupFile func(t *testing.T, planPath string)
+	}
+	fileCases := []fileCase{
+		{
+			name: "corrupt_json",
+			setupFile: func(t *testing.T, planPath string) {
+				t.Helper()
+				if err := os.WriteFile(planPath, []byte(`{"plan_id":"`+planID+`","project_id":"`+otherProjectID+`","note":"`+secretMarker+`"`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unreadable_directory_at_plan_path",
+			setupFile: func(t *testing.T, planPath string) {
+				t.Helper()
+				if err := os.Mkdir(planPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, fc := range fileCases {
+		for _, withState := range []bool{false, true} {
+			for _, withVMID := range []bool{false, true} {
+				sub := fc.name
+				if withState {
+					sub += "/with_state"
+				} else {
+					sub += "/no_state"
+				}
+				if withVMID {
+					sub += "/with_vm_id"
+				} else {
+					sub += "/no_vm_id"
+				}
+				t.Run(sub, func(t *testing.T) {
+					w, _ := withJSONWorld(t)
+					unwrapJSONWorldCloud(t)
+					dir := w.dir
+					_ = os.Remove(state.DefaultPath(dir))
+					if withState {
+						sf := &state.File{
+							Version: 1,
+							Deployments: []state.DeploymentRecord{{
+								ID:        vmUUID,
+								VMID:      vmUUID,
+								VMName:    "evo-web",
+								ProjectID: pvProject,
+								Region:    pvZone,
+								SSHUser:   "user1",
+								Status:    "creating",
+								Source:    state.SourceDeployApply,
+								PlanID:    planID,
+							}},
+						}
+						if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					plansDir := filepath.Join(config.DataDir(dir), "plans")
+					if err := os.MkdirAll(plansDir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					fc.setupFile(t, filepath.Join(plansDir, planID+".json"))
+
+					var mu sync.Mutex
+					httpCalls, sshCalls := 0, 0
+					prevDial := deployplan.DialSSH
+					deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+						mu.Lock()
+						sshCalls++
+						mu.Unlock()
+						return nil
+					}
+					t.Cleanup(func() { deployplan.DialSSH = prevDial })
+
+					world := w.rt.extra
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						mu.Lock()
+						httpCalls++
+						mu.Unlock()
+						return world(r)
+					}
+
+					checkNoFalseNotFound := func(label, text string) {
+						t.Helper()
+						lower := strings.ToLower(text)
+						for _, bad := range []string{"not found", "may have expired", "run deploy_plan again", "run evo deploy plan again"} {
+							if strings.Contains(lower, bad) {
+								t.Fatalf("%s returned misleading substring %q: %s", label, bad, text)
+							}
+						}
+					}
+
+					// 1. CLI evo deploy apply (--dry-run --json and --yes --json)
+					for _, flag := range []string{"--dry-run", "--yes"} {
+						cliArgs := []string{"deploy", "apply", planID, flag, "--json"}
+						if withVMID {
+							cliArgs = append(cliArgs, "--vm-id", vmUUID)
+						}
+						newProcess()
+						code, stdout, stderr := runCLI(t, "", cliArgs...)
+						if code == 0 || stdout != "" {
+							t.Fatalf("CLI %v must fail: exit=%d stdout=%q stderr=%q", cliArgs, code, stdout, stderr)
+						}
+						env, ok := errorEnvelope(stderr)
+						if !ok || env.Reason != clerrors.CodeStateCorrupted {
+							t.Fatalf("CLI %v envelope=%+v ok=%v, want STATE_CORRUPTED\nstderr=%s", cliArgs, env, ok, stderr)
+						}
+						checkNoFalseNotFound("CLI "+flag, stderr)
+					}
+
+					// 2. Standard MCP deploy_apply (confirmed=false and confirmed=true)
+					srv := parityServers(t).stdio
+					for _, confirmed := range []bool{false, true} {
+						args := map[string]any{"plan_id": planID, "confirmed": confirmed}
+						if withVMID {
+							args["vm_id"] = vmUUID
+						}
+						raw := stdioRaw(t, srv, "deploy_apply", args)
+						reply, _ := roDecode(t, raw)
+						got := parseObject(reply.text)
+						if !reply.isErr || got["reason"] != clerrors.CodeStateCorrupted || got["status"] != "error" {
+							t.Fatalf("MCP deploy_apply(confirmed=%v) got isErr=%v %s, want STATE_CORRUPTED", confirmed, reply.isErr, reply.text)
+						}
+						checkNoFalseNotFound("MCP", reply.text)
+					}
+
+					// 3. --allow-project bound MCP deploy_apply (STATE_CORRUPTED + 0 disclosure)
+					allowed := projectscope.New([]string{pvProject})
+					boundSrv := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+						if p, _ := o["ProjectID"].(string); p != "" {
+							if err := checkAllowedProject(allowed, p, ""); err != nil {
+								return nil, err
+							}
+						}
+						if o == nil {
+							o = map[string]any{}
+						}
+						return toolEngine(o)
+					}, "fixture")
+					boundSrv.SetProjectBound()
+					declareStateDir(boundSrv)
+
+					for _, confirmed := range []bool{false, true} {
+						args := map[string]any{"plan_id": planID, "confirmed": confirmed}
+						if withVMID {
+							args["vm_id"] = vmUUID
+						}
+						raw := stdioRaw(t, boundSrv, "deploy_apply", args)
+						reply, _ := roDecode(t, raw)
+						got := parseObject(reply.text)
+						if !reply.isErr || got["reason"] != clerrors.CodeStateCorrupted || got["status"] != "error" {
+							t.Fatalf("bound MCP deploy_apply(confirmed=%v) got isErr=%v %s, want STATE_CORRUPTED", confirmed, reply.isErr, reply.text)
+						}
+						checkNoFalseNotFound("bound MCP", reply.text)
+						for _, forbidden := range []string{otherProjectID, secretMarker, dir} {
+							if strings.Contains(reply.text, forbidden) {
+								t.Fatalf("bound MCP deploy_apply(confirmed=%v) disclosed %q in: %s", confirmed, forbidden, reply.text)
+							}
+						}
+					}
+
+					mu.Lock()
+					gotHTTP, gotSSH := httpCalls, sshCalls
+					mu.Unlock()
+					if gotHTTP != 0 || gotSSH != 0 {
+						t.Fatalf("side effects on unreadable/corrupt plan: http=%d ssh=%d, want 0/0", gotHTTP, gotSSH)
+					}
+				})
+			}
+		}
+	}
+
+	// Control cases: absent plan -> NOT_FOUND, invalid/empty plan_id -> USAGE (0 HTTP, 0 SSH).
+	t.Run("control_missing_and_invalid_plan_id", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		_ = os.Remove(state.DefaultPath(w.dir))
+
+		var mu sync.Mutex
+		httpCalls, sshCalls := 0, 0
+		prevDial := deployplan.DialSSH
+		deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+			mu.Lock()
+			sshCalls++
+			mu.Unlock()
+			return nil
+		}
+		t.Cleanup(func() { deployplan.DialSSH = prevDial })
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			mu.Lock()
+			httpCalls++
+			mu.Unlock()
+			return world(r)
+		}
+
+		srv := parityServers(t).stdio
+		// Missing plan file -> NOT_FOUND on CLI and MCP
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes", "--json")
+		if code != clerrors.ExitNotFound || stdout != "" {
+			t.Fatalf("CLI missing plan exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitNotFound, stdout, stderr)
+		}
+		if env, ok := errorEnvelope(stderr); !ok || env.Reason != clerrors.CodeNotFound {
+			t.Fatalf("CLI missing plan envelope=%+v ok=%v, want NOT_FOUND", env, ok)
+		}
+		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+		reply, _ := roDecode(t, raw)
+		got := parseObject(reply.text)
+		if !reply.isErr || got["reason"] != clerrors.CodeNotFound {
+			t.Fatalf("MCP missing plan got isErr=%v %s, want NOT_FOUND", reply.isErr, reply.text)
+		}
+
+		// Malformed / empty plan_id -> USAGE on CLI and MCP
+		for _, badID := range []string{"", "not-a-plan"} {
+			rawBad := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": badID, "confirmed": true})
+			replyBad, _ := roDecode(t, rawBad)
+			gotBad := parseObject(replyBad.text)
+			if !replyBad.isErr || gotBad["reason"] != clerrors.CodeUsage {
+				t.Fatalf("MCP bad plan_id=%q got isErr=%v %s, want USAGE", badID, replyBad.isErr, replyBad.text)
+			}
+		}
+		newProcess()
+		code, stdout, stderr = runCLI(t, "", "deploy", "apply", "not-a-plan", "--yes", "--json")
+		if code != clerrors.ExitGeneral || stdout != "" {
+			t.Fatalf("CLI malformed plan_id exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitGeneral, stdout, stderr)
+		}
+		if env, ok := errorEnvelope(stderr); !ok || env.Reason != clerrors.CodeUsage {
+			t.Fatalf("CLI malformed plan_id envelope=%+v ok=%v, want USAGE", env, ok)
+		}
+
+		mu.Lock()
+		gotHTTP, gotSSH := httpCalls, sshCalls
+		mu.Unlock()
+		if gotHTTP != 0 || gotSSH != 0 {
+			t.Fatalf("control side effects http=%d ssh=%d, want 0/0", gotHTTP, gotSSH)
+		}
+	})
 }

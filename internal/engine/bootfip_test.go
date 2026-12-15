@@ -1843,18 +1843,18 @@ func (b blockingAuthProvider) Token(ctx context.Context) (auth.Token, error) {
 	return b.fn(ctx)
 }
 
-// When no VM interface carries primary=true, verifyExistingVMFloatingIP must
-// apply the same fallback-to-first-interface selection for ID mismatch and
-// missing-ID checks as for PrimaryInterface confirmation: foreign or incomplete
-// cards fail safely with API_ERROR + status=partial and 0 TCP/SSH/FIP creates,
-// while consistent cards proceed normally.
+// When no VM interface carries an unambiguous primary=true,
+// verifyExistingVMFloatingIP must stop before TCP 22 / SSH and before creating
+// any floating IP — even when a non-primary interface reports the recorded
+// floating IP — while an explicit primary=true interface continues to succeed.
 func TestDeploy_VerifyExistingVMFloatingIP_NoExplicitPrimarySemantics(t *testing.T) {
 	const (
-		vmUUID  = "00000000-0000-4000-8000-00000000e901"
-		fipA    = "00000000-0000-4000-8000-00000000e90a"
-		fipB    = "00000000-0000-4000-8000-00000000e90b"
-		ifaceID = "00000000-0000-4000-8000-00000000e903"
-		vmIP    = "192.0.2.91"
+		vmUUID   = "00000000-0000-4000-8000-00000000e901"
+		fipA     = "00000000-0000-4000-8000-00000000e90a"
+		fipB     = "00000000-0000-4000-8000-00000000e90b"
+		ifaceID  = "00000000-0000-4000-8000-00000000e903"
+		iface2ID = "00000000-0000-4000-8000-00000000e904"
+		vmIP     = "192.0.2.91"
 	)
 
 	for _, tc := range []struct {
@@ -1884,7 +1884,7 @@ func TestDeploy_VerifyExistingVMFloatingIP_NoExplicitPrimarySemantics(t *testing
 			wantOK: false,
 		},
 		{
-			name: "no_primary_consistent_card_succeeds",
+			name: "single_no_primary_matching_fip_refused_before_ssh",
 			interfaces: []provision.VMInterface{{
 				ID:           ifaceID,
 				Primary:      false,
@@ -1892,6 +1892,78 @@ func TestDeploy_VerifyExistingVMFloatingIP_NoExplicitPrimarySemantics(t *testing
 				FloatingIPID: fipA,
 				FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"},
 			}},
+			wantOK: false,
+		},
+		{
+			name: "two_interfaces_no_primary_matching_fip_on_first_refused_before_ssh",
+			interfaces: []provision.VMInterface{
+				{
+					ID:           ifaceID,
+					Primary:      false,
+					State:        "created",
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"},
+				},
+				{
+					ID:      iface2ID,
+					Primary: false,
+					State:   "created",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "two_interfaces_no_primary_matching_fip_on_second_refused_before_ssh",
+			interfaces: []provision.VMInterface{
+				{
+					ID:      iface2ID,
+					Primary: false,
+					State:   "created",
+				},
+				{
+					ID:           ifaceID,
+					Primary:      false,
+					State:        "created",
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"},
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "two_interfaces_ambiguous_double_primary_refused_before_ssh",
+			interfaces: []provision.VMInterface{
+				{
+					ID:           ifaceID,
+					Primary:      true,
+					State:        "created",
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"},
+				},
+				{
+					ID:      iface2ID,
+					Primary: true,
+					State:   "created",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "explicit_primary_with_secondary_interface_succeeds",
+			interfaces: []provision.VMInterface{
+				{
+					ID:      iface2ID,
+					Primary: false,
+					State:   "created",
+				},
+				{
+					ID:           ifaceID,
+					Primary:      true,
+					State:        "created",
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"},
+				},
+			},
 			wantOK: true,
 		},
 	} {

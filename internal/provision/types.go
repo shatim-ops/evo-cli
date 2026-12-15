@@ -1181,6 +1181,25 @@ func (d *VMDetail) PrimaryInterface() *VMInterface {
 	return &d.Interfaces[0]
 }
 
+// ExplicitPrimaryInterface returns the single VM interface explicitly marked
+// primary=true, or nil when no interface is marked primary or when multiple
+// interfaces claim primary=true.
+func (d *VMDetail) ExplicitPrimaryInterface() *VMInterface {
+	if d == nil || len(d.Interfaces) == 0 {
+		return nil
+	}
+	var primary *VMInterface
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			if primary != nil {
+				return nil
+			}
+			primary = &d.Interfaces[i]
+		}
+	}
+	return primary
+}
+
 // ConflictingFloatingIPInterface checks the VM's interfaces (primary first) and
 // returns the first interface whose floating_ip_id and floating_ip.id disagree.
 func (d *VMDetail) ConflictingFloatingIPInterface() *InterfaceFIPConflict {

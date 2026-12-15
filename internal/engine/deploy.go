@@ -1952,7 +1952,21 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 		if ierr := checkVMInterfacesFIP(detail, rec.VMID, "", true); ierr != nil {
 			return e.deployNoPublicIPError(rec.VMID, "", ierr)
 		}
-		if primary := detail.PrimaryInterface(); primary != nil && primary.FloatingIP != nil {
+		primary := detail.ExplicitPrimaryInterface()
+		if primary == nil {
+			for i := range detail.Interfaces {
+				if detail.Interfaces[i].FloatingIP != nil || strings.TrimSpace(detail.Interfaces[i].FloatingIPID) != "" {
+					ierr := clerrors.New(clerrors.CodeAPIError,
+						i18n.Tf("VM %s has no confirmed primary interface to verify public IP %s",
+							"у ВМ %s нет подтверждённого основного интерфейса для проверки публичного IP %s",
+							vmDisplay(rec.VMID), quoteCloud(wantIP)),
+						"")
+					return e.deployNoPublicIPError(rec.VMID, "", ierr)
+				}
+			}
+			return nil
+		}
+		if primary.FloatingIP != nil {
 			if ifaceIP := strings.TrimSpace(primary.FloatingIP.IPAddress); ifaceIP != "" && ifaceIP != wantIP {
 				ierr := clerrors.New(clerrors.CodeAPIError,
 					i18n.Tf("VM %[1]s interface %[2]s reports public IP %[3]s instead of recorded %[4]s",
@@ -2058,7 +2072,7 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 			if ierr := checkVMInterfacesFIP(detail, rec.VMID, expectedFIPID, true); ierr != nil {
 				return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
 			}
-			primary = detail.PrimaryInterface()
+			primary = detail.ExplicitPrimaryInterface()
 			if primary != nil {
 				primaryID = primary.ID
 				if primary.FloatingIP != nil {
@@ -2121,7 +2135,15 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				"")
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
 		}
-		if primary == nil || (primary.FloatingIP == nil && strings.TrimSpace(primary.FloatingIPID) == "") {
+		if primary == nil {
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("VM %s has no confirmed primary interface to verify floating IP %s",
+					"у ВМ %s нет подтверждённого основного интерфейса для проверки floating IP %s",
+					vmDisplay(rec.VMID), quoteCloud(expectedFIPID)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+		}
+		if primary.FloatingIP == nil && strings.TrimSpace(primary.FloatingIPID) == "" {
 			ierr := clerrors.New(clerrors.CodeAPIError,
 				i18n.Tf("VM %[1]s primary interface %[2]s does not report floating IP %[3]s",
 					"основной интерфейс %[2]s ВМ %[1]s не содержит floating IP %[3]s",
@@ -2180,10 +2202,8 @@ func (e *Engine) primaryInterfaceID(ctx context.Context, vmID, expectedFIPID str
 	if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID, false); ierr != nil {
 		return "", true, ierr
 	}
-	for _, iface := range detail.Interfaces {
-		if iface.Primary && iface.ID != "" {
-			return iface.ID, true, nil
-		}
+	if primary := detail.ExplicitPrimaryInterface(); primary != nil && primary.ID != "" {
+		return primary.ID, true, nil
 	}
 	return "", true, nil
 }
@@ -2259,38 +2279,36 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 	if ierr := checkVMInterfacesFIP(detail, vmID, fip.ID, false); ierr != nil {
 		return "", fip.ID, ierr
 	}
-	for _, iface := range detail.Interfaces {
-		if iface.Primary {
-			// The API rejects an empty name (minLength 1): keep the FIP's own.
-			name := fip.Name
-			if name == "" {
-				name = provision.FitName("fip-"+vmID, "")
-			}
-			attached, err := e.Cloud.AttachFloatingIP(ctx, fip.ID, projectID, iface.ID, name)
-			if err != nil {
-				// After a failed PUT (e.g. 500 or timeout), verify whether the
-				// cloud actually bound this address to the target VM.
-				if ctx.Err() == nil {
-					if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && fipConfirmedOnVM(cur, fip.ID, vmID, iface.ID) {
-						if ip := firstNonEmpty(cur.IPAddress, trustedFIPAddress(fip, fip.ID)); ip != "" {
-							return ip, fip.ID, nil
-						}
+	if iface := detail.ExplicitPrimaryInterface(); iface != nil {
+		// The API rejects an empty name (minLength 1): keep the FIP's own.
+		name := fip.Name
+		if name == "" {
+			name = provision.FitName("fip-"+vmID, "")
+		}
+		attached, err := e.Cloud.AttachFloatingIP(ctx, fip.ID, projectID, iface.ID, name)
+		if err != nil {
+			// After a failed PUT (e.g. 500 or timeout), verify whether the
+			// cloud actually bound this address to the target VM.
+			if ctx.Err() == nil {
+				if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && fipConfirmedOnVM(cur, fip.ID, vmID, iface.ID) {
+					if ip := firstNonEmpty(cur.IPAddress, trustedFIPAddress(fip, fip.ID)); ip != "" {
+						return ip, fip.ID, nil
 					}
 				}
-				return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: %w", "привязка floating IP %s: %w"), label, err)
 			}
-			if fipIDMismatch(attached, fip.ID) {
-				return "", fip.ID, fipIDMismatchError(attached.ID, fip.ID, vmID)
-			}
-			if fipBoundElsewhere(attached, vmID, iface.ID) {
-				return "", fip.ID, fipBoundElsewhereError(label, vmID)
-			}
-			fallbackIP := trustedAttachFallbackIP(fip, attached)
-			if fipConfirmedOnVM(attached, fip.ID, vmID, iface.ID) && fallbackIP != "" {
-				return fallbackIP, fip.ID, nil
-			}
-			return e.confirmAttachedFIP(ctx, fip.ID, label, vmID, iface.ID, fallbackIP)
+			return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: %w", "привязка floating IP %s: %w"), label, err)
 		}
+		if fipIDMismatch(attached, fip.ID) {
+			return "", fip.ID, fipIDMismatchError(attached.ID, fip.ID, vmID)
+		}
+		if fipBoundElsewhere(attached, vmID, iface.ID) {
+			return "", fip.ID, fipBoundElsewhereError(label, vmID)
+		}
+		fallbackIP := trustedAttachFallbackIP(fip, attached)
+		if fipConfirmedOnVM(attached, fip.ID, vmID, iface.ID) && fallbackIP != "" {
+			return fallbackIP, fip.ID, nil
+		}
+		return e.confirmAttachedFIP(ctx, fip.ID, label, vmID, iface.ID, fallbackIP)
 	}
 	return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: no primary interface on VM %s",
 		"привязка floating IP %s: у ВМ %s нет основного интерфейса"), label, vmDisplay(vmID))

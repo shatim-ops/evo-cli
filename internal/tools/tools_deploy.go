@@ -712,13 +712,15 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		if preserveNoCreateFIP {
 			return "", false
 		}
-		s.persistPlanContinuationLocked(eng.StateDir, current, &deployplan.ContinuationBinding{
+		if _, serr := s.persistPlanContinuationLocked(eng.StateDir, current, &deployplan.ContinuationBinding{
 			VMID:           shown.VMID,
 			FloatingIPID:   shown.FloatingIPID,
 			AllowCreateFIP: shown.AllowCreateFIP,
 			CreatedByPlan:  createdByPlan,
 			Description:    createdDesc,
-		}, true)
+		}, true); serr != nil {
+			return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+		}
 		return "", false
 	}
 	// The address an earlier apply asked for with no answer, not listed
@@ -832,9 +834,11 @@ func (s *Registry) reloadPlanLocked(eng *engine.Engine, planID string, cli bool)
 // persistPlanContinuationLocked writes continuation and immutable creation
 // provenance to the plan file while the caller holds deployplan.LockApply.
 // Callers must pass the latest plan reloaded from disk under the lock.
-func (s *Registry) persistPlanContinuationLocked(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding, fromPreview bool) bool {
+// If writing to disk fails, plan is left untouched in memory and the save error
+// is returned.
+func (s *Registry) persistPlanContinuationLocked(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding, fromPreview bool) (bool, error) {
 	if s.readOnly || plan == nil || stateDir == "" || b == nil || strings.TrimSpace(b.VMID) == "" {
-		return false
+		return false, nil
 	}
 	cb := *b
 	if b.AllowCreateFIP != nil {
@@ -846,7 +850,7 @@ func (s *Registry) persistPlanContinuationLocked(stateDir string, plan *deploypl
 		if cb.VMID != confirmedID {
 			// Confirmed creation provenance is immutable and never replaced by
 			// another VM UUID.
-			return false
+			return false, nil
 		}
 		cb.CreatedByPlan = true
 		if cb.Description == "" {
@@ -880,15 +884,29 @@ func (s *Registry) persistPlanContinuationLocked(stateDir string, plan *deploypl
 		}
 	}
 	if continuationEqual(plan.Continuation, &cb) && createdVMEqual(plan.CreatedVM, nextCreated) {
-		return true
+		return true, nil
 	}
 	cp := *plan
 	cp.Continuation = &cb
 	cp.CreatedVM = nextCreated
-	_ = deployplan.Save(stateDir, &cp)
+	if err := deployplan.Save(stateDir, &cp); err != nil {
+		return false, err
+	}
 	plan.Continuation = &cb
 	plan.CreatedVM = nextCreated
-	return true
+	return true, nil
+}
+
+func (s *Registry) planSaveError(planID string, err error) error {
+	if s.projectBound {
+		return clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("Could not save the deployment plan.", "Не удалось сохранить план развёртывания."),
+			i18n.T("Ask the server operator to check the plan storage and retry.", "Попросите оператора сервера проверить хранилище планов и повторите вызов."))
+	}
+	return clierrors.Wrap(clierrors.CodeStateCorrupted,
+		i18n.Tf("could not save deployment plan %q: %v", "не удалось сохранить план развёртывания %q: %v", planID, err),
+		i18n.T("Check write permissions and integrity of .evo/plans and retry.", "Проверьте права записи и целостность каталога .evo/plans и повторите вызов."),
+		err)
 }
 
 func planContinuationVMID(plan *deployplan.Plan) string {
@@ -896,7 +914,8 @@ func planContinuationVMID(plan *deployplan.Plan) string {
 }
 
 func (s *Registry) deployApplyErr(err error, vmID string) string {
-	if isUUID(vmID) && (!s.projectBound || (clierrors.Reason(err) != clierrors.CodeNotFound && clierrors.Reason(err) != clierrors.CodeConfigInvalid)) {
+	reason := clierrors.Reason(err)
+	if isUUID(vmID) && (!s.projectBound || (reason != clierrors.CodeNotFound && reason != clierrors.CodeConfigInvalid && reason != clierrors.CodeStateCorrupted)) {
 		return errAnswer(err, map[string]any{"vm_id": vmID})
 	}
 	return errResult(err)
@@ -1194,9 +1213,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	var createdDesc string
 	earlySaveFailed := false
 
-	persistUnfinishedContinuation := func(vmID, fipID string) {
+	persistUnfinishedContinuation := func(vmID, fipID string) error {
 		if !isUUID(vmID) {
-			return
+			return nil
 		}
 		nextBinding := &deployplan.ContinuationBinding{
 			VMID:          vmID,
@@ -1213,7 +1232,8 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				nextBinding.Description = plan.Continuation.Description
 			}
 		}
-		s.persistPlanContinuationLocked(eng.StateDir, plan, nextBinding, false)
+		_, err := s.persistPlanContinuationLocked(eng.StateDir, plan, nextBinding, false)
+		return err
 	}
 
 	defer func() {
@@ -1232,12 +1252,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	onAccepted := func(vmID string) error {
 		recErr := recordAcceptedVM(ctx, vmID)
 		stateErr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, &deployplan.ApplyResult{VMID: vmID, Status: "creating"}, "creating", access.fileID)
-		persistUnfinishedContinuation(vmID, "")
+		planErr := persistUnfinishedContinuation(vmID, "")
 		if stateErr == nil && recordedAttempt != "" {
 			forgetDeployAttempt(eng.StateDir, recordedAttempt)
 			recordedAttempt = ""
 		}
-		if recErr != nil || stateErr != nil {
+		if recErr != nil || stateErr != nil || planErr != nil {
 			earlySaveFailed = true
 			if s.projectBound {
 				return clierrors.New(clierrors.CodeConfigInvalid,
@@ -1247,6 +1267,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			cause := stateErr
 			if cause == nil {
 				cause = recErr
+			}
+			if cause == nil {
+				cause = s.planSaveError(planID, planErr)
 			}
 			return deployApplyEarlySaveErr(vmID, cause, cli)
 		}
@@ -1399,8 +1422,6 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			VMID:           targetVM,
 			AllowCreateFIP: allowCreateFIPPtr(true),
 		}
-		previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
-		s.recordPreviewTarget(previewSession, previewKey, updatedTarget)
 		nextCont := &deployplan.ContinuationBinding{
 			VMID:           targetVM,
 			AllowCreateFIP: allowCreateFIPPtr(true),
@@ -1412,7 +1433,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == targetVM {
 			nextCont.CreatedByPlan = true
 		}
-		s.persistPlanContinuationLocked(eng.StateDir, plan, nextCont, false)
+		if _, serr := s.persistPlanContinuationLocked(eng.StateDir, plan, nextCont, false); serr != nil {
+			return s.deployApplyErr(s.planSaveError(planID, serr), targetVM), true
+		}
+		previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+		s.recordPreviewTarget(previewSession, previewKey, updatedTarget)
 		return toJSON(updated), true
 	}
 
@@ -1449,7 +1474,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, quoteCloud(res.VMID), rerr)
 				}
 			}
-			persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
+			if perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID); perr != nil && !earlySaveFailed {
+				if s.projectBound {
+					perr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
+				}
+				err = fmt.Errorf(i18n.T("%w (plan continuation could not be saved: %v)", "%w (не удалось сохранить продолжение плана: %v)"), err, perr)
+			}
 			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
 			if res.Status == "partial" {
 				fields["status"] = "partial"
@@ -1510,11 +1540,21 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			deployplan.Delete(eng.StateDir, planID)
 			_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 			s.clearPreviewTarget(previewKey)
-		} else {
-			persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
+		} else if perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID); perr != nil {
+			fields := access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
+			}
+			return errAnswer(s.planSaveError(planID, perr), fields), true
 		}
 	case "creating":
-		persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
+		if perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID); perr != nil {
+			fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
+			}
+			return errAnswer(s.planSaveError(planID, perr), fields), true
+		}
 		// Cut by the call's budget or wait=false: not an error, the state
 		// so far and the plan to repeat, which finishes the VM (D69).
 		out := access.fields(map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
@@ -1535,20 +1575,32 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			deployApplyErrorHint(res.VMID, cli)),
 			access.fields(map[string]any{"vm_id": res.VMID})), true
 	case "timeout":
-		persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
+		perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
 		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
 		hint := deployApplyTimeoutHint(planID, res.VMID, cli)
 		hint += access.note()
-		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", safeVMID(res.VMID), res.Note), hint), fields), true
+		msg := i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", safeVMID(res.VMID), res.Note)
+		if perr != nil {
+			if s.projectBound {
+				return errAnswer(s.planSaveError(planID, perr), fields), true
+			}
+			return errAnswer(clierrors.Wrap(clierrors.CodeStateCorrupted, msg, hint, perr), fields), true
+		}
+		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed, msg, hint), fields), true
 	default:
-		persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
+		perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
+		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
+		msg := i18n.Tf("VM %s is %s: %s", "ВМ %s в состоянии %s: %s", safeVMID(res.VMID), quoteCloud(res.Status), res.Note)
+		hint := deployApplyStoppedHint(planID, res.VMID, cli)
+		if perr != nil {
+			if s.projectBound {
+				return errAnswer(s.planSaveError(planID, perr), fields), true
+			}
+			return errAnswer(clierrors.Wrap(clierrors.CodeStateCorrupted, msg, hint, perr), fields), true
+		}
 		// An adopted VM that is stopped (or stopping, shut off, …) does not
 		// start by itself: retrying the plan would answer the same.
-		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s is %s: %s", "ВМ %s в состоянии %s: %s", safeVMID(res.VMID), quoteCloud(res.Status), res.Note),
-			deployApplyStoppedHint(planID, res.VMID, cli)),
-			access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})), true
+		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed, msg, hint), fields), true
 	}
 
 	// If we injected the agent's own deploy key (EnsureSSHKey above), hand back an ssh command that
