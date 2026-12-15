@@ -61,6 +61,9 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 	if err != nil {
 		return err
 	}
+	if err := e.verifyVMPrimaryInterface(ctx, active, false); err != nil {
+		return err
+	}
 
 	if err := e.EnsureSSHKey(); err != nil {
 		return err

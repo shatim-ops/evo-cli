@@ -938,8 +938,8 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, vmID, exp
 	if detail.ConflictingFloatingIPInterface() != nil {
 		return "", expectedFIPID
 	}
-	primary := detail.PrimaryInterface()
-	if primary == nil {
+	primary := detail.ExplicitPrimaryInterface()
+	if primary == nil || strings.TrimSpace(primary.ID) == "" {
 		return "", expectedFIPID
 	}
 	if primary.FloatingIP == nil && strings.TrimSpace(primary.FloatingIPID) == "" {
@@ -1090,6 +1090,21 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, 
 	}
 }
 
+func noPrimaryInterfaceError(vmID, expectedFIPID, planID string, cli bool) error {
+	if strings.TrimSpace(expectedFIPID) != "" {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("VM %s has no confirmed primary interface to verify floating IP %s",
+				"у ВМ %s нет подтверждённого основного интерфейса для проверки floating IP %s",
+				strconv.Quote(vmID), strconv.Quote(expectedFIPID)),
+			fipUnconfirmedHint(planID, vmID, cli))
+	}
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.Tf("VM %s has no confirmed primary interface",
+			"у ВМ %s нет подтверждённого основного интерфейса",
+			strconv.Quote(vmID)),
+		fipUnconfirmedHint(planID, vmID, cli))
+}
+
 // lostMark records the attempt when its create got no answer.
 func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP, cliFlag ...bool) fipOutcome {
 	cli := len(cliFlag) > 0 && cliFlag[0]
@@ -1104,9 +1119,6 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	var primaryIface *provision.VMInterface
 	var ifaceID string
 	if err == nil && detail != nil && len(detail.Interfaces) > 0 {
-		primaryIface = detail.PrimaryInterface()
-		ifaceID = primaryIface.ID
-
 		if conflict := detail.ConflictingFloatingIPInterface(); conflict != nil {
 			return fipOutcome{
 				id: expectedFIPID,
@@ -1117,7 +1129,22 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 					fipUnconfirmedHint(plan.PlanID, vmID, cli)),
 			}
 		}
-		if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, true); missingID {
+		if detail.PrimaryInterfaceCount() > 1 {
+			return fipOutcome{
+				id:  expectedFIPID,
+				err: noPrimaryInterfaceError(vmID, expectedFIPID, plan.PlanID, cli),
+			}
+		}
+		primaryIface = detail.ExplicitPrimaryInterface()
+		if primaryIface == nil || strings.TrimSpace(primaryIface.ID) == "" {
+			return fipOutcome{
+				id:  expectedFIPID,
+				err: noPrimaryInterfaceError(vmID, expectedFIPID, plan.PlanID, cli),
+			}
+		}
+		ifaceID = primaryIface.ID
+
+		if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, false); missingID {
 			return fipOutcome{
 				id: expectedFIPID,
 				err: clierrors.New(clierrors.CodeAPIError,

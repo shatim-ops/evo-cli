@@ -7,6 +7,7 @@ package deployplan
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -506,6 +507,171 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 		}
 		if c.fipCreates != 0 {
 			t.Fatalf("fipCreates=%d, want 0", c.fipCreates)
+		}
+	})
+}
+
+type explicitPrimaryCreateCloud struct {
+	multiIfaceFIPCloud
+	vmID           string
+	createdFIPID   string
+	createdIP      string
+	createdIfaces  []string
+	listFIPsCalled int
+}
+
+func (c *explicitPrimaryCreateCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	c.listFIPsCalled++
+	return nil, nil
+}
+
+func (c *explicitPrimaryCreateCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipCreates++
+	c.createdIfaces = append(c.createdIfaces, req.InterfaceID)
+	return &provision.FloatingIP{
+		ID:        c.createdFIPID,
+		IPAddress: c.createdIP,
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+		Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+	}, nil
+}
+
+// Verify that ensureFloatingIP and attachedFloatingIP require a single
+// explicitly marked primary=true interface with a non-empty ID before
+// inspecting FIP cards or reserving a new paid floating IP.
+func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmID   = "00000000-0000-4000-8000-00000000aa21"
+		iface1 = "00000000-0000-4000-8000-00000000bb21"
+		iface2 = "00000000-0000-4000-8000-00000000bb22"
+		fipA   = "00000000-0000-4000-8000-00000000cc21"
+		fipNew = "00000000-0000-4000-8000-00000000cc22"
+		fipIP  = "203.0.113.41"
+		planID = "plan-0123456789ef"
+	)
+
+	ambiguousCases := []struct {
+		name   string
+		ifaces []provision.VMInterface
+	}{
+		{
+			name: "none_primary_with_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: false, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: fipIP, State: "in_use"}},
+				{ID: iface2, Primary: false, Type: "regular"},
+			},
+		},
+		{
+			name: "none_primary_without_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: false, Type: "regular"},
+				{ID: iface2, Primary: false, Type: "regular"},
+			},
+		},
+		{
+			name: "double_primary_with_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: true, Type: "regular"},
+				{ID: iface2, Primary: true, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: fipIP, State: "in_use"}},
+			},
+		},
+		{
+			name: "double_primary_without_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: true, Type: "regular"},
+				{ID: iface2, Primary: true, Type: "regular"},
+			},
+		},
+		{
+			name: "empty_primary_id",
+			ifaces: []provision.VMInterface{
+				{ID: "   ", Primary: true, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: fipIP, State: "in_use"}},
+			},
+		},
+	}
+
+	for _, tc := range ambiguousCases {
+		for _, recorded := range []string{"", fipA} {
+			for _, cliMode := range []bool{false, true} {
+				sub := tc.name + "/rec_" + recorded + "/cli_" + strconv.FormatBool(cliMode)
+				t.Run(sub, func(t *testing.T) {
+					c := &explicitPrimaryCreateCloud{
+						multiIfaceFIPCloud: multiIfaceFIPCloud{
+							ifaces: tc.ifaces,
+							cards: map[string]*provision.FloatingIP{
+								fipA: {ID: fipA, IPAddress: fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + iface2 + `"}`)},
+							},
+						},
+						vmID:         vmID,
+						createdFIPID: fipNew,
+						createdIP:    fipIP,
+					}
+					plan := &Plan{
+						PlanID:        planID,
+						ProjectID:     "p-1",
+						VM:            VMSpec{Name: "x"},
+						Network:       NetworkSpec{FloatingIP: true},
+						RecordedFIPID: recorded,
+					}
+					i18n.SetLang(i18n.EN)
+					got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+					if got.err == nil || clierrors.Reason(got.err) != clierrors.CodeAPIError {
+						t.Fatalf("EN err=%v (reason=%s), want API_ERROR", got.err, clierrors.Reason(got.err))
+					}
+					if got.ip != "" || got.verified || got.id != recorded {
+						t.Fatalf("got %+v, want empty ip, verified=false, preserved id=%q", got, recorded)
+					}
+					if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 {
+						t.Fatalf("side effects create=%d getFIP=%v listFIP=%d, want all 0", c.fipCreates, c.getFIPIDs, c.listFIPsCalled)
+					}
+
+					i18n.SetLang(i18n.RU)
+					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+					if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
+						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+					}
+					if !strings.Contains(gotRU.err.Error(), "нет подтверждённого основного интерфейса") {
+						t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.err.Error())
+					}
+
+					ip, id := attachedFloatingIP(context.Background(), c, vmID, recorded)
+					if ip != "" || id != recorded {
+						t.Fatalf("attachedFloatingIP=(%q, %q), want (\"\", %q)", ip, id, recorded)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("positive_single_explicit_primary_creates_on_primary_interface", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &explicitPrimaryCreateCloud{
+			multiIfaceFIPCloud: multiIfaceFIPCloud{
+				ifaces: []provision.VMInterface{
+					{ID: iface1, Primary: false, Type: "regular"},
+					{ID: iface2, Primary: true, Type: "regular"},
+				},
+			},
+			vmID:         vmID,
+			createdFIPID: fipNew,
+			createdIP:    fipIP,
+		}
+		plan := &Plan{
+			PlanID:    planID,
+			ProjectID: "p-1",
+			VM:        VMSpec{Name: "x"},
+			Network:   NetworkSpec{FloatingIP: true},
+		}
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got.err != nil || !got.verified || got.id != fipNew || got.ip != fipIP {
+			t.Fatalf("got %+v, want verified %s %s", got, fipNew, fipIP)
+		}
+		if c.fipCreates != 1 || len(c.createdIfaces) != 1 || c.createdIfaces[0] != iface2 {
+			t.Fatalf("createdIfaces=%v fipCreates=%d, want [%s] / 1", c.createdIfaces, c.fipCreates, iface2)
 		}
 	})
 }

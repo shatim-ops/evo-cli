@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -2168,6 +2169,495 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 			c2.mu.Unlock()
 			if gotIAM2 == 0 || gotHTTP2 == 0 {
 				t.Fatalf("CLI positive %s expected IAM+HTTP calls, got iam=%d http=%d", tc.name, gotIAM2, gotHTTP2)
+			}
+		})
+	}
+}
+
+// End-to-end regression matrix for the unambiguous primary interface invariant
+// in deploy_apply across MCP (wait=true, wait=false) and CLI (deploy apply --yes):
+//   - primary configurations: [false, false], [true, true], empty primary ID,
+//     and positive control [false, true]
+//   - floating IP states: FIP already on an interface vs no FIP attached
+//   - lifecycle flows: initial VM creation (mock returns running) and
+//     continuation of an existing VM after deploy_apply(wait=false)
+//
+// Ambiguous configurations must fail immediately with API_ERROR (status=partial,
+// no public_ip, no ssh, no status=running) with 0 TCP 22 probes, 0 SSH
+// connects, and 0 POST /api/v1/floating-ips; a single explicit primary=true
+// interface must succeed across all callers and reserve any new FIP strictly on
+// the explicit primary interface.
+func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevWait := deployplan.SSHPortWait
+	prevLookup := deployplan.FIPLookupInterval
+	deployplan.SSHPortWait = time.Millisecond
+	deployplan.FIPLookupInterval = time.Millisecond
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.SSHPortWait = prevWait
+		deployplan.FIPLookupInterval = prevLookup
+	})
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	const (
+		planID   = "plan-9292929292ab"
+		vmUUID   = "00000000-0000-4000-8000-00000000d921"
+		fipA     = "00000000-0000-4000-8000-00000000d92a"
+		fipNew   = "00000000-0000-4000-8000-00000000d92b"
+		iface1ID = "00000000-0000-4000-8000-00000000d923"
+		iface2ID = "00000000-0000-4000-8000-00000000d924"
+		vmIP     = "203.0.113.94"
+	)
+
+	primaryCases := []struct {
+		name      string
+		buildCard func(hasFIP bool) string
+		wantOK    bool
+	}{
+		{
+			name: "none_primary",
+			buildCard: func(hasFIP bool) string {
+				fipExtra := ""
+				if hasFIP {
+					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
+				}
+				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+					`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
+					`{"id":"` + iface2ID + `","primary":false,"state":"created"` + fipExtra + `}` +
+					`]}`
+			},
+			wantOK: false,
+		},
+		{
+			name: "double_primary",
+			buildCard: func(hasFIP bool) string {
+				fipExtra := ""
+				if hasFIP {
+					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
+				}
+				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+					`{"id":"` + iface1ID + `","primary":true,"state":"created"},` +
+					`{"id":"` + iface2ID + `","primary":true,"state":"created"` + fipExtra + `}` +
+					`]}`
+			},
+			wantOK: false,
+		},
+		{
+			name: "empty_primary_id",
+			buildCard: func(hasFIP bool) string {
+				fipExtra := ""
+				if hasFIP {
+					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
+				}
+				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+					`{"id":"","primary":true,"state":"created"` + fipExtra + `}` +
+					`]}`
+			},
+			wantOK: false,
+		},
+		{
+			name: "single_explicit_primary",
+			buildCard: func(hasFIP bool) string {
+				fipExtra := ""
+				if hasFIP {
+					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
+				}
+				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+					`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
+					`{"id":"` + iface2ID + `","primary":true,"state":"created"` + fipExtra + `}` +
+					`]}`
+			},
+			wantOK: true,
+		},
+	}
+
+	callers := []string{"mcp_wait_true", "mcp_wait_false", "cli_yes"}
+	flows := []string{"create", "continue"}
+
+	for _, flow := range flows {
+		for _, hasFIP := range []bool{true, false} {
+			fipLabel := "without_fip"
+			if hasFIP {
+				fipLabel = "with_fip"
+			}
+			for _, pc := range primaryCases {
+				for _, caller := range callers {
+					t.Run(flow+"/"+fipLabel+"/"+pc.name+"/"+caller, func(t *testing.T) {
+						w, _ := withJSONWorld(t)
+						unwrapJSONWorldCloud(t)
+						dir := w.dir
+						saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+
+						var mu sync.Mutex
+						vmExists := false
+						vmState := "running"
+						tcp22, sshConnects, fipCreates := 0, 0, 0
+						var createdForIfaces []string
+						vmCard := pc.buildCard(hasFIP)
+
+						prevDial := deployplan.DialSSH
+						deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+							mu.Lock()
+							tcp22++
+							mu.Unlock()
+							return nil
+						}
+						t.Cleanup(func() { deployplan.DialSSH = prevDial })
+
+						prevEngine := toolEngine
+						toolEngine = func(o map[string]any) (*engine.Engine, error) {
+							e, err := prevEngine(o)
+							if err != nil {
+								return nil, err
+							}
+							e.SSHDial = func(context.Context, string) error {
+								mu.Lock()
+								tcp22++
+								mu.Unlock()
+								return nil
+							}
+							e.Deployer = countingParityDeployer{onConnect: func() {
+								mu.Lock()
+								sshConnects++
+								mu.Unlock()
+							}}
+							return e, nil
+						}
+						t.Cleanup(func() { toolEngine = prevEngine })
+
+						world := w.rt.extra
+						w.rt.extra = func(r *http.Request) (*http.Response, error) {
+							if r.URL.Host == "compute.api.cloud.ru" {
+								switch {
+								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+									mu.Lock()
+									exists, st := vmExists, vmState
+									mu.Unlock()
+									if !exists {
+										return consentJSON(http.StatusOK, `{"items":[]}`), nil
+									}
+									return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+								case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+									mu.Lock()
+									vmExists = true
+									st := vmState
+									mu.Unlock()
+									return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`"}]`), nil
+								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+									mu.Lock()
+									st := vmState
+									mu.Unlock()
+									if st != "running" {
+										return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`"}`), nil
+									}
+									return consentJSON(http.StatusOK, vmCard), nil
+								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+									return consentJSON(http.StatusOK, `{"items":[]}`), nil
+								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+									return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+iface2ID+`"}}`), nil
+								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipNew:
+									return consentJSON(http.StatusOK, `{"id":"`+fipNew+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+iface2ID+`"}}`), nil
+								case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+									body, _ := io.ReadAll(r.Body)
+									var req struct {
+										InterfaceID string `json:"interface_id"`
+									}
+									_ = json.Unmarshal(body, &req)
+									mu.Lock()
+									fipCreates++
+									createdForIfaces = append(createdForIfaces, req.InterfaceID)
+									mu.Unlock()
+									return consentJSON(http.StatusCreated, `{"id":"`+fipNew+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+req.InterfaceID+`"}}`), nil
+								}
+							}
+							return world(r)
+						}
+
+						srv := parityServers(t).stdio
+						if flow == "continue" {
+							// First call creates the VM with wait=false while still creating,
+							// recording state.json and plan continuation; then VM becomes running.
+							mu.Lock()
+							vmState = "creating"
+							mu.Unlock()
+							raw0 := stdioRaw(t, srv, "deploy_apply", map[string]any{
+								"plan_id":   planID,
+								"confirmed": true,
+								"wait":      false,
+							})
+							rep0, _ := roDecode(t, raw0)
+							got0 := parseObject(rep0.text)
+							if rep0.isErr || got0["status"] != "creating" || got0["vm_id"] != vmUUID {
+								t.Fatalf("seed wait=false failed: isErr=%v %s", rep0.isErr, rep0.text)
+							}
+							mu.Lock()
+							vmState = "running"
+							mu.Unlock()
+						}
+
+						switch caller {
+						case "mcp_wait_true", "mcp_wait_false":
+							waitVal := caller == "mcp_wait_true"
+							args := map[string]any{
+								"plan_id":   planID,
+								"confirmed": true,
+								"wait":      waitVal,
+							}
+							if flow == "continue" {
+								args["vm_id"] = vmUUID
+							}
+							raw := stdioRaw(t, srv, "deploy_apply", args)
+							reply, _ := roDecode(t, raw)
+							got := parseObject(reply.text)
+							if !pc.wantOK {
+								if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
+									t.Fatalf("MCP %s got isErr=%v %s, want API_ERROR + status=partial", caller, reply.isErr, reply.text)
+								}
+								if got["public_ip"] != nil || got["ssh"] != nil || got["status"] == "running" {
+									t.Fatalf("MCP %s leaked public_ip/ssh/running on ambiguous primary: %s", caller, reply.text)
+								}
+							} else {
+								if reply.isErr || got["status"] != "running" || got["public_ip"] != vmIP {
+									t.Fatalf("MCP %s positive control failed: isErr=%v %s", caller, reply.isErr, reply.text)
+								}
+								if sshCmd, _ := got["ssh"].(string); sshCmd == "" {
+									t.Fatalf("MCP %s positive control missing ssh command: %s", caller, reply.text)
+								}
+							}
+						case "cli_yes":
+							cliArgs := []string{"deploy", "apply", planID, "--yes", "--json"}
+							if flow == "continue" {
+								cliArgs = append(cliArgs, "--vm-id", vmUUID)
+							}
+							newProcess()
+							code, stdout, stderr := runCLI(t, "", cliArgs...)
+							if !pc.wantOK {
+								if code != clerrors.ExitAPI || stdout != "" {
+									t.Fatalf("CLI exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, stdout, stderr)
+								}
+								env, ok := errorEnvelope(stderr)
+								if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != "partial" {
+									t.Fatalf("CLI envelope=%+v ok=%v, want API_ERROR + status=partial\nstderr=%s", env, ok, stderr)
+								}
+								if env.Details["public_ip"] != nil || env.Details["ssh"] != nil {
+									t.Fatalf("CLI leaked public_ip/ssh on ambiguous primary: %+v", env.Details)
+								}
+							} else {
+								if code != 0 {
+									t.Fatalf("CLI positive control exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+								}
+								got := parseObject(stdout)
+								if got["status"] != "running" || got["public_ip"] != vmIP {
+									t.Fatalf("CLI positive control unexpected stdout=%s", stdout)
+								}
+								if sshCmd, _ := got["ssh"].(string); sshCmd == "" {
+									t.Fatalf("CLI positive control missing ssh command: %s", stdout)
+								}
+							}
+						}
+
+						mu.Lock()
+						gotTCP, gotSSH, gotFIPs := tcp22, sshConnects, fipCreates
+						gotIfaces := append([]string(nil), createdForIfaces...)
+						mu.Unlock()
+						if !pc.wantOK {
+							if gotTCP != 0 || gotSSH != 0 || gotFIPs != 0 {
+								t.Fatalf("ambiguous primary side effects tcp22=%d ssh=%d createFIP=%d, want all 0",
+									gotTCP, gotSSH, gotFIPs)
+							}
+						} else {
+							if hasFIP {
+								if gotFIPs != 0 {
+									t.Fatalf("positive control with existing FIP unexpectedly created %d FIP(s)", gotFIPs)
+								}
+							} else {
+								if gotFIPs != 1 || len(gotIfaces) != 1 || gotIfaces[0] != iface2ID {
+									t.Fatalf("positive control without FIP createFIP=%d ifaces=%v, want 1 and [%s]",
+										gotFIPs, gotIfaces, iface2ID)
+								}
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// End-to-end regression test verifying that logs (CLI + MCP) and verify (CLI)
+// refuse BEFORE opening TCP 22 / SSH or probing service ports when state.json
+// has a valid deployment record with VMIP and the cloud VM card reports
+// ambiguous primary interfaces ([false, false] or [true, true]), while a single
+// explicit primary=true interface continues normally.
+func TestLogsAndVerify_AmbiguousPrimaryInterface_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	const (
+		vmUUID   = "00000000-0000-4000-8000-00000000e201"
+		iface1ID = "00000000-0000-4000-8000-00000000e202"
+		iface2ID = "00000000-0000-4000-8000-00000000e203"
+	)
+
+	cases := []struct {
+		name   string
+		p1, p2 bool
+		wantOK bool
+	}{
+		{name: "none_primary", p1: false, p2: false, wantOK: false},
+		{name: "double_primary", p1: true, p2: true, wantOK: false},
+		{name: "single_explicit_primary", p1: false, p2: true, wantOK: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			unwrapJSONWorldCloud(t)
+			dir := w.dir
+
+			var mu sync.Mutex
+			tcp22, sshConnects, verifyTCP, verifyHTTP := 0, 0, 0, 0
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			go func() {
+				for {
+					conn, aerr := ln.Accept()
+					if aerr != nil {
+						return
+					}
+					mu.Lock()
+					verifyTCP++
+					mu.Unlock()
+					_ = conn.Close()
+				}
+			}()
+			probeAddr := ln.Addr().(*net.TCPAddr)
+			probeHostPort := ln.Addr().String()
+
+			sf := &state.File{
+				Version: state.CurrentVersion,
+				Deployments: []state.DeploymentRecord{{
+					ID:           "dep-logs-verify",
+					VMID:         vmUUID,
+					VMIP:         "127.0.0.1",
+					VMName:       "evo-web",
+					ProjectID:    pvProject,
+					Region:       pvZone,
+					SSHUser:      "user1",
+					Status:       "running",
+					ExposedPorts: []int{probeAddr.Port},
+				}},
+			}
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			vmCard := `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[` +
+				`{"id":"` + iface1ID + `","primary":` + strconv.FormatBool(tc.p1) + `,"state":"created"},` +
+				`{"id":"` + iface2ID + `","primary":` + strconv.FormatBool(tc.p2) + `,"state":"created"}` +
+				`]}`
+
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				e.SSHDial = func(context.Context, string) error {
+					mu.Lock()
+					tcp22++
+					mu.Unlock()
+					return nil
+				}
+				e.Deployer = countingParityDeployer{onConnect: func() {
+					mu.Lock()
+					sshConnects++
+					mu.Unlock()
+				}}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			world := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.URL.Host == "iam.api.cloud.ru" && r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/token":
+					return consentJSON(http.StatusOK, `{"access_token":"fresh-test-token","expires_in":3600}`), nil
+				case r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+					return consentJSON(http.StatusOK, vmCard), nil
+				case r.URL.Host == probeHostPort:
+					mu.Lock()
+					verifyHTTP++
+					mu.Unlock()
+					return consentJSON(http.StatusOK, `{"ok":true}`), nil
+				}
+				return world(r)
+			}
+
+			// 1. MCP logs
+			srv := parityServers(t).stdio
+			raw := stdioRaw(t, srv, "logs", map[string]any{"tail": 10})
+			reply, _ := roDecode(t, raw)
+			if !tc.wantOK {
+				got := parseObject(reply.text)
+				if !reply.isErr || got["reason"] != clerrors.CodeAPIError {
+					t.Fatalf("MCP logs got isErr=%v %s, want API_ERROR", reply.isErr, reply.text)
+				}
+			} else if reply.isErr {
+				t.Fatalf("MCP logs positive control failed: %s", reply.text)
+			}
+
+			// 2. CLI evo logs --json
+			newProcess()
+			code, stdout, stderr := runCLI(t, "", "logs", "--tail", "10", "--json")
+			if !tc.wantOK {
+				if code != clerrors.ExitAPI || stdout != "" {
+					t.Fatalf("CLI logs exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, stdout, stderr)
+				}
+				env, ok := errorEnvelope(stderr)
+				if !ok || env.Reason != clerrors.CodeAPIError {
+					t.Fatalf("CLI logs envelope=%+v ok=%v, want API_ERROR\nstderr=%s", env, ok, stderr)
+				}
+			} else if code != 0 {
+				t.Fatalf("CLI logs positive control exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+
+			// 3. CLI evo verify --json
+			newProcess()
+			code, stdout, stderr = runCLI(t, "", "verify", "--json")
+			if !tc.wantOK {
+				if code != clerrors.ExitAPI || stdout != "" {
+					t.Fatalf("CLI verify exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, stdout, stderr)
+				}
+				env, ok := errorEnvelope(stderr)
+				if !ok || env.Reason != clerrors.CodeAPIError {
+					t.Fatalf("CLI verify envelope=%+v ok=%v, want API_ERROR\nstderr=%s", env, ok, stderr)
+				}
+			} else if code != 0 {
+				t.Fatalf("CLI verify positive control exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+
+			mu.Lock()
+			gotTCP22, gotSSH, gotVerifyTCP, gotVerifyHTTP := tcp22, sshConnects, verifyTCP, verifyHTTP
+			mu.Unlock()
+			if !tc.wantOK {
+				if gotTCP22 != 0 || gotSSH != 0 || gotVerifyTCP != 0 || gotVerifyHTTP != 0 {
+					t.Fatalf("ambiguous primary side effects tcp22=%d ssh=%d verifyTCP=%d verifyHTTP=%d, want all 0",
+						gotTCP22, gotSSH, gotVerifyTCP, gotVerifyHTTP)
+				}
+			} else {
+				if gotSSH < 2 || gotVerifyTCP == 0 || gotVerifyHTTP == 0 {
+					t.Fatalf("positive control expected ssh>=2 and verifyTCP/HTTP>0, got ssh=%d verifyTCP=%d verifyHTTP=%d",
+						gotSSH, gotVerifyTCP, gotVerifyHTTP)
+				}
 			}
 		})
 	}

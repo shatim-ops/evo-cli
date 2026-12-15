@@ -43,6 +43,9 @@ func (e *Engine) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := e.verifyVMPrimaryInterface(ctx, active, true); err != nil {
+		return err
+	}
 	if len(active.ExposedPorts) == 0 {
 		if e.Printer.IsJSON() {
 			return e.Printer.JSON([]verify.ProbeResult{})
