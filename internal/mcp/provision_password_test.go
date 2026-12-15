@@ -72,6 +72,9 @@ func (*provisionCloud) ListSecurityGroupRules(context.Context, string) ([]*provi
 func (*provisionCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return nil, nil
 }
+func (*provisionCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: id}, nil
+}
 func (c *provisionCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.mu.Lock()
 	c.fipCreates++

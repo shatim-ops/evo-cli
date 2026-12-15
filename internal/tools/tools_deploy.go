@@ -350,10 +350,14 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 	}
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
 		now := time.Now()
+		vmIP := res.PublicIP
+		if plan.Network.FloatingIP && !res.FIPConfirmed {
+			vmIP = ""
+		}
 		rec := state.DeploymentRecord{
 			ID:           res.VMID,
 			VMID:         res.VMID,
-			VMIP:         res.PublicIP,
+			VMIP:         vmIP,
 			VMName:       plan.VM.Name,
 			FloatingIPID: res.FloatingIPID,
 			CreatedBy:    maker,
@@ -404,9 +408,10 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			// A retry that could not read the VM's interface returns no
 			// floating IP: the one recorded before stays, else destroy
 			// could not find it and it stayed billed (release QA,
-			// B-lifecycle 2). A partial failure also never replaces an
-			// already-recorded floating IP ID with a different unconfirmed ID.
-			if rec.FloatingIPID == "" || (old.FloatingIPID != "" && res.Status == "partial" && !res.FIPConfirmed) {
+			// B-lifecycle 2). Any unconfirmed result (partial, stopped,
+			// timeout, creating, etc.) also never replaces an already-
+			// recorded floating IP ID with a different unconfirmed ID.
+			if rec.FloatingIPID == "" || (old.FloatingIPID != "" && !res.FIPConfirmed) {
 				rec.FloatingIPID = old.FloatingIPID
 			}
 			if rec.VMIP == "" && res.Status != "partial" {
@@ -436,7 +441,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		case res.LostFloatingIP != "":
 			floatingip.Note(sf, state.LostFloatingIP{Name: res.LostFloatingIP, Attempt: res.FIPReceipt.Attempt, ProjectID: plan.ProjectID, VMName: plan.VM.Name,
 				VMID: res.VMID, RequestedAt: clock.Now(), CreatedBy: maker})
-		case res.FIPReceipt.ID != "" && res.FIPReceipt.ID == res.FloatingIPID:
+		case res.FIPReceipt.ID != "" && provision.SameFloatingIPID(res.FIPReceipt.ID, res.FloatingIPID):
 			receipts := sf
 			if admits != nil {
 				receipts = sf.ProjectView(admits)
@@ -615,13 +620,11 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	}
 	var answer map[string]any
 	if continuedVMID != "" {
-		recordedFIPID := plan.Network.AttachFIPID
-		hasConfirmedIP := false
-		if rec != nil {
-			if rec.FloatingIPID != "" {
-				recordedFIPID = rec.FloatingIPID
+		recordedFIPID := strings.TrimSpace(firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID))
+		if rec != nil && rec.VMID == continuedVMID {
+			if id := strings.TrimSpace(rec.FloatingIPID); id != "" {
+				recordedFIPID = id
 			}
-			hasConfirmedIP = rec.VMIP != ""
 		}
 		fipMonthly := pricing.FloatingIPMonthlyRub()
 		creates := []string{}
@@ -629,16 +632,13 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			i18n.Tf("adopt existing VM %s (no new VM is created)", "подхватить существующую ВМ %s (новая ВМ не создаётся)", quoteCloud(continuedVMID)),
 		}
 		if plan.Network.FloatingIP {
-			switch {
-			case recordedFIPID != "":
+			if recordedFIPID != "" {
 				actions = append(actions, i18n.Tf("confirm attachment of floating IP %s without reserving a second address",
 					"подтвердить привязку floating IP %s без резервирования второго адреса", quoteCloud(recordedFIPID)))
-			case !hasConfirmedIP:
+			} else {
 				creates = append(creates, "floating_ip")
 				actions = append(actions, i18n.Tf("verify or attach a floating IP if not yet attached (billed at about %.2f ₽/month if a new address is reserved)",
 					"проверить или привязать floating IP, если ещё не привязан (около %.2f ₽/мес при резервировании нового адреса)", fipMonthly))
-			default:
-				actions = append(actions, i18n.T("verify the attached floating IP", "проверить привязанный floating IP"))
 			}
 			actions = append(actions, i18n.T("wait for SSH port 22 after the floating IP is confirmed",
 				"дождаться SSH на порту 22 после подтверждения floating IP"))
@@ -657,14 +657,18 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 
 		var previewMsg string
 		if cli {
+			cmdLabel := "evo deploy apply " + plan.PlanID
+			if isUUID(continuedVMID) {
+				cmdLabel += " --vm-id " + continuedVMID
+			}
 			if len(creates) > 0 {
-				previewMsg = i18n.Tf("evo deploy apply %s continues existing VM %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
-					"evo deploy apply %s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
-					plan.PlanID, quoteCloud(continuedVMID), fipMonthly)
+				previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
+					"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
+					cmdLabel, quoteCloud(continuedVMID), fipMonthly)
 			} else {
-				previewMsg = i18n.Tf("evo deploy apply %s continues existing VM %s (no new VM is created; only the remaining steps of the plan are completed).",
-					"evo deploy apply %s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
-					plan.PlanID, quoteCloud(continuedVMID))
+				previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; only the remaining steps of the plan are completed).",
+					"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
+					cmdLabel, quoteCloud(continuedVMID))
 			}
 		} else {
 			if len(creates) > 0 {
@@ -715,26 +719,51 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			"preview":    preview,
 		}
 	}
+	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 	// The address an earlier apply asked for with no answer, not listed
 	// now: the question, with or without consent (D107; «Риск»,
 	// conclusion 180, У2).
 	if plan.Network.FloatingIP {
 		if ask := addressAsked(ctx, eng, plan.ProjectID, plan.VM.Name); ask != nil {
+			if continuedVMID != "" {
+				s.recordPreviewTarget(previewSession, previewKey, continuedVMID)
+			} else {
+				s.clearPreviewTarget(previewKey)
+			}
 			return answered(s.addressQuestion(ctx, "deploy_apply", eng, ask, answer), false), nil
 		}
 	}
+	plannedContinuedVMID := continuedVMID
 	return &Plan{
-		Preview: answer,
+		Preview:              answer,
+		PreviewTargetSession: previewSession,
+		PreviewTargetKey:     previewKey,
+		PreviewTargetVMID:    continuedVMID,
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.applyWithPlanLock(ctx, args, eng, plan, approvedKeys, approvedFile)
+			return s.applyWithPlanLock(ctx, args, eng, plan, plannedContinuedVMID, approvedKeys, approvedFile)
 		},
 	}, nil
+}
+
+func deployApplyPreviewKey(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan) (session, key string) {
+	session = consentSession(ctx)
+	project := ""
+	planID := ""
+	if plan != nil {
+		project = projectscope.Canonical(plan.ProjectID)
+		planID = plan.PlanID
+	}
+	stateDir := ""
+	if eng != nil {
+		stateDir = eng.StateDir
+	}
+	return session, session + "\x00deploy_apply\x00" + project + "\x00" + stateDir + "\x00" + planID
 }
 
 // applyWithPlanLock creates the VM of plan, with consent; approvedKeys are
 // the user's keys the plan showed and planDeployApply checked.
 func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan,
-	approvedKeys []string, approvedFile string) (string, bool) {
+	plannedContinuedVMID string, approvedKeys []string, approvedFile string) (string, bool) {
 	planID := plan.PlanID
 	if !s.projectBound {
 		if err := authorize(ctx, eng); err != nil {
@@ -792,7 +821,11 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		until = time.Now().Add(left)
 	}
 	populatePlanState(eng, plan)
-	return s.applyDeployPlan(ctx, eng, plan, stringArg(args, continuedVMArg), approvedKeys, approvedFile, until, show, localKey)
+	continuedID := stringArg(args, continuedVMArg)
+	if continuedID == "" {
+		continuedID = firstNonEmptyStr(previewTargetVMID(ctx), plannedContinuedVMID)
+	}
+	return s.applyDeployPlan(ctx, eng, plan, continuedID, approvedKeys, approvedFile, until, show, localKey)
 }
 
 // planRecordedDeployment returns the active local deployment record created by
@@ -860,9 +893,12 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		}
 		if continuedID == rec.VMID {
 			allowRenamed = true
-		}
-		if plan.RecordedFIPID == "" && rec.FloatingIPID != "" {
-			plan.RecordedFIPID = rec.FloatingIPID
+			if plan.RecordedFIPID == "" && rec.FloatingIPID != "" {
+				plan.RecordedFIPID = rec.FloatingIPID
+			}
+		} else {
+			// Do not borrow a recorded FIP from a different VM record.
+			plan.RecordedFIPID = ""
 		}
 	}
 	var access provisionAccess
@@ -1112,12 +1148,14 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	// plan goes after state is saved, while the access file and its binding
 	// remain as long as the failed VM exists in the cloud.
 	expectedFIP := firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID)
-	fipMatches := expectedFIP == "" || res.FloatingIPID == expectedFIP
+	fipMatches := expectedFIP == "" || provision.SameFloatingIPID(res.FloatingIPID, expectedFIP)
 	fipResolved := !plan.Network.FloatingIP || (res.FIPConfirmed && res.PublicIP != "" && res.LostFloatingIP == "" && fipMatches)
 	switch res.Status {
 	case "running":
 		if fipResolved {
 			deployplan.Delete(eng.StateDir, planID)
+			_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+			s.clearPreviewTarget(previewKey)
 		}
 	case "creating":
 		// Cut by the call's budget or wait=false: not an error, the state
@@ -1133,6 +1171,8 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		return toJSON(out), false
 	case "error":
 		deployplan.Delete(eng.StateDir, planID)
+		_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+		s.clearPreviewTarget(previewKey)
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %s is in an error state — %s", "ВМ %s в состоянии ошибки — %s", safeVMID(res.VMID), res.Note),
 			deployApplyErrorHint(res.VMID, cli)),

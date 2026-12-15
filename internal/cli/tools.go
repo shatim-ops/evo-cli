@@ -840,6 +840,15 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			delete(confirmed, "name")
 			confirmed["subnet_id"] = id
 		}
+		if t.Name == "deploy_apply" {
+			if cont, _ := resp["continue_existing_vm"].(bool); cont {
+				// Bind continuation consent to the exact existing VM shown in the preview
+				// so a vanished VM + cleared state can never silently create a new paid VM.
+				if vmID, _ := resp["vm_id"].(string); uuidPattern.MatchString(vmID) {
+					confirmed["vm_id"] = vmID
+				}
+			}
+		}
 		var preview confirm.Preview
 		if !human {
 			preview = toolPreview(t.Name, resp)

@@ -230,6 +230,7 @@ type fipAttachTestCloud struct {
 	*mockCloudAPI
 	mu           sync.Mutex
 	vmID         string
+	vmDetail     *provision.VMDetail
 	fip          *provision.FloatingIP
 	afterPut     *provision.FloatingIP
 	afterPutSeq  []*provision.FloatingIP
@@ -239,6 +240,13 @@ type fipAttachTestCloud struct {
 	createVMs    int
 	createFIPs   int
 	getsAfterPut int
+}
+
+func (c *fipAttachTestCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	if c.vmDetail != nil {
+		return c.vmDetail, nil
+	}
+	return c.mockCloudAPI.GetVMDetail(ctx, id)
 }
 
 func (c *fipAttachTestCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
@@ -616,16 +624,19 @@ func TestDeploy_AttachFloatingIP_EmptyPUTResponseNeverConfirmedStopsBeforeSSH(t 
 	}
 }
 
-// recoverFloatingIP must reject both an incomplete card (no vm/interface) and
-// a floating IP bound to another VM, without reserving a second address (D107).
+// recoverFloatingIP must reject an incomplete card (no vm/interface), a
+// floating IP bound to another VM, and conflicting interface floating IP IDs
+// without reserving a second address (D107).
 func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP(t *testing.T) {
 	const vmUUID = "00000000-0000-4000-8000-00000000e701"
 	const otherVM = "00000000-0000-4000-8000-00000000e799"
 	const fipUUID = "00000000-0000-4000-8000-00000000e702"
+	const otherFIP = "00000000-0000-4000-8000-00000000e798"
 
 	for _, tc := range []struct {
 		name     string
 		fip      *provision.FloatingIP
+		vmDetail *provision.VMDetail
 		wantPuts int
 	}{
 		{
@@ -643,11 +654,57 @@ func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP
 			},
 			wantPuts: 0,
 		},
+		{
+			name: "primary_interface_conflicting_flat_and_nested_fip_ids",
+			fip: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.17",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"iface-1"}`),
+			},
+			vmDetail: &provision.VMDetail{
+				ID:    vmUUID,
+				Name:  "evo-app",
+				State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID:           "iface-1",
+					Primary:      true,
+					State:        "created",
+					FloatingIPID: fipUUID,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: otherFIP, IPAddress: "192.0.2.17", State: "in_use"},
+				}},
+			},
+			wantPuts: 0,
+		},
+		{
+			name: "primary_interface_unexpected_fip_id",
+			fip: &provision.FloatingIP{
+				ID:        fipUUID,
+				IPAddress: "192.0.2.17",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"iface-1"}`),
+			},
+			vmDetail: &provision.VMDetail{
+				ID:    vmUUID,
+				Name:  "evo-app",
+				State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID:         "iface-1",
+					Primary:    true,
+					State:      "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: otherFIP, IPAddress: "192.0.2.99", State: "in_use"},
+				}},
+			},
+			wantPuts: 0,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud := &fipAttachTestCloud{
 				mockCloudAPI: &mockCloudAPI{},
 				vmID:         vmUUID,
+				vmDetail:     tc.vmDetail,
 				fip:          tc.fip,
 				putResp:      &provision.FloatingIP{ID: fipUUID},
 			}

@@ -346,6 +346,110 @@ func TestNextStep_TOCTOU_TargetLostBetweenPreCheckAndExecution(t *testing.T) {
 		}
 	})
 
+	t.Run("deploy_apply_state_continuation_preview_target_lost_without_vm_id", func(t *testing.T) {
+		faultToolsIsolate(t)
+		prevDial := deployplan.DialSSH
+		sshCalls := 0
+		deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+			sshCalls++
+			return nil
+		}
+		t.Cleanup(func() { deployplan.DialSSH = prevDial })
+
+		const planID = "plan-0123456789ab"
+		const existingVMID = "00000000-0000-4000-8000-00000000aa55"
+
+		base := &faultCloud{
+			noDial: true,
+			vms: []faultVM{{
+				ID:        existingVMID,
+				Name:      "web",
+				Status:    "running",
+				CreatedAt: time.Now(),
+			}},
+		}
+		cloud := &toctouCloud{faultCloud: base}
+		dir := t.TempDir()
+		p := withOwnerSSHKey(faultPlan())
+		if err := deployplan.Save(dir, p); err != nil {
+			t.Fatal(err)
+		}
+		sf := &state.File{
+			Version: 1,
+			Deployments: []state.DeploymentRecord{{
+				ID:        existingVMID,
+				VMID:      existingVMID,
+				VMName:    p.VM.Name,
+				ProjectID: p.ProjectID,
+				Status:    "provisioned",
+				Source:    state.SourceDeployApply,
+				PlanID:    planID,
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		r := toctouBudgetRegistry(t, cloud, dir)
+		sessCtx := WithConsentSession(context.Background(), "mcp:stdio:r502")
+
+		// 1. Preview with ONLY plan_id (no vm_id): finds existing VM from state
+		//    and promises continuation (continue_existing_vm=true, no new VM).
+		prevText, prevErr := r.handlers["deploy_apply"](sessCtx, map[string]any{"plan_id": planID})
+		var prev map[string]any
+		if err := json.Unmarshal([]byte(prevText), &prev); err != nil || !prevErr {
+			t.Fatalf("preview deploy_apply: isErr=%v %s", prevErr, prevText)
+		}
+		if prev["status"] != "confirmation_required" || prev["continue_existing_vm"] != true || prev["vm_id"] != existingVMID {
+			t.Fatalf("expected continuation preview bound to %s, got %s", existingVMID, prevText)
+		}
+
+		// 2. Between preview and confirmation: VM is deleted in cloud AND state is cleared.
+		base.mu.Lock()
+		base.vms = nil
+		vmsBefore, fipsBefore := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+		base.mu.Unlock()
+		if err := state.Write(state.DefaultPath(dir), &state.File{Version: 1}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Confirmed call with ONLY plan_id (no vm_id): MUST refuse instead of
+		//    silently creating a new billable VM or FIP; plan must stay on disk.
+		for attempt := 1; attempt <= 2; attempt++ {
+			text, isErr := r.handlers["deploy_apply"](sessCtx, map[string]any{"plan_id": planID, "confirmed": true})
+			var m map[string]any
+			if err := json.Unmarshal([]byte(text), &m); err != nil {
+				t.Fatalf("attempt %d not JSON: %s", attempt, text)
+			}
+			if !isErr || m["reason"] != clerrors.CodeVMNotFound {
+				t.Fatalf("attempt %d: expected VM_NOT_FOUND refusal on lost state-preview target, got isErr=%v %s", attempt, isErr, text)
+			}
+			if !strings.Contains(text, "no new VM was created") && !strings.Contains(text, "новая не создана") {
+				t.Errorf("attempt %d: refusal must state nothing was created: %s", attempt, text)
+			}
+			base.mu.Lock()
+			vmsAfter, fipsAfter := base.seen["CreateVM"], base.seen["CreateFloatingIP"]
+			base.mu.Unlock()
+			if vmsAfter != vmsBefore || fipsAfter != fipsBefore || sshCalls != 0 {
+				t.Fatalf("attempt %d: TOCTOU created billable resources or dialed SSH: CreateVM %d→%d, CreateFloatingIP %d→%d, DialSSH=%d",
+					attempt, vmsBefore, vmsAfter, fipsBefore, fipsAfter, sshCalls)
+			}
+			if deployplan.Gone(dir, planID) {
+				t.Fatalf("attempt %d: plan %s was deleted on refused continuation", attempt, planID)
+			}
+		}
+
+		// 4. Requesting a fresh preview (without confirmed) now shows a new-VM
+		//    creation preview (and clears the stale continuation binding).
+		freshText, freshErr := r.handlers["deploy_apply"](sessCtx, map[string]any{"plan_id": planID})
+		var fresh map[string]any
+		if err := json.Unmarshal([]byte(freshText), &fresh); err != nil || !freshErr {
+			t.Fatalf("fresh preview: isErr=%v %s", freshErr, freshText)
+		}
+		if fresh["status"] != "confirmation_required" || fresh["preview"] == nil || fresh["continue_existing_vm"] != nil {
+			t.Fatalf("expected fresh new-VM creation preview, got %s", freshText)
+		}
+	})
+
 	t.Run("provision_vm_disappears_after_preview_before_execute", func(t *testing.T) {
 		faultToolsIsolate(t)
 		base := &faultCloud{slow: true}

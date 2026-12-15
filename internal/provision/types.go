@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // VM represents a Cloud.ru virtual machine.
@@ -950,10 +951,19 @@ func (f FloatingIP) BoundTo(id string) bool {
 	return f.BoundVMID() == id || f.BoundInterfaceID() == id
 }
 
+// SameFloatingIPID reports whether two non-empty floating IP identifiers refer
+// to the same resource after trimming surrounding whitespace and folding valid
+// UUIDs to lowercase. Opaque non-UUID identifiers remain case-sensitive.
+func SameFloatingIPID(a, b string) bool {
+	ca := projectscope.Canonical(a)
+	cb := projectscope.Canonical(b)
+	return ca != "" && cb != "" && ca == cb
+}
+
 // HasResourceIdentity reports whether f carries a non-empty state and a
 // non-empty ID matching expectedID (when expectedID is non-empty).
 func (f FloatingIP) HasResourceIdentity(expectedID string) bool {
-	return f.ID != "" && (expectedID == "" || f.ID == expectedID) && f.State != ""
+	return strings.TrimSpace(f.ID) != "" && (strings.TrimSpace(expectedID) == "" || SameFloatingIPID(f.ID, expectedID)) && f.State != ""
 }
 
 // BoundElsewhere reports whether f is bound to a NAT gateway, carries
@@ -980,10 +990,10 @@ func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
 // interface ifaceID) in an explicit active/in_use state with matching FIP ID
 // and mutually consistent structured VM and interface identifiers.
 func (f FloatingIP) ConfirmedOnVM(expectedFIPID, vmID, ifaceID string) bool {
-	if f.OnNATGateway() || f.ID == "" {
+	if f.OnNATGateway() || strings.TrimSpace(f.ID) == "" {
 		return false
 	}
-	if expectedFIPID != "" && f.ID != expectedFIPID {
+	if strings.TrimSpace(expectedFIPID) != "" && !SameFloatingIPID(f.ID, expectedFIPID) {
 		return false
 	}
 	switch f.State {
@@ -1148,6 +1158,100 @@ func (d *VMDetail) AttachedFloatingIP() (ip, id string) {
 	return "", ""
 }
 
+// InterfaceFIPConflict describes an intra-interface mismatch between
+// floating_ip_id and floating_ip.id on a VM network interface.
+type InterfaceFIPConflict struct {
+	InterfaceID string
+	FlatID      string
+	NestedID    string
+}
+
+// PrimaryInterface returns the VM's primary interface, falling back to the
+// first interface when none is explicitly marked primary, or nil when the VM
+// reports no interfaces.
+func (d *VMDetail) PrimaryInterface() *VMInterface {
+	if d == nil || len(d.Interfaces) == 0 {
+		return nil
+	}
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			return &d.Interfaces[i]
+		}
+	}
+	return &d.Interfaces[0]
+}
+
+// ConflictingFloatingIPInterface checks the VM's interfaces (primary first) and
+// returns the first interface whose floating_ip_id and floating_ip.id disagree.
+func (d *VMDetail) ConflictingFloatingIPInterface() *InterfaceFIPConflict {
+	if d == nil || len(d.Interfaces) == 0 {
+		return nil
+	}
+	check := func(in VMInterface) *InterfaceFIPConflict {
+		if !in.HasConflictingFloatingIPIDs() {
+			return nil
+		}
+		return &InterfaceFIPConflict{
+			InterfaceID: in.ID,
+			FlatID:      strings.TrimSpace(in.FloatingIPID),
+			NestedID:    strings.TrimSpace(in.FloatingIP.ID),
+		}
+	}
+	primaryIdx := -1
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			primaryIdx = i
+			if c := check(d.Interfaces[i]); c != nil {
+				return c
+			}
+			break
+		}
+	}
+	for i := range d.Interfaces {
+		if i == primaryIdx {
+			continue
+		}
+		if c := check(d.Interfaces[i]); c != nil {
+			return c
+		}
+	}
+	return nil
+}
+
+// PrimaryFloatingIPMismatch checks whether the VM's primary interface (or the
+// first interface when fallbackToFirst is true and none is marked primary)
+// carries a floating IP with a missing ID or an ID that disagrees with
+// expectedFIPID.
+func (d *VMDetail) PrimaryFloatingIPMismatch(expectedFIPID string, fallbackToFirst bool) (ifaceID, gotID string, missingID bool) {
+	if d == nil || len(d.Interfaces) == 0 {
+		return "", "", false
+	}
+	var primary *VMInterface
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			primary = &d.Interfaces[i]
+			break
+		}
+	}
+	if primary == nil {
+		if !fallbackToFirst {
+			return "", "", false
+		}
+		primary = &d.Interfaces[0]
+	}
+	if primary.FloatingIP == nil && strings.TrimSpace(primary.FloatingIPID) == "" {
+		return "", "", false
+	}
+	resolved := primary.ResolvedFloatingIPID()
+	if resolved == "" {
+		return primary.ID, "", true
+	}
+	if strings.TrimSpace(expectedFIPID) != "" && !SameFloatingIPID(resolved, expectedFIPID) {
+		return primary.ID, resolved, false
+	}
+	return "", "", false
+}
+
 // VMInterface represents a network interface attached to a VM.
 //
 // The API's ip_address carries the PRIVATE (subnet-internal) address when
@@ -1168,14 +1272,14 @@ type VMInterface struct {
 
 // HasConflictingFloatingIPIDs reports whether the interface carries two
 // distinct non-empty floating IP identifiers in floating_ip_id and
-// floating_ip.id.
+// floating_ip.id (comparing valid UUIDs case-insensitively).
 func (in VMInterface) HasConflictingFloatingIPIDs() bool {
 	flatID := strings.TrimSpace(in.FloatingIPID)
 	nestedID := ""
 	if in.FloatingIP != nil {
 		nestedID = strings.TrimSpace(in.FloatingIP.ID)
 	}
-	return flatID != "" && nestedID != "" && flatID != nestedID
+	return flatID != "" && nestedID != "" && !SameFloatingIPID(flatID, nestedID)
 }
 
 // ResolvedFloatingIPID returns the single unambiguous floating IP identifier
@@ -1186,11 +1290,11 @@ func (in VMInterface) ResolvedFloatingIPID() string {
 		return ""
 	}
 	if in.FloatingIP != nil {
-		if id := strings.TrimSpace(in.FloatingIP.ID); id != "" {
+		if id := projectscope.Canonical(in.FloatingIP.ID); id != "" {
 			return id
 		}
 	}
-	return strings.TrimSpace(in.FloatingIPID)
+	return projectscope.Canonical(in.FloatingIPID)
 }
 
 // IfaceFloatingIP is the public (floating) IP bound to an interface.

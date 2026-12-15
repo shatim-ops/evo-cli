@@ -329,3 +329,99 @@ func TestVMInterface_FloatingIPIDConsistency(t *testing.T) {
 		}
 	})
 }
+
+func TestSameFloatingIPID_CanonicalUUIDComparison(t *testing.T) {
+	const (
+		lowerUUID = "00000000-0000-4000-8000-00000000aabb"
+		upperUUID = "00000000-0000-4000-8000-00000000AABB"
+		mixedUUID = "00000000-0000-4000-8000-00000000AaBb"
+		otherUUID = "00000000-0000-4000-8000-00000000ccdd"
+	)
+
+	cases := []struct {
+		name         string
+		a, b         string
+		wantSame     bool
+		wantConflict bool
+		wantResolved string
+	}{
+		{
+			name:         "same_uuid_different_case",
+			a:            upperUUID,
+			b:            lowerUUID,
+			wantSame:     true,
+			wantConflict: false,
+			wantResolved: lowerUUID,
+		},
+		{
+			name:         "different_uuids",
+			a:            lowerUUID,
+			b:            otherUUID,
+			wantSame:     false,
+			wantConflict: true,
+			wantResolved: "",
+		},
+		{
+			name:         "same_uuid_with_outer_whitespace",
+			a:            "  " + mixedUUID + "\t",
+			b:            "\n" + lowerUUID + "  ",
+			wantSame:     true,
+			wantConflict: false,
+			wantResolved: lowerUUID,
+		},
+		{
+			name:         "opaque_non_uuid_different_case_conflicts",
+			a:            "fip-Alpha",
+			b:            "fip-alpha",
+			wantSame:     false,
+			wantConflict: true,
+			wantResolved: "",
+		},
+		{
+			name:         "opaque_non_uuid_same_case_with_whitespace_matches",
+			a:            " fip-Alpha ",
+			b:            "fip-Alpha",
+			wantSame:     true,
+			wantConflict: false,
+			wantResolved: "fip-Alpha",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SameFloatingIPID(tc.a, tc.b); got != tc.wantSame {
+				t.Errorf("SameFloatingIPID(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.wantSame)
+			}
+			in := VMInterface{
+				ID:           "if-1",
+				Primary:      true,
+				FloatingIPID: tc.a,
+				FloatingIP:   &IfaceFloatingIP{ID: tc.b, IPAddress: "203.0.113.10", State: "in_use"},
+			}
+			if got := in.HasConflictingFloatingIPIDs(); got != tc.wantConflict {
+				t.Errorf("HasConflictingFloatingIPIDs() = %v, want %v", got, tc.wantConflict)
+			}
+			if got := in.ResolvedFloatingIPID(); got != tc.wantResolved {
+				t.Errorf("ResolvedFloatingIPID() = %q, want %q", got, tc.wantResolved)
+			}
+		})
+	}
+
+	t.Run("card_identity_and_confirmed_on_vm_fold_uuid_case", func(t *testing.T) {
+		f := FloatingIP{
+			ID:        upperUUID,
+			IPAddress: "203.0.113.10",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000001"}`),
+		}
+		if !f.HasResourceIdentity(lowerUUID) {
+			t.Fatalf("HasResourceIdentity(%q) = false for card ID %q", lowerUUID, f.ID)
+		}
+		if !f.ConfirmedOnVM(lowerUUID, "00000000-0000-4000-8000-000000000001", "") {
+			t.Fatalf("ConfirmedOnVM(%q) = false for card ID %q", lowerUUID, f.ID)
+		}
+		if f.HasResourceIdentity(otherUUID) || f.ConfirmedOnVM(otherUUID, "00000000-0000-4000-8000-000000000001", "") {
+			t.Fatalf("expected different UUID %q to fail identity/confirmation checks", otherUUID)
+		}
+	})
+}

@@ -449,4 +449,63 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 			t.Fatalf("RU err = %v, want substring %q", gotRU.err, wantRU)
 		}
 	})
+
+	t.Run("secondary_interface_conflict_without_expected_fip_does_not_return_conflicting_id_and_recovers", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &multiIfaceFIPCloud{
+			ifaces: []provision.VMInterface{
+				{ID: priIfID, Primary: true, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: "203.0.113.1", State: "in_use"}},
+				{ID: secIfID, Primary: false, Type: "regular", FloatingIPID: fipB, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: "203.0.113.2", State: "in_use"}},
+			},
+			cards: map[string]*provision.FloatingIP{
+				fipA: {ID: fipA, IPAddress: "203.0.113.1", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + priIfID + `"}`)},
+			},
+		}
+		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
+		got1 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got1.err == nil || clierrors.Reason(got1.err) != clierrors.CodeAPIError {
+			t.Fatalf("call 1: err=%v (reason=%s), want API_ERROR", got1.err, clierrors.Reason(got1.err))
+		}
+		if got1.id != "" || got1.ip != "" || got1.verified {
+			t.Fatalf("call 1: got %+v, want empty id/ip/unverified (must not pin conflicting secondary ID %s)", got1, fipB)
+		}
+		if !strings.Contains(got1.err.Error(), fipB) || !strings.Contains(got1.err.Error(), fipA) {
+			t.Fatalf("call 1: error must diagnose both conflicting IDs: %v", got1.err)
+		}
+		if c.fipCreates != 0 {
+			t.Fatalf("call 1: fipCreates=%d, want 0", c.fipCreates)
+		}
+
+		// Cloud fixes the secondary interface; retry with empty RecordedFIPID recovers primary A.
+		c.ifaces[1] = provision.VMInterface{ID: secIfID, Primary: false, Type: "regular"}
+		got2 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got2.err != nil || !got2.verified || got2.id != fipA || got2.ip != "203.0.113.1" {
+			t.Fatalf("call 2: got %+v, want verified primary %s 203.0.113.1", got2, fipA)
+		}
+		if c.fipCreates != 0 {
+			t.Fatalf("call 2: fipCreates=%d, want 0", c.fipCreates)
+		}
+	})
+
+	t.Run("stopped_vm_preserves_recorded_fip_and_ignores_mismatched_ip", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &stoppedFIPCloud{zoneCloud: zoneCloud{vm: &provision.VM{ID: "vm-old", Name: "x", Status: "stopped"}}}
+		plan := &Plan{
+			ProjectID:     "p-1",
+			Owned:         ownedOld,
+			VM:            VMSpec{Name: "x"},
+			Network:       NetworkSpec{FloatingIP: true},
+			RecordedFIPID: fipA,
+		}
+		res, err := ApplyWithTimeout(context.Background(), c, plan, 0, time.Time{}, nil)
+		if err != nil || res.Status != "stopped" {
+			t.Fatalf("err=%v res=%+v, want stopped", err, res)
+		}
+		if res.FloatingIPID != fipA || res.PublicIP != "" || res.FIPConfirmed {
+			t.Fatalf("res=%+v, want preserved RecordedFIPID=%s, empty PublicIP, FIPConfirmed=false", res, fipA)
+		}
+		if c.fipCreates != 0 {
+			t.Fatalf("fipCreates=%d, want 0", c.fipCreates)
+		}
+	})
 }

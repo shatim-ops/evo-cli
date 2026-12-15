@@ -1270,8 +1270,12 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	}
 	if f != nil {
 		var ifaceID string
-		if f.Bound() && (f.BoundVMID() != vmID || f.BoundInterfaceID() != "") {
-			ifaceID, _ = e.primaryInterfaceID(ctx, vmID)
+		if f.Bound() {
+			var ierr error
+			ifaceID, _, ierr = e.primaryInterfaceID(ctx, vmID, f.ID)
+			if ierr != nil {
+				return "", f.ID, ierr
+			}
 		}
 		if fipConfirmedOnVM(f, f.ID, vmID, ifaceID) && f.IPAddress != "" {
 			return f.IPAddress, f.ID, nil
@@ -1326,6 +1330,9 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			case <-time.After(t.IfacePollInterval):
 				continue
 			}
+		}
+		if ierr := checkVMInterfacesFIP(vmDetail, vmID, ""); ierr != nil {
+			return "", "", ierr
 		}
 
 		for _, iface := range vmDetail.Interfaces {
@@ -1711,8 +1718,12 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 				knownIP = ""
 				knownState = ""
 			}
-			if f.Bound() && (f.BoundVMID() != vmID || f.BoundInterfaceID() != "") && !ifaceChecked {
-				if id, ok := e.primaryInterfaceID(ctx, vmID); ok {
+			if f.Bound() && !ifaceChecked {
+				id, ok, ierr := e.primaryInterfaceID(ctx, vmID, expectedFIPID)
+				if ierr != nil {
+					return "", expectedFIPID, ierr
+				}
+				if ok {
 					ifaceID = id
 					ifaceChecked = true
 				}
@@ -1765,7 +1776,7 @@ func fipConfirmedOnVM(f *provision.FloatingIP, expectedFIPID, vmID, ifaceID stri
 }
 
 func fipIDMismatch(f *provision.FloatingIP, expectedFIPID string) bool {
-	return f != nil && expectedFIPID != "" && f.ID != "" && f.ID != expectedFIPID
+	return f != nil && strings.TrimSpace(expectedFIPID) != "" && strings.TrimSpace(f.ID) != "" && !provision.SameFloatingIPID(f.ID, expectedFIPID)
 }
 
 func fipIDMismatchError(gotID, wantID, vmID string) error {
@@ -1831,17 +1842,47 @@ func fipBoundElsewhereError(label, vmID string) error {
 		"")
 }
 
-func (e *Engine) primaryInterfaceID(ctx context.Context, vmID string) (string, bool) {
+func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string) error {
+	if detail == nil || len(detail.Interfaces) == 0 {
+		return nil
+	}
+	if conflict := detail.ConflictingFloatingIPInterface(); conflict != nil {
+		return clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("VM %[1]s interface %[2]s reports conflicting floating IP IDs %[3]s and %[4]s",
+				"интерфейс %[2]s ВМ %[1]s содержит противоречивые ID floating IP %[3]s и %[4]s",
+				vmDisplay(vmID), quoteCloud(conflict.InterfaceID), quoteCloud(conflict.FlatID), quoteCloud(conflict.NestedID)),
+			"")
+	}
+	if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, false); missingID {
+		return clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("floating IP on VM %[1]s interface %[2]s has no ID",
+				"у floating IP на интерфейсе %[2]s ВМ %[1]s отсутствует ID",
+				vmDisplay(vmID), quoteCloud(misIfaceID)),
+			"")
+	} else if gotID != "" {
+		return clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("VM %[1]s interface %[2]s has floating IP %[3]s instead of expected %[4]s",
+				"на интерфейсе %[2]s ВМ %[1]s обнаружен floating IP %[3]s вместо ожидаемого %[4]s",
+				vmDisplay(vmID), quoteCloud(misIfaceID), quoteCloud(gotID), quoteCloud(expectedFIPID)),
+			"")
+	}
+	return nil
+}
+
+func (e *Engine) primaryInterfaceID(ctx context.Context, vmID, expectedFIPID string) (string, bool, error) {
 	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
 	if err != nil || detail == nil {
-		return "", false
+		return "", false, nil
+	}
+	if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID); ierr != nil {
+		return "", true, ierr
 	}
 	for _, iface := range detail.Interfaces {
 		if iface.Primary && iface.ID != "" {
-			return iface.ID, true
+			return iface.ID, true, nil
 		}
 	}
-	return "", true
+	return "", true, nil
 }
 
 func fipDisplay(fip *provision.FloatingIP) string {
@@ -1911,6 +1952,9 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
 	if err != nil {
 		return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: %w", "привязка floating IP %s: %w"), label, err)
+	}
+	if ierr := checkVMInterfacesFIP(detail, vmID, fip.ID); ierr != nil {
+		return "", fip.ID, ierr
 	}
 	for _, iface := range detail.Interfaces {
 		if iface.Primary {
@@ -2003,8 +2047,13 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipIDMismatchError(f.ID, rec.FloatingIPID, rec.VMID))
 		}
 		var ifaceID string
-		if f != nil && f.Bound() && (f.BoundVMID() != rec.VMID || f.BoundInterfaceID() != "") {
-			ifaceID, _ = e.primaryInterfaceID(ctx, rec.VMID)
+		if f != nil && f.Bound() {
+			var ierr error
+			ifaceID, _, ierr = e.primaryInterfaceID(ctx, rec.VMID, rec.FloatingIPID)
+			if ierr != nil {
+				rec.VMIP = ""
+				return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, ierr)
+			}
 		}
 		if fipBoundElsewhere(f, rec.VMID, ifaceID) {
 			rec.VMIP = ""
