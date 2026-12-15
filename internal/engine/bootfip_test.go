@@ -2554,3 +2554,308 @@ func TestDeploy_VerifyExistingVMFloatingIP_ExpiredVctxAfterLastCardReadFails(t *
 		}
 	})
 }
+
+// Full matrix test for the unambiguous primary interface invariant in deploy:
+// 4 deployment state combinations (only VMIP, only FloatingIPID, neither, both)
+// × 3 interface primary configurations ([false, false], [true, true], [false, true]).
+// Every ambiguous configuration must fail with API_ERROR + status=partial and
+// 0 TCP probes, 0 SSH connects, and 0 floating IP creates; an explicit single
+// primary=true interface must continue normally.
+func TestDeploy_PrimaryInterfaceInvariantMatrix(t *testing.T) {
+	const (
+		vmUUID   = "00000000-0000-4000-8000-00000000e921"
+		fipA     = "00000000-0000-4000-8000-00000000e92a"
+		fipNew   = "00000000-0000-4000-8000-00000000e92b"
+		iface1ID = "00000000-0000-4000-8000-00000000e923"
+		iface2ID = "00000000-0000-4000-8000-00000000e924"
+		vmIP     = "192.0.2.93"
+	)
+
+	type stateCase struct {
+		name  string
+		vmIP  string
+		fipID string
+	}
+	states := []stateCase{
+		{name: "only_vm_ip", vmIP: vmIP, fipID: ""},
+		{name: "only_fip_id", vmIP: "", fipID: fipA},
+		{name: "neither_ip_nor_fip", vmIP: "", fipID: ""},
+		{name: "both_vm_ip_and_fip_id", vmIP: vmIP, fipID: fipA},
+	}
+
+	type primaryCfg struct {
+		name   string
+		p1, p2 bool
+		wantOK bool
+	}
+	configs := []primaryCfg{
+		{name: "none_primary", p1: false, p2: false, wantOK: false},
+		{name: "double_primary", p1: true, p2: true, wantOK: false},
+		{name: "single_explicit_primary", p1: false, p2: true, wantOK: true},
+	}
+
+	for _, st := range states {
+		for _, cfg := range configs {
+			t.Run(st.name+"/"+cfg.name, func(t *testing.T) {
+				var fipCreates int
+				var createdForIface string
+
+				ifaces := []provision.VMInterface{
+					{ID: iface1ID, Primary: cfg.p1, State: "created"},
+					{ID: iface2ID, Primary: cfg.p2, State: "created"},
+				}
+				if st.fipID != "" && st.vmIP != "" {
+					// Both recorded: attach the matching FIP card onto iface2ID.
+					ifaces[1].FloatingIPID = fipA
+					ifaces[1].FloatingIP = &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"}
+				}
+
+				cloud := &mockCloudAPI{
+					getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+						copied := append([]provision.VMInterface(nil), ifaces...)
+						return &provision.VMDetail{
+							ID:         id,
+							Name:       "evo-app",
+							State:      "running",
+							Interfaces: copied,
+						}, nil
+					},
+					getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+						if st.name == "only_fip_id" {
+							// FIP card reports only vm.id without interface.id to verify
+							// recovery never confirms by VMID alone when primary is ambiguous.
+							return &provision.FloatingIP{
+								ID:        id,
+								IPAddress: vmIP,
+								State:     "in_use",
+								VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+							}, nil
+						}
+						return &provision.FloatingIP{
+							ID:        id,
+							IPAddress: vmIP,
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + iface2ID + `"}`),
+						}, nil
+					},
+					createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+						fipCreates++
+						createdForIface = req.InterfaceID
+						return &provision.FloatingIP{
+							ID:        fipNew,
+							IPAddress: vmIP,
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+						}, nil
+					},
+				}
+
+				dep := newMockDeployer()
+				eng, dir := newTestEngine(t, cloud, dep)
+				tcpProbes := 0
+				eng.SSHDial = func(context.Context, string) error {
+					tcpProbes++
+					return nil
+				}
+
+				sf := &state.File{Version: 1}
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID: vmUUID, VMID: vmUUID, VMIP: st.vmIP, FloatingIPID: st.fipID,
+					VMName: "evo-app", ProjectID: eng.Config.ProjectID, Region: testZoneID,
+					SSHUser: "user1", Status: "provisioned", ComposeHash: "old-hash",
+				})
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+
+				err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+				if !cfg.wantOK {
+					var ce *clerrors.CLIError
+					if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+						t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+					}
+					if tcpProbes != 0 || dep.connectCalled || fipCreates != 0 {
+						t.Fatalf("ambiguous side effects tcpProbes=%d ssh=%v fipCreates=%d, want 0/false/0",
+							tcpProbes, dep.connectCalled, fipCreates)
+					}
+					return
+				}
+
+				if err != nil {
+					t.Fatalf("expected explicit single primary to succeed, got %v", err)
+				}
+				if !dep.connectCalled || dep.connectHost != vmIP {
+					t.Fatalf("SSH connect = (%v, %q), want (true, %s)", dep.connectCalled, dep.connectHost, vmIP)
+				}
+				if st.name == "neither_ip_nor_fip" {
+					if fipCreates != 1 || createdForIface != iface2ID {
+						t.Fatalf("CreateFloatingIP = (%d, iface=%q), want (1, %s)", fipCreates, createdForIface, iface2ID)
+					}
+				} else if fipCreates != 0 {
+					t.Fatalf("unexpected CreateFloatingIP count=%d, want 0", fipCreates)
+				}
+			})
+		}
+	}
+}
+
+// Verify waitBootFIP and AssignFloatingIP (both settled-FIP and new-FIP paths,
+// including interface state fallback) refuse ambiguous primary interfaces without
+// confirming by VMID alone or calling CreateFloatingIP.
+func TestWaitBootFIPAndAssignFloatingIP_AmbiguousPrimaryRefused(t *testing.T) {
+	const (
+		vmUUID   = "00000000-0000-4000-8000-00000000e931"
+		fipID    = "00000000-0000-4000-8000-00000000e93a"
+		iface1ID = "00000000-0000-4000-8000-00000000e933"
+		iface2ID = "00000000-0000-4000-8000-00000000e934"
+		vmIP     = "192.0.2.94"
+	)
+
+	configs := []struct {
+		name   string
+		p1, p2 bool
+		wantOK bool
+	}{
+		{name: "none_primary", p1: false, p2: false, wantOK: false},
+		{name: "double_primary", p1: true, p2: true, wantOK: false},
+		{name: "single_explicit_primary", p1: false, p2: true, wantOK: true},
+	}
+
+	for _, cfg := range configs {
+		t.Run("waitBootFIP/"+cfg.name, func(t *testing.T) {
+			cloud := &mockCloudAPI{
+				getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+					return &provision.FloatingIP{
+						ID:        id,
+						IPAddress: vmIP,
+						State:     "in_use",
+						VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					}, nil
+				},
+				getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+					return &provision.VMDetail{
+						ID:    id,
+						Name:  "evo-app",
+						State: "running",
+						Interfaces: []provision.VMInterface{
+							{ID: iface1ID, Primary: cfg.p1, State: "created"},
+							{ID: iface2ID, Primary: cfg.p2, State: "created"},
+						},
+					}, nil
+				},
+			}
+			eng, _ := newTestEngine(t, cloud, newMockDeployer())
+			ip, gotFIP, err := eng.waitBootFIP(context.Background(), &provision.FloatingIP{ID: fipID, IPAddress: vmIP, State: "attaching"}, vmUUID, eng.Config.ProjectID)
+			if cfg.wantOK {
+				if err != nil || ip != vmIP || gotFIP != fipID {
+					t.Fatalf("waitBootFIP = (%q, %q, %v), want (%q, %q, nil)", ip, gotFIP, err, vmIP, fipID)
+				}
+			} else if err == nil {
+				t.Fatalf("waitBootFIP unexpectedly succeeded on %s: ip=%q fip=%q", cfg.name, ip, gotFIP)
+			}
+		})
+
+		t.Run("giveFloatingIP_settled_bound_fip/"+cfg.name, func(t *testing.T) {
+			fipCreates := 0
+			cloud := &mockCloudAPI{
+				listFloatingIPsFn: func(_ context.Context, _ string) ([]*provision.FloatingIP, error) {
+					return []*provision.FloatingIP{{
+						ID:          fipID,
+						Name:        fipName(vmUUID),
+						Description: "attempt-1",
+						IPAddress:   vmIP,
+						State:       "in_use",
+						VM:          json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					}}, nil
+				},
+				getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+					return &provision.VMDetail{
+						ID:    id,
+						Name:  "evo-app",
+						State: "running",
+						Interfaces: []provision.VMInterface{
+							{ID: iface1ID, Primary: cfg.p1, State: "created"},
+							{ID: iface2ID, Primary: cfg.p2, State: "created"},
+						},
+					}, nil
+				},
+				createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					fipCreates++
+					return &provision.FloatingIP{ID: "fip-extra", IPAddress: "192.0.2.99", State: "available"}, nil
+				},
+			}
+			eng, _ := newTestEngine(t, cloud, newMockDeployer())
+			sf := &state.File{
+				Version: 1,
+				LostFloatingIPs: []state.LostFloatingIP{{
+					Name:        fipName(vmUUID),
+					Attempt:     "attempt-1",
+					ProjectID:   eng.Config.ProjectID,
+					VMName:      "evo-app",
+					VMID:        vmUUID,
+					RequestedAt: time.Now(),
+				}},
+			}
+			ip, gotFIP, err := eng.AssignFloatingIP(context.Background(), vmUUID, "evo-app", eng.Config.ProjectID, testZoneID, sf)
+			if fipCreates != 0 {
+				t.Fatalf("unexpected CreateFloatingIP count=%d, want 0", fipCreates)
+			}
+			if cfg.wantOK {
+				if err != nil || ip != vmIP || gotFIP != fipID {
+					t.Fatalf("AssignFloatingIP = (%q, %q, %v), want (%q, %q, nil)", ip, gotFIP, err, vmIP, fipID)
+				}
+			} else if err == nil {
+				t.Fatalf("AssignFloatingIP unexpectedly succeeded on %s: ip=%q fip=%q", cfg.name, ip, gotFIP)
+			}
+		})
+
+		for _, ifaceState := range []string{"created", "creating"} {
+			t.Run("AssignFloatingIP_new_fip/"+ifaceState+"/"+cfg.name, func(t *testing.T) {
+				fipCreates := 0
+				createdForIface := ""
+				cloud := &mockCloudAPI{
+					getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+						return &provision.VMDetail{
+							ID:    id,
+							Name:  "evo-app",
+							State: "running",
+							Interfaces: []provision.VMInterface{
+								{ID: iface1ID, Primary: cfg.p1, State: ifaceState},
+								{ID: iface2ID, Primary: cfg.p2, State: ifaceState},
+							},
+						}, nil
+					},
+					createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+						fipCreates++
+						createdForIface = req.InterfaceID
+						return &provision.FloatingIP{
+							ID:        fipID,
+							IPAddress: vmIP,
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+						}, nil
+					},
+				}
+				eng, _ := newTestEngine(t, cloud, newMockDeployer())
+				sf := &state.File{Version: 1}
+				ip, gotFIP, err := eng.AssignFloatingIP(context.Background(), vmUUID, "evo-app", eng.Config.ProjectID, testZoneID, sf)
+				if cfg.wantOK {
+					if err != nil || ip != vmIP || gotFIP != fipID || fipCreates != 1 || createdForIface != iface2ID {
+						t.Fatalf("AssignFloatingIP = (%q, %q, %v, creates=%d, iface=%q), want (%q, %q, nil, 1, %q)",
+							ip, gotFIP, err, fipCreates, createdForIface, vmIP, fipID, iface2ID)
+					}
+				} else {
+					if err == nil {
+						t.Fatalf("AssignFloatingIP unexpectedly succeeded on %s/%s: ip=%q fip=%q", ifaceState, cfg.name, ip, gotFIP)
+					}
+					if fipCreates != 0 {
+						t.Fatalf("AssignFloatingIP called CreateFloatingIP %d times on %s/%s, want 0", fipCreates, ifaceState, cfg.name)
+					}
+				}
+			})
+		}
+	}
+}

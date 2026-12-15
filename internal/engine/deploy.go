@@ -1361,31 +1361,27 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 				continue
 			}
 		}
+		if vmDetail == nil {
+			select {
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			case <-time.After(t.IfacePollInterval):
+				continue
+			}
+		}
 		if ierr := checkVMInterfacesFIP(vmDetail, vmID, "", false); ierr != nil {
 			return "", "", ierr
 		}
-
-		for _, iface := range vmDetail.Interfaces {
-			if iface.Primary && iface.State == "created" {
-				ifaceID = iface.ID
+		if vmDetail.PrimaryInterfaceCount() > 1 {
+			return "", "", noPrimaryInterfaceError(vmID, "")
+		}
+		if primary := vmDetail.ExplicitPrimaryInterface(); primary != nil && strings.TrimSpace(primary.ID) != "" {
+			if primary.State == "created" || attempt >= ifaceFallbackAttempt {
+				ifaceID = primary.ID
 				break
 			}
-		}
-		if ifaceID != "" {
-			break
-		}
-
-		// Also accept primary interface without state check as fallback.
-		if attempt >= ifaceFallbackAttempt {
-			for _, iface := range vmDetail.Interfaces {
-				if iface.Primary {
-					ifaceID = iface.ID
-					break
-				}
-			}
-			if ifaceID != "" {
-				break
-			}
+		} else if len(vmDetail.Interfaces) > 0 && !anyInterfacePending(vmDetail.Interfaces) {
+			return "", "", noPrimaryInterfaceError(vmID, "")
 		}
 
 		select {
@@ -1753,7 +1749,7 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 				if ierr != nil {
 					return "", expectedFIPID, ierr
 				}
-				if ok {
+				if ok && id != "" {
 					ifaceID = id
 					ifaceChecked = true
 				}
@@ -1775,6 +1771,16 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 		case <-ctx.Done():
 			return "", expectedFIPID, ctx.Err()
 		case <-time.After(t.FIPPollInterval):
+		}
+	}
+	if fip != nil && fip.Bound() && !ifaceChecked {
+		id, ok, ierr := e.primaryInterfaceID(ctx, vmID, expectedFIPID)
+		if ierr != nil {
+			return "", expectedFIPID, ierr
+		}
+		if ok && id != "" {
+			ifaceID = id
+			ifaceChecked = true
 		}
 	}
 	if fipConfirmedOnVM(fip, expectedFIPID, vmID, ifaceID) {
@@ -1954,17 +1960,12 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 		}
 		primary := detail.ExplicitPrimaryInterface()
 		if primary == nil {
-			for i := range detail.Interfaces {
-				if detail.Interfaces[i].FloatingIP != nil || strings.TrimSpace(detail.Interfaces[i].FloatingIPID) != "" {
-					ierr := clerrors.New(clerrors.CodeAPIError,
-						i18n.Tf("VM %s has no confirmed primary interface to verify public IP %s",
-							"у ВМ %s нет подтверждённого основного интерфейса для проверки публичного IP %s",
-							vmDisplay(rec.VMID), quoteCloud(wantIP)),
-						"")
-					return e.deployNoPublicIPError(rec.VMID, "", ierr)
-				}
-			}
-			return nil
+			ierr := clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("VM %s has no confirmed primary interface to verify public IP %s",
+					"у ВМ %s нет подтверждённого основного интерфейса для проверки публичного IP %s",
+					vmDisplay(rec.VMID), quoteCloud(wantIP)),
+				"")
+			return e.deployNoPublicIPError(rec.VMID, "", ierr)
 		}
 		if primary.FloatingIP != nil {
 			if ifaceIP := strings.TrimSpace(primary.FloatingIP.IPAddress); ifaceIP != "" && ifaceIP != wantIP {
@@ -2194,6 +2195,31 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 	}
 }
 
+func noPrimaryInterfaceError(vmID, expectedFIPID string) error {
+	if strings.TrimSpace(expectedFIPID) != "" {
+		return clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("VM %s has no confirmed primary interface to verify floating IP %s",
+				"у ВМ %s нет подтверждённого основного интерфейса для проверки floating IP %s",
+				vmDisplay(vmID), quoteCloud(expectedFIPID)),
+			"")
+	}
+	return clerrors.New(clerrors.CodeAPIError,
+		i18n.Tf("VM %s has no confirmed primary interface",
+			"у ВМ %s нет подтверждённого основного интерфейса",
+			vmDisplay(vmID)),
+		"")
+}
+
+func anyInterfacePending(ifaces []provision.VMInterface) bool {
+	for i := range ifaces {
+		switch ifaces[i].State {
+		case "creating", "updating", "attaching":
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) primaryInterfaceID(ctx context.Context, vmID, expectedFIPID string) (string, bool, error) {
 	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
 	if err != nil || detail == nil {
@@ -2202,7 +2228,11 @@ func (e *Engine) primaryInterfaceID(ctx context.Context, vmID, expectedFIPID str
 	if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID, false); ierr != nil {
 		return "", true, ierr
 	}
-	if primary := detail.ExplicitPrimaryInterface(); primary != nil && primary.ID != "" {
+	if len(detail.Interfaces) > 0 {
+		primary := detail.ExplicitPrimaryInterface()
+		if primary == nil || strings.TrimSpace(primary.ID) == "" {
+			return "", true, noPrimaryInterfaceError(vmID, expectedFIPID)
+		}
 		return primary.ID, true, nil
 	}
 	return "", true, nil
@@ -2279,7 +2309,7 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 	if ierr := checkVMInterfacesFIP(detail, vmID, fip.ID, false); ierr != nil {
 		return "", fip.ID, ierr
 	}
-	if iface := detail.ExplicitPrimaryInterface(); iface != nil {
+	if iface := detail.ExplicitPrimaryInterface(); iface != nil && strings.TrimSpace(iface.ID) != "" {
 		// The API rejects an empty name (minLength 1): keep the FIP's own.
 		name := fip.Name
 		if name == "" {

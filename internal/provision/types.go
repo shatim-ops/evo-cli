@@ -1181,6 +1181,21 @@ func (d *VMDetail) PrimaryInterface() *VMInterface {
 	return &d.Interfaces[0]
 }
 
+// PrimaryInterfaceCount returns the number of VM interfaces explicitly marked
+// primary=true.
+func (d *VMDetail) PrimaryInterfaceCount() int {
+	if d == nil {
+		return 0
+	}
+	n := 0
+	for i := range d.Interfaces {
+		if d.Interfaces[i].Primary {
+			n++
+		}
+	}
+	return n
+}
+
 // ExplicitPrimaryInterface returns the single VM interface explicitly marked
 // primary=true, or nil when no interface is marked primary or when multiple
 // interfaces claim primary=true.

@@ -191,7 +191,7 @@ func isSensitiveKubeconfigKey(k string) bool {
 	case "token", "idtoken", "refreshtoken", "accesstoken", "bearertoken",
 		"authtoken", "servicetoken", "clienttoken", "sessiontoken",
 		"password", "passwd", "passphrase",
-		"clientkeydata", "clientcertificatedata",
+		"clientkey", "clientkeydata", "clientcertificatedata",
 		"clientsecret", "secret", "secretkey", "accesskey", "apikey",
 		"privatekey", "authorization", "bearer", "cookie", "credentials":
 		return true
@@ -221,7 +221,7 @@ func isSensitiveExecKey(k string) bool {
 
 var (
 	kubeconfigBearerRe        = regexp.MustCompile(`(?i)\bbearer\s+\S+`)
-	kubeconfigCommentSecretRe = regexp.MustCompile(`(?i)\b(?:token|id[-_]?token|refresh[-_]?token|access[-_]?token|password|passwd|passphrase|client[-_]?key[-_]?data|client[-_]?certificate[-_]?data|client[-_]?secret|secret[-_]?key|access[-_]?key|api[-_]?key|private[-_]?key|secret|authorization|cookie)\s*[:=]\s*\S+`)
+	kubeconfigCommentSecretRe = regexp.MustCompile(`(?i)\b(?:token|id[-_]?token|refresh[-_]?token|access[-_]?token|password|passwd|passphrase|client[-_]?key(?:[-_]?data)?|client[-_]?certificate[-_]?data|client[-_]?secret|secret[-_]?key|access[-_]?key|api[-_]?key|private[-_]?key|secret|authorization|cookie)\s*[:=]\s*\S+`)
 )
 
 func sanitizeKubeconfigComment(c string, extraSecrets ...string) (string, bool) {
@@ -291,7 +291,7 @@ func sanitizeYAMLNode(n *yaml.Node, extraSecrets ...string) bool {
 				changed = true
 			}
 			nk := normalizeCredKey(kn.Value)
-			if isSensitiveKubeconfigKey(kn.Value) || nk == "clientkey" {
+			if isSensitiveKubeconfigKey(kn.Value) {
 				if sanitizeYAMLNodeComments(vn, extraSecrets...) {
 					changed = true
 				}
@@ -546,7 +546,7 @@ func sanitizeKubeconfigValue(v any, extraSecrets ...string) any {
 func sanitizeKubeconfigMap(m map[string]any, extraSecrets ...string) {
 	for k, v := range m {
 		nk := normalizeCredKey(k)
-		if isSensitiveKubeconfigKey(k) || nk == "clientkey" {
+		if isSensitiveKubeconfigKey(k) {
 			if s, ok := v.(string); ok {
 				if s != "" {
 					m[k] = kubeconfigRedacted
@@ -619,7 +619,8 @@ func looksLikeKubeconfigYAML(s string) bool {
 		return false
 	}
 	lower := strings.ToLower(s)
-	if strings.Contains(lower, "client-key-data:") || strings.Contains(lower, "client_key_data:") {
+	if strings.Contains(lower, "client-key-data:") || strings.Contains(lower, "client_key_data:") ||
+		strings.Contains(lower, "client-key:") || strings.Contains(lower, "client_key:") {
 		return true
 	}
 	if !strings.Contains(s, "\n") && !strings.Contains(s, "apiVersion:") {

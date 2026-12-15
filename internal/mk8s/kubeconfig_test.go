@@ -201,3 +201,76 @@ func TestGetCluster_SanitizesUnexpectedKubeconfigField(t *testing.T) {
 		t.Errorf("GetCluster dropped cluster fields: %v", got)
 	}
 }
+
+func TestSanitizeClusterObject_RedactsClientKeyVariants(t *testing.T) {
+	const (
+		plainMarker      = "SYNTHETIC-CLIENT-KEY-PLAIN-711"
+		dashedMarker     = "SYNTHETIC-CLIENT-KEY-DASHED-712"
+		camelMarker      = "SYNTHETIC-CLIENT-KEY-CAMEL-713"
+		upperMarker      = "SYNTHETIC-CLIENT-KEY-UPPER-714"
+		yamlKeyMarker    = "SYNTHETIC-KUBECONFIG-CLIENT-KEY-715"
+		commentKeyMarker = "SYNTHETIC-COMMENT-CLIENT-KEY-716"
+		caData           = "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t"
+		apiServerAddr    = "https://198.51.100.44:6443"
+	)
+	b64PlainMarker := base64.StdEncoding.EncodeToString([]byte(plainMarker))
+	b64DashedMarker := base64.StdEncoding.EncodeToString([]byte(dashedMarker))
+	b64CamelMarker := base64.StdEncoding.EncodeToString([]byte(camelMarker))
+
+	kcYAML := "apiVersion: v1\nkind: Config\n# client_key: " + commentKeyMarker + "\nclusters:\n- name: c\n  cluster:\n    server: " + apiServerAddr + "\n    certificate-authority-data: " + caData + "\nusers:\n- name: u\n  user:\n    client_key: " + yamlKeyMarker + "\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":         "cl-2",
+			"name":       "demo-cluster",
+			"status":     "RUNNING",
+			"client_key": plainMarker,
+			"client-key": b64DashedMarker,
+			"clientKey":  camelMarker,
+			"CLIENT_KEY": upperMarker,
+			"nested": map[string]any{
+				"client_key": b64PlainMarker,
+				"clientKey":  b64CamelMarker,
+			},
+			"kubeconfig": kcYAML,
+		})
+	}))
+	defer srv.Close()
+
+	cli := New("bearer-test-token", "proj-1", srv.URL)
+	got, err := cli.GetCluster(context.Background(), "cl-2")
+	if err != nil {
+		t.Fatalf("GetCluster: %v", err)
+	}
+	rawJSON, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(rawJSON)
+	for _, secret := range []string{
+		plainMarker, dashedMarker, camelMarker, upperMarker,
+		b64PlainMarker, b64DashedMarker, b64CamelMarker,
+		yamlKeyMarker, commentKeyMarker,
+	} {
+		if strings.Contains(text, secret) {
+			t.Errorf("GetCluster leaked client_key secret %q in response: %s", secret, text)
+		}
+	}
+	for _, field := range []string{"client_key", "client-key", "clientKey", "CLIENT_KEY"} {
+		if got[field] != kubeconfigRedacted {
+			t.Errorf("got[%q] = %v, want %q", field, got[field], kubeconfigRedacted)
+		}
+	}
+	nested, _ := got["nested"].(map[string]any)
+	for _, field := range []string{"client_key", "clientKey"} {
+		if nested[field] != kubeconfigRedacted {
+			t.Errorf("nested[%q] = %v, want %q", field, nested[field], kubeconfigRedacted)
+		}
+	}
+	for _, keep := range []string{"demo-cluster", "RUNNING", apiServerAddr, caData} {
+		if !strings.Contains(text, keep) {
+			t.Errorf("GetCluster dropped expected field %q: %s", keep, text)
+		}
+	}
+}
