@@ -20,6 +20,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -120,12 +121,14 @@ func recordedReceiptProject(sf *state.File, d *state.DeploymentRecord) (string, 
 		}
 		project = r.ProjectID
 	}
+	canonVMID := projectscope.Canonical(d.VMID)
 	for _, m := range sf.LostFloatingIPs {
 		if m.ProjectID == "" {
 			continue
 		}
-		if m.VMID != "" {
-			if m.VMID != d.VMID {
+		markVMID := projectscope.Canonical(m.VMID)
+		if markVMID != "" {
+			if markVMID != canonVMID {
 				continue
 			}
 		} else {
@@ -137,16 +140,16 @@ func recordedReceiptProject(sf *state.File, d *state.DeploymentRecord) (string, 
 			found := false
 			for i := range sf.Deployments {
 				other := &sf.Deployments[i]
-				if other.VMName != m.VMName || other.ProjectID != "" && other.ProjectID != m.ProjectID {
+				if other.VMName != m.VMName || other.ProjectID != "" && projectscope.Canonical(other.ProjectID) != projectscope.Canonical(m.ProjectID) {
 					continue
 				}
-				if found || d.ID == "" || other.ID != d.ID || other.VMID != d.VMID {
+				if found || d.ID == "" || other.ID != d.ID || projectscope.Canonical(other.VMID) != canonVMID {
 					return "", false
 				}
 				found = true
 			}
 		}
-		if project != "" && project != m.ProjectID {
+		if project != "" && projectscope.Canonical(project) != projectscope.Canonical(m.ProjectID) {
 			return "", false
 		}
 		project = m.ProjectID
@@ -274,12 +277,15 @@ func (e *Engine) receipts(sf *state.File, d *state.DeploymentRecord) ([]Floating
 		}
 		out = append(out, r)
 	}
+	canonProject := projectscope.Canonical(project)
+	canonVMID := projectscope.Canonical(d.VMID)
 	for i := range sf.LostFloatingIPs {
 		m := &sf.LostFloatingIPs[i]
-		if m.ProjectID != project {
+		if projectscope.Canonical(m.ProjectID) != canonProject {
 			continue
 		}
-		if (m.VMID != "" && m.VMID == d.VMID) || (m.VMID == "" && m.VMName != "" && m.VMName == d.VMName) {
+		markVMID := projectscope.Canonical(m.VMID)
+		if (markVMID != "" && markVMID == canonVMID) || (markVMID == "" && m.VMName != "" && m.VMName == d.VMName) {
 
 			out = append(out, makeIPReceipt(project, d, m, i))
 		}

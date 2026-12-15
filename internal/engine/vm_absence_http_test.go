@@ -546,3 +546,97 @@ func TestDestroy_ActiveVMDelete404StillListed_RequiresCompleteListConfirmation(t
 		t.Fatalf("step 2 must retire deployment record, got %+v", after2.ActiveDeployment())
 	}
 }
+
+// A destroying deployment record whose created_at is zero or absent must still
+// verify VM absence before issuing a second DELETE VM once the VM is gone from
+// the cloud (total=0, GET 404).
+func TestDestroy_DestroyingRecordWithZeroCreatedAt_SkipsSecondDeleteVM(t *testing.T) {
+	const (
+		projID = "00000000-0000-4000-8000-0000000000cd"
+		vmID   = "00000019-1111-4111-8111-000000000519"
+		fipA   = "00000021-1111-4111-8111-000000000539"
+		ipA    = "203.0.113.59"
+	)
+
+	var vmDeletes, fipADeletes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmID:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+vmID:
+			vmDeletes.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+			_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+			if fipADeletes.Load() > 0 {
+				_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[{"id":"`+fipA+`","name":"evo-web","ip_address":"`+ipA+`","state":"available"}],"total":1}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+			if fipADeletes.Load() > 0 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `[{"message":"floating IP not found"}]`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"`+fipA+`","name":"evo-web","ip_address":"`+ipA+`","state":"available"}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+			fipADeletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/interfaces" || r.URL.Path == "/api/v1/security-groups"):
+			_, _ = io.WriteString(w, `{"items":[],"total":0}`)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	rec := state.DeploymentRecord{
+		ID:           "dep-zero-created-at",
+		VMID:         vmID,
+		VMName:       "web",
+		VMIP:         ipA,
+		FloatingIPID: fipA,
+		ProjectID:    projID,
+		Status:       "destroying",
+		// CreatedAt intentionally zero.
+	}
+	if err := state.Write(state.DefaultPath(dir), &state.File{Version: 1, Deployments: []state.DeploymentRecord{rec}}); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+	var out bytes.Buffer
+	eng := &Engine{
+		Config:   config.Config{ProjectID: projID},
+		Auth:     &mockTokenProvider{token: auth.Token{Value: "test-token"}},
+		Cloud:    adapter,
+		Printer:  output.NewWithWriter(&out, output.ModeJSON, false),
+		StateDir: dir,
+		Timings: Timings{
+			DestroyPollInterval: 5 * time.Millisecond,
+			DestroyPollTimeout:  40 * time.Millisecond,
+			FIPRetryInterval:    time.Millisecond,
+		},
+	}
+
+	var res DestroyResult
+	if err := eng.Destroy(httpretry.Once(t.Context()), DestroyOptions{Force: true, Result: &res}); err != nil {
+		t.Fatalf("Destroy failed: %v (res=%+v)", err, res)
+	}
+	if vmDeletes.Load() != 0 || fipADeletes.Load() != 1 {
+		t.Fatalf("DELETE counts: additional vm=%d (want 0), fipA=%d (want 1)", vmDeletes.Load(), fipADeletes.Load())
+	}
+	if res.Status != "destroyed" || res.CleanupPending || !res.VMAlreadyDeleted {
+		t.Fatalf("unexpected DestroyResult: %+v", res)
+	}
+	if after := readState(t, dir); after.ActiveDeployment() != nil {
+		t.Fatalf("deployment record should be retired, got %+v", after.ActiveDeployment())
+	}
+}

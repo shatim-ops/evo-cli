@@ -9,9 +9,11 @@ import (
 	stderrors "errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -50,9 +52,12 @@ var ErrVMListUnconfirmed error = vmListUnconfirmedError{}
 // names it).
 func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, vmGone, listContradictedGet bool, passed, err error) {
 	// A record another key made is read whatever its age: its 404 is no
-	// proof the VM is gone (L3, «Риск» 43).
+	// proof the VM is gone (L3, «Риск» 43). A record already in destroying
+	// status is also verified regardless of CreatedAt so retries confirm VM
+	// absence before sending another DELETE.
 	other := rec.CreatedBy.Other(e.Maker())
-	if rec.VMID == "" || (rec.CreatedAt.IsZero() && !other) || e.Auth == nil || e.Cloud == nil {
+	destroying := strings.EqualFold(rec.Status, "destroying")
+	if rec.VMID == "" || (rec.CreatedAt.IsZero() && !other && !destroying) || e.Auth == nil || e.Cloud == nil {
 		return nil, false, false, nil, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
@@ -368,10 +373,13 @@ func (e *Engine) CheckDestroyReceipt(sf *state.File, rec *state.DeploymentRecord
 			i18n.T("The deployment was recorded by another key. Nothing was deleted.", "Развёртывание записано другим ключом. Ничего не удалено."),
 			i18n.T("Ask the person to select the original profile and repeat the call.", "Попросите пользователя выбрать исходный профиль и повторить вызов."))
 	}
+	canonProject := projectscope.Canonical(project)
+	canonRecVMID := projectscope.Canonical(rec.VMID)
 	for _, m := range sf.LostFloatingIPs {
-		exactVM := m.VMID != "" && m.VMID == rec.VMID
-		beforeVM := m.VMID == "" && m.VMName != "" && m.VMName == rec.VMName && m.ProjectID == project
-		if m.ProjectID != project {
+		markVMID := projectscope.Canonical(m.VMID)
+		exactVM := markVMID != "" && markVMID == canonRecVMID
+		beforeVM := markVMID == "" && m.VMName != "" && m.VMName == rec.VMName && projectscope.Canonical(m.ProjectID) == canonProject
+		if projectscope.Canonical(m.ProjectID) != canonProject {
 			// A targeted VM found in the project may have no local deployment.
 			// Requests from another project are outside that operation.
 			if rec.ID != "" && exactVM {

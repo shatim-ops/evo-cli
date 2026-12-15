@@ -256,3 +256,90 @@ func TestIntent_HeldDestroyRemainsOpenWhileCleanupPending(t *testing.T) {
 		})
 	}
 }
+
+func TestIntent_HeldDestroySettledByDirectoryAnswerAndGuarded(t *testing.T) {
+	const (
+		vmLower = "00000019-abcd-4111-8111-00000000071a"
+		vmUpper = "00000019-ABCD-4111-8111-00000000071A"
+	)
+	const goesOn = `{"status":"deleting","vm_id":"` + vmLower + `","cleanup_pending":true,"next_tool":"destroy","next_args":{"vm_id":"` + vmLower + `","confirmed":true}}`
+	step := map[string]any{"vm_id": vmLower, "confirmed": true}
+
+	t.Run("directory destroy answer with deleted_vm settles Held receipt across UUID case", func(t *testing.T) {
+		r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+		eng, _ := r.newEngine(nil)
+		t.Chdir(eng.StateDir)
+		dir := intent.Dir(eng.StateDir)
+		end, err := r.beginIntent(withCallProject(context.Background(), ownProject), "destroy", step)
+		if err != nil {
+			t.Fatal(err)
+		}
+		end(goesOn)
+		before := intent.Pending(dir)
+		if len(before) != 1 || !before[0].Held {
+			t.Fatalf("expected 1 held receipt, got %+v", before)
+		}
+		heldID := before[0].ID
+
+		// CLI directory destroy has empty args and reports deleted_vm without vm_id.
+		r.settleHeld(context.Background(), "destroy", map[string]any{}, `{"status":"already_deleted","deleted_vm":"`+vmUpper+`","cleanup_pending":false}`, false)
+		if after := intent.Pending(dir); len(after) != 0 {
+			t.Fatalf("expected held destroy receipt settled by deleted_vm, got %+v", after)
+		}
+		j, err := history.ReadAll(history.DirOf(dir), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundAlreadyDeleted := false
+		for _, l := range j.Lines {
+			if l.IntentID == heldID && l.Outcome == history.AlreadyDeleted {
+				foundAlreadyDeleted = true
+			}
+		}
+		if !foundAlreadyDeleted {
+			t.Fatalf("expected already_deleted journal entry for %s, got %+v", heldID, j.Lines)
+		}
+	})
+
+	t.Run("unresolved LostFloatingIP or LegacyFloatingIPPending blocks settling Held receipt", func(t *testing.T) {
+		for _, mode := range []string{"lost_floating_ip_upper_vmid", "legacy_floating_ip_pending"} {
+			t.Run(mode, func(t *testing.T) {
+				r := ownerRegistry(t, &ownerFake{}, false, ownProject)
+				eng, _ := r.newEngine(nil)
+				t.Chdir(eng.StateDir)
+				dir := intent.Dir(eng.StateDir)
+				end, err := r.beginIntent(withCallProject(context.Background(), ownProject), "destroy", step)
+				if err != nil {
+					t.Fatal(err)
+				}
+				end(goesOn)
+
+				sf := &state.File{Version: 1}
+				switch mode {
+				case "lost_floating_ip_upper_vmid":
+					sf.LostFloatingIPs = []state.LostFloatingIP{{
+						Name:      "unresolved-lost",
+						ProjectID: ownProject,
+						VMID:      vmUpper,
+					}}
+				case "legacy_floating_ip_pending":
+					sf.Deployments = []state.DeploymentRecord{{
+						ID:                      "dep-legacy",
+						VMID:                    vmLower,
+						ProjectID:               ownProject,
+						Status:                  "destroying",
+						LegacyFloatingIPPending: true,
+					}}
+				}
+				if err := state.Write(state.DefaultPath(eng.StateDir), sf); err != nil {
+					t.Fatal(err)
+				}
+
+				r.settleHeld(context.Background(), "destroy", map[string]any{}, `{"status":"already_deleted","deleted_vm":"`+vmLower+`","cleanup_pending":false}`, false)
+				if after := intent.Pending(dir); len(after) != 1 || !after[0].Held {
+					t.Fatalf("expected held destroy receipt preserved when %s exists, got %+v", mode, after)
+				}
+			})
+		}
+	})
+}

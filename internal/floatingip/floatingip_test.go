@@ -639,3 +639,60 @@ func TestStrictInventory_MissingOrBlankID_FailClosedAcrossFindSettleRelease(t *t
 		})
 	}
 }
+
+func TestCanonicalUUIDMatching_PreservesExactNonUUIDEquality(t *testing.T) {
+	const (
+		projLower = "11111111-abcd-4111-8111-11111111111f"
+		projUpper = "11111111-ABCD-4111-8111-11111111111F"
+		vmLower   = "00000019-abcd-4111-8111-00000000061e"
+		vmUpper   = "00000019-ABCD-4111-8111-00000000061E"
+		otherProj = "22222222-abcd-4111-8111-22222222222f"
+	)
+
+	t.Run("UUID VMID and ProjectID match case-insensitively", func(t *testing.T) {
+		sf := &state.File{
+			LostFloatingIPs: []state.LostFloatingIP{
+				{Name: "fip-upper-mark", ProjectID: projUpper, VMID: vmUpper, VMName: "web"},
+				{Name: "fip-other-proj", ProjectID: otherProj, VMID: vmUpper, VMName: "web"},
+			},
+		}
+		got := Of(sf, projLower, "", vmLower)
+		if len(got) != 1 || got[0].Name != "fip-upper-mark" {
+			t.Fatalf("Of(lower query vs upper mark) = %+v, want [fip-upper-mark]", got)
+		}
+		sfLower := &state.File{
+			LostFloatingIPs: []state.LostFloatingIP{
+				{Name: "fip-lower-mark", ProjectID: projLower, VMID: vmLower, VMName: "web"},
+			},
+		}
+		got2 := Of(sfLower, projUpper, "", vmUpper)
+		if len(got2) != 1 || got2[0].Name != "fip-lower-mark" {
+			t.Fatalf("Of(upper query vs lower mark) = %+v, want [fip-lower-mark]", got2)
+		}
+		Forget(sf, state.LostFloatingIP{Name: "fip-upper-mark", ProjectID: projLower, VMID: vmLower, VMName: "web"})
+		if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].Name != "fip-other-proj" {
+			t.Fatalf("Forget(lower key vs upper mark) left %+v, want only fip-other-proj", sf.LostFloatingIPs)
+		}
+	})
+
+	t.Run("arbitrary non-UUID VMIDs remain strictly case-sensitive", func(t *testing.T) {
+		sf := &state.File{
+			LostFloatingIPs: []state.LostFloatingIP{
+				{Name: "fip-nonuuid", ProjectID: "proj-A", VMID: "vm-Alpha", VMName: "web"},
+			},
+		}
+		if got := Of(sf, "proj-A", "", "vm-alpha"); len(got) != 0 {
+			t.Fatalf("Of matched non-UUID with different case: %+v", got)
+		}
+		if got := Of(sf, "proj-a", "", "vm-Alpha"); len(got) != 0 {
+			t.Fatalf("Of matched non-UUID project with different case: %+v", got)
+		}
+		if got := Of(sf, "proj-A", "", "vm-Alpha"); len(got) != 1 || got[0].Name != "fip-nonuuid" {
+			t.Fatalf("Of exact non-UUID = %+v, want [fip-nonuuid]", got)
+		}
+		Forget(sf, state.LostFloatingIP{Name: "fip-nonuuid", ProjectID: "proj-A", VMID: "vm-alpha", VMName: "web"})
+		if len(sf.LostFloatingIPs) != 1 {
+			t.Fatalf("Forget removed non-UUID mark with different case: %+v", sf.LostFloatingIPs)
+		}
+	})
+}

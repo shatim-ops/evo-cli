@@ -2255,7 +2255,9 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			}
 		}
 		if isDelete && isErr {
-			if r.projectBound && answerBoundAbsentConfirmed(answer) && !answerBoundCleanupPending(answer) && (out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) {
+			if r.projectBound && answerBoundAbsentConfirmed(answer) && !answerBoundCleanupPending(answer) &&
+				(out.Reason == clierrors.CodeNotFound || out.Reason == clierrors.CodeVMNotFound) &&
+				!hasUnresolvedDestroyAddressReceipts(root, done.ProjectID, heldDestroyVMID(in, out), eng) {
 				terminalOut := boundHeldDeletedOutcome(in, out)
 				terminalOut.CleanupPending = false
 				intent.Close(in, terminalOut)
@@ -2267,6 +2269,10 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			continue
 		}
 		if isDelete && out.CleanupPending {
+			forgetPending(ctx)
+			continue
+		}
+		if isDelete && hasUnresolvedDestroyAddressReceipts(root, done.ProjectID, heldDestroyVMID(in, out), eng) {
 			forgetPending(ctx)
 			continue
 		}
@@ -2394,8 +2400,46 @@ var refusedTheCall = map[string]bool{
 	clierrors.CodeAuthFailed: true, clierrors.CodeConfigInvalid: true,
 }
 
+func heldDestroyVMID(in intent.Intent, out history.Outcome) string {
+	if arg, id, ok := strings.Cut(in.Target, "="); ok && arg == "vm_id" && id != "" {
+		return id
+	}
+	if d, ok := deleteOf(in.Tool); ok && d.arg == "vm_id" {
+		return out.ResourceID
+	}
+	return ""
+}
+
+func hasUnresolvedDestroyAddressReceipts(root, projectID, vmID string, eng *engine.Engine) bool {
+	if root == "" || projectscope.Canonical(vmID) == "" {
+		return false
+	}
+	sf, err := state.Read(state.DefaultPath(root))
+	if err != nil {
+		return true
+	}
+	if projectID != "" && len(floatingip.Of(sf, projectID, "", vmID)) > 0 {
+		return true
+	}
+	canonVMID := projectscope.Canonical(vmID)
+	for _, d := range sf.Deployments {
+		if projectscope.Canonical(d.VMID) != canonVMID {
+			continue
+		}
+		if d.LegacyFloatingIPPending || (eng != nil && eng.HasUnresolvedLegacyFloatingIP(&d)) {
+			return true
+		}
+		proj := firstNonEmptyStr(projectID, d.ProjectID)
+		if proj != "" && len(floatingip.Of(sf, proj, d.VMName, vmID)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // answerNames tells an answer that names the resource of target
-// («argument=id») in the field of that argument: vm_id of a VM's answer.
+// («argument=id») in the field of that argument: vm_id of a VM's answer,
+// or deleted_vm for destroy's completed answer.
 func answerNames(answer, target string) bool {
 	arg, id, ok := strings.Cut(target, "=")
 	if !ok || id == "" {
@@ -2406,6 +2450,9 @@ func answerNames(answer, target string) bool {
 		return false
 	}
 	got, _ := m[arg].(string)
+	if got == "" && arg == "vm_id" {
+		got, _ = m["deleted_vm"].(string)
+	}
 	return got != "" && projectscope.Canonical(got) == projectscope.Canonical(id)
 }
 

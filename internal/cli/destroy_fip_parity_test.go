@@ -8565,13 +8565,15 @@ func TestDestroy_MCPAllowProject_HeldSurvivesTransientFIPListError_OnlyAAndAB(t 
 // only FIP A and for FIP A + user FIP B.
 func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_OnlyAAndAB(t *testing.T) {
 	const (
-		vmID = "00000019-1111-4111-8111-000000000611"
-		ifA  = "00000031-1111-4111-8111-000000000611"
-		ifB  = "00000032-1111-4111-8111-000000000611"
-		fipA = "00000021-1111-4111-8111-000000000611"
-		fipB = "00000022-1111-4111-8111-000000000611"
-		ipA  = "192.0.2.211"
-		ipB  = "192.0.2.212"
+		vmID         = "00000019-1111-4111-8111-000000000611"
+		vmIDHexLower = "00000019-abcd-4111-8111-00000000061e"
+		vmIDHexUpper = "00000019-ABCD-4111-8111-00000000061E"
+		ifA          = "00000031-1111-4111-8111-000000000611"
+		ifB          = "00000032-1111-4111-8111-000000000611"
+		fipA         = "00000021-1111-4111-8111-000000000611"
+		fipB         = "00000022-1111-4111-8111-000000000611"
+		ipA          = "192.0.2.211"
+		ipB          = "192.0.2.212"
 	)
 
 	type unresolvedKind int
@@ -8588,16 +8590,22 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 		{name: "fip_A_and_user_B", hasB: true},
 	}
 	kinds := []struct {
-		name string
-		kind unresolvedKind
+		name      string
+		kind      unresolvedKind
+		caseVMID  string
+		markVMID  string
+		retryVMID string
 	}{
-		{name: "lost_floating_ip", kind: kindLostFloatingIP},
-		{name: "legacy_floating_ip_pending", kind: kindLegacyFloatingIPPending},
+		{name: "lost_floating_ip", kind: kindLostFloatingIP, caseVMID: vmID, markVMID: vmID, retryVMID: vmID},
+		{name: "legacy_floating_ip_pending", kind: kindLegacyFloatingIPPending, caseVMID: vmID, markVMID: vmID, retryVMID: vmID},
+		{name: "lost_floating_ip_upper_mark_vmid", kind: kindLostFloatingIP, caseVMID: vmIDHexLower, markVMID: vmIDHexUpper, retryVMID: vmIDHexLower},
+		{name: "lost_floating_ip_upper_retry_vmid", kind: kindLostFloatingIP, caseVMID: vmIDHexLower, markVMID: vmIDHexLower, retryVMID: vmIDHexUpper},
 	}
 
 	for _, fs := range fipSets {
 		for _, kd := range kinds {
 			t.Run(fs.name+"/"+kd.name, func(t *testing.T) {
+				caseVMID := kd.caseVMID
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {
@@ -8621,7 +8629,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 				statePath := state.DefaultPath(w.dir)
 				rec := state.DeploymentRecord{
 					ID:           "dep-unresolved-addr",
-					VMID:         vmID,
+					VMID:         caseVMID,
 					VMName:       "unresolved-vm",
 					VMIP:         ipA,
 					FloatingIPID: fipA,
@@ -8636,7 +8644,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 					sf.LostFloatingIPs = []state.LostFloatingIP{{
 						Name:        "evo-unresolved-lost",
 						ProjectID:   pvProject,
-						VMID:        vmID,
+						VMID:        kd.markVMID,
 						VMName:      "unresolved-vm",
 						RequestedAt: time.Now().Add(-2 * time.Minute),
 					}}
@@ -8651,8 +8659,8 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 				cutCreate, err := intent.Open(dir, intent.Intent{
 					Tool:           "deploy",
 					Name:           "unresolved-vm",
-					Target:         "vm_id=" + vmID,
-					AcceptedID:     vmID,
+					Target:         "vm_id=" + caseVMID,
+					AcceptedID:     caseVMID,
 					ProjectID:      pvProject,
 					Key:            engSeed.Maker(),
 					KeyFingerprint: intent.KeyFingerprint(engSeed.Config.KeyID),
@@ -8702,7 +8710,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 									})
 								}
 								items = append(items, map[string]any{
-									"id": vmID, "name": "unresolved-vm", "state": st,
+									"id": caseVMID, "name": "unresolved-vm", "state": st,
 									"floating_ip":       ipA,
 									"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
 									"flavor":            map[string]any{"id": pvFlavor, "name": "gen-2-4"},
@@ -8711,7 +8719,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 							}
 							_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
 							return rec.Result(), nil
-						case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+						case r.Method == http.MethodGet && strings.EqualFold(p, "/api/v1/vms/"+caseVMID):
 							rec := httptest.NewRecorder()
 							rec.Header().Set("Content-Type", "application/json")
 							if st == "gone" {
@@ -8720,11 +8728,11 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 								return rec.Result(), nil
 							}
 							_ = json.NewEncoder(rec).Encode(map[string]any{
-								"id": vmID, "name": "unresolved-vm", "state": st,
+								"id": caseVMID, "name": "unresolved-vm", "state": st,
 								"floating_ip": ipA,
 							})
 							return rec.Result(), nil
-						case r.Method == http.MethodDelete && p == "/api/v1/vms/"+vmID:
+						case r.Method == http.MethodDelete && strings.EqualFold(p, "/api/v1/vms/"+caseVMID):
 							mu.Lock()
 							vmDeletes++
 							vmState = "deleting"
@@ -8740,14 +8748,14 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 							}
 							if st != "gone" {
 								fips[0]["state"] = "in_use"
-								fips[0]["vm"] = map[string]any{"id": vmID, "name": "unresolved-vm"}
+								fips[0]["vm"] = map[string]any{"id": caseVMID, "name": "unresolved-vm"}
 								fips[0]["interface"] = map[string]any{"id": ifA, "name": "eth0"}
 							}
 							if fs.hasB {
 								rowB := map[string]any{"id": fipB, "name": "user-ext-b", "ip_address": ipB, "state": "available"}
 								if st != "gone" {
 									rowB["state"] = "in_use"
-									rowB["vm"] = map[string]any{"id": vmID, "name": "unresolved-vm"}
+									rowB["vm"] = map[string]any{"id": caseVMID, "name": "unresolved-vm"}
 									rowB["interface"] = map[string]any{"id": ifB, "name": "eth1"}
 								}
 								fips = append(fips, rowB)
@@ -8760,13 +8768,13 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 							var items []map[string]any
 							if st != "gone" {
 								items = append(items, map[string]any{
-									"id": ifA, "name": "eth0", "vm": map[string]any{"id": vmID, "name": "unresolved-vm"},
+									"id": ifA, "name": "eth0", "vm": map[string]any{"id": caseVMID, "name": "unresolved-vm"},
 									"security_groups": []any{},
 									"floating_ip":     map[string]any{"id": fipA, "ip_address": ipA},
 								})
 								if fs.hasB {
 									items = append(items, map[string]any{
-										"id": ifB, "name": "eth1", "vm": map[string]any{"id": vmID, "name": "unresolved-vm"},
+										"id": ifB, "name": "eth1", "vm": map[string]any{"id": caseVMID, "name": "unresolved-vm"},
 										"security_groups": []any{},
 										"floating_ip":     map[string]any{"id": fipB, "ip_address": ipB},
 									})
@@ -8816,7 +8824,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 				// Step 1: destroy -> DELETE 202 -> budget ends -> status=deleting + Held receipt.
 				reg1 := newBoundReg()
 				dTool1, _ := reg1.Lookup("destroy")
-				ans1, err1 := dTool1.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+				ans1, err1 := dTool1.Handler(context.Background(), map[string]any{"vm_id": caseVMID, "confirmed": true})
 				var out1 map[string]any
 				if err1 || json.Unmarshal([]byte(ans1), &out1) != nil || out1["status"] != "deleting" {
 					t.Fatalf("step 1 want status=deleting, got err=%v text=%s", err1, ans1)
@@ -8842,7 +8850,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 				newProcess()
 				reg2 := newBoundReg()
 				dTool2, _ := reg2.Lookup("destroy")
-				ans2, err2 := dTool2.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+				ans2, err2 := dTool2.Handler(context.Background(), map[string]any{"vm_id": kd.retryVMID, "confirmed": true})
 				var errOut2 struct {
 					Reason string `json:"reason"`
 				}
@@ -8857,13 +8865,13 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 
 				// Deployment record and unresolved address receipt must be preserved.
 				sf2, err := state.Read(statePath)
-				if err != nil || sf2.ActiveDeployment() == nil || sf2.ActiveDeployment().VMID != vmID {
+				if err != nil || sf2.ActiveDeployment() == nil || sf2.ActiveDeployment().VMID != caseVMID {
 					t.Fatalf("step 2 must preserve deployment record, got sf=%+v err=%v", sf2, err)
 				}
 				switch kd.kind {
 				case kindLostFloatingIP:
-					if len(sf2.LostFloatingIPs) != 1 {
-						t.Fatalf("step 2 must preserve LostFloatingIP, got %+v", sf2.LostFloatingIPs)
+					if len(sf2.LostFloatingIPs) != 1 || sf2.LostFloatingIPs[0].VMID != kd.markVMID {
+						t.Fatalf("step 2 must preserve LostFloatingIP (vm_id=%s), got %+v", kd.markVMID, sf2.LostFloatingIPs)
 					}
 				case kindLegacyFloatingIPPending:
 					if !sf2.ActiveDeployment().LegacyFloatingIPPending {
@@ -8926,5 +8934,493 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 				}
 			})
 		}
+	}
+}
+
+// A local deployment record in destroying status whose created_at is absent or
+// zero must verify VM existence before retrying DELETE VM: once the VM is gone
+// (total=0, GET 404), CLI destroy --yes sends 0 additional DELETE VM, releases
+// FIP A, retires the deployment, and reports destroyed with cleanup_pending=false.
+func TestDestroy_CLI_DestroyingWithZeroCreatedAt_NoExtraDeleteVM(t *testing.T) {
+	const (
+		vmID = "00000019-1111-4111-8111-000000000621"
+		fipA = "00000021-1111-4111-8111-000000000621"
+		ipA  = "192.0.2.221"
+	)
+
+	w, _ := withJSONWorld(t)
+	engSeed, err := toolEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := state.DefaultPath(w.dir)
+	// Write state.json with a destroying record whose created_at is omitted (zero).
+	rawState := map[string]any{
+		"version": 1,
+		"deployments": []map[string]any{{
+			"id":             "dep-zero-created",
+			"vm_id":          vmID,
+			"vm_name":        "zero-created-vm",
+			"vm_ip":          ipA,
+			"floating_ip_id": fipA,
+			"project_id":     pvProject,
+			"created_by":     engSeed.Maker(),
+			"status":         "destroying",
+		}},
+	}
+	b, err := json.MarshalIndent(rawState, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	vmDeletes := 1 // 1 prior DELETE VM that put the record into destroying
+	fipADeletes := 0
+	inner := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "iam.api.cloud.ru" && r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/token" {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(rec, `{"access_token":"test-token","expires_in":3600}`)
+			return rec.Result(), nil
+		}
+		if r.URL.Host == "compute.api.cloud.ru" {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				rec.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(rec, `{"message":"vm not found"}`)
+				return rec.Result(), nil
+			case r.Method == http.MethodDelete && p == "/api/v1/vms/"+vmID:
+				mu.Lock()
+				vmDeletes++
+				mu.Unlock()
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				rec.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(rec, `{"message":"vm not found"}`)
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+				mu.Lock()
+				delA := fipADeletes
+				mu.Unlock()
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				if delA > 0 {
+					_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
+					return rec.Result(), nil
+				}
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"items": []map[string]any{{"id": fipA, "name": "evo-zero-created-vm", "ip_address": ipA, "state": "available"}},
+					"total": 1,
+				})
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && p == "/api/v1/floating-ips/"+fipA:
+				mu.Lock()
+				delA := fipADeletes
+				mu.Unlock()
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				if delA > 0 {
+					rec.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(rec, `[{"message":"floating IP not found"}]`)
+					return rec.Result(), nil
+				}
+				_ = json.NewEncoder(rec).Encode(map[string]any{
+					"id": fipA, "name": "evo-zero-created-vm", "ip_address": ipA, "state": "available",
+				})
+				return rec.Result(), nil
+			case r.Method == http.MethodDelete && p == "/api/v1/floating-ips/"+fipA:
+				mu.Lock()
+				fipADeletes++
+				mu.Unlock()
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusNoContent)
+				return rec.Result(), nil
+			case r.Method == http.MethodGet && (p == "/api/v1/interfaces" || p == "/api/v1/security-groups"):
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
+				return rec.Result(), nil
+			}
+		}
+		return inner(r)
+	}
+
+	code, stdout, stderr := runCLI(t, "", "destroy", "--yes", "--json")
+	if code != 0 {
+		t.Fatalf("evo destroy --yes --json exit %d:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	var out struct {
+		Status         string `json:"status"`
+		CleanupPending bool   `json:"cleanup_pending"`
+		VMID           string `json:"vm_id"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("parse CLI destroy JSON: %v\nstdout:\n%s", err, stdout)
+	}
+	if out.Status != "destroyed" || out.CleanupPending || out.VMID != vmID {
+		t.Fatalf("unexpected CLI destroy JSON: %+v", out)
+	}
+	mu.Lock()
+	gotVM, gotA := vmDeletes, fipADeletes
+	mu.Unlock()
+	if gotVM != 1 || gotA != 1 {
+		t.Fatalf("DELETE counts: vm=%d (want 1 total / 0 additional), fipA=%d (want 1)", gotVM, gotA)
+	}
+	sfAfter, err := state.Read(statePath)
+	if err != nil || sfAfter.ActiveDeployment() != nil {
+		t.Fatalf("deployment record must be retired, got sf=%+v err=%v", sfAfter, err)
+	}
+}
+
+// When MCP destroy leaves a Held receipt (deleting), then the VM disappears
+// and the user completes cleanup via CLI destroy --yes:
+//   - when cleanup completes cleanly (cleanup_pending=false, no unresolved
+//     address receipts), CLI must settle the original MCP Held receipt and
+//     transition its journal entry from unknown to already_deleted (0 dangling
+//     Held receipts);
+//   - when cleanup remains pending (unresolved LostFloatingIP or retained user
+//     FIP B), CLI must keep the original MCP Held receipt open.
+func TestDestroy_MCPHeld_SettledByCLIDestroy(t *testing.T) {
+	const (
+		vmID = "00000019-abcd-4111-8111-00000000063a"
+		ifA  = "00000031-1111-4111-8111-00000000063a"
+		ifB  = "00000032-1111-4111-8111-00000000063b"
+		fipA = "00000021-1111-4111-8111-00000000063a"
+		fipB = "00000022-1111-4111-8111-00000000063b"
+		ipA  = "192.0.2.231"
+		ipB  = "192.0.2.232"
+	)
+
+	cases := []struct {
+		name           string
+		projectBound   bool
+		hasB           bool
+		unresolvedLost bool
+		wantSettled    bool
+	}{
+		{name: "mcp_allow_project_then_cli_clean_settles_held", projectBound: true, wantSettled: true},
+		{name: "mcp_unrestricted_then_cli_clean_settles_held", projectBound: false, wantSettled: true},
+		{name: "mcp_allow_project_then_cli_unresolved_lost_fip_keeps_held", projectBound: true, unresolvedLost: true, wantSettled: false},
+		{name: "mcp_allow_project_then_cli_retained_user_fip_B_keeps_held", projectBound: true, hasB: true, wantSettled: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				if jc, ok := e.Cloud.(jsonCloud); ok {
+					e.Cloud = cutProvisionCloud{jsonCloud: jc}
+				}
+				e.Timings.DestroyPollInterval = 10 * time.Millisecond
+				e.Timings.DestroyPollTimeout = 5 * time.Second
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			engSeed, err := toolEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statePath := state.DefaultPath(w.dir)
+			sf := &state.File{
+				Deployments: []state.DeploymentRecord{{
+					ID:           "dep-mcp-to-cli",
+					VMID:         vmID,
+					VMName:       "mcp-cli-vm",
+					VMIP:         ipA,
+					FloatingIPID: fipA,
+					ProjectID:    pvProject,
+					CreatedBy:    engSeed.Maker(),
+					Status:       "active",
+					CreatedAt:    time.Now(),
+				}},
+			}
+			if tc.unresolvedLost {
+				sf.LostFloatingIPs = []state.LostFloatingIP{{
+					Name:        "evo-unresolved-cli-lost",
+					ProjectID:   pvProject,
+					VMID:        strings.ToUpper(vmID),
+					VMName:      "mcp-cli-vm",
+					RequestedAt: time.Now().Add(-2 * time.Minute),
+				}}
+			}
+			if err := state.Write(statePath, sf); err != nil {
+				t.Fatal(err)
+			}
+
+			var mu sync.Mutex
+			vmState := "running"
+			vmDeletes := 0
+			fipADeletes := 0
+			fipBDeletes := 0
+			inner := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "iam.api.cloud.ru" && r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/token" {
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(rec, `{"access_token":"test-token","expires_in":3600}`)
+					return rec.Result(), nil
+				}
+				if r.URL.Host == "compute.api.cloud.ru" {
+					p := r.URL.Path
+					mu.Lock()
+					st := vmState
+					delA := fipADeletes
+					mu.Unlock()
+					switch {
+					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						items := []map[string]any{}
+						if st != "gone" {
+							ifaces := []any{map[string]any{
+								"id": ifA, "name": "eth0", "type": "regular",
+								"ip_address": "10.0.0.131", "primary": true, "state": "created",
+								"floating_ip": map[string]any{"id": fipA, "name": "evo-mcp-cli-vm", "ip_address": ipA, "state": "in_use"},
+							}}
+							if tc.hasB {
+								ifaces = append(ifaces, map[string]any{
+									"id": ifB, "name": "eth1", "type": "regular",
+									"ip_address": "10.0.0.132", "primary": false, "state": "created",
+									"floating_ip": map[string]any{"id": fipB, "name": "user-ext-b", "ip_address": ipB, "state": "in_use"},
+								})
+							}
+							items = append(items, map[string]any{
+								"id": vmID, "name": "mcp-cli-vm", "state": st,
+								"floating_ip":       ipA,
+								"availability_zone": map[string]any{"id": pvZone, "name": "ru.AZ-1"},
+								"flavor":            map[string]any{"id": pvFlavor, "name": "gen-2-4"},
+								"interfaces":        ifaces,
+							})
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if st == "gone" {
+							rec.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(rec, `{"message":"vm not found"}`)
+							return rec.Result(), nil
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{
+							"id": vmID, "name": "mcp-cli-vm", "state": st, "floating_ip": ipA,
+						})
+						return rec.Result(), nil
+					case r.Method == http.MethodDelete && p == "/api/v1/vms/"+vmID:
+						mu.Lock()
+						vmDeletes++
+						vmState = "deleting"
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.WriteHeader(http.StatusAccepted)
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/floating-ips":
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						var fips []map[string]any
+						if delA == 0 {
+							rowA := map[string]any{"id": fipA, "name": "evo-mcp-cli-vm", "ip_address": ipA, "state": "available"}
+							if st != "gone" {
+								rowA["state"] = "in_use"
+								rowA["vm"] = map[string]any{"id": vmID, "name": "mcp-cli-vm"}
+								rowA["interface"] = map[string]any{"id": ifA, "name": "eth0"}
+							}
+							fips = append(fips, rowA)
+						}
+						if tc.hasB {
+							rowB := map[string]any{"id": fipB, "name": "user-ext-b", "ip_address": ipB, "state": "available"}
+							if st != "gone" {
+								rowB["state"] = "in_use"
+								rowB["vm"] = map[string]any{"id": vmID, "name": "mcp-cli-vm"}
+								rowB["interface"] = map[string]any{"id": ifB, "name": "eth1"}
+							}
+							fips = append(fips, rowB)
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": fips, "total": len(fips)})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/floating-ips/"+fipA:
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						if delA > 0 {
+							rec.WriteHeader(http.StatusNotFound)
+							_, _ = io.WriteString(rec, `[{"message":"floating IP not found"}]`)
+							return rec.Result(), nil
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{
+							"id": fipA, "name": "evo-mcp-cli-vm", "ip_address": ipA, "state": "available",
+						})
+						return rec.Result(), nil
+					case r.Method == http.MethodDelete && strings.HasPrefix(p, "/api/v1/floating-ips/"):
+						id := strings.TrimPrefix(p, "/api/v1/floating-ips/")
+						mu.Lock()
+						if id == fipA {
+							fipADeletes++
+						} else {
+							fipBDeletes++
+						}
+						mu.Unlock()
+						rec := httptest.NewRecorder()
+						rec.WriteHeader(http.StatusNoContent)
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/interfaces":
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						var items []map[string]any
+						if st != "gone" {
+							items = append(items, map[string]any{
+								"id": ifA, "name": "eth0", "vm": map[string]any{"id": vmID, "name": "mcp-cli-vm"},
+								"security_groups": []any{},
+								"floating_ip":     map[string]any{"id": fipA, "ip_address": ipA},
+							})
+							if tc.hasB {
+								items = append(items, map[string]any{
+									"id": ifB, "name": "eth1", "vm": map[string]any{"id": vmID, "name": "mcp-cli-vm"},
+									"security_groups": []any{},
+									"floating_ip":     map[string]any{"id": fipB, "ip_address": ipB},
+								})
+							}
+						}
+						_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
+						return rec.Result(), nil
+					case r.Method == http.MethodGet && p == "/api/v1/security-groups":
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
+						return rec.Result(), nil
+					}
+				}
+				return inner(r)
+			}
+
+			// Step 1: MCP destroy -> DELETE 202 -> budget ends -> status=deleting + Held receipt.
+			reg := tools.New(toolEngine)
+			reg.SetStateDir(w.dir)
+			if tc.projectBound {
+				reg.SetProjectBound()
+				reg.SetProjectPolicy(projectscope.New([]string{pvProject}))
+			}
+			reg.SetCallBudget(500 * time.Millisecond)
+			dTool, _ := reg.Lookup("destroy")
+			ans1, err1 := dTool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			var out1 map[string]any
+			if err1 || json.Unmarshal([]byte(ans1), &out1) != nil || out1["status"] != "deleting" {
+				t.Fatalf("step 1 want status=deleting, got err=%v text=%s", err1, ans1)
+			}
+			dir := intent.Dir(w.dir)
+			pending1 := intent.Pending(dir)
+			var heldID string
+			for _, in := range pending1 {
+				if in.Tool == "destroy" && in.Held {
+					heldID = in.ID
+					break
+				}
+			}
+			if heldID == "" {
+				t.Fatalf("step 1 expected Held destroy receipt, got %+v", pending1)
+			}
+
+			// Step 2: VM disappears in cloud (total=0, GET 404).
+			mu.Lock()
+			vmState = "gone"
+			mu.Unlock()
+
+			// Step 3: CLI destroy --yes completes cleanup.
+			newProcess()
+			code, stdout, stderr := runCLI(t, "", "destroy", "--yes", "--json")
+			if code != 0 {
+				t.Fatalf("step 3 CLI destroy exit %d:\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			var cliOut struct {
+				Status         string `json:"status"`
+				CleanupPending bool   `json:"cleanup_pending"`
+				VMID           string `json:"vm_id"`
+			}
+			if err := json.Unmarshal([]byte(stdout), &cliOut); err != nil {
+				t.Fatalf("step 3 parse CLI JSON: %v\nstdout:\n%s", err, stdout)
+			}
+			mu.Lock()
+			gotVM, gotA, gotB := vmDeletes, fipADeletes, fipBDeletes
+			mu.Unlock()
+			if gotVM != 1 || gotA != 1 || gotB != 0 {
+				t.Fatalf("step 3 DELETE counts: vm=%d (want 1) fipA=%d (want 1) fipB=%d (want 0)", gotVM, gotA, gotB)
+			}
+
+			pending2 := intent.Pending(dir)
+			j2, err := history.ReadAll(history.DirOf(dir), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.wantSettled {
+				if cliOut.Status != "destroyed" || cliOut.CleanupPending {
+					t.Fatalf("step 3 want destroyed & cleanup_pending=false, got %+v", cliOut)
+				}
+				sf2, err := state.Read(statePath)
+				if err != nil || sf2.ActiveDeployment() != nil {
+					t.Fatalf("step 3 must retire deployment record, got sf=%+v err=%v", sf2, err)
+				}
+				if len(pending2) != 0 {
+					t.Fatalf("step 3 must leave 0 dangling Held receipts, got %+v", pending2)
+				}
+				hasUnknown := false
+				hasAlreadyDeleted := false
+				for _, l := range j2.Lines {
+					if l.IntentID != heldID {
+						continue
+					}
+					if l.Outcome == history.Unknown {
+						hasUnknown = true
+					}
+					if l.Outcome == history.AlreadyDeleted {
+						hasAlreadyDeleted = true
+					}
+				}
+				if !hasUnknown || !hasAlreadyDeleted {
+					t.Fatalf("step 3 expected heldID %s to transition unknown -> already_deleted in history, got %+v", heldID, j2.Lines)
+				}
+				for _, l := range history.LiveByProject(j2.Lines) {
+					if l.IntentID == heldID {
+						t.Fatalf("step 3 heldID %s must not remain in history.live, got %+v", heldID, l)
+					}
+				}
+				return
+			}
+
+			// Negative cases (cleanup_pending=true): original MCP Held receipt must stay open.
+			if cliOut.Status != "partial" || !cliOut.CleanupPending {
+				t.Fatalf("step 3 negative case want partial & cleanup_pending=true, got %+v", cliOut)
+			}
+			stillHeld := false
+			for _, in := range pending2 {
+				if in.ID == heldID && in.Held {
+					stillHeld = true
+					break
+				}
+			}
+			if !stillHeld {
+				t.Fatalf("step 3 negative case must keep original Held receipt %s open, got %+v", heldID, pending2)
+			}
+		})
 	}
 }

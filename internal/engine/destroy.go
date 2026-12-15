@@ -480,7 +480,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// Clean up state. Retire moves records: active points into the slice.
 	recID, vmID, vmIP, fipID, activeFIPID, activeLegacyPending := active.ID, active.VMID, active.VMIP, fipRef(active), active.FloatingIPID, active.LegacyFloatingIPPending
 	for _, id := range append([]string{active.ID}, pending...) {
-		if (ipPending || extraErr != nil) && id == recID {
+		if (ipPending || extraErr != nil || activeLegacyPending || len(remaining) > 0) && id == recID {
 			// The receipt and VM ID are needed to retry the address.
 			continue
 		}
@@ -514,7 +514,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	retainedFIP := finalRetained.Retained
 
 	unconfirmedIDs := floatingip.ReceiptIDs(remaining)
-	cleanupPending := ipPending || extraErr != nil || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0 || retainedFIP
+	cleanupPending := ipPending || extraErr != nil || activeLegacyPending || len(remaining) > 0 || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0 || retainedFIP
 	status := "destroyed"
 	if cleanupPending {
 		status = "partial"
@@ -522,7 +522,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	if opts.Result != nil {
 		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
-		opts.Result.RetainedFIPOnlyCleanup = cleanupPending && retainedFIP && !ipPending && extraErr == nil && len(rules.Failed) == 0 && uncheckedErr == nil && len(lostMissing) == 0
+		opts.Result.RetainedFIPOnlyCleanup = cleanupPending && retainedFIP && !ipPending && extraErr == nil && !activeLegacyPending && len(remaining) == 0 && len(rules.Failed) == 0 && uncheckedErr == nil && len(lostMissing) == 0
 		opts.Result.FloatingIPRetained = retainedFIP
 		opts.Result.RetainedFloatingIPIDs = slices.Clone(finalRetained.IDs)
 		opts.Result.RetainedFloatingIPUnknown = finalRetained.Unknown

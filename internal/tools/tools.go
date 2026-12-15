@@ -34,6 +34,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -3756,7 +3757,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if hasUnresolvedAddress {
 			boundCleanupPending = true
 		} else if recorded {
-			if engine.RecordedCleanupProject(sfBound, &rec) != projectID ||
+			if projectscope.Canonical(engine.RecordedCleanupProject(sfBound, &rec)) != projectscope.Canonical(projectID) ||
 				eng.CheckDestroyReceipt(sfBound, &rec, projectID) != nil ||
 				eng.VisibleToThisKey(ctx, rec) != nil {
 				return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
@@ -4880,7 +4881,7 @@ func checkpointTargetAddress(eng *engine.Engine, path string, expected *state.De
 	}
 	var current *state.DeploymentRecord
 	for i := range sf.Deployments {
-		if sf.Deployments[i].VMID == proved.VMID {
+		if projectscope.Canonical(sf.Deployments[i].VMID) == projectscope.Canonical(proved.VMID) {
 			if current != nil {
 				return ambiguousCleanupTarget()
 			}
