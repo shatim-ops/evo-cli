@@ -290,24 +290,23 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 					rec.Target = "vm_id=" + vmID
 				}
 			}
-			// On a repeated destroy of an already-deleted VM with no new cloud
-			// mutations, preserve an existing open retained-FIP receipt
-			// untouched (same file, Intent ID, SHA-256, StartedAt) instead of
-			// duplicating receipts or live unknown journal entries whenever
-			// the existing receipt already covers all retained FIPs.
-			if out.Result == history.AlreadyDeleted && len(releasedIDs) == 0 && r.hasCoveringRetainedDestroy(dir, rec, ret) {
-				intent.Close(rec, out)
-				return
-			}
-			if out.Result == history.Unknown && answerStatus(answer) == "already_deleted" &&
-				len(releasedIDs) == 0 && !rec.Sent && !callSent(ctx) &&
-				r.hasCoveringRetainedDestroy(dir, rec, ret) {
-				intent.Discard(rec)
-				return
+			// On a repeated destroy of an already-deleted VM (or incomplete cleanup
+			// retry), preserve an existing open retained-FIP receipt untouched
+			// (same file, Intent ID, SHA-256, StartedAt) instead of duplicating
+			// receipts whenever the existing receipt already covers all retained FIPs.
+			if r.hasCoveringRetainedDestroy(dir, rec, ret) {
+				if out.Result == history.Unknown && len(releasedIDs) == 0 && !rec.Sent && !callSent(ctx) {
+					intent.Discard(rec)
+					return
+				}
+				if out.Result == history.AlreadyDeleted || out.Result == history.Unknown {
+					intent.Close(rec, out)
+					return
+				}
 			}
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.Keep(rec, out)
-			r.settleRetainedDestroy(ctx, dir, rec, releasedIDs, settledOf(out))
+			r.settleRetainedDestroy(ctx, dir, rec, releasedIDs, answerUnknownRetainedFIPCleared(answer), settledOf(out))
 			return
 		}
 		intent.Close(rec, out)
@@ -332,7 +331,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		r.settleCall(ctx, dir, rec, settledOut)
 		if _, isDelete := deleteOf(name); isDelete && !isErr && !out.CleanupPending && (out.Result == history.Deleted || out.Result == history.AlreadyDeleted) {
-			r.settleRetainedDestroy(ctx, dir, rec, answerReleasedFloatingIPIDs(answer), settledOut)
+			r.settleRetainedDestroy(ctx, dir, rec, answerReleasedFloatingIPIDs(answer), answerUnknownRetainedFIPCleared(answer), settledOut)
 		}
 		if !answerRulesOnlyDestroy(answer) {
 			r.settleCreatedByDelete(ctx, dir, rec, args, out, eng)
@@ -464,7 +463,7 @@ func (r *Registry) hasCoveringOpenDeleteReceipt(ctx context.Context, dir string,
 					continue
 				}
 				if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
-					return strings.EqualFold(strings.TrimSpace(existing), id)
+					return sameResourceID(existing, id)
 				}) {
 					coversAll = false
 					break
@@ -564,7 +563,7 @@ func (r *Registry) hasCoveringRetainedDestroy(dir string, current intent.Intent,
 				continue
 			}
 			if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
-				return strings.EqualFold(strings.TrimSpace(existing), id)
+				return sameResourceID(existing, id)
 			}) {
 				coversAll = false
 				break
@@ -587,7 +586,7 @@ func sameRetainedFloatingIP(in intent.Intent, remaining engine.PriorRetainedFIP)
 	for _, id := range remaining.IDs {
 		id = strings.TrimSpace(id)
 		if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
-			return strings.EqualFold(strings.TrimSpace(existing), id)
+			return sameResourceID(existing, id)
 		}) {
 			return false
 		}
@@ -649,7 +648,7 @@ func (r *Registry) recordBoundHeldDeletedJournal(dir string, in intent.Intent, o
 // evidence is completely carried forward by current or explicitly confirmed
 // released. It never drops retained floating IP warnings, never touches Held
 // records, and never writes an unknown journal line onto an earlier receipt.
-func (r *Registry) settleRetainedDestroy(ctx context.Context, dir string, current intent.Intent, releasedIDs []string, out history.Outcome) {
+func (r *Registry) settleRetainedDestroy(ctx context.Context, dir string, current intent.Intent, releasedIDs []string, unknownCleared bool, out history.Outcome) {
 	if current.Target == "" || (out.Result != history.Deleted && out.Result != history.AlreadyDeleted) {
 		return
 	}
@@ -665,13 +664,13 @@ func (r *Registry) settleRetainedDestroy(ctx context.Context, dir string, curren
 		}
 		if current.FloatingIPRetained {
 			for _, cur := range current.RetainedFloatingIPIDs {
-				if strings.EqualFold(strings.TrimSpace(cur), id) {
+				if sameResourceID(cur, id) {
 					return true
 				}
 			}
 		}
 		for _, rel := range releasedIDs {
-			if strings.EqualFold(strings.TrimSpace(rel), id) {
+			if sameResourceID(rel, id) {
 				return true
 			}
 		}
@@ -693,10 +692,10 @@ func (r *Registry) settleRetainedDestroy(ctx context.Context, dir string, curren
 		if in.Key.Other(current.Key) || in.DifferentMaker(current.Key, current.KeyFingerprint) || !in.SameMaker(current.Key, current.KeyFingerprint) {
 			continue
 		}
-		if in.RetainedFloatingIPUnknown && (!current.FloatingIPRetained || !current.RetainedFloatingIPUnknown) {
+		if in.RetainedFloatingIPUnknown && !unknownCleared && (!current.FloatingIPRetained || !current.RetainedFloatingIPUnknown) {
 			continue
 		}
-		if !current.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0 {
+		if !current.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0 && !unknownCleared {
 			continue
 		}
 		allCovered := true
@@ -1366,7 +1365,7 @@ func mergeRetainedFIPIntoIntent(in *intent.Intent, retained engine.PriorRetained
 			continue
 		}
 		if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
-			return strings.EqualFold(existing, id)
+			return sameResourceID(existing, id)
 		}) {
 			in.RetainedFloatingIPIDs = append(in.RetainedFloatingIPIDs, id)
 			changed = true
@@ -2189,10 +2188,10 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		// operation makes (a restore: the copy and the new disk) is of
 		// the call that names the same — another disk of the same copy
 		// is another operation («Риск», conclusion 176, У4).
-		if (in.Name == resource && sameIntentTarget(in.Target, target) && (resource != "" || target != "")) ||
+		if (in.Name == resource && sameOptionalIntentTarget(in.Target, target) && (resource != "" || target != "")) ||
 			(in.Name == "" && answerNames(answer, in.Target)) ||
 			(in.Name == resource && resource != "" && target == "" && answerNames(answer, in.Target)) ||
-			(namelessCreate && (in.Name == "" || resource == "" || in.Name == resource) && sameIntentTarget(in.Target, target) && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
+			(namelessCreate && (in.Name == "" || resource == "" || in.Name == resource) && sameOptionalIntentTarget(in.Target, target) && in.AcceptedID != "" && in.AcceptedID == createdAnsID) {
 			held = append(held, in)
 		}
 	}
@@ -2231,12 +2230,20 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 			done.AcceptedID = out.ResourceID
 		}
 		_, isDelete := deleteOf(name)
+		unknownCleared := isDelete && !isErr && answerUnknownRetainedFIPCleared(answer)
 		if isDelete && (in.FloatingIPRetained || answerFloatingIPRetained(answer)) {
 			priorRet := engine.PriorRetainedFIP{
 				Retained: in.FloatingIPRetained,
 				IDs:      in.RetainedFloatingIPIDs,
 				Unknown:  in.RetainedFloatingIPUnknown || (in.FloatingIPRetained && len(in.RetainedFloatingIPIDs) == 0),
-			}.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
+			}
+			if unknownCleared && priorRet.Unknown {
+				priorRet.Unknown = false
+				if len(priorRet.IDs) == 0 {
+					priorRet.Retained = false
+				}
+			}
+			priorRet = priorRet.UnresolvedExcluding(answerReleasedFloatingIPIDs(answer)...)
 			remainingRet := priorRet.Merge(answerRetainedFloatingIP(answer))
 			if remainingRet.Retained {
 				var writeErr error
@@ -2279,8 +2286,11 @@ func (r *Registry) settleHeld(ctx context.Context, name string, args map[string]
 		intent.Close(in, out)
 		if !answerRulesOnlyDestroy(answer) {
 			createOut := out
-			if in.FloatingIPRetained && !answerReleasedFloatingIP(answer, in.RetainedFloatingIPIDs, in.RetainedFloatingIPUnknown) {
-				createOut.CleanupPending = true
+			if in.FloatingIPRetained {
+				clearedAll := unknownCleared && len(in.RetainedFloatingIPIDs) == 0
+				if !clearedAll && !answerReleasedFloatingIP(answer, in.RetainedFloatingIPIDs, in.RetainedFloatingIPUnknown && !unknownCleared) {
+					createOut.CleanupPending = true
+				}
 			}
 			r.settleCreatedByDelete(ctx, dir, done, args, createOut, eng)
 		}
@@ -2335,7 +2345,7 @@ func (r *Registry) goesOn(ctx context.Context, name string, args map[string]any)
 		return intent.Intent{}, false
 	}
 	for _, in := range r.pendingIn(ctx, root) {
-		if in.Held && in.Tool == name && in.Name == resource && sameIntentTarget(in.Target, target) {
+		if in.Held && in.Tool == name && in.Name == resource && sameOptionalIntentTarget(in.Target, target) {
 			eng, _ := r.engineOfProjectCall(ctx, args)
 			if !r.matchesRecord(ctx, in, eng) {
 				continue
@@ -2410,20 +2420,18 @@ func heldDestroyVMID(in intent.Intent, out history.Outcome) string {
 	return ""
 }
 
-func hasUnresolvedDestroyAddressReceipts(root, projectID, vmID string, eng *engine.Engine) bool {
-	if root == "" || projectscope.Canonical(vmID) == "" {
+// stateHasUnresolvedDestroyAddressReceipts reports whether an already-read
+// state snapshot still holds any unresolved floating-IP address receipt
+// (LostFloatingIP or legacy floating-IP cleanup marker) for vmID in projectID.
+func stateHasUnresolvedDestroyAddressReceipts(sf *state.File, projectID, vmID string, eng *engine.Engine) bool {
+	if sf == nil || projectscope.Canonical(vmID) == "" {
 		return false
-	}
-	sf, err := state.Read(state.DefaultPath(root))
-	if err != nil {
-		return true
 	}
 	if projectID != "" && len(floatingip.Of(sf, projectID, "", vmID)) > 0 {
 		return true
 	}
-	canonVMID := projectscope.Canonical(vmID)
 	for _, d := range sf.Deployments {
-		if projectscope.Canonical(d.VMID) != canonVMID {
+		if !sameResourceID(d.VMID, vmID) {
 			continue
 		}
 		if d.LegacyFloatingIPPending || (eng != nil && eng.HasUnresolvedLegacyFloatingIP(&d)) {
@@ -2435,6 +2443,17 @@ func hasUnresolvedDestroyAddressReceipts(root, projectID, vmID string, eng *engi
 		}
 	}
 	return false
+}
+
+func hasUnresolvedDestroyAddressReceipts(root, projectID, vmID string, eng *engine.Engine) bool {
+	if root == "" || projectscope.Canonical(vmID) == "" {
+		return false
+	}
+	sf, err := state.Read(state.DefaultPath(root))
+	if err != nil {
+		return true
+	}
+	return stateHasUnresolvedDestroyAddressReceipts(sf, projectID, vmID, eng)
 }
 
 // answerNames tells an answer that names the resource of target
@@ -2453,7 +2472,7 @@ func answerNames(answer, target string) bool {
 	if got == "" && arg == "vm_id" {
 		got, _ = m["deleted_vm"].(string)
 	}
-	return got != "" && projectscope.Canonical(got) == projectscope.Canonical(id)
+	return sameResourceID(got, id)
 }
 
 // answerStatus is the status of a tool's answer, "" when it has none.
@@ -2579,6 +2598,7 @@ const rulesOnlyDestroyField = "_rules_only_destroy"
 const floatingIPRetainedField = "_floating_ip_retained"
 const retainedFloatingIPIDsField = "_retained_floating_ip_ids"
 const retainedFloatingIPUnknownField = "_retained_floating_ip_unknown"
+const unknownRetainedFIPClearedField = "_unknown_retained_fip_cleared"
 const releasedFloatingIPIDsField = "_released_floating_ip_ids"
 const retainedFIPOnlyCleanupField = "_retained_fip_only_cleanup"
 const vmAlreadyDeletedField = "_vm_already_deleted"
@@ -2589,41 +2609,47 @@ const stateReadErrorField = "_state_read_error"
 const s3VersionIDField = "_s3_version_id"
 
 // sameResourceID reports whether a and b refer to the same non-empty resource
-// identifier, comparing trimmed values case-insensitively so UUIDs differing
-// only in letter case match consistently across destroy, intent tracking, and
-// doctor checks.
+// identifier, comparing UUIDs case-insensitively via projectscope.Canonical
+// while keeping non-UUID identifiers case-sensitive.
 func sameResourceID(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	return a != "" && b != "" && strings.EqualFold(a, b)
+	ca := projectscope.Canonical(a)
+	cb := projectscope.Canonical(b)
+	return ca != "" && ca == cb
 }
 
 // sameIntentTarget reports whether two "arg=id" target strings address the
-// same resource, folding UUID case via projectscope.Canonical.
+// same non-empty resource, folding UUID case via projectscope.Canonical while
+// keeping non-UUID identifiers case-sensitive.
 func sameIntentTarget(a, b string) bool {
-	if a == b {
-		return true
-	}
 	aArg, aID, aOK := strings.Cut(a, "=")
 	bArg, bID, bOK := strings.Cut(b, "=")
-	if !aOK || !bOK || aArg != bArg {
+	if !aOK || !bOK || aArg == "" || aArg != bArg {
 		return false
 	}
-	return projectscope.Canonical(aID) == projectscope.Canonical(bID)
+	return sameResourceID(aID, bID)
+}
+
+// sameOptionalIntentTarget matches either two empty targets (name-only
+// operations) or two non-empty "arg=id" targets addressing the same resource.
+func sameOptionalIntentTarget(a, b string) bool {
+	if a == "" && b == "" {
+		return true
+	}
+	return sameIntentTarget(a, b)
 }
 
 // validListRowID validates a list row's ID when checking whether targetID is
 // absent from a list response. Blank IDs and non-UUID IDs (when targetID is a
 // UUID) are rejected so incomplete or malformed rows never confirm absence.
 func validListRowID(rawID, targetID string) (canonical string, ok bool) {
-	id := strings.TrimSpace(rawID)
+	id := projectscope.Canonical(rawID)
 	if id == "" {
 		return "", false
 	}
-	if isUUID(strings.TrimSpace(targetID)) && !isUUID(id) {
+	if projectscope.IsUUID(strings.TrimSpace(targetID)) && !projectscope.IsUUID(id) {
 		return "", false
 	}
-	return strings.ToLower(id), true
+	return id, true
 }
 
 // listIDScan tracks ID validity and uniqueness across a resource list so
@@ -2726,6 +2752,16 @@ func answerRetainedFloatingIP(answer string) engine.PriorRetainedFIP {
 	}
 }
 
+func answerUnknownRetainedFIPCleared(answer string) bool {
+	if !strings.Contains(answer, `"`+unknownRetainedFIPClearedField+`"`) {
+		return false
+	}
+	var result struct {
+		Cleared bool `json:"_unknown_retained_fip_cleared"`
+	}
+	return json.Unmarshal([]byte(answer), &result) == nil && result.Cleared
+}
+
 func answerReleasedFloatingIPIDs(answer string) []string {
 	if !strings.Contains(answer, `"`+releasedFloatingIPIDsField+`"`) {
 		return nil
@@ -2758,7 +2794,7 @@ func answerReleasedFloatingIP(answer string, retainedIDs []string, retainedUnkno
 		}
 		found := false
 		for _, got := range released {
-			if strings.EqualFold(strings.TrimSpace(got), want) {
+			if sameResourceID(got, want) {
 				found = true
 				break
 			}
@@ -2847,6 +2883,7 @@ func withoutAPIStatus(answer string) string {
 		!strings.Contains(answer, `"`+floatingIPRetainedField+`"`) &&
 		!strings.Contains(answer, `"`+retainedFloatingIPIDsField+`"`) &&
 		!strings.Contains(answer, `"`+retainedFloatingIPUnknownField+`"`) &&
+		!strings.Contains(answer, `"`+unknownRetainedFIPClearedField+`"`) &&
 		!strings.Contains(answer, `"`+releasedFloatingIPIDsField+`"`) &&
 		!strings.Contains(answer, `"`+retainedFIPOnlyCleanupField+`"`) &&
 		!strings.Contains(answer, `"`+vmAlreadyDeletedField+`"`) &&
@@ -2866,6 +2903,7 @@ func withoutAPIStatus(answer string) string {
 	delete(m, floatingIPRetainedField)
 	delete(m, retainedFloatingIPIDsField)
 	delete(m, retainedFloatingIPUnknownField)
+	delete(m, unknownRetainedFIPClearedField)
 	delete(m, releasedFloatingIPIDsField)
 	delete(m, retainedFIPOnlyCleanupField)
 	delete(m, vmAlreadyDeletedField)

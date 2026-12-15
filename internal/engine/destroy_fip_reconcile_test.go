@@ -1052,3 +1052,77 @@ func TestRetainedFloatingIPCheck_DeduplicatedAndPreviewPreserveBoundsCandidatesA
 		}
 	}
 }
+
+func TestPriorUnknownClearedByList(t *testing.T) {
+	const (
+		vmID      = "00000019-1111-4111-8111-000000000901"
+		otherVMID = "00000019-1111-4111-8111-000000000902"
+		fipA      = "00000021-1111-4111-8111-000000000901"
+		fipB      = "00000022-1111-4111-8111-000000000902"
+		ifB       = "00000032-1111-4111-8111-000000000902"
+	)
+
+	cases := []struct {
+		name        string
+		fips        []*provision.FloatingIP
+		listErr     error
+		releasedIDs []string
+		want        bool
+	}{
+		{
+			name:        "list_error_never_clears",
+			fips:        nil,
+			listErr:     errors.New("http 400"),
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name:        "only_released_fip_A_in_list_clears",
+			fips:        []*provision.FloatingIP{{ID: strings.ToUpper(fipA), State: "available"}},
+			releasedIDs: []string{fipA},
+			want:        true,
+		},
+		{
+			name:        "empty_list_clears",
+			fips:        nil,
+			releasedIDs: []string{fipA},
+			want:        true,
+		},
+		{
+			name: "other_vm_bound_fip_and_nat_gateway_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "in_use", VM: json.RawMessage(`{"id":"` + otherVMID + `"}`)},
+				{ID: "00000023-1111-4111-8111-000000000903", State: "in_use", NATGateway: json.RawMessage(`{"id":"nat-1"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        true,
+		},
+		{
+			name: "unbound_fip_B_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "available"},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+		{
+			name: "interface_only_bound_fip_without_vm_does_not_clear",
+			fips: []*provision.FloatingIP{
+				{ID: fipA, State: "available"},
+				{ID: fipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+			},
+			releasedIDs: []string{fipA},
+			want:        false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PriorUnknownClearedByList(vmID, tc.fips, tc.listErr, tc.releasedIDs...); got != tc.want {
+				t.Fatalf("PriorUnknownClearedByList = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

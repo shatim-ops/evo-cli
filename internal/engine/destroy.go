@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -97,22 +98,23 @@ func (p PriorRetainedFIP) Merge(other PriorRetainedFIP) PriorRetainedFIP {
 }
 
 type DestroyResult struct {
-	Status                    string
-	VMID                      string
-	VMName                    string
-	ProjectID                 string
-	VMAlreadyDeleted          bool
-	RulesOnly                 bool
-	FloatingIPID              string
-	FloatingIPRetained        bool
-	RetainedFloatingIPIDs     []string
-	RetainedFloatingIPUnknown bool
-	ReleasedFloatingIPIDs     []string
-	UnconfirmedFloatingIPIDs  []string
-	CleanupPending            bool
-	RetainedFIPOnlyCleanup    bool
-	RuleCleanupPending        bool
-	SecurityGroupRules        sgrules.CloseResult
+	Status                           string
+	VMID                             string
+	VMName                           string
+	ProjectID                        string
+	VMAlreadyDeleted                 bool
+	RulesOnly                        bool
+	FloatingIPID                     string
+	FloatingIPRetained               bool
+	RetainedFloatingIPIDs            []string
+	RetainedFloatingIPUnknown        bool
+	RetainedFloatingIPUnknownCleared bool
+	ReleasedFloatingIPIDs            []string
+	UnconfirmedFloatingIPIDs         []string
+	CleanupPending                   bool
+	RetainedFIPOnlyCleanup           bool
+	RuleCleanupPending               bool
+	SecurityGroupRules               sgrules.CloseResult
 }
 
 // gate asks for consent to p: through opts.Gate, else confirm.Ask.
@@ -162,7 +164,11 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 	uncheckedErr = stderrors.Join(uncheckedErr, pendingErr)
 	fipPlan := e.reconcileDestroyFloatingIPs(ctx, sf, active, vm, vmGone, shown.VMName, nil, true)
 	applyDestroyFIPPlanToPreview(&shown, fipPlan)
-	return destroyPreviewWithRetained(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipPlan.retainedCheck, fipPlan.priorUnresolved), true, nil
+	previewRetained := fipPlan.retainedCheck
+	if previewRetained.Err == nil && vmGone && active.VMID != "" && fipPlan.listErr != nil {
+		previewRetained.Err = fipPlan.listErr
+	}
+	return destroyPreviewWithRetained(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, previewRetained, fipPlan.priorUnresolved), true, nil
 }
 
 // Destroy tears down the active deployment.
@@ -220,7 +226,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
 	fipPlan := e.reconcileDestroyFloatingIPs(ctx, stateFile, active, vm, vmGone, shown.VMName, opts.HasPriorRetainedFIP, true)
 	applyDestroyFIPPlanToPreview(&shown, fipPlan)
-	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithRetained(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipPlan.retainedCheck, fipPlan.priorUnresolved))
+	previewRetained := fipPlan.retainedCheck
+	if previewRetained.Err == nil && vmGone && active.VMID != "" && fipPlan.listErr != nil {
+		previewRetained.Err = fipPlan.listErr
+	}
+	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithRetained(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, previewRetained, fipPlan.priorUnresolved))
 	if err != nil {
 		return err
 	}
@@ -294,7 +304,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	if err := state.Write(statePath, stateFile); err != nil {
 		return err
 	}
-	if active.VMID != "" && opts.BeforeDeleteVM != nil {
+	if !vmGone && active.VMID != "" && opts.BeforeDeleteVM != nil {
 		if err := opts.BeforeDeleteVM(ctx, beforeDeleteRetained); err != nil {
 			active.Status = prevStatus
 			stateFile.UpsertDeployment(*active)
@@ -464,24 +474,57 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	lostReleased, lostMissing, extraErr := e.releaseLostAddresses(ctx, stateFile, active)
 	remaining := floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)
 
+	// Clean up state. Retire moves records: active points into the slice.
+	recID, vmID, vmIP, fipID, activeFIPID, activeLegacyPending := active.ID, active.VMID, active.VMIP, fipRef(active), active.FloatingIPID, active.LegacyFloatingIPPending
+
+	var releasedIDs []string
+	if fipErr == nil && activeFIPID != "" {
+		releasedIDs = append(releasedIDs, activeFIPID)
+	}
+	for _, m := range lostReleased {
+		if m.ID != "" && !containsFold(releasedIDs, m.ID) {
+			releasedIDs = append(releasedIDs, m.ID)
+		}
+	}
+	fipListPending := vmGone && vmID != "" && fipPlan.listErr != nil
+	unknownCleared := false
+	priorForResolve := fipPlan.prior
+	if vmGone && vmID != "" && fipErr == nil && !ipPending && extraErr == nil && !activeLegacyPending && len(remaining) == 0 && fipPlan.checked && PriorUnknownClearedByList(vmID, fipPlan.fips, fipPlan.listErr, releasedIDs...) {
+		unknownCleared = true
+		if priorForResolve.Unknown {
+			priorForResolve.Unknown = false
+			if len(priorForResolve.IDs) == 0 {
+				priorForResolve.Retained = false
+			}
+		}
+	}
+	priorLeft := priorForResolve.UnresolvedExcluding(releasedIDs...)
+	finalRetained := retainedCheck.ToPrior().Merge(priorLeft)
+	if activeFIPID == "" && fipErr != nil && !activeLegacyPending {
+		finalRetained = finalRetained.Merge(PriorRetainedFIP{Retained: true, Unknown: true})
+	}
+	retainedFIP := finalRetained.Retained
+
 	var addressHint string
 	switch {
-	case ipPending && active.FloatingIPID != "":
+	case ipPending && activeFIPID != "":
 		addressHint = i18n.T("The deployment record keeps this address ID. Run 'evo destroy' again in this directory and project to finish cleanup. Use 'evo cleanup receipts' for separate address requests whose creation was never confirmed.",
 			"ID этого адреса сохранён в записи развёртывания. Чтобы завершить уборку, повторите 'evo destroy' в том же каталоге и проекте. Отдельные заявки, для которых создание адреса не подтвердилось, показывает 'evo cleanup receipts'.")
-	case ipPending || extraErr != nil:
+	case fipListPending && activeFIPID != "":
+		addressHint = i18n.T("The deployment record keeps this address ID. Run 'evo destroy' again in this directory and project once floating IP listing succeeds to finish cleanup.",
+			"ID этого адреса сохранён в записи развёртывания. Чтобы завершить уборку, повторите 'evo destroy' в том же каталоге и проекте после восстановления списка floating IP.")
+	case ipPending || extraErr != nil || fipListPending:
 		addressHint = FloatingIPReceiptHint()
 	}
 
-	if activeScanErr == nil && !ipPending && extraErr == nil {
+	keepDeployment := ipPending || extraErr != nil || activeLegacyPending || len(remaining) > 0 || fipListPending || finalRetained.Unknown
+	if activeScanErr == nil && !ipPending && extraErr == nil && !fipListPending && !finalRetained.Unknown {
 		completedScans = append(completedScans, active.ID)
 	}
 	finishRuleScans(stateFile, completedScans)
-	// Clean up state. Retire moves records: active points into the slice.
-	recID, vmID, vmIP, fipID, activeFIPID, activeLegacyPending := active.ID, active.VMID, active.VMIP, fipRef(active), active.FloatingIPID, active.LegacyFloatingIPPending
 	for _, id := range append([]string{active.ID}, pending...) {
-		if (ipPending || extraErr != nil || activeLegacyPending || len(remaining) > 0) && id == recID {
-			// The receipt and VM ID are needed to retry the address.
+		if keepDeployment && id == recID {
+			// The receipt and VM ID are needed to retry the address or verify floating IP inventory.
 			continue
 		}
 		sgrules.Retire(stateFile, id)
@@ -497,24 +540,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		return err
 	}
 
-	var releasedIDs []string
-	if fipErr == nil && activeFIPID != "" {
-		releasedIDs = append(releasedIDs, activeFIPID)
-	}
-	for _, m := range lostReleased {
-		if m.ID != "" && !containsFold(releasedIDs, m.ID) {
-			releasedIDs = append(releasedIDs, m.ID)
-		}
-	}
-	priorLeft := fipPlan.prior.UnresolvedExcluding(releasedIDs...)
-	finalRetained := retainedCheck.ToPrior().Merge(priorLeft)
-	if activeFIPID == "" && fipErr != nil && !activeLegacyPending {
-		finalRetained = finalRetained.Merge(PriorRetainedFIP{Retained: true, Unknown: true})
-	}
-	retainedFIP := finalRetained.Retained
-
 	unconfirmedIDs := floatingip.ReceiptIDs(remaining)
-	cleanupPending := ipPending || extraErr != nil || activeLegacyPending || len(remaining) > 0 || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0 || retainedFIP
+	cleanupPending := ipPending || extraErr != nil || activeLegacyPending || len(remaining) > 0 || len(rules.Failed) > 0 || uncheckedErr != nil || len(lostMissing) > 0 || fipListPending || retainedFIP
 	status := "destroyed"
 	if cleanupPending {
 		status = "partial"
@@ -522,10 +549,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	if opts.Result != nil {
 		opts.Result.Status = status
 		opts.Result.CleanupPending = cleanupPending
-		opts.Result.RetainedFIPOnlyCleanup = cleanupPending && retainedFIP && !ipPending && extraErr == nil && !activeLegacyPending && len(remaining) == 0 && len(rules.Failed) == 0 && uncheckedErr == nil && len(lostMissing) == 0
+		opts.Result.RetainedFIPOnlyCleanup = cleanupPending && retainedFIP && !finalRetained.Unknown && !fipListPending && !ipPending && extraErr == nil && !activeLegacyPending && len(remaining) == 0 && len(rules.Failed) == 0 && uncheckedErr == nil && len(lostMissing) == 0
 		opts.Result.FloatingIPRetained = retainedFIP
 		opts.Result.RetainedFloatingIPIDs = slices.Clone(finalRetained.IDs)
 		opts.Result.RetainedFloatingIPUnknown = finalRetained.Unknown
+		opts.Result.RetainedFloatingIPUnknownCleared = unknownCleared
 		opts.Result.ReleasedFloatingIPIDs = slices.Clone(releasedIDs)
 		opts.Result.UnconfirmedFloatingIPIDs = unconfirmedIDs
 		opts.Result.RuleCleanupPending = len(rules.Failed) > 0 || uncheckedErr != nil
@@ -547,6 +575,10 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		noticeParts = append(noticeParts, i18n.Tf("could not check floating IPs (%s); an address may remain billed",
 			"не удалось проверить floating IP (%s); адрес может оставаться платным",
 			PreviewText(retainedCheck.Err.Error())))
+	} else if fipListPending {
+		noticeParts = append(noticeParts, i18n.Tf("could not check floating IPs (%s); an address may remain billed",
+			"не удалось проверить floating IP (%s); адрес может оставаться платным",
+			PreviewText(fipPlan.listErr.Error())))
 	}
 	if len(noticeParts) == 0 && priorLeft.Retained && !ipPending {
 		if len(priorLeft.IDs) > 0 {
@@ -1007,7 +1039,7 @@ func FIPBoundToVM(f *provision.FloatingIP, vm *provision.VM) bool {
 		return false
 	}
 	boundVMID, vmState := f.BoundVM()
-	if vmState == provision.RefID && strings.EqualFold(boundVMID, vmID) {
+	if vmState == provision.RefID && sameCanonicalID(boundVMID, vmID) {
 		return true
 	}
 	boundIfID, ifState := f.BoundInterface()
@@ -1017,7 +1049,7 @@ func FIPBoundToVM(f *provision.FloatingIP, vm *provision.VM) bool {
 	fID := strings.TrimSpace(f.ID)
 	if fID != "" && vmState == provision.RefEmpty {
 		for _, in := range vm.ExternalAddresses().IfaceFIPs {
-			if in.ID != "" && strings.EqualFold(in.ID, fID) {
+			if sameCanonicalID(in.ID, fID) {
 				return true
 			}
 		}
@@ -1064,7 +1096,7 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 	// The oldest records have no VM name. An actual VM card read by
 	// the recorded ID may supply the name and interface IDs.
 	recVMID := strings.TrimSpace(rec.VMID)
-	vmMatchesRec := vm != nil && recVMID != "" && strings.EqualFold(strings.TrimSpace(vm.ID), recVMID)
+	vmMatchesRec := vm != nil && sameCanonicalID(vm.ID, recVMID)
 	vmName := rec.VMName
 	if vmName == "" && vmMatchesRec {
 		vmName = vm.Name
@@ -1080,7 +1112,7 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 		}
 		// A legacy decision may predate the first observation of the address
 		// on the VM. Never rewrite that receipt's identity with a live value.
-		fromDecision := resolution != nil && ((strings.TrimSpace(resolution.AddressID) != "" && strings.EqualFold(strings.TrimSpace(resolution.AddressID), strings.TrimSpace(f.ID))) ||
+		fromDecision := resolution != nil && (sameCanonicalID(resolution.AddressID, f.ID) ||
 			(vmMatchesRec && hasSameExternalIP(vmAddrs.ExternalIPs, f.IPAddress)))
 		recIPMatch := provision.SameExternalIP(f.IPAddress, rec.VMIP)
 		if !fromDecision && !recIPMatch && !provision.IsEvoFIPOf(f.Name, recVMID, vmName) {
@@ -1102,10 +1134,17 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 		boundVMID, vmState := f.BoundVM()
 		boundIfID, ifState := f.BoundInterface()
 		onVM := false
-		if vmState == provision.RefID && recVMID != "" && strings.EqualFold(boundVMID, recVMID) {
+		if vmState == provision.RefID && recVMID != "" && sameCanonicalID(boundVMID, recVMID) {
 			onVM = true
 		} else if vmState == provision.RefEmpty && ifState == provision.RefID && vmMatchesRec && containsFold(vm.InterfaceIDs, boundIfID) {
 			onVM = true
+		} else if vmState == provision.RefEmpty && vmMatchesRec && strings.TrimSpace(f.ID) != "" {
+			for _, in := range vmAddrs.IfaceFIPs {
+				if in.ID != "" && sameCanonicalID(in.ID, f.ID) {
+					onVM = true
+					break
+				}
+			}
 		}
 		if !onVM || strings.TrimSpace(f.ID) == "" || f.OnNATGateway() {
 			continue
@@ -1115,7 +1154,7 @@ func legacyBinding(rec *state.DeploymentRecord, vm *provision.VM, fips []*provis
 		if kind, canon, _ := provision.ClassifyIP(f.IPAddress); kind == provision.IPExternal && conflictingIPs[canon] {
 			return nil, true, true
 		}
-		if proved != nil && !strings.EqualFold(strings.TrimSpace(proved.ID), strings.TrimSpace(f.ID)) {
+		if proved != nil && !sameCanonicalID(proved.ID, f.ID) {
 			return nil, matched, true
 		}
 		proved = f
@@ -1448,7 +1487,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 				if in.VM == nil || strings.TrimSpace(in.VM.ID) == "" {
 					continue
 				}
-				if strings.EqualFold(strings.TrimSpace(in.VM.ID), targetID) {
+				if sameCanonicalID(in.VM.ID, targetID) {
 					if id := strings.TrimSpace(in.ID); id != "" && !containsFold(vmIfaceIDs, id) {
 						vmIfaceIDs = append(vmIfaceIDs, id)
 					}
@@ -1556,7 +1595,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 			return false
 		}
 		for _, in := range allIfaceFIPs {
-			if in.ID != "" && strings.EqualFold(fID, in.ID) {
+			if sameCanonicalID(fID, in.ID) {
 				return true
 			}
 		}
@@ -1580,7 +1619,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		fIfID, fIfState := f.BoundInterface()
 		onTargetIface := fIfState == provision.RefID && containsFold(vmIfaceIDs, fIfID)
 		directIfaceID := matchesIfaceByID(f)
-		directBound := (fVMState == provision.RefID && targetID != "" && strings.EqualFold(fVMID, targetID)) ||
+		directBound := (fVMState == provision.RefID && sameCanonicalID(fVMID, targetID)) ||
 			onTargetIface || directIfaceID
 		fKind, fCanon, _ := provision.ClassifyIP(f.IPAddress)
 		hasIPConflict := fKind == provision.IPExternal && conflictingIPs[fCanon]
@@ -1703,9 +1742,34 @@ type destroyFIPPlan struct {
 	checked         bool
 	probe           state.DeploymentRecord
 	fipErr          error
+	fips            []*provision.FloatingIP
+	listErr         error
 	retainedCheck   RetainedFloatingIPCheck
 	prior           PriorRetainedFIP
 	priorUnresolved PriorRetainedFIP
+}
+
+// PriorUnknownClearedByList reports whether a complete ListFloatingIPs snapshot
+// after VM deletion proves no unidentified floating IP can remain billed for
+// vmID once releasedIDs are released.
+func PriorUnknownClearedByList(vmID string, fips []*provision.FloatingIP, listErr error, releasedIDs ...string) bool {
+	if listErr != nil {
+		return false
+	}
+	for _, f := range fips {
+		if f == nil || f.OnNATGateway() {
+			continue
+		}
+		if fID := strings.TrimSpace(f.ID); fID != "" && containsFold(releasedIDs, fID) {
+			continue
+		}
+		// Any remaining FIP not explicitly bound to a different VM could be an
+		// unidentified address detached from the deleted VM.
+		if !f.BoundToOtherVM(vmID) {
+			return false
+		}
+	}
+	return true
 }
 
 func applyDestroyFIPPlanToPreview(shown *state.DeploymentRecord, plan destroyFIPPlan) {
@@ -1752,6 +1816,8 @@ func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File
 	plan.checked = true
 	lost := floatingip.Of(sf, e.projectOf(active), active.VMName, active.VMID)
 	fips, listErr := e.Cloud.ListFloatingIPs(provision.WithCompleteList(callCtx), e.projectOf(active))
+	plan.fips = fips
+	plan.listErr = listErr
 	if plan.probe.FloatingIPID == "" && (plan.probe.VMID != "" || plan.probe.VMIP != "" || plan.probe.LegacyFloatingIPPending) {
 		plan.fipErr = e.RecordLegacyFloatingIPFromList(&plan.probe, vm, fips, listErr, lost...)
 	}
@@ -1762,7 +1828,16 @@ func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File
 			releaseIPs = []string{plan.probe.VMIP}
 		}
 	}
-	plan.priorUnresolved = plan.prior.UnresolvedExcluding(releaseIDs...)
+	priorForPreview := plan.prior
+	if vmGone && plan.probe.VMID != "" && plan.fipErr == nil && !plan.probe.LegacyFloatingIPPending && len(lost) == 0 && PriorUnknownClearedByList(plan.probe.VMID, fips, listErr, releaseIDs...) {
+		if priorForPreview.Unknown {
+			priorForPreview.Unknown = false
+			if len(priorForPreview.IDs) == 0 {
+				priorForPreview.Retained = false
+			}
+		}
+	}
+	plan.priorUnresolved = priorForPreview.UnresolvedExcluding(releaseIDs...)
 	if plan.fipErr != nil && (listErr != nil || len(plan.probe.FloatingIPResolutions) > 0) {
 		if !plan.probe.LegacyFloatingIPPending {
 			errToShow := plan.fipErr
@@ -1816,13 +1891,19 @@ func recordedExternalIP(address string) bool {
 	return provision.IsExternalOrUnknownIP(address)
 }
 
+func sameCanonicalID(a, b string) bool {
+	ca := projectscope.Canonical(a)
+	cb := projectscope.Canonical(b)
+	return ca != "" && ca == cb
+}
+
 func containsFold(list []string, target string) bool {
-	target = strings.TrimSpace(target)
-	if target == "" {
+	canon := projectscope.Canonical(target)
+	if canon == "" {
 		return false
 	}
 	for _, s := range list {
-		if strings.EqualFold(strings.TrimSpace(s), target) {
+		if projectscope.Canonical(s) == canon {
 			return true
 		}
 	}
@@ -1905,7 +1986,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 				e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
 				return nil
 			}
-			if err != nil || fip == nil || fip.ID != fipID || fip.State == "deleting" || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
+			if err != nil || fip == nil || !sameCanonicalID(fip.ID, fipID) || fip.State == "deleting" || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
 				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 			}
 		}

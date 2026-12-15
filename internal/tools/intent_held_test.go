@@ -6,11 +6,12 @@ package tools
 
 import (
 	"context"
-	"github.com/shatim-ops/evo-cli/internal/history"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -340,6 +341,87 @@ func TestIntent_HeldDestroySettledByDirectoryAnswerAndGuarded(t *testing.T) {
 					t.Fatalf("expected held destroy receipt preserved when %s exists, got %+v", mode, after)
 				}
 			})
+		}
+	})
+}
+
+func TestResourceIDComparators_UnifiedCanonicalSemantics(t *testing.T) {
+	const (
+		uuidLower = "00000019-abcd-4111-8111-00000000081a"
+		uuidUpper = "00000019-ABCD-4111-8111-00000000081A"
+	)
+
+	cases := []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{name: "uuid_lower_vs_upper", a: uuidLower, b: uuidUpper, want: true},
+		{name: "non_uuid_same_case", a: "vm-Alpha", b: "vm-Alpha", want: true},
+		{name: "non_uuid_different_case", a: "vm-Alpha", b: "vm-alpha", want: false},
+		{name: "empty_strings", a: "", b: "", want: false},
+		{name: "whitespace_empty_strings", a: "   ", b: "   ", want: false},
+		{name: "left_empty_right_non_empty", a: "", b: "vm-Alpha", want: false},
+		{name: "left_non_empty_right_empty", a: "vm-Alpha", b: "", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sameResourceID(tc.a, tc.b); got != tc.want {
+				t.Errorf("sameResourceID(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+			if got := sameIntentTarget("vm_id="+tc.a, "vm_id="+tc.b); got != tc.want {
+				t.Errorf("sameIntentTarget(%q, %q) = %v, want %v", "vm_id="+tc.a, "vm_id="+tc.b, got, tc.want)
+			}
+			ans := `{"status":"already_deleted","deleted_vm":"` + tc.a + `"}`
+			if got := answerNames(ans, "vm_id="+tc.b); got != tc.want {
+				t.Errorf("answerNames(%s, %q) = %v, want %v", ans, "vm_id="+tc.b, got, tc.want)
+			}
+			sf := &state.File{
+				LostFloatingIPs: []state.LostFloatingIP{{
+					Name:      "evo-fip-mark",
+					ProjectID: ownProject,
+					VMID:      tc.a,
+				}},
+			}
+			gotOf := len(floatingip.Of(sf, ownProject, "", tc.b)) > 0
+			if gotOf != tc.want {
+				t.Errorf("len(floatingip.Of(mark=%q, query=%q))>0 = %v, want %v", tc.a, tc.b, gotOf, tc.want)
+			}
+		})
+	}
+
+	if sameIntentTarget("", "") {
+		t.Errorf("sameIntentTarget(\"\", \"\") = true, want false")
+	}
+
+	t.Run("stateHasUnresolvedDestroyAddressReceipts_respects_canonical_IDs", func(t *testing.T) {
+		sf := &state.File{
+			Deployments: []state.DeploymentRecord{{
+				ID:                      "dep-1",
+				ProjectID:               ownProject,
+				VMID:                    "vm-Alpha",
+				Status:                  "destroying",
+				LegacyFloatingIPPending: true,
+			}},
+			LostFloatingIPs: []state.LostFloatingIP{{
+				Name:      "lost-uuid",
+				ProjectID: ownProject,
+				VMID:      uuidUpper,
+			}},
+		}
+		if !stateHasUnresolvedDestroyAddressReceipts(sf, ownProject, uuidLower, nil) {
+			t.Errorf("expected UUID lower to match upper LostFloatingIP")
+		}
+		if !stateHasUnresolvedDestroyAddressReceipts(sf, ownProject, "vm-Alpha", nil) {
+			t.Errorf("expected exact non-UUID vm-Alpha to match")
+		}
+		if stateHasUnresolvedDestroyAddressReceipts(sf, ownProject, "vm-alpha", nil) {
+			t.Errorf("non-UUID vm-alpha must not match vm-Alpha")
+		}
+		if stateHasUnresolvedDestroyAddressReceipts(sf, ownProject, "", nil) {
+			t.Errorf("empty vmID must return false")
 		}
 	})
 }
