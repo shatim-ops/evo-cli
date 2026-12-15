@@ -50,6 +50,14 @@ const (
 	dockerReadyCmd = "docker compose version && docker info >/dev/null"
 )
 
+// SetMCP configures whether surface-aware engine error hints use MCP tool names
+// instead of CLI commands (e.g. during read-only MCP preview lookups).
+func (e *Engine) SetMCP(mcp bool) {
+	if e != nil {
+		e.mcp = mcp
+	}
+}
+
 // Deploy orchestrates the full deploy lifecycle.
 func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) {
 	e.until, e.boundFrom, e.phase, e.decided, e.mcp = opts.Until, time.Now(), "", false, opts.MCP
@@ -180,6 +188,10 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		// or asking to redeploy, so a conflicting or unexpected floating IP
 		// stops before any SSH probe or connect.
 		if err := e.VerifyDeployFloatingIP(ctx, existing); err != nil {
+			var going *InProgress
+			if ctx.Err() == nil && !stderrors.As(err, &going) {
+				e.decided = true
+			}
 			return err
 		}
 		// Port 22 from here, before the question (M2): the update uploads
@@ -334,7 +346,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			_ = state.Write(statePath, stateFile)
 		} else if rec.VMID != "" && rec.VMIP != "" {
 			if ferr := e.verifyExistingVMFloatingIP(ctx, &rec, false); ferr != nil {
-				if ctx.Err() == nil {
+				var going *InProgress
+				if ctx.Err() == nil && !stderrors.As(ferr, &going) {
 					e.decided = true
 				}
 				return ferr
@@ -802,6 +815,10 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	projectID := e.Config.ProjectID
 	if projectID == "" {
 		return state.DeploymentRecord{}, clerrors.ProjectRequired()
+	}
+
+	if err := e.checkSavedPlanVMs(ctx, projectID); err != nil {
+		return state.DeploymentRecord{}, err
 	}
 
 	// The flavor: given, or picked for the workload (ListFlavors needs the
@@ -1344,7 +1361,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 				continue
 			}
 		}
-		if ierr := checkVMInterfacesFIP(vmDetail, vmID, ""); ierr != nil {
+		if ierr := checkVMInterfacesFIP(vmDetail, vmID, "", false); ierr != nil {
 			return "", "", ierr
 		}
 
@@ -1855,7 +1872,7 @@ func fipBoundElsewhereError(label, vmID string) error {
 		"")
 }
 
-func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string) error {
+func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string, fallbackToFirst bool) error {
 	if detail == nil || len(detail.Interfaces) == 0 {
 		return nil
 	}
@@ -1866,7 +1883,7 @@ func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string
 				vmDisplay(vmID), quoteCloud(conflict.InterfaceID), quoteCloud(conflict.FlatID), quoteCloud(conflict.NestedID)),
 			"")
 	}
-	if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, false); missingID {
+	if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, fallbackToFirst); missingID {
 		return clerrors.New(clerrors.CodeAPIError,
 			i18n.Tf("floating IP on VM %[1]s interface %[2]s has no ID",
 				"у floating IP на интерфейсе %[2]s ВМ %[1]s отсутствует ID",
@@ -1893,13 +1910,17 @@ func (e *Engine) VerifyDeployFloatingIP(ctx context.Context, rec *state.Deployme
 	return e.verifyExistingVMFloatingIP(ctx, rec, true)
 }
 
+var verifyFIPTimeout = PreviewLookupTimeout
+
 func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.DeploymentRecord, needAuth bool) error {
 	if rec == nil || rec.VMID == "" || rec.VMIP == "" || e.Cloud == nil {
 		return nil
 	}
+	expectedFIPID := strings.TrimSpace(rec.FloatingIPID)
+	wantIP := strings.TrimSpace(rec.VMIP)
 	vctx := ctx
 	if needAuth {
-		deadline := time.Now().Add(PreviewLookupTimeout)
+		deadline := time.Now().Add(verifyFIPTimeout)
 		if !e.until.IsZero() && e.until.Before(deadline) {
 			deadline = e.until
 		}
@@ -1912,19 +1933,23 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				if vctx.Err() != nil && e.past() {
+					return &InProgress{Phase: "vm", Detail: "floating_ip"}
+				}
+				if expectedFIPID != "" {
+					return e.deployNoPublicIPError(rec.VMID, expectedFIPID, err)
+				}
 				return nil
 			}
 			e.Cloud.SetToken(tok.Value)
 		}
 	}
-	expectedFIPID := strings.TrimSpace(rec.FloatingIPID)
-	wantIP := strings.TrimSpace(rec.VMIP)
 	if expectedFIPID == "" {
 		detail, err := e.Cloud.GetVMDetail(vctx, rec.VMID)
 		if err != nil || detail == nil || len(detail.Interfaces) == 0 {
 			return nil
 		}
-		if ierr := checkVMInterfacesFIP(detail, rec.VMID, ""); ierr != nil {
+		if ierr := checkVMInterfacesFIP(detail, rec.VMID, "", true); ierr != nil {
 			return e.deployNoPublicIPError(rec.VMID, "", ierr)
 		}
 		if primary := detail.PrimaryInterface(); primary != nil && primary.FloatingIP != nil {
@@ -1966,6 +1991,12 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 	}
 
 	for poll := 0; ; poll++ {
+		if cerr := checkContext(lastPendingState); cerr != nil {
+			return cerr
+		}
+		if vctx.Err() != nil {
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, vctx.Err())
+		}
 		fip, ferr := e.Cloud.GetFloatingIP(vctx, expectedFIPID)
 		if ferr != nil {
 			if cerr := checkContext(lastPendingState); cerr != nil {
@@ -2005,7 +2036,7 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 		var primary *provision.VMInterface
 		var primaryID string
 		if detail != nil && len(detail.Interfaces) > 0 {
-			if ierr := checkVMInterfacesFIP(detail, rec.VMID, expectedFIPID); ierr != nil {
+			if ierr := checkVMInterfacesFIP(detail, rec.VMID, expectedFIPID, true); ierr != nil {
 				return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
 			}
 			primary = detail.PrimaryInterface()
@@ -2121,7 +2152,7 @@ func (e *Engine) primaryInterfaceID(ctx context.Context, vmID, expectedFIPID str
 	if err != nil || detail == nil {
 		return "", false, nil
 	}
-	if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID); ierr != nil {
+	if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID, false); ierr != nil {
 		return "", true, ierr
 	}
 	for _, iface := range detail.Interfaces {
@@ -2200,7 +2231,7 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 	if err != nil {
 		return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: %w", "привязка floating IP %s: %w"), label, err)
 	}
-	if ierr := checkVMInterfacesFIP(detail, vmID, fip.ID); ierr != nil {
+	if ierr := checkVMInterfacesFIP(detail, vmID, fip.ID, false); ierr != nil {
 		return "", fip.ID, ierr
 	}
 	for _, iface := range detail.Interfaces {

@@ -1303,10 +1303,47 @@ func joinNotes(notes ...string) string {
 }
 
 // ownVM reports whether vm, which has the plan's name, is the plan's to
-// adopt (D73): the folder's state records it, or it was made after the
-// plan — the VM of a create of this plan whose answer was lost.
+// adopt (D73): the folder's state records it, it was made after the plan
+// (a lost answer of its create), or the plan's persisted continuation binding
+// proves this folder's evo created that exact VM UUID for this plan.
 func ownVM(plan *Plan, vm *provision.VM) bool {
-	return slices.Contains(plan.Owned, vm.ID) || provision.MadeSince(vm, plan.CreatedAt)
+	if plan == nil || vm == nil {
+		return false
+	}
+	if slices.Contains(plan.Owned, vm.ID) || provision.MadeSince(vm, plan.CreatedAt) {
+		return true
+	}
+	return planConfirmsVM(plan, vm)
+}
+
+// planConfirmsVM reports whether plan's persisted continuation binding proves
+// that this folder's evo created vm for this plan even if local state.json was
+// removed. It never matches by name alone: the plan must carry an authoritative
+// CreatedByPlan binding for the exact VM UUID and available cloud attributes
+// (name, zone, and evo creation description marker) must agree.
+func planConfirmsVM(plan *Plan, vm *provision.VM) bool {
+	if plan == nil || vm == nil || plan.Continuation == nil || !plan.Continuation.CreatedByPlan {
+		return false
+	}
+	if !isUUID(plan.Continuation.VMID) || vm.ID != plan.Continuation.VMID {
+		return false
+	}
+	if plan.VM.Name != "" && vm.Name != "" && vm.Name != plan.VM.Name {
+		return false
+	}
+	if z := vm.ZoneID(); z != "" && plan.VM.Zone.ID != "" && z != plan.VM.Zone.ID {
+		return false
+	}
+	wantDesc := strings.TrimSpace(plan.Continuation.Description)
+	gotDesc := strings.TrimSpace(vm.CreationDescription)
+	if wantDesc != "" {
+		if gotDesc != "" && gotDesc != wantDesc {
+			return false
+		}
+	} else if gotDesc != "" && !strings.HasPrefix(gotDesc, "evo-vm-") {
+		return false
+	}
+	return true
 }
 
 // ForeignVMError refuses a plan whose VM name another VM has, one the

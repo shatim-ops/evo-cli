@@ -34,6 +34,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -1902,7 +1903,7 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 	if fields["deployment"] == nil && !hideOtherProject {
 		if sf, readErr := eng.ReadDeploymentView(); readErr == nil {
 			rec := sf.ActiveComposeDeployment()
-			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && rec.ProjectID == eng.Config.ProjectID)) {
+			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && projectscope.Canonical(rec.ProjectID) == projectscope.Canonical(eng.Config.ProjectID))) {
 				shown := *rec
 				if s.projectBound {
 					shown.ComposePath = ""
@@ -1912,6 +1913,13 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 		}
 	}
 	out := deployFields(err, fields)
+	if !hideOtherProject {
+		if existing, _ := out["vm_id"].(string); existing == "" {
+			if rec, ok := out["deployment"].(*state.DeploymentRecord); ok && rec != nil && rec.VMID != "" {
+				out["vm_id"] = rec.VMID
+			}
+		}
+	}
 	if hideOtherProject {
 		delete(out, "vm_id")
 	}
@@ -2035,6 +2043,7 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 // is a refusal the reads found, or a setting a new VM lacks
 // (engine.DeployInputError, D48).
 func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *engine.Engine) (string, error) {
+	eng.SetMCP(callerOf(ctx) == nil)
 	will := withProject(previewArgs(args, "compose_file", "flavor", "region", "image_id", "disk_size", "force"),
 		firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx)))
 	if s.projectBound && filepath.IsAbs(stringArg(args, "compose_file")) {

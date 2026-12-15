@@ -9,11 +9,14 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -1829,4 +1832,388 @@ func TestSleep_VerifyExistingVMFloatingIP_OneRefusedTokenGoesOn(t *testing.T) {
 	if !dep.connectCalled || dep.connectHost != vmIP {
 		t.Fatalf("SSH connect = (%v, %q), want (true, %s)", dep.connectCalled, dep.connectHost, vmIP)
 	}
+}
+
+type blockingAuthProvider struct {
+	fn func(ctx context.Context) (auth.Token, error)
+}
+
+func (b blockingAuthProvider) Token(ctx context.Context) (auth.Token, error) {
+	return b.fn(ctx)
+}
+
+// When no VM interface carries primary=true, verifyExistingVMFloatingIP must
+// apply the same fallback-to-first-interface selection for ID mismatch and
+// missing-ID checks as for PrimaryInterface confirmation: foreign or incomplete
+// cards fail safely with API_ERROR + status=partial and 0 TCP/SSH/FIP creates,
+// while consistent cards proceed normally.
+func TestDeploy_VerifyExistingVMFloatingIP_NoExplicitPrimarySemantics(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000e901"
+		fipA    = "00000000-0000-4000-8000-00000000e90a"
+		fipB    = "00000000-0000-4000-8000-00000000e90b"
+		ifaceID = "00000000-0000-4000-8000-00000000e903"
+		vmIP    = "192.0.2.91"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		interfaces []provision.VMInterface
+		wantOK     bool
+	}{
+		{
+			name: "no_primary_foreign_fip_on_first_interface",
+			interfaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      false,
+				State:        "created",
+				FloatingIPID: fipB,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipB, IPAddress: vmIP, State: "in_use"},
+			}},
+			wantOK: false,
+		},
+		{
+			name: "no_primary_incomplete_fip_missing_id",
+			interfaces: []provision.VMInterface{{
+				ID:         ifaceID,
+				Primary:    false,
+				State:      "created",
+				FloatingIP: &provision.IfaceFloatingIP{ID: "", IPAddress: vmIP, State: "in_use"},
+			}},
+			wantOK: false,
+		},
+		{
+			name: "no_primary_consistent_card_succeeds",
+			interfaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      false,
+				State:        "created",
+				FloatingIPID: fipA,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"},
+			}},
+			wantOK: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fipCreates := 0
+			cloud := &mockCloudAPI{
+				getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+					return &provision.FloatingIP{
+						ID:        id,
+						IPAddress: vmIP,
+						State:     "in_use",
+						VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+						Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+					}, nil
+				},
+				getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+					return &provision.VMDetail{
+						ID:         id,
+						Name:       "evo-app",
+						State:      "running",
+						Interfaces: tc.interfaces,
+					}, nil
+				},
+				createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					fipCreates++
+					return &provision.FloatingIP{ID: fipB, IPAddress: "192.0.2.99", State: "available"}, nil
+				},
+			}
+			dep := newMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			tcpProbes := 0
+			eng.SSHDial = func(context.Context, string) error {
+				tcpProbes++
+				return nil
+			}
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID: vmUUID, VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipA,
+				ProjectID: eng.Config.ProjectID, Region: testZoneID, SSHUser: "user1",
+				Status: "provisioned", ComposeHash: "old-hash",
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+			if tc.wantOK {
+				if err != nil {
+					t.Fatalf("expected consistent card to succeed, got %v", err)
+				}
+				if !dep.connectCalled || dep.connectHost != vmIP {
+					t.Fatalf("SSH connect = (%v, %q), want (true, %s)", dep.connectCalled, dep.connectHost, vmIP)
+				}
+				return
+			}
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+				t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+			}
+			if tcpProbes != 0 || dep.connectCalled || fipCreates != 0 {
+				t.Fatalf("side effects tcpProbes=%d ssh=%v fipCreates=%d, want 0/false/0", tcpProbes, dep.connectCalled, fipCreates)
+			}
+			got := readActive(t, dir)
+			if got == nil || got.FloatingIPID != fipA || got.VMIP != vmIP || got.Status != "provisioned" {
+				t.Fatalf("state altered: %+v", got)
+			}
+		})
+	}
+}
+
+// When rec.FloatingIPID is recorded, Auth.Token errors and internal vctx
+// deadline expirations must stop verification before ReachSSH with 0 TCP/SSH
+// attempts and 0 billable creates, while preserving parent cancellation,
+// D69 budget handling, and compatibility for records without FloatingIPID.
+func TestDeploy_VerifyExistingVMFloatingIP_AuthTokenErrorAndInternalTimeout(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000e911"
+		fipUUID = "00000000-0000-4000-8000-00000000e912"
+		vmIP    = "192.0.2.92"
+	)
+
+	t.Run("auth_token_error_stops_before_reach_ssh", func(t *testing.T) {
+		cloud := &mockCloudAPI{}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		eng.Auth = &mockTokenProvider{err: clerrors.New(clerrors.CodeAuthFailed, "iam denied", "")}
+		tcpProbes := 0
+		eng.SSHDial = func(context.Context, string) error {
+			tcpProbes++
+			return nil
+		}
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmUUID, VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipUUID,
+			ProjectID: eng.Config.ProjectID, Region: testZoneID, SSHUser: "user1",
+			Status: "provisioned", ComposeHash: "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+		}
+		if tcpProbes != 0 || dep.connectCalled || cloud.createCalled {
+			t.Fatalf("side effects tcpProbes=%d ssh=%v createVM=%v, want 0/false/false", tcpProbes, dep.connectCalled, cloud.createCalled)
+		}
+	})
+
+	t.Run("internal_vctx_timeout_stops_before_reach_ssh", func(t *testing.T) {
+		prevTimeout := verifyFIPTimeout
+		verifyFIPTimeout = 15 * time.Millisecond
+		t.Cleanup(func() { verifyFIPTimeout = prevTimeout })
+
+		cloud := &mockCloudAPI{}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		authCalls := 0
+		eng.Auth = blockingAuthProvider{fn: func(ctx context.Context) (auth.Token, error) {
+			authCalls++
+			if authCalls == 1 {
+				// Let DeployVMStopped complete so the internal timeout hits VerifyDeployFloatingIP.
+				return auth.Token{Value: "tok-1"}, nil
+			}
+			<-ctx.Done()
+			return auth.Token{}, ctx.Err()
+		}}
+		tcpProbes := 0
+		eng.SSHDial = func(context.Context, string) error {
+			tcpProbes++
+			return nil
+		}
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmUUID, VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipUUID,
+			ProjectID: eng.Config.ProjectID, Region: testZoneID, SSHUser: "user1",
+			Status: "provisioned", ComposeHash: "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("err = %v, want API_ERROR + status=partial", err)
+		}
+		if tcpProbes != 0 || dep.connectCalled || cloud.createCalled {
+			t.Fatalf("side effects tcpProbes=%d ssh=%v createVM=%v, want 0/false/false", tcpProbes, dep.connectCalled, cloud.createCalled)
+		}
+	})
+
+	t.Run("parent_cancel_and_d69_budget_preserved", func(t *testing.T) {
+		cloud := &mockCloudAPI{}
+		dep := newMockDeployer()
+		eng, _ := newTestEngine(t, cloud, dep)
+		rec := &state.DeploymentRecord{VMID: vmUUID, VMIP: vmIP, FloatingIPID: fipUUID}
+
+		pctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		eng.Auth = blockingAuthProvider{fn: func(ctx context.Context) (auth.Token, error) {
+			return auth.Token{}, ctx.Err()
+		}}
+		if err := eng.VerifyDeployFloatingIP(pctx, rec); !stderrors.Is(err, context.Canceled) {
+			t.Fatalf("parent cancel err = %v, want context.Canceled", err)
+		}
+
+		eng.until = time.Now().Add(500 * time.Millisecond)
+		eng.Auth = blockingAuthProvider{fn: func(ctx context.Context) (auth.Token, error) {
+			<-ctx.Done()
+			return auth.Token{}, ctx.Err()
+		}}
+		err := eng.VerifyDeployFloatingIP(context.Background(), rec)
+		var going *InProgress
+		if !stderrors.As(err, &going) || going.Phase != "vm" {
+			t.Fatalf("d69 err = %v, want *InProgress(phase=vm)", err)
+		}
+	})
+
+	t.Run("legacy_record_without_floating_ip_id_keeps_compatibility", func(t *testing.T) {
+		cloud := &mockCloudAPI{}
+		dep := newMockDeployer()
+		eng, _ := newTestEngine(t, cloud, dep)
+		eng.Auth = &mockTokenProvider{err: clerrors.New(clerrors.CodeAuthFailed, "iam denied", "")}
+		rec := &state.DeploymentRecord{VMID: vmUUID, VMIP: vmIP, FloatingIPID: ""}
+		if err := eng.VerifyDeployFloatingIP(context.Background(), rec); err != nil {
+			t.Fatalf("legacy record without FloatingIPID got err = %v, want nil", err)
+		}
+	})
+}
+
+// When local state.json is deleted while an unfinished plan in .evo/plans/
+// records a VM UUID, ordinary deploy (preview and live) must verify the VM
+// directly via GetVMDetail and refuse to create a duplicate VM or floating IP
+// even if GET /vms returns an empty list, while ignoring plans of other projects.
+func TestDeploy_SavedContinuationPlanBlocksDuplicateVM(t *testing.T) {
+	const (
+		planID      = "plan-0123456789c5"
+		otherPlanID = "plan-0123456789c6"
+		vmUUID      = "00000000-0000-4000-8000-00000000e951"
+		otherVMUUID = "00000000-0000-4000-8000-00000000e952"
+	)
+
+	t.Run("card_available_blocks_preview_and_deploy", func(t *testing.T) {
+		fipCreates := 0
+		vmDetailCalls := 0
+		cloud := &mockCloudAPI{
+			listVMsInProjectFn: func(context.Context, string) ([]*provision.VM, error) { return nil, nil },
+			getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+				vmDetailCalls++
+				if id == vmUUID {
+					return &provision.VMDetail{ID: vmUUID, Name: "evo-app", State: "running"}, nil
+				}
+				return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+			},
+			createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				fipCreates++
+				return &provision.FloatingIP{ID: "fip-dup", IPAddress: "192.0.2.95", State: "available"}, nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		p := &deployplan.Plan{
+			PlanID:    planID,
+			CreatedAt: time.Now(),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: eng.Config.ProjectID,
+			VM:        deployplan.VMSpec{Name: "evo-app"},
+			Continuation: &deployplan.ContinuationBinding{
+				VMID:          vmUUID,
+				CreatedByPlan: true,
+			},
+		}
+		if err := deployplan.Save(dir, p); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(state.DefaultPath(dir))
+
+		opts := newDeployOpts(t, dir)
+		eng.Config.ComposeFile = opts.ComposeFile
+		eng.Config.KeyID = "k"
+		eng.Config.Secret = "s"
+		if _, err := eng.DeployPreview(context.Background(), ""); err == nil {
+			t.Fatalf("DeployPreview succeeded despite saved plan VM %s card being available", vmUUID)
+		}
+		if err := eng.Deploy(context.Background(), opts); err == nil {
+			t.Fatalf("Deploy succeeded despite saved plan VM %s card being available", vmUUID)
+		}
+		if vmDetailCalls < 2 || cloud.createCalled || fipCreates != 0 {
+			t.Fatalf("vmDetailCalls=%d createVM=%v createFIP=%d, want >=2 / false / 0", vmDetailCalls, cloud.createCalled, fipCreates)
+		}
+	})
+
+	t.Run("card_error_stops_without_creating", func(t *testing.T) {
+		fipCreates := 0
+		cloud := &mockCloudAPI{
+			listVMsInProjectFn: func(context.Context, string) ([]*provision.VM, error) { return nil, nil },
+			getVMDetailFn: func(_ context.Context, _ string) (*provision.VMDetail, error) {
+				return nil, clerrors.New(clerrors.CodeAPIError, "compute 500", "")
+			},
+			createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				fipCreates++
+				return &provision.FloatingIP{ID: "fip-dup", IPAddress: "192.0.2.95", State: "available"}, nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		p := &deployplan.Plan{
+			PlanID:    planID,
+			CreatedAt: time.Now(),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: eng.Config.ProjectID,
+			VM:        deployplan.VMSpec{Name: "evo-app"},
+			Continuation: &deployplan.ContinuationBinding{
+				VMID:          vmUUID,
+				CreatedByPlan: true,
+			},
+		}
+		if err := deployplan.Save(dir, p); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(state.DefaultPath(dir))
+
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err == nil {
+			t.Fatalf("Deploy succeeded despite GetVMDetail error for saved plan VM")
+		}
+		if cloud.createCalled || fipCreates != 0 {
+			t.Fatalf("createVM=%v createFIP=%d, want false/0", cloud.createCalled, fipCreates)
+		}
+	})
+
+	t.Run("plan_from_another_project_is_ignored", func(t *testing.T) {
+		vmDetailCalls := 0
+		cloud := &mockCloudAPI{
+			listVMsInProjectFn: func(context.Context, string) ([]*provision.VM, error) { return nil, nil },
+			getVMDetailFn: func(_ context.Context, _ string) (*provision.VMDetail, error) {
+				vmDetailCalls++
+				return &provision.VMDetail{ID: otherVMUUID, Name: "other-vm", State: "running"}, nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		p := &deployplan.Plan{
+			PlanID:    otherPlanID,
+			CreatedAt: time.Now(),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: "00000000-0000-4000-8000-000000009999",
+			VM:        deployplan.VMSpec{Name: "other-vm"},
+			Continuation: &deployplan.ContinuationBinding{
+				VMID:          otherVMUUID,
+				CreatedByPlan: true,
+			},
+		}
+		if err := deployplan.Save(dir, p); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.checkSavedPlanVMs(context.Background(), eng.Config.ProjectID); err != nil {
+			t.Fatalf("plan from another project caused error: %v", err)
+		}
+		if vmDetailCalls != 0 {
+			t.Fatalf("GetVMDetail called %d times for another project's plan, want 0", vmDetailCalls)
+		}
+	})
 }

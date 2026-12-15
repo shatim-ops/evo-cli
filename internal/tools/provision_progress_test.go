@@ -259,8 +259,11 @@ func TestProvisionProgress_LiveLineClosedOnEveryExit(t *testing.T) {
 				if err := json.Unmarshal([]byte(inDir(mcp, mcpDir, dir)), &mcpAns); err != nil {
 					t.Fatalf("MCP answer JSON: %v\n%s", err, mcp)
 				}
-				cliErrText, _ := cliAns["error"].(string)
-				mcpErrText, _ := mcpAns["error"].(string)
+				cliErrText, cliHasErr := cliAns["error"].(string)
+				mcpErrText, mcpHasErr := mcpAns["error"].(string)
+				if !cliHasErr || cliErrText == "" || !mcpHasErr || mcpErrText == "" {
+					t.Fatalf("error field must be a non-empty string on both surfaces:\nCLI %s\nMCP %s", text, mcp)
+				}
 				const id = "00000000-0000-4000-8000-0000000000b7"
 				for _, want := range []string{"evo vm get " + id, "evo vm delete " + id, "ask the person"} {
 					if !strings.Contains(cliErrText, want) {
@@ -275,14 +278,40 @@ func TestProvisionProgress_LiveLineClosedOnEveryExit(t *testing.T) {
 				if !strings.Contains(mcpErrText, "destroy vm_id "+id) || !strings.Contains(mcpErrText, "ask the person") {
 					t.Errorf("MCP EN error missing MCP recovery hint: %s", mcpErrText)
 				}
-				// Compare the entire normalized CLI and MCP JSON payload,
-				// excluding only surface-specific human-readable prose fields.
-				for _, proseKey := range []string{"error", "hint", "message"} {
-					delete(cliAns, proseKey)
-					delete(mcpAns, proseKey)
+				// Allow only the concrete CLI-vs-MCP recovery command wording
+				// differences across error, hint, and message; preserve strict
+				// presence, string type, non-emptiness, and full payload parity.
+				normalizeSurfaceCmds := func(s string) string {
+					return strings.NewReplacer(
+						"VM creation was interrupted", "provision was interrupted",
+						"Check it with evo vm get "+id+" and ask", "Check it and ask",
+						"Check it with vm_get and ask", "Check it and ask",
+						"check it with evo vm get "+id, "check it with vm_get",
+						"evo vm delete "+id, "destroy vm_id "+id,
+						"deleting the VM releases it", "a destroy of the VM releases it",
+					).Replace(s)
+				}
+				for _, key := range []string{"error", "hint", "message"} {
+					cv, cOK := cliAns[key]
+					mv, mOK := mcpAns[key]
+					if cOK != mOK {
+						t.Errorf("%s presence differs: CLI=%v MCP=%v\nCLI %s\nMCP %s", key, cOK, mOK, text, mcp)
+						continue
+					}
+					if !cOK {
+						continue
+					}
+					cs, cStr := cv.(string)
+					ms, mStr := mv.(string)
+					if !cStr || !mStr || strings.TrimSpace(cs) == "" || strings.TrimSpace(ms) == "" {
+						t.Errorf("%s must be a non-empty string on both surfaces: CLI=%#v MCP=%#v", key, cv, mv)
+						continue
+					}
+					cliAns[key] = normalizeSurfaceCmds(cs)
+					mcpAns[key] = normalizeSurfaceCmds(ms)
 				}
 				if !reflect.DeepEqual(cliAns, mcpAns) {
-					t.Errorf("non-prose answer fields differ from MCP's:\nCLI %#v\nMCP %#v\nraw CLI: %s\nraw MCP: %s", cliAns, mcpAns, text, mcp)
+					t.Errorf("normalized answer differs from MCP's:\nCLI %#v\nMCP %#v\nraw CLI: %s\nraw MCP: %s", cliAns, mcpAns, text, mcp)
 				}
 			}
 			stateHasVM(t, mcpDir, "00000000-0000-4000-8000-0000000000b7")

@@ -1,0 +1,971 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/state"
+)
+
+type failingAuthProvider struct {
+	err error
+}
+
+func (f failingAuthProvider) Token(context.Context) (auth.Token, error) {
+	return auth.Token{}, f.err
+}
+
+func untrustedContains(got map[string]any, field string) bool {
+	u, _ := got["_untrusted"].([]any)
+	for _, item := range u {
+		if s, ok := item.(string); ok && s == field {
+			return true
+		}
+	}
+	return false
+}
+
+// End-to-end CLI and MCP regression test for floating IP verification when
+// interfaces omit primary=true (foreign FIP, missing FIP ID, and consistent
+// card) and when Auth.Token fails for a deployment with a recorded FloatingIPID.
+func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000c101"
+		fipA    = "00000000-0000-4000-8000-00000000c10a"
+		fipB    = "00000000-0000-4000-8000-00000000c10b"
+		ifaceID = "00000000-0000-4000-8000-00000000c103"
+		vmIP    = "203.0.113.81"
+	)
+
+	cases := []struct {
+		name         string
+		vmCardJSON   string
+		authErr      error
+		expectFail   bool
+		expectStatus string
+	}{
+		{
+			name:         "no_primary_foreign_fip_on_first_interface",
+			vmCardJSON:   `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","primary":false,"state":"created","floating_ip_id":"` + fipB + `","floating_ip":{"id":"` + fipB + `","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
+			expectFail:   true,
+			expectStatus: "partial",
+		},
+		{
+			name:         "no_primary_missing_fip_id_incomplete_card",
+			vmCardJSON:   `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","primary":false,"state":"created","floating_ip":{"id":"","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
+			expectFail:   true,
+			expectStatus: "partial",
+		},
+		{
+			name:       "no_primary_consistent_card_succeeds",
+			vmCardJSON: `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","primary":false,"state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
+			expectFail: false,
+		},
+		{
+			name:         "recorded_fip_auth_token_error_stops_before_reach_ssh",
+			vmCardJSON:   `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[{"id":"` + ifaceID + `","primary":true,"state":"created","floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}}]}`,
+			authErr:      clerrors.New(clerrors.CodeAuthFailed, "iam denied", ""),
+			expectFail:   true,
+			expectStatus: "partial",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			unwrapJSONWorldCloud(t)
+			dir := w.dir
+			writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
+
+			resetState := func() {
+				sf := &state.File{
+					Version: 1,
+					Deployments: []state.DeploymentRecord{{
+						ID:           "dep-check",
+						VMID:         vmUUID,
+						VMIP:         vmIP,
+						FloatingIPID: fipA,
+						VMName:       "evo-web",
+						ProjectID:    pvProject,
+						Region:       pvZone,
+						SSHUser:      "user1",
+						Status:       "provisioned",
+						ComposeHash:  "old-hash",
+					}},
+				}
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var mu sync.Mutex
+			tcpProbes, sshConnects, fipCreates, vmCreates := 0, 0, 0, 0
+			prevEngine := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prevEngine(o)
+				if err != nil {
+					return nil, err
+				}
+				if tc.authErr != nil {
+					e.Auth = failingAuthProvider{err: tc.authErr}
+				}
+				e.SSHDial = func(_ context.Context, _ string) error {
+					mu.Lock()
+					tcpProbes++
+					mu.Unlock()
+					return nil
+				}
+				e.Deployer = countingParityDeployer{onConnect: func() {
+					mu.Lock()
+					sshConnects++
+					mu.Unlock()
+				}}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prevEngine })
+
+			world := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+						return consentJSON(http.StatusOK, tc.vmCardJSON), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+						return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceID+`"}}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones":
+						return consentJSON(http.StatusOK, `{"items":[{"id":"`+pvZone+`","name":"ru.AZ-1"}]}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/flavors":
+						return consentJSON(http.StatusOK, `{"items":[]}`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+						mu.Lock()
+						fipCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `{"id":"`+fipB+`","ip_address":"203.0.113.99","state":"in_use"}`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+						mu.Lock()
+						vmCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000c199","name":"evo-web","state":"running"}]`), nil
+					}
+				}
+				return world(r)
+			}
+
+			// CLI --yes --json
+			resetState()
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			newProcess()
+			code, stdout, stderr := runCLI(t, "", "deploy", "--yes", "--json")
+			if tc.expectFail {
+				if code != clerrors.ExitAPI || stdout != "" {
+					t.Fatalf("CLI exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, stdout, stderr)
+				}
+				env, ok := errorEnvelope(stderr)
+				if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != tc.expectStatus || env.Details["vm_id"] != vmUUID {
+					t.Fatalf("CLI envelope=%+v ok=%v, want API_ERROR + status=%s + vm_id=%s", env, ok, tc.expectStatus, vmUUID)
+				}
+				sf, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := sf.ActiveComposeDeployment()
+				if rec == nil || rec.FloatingIPID != fipA || rec.VMIP != vmIP || rec.Status != "provisioned" {
+					t.Fatalf("CLI altered state: %+v", rec)
+				}
+			} else if code != 0 {
+				t.Fatalf("CLI consistent card exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+
+			// MCP deploy (preview and confirmed)
+			srv := parityServers(t).stdio
+			for _, confirmed := range []bool{false, true} {
+				resetState()
+				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
+				reply, _ := roDecode(t, raw)
+				got := parseObject(reply.text)
+				if tc.expectFail {
+					if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != tc.expectStatus {
+						t.Fatalf("MCP confirmed=%v got isErr=%v %s, want API_ERROR + status=%s", confirmed, reply.isErr, reply.text, tc.expectStatus)
+					}
+					if got["vm_id"] != vmUUID || !untrustedContains(got, "vm_id") {
+						t.Fatalf("MCP confirmed=%v missing top-level vm_id or _untrusted mark: %s", confirmed, reply.text)
+					}
+					sf, err := state.Read(state.DefaultPath(dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := sf.ActiveComposeDeployment()
+					if rec == nil || rec.FloatingIPID != fipA || rec.VMIP != vmIP || rec.Status != "provisioned" {
+						t.Fatalf("MCP confirmed=%v altered state: %+v", confirmed, rec)
+					}
+				} else {
+					if confirmed && (reply.isErr || got["status"] != "ok") {
+						t.Fatalf("MCP confirmed consistent card failed: isErr=%v %s", reply.isErr, reply.text)
+					}
+					if !confirmed && got["status"] != "confirmation_required" {
+						t.Fatalf("MCP preview consistent card unexpected: %s", reply.text)
+					}
+				}
+			}
+
+			mu.Lock()
+			gotProbes, gotSSH, gotFIPs, gotVMs := tcpProbes, sshConnects, fipCreates, vmCreates
+			mu.Unlock()
+			if tc.expectFail {
+				if gotProbes != 0 || gotSSH != 0 || gotFIPs != 0 || gotVMs != 0 {
+					t.Fatalf("failure side effects tcpProbes=%d ssh=%d createFIP=%d createVM=%d, want all 0",
+						gotProbes, gotSSH, gotFIPs, gotVMs)
+				}
+			} else if gotSSH == 0 || gotFIPs != 0 || gotVMs != 0 {
+				t.Fatalf("consistent card side effects ssh=%d createFIP=%d createVM=%d, want >0 / 0 / 0",
+					gotSSH, gotFIPs, gotVMs)
+			}
+		})
+	}
+}
+
+// Regression test verifying that after deploy_apply creates a VM (wait=false or
+// partial) and .evo/state.json is deleted, repeated previews still promise
+// continue_existing_vm=true AND confirmed apply (MCP, CLI EN, CLI RU) actually
+// continues that exact VM with 0 extra POST /vms and restores state.json, while
+// a foreign VM without plan creation confirmation is still refused with USAGE.
+func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevWait := deployplan.SSHPortWait
+	prevDial := deployplan.DialSSH
+	deployplan.SSHPortWait = time.Millisecond
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return nil }
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.SSHPortWait = prevWait
+		deployplan.DialSSH = prevDial
+	})
+
+	const (
+		planID  = "plan-0123456789e1"
+		vmUUID  = "00000000-0000-4000-8000-00000000e101"
+		fipUUID = "00000000-0000-4000-8000-00000000e102"
+		ifaceID = "00000000-0000-4000-8000-00000000e103"
+		vmIP    = "203.0.113.84"
+	)
+
+	for _, applyMode := range []string{"mcp-plan-id", "mcp-next-args", "cli-en", "cli-ru"} {
+		t.Run("wait_false_then_delete_state/"+applyMode, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			unwrapJSONWorldCloud(t)
+			dir := w.dir
+			saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+
+			var mu sync.Mutex
+			vmCreates, fipCreates := 0, 0
+			created := false
+			vmState := "creating"
+			vmDesc := ""
+
+			world := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+						body, _ := io.ReadAll(r.Body)
+						var req struct {
+							Description string `json:"description"`
+						}
+						_ = json.Unmarshal(body, &req)
+						mu.Lock()
+						vmCreates++
+						created = true
+						vmDesc = req.Description
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"creating"}]`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+						mu.Lock()
+						has := created
+						st := vmState
+						desc := vmDesc
+						mu.Unlock()
+						if !has {
+							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+						}
+						// Intentionally omit created_time to prove plan confirmation
+						// (UUID + name + evo description) authorizes continuation
+						// without relying on CreatedAt clock heuristics.
+						return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+						mu.Lock()
+						has := created
+						st := vmState
+						desc := vmDesc
+						mu.Unlock()
+						if !has {
+							return consentJSON(http.StatusNotFound, `{"error":"not found"}`), nil
+						}
+						return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+						return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceID+`"}}`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+						mu.Lock()
+						fipCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceID+`"}}`), nil
+					}
+				}
+				return world(r)
+			}
+
+			// Step 1: create VM with wait=false -> returns status=creating, saves plan.Continuation.
+			i18n.SetLang(i18n.EN)
+			srv := parityServers(t).stdio
+			raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, "wait": false})
+			reply, _ := roDecode(t, raw)
+			first := parseObject(reply.text)
+			if reply.isErr || first["status"] != "creating" || first["vm_id"] != vmUUID {
+				t.Fatalf("step 1 deploy_apply(wait=false): isErr=%v %s", reply.isErr, reply.text)
+			}
+			nextArgs, _ := first["next_args"].(map[string]any)
+			if nextArgs == nil || nextArgs["vm_id"] != vmUUID {
+				t.Fatalf("step 1 missing next_args.vm_id: %s", reply.text)
+			}
+			mu.Lock()
+			vmState = "running"
+			createsAfterStep1 := vmCreates
+			mu.Unlock()
+			if createsAfterStep1 != 1 {
+				t.Fatalf("step 1 POST /vms = %d, want 1", createsAfterStep1)
+			}
+
+			// Step 2: delete only .evo/state.json while keeping the plan file on disk.
+			if err := os.Remove(state.DefaultPath(dir)); err != nil {
+				t.Fatal(err)
+			}
+
+			// Step 3: call preview twice -> both must report continue_existing_vm=true with plan_id and vm_id.
+			for attempt := 1; attempt <= 2; attempt++ {
+				pRaw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": false})
+				pReply, _ := roDecode(t, pRaw)
+				prev := parseObject(pReply.text)
+				if prev["status"] != "confirmation_required" || prev["continue_existing_vm"] != true || prev["vm_id"] != vmUUID || prev["plan_id"] != planID {
+					t.Fatalf("preview #%d unexpected: %s", attempt, pReply.text)
+				}
+			}
+
+			// Step 4: confirmed apply must succeed on the same VM with 0 extra POST /vms and restore state.json.
+			switch applyMode {
+			case "mcp-plan-id":
+				cRaw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+				cReply, _ := roDecode(t, cRaw)
+				got := parseObject(cReply.text)
+				if cReply.isErr || got["status"] != "running" || got["vm_id"] != vmUUID || got["public_ip"] != vmIP {
+					t.Fatalf("mcp-plan-id apply failed: isErr=%v %s", cReply.isErr, cReply.text)
+				}
+			case "mcp-next-args":
+				cRaw := stdioRaw(t, srv, "deploy_apply", nextArgs)
+				cReply, _ := roDecode(t, cRaw)
+				got := parseObject(cReply.text)
+				if cReply.isErr || got["status"] != "running" || got["vm_id"] != vmUUID || got["public_ip"] != vmIP {
+					t.Fatalf("mcp-next-args apply failed: isErr=%v %s", cReply.isErr, cReply.text)
+				}
+			case "cli-en":
+				t.Setenv("EVO_LANG", i18n.EN)
+				i18n.SetLang(i18n.EN)
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes", "--json")
+				if code != 0 {
+					t.Fatalf("cli-en exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+				}
+				got := parseObject(stdout)
+				if got["status"] != "running" || got["vm_id"] != vmUUID || got["public_ip"] != vmIP {
+					t.Fatalf("cli-en output unexpected: %s", stdout)
+				}
+			case "cli-ru":
+				t.Setenv("EVO_LANG", i18n.RU)
+				i18n.SetLang(i18n.RU)
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes", "--json")
+				if code != 0 {
+					t.Fatalf("cli-ru exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+				}
+				got := parseObject(stdout)
+				if got["status"] != "running" || got["vm_id"] != vmUUID || got["public_ip"] != vmIP {
+					t.Fatalf("cli-ru output unexpected: %s", stdout)
+				}
+			}
+
+			mu.Lock()
+			finalVMCreates, finalFIPCreates := vmCreates, fipCreates
+			mu.Unlock()
+			if finalVMCreates != 1 {
+				t.Fatalf("POST /vms = %d, want 1 (0 extra VM creates on continuation)", finalVMCreates)
+			}
+			if finalFIPCreates != 0 {
+				t.Fatalf("POST /floating-ips = %d, want 0 (existing FIP confirmed)", finalFIPCreates)
+			}
+			sf, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatalf("state.json was not restored: %v", err)
+			}
+			rec := sf.FindDeployment(vmUUID)
+			if rec == nil || rec.Status != "running" || rec.VMIP != vmIP || rec.FloatingIPID != fipUUID {
+				t.Fatalf("restored state record = %+v, want running VM %s with IP %s and FIP %s", rec, vmUUID, vmIP, fipUUID)
+			}
+		})
+	}
+
+	t.Run("partial_then_delete_state_continues_without_recreating", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+
+		var mu sync.Mutex
+		vmCreates, fipCreates := 0, 0
+		created := false
+		fipConfirmed := false
+		vmDesc := ""
+
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+					body, _ := io.ReadAll(r.Body)
+					var req struct {
+						Description string `json:"description"`
+					}
+					_ = json.Unmarshal(body, &req)
+					mu.Lock()
+					vmCreates++
+					created = true
+					vmDesc = req.Description
+					mu.Unlock()
+					return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"running"}]`), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+					mu.Lock()
+					has, desc := created, vmDesc
+					mu.Unlock()
+					if !has {
+						return consentJSON(http.StatusOK, `{"items":[]}`), nil
+					}
+					return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+					mu.Lock()
+					ok := fipConfirmed
+					desc := vmDesc
+					mu.Unlock()
+					if !ok {
+						// Initial run: interface reports FIP but GET /floating-ips returns error -> partial.
+						return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"error"}}]}`), nil
+					}
+					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+					mu.Lock()
+					ok := fipConfirmed
+					mu.Unlock()
+					if !ok {
+						return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"error","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceID+`"}}`), nil
+					}
+					return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceID+`"}}`), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+					mu.Lock()
+					fipCreates++
+					mu.Unlock()
+					return consentJSON(http.StatusCreated, `{"id":"00000000-0000-4000-8000-00000000e199","ip_address":"203.0.113.99","state":"in_use"}`), nil
+				}
+			}
+			return world(r)
+		}
+
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+		reply, _ := roDecode(t, raw)
+		got := parseObject(reply.text)
+		if !reply.isErr || got["status"] != "partial" || got["vm_id"] != vmUUID {
+			t.Fatalf("step 1 partial expected, got isErr=%v %s", reply.isErr, reply.text)
+		}
+
+		// Delete state.json and flip FIP to confirmed.
+		if err := os.Remove(state.DefaultPath(dir)); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		fipConfirmed = true
+		mu.Unlock()
+
+		// Preview reports continuation with recorded FIP (creates=[]).
+		pRaw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": false})
+		pReply, _ := roDecode(t, pRaw)
+		prev := parseObject(pReply.text)
+		creates, _ := prev["creates"].([]any)
+		if prev["continue_existing_vm"] != true || prev["vm_id"] != vmUUID || prev["floating_ip_id"] != fipUUID || len(creates) != 0 {
+			t.Fatalf("partial continuation preview unexpected: %s", pReply.text)
+		}
+
+		// Confirmed apply continues the same VM and FIP without recreating either.
+		cRaw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+		cReply, _ := roDecode(t, cRaw)
+		done := parseObject(cReply.text)
+		if cReply.isErr || done["status"] != "running" || done["vm_id"] != vmUUID || done["floating_ip_id"] != fipUUID {
+			t.Fatalf("partial continuation apply failed: isErr=%v %s", cReply.isErr, cReply.text)
+		}
+		mu.Lock()
+		gotVMs, gotFIPs := vmCreates, fipCreates
+		mu.Unlock()
+		if gotVMs != 1 || gotFIPs != 0 {
+			t.Fatalf("partial continuation mutations POST /vms=%d POST /floating-ips=%d, want 1/0", gotVMs, gotFIPs)
+		}
+	})
+
+	t.Run("foreign_vm_without_plan_confirmation_is_still_refused", func(t *testing.T) {
+		const foreignVM = "00000000-0000-4000-8000-00000000e1ff"
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+
+		var mu sync.Mutex
+		vmCreates, fipCreates := 0, 0
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+					return consentJSON(http.StatusOK, `{"items":[{"id":"`+foreignVM+`","name":"web-qa","state":"running","description":"created-by-someone-else","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+foreignVM:
+					return consentJSON(http.StatusOK, `{"id":"`+foreignVM+`","name":"web-qa","state":"running","description":"created-by-someone-else","availability_zone":{"id":"`+pvZone+`"}}`), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+					mu.Lock()
+					vmCreates++
+					mu.Unlock()
+					return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000e198","name":"web-qa","state":"running"}]`), nil
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+					mu.Lock()
+					fipCreates++
+					mu.Unlock()
+					return consentJSON(http.StatusCreated, `{"id":"00000000-0000-4000-8000-00000000e197","ip_address":"203.0.113.97","state":"in_use"}`), nil
+				}
+			}
+			return world(r)
+		}
+
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		// Even if a caller first calls preview with the foreign vm_id, preview must
+		// NOT grant CreatedByPlan; confirmed apply must still refuse with USAGE.
+		_ = stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": foreignVM, "confirmed": false})
+		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": foreignVM, "confirmed": true})
+		reply, _ := roDecode(t, raw)
+		got := parseObject(reply.text)
+		if !reply.isErr || got["reason"] != clerrors.CodeUsage {
+			t.Fatalf("foreign VM must be refused with USAGE, got isErr=%v %s", reply.isErr, reply.text)
+		}
+		if !strings.Contains(reply.text, "did not create it") {
+			t.Fatalf("foreign VM refusal missing ownership message: %s", reply.text)
+		}
+		mu.Lock()
+		gotVMs, gotFIPs := vmCreates, fipCreates
+		mu.Unlock()
+		if gotVMs != 0 || gotFIPs != 0 {
+			t.Fatalf("foreign VM refusal mutated cloud: POST /vms=%d POST /floating-ips=%d, want 0/0", gotVMs, gotFIPs)
+		}
+	})
+}
+
+// Regression test verifying that ordinary deploy (CLI and MCP) checks saved
+// unfinished plans via GetVMDetail before planning or creating a new VM when
+// state.json was removed and GET /vms returns an empty list: 0 POST /vms and
+// 0 POST /floating-ips.
+func TestDeploy_SavedPlanEmptyListBlocksDuplicate_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		planID = "plan-0123456789f1"
+		vmUUID = "00000000-0000-4000-8000-00000000f101"
+	)
+
+	for _, tc := range []struct {
+		name       string
+		detailCode int
+		detailBody string
+	}{
+		{
+			name:       "empty_list_but_vm_detail_available",
+			detailCode: http.StatusOK,
+			detailBody: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","availability_zone":{"id":"` + pvZone + `"}}`,
+		},
+		{
+			name:       "empty_list_and_vm_detail_500",
+			detailCode: http.StatusInternalServerError,
+			detailBody: `{"error":"internal error"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			unwrapJSONWorldCloud(t)
+			dir := w.dir
+			writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \"80:80\"\n")
+
+			plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+			plan.Continuation = &deployplan.ContinuationBinding{
+				VMID:          vmUUID,
+				CreatedByPlan: true,
+			}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Remove(state.DefaultPath(dir))
+
+			var mu sync.Mutex
+			vmCreates, fipCreates, detailReads := 0, 0, 0
+			world := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+						return consentJSON(http.StatusOK, `{"items":[]}`), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+						mu.Lock()
+						detailReads++
+						mu.Unlock()
+						return consentJSON(tc.detailCode, tc.detailBody), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+						mu.Lock()
+						vmCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000f199","name":"evo-web","state":"running"}]`), nil
+					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+						mu.Lock()
+						fipCreates++
+						mu.Unlock()
+						return consentJSON(http.StatusCreated, `{"id":"00000000-0000-4000-8000-00000000f198","ip_address":"203.0.113.98","state":"available"}`), nil
+					}
+				}
+				return world(r)
+			}
+
+			// CLI dry-run and CLI --yes must both refuse without creating a VM or FIP.
+			t.Setenv("EVO_LANG", i18n.EN)
+			i18n.SetLang(i18n.EN)
+			for _, cliArgs := range [][]string{
+				{"deploy", "--dry-run", "--json"},
+				{"deploy", "--yes", "--json"},
+			} {
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", cliArgs...)
+				if code == 0 || stdout != "" {
+					t.Fatalf("CLI %v must refuse: exit=%d stdout=%q stderr=%q", cliArgs, code, stdout, stderr)
+				}
+				env, ok := errorEnvelope(stderr)
+				if !ok || env.Details["vm_id"] != vmUUID {
+					t.Fatalf("CLI %v envelope=%+v ok=%v, want vm_id=%s", cliArgs, env, ok, vmUUID)
+				}
+			}
+
+			// MCP deploy (preview and confirmed) must both refuse with top-level vm_id in _untrusted.
+			srv := parityServers(t).stdio
+			for _, confirmed := range []bool{false, true} {
+				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
+				reply, _ := roDecode(t, raw)
+				got := parseObject(reply.text)
+				if !reply.isErr || got["status"] == "confirmation_required" || got["status"] == "ok" {
+					t.Fatalf("MCP deploy(confirmed=%v) must refuse, got isErr=%v %s", confirmed, reply.isErr, reply.text)
+				}
+				if got["vm_id"] != vmUUID || !untrustedContains(got, "vm_id") {
+					t.Fatalf("MCP deploy(confirmed=%v) missing top-level vm_id or _untrusted: %s", confirmed, reply.text)
+				}
+			}
+
+			mu.Lock()
+			gotVMs, gotFIPs, gotReads := vmCreates, fipCreates, detailReads
+			mu.Unlock()
+			if gotReads < 4 || gotVMs != 0 || gotFIPs != 0 {
+				t.Fatalf("GetVMDetail=%d POST /vms=%d POST /floating-ips=%d, want >=4 / 0 / 0", gotReads, gotVMs, gotFIPs)
+			}
+		})
+	}
+}
+
+// Regression test verifying that early errors in MCP deploy and deploy_apply
+// include top-level vm_id (marked in _untrusted) whenever vm_id is known within
+// the allowed project, and strictly withhold vm_id on --allow-project refusals.
+func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		planID         = "plan-0123456789d1"
+		otherPlanID    = "plan-0123456789d2"
+		vmUUID         = "00000000-0000-4000-8000-00000000d101"
+		foreignVMUUID  = "00000000-0000-4000-8000-00000000d102"
+		otherProjectID = "00000000-0000-4000-8000-000000009991"
+		otherProjVM    = "00000000-0000-4000-8000-00000000d199"
+	)
+
+	assertEarlyVMID := func(t *testing.T, label string, raw []byte, wantReason, wantVMID string) {
+		t.Helper()
+		reply, _ := roDecode(t, raw)
+		got := parseObject(reply.text)
+		if !reply.isErr || got["reason"] != wantReason {
+			t.Fatalf("%s: got isErr=%v reason=%v, want true / %s\nbody: %s", label, reply.isErr, got["reason"], wantReason, reply.text)
+		}
+		if got["vm_id"] != wantVMID {
+			t.Fatalf("%s: top-level vm_id=%v, want %s\nbody: %s", label, got["vm_id"], wantVMID, reply.text)
+		}
+		if !untrustedContains(got, "vm_id") {
+			t.Fatalf("%s: _untrusted=%v must include vm_id\nbody: %s", label, got["_untrusted"], reply.text)
+		}
+	}
+
+	// Case 1: deploy with missing compose (COMPOSE_NOT_FOUND) and known VM in deployment state.
+	t.Run("deploy_compose_not_found_with_known_deployment", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		sf := &state.File{
+			Version: 1,
+			Deployments: []state.DeploymentRecord{{
+				ID:        "dep-1",
+				VMID:      vmUUID,
+				VMIP:      "203.0.113.11",
+				VMName:    "evo-web",
+				ProjectID: pvProject,
+				Region:    pvZone,
+				SSHUser:   "user1",
+				Status:    "running",
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		raw := stdioRaw(t, srv, "deploy", map[string]any{"compose_file": "missing-compose.yml", "confirmed": true})
+		assertEarlyVMID(t, "deploy compose_not_found", raw, clerrors.CodeComposeNotFound, vmUUID)
+	})
+
+	// Case 2: deploy_apply with GET /vms -> 403 (AUTH_FAILED) and known vm_id from plan continuation.
+	t.Run("deploy_apply_list_403_from_plan_continuation", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		plan.Continuation = &deployplan.ContinuationBinding{VMID: vmUUID, CreatedByPlan: true}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" {
+				return consentJSON(http.StatusForbidden, `{"error":"forbidden"}`), nil
+			}
+			return world(r)
+		}
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+		assertEarlyVMID(t, "deploy_apply list 403", raw, clerrors.CodeAuthFailed, vmUUID)
+	})
+
+	// Case 3: deploy_apply with empty VM list (VM_NOT_FOUND) and known vm_id from plan continuation.
+	t.Run("deploy_apply_empty_list_vm_not_found", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		plan := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		plan.Continuation = &deployplan.ContinuationBinding{VMID: vmUUID, CreatedByPlan: true}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" {
+				return consentJSON(http.StatusOK, `{"items":[]}`), nil
+			}
+			return world(r)
+		}
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+		assertEarlyVMID(t, "deploy_apply empty list", raw, clerrors.CodeVMNotFound, vmUUID)
+	})
+
+	// Case 4: deploy_apply with explicit vm_id and VM card GET /vms/<id> -> 403 (AUTH_FAILED).
+	t.Run("deploy_apply_explicit_vm_id_card_403", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID {
+				return consentJSON(http.StatusForbidden, `{"error":"forbidden"}`), nil
+			}
+			return world(r)
+		}
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		for _, confirmed := range []bool{false, true} {
+			raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": vmUUID, "confirmed": confirmed})
+			assertEarlyVMID(t, "deploy_apply explicit vm_id card 403", raw, clerrors.CodeAuthFailed, vmUUID)
+		}
+	})
+
+	// Case 5: deploy_apply with explicit vm_id and VM list GET /vms -> 403 (AUTH_FAILED).
+	t.Run("deploy_apply_explicit_vm_id_list_403", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet {
+				switch r.URL.Path {
+				case "/api/v1/vms/" + vmUUID:
+					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running"}`), nil
+				case "/api/v1/vms":
+					return consentJSON(http.StatusForbidden, `{"error":"forbidden"}`), nil
+				}
+			}
+			return world(r)
+		}
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": vmUUID, "confirmed": true})
+		assertEarlyVMID(t, "deploy_apply explicit vm_id list 403", raw, clerrors.CodeAuthFailed, vmUUID)
+	})
+
+	// Case 6: deploy_apply existing VM conflict (USAGE: foreign VM conflict and name mismatch).
+	t.Run("deploy_apply_existing_vm_conflict_usage", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet {
+				switch r.URL.Path {
+				case "/api/v1/vms":
+					return consentJSON(http.StatusOK, `{"items":[{"id":"`+foreignVMUUID+`","name":"web-qa","state":"running","description":"foreign"}]}`), nil
+				case "/api/v1/vms/" + vmUUID:
+					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"different-name","state":"running"}`), nil
+				}
+			}
+			return world(r)
+		}
+		i18n.SetLang(i18n.EN)
+		srv := parityServers(t).stdio
+
+		// 6a: foreign VM with same name (no explicit vm_id).
+		rawForeign := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+		assertEarlyVMID(t, "deploy_apply foreign VM conflict", rawForeign, clerrors.CodeUsage, foreignVMUUID)
+
+		// 6b: explicit vm_id pointing to a VM with a different name.
+		rawMismatch := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": vmUUID, "confirmed": true})
+		assertEarlyVMID(t, "deploy_apply name mismatch", rawMismatch, clerrors.CodeUsage, vmUUID)
+	})
+
+	// Negative control: --allow-project refusal (NOT_FOUND / CONFIG_INVALID) must
+	// NEVER disclose a foreign project's vm_id at top level or in body text.
+	t.Run("allow_project_negative_control_never_leaks_foreign_vm_id", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		dir := w.dir
+		writeFile(t, dir+"/docker-compose.yml", "services:\n  web:\n    image: nginx:1.27\n")
+
+		// Save a deployment belonging to otherProjectID (disallowed).
+		sf := &state.File{
+			Version: 1,
+			Deployments: []state.DeploymentRecord{{
+				ID:        "dep-other",
+				VMID:      otherProjVM,
+				VMIP:      "203.0.113.99",
+				VMName:    "evo-other",
+				ProjectID: otherProjectID,
+				Region:    pvZone,
+				SSHUser:   "user1",
+				Status:    "running",
+			}},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		// Save a plan belonging to otherProjectID with Continuation.VMID = otherProjVM.
+		otherPlan := saveTestDeployPlan(t, dir, otherPlanID, time.Now().Add(time.Hour))
+		otherPlan.ProjectID = otherProjectID
+		otherPlan.Continuation = &deployplan.ContinuationBinding{VMID: otherProjVM, CreatedByPlan: true}
+		if err := deployplan.Save(dir, otherPlan); err != nil {
+			t.Fatal(err)
+		}
+
+		i18n.SetLang(i18n.EN)
+		allowed := projectscope.New([]string{pvProject})
+		srv := mcp.New(func(o map[string]any) (*engine.Engine, error) {
+			if p, _ := o["ProjectID"].(string); p != "" {
+				if err := checkAllowedProject(allowed, p, ""); err != nil {
+					return nil, err
+				}
+			}
+			if o == nil {
+				o = map[string]any{}
+			}
+			return toolEngine(o)
+		}, "fixture")
+		srv.SetProjectBound()
+		declareStateDir(srv)
+
+		// 1. deploy against a directory whose state belongs to another project -> NOT_FOUND, no vm_id.
+		for _, confirmed := range []bool{false, true} {
+			raw := stdioRaw(t, srv, "deploy", map[string]any{"compose_file": "missing.yml", "confirmed": confirmed})
+			reply, _ := roDecode(t, raw)
+			got := parseObject(reply.text)
+			if !reply.isErr || (got["reason"] != clerrors.CodeNotFound && got["reason"] != clerrors.CodeConfigInvalid) {
+				t.Fatalf("allow-project deploy(confirmed=%v) got isErr=%v %s, want NOT_FOUND/CONFIG_INVALID", confirmed, reply.isErr, reply.text)
+			}
+			if _, has := got["vm_id"]; has || strings.Contains(reply.text, otherProjVM) {
+				t.Fatalf("allow-project deploy(confirmed=%v) leaked foreign vm_id: %s", confirmed, reply.text)
+			}
+		}
+
+		// 2. deploy_apply against a plan belonging to another project -> NOT_FOUND/CONFIG_INVALID, no vm_id.
+		for _, args := range []map[string]any{
+			{"plan_id": otherPlanID, "confirmed": true},
+			{"plan_id": otherPlanID, "vm_id": otherProjVM, "confirmed": true},
+		} {
+			raw := stdioRaw(t, srv, "deploy_apply", args)
+			reply, _ := roDecode(t, raw)
+			got := parseObject(reply.text)
+			if !reply.isErr || !slices.Contains([]string{clerrors.CodeNotFound, clerrors.CodeConfigInvalid}, got["reason"].(string)) {
+				t.Fatalf("allow-project deploy_apply(%v) got isErr=%v %s, want NOT_FOUND/CONFIG_INVALID", args, reply.isErr, reply.text)
+			}
+			if _, has := got["vm_id"]; has || strings.Contains(reply.text, otherProjVM) {
+				t.Fatalf("allow-project deploy_apply(%v) leaked foreign vm_id: %s", args, reply.text)
+			}
+		}
+	})
+}

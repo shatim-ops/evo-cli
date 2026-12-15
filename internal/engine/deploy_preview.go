@@ -72,19 +72,42 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	public := true
 	p := &CreatePreview{Resource: ResourceVM, Name: vmNameFor(projectName),
 		ProjectID: cfg.ProjectID, ProjectFrom: cfg.ProjectOrigin, PublicIP: &public}
-	// The name of the new VM another VM of the project has: refused on the
-	// preview, as Deploy refuses it before its question (FB170-2, D73).
-	// Without a key or a token nothing is read.
+	// Check unfinished saved plans (by direct GetVMDetail) and VM name collisions
+	// on the preview, as Deploy checks them before its question.
+	// Without a key or a token nothing is read unless a saved plan records a VM.
 	if cfg.KeyID != "" && cfg.Secret != "" && e.Auth != nil && e.Cloud != nil {
 		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 		tok, terr := e.Auth.Token(lctx)
 		if terr == nil {
 			e.Cloud.SetToken(tok.Value)
+			if perr := e.checkSavedPlanVMs(lctx, cfg.ProjectID); perr != nil {
+				cancel()
+				return nil, perr
+			}
 			terr = e.deployNameFree(lctx, cfg.ProjectID, p.Name, sf)
 			if terr != nil && lctx.Err() == nil {
 				cancel()
 				return nil, terr
 			}
+		} else if plans, _ := e.savedContinuationPlans(cfg.ProjectID); len(plans) > 0 {
+			cancel()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			code := clerrors.Reason(terr)
+			if code == "" || code == clerrors.ReasonGeneral {
+				code = clerrors.CodeAPIError
+			}
+			vmID := plans[0].Continuation.VMID
+			ce := clerrors.Wrap(code,
+				i18n.Tf("cannot verify whether VM %s from unfinished plan %q still exists; no new VM was created",
+					"не удалось проверить, существует ли ещё ВМ %s из незавершённого плана %q; новая ВМ не создана",
+					quoteCloud(vmID), plans[0].PlanID),
+				i18n.T("Check authentication and inspect the existing VM before retrying deploy.",
+					"Проверьте аутентификацию и состояние существующей ВМ перед повтором deploy."),
+				terr)
+			ce.Details = map[string]any{"vm_id": vmID}
+			return nil, ce
 		}
 		cancel()
 	}

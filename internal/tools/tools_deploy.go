@@ -572,7 +572,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	argVM := stringArg(args, continuedVMArg)
 	allowRenamed := argVM != "" && rec != nil && rec.VMID == argVM
 	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name, allowRenamed); err != nil {
-		return nil, err
+		return answered(s.deployApplyErr(err, argVM), true), nil
 	}
 	continuedVMID := argVM
 	if continuedVMID == "" && rec != nil && isUUID(rec.VMID) {
@@ -580,6 +580,14 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	}
 	if continuedVMID == "" && plan.Continuation != nil && isUUID(plan.Continuation.VMID) {
 		continuedVMID = plan.Continuation.VMID
+	}
+	createdByPlan := rec != nil && rec.VMID == continuedVMID
+	createdDesc := ""
+	if plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
+		if plan.Continuation.CreatedByPlan {
+			createdByPlan = true
+		}
+		createdDesc = plan.Continuation.Description
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
 	// The keys deploy_apply appends are the ones the plan showed (R-68):
@@ -671,6 +679,8 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			VMID:           shown.VMID,
 			FloatingIPID:   shown.FloatingIPID,
 			AllowCreateFIP: shown.AllowCreateFIP,
+			CreatedByPlan:  createdByPlan,
+			Description:    createdDesc,
 		})
 	}
 	// The address an earlier apply asked for with no answer, not listed
@@ -718,7 +728,7 @@ func continuationEqual(a, b *deployplan.ContinuationBinding) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.VMID != b.VMID || a.FloatingIPID != b.FloatingIPID {
+	if a.VMID != b.VMID || a.FloatingIPID != b.FloatingIPID || a.CreatedByPlan != b.CreatedByPlan || a.Description != b.Description {
 		return false
 	}
 	if (a.AllowCreateFIP == nil) != (b.AllowCreateFIP == nil) {
@@ -749,6 +759,26 @@ func planContinuationVMID(plan *deployplan.Plan) string {
 		return ""
 	}
 	return plan.Continuation.VMID
+}
+
+func (s *Registry) deployApplyErr(err error, vmID string) string {
+	if isUUID(vmID) && (!s.projectBound || (clierrors.Reason(err) != clierrors.CodeNotFound && clierrors.Reason(err) != clierrors.CodeConfigInvalid)) {
+		return errAnswer(err, map[string]any{"vm_id": vmID})
+	}
+	return errResult(err)
+}
+
+func deployApplyForeignVMResult(name, id, status, continuedID string) (string, bool) {
+	fields := map[string]any{"existing_id": id}
+	if vmID := firstNonEmptyStr(continuedID, id); isUUID(vmID) {
+		fields["vm_id"] = vmID
+	}
+	return errAnswer(clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("a VM named %q already exists (%s), and this folder's evo did not create it (its state does not record it); nothing was created",
+			"ВМ с именем %q уже есть (%s), и её создал не evo этой папки (в её state её нет); ничего не создано", name, provision.VMIDStatus(id, status)),
+		i18n.T("Pick another name (name). Whether to delete that VM, ask the person: it may be someone else's.",
+			"Выберите другое имя (name). Удалять ли ту ВМ, спросите человека: она может быть чужой.")),
+		fields), true
 }
 
 func buildDeployApplyContinuationPreview(plan *deployplan.Plan, continuedVMID, recordedFIPID string, approvedKeys []string, cli, fipMissingReconfirm bool) (map[string]any, []string) {
@@ -859,9 +889,10 @@ func deployApplyPreviewKey(ctx context.Context, eng *engine.Engine, plan *deploy
 func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan,
 	plannedContinuedVMID string, approvedKeys []string, approvedFile string) (string, bool) {
 	planID := plan.PlanID
+	earlyVMID := firstNonEmptyStr(stringArg(args, continuedVMArg), plannedContinuedVMID, planContinuationVMID(plan))
 	if !s.projectBound {
 		if err := authorize(ctx, eng); err != nil {
-			return errResult(err), true
+			return s.deployApplyErr(err, earlyVMID), true
 		}
 	}
 	cli := callerOf(ctx) != nil
@@ -870,35 +901,35 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		if s.projectBound {
 			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."), i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
 		}
-		return errResult(err), true
+		return s.deployApplyErr(err, earlyVMID), true
 	}
 	defer unlock()
 	if s.projectBound {
 		current, err := deployplan.LoadFor(eng.StateDir, planID, s.sameRecordProject(eng.Config.ProjectID), cli)
 		if err != nil {
-			return errResult(err), true
+			return s.deployApplyErr(err, earlyVMID), true
 		}
 		if !reflect.DeepEqual(current, plan) {
 			changedHint := i18n.T("Run deploy_plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
 			if cli {
 				changedHint = i18n.T("Run evo deploy plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
 			}
-			return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), changedHint)), true
+			return s.deployApplyErr(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), changedHint), earlyVMID), true
 		}
 		plan = current
 		eng = planDeploymentView(ctx, eng)
 		if err := authorize(ctx, eng); err != nil {
-			return errResult(err), true
+			return s.deployApplyErr(err, earlyVMID), true
 		}
 	}
 	// Re-verify the actual plan and access delivery under the apply lock.
 	delivery, _, localKey, err := deployPlanDelivery(ctx, eng, plan)
 	if err != nil {
-		return errResult(err), true
+		return s.deployApplyErr(err, earlyVMID), true
 	}
 	if delivery == passwordFile {
 		if err := config.CheckVMAccess(); err != nil {
-			return errResult(err), true
+			return s.deployApplyErr(err, earlyVMID), true
 		}
 	}
 	// The person at the CLI, and an MCP client that asked, see the stages
@@ -1012,7 +1043,31 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	var accessFile *config.VMAccess
 	removeFile := true
 	var recordedAttempt string
+	var createdDesc string
 	earlySaveFailed := false
+
+	persistUnfinishedContinuation := func(vmID, fipID string) {
+		if !isUUID(vmID) {
+			return
+		}
+		nextBinding := &deployplan.ContinuationBinding{
+			VMID:          vmID,
+			FloatingIPID:  strings.TrimSpace(fipID),
+			CreatedByPlan: true,
+			Description:   firstNonEmptyStr(createdDesc, recordedAttempt),
+		}
+		if plan.Continuation != nil && plan.Continuation.VMID == vmID {
+			if nextBinding.FloatingIPID == "" {
+				nextBinding.FloatingIPID = plan.Continuation.FloatingIPID
+			}
+			nextBinding.AllowCreateFIP = plan.Continuation.AllowCreateFIP
+			if nextBinding.Description == "" {
+				nextBinding.Description = plan.Continuation.Description
+			}
+		}
+		s.persistPlanContinuation(eng.StateDir, plan, nextBinding)
+		plan.Continuation = nextBinding
+	}
 
 	defer func() {
 		if accessFile == nil {
@@ -1030,15 +1085,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	onAccepted := func(vmID string) error {
 		recErr := recordAcceptedVM(ctx, vmID)
 		stateErr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, &deployplan.ApplyResult{VMID: vmID, Status: "creating"}, "creating", access.fileID)
-		if isUUID(vmID) {
-			nextBinding := &deployplan.ContinuationBinding{VMID: vmID}
-			if plan.Continuation != nil && plan.Continuation.VMID == vmID {
-				nextBinding.FloatingIPID = plan.Continuation.FloatingIPID
-				nextBinding.AllowCreateFIP = plan.Continuation.AllowCreateFIP
-			}
-			s.persistPlanContinuation(eng.StateDir, plan, nextBinding)
-			plan.Continuation = nextBinding
-		}
+		persistUnfinishedContinuation(vmID, "")
 		if stateErr == nil && recordedAttempt != "" {
 			forgetDeployAttempt(eng.StateDir, recordedAttempt)
 			recordedAttempt = ""
@@ -1095,15 +1142,20 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			unk := clierrors.New(clierrors.CodeAPIError,
 				i18n.T("the previous VM creation attempt for this plan still has an unknown outcome", "результат предыдущей попытки создания ВМ по этому плану всё ещё неизвестен"),
 				unkHint)
-			return errAnswer(unk, access.fields(map[string]any{"plan_id": planID})), true
+			unkFields := map[string]any{"plan_id": planID}
+			if isUUID(continuedID) {
+				unkFields["vm_id"] = continuedID
+			}
+			return errAnswer(unk, access.fields(unkFields)), true
 		}
 		if continuedID != "" && matched.ID != continuedID {
-			return errResult(continuedVMGoneError("deploy_apply", continuedID, cli)), true
+			return s.deployApplyErr(continuedVMGoneError("deploy_apply", continuedID, cli), continuedID), true
 		}
 		if matchedAttempt.ID != "" && matchedAttempt.Owner != "" && matchedAttempt.Owner == makerOwner {
 			access.fileID = matchedAttempt.ID
 		}
 		recordedAttempt = matchedAttempt.Description
+		createdDesc = matchedAttempt.Description
 		if accErr := onAccepted(matched.ID); accErr != nil {
 			return errAnswer(accErr, access.fields(map[string]any{"vm_id": matched.ID, "plan_id": planID})), true
 		}
@@ -1132,6 +1184,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					password = deployplan.GeneratePassword(16)
 				}
 				reqDesc := "evo-vm-" + crand.Text()
+				createdDesc = reqDesc
 				switch delivery {
 				case personalPassword:
 					access.password = password
@@ -1170,6 +1223,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				removeFile = true
 				forgetDeployAttempt(eng.StateDir, recordedAttempt)
 				recordedAttempt = ""
+				createdDesc = ""
 			},
 			OnAccepted:   onAccepted,
 			PollInterval: eng.Timings.VMPollInterval,
@@ -1178,15 +1232,15 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 
 	var foreign *deployplan.ForeignVMError
 	if stderrors.As(err, &foreign) {
-		return foreignVMResult(foreign.Name, foreign.ID, foreign.Status)
+		return deployApplyForeignVMResult(foreign.Name, foreign.ID, foreign.Status, continuedID)
 	}
 	var gone *deployplan.ContinuedVMGoneError
 	if stderrors.As(err, &gone) {
-		return errResult(continuedVMGoneError("deploy_apply", gone.ID, cli)), true
+		return s.deployApplyErr(continuedVMGoneError("deploy_apply", gone.ID, cli), firstNonEmptyStr(gone.ID, continuedID)), true
 	}
 	var mismatch *deployplan.ContinuedVMNameMismatchError
 	if stderrors.As(err, &mismatch) {
-		return errResult(continuedVMNameMismatchError("deploy_apply", mismatch.ID, mismatch.ActualName, mismatch.WantName, cli)), true
+		return s.deployApplyErr(continuedVMNameMismatchError("deploy_apply", mismatch.ID, mismatch.ActualName, mismatch.WantName, cli), firstNonEmptyStr(mismatch.ID, continuedID)), true
 	}
 	var fipApproval *deployplan.FloatingIPApprovalRequiredError
 	if stderrors.As(err, &fipApproval) {
@@ -1200,10 +1254,18 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		}
 		previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 		s.recordPreviewTarget(previewSession, previewKey, updatedTarget)
-		s.persistPlanContinuation(eng.StateDir, plan, &deployplan.ContinuationBinding{
+		nextCont := &deployplan.ContinuationBinding{
 			VMID:           targetVM,
 			AllowCreateFIP: allowCreateFIPPtr(true),
-		})
+		}
+		if plan.Continuation != nil && plan.Continuation.VMID == targetVM {
+			nextCont.CreatedByPlan = plan.Continuation.CreatedByPlan
+			nextCont.Description = plan.Continuation.Description
+		}
+		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == targetVM {
+			nextCont.CreatedByPlan = true
+		}
+		s.persistPlanContinuation(eng.StateDir, plan, nextCont)
 		return toJSON(updated), true
 	}
 
@@ -1240,6 +1302,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, quoteCloud(res.VMID), rerr)
 				}
 			}
+			persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
 			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
 			if res.Status == "partial" {
 				fields["status"] = "partial"
@@ -1250,10 +1313,18 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			if note := strings.TrimSpace(access.note()); note != "" {
 				fields["note"] = note
 			}
-		} else if (access.fileID != "" || access.password != "") && !removeFile {
-			fields = access.fields(map[string]any{"plan_id": planID})
-			if note := strings.TrimSpace(access.note()); note != "" {
-				fields["note"] = note
+		} else {
+			if (access.fileID != "" || access.password != "") && !removeFile {
+				fields = access.fields(map[string]any{"plan_id": planID})
+				if note := strings.TrimSpace(access.note()); note != "" {
+					fields["note"] = note
+				}
+			}
+			if isUUID(continuedID) && (!s.projectBound || (clierrors.Reason(err) != clierrors.CodeNotFound && clierrors.Reason(err) != clierrors.CodeConfigInvalid)) {
+				if fields == nil {
+					fields = map[string]any{}
+				}
+				fields["vm_id"] = continuedID
 			}
 		}
 		return errAnswer(err, fields), true
@@ -1292,8 +1363,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			deployplan.Delete(eng.StateDir, planID)
 			_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 			s.clearPreviewTarget(previewKey)
+		} else {
+			persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
 		}
 	case "creating":
+		persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
 		// Cut by the call's budget or wait=false: not an error, the state
 		// so far and the plan to repeat, which finishes the VM (D69).
 		out := access.fields(map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
@@ -1314,12 +1388,14 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			deployApplyErrorHint(res.VMID, cli)),
 			access.fields(map[string]any{"vm_id": res.VMID})), true
 	case "timeout":
+		persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
 		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
 		hint := deployApplyTimeoutHint(planID, res.VMID, cli)
 		hint += access.note()
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 			i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", safeVMID(res.VMID), res.Note), hint), fields), true
 	default:
+		persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
 		// An adopted VM that is stopped (or stopping, shut off, …) does not
 		// start by itself: retrying the plan would answer the same.
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,

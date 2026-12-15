@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -103,6 +104,14 @@ type ContinuationBinding struct {
 	VMID           string `json:"vm_id,omitempty"`
 	FloatingIPID   string `json:"floating_ip_id,omitempty"`
 	AllowCreateFIP *bool  `json:"allow_create_fip,omitempty"`
+	// CreatedByPlan records that this folder's evo created VMID for this plan
+	// (proven by CreateVM acceptance or a verified local deployment record of
+	// this plan, never by an unverified caller-supplied vm_id argument).
+	CreatedByPlan bool `json:"created_by_plan,omitempty"`
+	// Description holds the creation marker sent in CreateVMRequest when this
+	// plan created VMID, used to cross-check cloud attributes if local state
+	// is removed before continuation completes.
+	Description string `json:"description,omitempty"`
 }
 
 // Plan is a fully-resolved, costed deploy plan.
@@ -330,6 +339,71 @@ func Gone(stateDir, planID string) bool {
 	}
 	_, err := os.Stat(filepath.Join(plansPath(stateDir), planID+".json"))
 	return os.IsNotExist(err)
+}
+
+// ListContinuationPlans returns saved unfinished plans in stateDir whose
+// project satisfies admits (when non-nil) and that carry a valid continuation
+// VM UUID. Unreadable, corrupt, or non-matching plan files are skipped.
+func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, error) {
+	entries, err := os.ReadDir(plansPath(stateDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	read := os.ReadFile
+	if admits != nil {
+		read = config.ReadFileNoFollow
+	}
+	var out []*Plan
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		planID := strings.TrimSuffix(name, ".json")
+		if !validPlanID(planID) {
+			continue
+		}
+		data, rerr := read(filepath.Join(plansPath(stateDir), name))
+		if rerr != nil {
+			continue
+		}
+		if admits != nil {
+			var owner struct {
+				PlanID    string `json:"plan_id"`
+				ProjectID string `json:"project_id"`
+			}
+			if json.Unmarshal(data, &owner) != nil || owner.PlanID != planID || !admits(owner.ProjectID) {
+				continue
+			}
+		}
+		var p Plan
+		if json.Unmarshal(data, &p) != nil || p.PlanID != planID {
+			continue
+		}
+		if p.Continuation == nil || !projectscope.IsUUID(p.Continuation.VMID) {
+			continue
+		}
+		if admits != nil {
+			p.ProjectID = projectscope.Canonical(p.ProjectID)
+		}
+		out = append(out, &p)
+	}
+	slices.SortFunc(out, func(a, b *Plan) int {
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			if a.CreatedAt.After(b.CreatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.PlanID, b.PlanID)
+	})
+	return out, nil
 }
 
 // Delete removes a plan file (best-effort; called after a successful apply).
