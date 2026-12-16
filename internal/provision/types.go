@@ -1004,19 +1004,64 @@ func (f FloatingIP) HasResourceIdentity(expectedID string) bool {
 	return strings.TrimSpace(f.ID) != "" && (strings.TrimSpace(expectedID) == "" || SameFloatingIPID(f.ID, expectedID)) && f.EffectiveState() != ""
 }
 
-// BoundElsewhere reports whether f is bound to a NAT gateway, carries
-// conflicting structured VM identifiers, names a different VM, or names a
-// different interface than ifaceID.
+// OwnerRefsConsistentWithVM reports whether every structural owner reference
+// on f (nat_gateway, vm, interface.vm_id, interface.vm, interface.nat_gateway)
+// is consistent with vmID and free of foreign, conflicting, or malformed
+// non-empty owner references.
+func (f FloatingIP) OwnerRefsConsistentWithVM(vmID string) bool {
+	if vmID == "" || f.OnNATGateway() {
+		return false
+	}
+	if !isEmptyRaw(f.VM) {
+		id, ok := parseRawID(f.VM)
+		if !ok || id != vmID {
+			return false
+		}
+	}
+	if !isEmptyRaw(f.Interface) {
+		var str string
+		if json.Unmarshal(f.Interface, &str) != nil {
+			var obj struct {
+				VMID       string          `json:"vm_id"`
+				VM         json.RawMessage `json:"vm"`
+				NATGateway json.RawMessage `json:"nat_gateway"`
+			}
+			if json.Unmarshal(f.Interface, &obj) != nil {
+				return false
+			}
+			if !isEmptyRaw(obj.NATGateway) {
+				return false
+			}
+			if id := strings.TrimSpace(obj.VMID); id != "" && id != vmID {
+				return false
+			}
+			if !isEmptyRaw(obj.VM) {
+				id, ok := parseRawID(obj.VM)
+				if !ok || id != vmID {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// BoundElsewhere reports whether f is bound to a NAT gateway (including via
+// interface.nat_gateway), carries conflicting or malformed structured owner
+// references, names a different VM, or names a different interface than ifaceID.
 func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
 	if f.OnNATGateway() {
 		return true
 	}
-	vmIDs := f.BoundVMIDs()
-	if len(vmIDs) > 1 {
-		return true
-	}
-	if len(vmIDs) == 1 && vmIDs[0] != vmID {
-		return true
+	if vmID != "" {
+		if !f.OwnerRefsConsistentWithVM(vmID) {
+			return true
+		}
+	} else {
+		vmIDs := f.BoundVMIDs()
+		if len(vmIDs) > 1 {
+			return true
+		}
 	}
 	if gotIface := f.BoundInterfaceID(); gotIface != "" && ifaceID != "" && gotIface != ifaceID {
 		return true
@@ -1028,7 +1073,7 @@ func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
 // interface ifaceID) in an explicit active/in_use state with matching FIP ID
 // and mutually consistent structured VM and interface identifiers.
 func (f FloatingIP) ConfirmedOnVM(expectedFIPID, vmID, ifaceID string) bool {
-	if f.OnNATGateway() || strings.TrimSpace(f.ID) == "" {
+	if vmID == "" || !f.OwnerRefsConsistentWithVM(vmID) || strings.TrimSpace(f.ID) == "" {
 		return false
 	}
 	if strings.TrimSpace(expectedFIPID) != "" && !SameFloatingIPID(f.ID, expectedFIPID) {
@@ -1093,8 +1138,23 @@ func (f FloatingIP) Pending() bool {
 	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (st == "creating" || st == "attaching")
 }
 
-// OnNATGateway reports an address bound to a SNAT gateway.
-func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
+// OnNATGateway reports an address bound to a SNAT gateway, either directly
+// via nat_gateway or via a nested interface.nat_gateway reference.
+func (f FloatingIP) OnNATGateway() bool {
+	if !isEmptyRaw(f.NATGateway) {
+		return true
+	}
+	trimmed := bytes.TrimSpace(f.Interface)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var obj struct {
+			NATGateway json.RawMessage `json:"nat_gateway"`
+		}
+		if json.Unmarshal(trimmed, &obj) == nil && !isEmptyRaw(obj.NATGateway) {
+			return true
+		}
+	}
+	return false
+}
 
 // Available reports whether this floating IP can be attached to a new VM.
 // Mirrors the Python reference: state=="available", or no interface/vm bound

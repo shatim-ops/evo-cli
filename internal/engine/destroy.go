@@ -939,53 +939,20 @@ var errFloatingIPReleaseUnconfirmed = i18n.Err("floating IP release not confirme
 // no contradictory foreign owner. Incomplete cards (such as only an ID with
 // empty state) are refused.
 func unconfirmedFIPDeletable(f *provision.FloatingIP, vmID string) bool {
-	if f == nil || f.OnNATGateway() || f.State == "" || f.State == "deleting" || strings.HasPrefix(f.State, "error") {
+	if f == nil || f.OnNATGateway() {
 		return false
 	}
-	if f.State == "available" {
+	st := f.EffectiveState()
+	if st == "" || st == "deleting" || strings.HasPrefix(st, "error") {
+		return false
+	}
+	if st == "available" {
 		return !f.Bound()
 	}
 	if vmID == "" || !f.BoundTo(vmID) || !fipOwnerRefsConsistentWithVM(f, vmID) {
 		return false
 	}
-	return f.State == "in_use" || f.State == "active" || f.State == "down" || f.State == "detaching"
-}
-
-func isEmptyRawMsg(raw json.RawMessage) bool {
-	s := strings.TrimSpace(string(raw))
-	return s == "" || s == "null" || s == `""` || s == "{}" || s == "[]"
-}
-
-// ifaceRefsConsistentWithVM reports whether every owner reference carried
-// inside a floating IP's interface field is consistent with vmID (no foreign
-// or conflicting vm_id / vm reference, no unparseable non-empty vm reference,
-// and no NAT gateway reference).
-func ifaceRefsConsistentWithVM(raw json.RawMessage, vmID string) bool {
-	if isEmptyRawMsg(raw) {
-		return true
-	}
-	var str string
-	if json.Unmarshal(raw, &str) == nil {
-		return true
-	}
-	var obj struct {
-		VMID       string          `json:"vm_id"`
-		VM         json.RawMessage `json:"vm"`
-		NATGateway json.RawMessage `json:"nat_gateway"`
-	}
-	if json.Unmarshal(raw, &obj) != nil {
-		return false
-	}
-	if !isEmptyRawMsg(obj.NATGateway) {
-		return false
-	}
-	if id := strings.TrimSpace(obj.VMID); id != "" && id != vmID {
-		return false
-	}
-	if !isEmptyRawMsg(obj.VM) && rawRefID(obj.VM) != vmID {
-		return false
-	}
-	return true
+	return st == "in_use" || st == "active" || st == "down" || st == "detaching"
 }
 
 // An accepted DELETE can leave the address billed. A definite GET 404 on

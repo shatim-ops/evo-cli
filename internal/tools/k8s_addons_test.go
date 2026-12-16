@@ -464,7 +464,7 @@ func TestK8sAddAddon_FailedOperationKeepsID(t *testing.T) {
 		created: `{"id":"op-3","done":true,"error":{"code":9,"message":"addon install failed"}}`}
 	r := addonRegistry(t, f)
 	m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{"cluster_id": addonCluster, "name": "cert-manager", "confirmed": true})
-	if !isErr || m["operation_id"] != "op-3" || m["reason"] != "API_ERROR" || !strings.Contains(m["error"].(string), "addon install failed") {
+	if !isErr || m["operation_id"] != "op-3" || m["reason"] != clierrors.CodeUsage || !strings.Contains(m["error"].(string), "addon install failed") {
 		t.Fatalf("answer: %s", text)
 	}
 	if strings.Contains(m["error"].(string), `{"code":9`) {
@@ -497,8 +497,8 @@ func TestK8sAddAddon_FailedOperation_SanitizedAndAPIError_RUEN(t *testing.T) {
 			if !isErr {
 				t.Fatalf("expected error, got %s", text)
 			}
-			if m["reason"] != "API_ERROR" {
-				t.Errorf("reason = %v, want API_ERROR (%s)", m["reason"], text)
+			if m["reason"] != clierrors.CodeUsage {
+				t.Errorf("reason = %v, want %s (%s)", m["reason"], clierrors.CodeUsage, text)
 			}
 			if m["operation_id"] != "op-3" {
 				t.Errorf("operation_id = %v, want op-3 (%s)", m["operation_id"], text)

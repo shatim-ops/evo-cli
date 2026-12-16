@@ -2247,11 +2247,13 @@ func (s *Registry) deployAnswerWithOptions(ctx context.Context, args map[string]
 				return "", err
 			}
 			answer["port_rules"] = ports
-			if probed, reach := eng.ReachSSH(ctx, rec.VMIP); probed {
-				answer["ssh_reachable"] = reach == nil
-				if reach != nil {
-					answer["ssh_probe_error"] = engine.SSHProbeClass(reach)
-					answer["warnings"] = []string{engine.SSHUnreachable(rec.VMIP, reach)}
+			if rec.Status != "creating" {
+				if probed, reach := eng.ReachSSH(ctx, rec.VMIP); probed {
+					answer["ssh_reachable"] = reach == nil
+					if reach != nil {
+						answer["ssh_probe_error"] = engine.SSHProbeClass(reach)
+						answer["warnings"] = []string{engine.SSHUnreachable(rec.VMIP, reach)}
+					}
 				}
 			}
 		}

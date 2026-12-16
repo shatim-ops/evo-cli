@@ -406,7 +406,12 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			if rec.FloatingIPID == "" || (old.FloatingIPID != "" && !res.FIPConfirmed) {
 				rec.FloatingIPID = old.FloatingIPID
 			}
-			if rec.VMIP == "" && res.Status != "partial" {
+			// Keep FloatingIPUnconfirmed set across retries until the recorded
+			// floating IP is actually confirmed for this VM.
+			if old.FloatingIPUnconfirmed && (!plan.Network.FloatingIP || !res.FIPConfirmed) {
+				rec.FloatingIPUnconfirmed = true
+			}
+			if rec.VMIP == "" && res.Status != "partial" && !rec.FloatingIPUnconfirmed && !(plan.Network.FloatingIP && !res.FIPConfirmed) {
 				rec.VMIP = old.VMIP
 			}
 			if rec.SecurityGroupID == "" {
@@ -414,6 +419,9 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			}
 			rec.SecurityGroupPorts = mergeStrings(old.SecurityGroupPorts, rec.SecurityGroupPorts)
 			rec.OpenedRules = mergeRules(old.OpenedRules, rec.OpenedRules)
+		}
+		if plan.Network.FloatingIP && !res.FIPConfirmed && rec.FloatingIPID != "" {
+			rec.FloatingIPUnconfirmed = true
 		}
 		if fileID != "" {
 			sameRuleOwner, knownRuleOwner := oldRuleOwner.MatchRuleOwner(rec.CreatedBy)

@@ -2471,6 +2471,13 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 				}},
 				wantOK: true,
 			},
+			{
+				name: "confirmed_direct_ip_interface_succeeds",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-direct", Type: "direct_ip", IPAddress: ip, Primary: true, State: "created",
+				}},
+				wantOK: true,
+			},
 		} {
 			t.Run(status+"/"+tc.name, func(t *testing.T) {
 				cloud := &mockCloudAPI{
@@ -2493,6 +2500,11 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 				}
 				dep, connects, uploads := newCountingMockDeployer()
 				eng, dir := newTestEngine(t, cloud, dep)
+				var tcpProbes atomic.Int32
+				eng.SSHDial = func(context.Context, string) error {
+					tcpProbes.Add(1)
+					return nil
+				}
 				opts := newDeployOpts(t, dir)
 				now := time.Now().Add(-time.Minute)
 				sf := &state.File{Version: state.CurrentVersion}
@@ -2513,6 +2525,30 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 					t.Fatal(err)
 				}
 
+				// Preview (--dry-run) must verify ownership before ReachSSH (0 TCP 22 on unconfirmed).
+				dryOpts := opts
+				dryOpts.DryRun = true
+				dryOpts.Yes = false
+				dryErr := eng.Deploy(context.Background(), dryOpts)
+				if tc.wantOK {
+					if dryErr != nil {
+						t.Fatalf("dry-run Deploy err = %v, want nil", dryErr)
+					}
+					if tcpProbes.Load() != 1 {
+						t.Fatalf("dry-run confirmed record tcpProbes = %d, want 1", tcpProbes.Load())
+					}
+					tcpProbes.Store(0)
+				} else {
+					var dryCE *clerrors.CLIError
+					if !stderrors.As(dryErr, &dryCE) || dryCE.Code != clerrors.CodeAPIError || dryCE.Details["status"] != "partial" {
+						t.Fatalf("dry-run Deploy err = %v, want API_ERROR + status=partial", dryErr)
+					}
+					if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+						t.Fatalf("dry-run unproven legacy VMIP caused TCP/SSH: tcpProbes=%d connects=%d uploads=%d", tcpProbes.Load(), connects.Load(), uploads.Load())
+					}
+				}
+
+				// Confirmed deploy must also have 0 TCP 22 on failure and clear rec.VMIP with FloatingIPUnconfirmed=true.
 				err := eng.Deploy(context.Background(), opts)
 				if tc.wantOK {
 					if err != nil {
@@ -2526,8 +2562,12 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 					if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
 						t.Fatalf("Deploy err = %v, want API_ERROR + status=partial", err)
 					}
-					if connects.Load() != 0 || uploads.Load() != 0 {
-						t.Fatalf("unproven legacy VMIP caused SSH/upload: connects=%d uploads=%d", connects.Load(), uploads.Load())
+					if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+						t.Fatalf("unproven legacy VMIP caused TCP/SSH/upload: tcpProbes=%d connects=%d uploads=%d", tcpProbes.Load(), connects.Load(), uploads.Load())
+					}
+					rec := readActive(t, dir)
+					if rec == nil || !rec.FloatingIPUnconfirmed || rec.VMIP != "" {
+						t.Fatalf("state after failed legacy Deploy = %+v, want FloatingIPUnconfirmed=true and VMIP=\"\"", rec)
 					}
 				}
 			})
@@ -3123,5 +3163,113 @@ func TestDeployThenDestroy_AttachConflictingOwnerRefsBlocksSSHAndFIPDelete(t *te
 				}
 			})
 		}
+	}
+}
+
+// Preview (--dry-run and non-interactive confirmation_required) for a reconciled
+// PendingEngineDeployAttempt with a populated IP must perform 0 TCP 22 probes,
+// 0 SSH connects, 0 creates/deletes, and leave state.json and its pending
+// receipt byte-identical.
+func TestDeploy_ReconciledPendingAttemptPreviewSkipsTCP22AndMutatesNothing(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000a303"
+		fipID = "00000000-0000-4000-8000-00000000f303"
+		ip    = "203.0.113.233"
+	)
+
+	for _, dryRun := range []bool{true, false} {
+		mode := "confirmation_required"
+		if dryRun {
+			mode = "dry_run"
+		}
+		t.Run(mode, func(t *testing.T) {
+			var fipCreates, fipDeletes, vmDeletes atomic.Int32
+			var vmName string
+			cloud := &mockCloudAPI{
+				listVMsInProjectFn: func(context.Context, string) ([]*provision.VM, error) {
+					return []*provision.VM{{
+						ID:                  vmID,
+						Name:                vmName,
+						CreationDescription: "attempt-h3",
+						Status:              "running",
+						PublicIP:            ip,
+						CreatedAt:           time.Now(),
+					}}, nil
+				},
+				getVMFn: func(context.Context, string) (*provision.VM, error) {
+					return &provision.VM{ID: vmID, Name: vmName, Status: "running", PublicIP: ip}, nil
+				},
+				createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					fipCreates.Add(1)
+					return nil, stderrors.New("unexpected createFloatingIP")
+				},
+				deleteFloatingIPFn: func(context.Context, string, string) error {
+					fipDeletes.Add(1)
+					return stderrors.New("unexpected deleteFloatingIP")
+				},
+				deleteVMFn: func(context.Context, string) error {
+					vmDeletes.Add(1)
+					return stderrors.New("unexpected deleteVM")
+				},
+			}
+			dep, connects, uploads := newCountingMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			vmName = eng.deployVMName()
+			var tcpProbes atomic.Int32
+			eng.SSHDial = func(context.Context, string) error {
+				tcpProbes.Add(1)
+				return nil
+			}
+			opts := newDeployOpts(t, dir)
+			opts.DryRun = dryRun
+			opts.Yes = false
+			opts.NonInteractive = true
+
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+				Description:  "attempt-h3",
+				ProjectID:    eng.Config.ProjectID,
+				VMName:       vmName,
+				FloatingIPID: fipID,
+				FloatingIP:   ip,
+				Region:       testZoneID,
+				SSHUser:      "ubuntu",
+				ComposePath:  composePath(opts.ComposeFile),
+				ComposeHash:  "old-hash",
+				StartedAt:    time.Now().Add(-time.Minute),
+			}, eng.Maker())
+			statePath := state.DefaultPath(dir)
+			if err := state.Write(statePath, sf); err != nil {
+				t.Fatal(err)
+			}
+			beforeBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = eng.Deploy(context.Background(), opts)
+			if dryRun {
+				if err != nil {
+					t.Fatalf("dry-run Deploy err = %v, want nil", err)
+				}
+			} else if clerrors.Reason(err) != clerrors.CodeConfirmationRequired {
+				t.Fatalf("preview Deploy err = %v, want CONFIRMATION_REQUIRED", err)
+			}
+			if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+				t.Fatalf("preview dialed/connected: tcpProbes=%d connects=%d uploads=%d, want 0/0/0",
+					tcpProbes.Load(), connects.Load(), uploads.Load())
+			}
+			if cloud.createCalled || vmDeletes.Load() != 0 || fipCreates.Load() != 0 || fipDeletes.Load() != 0 {
+				t.Fatalf("preview mutated cloud: createVM=%v deleteVM=%d fipCreates=%d fipDeletes=%d",
+					cloud.createCalled, vmDeletes.Load(), fipCreates.Load(), fipDeletes.Load())
+			}
+			afterBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(afterBytes) != string(beforeBytes) {
+				t.Fatalf("state.json changed on preview:\nbefore=%s\nafter=%s", beforeBytes, afterBytes)
+			}
+		})
 	}
 }

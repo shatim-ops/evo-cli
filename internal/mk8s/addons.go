@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 
-	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 )
@@ -272,18 +271,14 @@ func (c *Client) CreateClusterAddon(ctx context.Context, req CreateClusterAddonR
 				msg += ": " + detail
 			}
 		}
-		return nil, clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying",
-				"%s; установка могла начаться — проверьте дополнения кластера в консоли Cloud.ru перед повтором", msg),
-			"")
+		return nil, fmt.Errorf(i18n.T("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying",
+			"%s; установка могла начаться — проверьте дополнения кластера в консоли Cloud.ru перед повтором"), msg)
 	}
 	if r.Done != nil || r.ResourceID != "" || (r.Status == "" && r.ClusterID == "" && r.AppVersion == "" && r.Name == "") {
 		res := &ClusterAddonResult{OperationID: r.ID, ID: r.ResourceID, Done: r.Done != nil && *r.Done}
 		if len(r.Error) > 0 && string(r.Error) != "null" {
 			detail := c.sanitizeErrorPayload(r.Error)
-			return res, clierrors.New(clierrors.CodeAPIError,
-				i18n.Tf("mk8s operation %s failed: %s", "операция mk8s %s завершилась ошибкой: %s", strconv.Quote(r.ID), detail),
-				"")
+			return res, fmt.Errorf(i18n.T("mk8s operation %s failed: %s", "операция mk8s %s завершилась ошибкой: %s"), strconv.Quote(r.ID), detail)
 		}
 		return res, nil
 	}

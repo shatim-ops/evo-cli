@@ -425,3 +425,95 @@ func TestSameFloatingIPID_CanonicalUUIDComparison(t *testing.T) {
 		}
 	})
 }
+
+func TestFloatingIP_OwnerRefsConsistentWithVM_AndNestedNATGateway(t *testing.T) {
+	const (
+		fipID     = "00000000-0000-4000-8000-00000000f010"
+		targetVM  = "00000000-0000-4000-8000-00000000a010"
+		foreignVM = "00000000-0000-4000-8000-00000000b010"
+		targetIf  = "00000000-0000-4000-8000-00000000c010"
+	)
+
+	cases := []struct {
+		name          string
+		fip           FloatingIP
+		wantNAT       bool
+		wantConsist   bool
+		wantElsewhere bool
+		wantConfirmed bool
+	}{
+		{
+			name: "nested_interface_nat_gateway_rejected",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":"` + targetIf + `","nat_gateway":{"id":"nat-1"}}`),
+			},
+			wantNAT:       true,
+			wantConsist:   false,
+			wantElsewhere: true,
+			wantConfirmed: false,
+		},
+		{
+			name: "conflicting_interface_vm_id_rejected",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":"` + targetIf + `","vm_id":"` + foreignVM + `"}`),
+			},
+			wantNAT:       false,
+			wantConsist:   false,
+			wantElsewhere: true,
+			wantConfirmed: false,
+		},
+		{
+			name: "malformed_non_empty_vm_object_rejected",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"unexpected":"x"}`),
+				Interface: json.RawMessage(`{"id":"` + targetIf + `"}`),
+			},
+			wantNAT:       false,
+			wantConsist:   false,
+			wantElsewhere: true,
+			wantConfirmed: false,
+		},
+		{
+			name: "consistent_target_vm_and_interface_accepted",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":"` + targetIf + `","vm_id":"` + targetVM + `"}`),
+			},
+			wantNAT:       false,
+			wantConsist:   true,
+			wantElsewhere: false,
+			wantConfirmed: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.fip.OnNATGateway(); got != tc.wantNAT {
+				t.Errorf("OnNATGateway() = %v, want %v", got, tc.wantNAT)
+			}
+			if got := tc.fip.OwnerRefsConsistentWithVM(targetVM); got != tc.wantConsist {
+				t.Errorf("OwnerRefsConsistentWithVM() = %v, want %v", got, tc.wantConsist)
+			}
+			if got := tc.fip.BoundElsewhere(targetVM, targetIf); got != tc.wantElsewhere {
+				t.Errorf("BoundElsewhere() = %v, want %v", got, tc.wantElsewhere)
+			}
+			if got := tc.fip.ConfirmedOnVM(fipID, targetVM, targetIf); got != tc.wantConfirmed {
+				t.Errorf("ConfirmedOnVM() = %v, want %v", got, tc.wantConfirmed)
+			}
+		})
+	}
+}

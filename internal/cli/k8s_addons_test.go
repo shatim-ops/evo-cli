@@ -668,8 +668,8 @@ func TestK8sAddAddon_FailedOperation_CLIAndJSON_RUEN(t *testing.T) {
 			}
 			args = append(args, "k8s", "add-addon", addonClusterID, "cert-manager")
 			code, stdout, stderr := runCLI(t, "", args...)
-			if code != clerrors.ExitAPI {
-				t.Fatalf("exit code = %d, want %d (API_ERROR)\nstdout=%s\nstderr=%s", code, clerrors.ExitAPI, stdout, stderr)
+			if code != clerrors.ExitGeneral {
+				t.Fatalf("exit code = %d, want %d (USAGE)\nstdout=%s\nstderr=%s", code, clerrors.ExitGeneral, stdout, stderr)
 			}
 			combined := stdout + "\n" + stderr
 			for _, leak := range []string{bearerCanary, `{"code":9`} {
@@ -694,8 +694,8 @@ func TestK8sAddAddon_FailedOperation_CLIAndJSON_RUEN(t *testing.T) {
 				if err := json.Unmarshal([]byte(last), &env); err != nil {
 					t.Fatalf("invalid JSON error %q: %v", last, err)
 				}
-				if env.Error.Code != clerrors.ExitAPI || env.Error.Reason != clerrors.CodeAPIError {
-					t.Errorf("error = %+v, want code=%d reason=%s", env.Error, clerrors.ExitAPI, clerrors.CodeAPIError)
+				if env.Error.Code != clerrors.ExitGeneral || env.Error.Reason != clerrors.CodeUsage {
+					t.Errorf("error = %+v, want code=%d reason=%s", env.Error, clerrors.ExitGeneral, clerrors.CodeUsage)
 				}
 				if env.Error.Details["operation_id"] != "op-9" {
 					t.Errorf("details.operation_id = %v, want op-9 (raw=%s)", env.Error.Details["operation_id"], stderr)

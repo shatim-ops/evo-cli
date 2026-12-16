@@ -1029,7 +1029,7 @@ func fipUnconfirmedHint(planID, vmID string, cli bool) string {
 		"Проверьте list_floating_ips и повторите %s, когда привязка floating IP подтвердится, либо спросите человека перед удалением ВМ.", i18n.T(retryMCP, retryMCPRU))
 }
 
-func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, planID string, cli bool, okNote string) fipOutcome {
+func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, ifaceState, planID string, cli bool, okNote string) fipOutcome {
 	if f == nil {
 		return fipOutcome{
 			id: expectedID,
@@ -1069,11 +1069,40 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, 
 				fipUnconfirmedHint(planID, vmID, cli)),
 		}
 	}
-	if f.State == "creating" || f.State == "attaching" {
+	ifaceState = strings.TrimSpace(ifaceState)
+	if ifaceState == "detaching" || ifaceState == "deleting" || ifaceState == "available" || strings.HasPrefix(ifaceState, "error") {
+		return fipOutcome{
+			id: fipID,
+			err: clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("floating IP %[1]s on VM %[2]s interface %[3]s is in state %[4]s",
+					"floating IP %[1]s на интерфейсе %[3]s ВМ %[2]s находится в состоянии %[4]s",
+					fipDisplayLabel(fipID, f.IPAddress), strconv.Quote(vmID), strconv.Quote(ifaceID), strconv.Quote(ifaceState)),
+				fipUnconfirmedHint(planID, vmID, cli)),
+		}
+	}
+	st := f.EffectiveState()
+	if st == "detaching" || st == "deleting" || strings.HasPrefix(st, "error") {
+		return fipOutcome{
+			id: fipID,
+			err: clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("floating IP %s attachment to VM %s was not confirmed (state %s)",
+					"привязка floating IP %s к ВМ %s не подтверждена (состояние %s)",
+					fipDisplayLabel(fipID, f.IPAddress), strconv.Quote(vmID), strconv.Quote(st)),
+				fipUnconfirmedHint(planID, vmID, cli)),
+		}
+	}
+	if st == "creating" || st == "attaching" {
 		return fipOutcome{
 			id:       fipID,
 			verified: false,
-			note:     fipPendingNote(fipID, f.State, planID, vmID, cli),
+			note:     fipPendingNote(fipID, st, planID, vmID, cli),
+		}
+	}
+	if ifaceState == "creating" || ifaceState == "attaching" {
+		return fipOutcome{
+			id:       fipID,
+			verified: false,
+			note:     fipPendingNote(fipID, ifaceState, planID, vmID, cli),
 		}
 	}
 	if f.ConfirmedOnVM(fipID, vmID, ifaceID) && f.IPAddress != "" {
@@ -1089,7 +1118,7 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, 
 		err: clierrors.New(clierrors.CodeAPIError,
 			i18n.Tf("floating IP %s attachment to VM %s was not confirmed (state %s)",
 				"привязка floating IP %s к ВМ %s не подтверждена (состояние %s)",
-				fipDisplayLabel(fipID, f.IPAddress), strconv.Quote(vmID), strconv.Quote(f.State)),
+				fipDisplayLabel(fipID, f.IPAddress), strconv.Quote(vmID), strconv.Quote(st)),
 			fipUnconfirmedHint(planID, vmID, cli)),
 	}
 }
@@ -1139,6 +1168,20 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 				i18n.Tf("could not confirm primary interface of VM %s",
 					"не удалось подтвердить основной интерфейс ВМ %s", strconv.Quote(vmID)),
 				primaryUnconfirmedHint(plan.PlanID, vmID, cli), err),
+		}
+	}
+	if detail != nil && strings.TrimSpace(detail.ID) != "" && strings.TrimSpace(detail.ID) != vmID {
+		hint := primaryUnconfirmedHint(plan.PlanID, vmID, cli)
+		if plan.Network.FloatingIP {
+			hint = fipUnconfirmedHint(plan.PlanID, vmID, cli)
+		}
+		return fipOutcome{
+			id: expectedFIPID,
+			err: clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("VM detail response returned ID %s instead of %s",
+					"ответ карточки ВМ вернул ID %s вместо %s",
+					strconv.Quote(detail.ID), strconv.Quote(vmID)),
+				hint),
 		}
 	}
 	if detail == nil || len(detail.Interfaces) == 0 {
@@ -1200,8 +1243,10 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if primaryIface.FloatingIP != nil || strings.TrimSpace(primaryIface.FloatingIPID) != "" {
 		gotID := primaryIface.ResolvedFloatingIPID()
 		ifaceIP := ""
+		ifaceState := ""
 		if primaryIface.FloatingIP != nil {
 			ifaceIP = primaryIface.FloatingIP.IPAddress
+			ifaceState = primaryIface.FloatingIP.State
 		}
 		card, gerr := cloud.GetFloatingIP(ctx, gotID)
 		if gerr != nil {
@@ -1213,7 +1258,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 					fipUnconfirmedHint(plan.PlanID, vmID, cli), gerr),
 			}
 		}
-		return verifyFIPCard(card, firstNonEmpty(expectedFIPID, gotID), vmID, ifaceID, ifaceIP, plan.PlanID, cli,
+		return verifyFIPCard(card, firstNonEmpty(expectedFIPID, gotID), vmID, ifaceID, ifaceIP, ifaceState, plan.PlanID, cli,
 			i18n.T("public IP attached", "публичный IP подключён"))
 	}
 
@@ -1230,7 +1275,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 					fipUnconfirmedHint(plan.PlanID, vmID, cli), gerr),
 			}
 		}
-		return verifyFIPCard(card, expectedFIPID, vmID, ifaceID, "", plan.PlanID, cli,
+		return verifyFIPCard(card, expectedFIPID, vmID, ifaceID, "", "", plan.PlanID, cli,
 			i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)"))
 	}
 
@@ -1240,7 +1285,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// the interface. A free one of the name is an orphan of an earlier VM,
 	// not this VM's public IP (Cursor 1.2.3, A3).
 	own := func(x provision.FloatingIP) bool {
-		return !x.HasConflictingVMIDs() && (x.BoundTo(vmID) || x.BoundTo(ifaceID) || x.Pending())
+		return x.OwnerRefsConsistentWithVM(vmID) && (x.BoundTo(vmID) || x.BoundTo(ifaceID) || x.Pending())
 	}
 	// One an earlier apply asked for with no answer, listed now, is taken:
 	// not a second create (D107; «Риск», conclusion 180, У2).
@@ -1256,11 +1301,11 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		}
 	} else {
 		x = floatingip.Find(ctx, cloud, plan.ProjectID, provision.FitName(plan.VM.Name, "-fip"), func(f provision.FloatingIP) bool {
-			return !f.HasConflictingVMIDs() && (f.BoundTo(vmID) || f.BoundTo(ifaceID))
+			return f.OwnerRefsConsistentWithVM(vmID) && (f.BoundTo(vmID) || f.BoundTo(ifaceID))
 		})
 	}
 	if x != nil {
-		return verifyFIPCard(x, x.ID, vmID, ifaceID, "", plan.PlanID, cli,
+		return verifyFIPCard(x, x.ID, vmID, ifaceID, "", "", plan.PlanID, cli,
 			i18n.T("public IP attached (matched the requested floating IP)",
 				"публичный IP подключён (подтверждён запрошенный floating IP)"))
 	}
@@ -1278,19 +1323,19 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if e == nil && f != nil && f.ID != "" {
 		okNote := i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")
 		if f.BoundElsewhere(vmID, ifaceID) {
-			return verifyFIPCard(f, f.ID, vmID, ifaceID, "", plan.PlanID, cli, okNote)
+			return verifyFIPCard(f, f.ID, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)
 		}
 		if f.ConfirmedOnVM(f.ID, vmID, ifaceID) && f.IPAddress != "" {
 			return fipOutcome{ip: f.IPAddress, id: f.ID, verified: true, note: okNote}
 		}
-		if f.State == "creating" || f.State == "attaching" {
-			return verifyFIPCard(f, f.ID, vmID, ifaceID, "", plan.PlanID, cli, okNote)
+		if st := f.EffectiveState(); st == "creating" || st == "attaching" {
+			return verifyFIPCard(f, f.ID, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)
 		}
 		// Control read when CreateFloatingIP returned an incomplete/unconfirmed card.
 		if cur, gerr := cloud.GetFloatingIP(ctx, f.ID); gerr == nil && cur != nil {
-			return verifyFIPCard(cur, f.ID, vmID, ifaceID, "", plan.PlanID, cli, okNote)
+			return verifyFIPCard(cur, f.ID, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)
 		}
-		return verifyFIPCard(f, f.ID, vmID, ifaceID, "", plan.PlanID, cli, okNote)
+		return verifyFIPCard(f, f.ID, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)
 	}
 	if provision.IsQuotaError(e) {
 		if cli {

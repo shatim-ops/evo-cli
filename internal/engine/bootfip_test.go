@@ -2198,9 +2198,16 @@ func TestDeploy_VerifyExistingVMFloatingIP_AuthTokenErrorAndInternalTimeout(t *t
 		dep := newMockDeployer()
 		eng, _ := newTestEngine(t, cloud, dep)
 		eng.Auth = &mockTokenProvider{err: clerrors.New(clerrors.CodeAuthFailed, "iam denied", "")}
-		rec := &state.DeploymentRecord{VMID: vmUUID, VMIP: vmIP, FloatingIPID: ""}
-		if err := eng.VerifyDeployFloatingIP(context.Background(), rec); err != nil {
-			t.Fatalf("legacy record without FloatingIPID got err = %v, want nil", err)
+		// Unpinned legacy record without SSHHostKeyFingerprint must fail closed on Auth error.
+		unpinned := &state.DeploymentRecord{VMID: vmUUID, VMIP: vmIP, FloatingIPID: ""}
+		var ce *clerrors.CLIError
+		if err := eng.VerifyDeployFloatingIP(context.Background(), unpinned); !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError {
+			t.Fatalf("unpinned legacy record without FloatingIPID got err = %v, want API_ERROR", err)
+		}
+		// Pinned established record keeps compatibility when IAM is unavailable.
+		pinned := &state.DeploymentRecord{VMID: vmUUID, VMIP: vmIP, FloatingIPID: "", SSHHostKeyFingerprint: "SHA256:known"}
+		if err := eng.VerifyDeployFloatingIP(context.Background(), pinned); err != nil {
+			t.Fatalf("pinned legacy record without FloatingIPID got err = %v, want nil", err)
 		}
 	})
 }
@@ -2908,4 +2915,332 @@ func TestWaitBootFIPAndAssignFloatingIP_AmbiguousPrimaryRefused(t *testing.T) {
 			})
 		}
 	}
+}
+
+// When GetFloatingIP returns state=in_use without structured vm or interface
+// ownership, waitBootFIP must NOT treat a matching embedded primary.FloatingIP
+// as proof of ownership: deploy stops before SSH with API_ERROR, status=partial,
+// FloatingIPUnconfirmed=true, VMIP="", and 0 SSH attempts.
+func TestDeploy_WaitBootFIP_InUseWithoutStructuredOwnerButMatchingPrimaryRejected(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000e505"
+		fipUUID = "00000000-0000-4000-8000-00000000f505"
+		ifaceID = "00000000-0000-4000-8000-00000000c505"
+		vmIP    = "192.0.2.155"
+	)
+
+	cloud := &mockCloudAPI{
+		getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+			return &provision.VM{ID: id, Name: "evo-app", Status: "active", PublicIP: vmIP}, nil
+		},
+		getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+			return &provision.VMDetail{
+				ID:    id,
+				Name:  "evo-app",
+				State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID:           ifaceID,
+					Primary:      true,
+					State:        "created",
+					FloatingIPID: fipUUID,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "in_use"},
+				}},
+			}, nil
+		},
+		getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+			// in_use without vm or interface binding.
+			return &provision.FloatingIP{
+				ID:        id,
+				IPAddress: vmIP,
+				State:     "in_use",
+			}, nil
+		},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud, dep)
+	tcpProbes := 0
+	eng.SSHDial = func(context.Context, string) error {
+		tcpProbes++
+		return nil
+	}
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:                    vmUUID,
+		VMID:                  vmUUID,
+		VMName:                "evo-app",
+		VMIP:                  "",
+		FloatingIPID:          fipUUID,
+		FloatingIPUnconfirmed: true,
+		ProjectID:             eng.Config.ProjectID,
+		Region:                testZoneID,
+		SSHUser:               "user1",
+		Status:                "provisioned",
+		ComposeHash:           "old-hash",
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+	var ce *clerrors.CLIError
+	if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+		t.Fatalf("Deploy err = %v, want API_ERROR + status=partial", err)
+	}
+	if tcpProbes != 0 || dep.connectCalled || dep.uploadCalled {
+		t.Fatalf("side effects tcpProbes=%d connect=%v upload=%v, want 0/false/false", tcpProbes, dep.connectCalled, dep.uploadCalled)
+	}
+	rec := readActive(t, dir)
+	if rec == nil || !rec.FloatingIPUnconfirmed || rec.VMIP != "" || rec.FloatingIPID != fipUUID {
+		t.Fatalf("state = %+v, want FloatingIPUnconfirmed=true, VMIP=\"\", FloatingIPID=%s", rec, fipUUID)
+	}
+}
+
+// Reproduces production timing proportions on a 1/100 scale:
+// FIPPollInterval=50ms (5s), FIPSettleTimeout=600ms (60s, 12 polls),
+// PreviewLookupTimeout=200ms (20s), MCP call budget=450ms (45s).
+func TestDeploy_FIPTimingBudgets_DownAndDetaching(t *testing.T) {
+	const (
+		vmUUID    = "00000000-0000-4000-8000-00000000e606"
+		foreignVM = "00000000-0000-4000-8000-00000000b606"
+		fipUUID   = "00000000-0000-4000-8000-00000000f606"
+		ifaceID   = "00000000-0000-4000-8000-00000000c606"
+		vmIP      = "192.0.2.166"
+	)
+	const (
+		scaledPoll    = 50 * time.Millisecond  // 5s / 100
+		scaledSettle  = 600 * time.Millisecond // 60s / 100 (12 polls)
+		scaledPreview = 200 * time.Millisecond // 20s / 100
+		scaledMCP     = 450 * time.Millisecond // 45s / 100
+	)
+	prevPreview := verifyFIPTimeout
+	verifyFIPTimeout = scaledPreview
+	t.Cleanup(func() { verifyFIPTimeout = prevPreview })
+
+	makeDetail := func() *provision.VMDetail {
+		return &provision.VMDetail{
+			ID:    vmUUID,
+			Name:  "evo-app",
+			State: "running",
+			Interfaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				State:        "created",
+				FloatingIPID: fipUUID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "down"},
+			}},
+		}
+	}
+	makeDownFIP := func() *provision.FloatingIP {
+		return &provision.FloatingIP{
+			ID:        fipUUID,
+			IPAddress: vmIP,
+			State:     "down",
+			VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+			Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+		}
+	}
+
+	t.Run("steady_confirmed_down_passes_preview_and_mcp_budget_reaches_ssh", func(t *testing.T) {
+		cloud := &mockCloudAPI{
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active", PublicIP: vmIP}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return makeDetail(), nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				return makeDownFIP(), nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		eng.Timings.FIPPollInterval = scaledPoll
+		eng.Timings.FIPSettleTimeout = scaledSettle
+		eng.until = time.Now().Add(scaledMCP)
+
+		rec := &state.DeploymentRecord{
+			ID: vmUUID, VMID: vmUUID, VMName: "evo-app", VMIP: vmIP, FloatingIPID: fipUUID,
+			FloatingIPUnconfirmed: true, ProjectID: eng.Config.ProjectID, Region: testZoneID,
+			SSHUser: "user1", Status: "provisioned", ComposeHash: "old-hash",
+		}
+		if err := eng.VerifyDeployFloatingIP(context.Background(), rec); err != nil {
+			t.Fatalf("VerifyDeployFloatingIP on steady confirmed down failed within 20s-scaled preview budget: %v", err)
+		}
+
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(*rec)
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		eng.until = time.Now().Add(scaledMCP)
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+			t.Fatalf("Deploy on steady confirmed down failed within 45s-scaled MCP budget: %v", err)
+		}
+		if !dep.connectCalled || !dep.uploadCalled {
+			t.Fatalf("expected SSH deploy on steady confirmed down: connect=%v upload=%v", dep.connectCalled, dep.uploadCalled)
+		}
+	})
+
+	t.Run("down_then_get_error_fails_closed", func(t *testing.T) {
+		var mu sync.Mutex
+		gets := 0
+		cloud := &mockCloudAPI{
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active", PublicIP: vmIP}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return makeDetail(), nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				mu.Lock()
+				gets++
+				n := gets
+				mu.Unlock()
+				if n == 1 {
+					return makeDownFIP(), nil
+				}
+				return nil, clerrors.New(clerrors.CodeAPIError, "502 bad gateway", "")
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		eng.Timings.FIPPollInterval = scaledPoll
+		eng.Timings.FIPSettleTimeout = scaledSettle
+		eng.until = time.Now().Add(scaledMCP)
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmUUID, VMID: vmUUID, VMName: "evo-app", VMIP: vmIP, FloatingIPID: fipUUID,
+			FloatingIPUnconfirmed: true, ProjectID: eng.Config.ProjectID, Region: testZoneID,
+			SSHUser: "user1", Status: "provisioned", ComposeHash: "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("down->GET error err = %v, want API_ERROR + status=partial", err)
+		}
+		if dep.connectCalled || dep.uploadCalled {
+			t.Fatalf("down->GET error reached SSH: connect=%v upload=%v", dep.connectCalled, dep.uploadCalled)
+		}
+	})
+
+	t.Run("down_then_foreign_owner_fails_closed", func(t *testing.T) {
+		var mu sync.Mutex
+		gets := 0
+		cloud := &mockCloudAPI{
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active", PublicIP: vmIP}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return makeDetail(), nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				mu.Lock()
+				gets++
+				n := gets
+				mu.Unlock()
+				if n == 1 {
+					return makeDownFIP(), nil
+				}
+				return &provision.FloatingIP{
+					ID:        fipUUID,
+					IPAddress: vmIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + foreignVM + `"}`),
+				}, nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		eng.Timings.FIPPollInterval = scaledPoll
+		eng.Timings.FIPSettleTimeout = scaledSettle
+		eng.until = time.Now().Add(scaledMCP)
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmUUID, VMID: vmUUID, VMName: "evo-app", VMIP: vmIP, FloatingIPID: fipUUID,
+			FloatingIPUnconfirmed: true, ProjectID: eng.Config.ProjectID, Region: testZoneID,
+			SSHUser: "user1", Status: "provisioned", ComposeHash: "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("down->foreign owner err = %v, want API_ERROR + status=partial", err)
+		}
+		if dep.connectCalled || dep.uploadCalled {
+			t.Fatalf("down->foreign owner reached SSH: connect=%v upload=%v", dep.connectCalled, dep.uploadCalled)
+		}
+	})
+
+	t.Run("steady_detaching_in_mcp_budget_returns_definitive_partial_without_loop", func(t *testing.T) {
+		fipCreates := 0
+		cloud := &mockCloudAPI{
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return &provision.VMDetail{
+					ID:    vmUUID,
+					Name:  "evo-app",
+					State: "running",
+					Interfaces: []provision.VMInterface{{
+						ID:           ifaceID,
+						Primary:      true,
+						State:        "created",
+						FloatingIPID: fipUUID,
+						FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "detaching"},
+					}},
+				}, nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{
+					ID:        fipUUID,
+					IPAddress: vmIP,
+					State:     "detaching",
+					VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+				}, nil
+			},
+			createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				fipCreates++
+				return nil, clerrors.New(clerrors.CodeAPIError, "unexpected createFIP", "")
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		eng.Timings.FIPPollInterval = scaledPoll
+		eng.Timings.FIPSettleTimeout = scaledSettle
+		eng.until = time.Now().Add(scaledMCP)
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmUUID, VMID: vmUUID, VMName: "evo-app", VMIP: "", FloatingIPID: fipUUID,
+			FloatingIPUnconfirmed: true, ProjectID: eng.Config.ProjectID, Region: testZoneID,
+			SSHUser: "user1", Status: "provisioned", ComposeHash: "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		var going *InProgress
+		if stderrors.As(err, &going) {
+			t.Fatalf("steady detaching returned *InProgress (%+v) instead of definitive API_ERROR/partial", going)
+		}
+		var ce *clerrors.CLIError
+		if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+			t.Fatalf("steady detaching err = %v, want API_ERROR + status=partial", err)
+		}
+		if dep.connectCalled || dep.uploadCalled || cloud.createCalled || fipCreates != 0 {
+			t.Fatalf("side effects connect=%v upload=%v createVM=%v createFIP=%d, want false/false/false/0",
+				dep.connectCalled, dep.uploadCalled, cloud.createCalled, fipCreates)
+		}
+		rec := readActive(t, dir)
+		if rec == nil || !rec.FloatingIPUnconfirmed || rec.VMIP != "" || rec.FloatingIPID != fipUUID {
+			t.Fatalf("state = %+v, want FloatingIPUnconfirmed=true, VMIP=\"\", FloatingIPID=%s", rec, fipUUID)
+		}
+	})
 }

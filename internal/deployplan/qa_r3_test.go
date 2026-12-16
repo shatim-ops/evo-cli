@@ -1262,3 +1262,140 @@ func TestEnsureFloatingIP_PrimaryConfirmedBeforeFIPConflictHint(t *testing.T) {
 		}
 	}
 }
+
+type detailIDOverrideCloud struct {
+	explicitPrimaryCreateCloud
+	detailID string
+}
+
+func (c *detailIDOverrideCloud) GetVMDetail(_ context.Context, _ string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:         c.detailID,
+		State:      "running",
+		Interfaces: c.ifaces,
+	}, nil
+}
+
+// deploy_apply must reject mismatched non-empty detail.ID, embedded
+// primary.FloatingIP in detaching/deleting/error* states, and nested
+// interface.nat_gateway references, with 0 TCP/SSH dials, status=partial,
+// empty PublicIP, and FIPConfirmed=false.
+func TestApply_RejectsDetailIDMismatchNestedDetachingAndInterfaceNAT(t *testing.T) {
+	prevDial := DialSSH
+	prevWait := SSHPortWait
+	t.Cleanup(func() {
+		DialSSH = prevDial
+		SSHPortWait = prevWait
+	})
+	SSHPortWait = 20 * time.Millisecond
+
+	const (
+		vmID      = "00000000-0000-4000-8000-00000000a404"
+		otherVMID = "00000000-0000-4000-8000-00000000b404"
+		ifaceID   = "00000000-0000-4000-8000-00000000c404"
+		fipID     = "00000000-0000-4000-8000-00000000f404"
+		planID    = "plan-0123456789c4"
+		fipIP     = "203.0.113.144"
+	)
+
+	cases := []struct {
+		name     string
+		detailID string
+		ifaces   []provision.VMInterface
+		fipCard  *provision.FloatingIP
+	}{
+		{
+			name:     "detail_id_mismatch",
+			detailID: otherVMID,
+			ifaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				Type:         "regular",
+				FloatingIPID: fipID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"},
+			}},
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+			},
+		},
+		{
+			name:     "embedded_primary_fip_detaching",
+			detailID: vmID,
+			ifaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				Type:         "regular",
+				FloatingIPID: fipID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "detaching"},
+			}},
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+			},
+		},
+		{
+			name:     "nested_interface_nat_gateway",
+			detailID: vmID,
+			ifaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				Type:         "regular",
+				FloatingIPID: fipID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"},
+			}},
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `","nat_gateway":{"id":"nat-404"}}`),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dials := 0
+			DialSSH = func(_ context.Context, _ string, _ time.Duration) error {
+				dials++
+				return nil
+			}
+			c := &detailIDOverrideCloud{
+				explicitPrimaryCreateCloud: explicitPrimaryCreateCloud{
+					multiIfaceFIPCloud: multiIfaceFIPCloud{
+						ifaces: tc.ifaces,
+						cards:  map[string]*provision.FloatingIP{fipID: tc.fipCard},
+					},
+					vmID: vmID,
+				},
+				detailID: tc.detailID,
+			}
+			plan := &Plan{
+				PlanID:        planID,
+				ProjectID:     "p-1",
+				Owned:         []string{vmID},
+				VM:            VMSpec{Name: "x"},
+				Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+				RecordedFIPID: fipID,
+				Ports:         []int{80},
+			}
+			res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{})
+			if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("err = %v (reason=%s), want API_ERROR", err, clierrors.Reason(err))
+			}
+			if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != fipID || res.FIPConfirmed || res.SSH != "" {
+				t.Fatalf("res = %+v, want partial with preserved FloatingIPID=%s, empty PublicIP/SSH, FIPConfirmed=false", res, fipID)
+			}
+			if dials != 0 {
+				t.Fatalf("DialSSH called %d times, want 0", dials)
+			}
+		})
+	}
+}

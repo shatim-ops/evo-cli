@@ -1,0 +1,627 @@
+// SPDX-FileCopyrightText: 2026 ООО «Облачные технологии» (Cloud.ru)
+// SPDX-FileContributor: Тимур Шакирбеков
+// SPDX-License-Identifier: Apache-2.0
+
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deploy"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
+)
+
+type applyDestroyGuardCloud struct {
+	*faultCloud
+	mu         sync.Mutex
+	detailID   string
+	ifaceFIP   *provision.IfaceFloatingIP
+	fipCard    *provision.FloatingIP
+	fipGetErr  error
+	deleteFIPs int
+	createFIPs int
+	createVMs  int
+}
+
+func (c *applyDestroyGuardCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.mu.Lock()
+	c.createVMs++
+	c.mu.Unlock()
+	return c.faultCloud.CreateVM(ctx, req)
+}
+
+func (c *applyDestroyGuardCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	c.createFIPs++
+	c.mu.Unlock()
+	return c.faultCloud.CreateFloatingIP(ctx, req)
+}
+
+func (c *applyDestroyGuardCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
+	c.mu.Lock()
+	c.deleteFIPs++
+	c.mu.Unlock()
+	return c.faultCloud.DeleteFloatingIP(ctx, id, projectID)
+}
+
+func (c *applyDestroyGuardCloud) GetFloatingIP(_ context.Context, _ string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fipGetErr != nil {
+		return nil, c.fipGetErr
+	}
+	if c.fipCard == nil {
+		return nil, clierrors.New(clierrors.CodeNotFound, "not found", "")
+	}
+	cp := *c.fipCard
+	return &cp, nil
+}
+
+func (c *applyDestroyGuardCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	d, err := c.faultCloud.GetVMDetail(ctx, id)
+	if err != nil || d == nil {
+		return d, err
+	}
+	c.mu.Lock()
+	detailID := c.detailID
+	ifaceFIP := c.ifaceFIP
+	c.mu.Unlock()
+	if detailID != "" {
+		d.ID = detailID
+	}
+	if ifaceFIP != nil && len(d.Interfaces) > 0 {
+		cp := *ifaceFIP
+		d.Interfaces[0].FloatingIPID = cp.ID
+		d.Interfaces[0].FloatingIP = &cp
+	}
+	return d, nil
+}
+
+// End-to-end deploy_apply -> partial -> state.json -> retry -> first destroy:
+// an unconfirmed floating IP recorded by deploy_apply must persist
+// FloatingIPUnconfirmed=true and VMIP="" across retries so the very first
+// destroy performs 0 DELETE FIP calls and keeps the record/receipt when the
+// FIP belongs to a foreign VM, carries conflicting owner refs, is on a NAT
+// gateway (top-level or interface.nat_gateway), or fails GET.
+func TestDeployApply_UnconfirmedFIPMarksStateAndBlocksFirstDestroy(t *testing.T) {
+	prevDial := deployplan.DialSSH
+	prevWait := deployplan.SSHPortWait
+	t.Cleanup(func() {
+		deployplan.DialSSH = prevDial
+		deployplan.SSHPortWait = prevWait
+	})
+	deployplan.SSHPortWait = 20 * time.Millisecond
+
+	const (
+		fipID     = "00000000-0000-4000-8000-00000000f701"
+		foreignVM = "00000000-0000-4000-8000-00000000b701"
+		fipIP     = "203.0.113.171"
+	)
+
+	cases := []struct {
+		name      string
+		detailID  string
+		ifaceFIP  *provision.IfaceFloatingIP
+		fipCard   func(vmID string) *provision.FloatingIP
+		fipGetErr error
+	}{
+		{
+			name: "foreign_owner",
+			fipCard: func(string) *provision.FloatingIP {
+				return &provision.FloatingIP{
+					ID:        fipID,
+					IPAddress: fipIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + foreignVM + `"}`),
+				}
+			},
+		},
+		{
+			name: "conflicting_owner_refs",
+			fipCard: func(vmID string) *provision.FloatingIP {
+				return &provision.FloatingIP{
+					ID:        fipID,
+					IPAddress: fipIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + faultID(0x40) + `","vm_id":"` + foreignVM + `"}`),
+				}
+			},
+		},
+		{
+			name: "nat_gateway",
+			fipCard: func(vmID string) *provision.FloatingIP {
+				return &provision.FloatingIP{
+					ID:         fipID,
+					IPAddress:  fipIP,
+					State:      "in_use",
+					VM:         json.RawMessage(`{"id":"` + vmID + `"}`),
+					NATGateway: json.RawMessage(`{"id":"nat-1"}`),
+				}
+			},
+		},
+		{
+			name: "interface_nat_gateway",
+			fipCard: func(vmID string) *provision.FloatingIP {
+				return &provision.FloatingIP{
+					ID:        fipID,
+					IPAddress: fipIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + faultID(0x40) + `","nat_gateway":{"id":"nat-nested"}}`),
+				}
+			},
+		},
+		{
+			name:      "get_fip_error",
+			fipGetErr: clierrors.New(clierrors.CodeAPIError, "502 bad gateway", ""),
+		},
+		{
+			name:     "detail_id_mismatch_and_foreign_on_destroy",
+			detailID: foreignVM,
+			ifaceFIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"},
+			fipCard: func(string) *provision.FloatingIP {
+				return &provision.FloatingIP{
+					ID:        fipID,
+					IPAddress: fipIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + foreignVM + `"}`),
+				}
+			},
+		},
+		{
+			name:     "embedded_detaching_and_nat_on_destroy",
+			ifaceFIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "detaching"},
+			fipCard: func(vmID string) *provision.FloatingIP {
+				return &provision.FloatingIP{
+					ID:         fipID,
+					IPAddress:  fipIP,
+					State:      "in_use",
+					VM:         json.RawMessage(`{"id":"` + vmID + `"}`),
+					NATGateway: json.RawMessage(`{"id":"nat-2"}`),
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dials atomic.Int32
+			deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+				dials.Add(1)
+				return nil
+			}
+			base := &faultCloud{}
+			vmID := faultID(0x21)
+			var card *provision.FloatingIP
+			if tc.fipCard != nil {
+				card = tc.fipCard(vmID)
+			}
+			cloud := &applyDestroyGuardCloud{
+				faultCloud: base,
+				detailID:   tc.detailID,
+				ifaceFIP:   tc.ifaceFIP,
+				fipCard:    card,
+				fipGetErr:  tc.fipGetErr,
+			}
+			r, dir := faultToolsRegistryOver(t, cloud)
+
+			plan := withOwnerSSHKey(faultPlan())
+			plan.Network.FloatingIP = true
+			plan.Network.AttachFIPID = fipID
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			base.mu.Lock()
+			base.vms = append(base.vms, faultVM{ID: vmID, Name: plan.VM.Name, Status: "running", CreatedAt: time.Now()})
+			base.mu.Unlock()
+
+			// Initial deploy_apply -> partial.
+			text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{
+				"plan_id":   plan.PlanID,
+				"vm_id":     vmID,
+				"confirmed": true,
+			})
+			if !isErr1 {
+				t.Fatalf("deploy_apply succeeded unexpectedly: %s", text1)
+			}
+			var m1 map[string]any
+			if err := json.Unmarshal([]byte(text1), &m1); err != nil {
+				t.Fatal(err)
+			}
+			if m1["reason"] != clierrors.CodeAPIError || m1["status"] != "partial" {
+				t.Fatalf("deploy_apply answer = %s, want reason=API_ERROR status=partial", text1)
+			}
+			if dials.Load() != 0 {
+				t.Fatalf("DialSSH called %d times, want 0", dials.Load())
+			}
+
+			sf1, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec1 := sf1.FindDeployment(vmID)
+			if rec1 == nil || !rec1.FloatingIPUnconfirmed || rec1.VMIP != "" || rec1.FloatingIPID != fipID {
+				t.Fatalf("state after first deploy_apply = %+v, want FloatingIPUnconfirmed=true, VMIP=\"\", FloatingIPID=%s", rec1, fipID)
+			}
+
+			// Retry deploy_apply -> still partial and MUST preserve FloatingIPUnconfirmed=true.
+			text2, isErr2 := r.handlers["deploy_apply"](context.Background(), map[string]any{
+				"plan_id":   plan.PlanID,
+				"vm_id":     vmID,
+				"confirmed": true,
+			})
+			if !isErr2 {
+				t.Fatalf("retry deploy_apply succeeded unexpectedly: %s", text2)
+			}
+			sf2, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec2 := sf2.FindDeployment(vmID)
+			if rec2 == nil || !rec2.FloatingIPUnconfirmed || rec2.VMIP != "" || rec2.FloatingIPID != fipID {
+				t.Fatalf("state after retry deploy_apply = %+v, want FloatingIPUnconfirmed=true, VMIP=\"\", FloatingIPID=%s", rec2, fipID)
+			}
+
+			// First destroy -> 0 DELETE FIP calls and preserved record/receipt.
+			dText, _ := r.handlers["destroy"](context.Background(), map[string]any{
+				"vm_id":     vmID,
+				"confirmed": true,
+			})
+			cloud.mu.Lock()
+			gotDeletes := cloud.deleteFIPs
+			cloud.mu.Unlock()
+			if gotDeletes != 0 {
+				t.Fatalf("first destroy sent %d DELETE FIP calls, want 0 (answer=%s)", gotDeletes, dText)
+			}
+			sf3, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec3 := sf3.FindDeployment(vmID)
+			if rec3 == nil || rec3.FloatingIPID != fipID || !rec3.FloatingIPUnconfirmed {
+				t.Fatalf("state after first destroy = %+v, want preserved record with FloatingIPID=%s and FloatingIPUnconfirmed=true (answer=%s)", rec3, fipID, dText)
+			}
+		})
+	}
+}
+
+type pendingPreviewCloud struct {
+	*cancelCloud
+	vmID       string
+	vmName     string
+	ip         string
+	createVMs  atomic.Int32
+	createFIPs atomic.Int32
+	deleteVMs  atomic.Int32
+	deleteFIPs atomic.Int32
+}
+
+func (c *pendingPreviewCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{{
+		ID:                  c.vmID,
+		Name:                c.vmName,
+		CreationDescription: "attempt-mcp-h3",
+		Status:              "running",
+		PublicIP:            c.ip,
+		CreatedAt:           time.Now(),
+	}}, nil
+}
+
+func (c *pendingPreviewCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: c.vmName, Status: "running", PublicIP: c.ip}, nil
+}
+
+func (c *pendingPreviewCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+	c.createVMs.Add(1)
+	return nil, errors.New("unexpected CreateVM")
+}
+
+func (c *pendingPreviewCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.createFIPs.Add(1)
+	return nil, errors.New("unexpected CreateFloatingIP")
+}
+
+func (c *pendingPreviewCloud) DeleteVMInProject(context.Context, string, string) error {
+	c.deleteVMs.Add(1)
+	return errors.New("unexpected DeleteVM")
+}
+
+func (c *pendingPreviewCloud) DeleteFloatingIP(context.Context, string, string) error {
+	c.deleteFIPs.Add(1)
+	return errors.New("unexpected DeleteFloatingIP")
+}
+
+// MCP deploy preview for a reconciled PendingEngineDeployAttempt with a
+// populated IP must skip TCP 22 (ReachSSH), return a preview without error,
+// perform 0 creates/deletes, and leave state.json and its receipt unchanged.
+func TestMCPDeploy_ReconciledPendingAttemptPreviewZeroTCP22AndReadOnly(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000a703"
+		fipID = "00000000-0000-4000-8000-00000000f703"
+		ip    = "203.0.113.234"
+	)
+	dir := t.TempDir()
+	compose := writeTestCompose(t)
+	tmpEng := &engine.Engine{
+		Config:   config.Config{ProjectID: faultProject, Region: faultZone, ImageID: faultImage, KeyID: "k", Secret: "s", ComposeFile: compose},
+		StateDir: dir,
+	}
+	preview, perr := tmpEng.DeployPreview(context.Background(), "")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	vmName := preview.Name
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+		Description:  "attempt-mcp-h3",
+		ProjectID:    faultProject,
+		VMName:       vmName,
+		FloatingIPID: fipID,
+		FloatingIP:   ip,
+		Region:       faultZone,
+		SSHUser:      "ubuntu",
+		ComposePath:  compose,
+		ComposeHash:  "old-hash",
+		StartedAt:    time.Now().Add(-time.Minute),
+	}, tmpEng.Maker())
+	statePath := state.DefaultPath(dir)
+	if err := state.Write(statePath, sf); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cloud := &pendingPreviewCloud{
+		cancelCloud: &cancelCloud{cancel: func() {}},
+		vmID:        vmID,
+		vmName:      vmName,
+		ip:          ip,
+	}
+	var tcpProbes atomic.Int32
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		return &engine.Engine{
+			Config:   config.Config{ProjectID: faultProject, Region: faultZone, ImageID: faultImage, KeyID: "k", Secret: "s", ComposeFile: compose},
+			Auth:     staticToken{},
+			Cloud:    cloud,
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: dir,
+			SSHDial: func(context.Context, string) error {
+				tcpProbes.Add(1)
+				return nil
+			},
+		}, nil
+	})
+	r.SetStateDir(dir)
+
+	text, isErr := r.handlers["deploy"](context.Background(), map[string]any{})
+	if !isErr {
+		// confirmation_required sets isErr=true in MCP; check decoded status either way.
+	}
+	var ans map[string]any
+	if err := json.Unmarshal([]byte(text), &ans); err != nil {
+		t.Fatalf("deploy preview invalid JSON: %s (%v)", text, err)
+	}
+	if ans["status"] != "confirmation_required" || ans["update"] != true || ans["vm_id"] != vmID {
+		t.Fatalf("deploy preview = %s, want confirmation_required update for %s", text, vmID)
+	}
+	if _, hasReach := ans["ssh_reachable"]; hasReach {
+		t.Fatalf("creating preview must not report ssh_reachable: %s", text)
+	}
+	if tcpProbes.Load() != 0 {
+		t.Fatalf("MCP preview dialed TCP 22 %d times, want 0", tcpProbes.Load())
+	}
+	if cloud.createVMs.Load() != 0 || cloud.createFIPs.Load() != 0 || cloud.deleteVMs.Load() != 0 || cloud.deleteFIPs.Load() != 0 {
+		t.Fatalf("MCP preview mutated cloud: createVM=%d createFIP=%d deleteVM=%d deleteFIP=%d",
+			cloud.createVMs.Load(), cloud.createFIPs.Load(), cloud.deleteVMs.Load(), cloud.deleteFIPs.Load())
+	}
+	afterBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(beforeBytes) {
+		t.Fatalf("state.json mutated during MCP preview:\nbefore=%s\nafter=%s", beforeBytes, afterBytes)
+	}
+}
+
+type mcpBudgetFIPCloud struct {
+	*faultCloud
+	fipState   string
+	fipID      string
+	vmID       string
+	ifaceID    string
+	ip         string
+	createFIPs atomic.Int32
+	createVMs  atomic.Int32
+}
+
+func (c *mcpBudgetFIPCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.createVMs.Add(1)
+	return c.faultCloud.CreateVM(ctx, req)
+}
+
+func (c *mcpBudgetFIPCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.createFIPs.Add(1)
+	return c.faultCloud.CreateFloatingIP(ctx, req)
+}
+
+func (c *mcpBudgetFIPCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: "evo-app", Status: "active"}, nil
+}
+
+func (c *mcpBudgetFIPCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:    id,
+		Name:  "evo-app",
+		State: "running",
+		Interfaces: []provision.VMInterface{{
+			ID:           c.ifaceID,
+			Primary:      true,
+			State:        "created",
+			FloatingIPID: c.fipID,
+			FloatingIP:   &provision.IfaceFloatingIP{ID: c.fipID, IPAddress: c.ip, State: c.fipState},
+		}},
+	}, nil
+}
+
+func (c *mcpBudgetFIPCloud) GetFloatingIP(_ context.Context, _ string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        c.fipID,
+		IPAddress: c.ip,
+		State:     c.fipState,
+		VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+		Interface: json.RawMessage(`{"id":"` + c.ifaceID + `"}`),
+	}, nil
+}
+
+type countingMCPDeployer struct {
+	faultDeployer
+	connects atomic.Int32
+	uploads  atomic.Int32
+}
+
+func (d *countingMCPDeployer) Connect(ctx context.Context, host string, port int, user string, keyPEM []byte, hostKeyFP string) error {
+	d.connects.Add(1)
+	return d.faultDeployer.Connect(ctx, host, port, user, keyPEM, hostKeyFP)
+}
+
+func (d *countingMCPDeployer) Upload(ctx context.Context, files []deploy.FileEntry) error {
+	d.uploads.Add(1)
+	return d.faultDeployer.Upload(ctx, files)
+}
+
+// MCP deploy under scaled 45s call budget (50ms poll, 600ms settle, 450ms call
+// budget) must return definitive API_ERROR/partial on steady detaching (never
+// looping in status=deploying) and succeed to SSH on steady confirmed down.
+func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-00000000a706"
+		fipID   = "00000000-0000-4000-8000-00000000f706"
+		ifaceID = "00000000-0000-4000-8000-00000000c706"
+		ip      = "203.0.113.176"
+	)
+	const (
+		scaledPoll   = 50 * time.Millisecond  // 5s / 100
+		scaledSettle = 600 * time.Millisecond // 60s / 100
+		scaledBudget = 450 * time.Millisecond // 45s / 100
+	)
+
+	runCase := func(t *testing.T, fipState string, vmIP string) (map[string]any, bool, *mcpBudgetFIPCloud, *countingMCPDeployer, string) {
+		t.Helper()
+		faultToolsIsolate(t)
+		dir := t.TempDir()
+		compose := writeTestCompose(t)
+		cloud := &mcpBudgetFIPCloud{
+			faultCloud: &faultCloud{},
+			fipState:   fipState,
+			fipID:      fipID,
+			vmID:       vmID,
+			ifaceID:    ifaceID,
+			ip:         ip,
+		}
+		dep := &countingMCPDeployer{}
+		timings := faultToolsTimings()
+		timings.FIPPollInterval = scaledPoll
+		timings.FIPSettleTimeout = scaledSettle
+
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			var buf bytes.Buffer
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID:   faultProject,
+					Region:      faultZone,
+					ImageID:     faultImage,
+					Flavor:      "low-1-1",
+					KeyID:       "k",
+					Secret:      "s",
+					ComposeFile: compose,
+				},
+				Auth:      staticToken{},
+				Cloud:     cloud,
+				Deployer:  dep,
+				Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+				Timings:   timings,
+			}, nil
+		})
+		r.SetStateDir(dir)
+		r.SetCallBudget(scaledBudget)
+
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:                    vmID,
+			VMID:                  vmID,
+			VMName:                "evo-app",
+			VMIP:                  vmIP,
+			FloatingIPID:          fipID,
+			FloatingIPUnconfirmed: true,
+			ProjectID:             faultProject,
+			Region:                faultZone,
+			SSHUser:               "ubuntu",
+			Status:                "provisioned",
+			ComposePath:           compose,
+			ComposeHash:           "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		text, isErr := r.handlers["deploy"](context.Background(), map[string]any{"confirmed": true})
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(text), &ans); err != nil {
+			t.Fatalf("deploy invalid JSON: %s (%v)", text, err)
+		}
+		return ans, isErr, cloud, dep, dir
+	}
+
+	t.Run("steady_detaching_returns_definitive_api_error_partial", func(t *testing.T) {
+		ans, isErr, cloud, dep, dir := runCase(t, "detaching", "")
+		if !isErr || ans["reason"] != clierrors.CodeAPIError || ans["status"] != "partial" {
+			t.Fatalf("steady detaching MCP answer = %v (isErr=%v), want isErr=true reason=API_ERROR status=partial (not deploying loop)", ans, isErr)
+		}
+		if dep.connects.Load() != 0 || dep.uploads.Load() != 0 || cloud.createVMs.Load() != 0 || cloud.createFIPs.Load() != 0 {
+			t.Fatalf("side effects connects=%d uploads=%d createVM=%d createFIP=%d, want all 0",
+				dep.connects.Load(), dep.uploads.Load(), cloud.createVMs.Load(), cloud.createFIPs.Load())
+		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := sf.FindDeployment(vmID)
+		if rec == nil || !rec.FloatingIPUnconfirmed || rec.VMIP != "" || rec.FloatingIPID != fipID {
+			t.Fatalf("state = %+v, want FloatingIPUnconfirmed=true, VMIP=\"\", FloatingIPID=%s", rec, fipID)
+		}
+	})
+
+	t.Run("steady_confirmed_down_reaches_ssh_and_succeeds", func(t *testing.T) {
+		ans, isErr, cloud, dep, _ := runCase(t, "down", ip)
+		if isErr {
+			t.Fatalf("steady confirmed down MCP answer failed: %v", ans)
+		}
+		if dep.connects.Load() == 0 || dep.uploads.Load() == 0 {
+			t.Fatalf("steady confirmed down did not reach SSH: connects=%d uploads=%d", dep.connects.Load(), dep.uploads.Load())
+		}
+		if cloud.createVMs.Load() != 0 || cloud.createFIPs.Load() != 0 {
+			t.Fatalf("unexpected creates: createVM=%d createFIP=%d", cloud.createVMs.Load(), cloud.createFIPs.Load())
+		}
+	})
+}

@@ -432,11 +432,11 @@ func TestCreateClusterAddon_FailedOperationSanitizedAndTypedAPIError(t *testing.
 				if err == nil {
 					t.Fatal("expected error, got nil")
 				}
-				if got := clierrors.Reason(err); got != clierrors.CodeAPIError {
-					t.Errorf("reason = %q, want %q (err=%v)", got, clierrors.CodeAPIError, err)
+				if got := clierrors.Reason(err); got != clierrors.ReasonGeneral {
+					t.Errorf("reason = %q, want %q (uncoded legacy contract, err=%v)", got, clierrors.ReasonGeneral, err)
 				}
-				if got := clierrors.ExitCode(err); got != clierrors.ExitAPI {
-					t.Errorf("exit code = %d, want %d (err=%v)", got, clierrors.ExitAPI, err)
+				if got := clierrors.ExitCode(err); got != clierrors.ExitGeneral {
+					t.Errorf("exit code = %d, want %d (err=%v)", got, clierrors.ExitGeneral, err)
 				}
 				if tc.wantOpID != "" && (res == nil || res.OperationID != tc.wantOpID) {
 					t.Errorf("res = %+v, want OperationID=%q", res, tc.wantOpID)
