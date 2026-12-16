@@ -233,9 +233,14 @@ func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
 
 			// MCP deploy (preview and confirmed)
 			srv := parityServers(t).stdio
+			var previewToken string
 			for _, confirmed := range []bool{false, true} {
 				resetState()
-				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
+				callArgs := map[string]any{"confirmed": confirmed}
+				if confirmed && previewToken != "" {
+					callArgs["preview_token"] = previewToken
+				}
+				raw := stdioRaw(t, srv, "deploy", callArgs)
 				reply, _ := roDecode(t, raw)
 				got := parseObject(reply.text)
 				if tc.expectFail {
@@ -254,11 +259,13 @@ func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
 						t.Fatalf("MCP confirmed=%v altered state: %+v", confirmed, rec)
 					}
 				} else {
-					if confirmed && (reply.isErr || got["status"] != "ok") {
+					if !confirmed {
+						if got["status"] != "confirmation_required" {
+							t.Fatalf("MCP preview consistent card unexpected: %s", reply.text)
+						}
+						previewToken, _ = got["preview_token"].(string)
+					} else if reply.isErr || got["status"] != "ok" {
 						t.Fatalf("MCP confirmed consistent card failed: isErr=%v %s", reply.isErr, reply.text)
-					}
-					if !confirmed && got["status"] != "confirmation_required" {
-						t.Fatalf("MCP preview consistent card unexpected: %s", reply.text)
 					}
 				}
 			}
@@ -1741,6 +1748,8 @@ func TestDeploy_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 				iface2Extra := ""
 				if st.vmIP != "" && st.fipID != "" {
 					iface2Extra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
+				} else if st.vmIP != "" {
+					iface2Extra = `,"floating_ip":{"ip_address":"` + vmIP + `","state":"in_use"}`
 				}
 				vmCardJSON := `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[` +
 					`{"id":"` + iface1ID + `","primary":` + strconv.FormatBool(cfg.p1) + `,"state":"created"},` +
@@ -1843,9 +1852,22 @@ func TestDeploy_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 				if st.vmIP != "" {
 					mcpCalls = []bool{false, true}
 				}
+				var previewToken string
 				for _, confirmed := range mcpCalls {
 					resetState()
-					raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
+					callArgs := map[string]any{"confirmed": confirmed}
+					if confirmed {
+						if previewToken == "" {
+							pRaw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": false})
+							pReply, _ := roDecode(t, pRaw)
+							pGot := parseObject(pReply.text)
+							previewToken, _ = pGot["preview_token"].(string)
+						}
+						if previewToken != "" {
+							callArgs["preview_token"] = previewToken
+						}
+					}
+					raw := stdioRaw(t, srv, "deploy", callArgs)
 					reply, _ := roDecode(t, raw)
 					got := parseObject(reply.text)
 					if !cfg.wantOK {
@@ -1859,8 +1881,11 @@ func TestDeploy_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 						if confirmed && (reply.isErr || got["status"] != "ok") {
 							t.Fatalf("MCP confirmed explicit primary failed: isErr=%v %s", reply.isErr, reply.text)
 						}
-						if !confirmed && got["status"] != "confirmation_required" {
-							t.Fatalf("MCP preview explicit primary unexpected: %s", reply.text)
+						if !confirmed {
+							if got["status"] != "confirmation_required" {
+								t.Fatalf("MCP preview explicit primary unexpected: %s", reply.text)
+							}
+							previewToken, _ = got["preview_token"].(string)
 						}
 					}
 				}
@@ -3055,7 +3080,7 @@ func TestLogsAndVerify_AmbiguousPrimaryInterface_CLIAndMCP(t *testing.T) {
 
 			vmCard := `{"id":"` + vmUUID + `","name":"evo-web","state":"running","interfaces":[` +
 				`{"id":"` + iface1ID + `","primary":` + strconv.FormatBool(tc.p1) + `,"state":"created"},` +
-				`{"id":"` + iface2ID + `","primary":` + strconv.FormatBool(tc.p2) + `,"state":"created"}` +
+				`{"id":"` + iface2ID + `","primary":` + strconv.FormatBool(tc.p2) + `,"state":"created","floating_ip":{"ip_address":"127.0.0.1","state":"in_use"}}` +
 				`]}`
 
 			prevEngine := toolEngine

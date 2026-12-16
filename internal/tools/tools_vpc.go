@@ -9,12 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/vpc"
@@ -167,10 +167,12 @@ func (s *Registry) handleVpcRoutes(ctx context.Context, args map[string]any) (st
 	if err != nil {
 		return errResult(err), true
 	}
+	candidates := s.snapshotStandaloneRouteDeletes(ctx, vpcID)
 	items, err := cli.ListRoutes(ctx, vpcID)
 	if err != nil {
 		return errResult(err), true
 	}
+	s.reconcileStandaloneRouteDeletes(ctx, vpcID, items, candidates)
 	out := make([]map[string]any, 0, len(items))
 	for _, m := range items {
 		out = append(out, map[string]any{"id": m["id"], "subnet": m["subnet"], "next_hop_type": m["nextHopType"], "status": m["status"]})
@@ -242,11 +244,19 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 	// added a second route to it (fault matrix, process audit 1.2.1).
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		routes, err := cli.ListRoutes(ctx, vpcID)
+		if err != nil {
+			return nil, err
+		}
+		routes, err = dedupeVpcRoutes(routes)
+		if err != nil {
+			return nil, err
+		}
 		listed := make([]map[string]any, 0, len(routes))
 		for _, r := range routes {
-			listed = append(listed, map[string]any{"id": r["id"], "name": r["subnet"], "status": r["status"]})
+			rawStatus, _, _ := vpc.RouteState(r)
+			listed = append(listed, map[string]any{"id": r["id"], "name": r["subnet"], "status": rawStatus})
 		}
-		return namedResources(listed, err)
+		return namedResources(listed, nil)
 	}
 	existing, err := list(ctx)
 	if err != nil {
@@ -271,17 +281,28 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 			body["description"] = d
 		}
 		op, err := cli.CreateRoute(ctx, vpcID, body)
-		if err != nil || op.ID == "" {
-			if err == nil {
-				err = noID("operation")
-			}
+		var rawOpID, rawResID string
+		if op != nil {
+			rawOpID, rawResID = op.ID, op.ResourceID
+		}
+		if err != nil {
 			return lostCreate(ctx, "vpc_route_create", list, i18n.T("static route", "статический маршрут"), subnet, nil, "vpc_routes vpc_id="+vpcID, fmt.Errorf(i18n.T("create route: %w", "создание маршрута: %w"), err))
 		}
-		out := map[string]any{"status": "creating", "operation_id": op.ID, "note": i18n.T("Async — poll vpc_operation(operation_id).", "Асинхронно — опрашивайте evo vpc operation <operation_id>.")}
-		if op.ResourceID != "" {
-			out["route_id"] = op.ResourceID
+		if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
+			return lostCreate(ctx, "vpc_route_create", list, i18n.T("static route", "статический маршрут"), subnet, nil, "vpc_routes vpc_id="+vpcID, fmt.Errorf(i18n.T("create route: %w", "создание маршрута: %w"), noID("operation")))
 		}
-		nextStep(out, "vpc_operation", map[string]any{"operation_id": op.ID, "wait_seconds": opWaitMaxSeconds})
+		out := map[string]any{"status": "creating", "operation_id": rawOpID}
+		if strings.TrimSpace(rawResID) != "" {
+			out["route_id"] = rawResID
+		}
+		if opID, ok := validCloudUUID(rawOpID); ok {
+			out["operation_id"] = opID
+			out["note"] = i18n.T("Async — poll vpc_operation(operation_id).", "Асинхронно — опрашивайте evo vpc operation <operation_id>.")
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		} else {
+			out["note"] = i18n.T("Async — check static routes with vpc_routes(vpc_id).", "Асинхронно — проверяйте маршруты через evo vpc routes.")
+			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+		}
 		return toJSON(out), false
 	}}, nil
 }
@@ -291,15 +312,56 @@ type routeDeleteView struct {
 	routes []map[string]any
 }
 
-// Scope and complete route list for both the preview and its receipt.
+// dedupeVpcRoutes collapses equivalent paginated duplicates of the same route
+// ID into one entry, while refusing any attribute conflict for the same ID and
+// preserving distinct IDs (including distinct routes sharing a destination CIDR).
+func dedupeVpcRoutes(rows []map[string]any) ([]map[string]any, error) {
+	deduped := make([]map[string]any, 0, len(rows))
+	seen := make(map[string]int, len(rows))
+	for _, row := range rows {
+		id := stringArg(row, "id")
+		if strings.TrimSpace(id) == "" {
+			return nil, pager.Incomplete(i18n.T("a static route has no ID", "у статического маршрута нет ID"))
+		}
+		if _, _, ok := vpc.RouteState(row); !ok {
+			return nil, pager.Incomplete(i18n.Tf(
+				"route %q has conflicting state fields",
+				"маршрут %q содержит противоречивые поля состояния",
+				id,
+			))
+		}
+		if idx, dup := seen[id]; dup {
+			if !vpc.RoutesEquivalent(deduped[idx], row) {
+				return nil, pager.Incomplete(i18n.Tf(
+					"route %q appeared on multiple list pages with conflicting attributes",
+					"маршрут %q встретился на страницах списка с противоречивыми атрибутами",
+					id,
+				))
+			}
+			continue
+		}
+		seen[id] = len(deduped)
+		deduped = append(deduped, row)
+	}
+	return deduped, nil
+}
+
+// Scope and complete deduplicated route list for both the preview and its receipt.
 func routeDeletionView(ctx context.Context, cli *vpc.Client, id string) (routeDeleteView, error) {
-	return onceACall(ctx, "route-delete\x00"+cli.ProjectID()+"\x00"+id, func() (routeDeleteView, error) {
+	return onceACall(ctx, "route-delete\x00"+cli.ProjectID()+"\x00"+projectscope.Canonical(id), func() (routeDeleteView, error) {
 		parent, err := cli.GetVPC(ctx, id)
 		if err != nil {
 			return routeDeleteView{}, err
 		}
 		rows, err := cli.ListRoutes(ctx, id)
-		return routeDeleteView{parent, rows}, err
+		if err != nil {
+			return routeDeleteView{}, err
+		}
+		rows, err = dedupeVpcRoutes(rows)
+		if err != nil {
+			return routeDeleteView{}, err
+		}
+		return routeDeleteView{parent, rows}, nil
 	})
 }
 
@@ -319,9 +381,34 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(view.routes, func(m map[string]any) bool { return m["id"] == routeID }) {
+	var route map[string]any
+	for _, m := range view.routes {
+		if stringArg(m, "id") == routeID {
+			route = m
+			break
+		}
+	}
+	if route == nil {
 		return answered(s.deleteFailed("vpc_route_delete", routeID, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no route %s in VPC %s", "маршрута %s в VPC %s нет", routeID, vpcID), ""))), nil
+	}
+	status, state, ok := vpc.RouteState(route)
+	if !ok {
+		return nil, pager.Incomplete(i18n.Tf(
+			"route %s has conflicting state fields",
+			"маршрут %s содержит противоречивые поля состояния",
+			routeID,
+		))
+	}
+	if statusGone(state) {
+		return answered(s.alreadyDeletedStatus("vpc_route_delete", "", routeID, status)), nil
+	}
+	target := map[string]any{"id": routeID, "vpc_id": vpcID, "status": status}
+	if subnet := stringArg(route, "subnet"); subnet != "" {
+		target["subnet"] = subnet
+	}
+	if deleting := alreadyDeleting(routeID, state, target); deleting != nil {
+		return deleting, nil
 	}
 	preview := map[string]any{"message": i18n.Tf("vpc_route_delete removes static route %s from VPC %s (async).",
 		"vpc_route_delete удаляет статический маршрут %s из VPC %s (асинхронно).", routeID, vpcID)}
@@ -331,12 +418,20 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 		if err != nil {
 			return s.deleteFailed("vpc_route_delete", routeID, fmt.Errorf(i18n.T("delete route: %w", "удаление маршрута: %w"), err))
 		}
+		opID, _ := validCloudUUID(op.ID)
 		if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: op.ID}
-			return deleteOperationRefused(watch, msg, code)
+			diagOpID, _ := validCloudID(op.ID)
+			watch := deleteWatch{tool: "vpc_route_delete", ref: routeID, opID: diagOpID}
+			return deleteOperationRefused(ctx, watch, msg, code)
 		}
-		p.deleteDone = op.ID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
-		return toJSON(map[string]any{"status": "deleting", "route_id": routeID, "operation_id": op.ID}), false
+		p.deleteDone = opID != "" && op.Done && (op.ResourceID == "" || op.ResourceID == routeID)
+		out := map[string]any{"status": "deleting", "route_id": routeID, "operation_id": opID}
+		if opID != "" {
+			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+		} else {
+			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
+		}
+		return toJSON(out), false
 	}
 	return p, nil
 }

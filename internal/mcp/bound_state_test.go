@@ -60,6 +60,27 @@ func (b *stateBackend) GetVM(_ context.Context, id string) (*provision.VM, error
 	return &provision.VM{ID: id, Name: "cloud-" + id, Status: "active"}, nil
 }
 
+func (b *stateBackend) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	iface := provision.VMInterface{
+		ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+	}
+	if len(b.addresses) == 0 {
+		iface.FloatingIP = &provision.IfaceFloatingIP{IPAddress: "192.0.2.10", State: "in_use"}
+	} else {
+		for _, a := range b.addresses {
+			if a != nil && a.BoundTo(id) {
+				iface.FloatingIPID = a.ID
+				iface.FloatingIP = &provision.IfaceFloatingIP{ID: a.ID, IPAddress: a.IPAddress, State: a.State}
+				break
+			}
+		}
+	}
+	return &provision.VMDetail{
+		ID: id, Name: "cloud-" + id, State: "active",
+		Interfaces: []provision.VMInterface{iface},
+	}, nil
+}
+
 func (b *stateBackend) Connect(_ context.Context, host string, _ int, _ string, _ []byte, _ string) error {
 	b.connections = append(b.connections, host)
 	return nil
@@ -126,7 +147,7 @@ func deploymentWorld(t *testing.T, bound bool) *stateWorld {
 }
 
 func localVM(id, project string) state.DeploymentRecord {
-	return state.DeploymentRecord{ID: id, VMID: id, ProjectID: project, VMIP: "192.0.2.10", SSHUser: "user", Status: "running"}
+	return state.DeploymentRecord{ID: id, VMID: id, ProjectID: project, VMIP: "192.0.2.10", SSHUser: "user", SSHHostKeyFingerprint: "SHA256:known", Status: "running"}
 }
 
 func (w *stateWorld) save(rows ...state.DeploymentRecord) {
@@ -280,7 +301,12 @@ func TestProjectDeploymentUpdate(t *testing.T) {
 				if !strings.Contains(preview, "confirmation_required") || !strings.Contains(preview, rec.ID) || !strings.Contains(preview, "does not record") || strings.Contains(preview, "canary") {
 					t.Fatalf("preview: %s", preview)
 				}
+				var pv map[string]any
+				if err := json.Unmarshal([]byte(preview), &pv); err != nil || pv["preview_token"] == "" {
+					t.Fatalf("preview missing preview_token: %s", preview)
+				}
 				args["confirmed"] = true
+				args["preview_token"] = pv["preview_token"]
 				text, failed, stages := w.call(transport, "deploy", args)
 				if failed || !strings.Contains(text, "updated") || strings.Contains(text, "canary") || strings.Contains(text, "compose_path") {
 					t.Fatalf("update: %s", text)
@@ -359,9 +385,14 @@ func TestProjectDeploymentAddressReceipt(t *testing.T) {
 			if !strings.Contains(text, mark.Name) || err != nil || !reflect.DeepEqual(sf.LostFloatingIPs, []state.LostFloatingIP{other, mark}) {
 				t.Fatalf("receipt after question: %s, %+v, %v", text, sf, err)
 			}
+			var pv map[string]any
+			if err := json.Unmarshal([]byte(text), &pv); err != nil || pv["preview_token"] == "" {
+				t.Fatalf("address preview missing preview_token: %s", text)
+			}
 			b := w.backends[stateWest]
 			b.addresses = []*provision.FloatingIP{{ID: mark.ID, Name: mark.Name, VM: json.RawMessage(`{"id":"existing"}`), State: "in_use", IPAddress: "192.0.2.12"}}
 			args["confirmed"] = true
+			args["preview_token"] = pv["preview_token"]
 			text, failed, _ := w.call(transport, "deploy", args)
 			sf, err = state.Read(path)
 			if failed || err != nil || !strings.Contains(text, "updated") || sf.Deployments[0].FloatingIPID != mark.ID || !reflect.DeepEqual(sf.LostFloatingIPs, []state.LostFloatingIP{other}) || b.fipCreates != 0 || !slices.Equal(b.addressProjects, []string{stateWest, stateWest}) {

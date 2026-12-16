@@ -39,7 +39,14 @@ func (r *Registry) networkPreflightError(ctx context.Context, tool string, args 
 	project := projectscope.Canonical(eng.Config.ProjectID)
 	fingerprint := makerFingerprint(eng)
 	for _, dir := range intent.Dirs(root) {
-		for _, in := range intent.Records(dir, func(p string) bool { return projectscope.Canonical(p) == project }) {
+		if ctx.Err() != nil {
+			return errResult(cause)
+		}
+		records, err := intent.ReadRecordsContext(ctx, dir, func(p string) bool { return projectscope.Canonical(p) == project })
+		if err != nil && ctx.Err() != nil {
+			return errResult(cause)
+		}
+		for _, in := range records {
 			if in.Tool != tool || in.Counts && !in.Sent {
 				continue
 			}
@@ -76,8 +83,16 @@ func possiblySameNetworkTarget(in intent.Intent, args map[string]any, region str
 		// Dotted spellings and the zone apex need the missing domain.
 		return oldName == "" || name == "@" || oldName == "@" || strings.Contains(name, ".") || strings.Contains(oldName, ".") || asciiLower(oldName) == name
 	case "snat_create":
+		if name := stringArg(args, "name"); name != "" && in.Name == name {
+			return true
+		}
+		// Match networkTargetsOverlap: a legacy SNAT receipt without a zone
+		// guards only its own name and never blocks unrelated gateways.
+		if in.Target == "" {
+			return false
+		}
 		zone := projectscope.Canonical(firstNonEmptyStr(stringArg(args, "availability_zone_id"), stringArg(args, "zone"), region))
-		return in.Name == stringArg(args, "name") || !projectscope.IsUUID(zone) || in.Target == "" || in.Target == "availability_zone_id="+zone
+		return !projectscope.IsUUID(zone) || canonicalNetworkTarget(in.Target) == "availability_zone_id="+zone
 	}
 	return false
 }

@@ -97,6 +97,7 @@ type mockCloudAPI struct {
 	getCalls     int
 	deletedFIPs  []string
 	releasedFIPs map[string]bool
+	fipVM        map[string]string
 }
 
 func (m *mockCloudAPI) SetToken(t string) {
@@ -126,11 +127,16 @@ func (m *mockCloudAPI) CreateVM(ctx context.Context, req provision.CreateVMReque
 		m.lastVMID = vm.ID
 		for _, iface := range req.Interfaces {
 			if iface.AttachExternalIPID != "" {
-				m.lastFIPID = iface.AttachExternalIPID
-				if m.lastFIPIP == "" {
-					m.lastFIPIP = firstNonEmpty(vm.PublicIP, "127.0.0.1")
+				if m.fipVM == nil {
+					m.fipVM = map[string]string{}
 				}
-				break
+				m.fipVM[iface.AttachExternalIPID] = vm.ID
+				if m.lastFIPID == "" {
+					m.lastFIPID = iface.AttachExternalIPID
+					if m.lastFIPIP == "" {
+						m.lastFIPIP = firstNonEmpty(vm.PublicIP, "127.0.0.1")
+					}
+				}
 			}
 		}
 		m.mu.Unlock()
@@ -323,6 +329,7 @@ func (m *mockCloudAPI) CreateFloatingIP(ctx context.Context, req provision.Creat
 		State:     "available", // a new address is free until a VM takes it
 	}
 	if req.InterfaceID != "" {
+		fip.State = "in_use"
 		fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`)
 		m.mu.Lock()
 		m.lastFIPID = fip.ID
@@ -346,7 +353,9 @@ func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision
 		IPAddress: firstNonEmpty(m.lastFIPIP, "127.0.0.1"),
 		State:     "in_use",
 	}
-	if m.lastVMID != "" {
+	if vmID := m.fipVM[id]; vmID != "" {
+		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+	} else if m.lastVMID != "" {
 		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(m.lastVMID) + `}`)
 	}
 	if m.lastIfaceID != "" {
@@ -363,14 +372,22 @@ func (m *mockCloudAPI) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, 
 		m.lastFIPIP = "127.0.0.1"
 	}
 	ip := m.lastFIPIP
+	vmID := m.fipVM[fipID]
+	if vmID == "" {
+		vmID = m.lastVMID
+	}
 	m.mu.Unlock()
-	return &provision.FloatingIP{
+	fip := &provision.FloatingIP{
 		ID:        fipID,
 		Name:      name,
 		IPAddress: ip,
 		State:     "in_use",
 		Interface: json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`),
-	}, nil
+	}
+	if vmID != "" {
+		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+	}
+	return fip, nil
 }
 
 func (m *mockCloudAPI) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
@@ -752,16 +769,17 @@ func TestDeploy_UpdateDeploy(t *testing.T) {
 		Version: 1,
 		Deployments: []state.DeploymentRecord{
 			{
-				ID:          "vm-existing",
-				VMID:        "vm-existing",
-				VMIP:        "127.0.0.1",
-				VMFlavor:    "small",
-				Region:      "az-1",
-				Status:      "running",
-				SSHUser:     "user1",
-				ComposeHash: "oldhash-different-from-current",
-				CreatedAt:   time.Now().Add(-time.Hour),
-				UpdatedAt:   time.Now().Add(-time.Hour),
+				ID:                    "vm-existing",
+				VMID:                  "vm-existing",
+				VMIP:                  "127.0.0.1",
+				VMFlavor:              "small",
+				Region:                "az-1",
+				Status:                "running",
+				SSHUser:               "user1",
+				SSHHostKeyFingerprint: "SHA256:known",
+				ComposeHash:           "oldhash-different-from-current",
+				CreatedAt:             time.Now().Add(-time.Hour),
+				UpdatedAt:             time.Now().Add(-time.Hour),
 			},
 		},
 	}
@@ -829,16 +847,17 @@ func TestDeploy_NoChanges(t *testing.T) {
 		Version: 1,
 		Deployments: []state.DeploymentRecord{
 			{
-				ID:          "vm-existing",
-				VMID:        "vm-existing",
-				VMIP:        "127.0.0.1",
-				VMFlavor:    "small",
-				Region:      "az-1",
-				Status:      "running",
-				SSHUser:     "user1",
-				ComposeHash: composeHash(),
-				CreatedAt:   time.Now().Add(-time.Hour),
-				UpdatedAt:   time.Now().Add(-time.Hour),
+				ID:                    "vm-existing",
+				VMID:                  "vm-existing",
+				VMIP:                  "127.0.0.1",
+				VMFlavor:              "small",
+				Region:                "az-1",
+				Status:                "running",
+				SSHUser:               "user1",
+				SSHHostKeyFingerprint: "SHA256:known",
+				ComposeHash:           composeHash(),
+				CreatedAt:             time.Now().Add(-time.Hour),
+				UpdatedAt:             time.Now().Add(-time.Hour),
 			},
 		},
 	}
@@ -884,16 +903,17 @@ func TestDeploy_ForceRedeploy(t *testing.T) {
 		Version: 1,
 		Deployments: []state.DeploymentRecord{
 			{
-				ID:          "vm-existing",
-				VMID:        "vm-existing",
-				VMIP:        "127.0.0.1",
-				VMFlavor:    "small",
-				Region:      "az-1",
-				Status:      "running",
-				SSHUser:     "user1",
-				ComposeHash: composeHash(),
-				CreatedAt:   time.Now().Add(-time.Hour),
-				UpdatedAt:   time.Now().Add(-time.Hour),
+				ID:                    "vm-existing",
+				VMID:                  "vm-existing",
+				VMIP:                  "127.0.0.1",
+				VMFlavor:              "small",
+				Region:                "az-1",
+				Status:                "running",
+				SSHUser:               "user1",
+				SSHHostKeyFingerprint: "SHA256:known",
+				ComposeHash:           composeHash(),
+				CreatedAt:             time.Now().Add(-time.Hour),
+				UpdatedAt:             time.Now().Add(-time.Hour),
 			},
 		},
 	}

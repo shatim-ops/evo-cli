@@ -39,8 +39,18 @@ var errNoSize = i18n.Err("no compose file to size the VM by", "нет compose-ф
 // the reads found, an image the project cannot use, or a setting a new VM
 // needs and none gives (DeployInputError).
 func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview, error) {
+	return e.DeployPreviewWithCompose(ctx, cidr, nil)
+}
+
+// DeployPreviewWithCompose builds the create preview using a single pre-parsed
+// Compose snapshot when provided so preview fields and consent hashes share
+// one read of the Compose file.
+func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, project *compose.Project) (*CreatePreview, error) {
 	sf, err := e.ReadDeploymentView()
-	if err != nil || sf.ActiveComposeDeployment() != nil {
+	if err != nil {
+		return nil, e.deployStateError(err)
+	}
+	if sf.ActiveComposeDeployment() != nil {
 		return nil, nil
 	}
 	// What Deploy refuses before its question, the preview refuses in the
@@ -49,9 +59,11 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	// answer — and the zone with the network (previewNetwork). Without the
 	// key the preview shows what is known and names what is missing (D31):
 	// the key is needed to create, not to look.
-	project, err := e.parseCompose(e.Config.ComposeFile)
-	if err != nil {
-		return nil, err
+	if project == nil {
+		project, err = e.parseCompose(e.Config.ComposeFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if e.Config.KeyID != "" && e.Config.Secret != "" {
 		if e.Config.ProjectID == "" {
@@ -77,46 +89,74 @@ func (e *Engine) DeployPreview(ctx context.Context, cidr string) (*CreatePreview
 	// Without a key or a token nothing is read unless a saved plan records a VM.
 	if cfg.KeyID != "" && cfg.Secret != "" && e.Auth != nil && e.Cloud != nil {
 		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
-		tok, terr := e.Auth.Token(lctx)
-		if terr == nil {
-			e.Cloud.SetToken(tok.Value)
+		if len(sf.PendingEngineDeployAttempts(cfg.ProjectID, p.Name)) > 0 {
+			match, rerr := e.resolvePendingDeployAttempt(lctx, sf, cfg.ProjectID, p.Name)
+			if rerr != nil {
+				cancel()
+				return nil, rerr
+			}
+			if match != nil {
+				cancel()
+				return nil, nil
+			}
 			if perr := e.checkSavedPlanVMs(lctx, cfg.ProjectID); perr != nil {
 				cancel()
 				return nil, perr
 			}
-			terr = e.deployNameFree(lctx, cfg.ProjectID, p.Name, sf)
-			if terr != nil && lctx.Err() == nil {
-				cancel()
-				return nil, terr
-			}
+			cancel()
 		} else {
-			plans, perr := e.savedContinuationPlans(cfg.ProjectID)
-			if perr != nil {
-				cancel()
-				return nil, e.savedPlansReadError(perr)
-			}
-			if len(plans) > 0 {
-				cancel()
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
+			tok, terr := e.Auth.Token(lctx)
+			if terr == nil {
+				e.Cloud.SetToken(tok.Value)
+				if perr := e.checkSavedPlanVMs(lctx, cfg.ProjectID); perr != nil {
+					cancel()
+					return nil, perr
 				}
-				code := clerrors.Reason(terr)
-				if code == "" || code == clerrors.ReasonGeneral {
-					code = clerrors.CodeAPIError
+				terr = e.deployNameFree(lctx, cfg.ProjectID, p.Name, sf)
+				if terr != nil && lctx.Err() == nil {
+					cancel()
+					return nil, terr
 				}
-				vmID := plans[0].ContinuationVMID()
-				ce := clerrors.Wrap(code,
-					i18n.Tf("cannot verify whether VM %s from unfinished plan %q still exists; no new VM was created",
-						"не удалось проверить, существует ли ещё ВМ %s из незавершённого плана %q; новая ВМ не создана",
-						quoteCloud(vmID), plans[0].PlanID),
-					i18n.T("Check authentication and inspect the existing VM before retrying deploy.",
-						"Проверьте аутентификацию и состояние существующей ВМ перед повтором deploy."),
-					terr)
-				ce.Details = map[string]any{"vm_id": vmID}
-				return nil, ce
+			} else {
+				plans, perr := e.savedContinuationPlans(cfg.ProjectID)
+				if perr != nil {
+					cancel()
+					return nil, e.savedPlansReadError(perr)
+				}
+				if len(plans) > 0 {
+					cancel()
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					code := clerrors.Reason(terr)
+					if code == "" || code == clerrors.ReasonGeneral {
+						code = clerrors.CodeAPIError
+					}
+					vmID := plans[0].ContinuationVMID()
+					uniqueVM := vmID != ""
+					for _, pl := range plans[1:] {
+						if pl.ContinuationVMID() != vmID {
+							uniqueVM = false
+							break
+						}
+					}
+					ce := clerrors.Wrap(code,
+						i18n.Tf("cannot verify whether VM %s from unfinished plan %q still exists; no new VM was created",
+							"не удалось проверить, существует ли ещё ВМ %s из незавершённого плана %q; новая ВМ не создана",
+							quoteCloud(vmID), plans[0].PlanID),
+						i18n.T("Check authentication and inspect the existing VM before retrying deploy.",
+							"Проверьте аутентификацию и состояние существующей ВМ перед повтором deploy."),
+						terr)
+					if uniqueVM {
+						ce.Details = map[string]any{"vm_id": vmID}
+					}
+					return nil, ce
+				}
 			}
+			cancel()
 		}
-		cancel()
+	} else if pending := sf.PendingEngineDeployAttempts(cfg.ProjectID, p.Name); len(pending) > 0 {
+		return nil, pendingDeployUnresolvedError(p.Name, pending[0])
 	}
 	vm := deployplan.VMSpec{Name: p.Name,
 		Zone: deployplan.RefSpec{ID: cfg.Region},
@@ -372,8 +412,15 @@ func (e *Engine) UpdatePortPreview(parent context.Context, u *DeployUpdate, cidr
 // tool's answer — still have every key they had. Deprecated, removed in
 // v2.0: use preview (preview.cost, preview.vm, …).
 func (e *Engine) DeployDetailsV11(p *CreatePreview) map[string]any {
+	project, _ := e.parseCompose(e.Config.ComposeFile)
+	return e.DeployDetailsV11WithCompose(p, project)
+}
+
+// DeployDetailsV11WithCompose builds the deprecated v1.1 details from a single
+// pre-parsed Compose snapshot.
+func (e *Engine) DeployDetailsV11WithCompose(p *CreatePreview, project *compose.Project) map[string]any {
 	var tcp, udp []int
-	if project, err := e.parseCompose(e.Config.ComposeFile); err == nil {
+	if project != nil {
 		tcp, udp = project.Ports, project.UDPPorts
 	}
 	sg := map[string]string{"id": "", "name": ""}

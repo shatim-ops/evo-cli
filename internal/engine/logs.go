@@ -46,6 +46,11 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 		return err
 	}
 
+	// Validate the local SSH key before any auth token exchange or cloud reads.
+	if err := e.EnsureSSHKey(); err != nil {
+		return err
+	}
+
 	// Auth.
 	tok, err := e.Auth.Token(ctx)
 	if err != nil {
@@ -65,8 +70,18 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 		return err
 	}
 
-	if err := e.EnsureSSHKey(); err != nil {
-		return err
+	// Never start a first SSH connection without a stored host-key fingerprint
+	// until current structural floating IP ownership is confirmed for this VM.
+	if active.SSHHostKeyFingerprint == "" || active.FloatingIPUnconfirmed {
+		if active.FloatingIPID != "" {
+			if err := e.verifyHeldFIPReadOnly(ctx, active.FloatingIPID, active.VMID, active.VMIP); err != nil {
+				return err
+			}
+		} else {
+			if _, err := e.verifyVMIPReadOnly(ctx, active.VMID, active.VMIP); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Connect via SSH.

@@ -46,6 +46,10 @@ type Decl struct {
 	// the session. The property descriptions say it instead; RequiredOneOf
 	// carries it to docs/tools.md and the empty-arguments test.
 	RequiredOneOf [][]string
+	// TrimSelectors are selector arguments whose surrounding whitespace the
+	// handler trims (for example via oneOfArgs) and whose intent names,
+	// canonical arguments, and repeat checks normalize the same way.
+	TrimSelectors []string
 	// ExclusiveArgs are optional mutually exclusive string argument sets
 	// (outside RequiredOneOf) where passing two non-empty strings is refused
 	// as "not both" even when one is whitespace-only.
@@ -268,8 +272,9 @@ var decls = map[string]Decl{
 	"provision": {Source: []string{"cidr"}, Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Group: "vm", Project: true, ExclusiveArgs: [][]string{{"image", "image_id"}}, Created: created{id: "vm_id", list: "vm_list", field: "vms", delete: "destroy"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "vm_id", why: whyContinued}, {name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "subnet_id", why: whyListed},
 		{name: "project_id", why: whyProjectArg}}, RefArgs: []nameRef{{"subnet_id", refSubnet}},
 		// The VM the cloud made: its address, the ssh command with it,
-		// the names of its flavor and zone (#2477).
-		Untrusted: untrustedAnswer{fields: []string{"vm_ip", "ssh", "flavor_name", "region_name"}}},
+		// the names of its flavor and zone (#2477), plus floating_ip_id,
+		// floating_ip and message (which interpolates cloud VM/FIP IDs and IP).
+		Untrusted: untrustedAnswer{fields: []string{"vm_ip", "ssh", "flavor_name", "region_name", "floating_ip_id", "floating_ip", "message"}}},
 	"status": {Group: "deploy", Untrusted: untrustedAnswer{fields: []string{"id", "vm_ip", "vm_name", "floating_ip_id", "zone_name", "flavor_name", "vm_flavor", "region", "ssh_user", "ssh_host_key_fingerprint",
 		"security_group_id", "security_group_name", "opened_rules", "cloud_state", "cloud_error", "other_active_vm_ids"}}},
 	"list": {Group: "deploy"},
@@ -299,7 +304,7 @@ var decls = map[string]Decl{
 	"vm_resize":            {Choice: []string{"flavor"}, Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, Destructive: true, IDArgs: []idArg{{name: "vm_id", kind: kindVM, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "state", "details"}}},
 	"vm_list":              {Project: true, Untrusted: untrustedAnswer{fields: []string{"vms"}}},
 	"logs":                 {Group: "deploy", Untrusted: untrustedAnswer{fields: []string{"log"}, workload: true}},
-	"destroy":              {Group: "deploy", ExclusiveArgs: [][]string{{"vm_id", "name"}}, Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "candidates", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "port_rules", "resources", "open_to_internet_left", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules"}}},
+	"destroy":              {Group: "deploy", ExclusiveArgs: [][]string{{"vm_id", "name"}}, Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "port_rules", "resources", "open_to_internet_left", "candidates", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "provenance"}}},
 	"list_zones":           {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"marketplace_list":     {Group: "image", Untrusted: untrustedAnswer{fields: []string{"items"}}},
 	"list_images":          {Group: "image", Untrusted: untrustedAnswer{fields: []string{"images"}}},
@@ -421,7 +426,7 @@ var decls = map[string]Decl{
 	// The VMs a disk is attached to, as the cloud names them: the refusal
 	// of disk_delete (D59) names them for the way out. Names, not the
 	// output of a workload: no note.
-	"disk_delete": {Delete: deleteTarget{arg: "disk_id", what: "disk", whRU: "диск"}, IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}}, Untrusted: untrustedAnswer{fields: []string{"attached_vms"}}},
+	"disk_delete": {Delete: deleteTarget{arg: "disk_id", what: "disk", whRU: "диск"}, IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}}, Untrusted: untrustedAnswer{fields: []string{"attached_vms", "resource_status", "target", "message"}}},
 	"ca_list":     {Project: true, Untrusted: untrustedAnswer{fields: []string{"containers"}}},
 	"ca_get":      {Project: true, Untrusted: untrustedAnswer{whole: true}},
 	// Container Apps: an app is addressed by name with projectId in the
@@ -442,7 +447,7 @@ var decls = map[string]Decl{
 	"whoami":              {Group: "auth", Untrusted: untrustedAnswer{fields: []string{"roles", "roles_note", "key_term_note"}}},
 	"doctor":              {Group: "auth", Untrusted: untrustedAnswer{fields: []string{"checks"}}},
 	"history":             {Group: "auth", AlwaysListed: "what evo changed is the inventory of every group: the cleanup of any group reads it, whichever groups the server serves", IDArgs: []idArg{{name: "project_id", why: whyProjectArg}}, Untrusted: untrustedAnswer{fields: []string{"lines", "live", "would_close"}, workload: true}},
-	"release_floating_ip": {Group: "vpc", RequiredOneOf: [][]string{{"id", "ip_address"}}, Destructive: true, Delete: deleteTarget{arg: "id", what: "floating IP", whRU: "floating IP"}, IDArgs: []idArg{{name: "id", kind: kindFIP, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "id", "ip_address"}}},
+	"release_floating_ip": {Group: "vpc", RequiredOneOf: [][]string{{"id", "ip_address"}}, TrimSelectors: []string{"id", "ip_address"}, Destructive: true, Delete: deleteTarget{arg: "id", what: "floating IP", whRU: "floating IP"}, IDArgs: []idArg{{name: "id", kind: kindFIP, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "id", "ip_address", "released", "target", "message"}}},
 	"snat_list":           {Project: true, Untrusted: untrustedAnswer{fields: []string{"nat_gateways"}}},
 	"snat_create":         {Project: true, Created: created{id: "nat_gateway.id", lost: "nat_gateway_id", list: "snat_list", field: "nat_gateways", delete: "snat_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "availability_zone_id", why: whyCatalogue}}, Untrusted: untrustedAnswer{fields: []string{"nat_gateway"}}},
 	"snat_delete":         {Delete: deleteTarget{arg: "id", what: "SNAT gateway", whRU: "SNAT-шлюз"}, IDArgs: []idArg{{name: "id", kind: kindNAT, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
@@ -497,7 +502,7 @@ var decls = map[string]Decl{
 	"vpc_routes":    {IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}},
 	"vpc_route_create": {Place: []string{"vpc_id"}, Project: true, RequiredOneOf: [][]string{{"next_hop_vip_id", "next_hop_vm_id", "next_hop_magic_router_id"}}, Created: created{id: "route_id", list: "vpc_routes", field: "routes", listArgs: []string{"vpc_id"}, delete: "vpc_route_delete"}, Nameless: "a route is known by its destination, named by no argument", IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "next_hop_vm_id", kind: kindVM}, {name: "next_hop_interface_id", why: whyInParent},
 		{name: "next_hop_vip_id", why: whyReference}, {name: "next_hop_magic_router_id", why: whyReference}}, NoCompletion: map[string]string{"next_hop_interface_id": "an interface of the selected next-hop VM (next_hop_vm_id), not any interface of the project", "next_hop_magic_router_id": noCompleteNoList, "next_hop_vip_id": noCompleteNoList}, EchoedArgs: []echoedArg{{name: "description"}}},
-	"vpc_route_delete": {Place: []string{"vpc_id"}, Delete: deleteTarget{arg: "route_id", parent: "vpc_id", what: "route", whRU: "маршрут"}, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "route_id", why: whyInParent}}, NoCompletion: map[string]string{"route_id": "vpc_routes requires vpc_id, which Tab has no value for"}},
+	"vpc_route_delete": {Place: []string{"vpc_id"}, Delete: deleteTarget{arg: "route_id", parent: "vpc_id", what: "route", whRU: "маршрут", statePrefix: "ROUTE_STATUS_"}, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "route_id", why: whyInParent}}, NoCompletion: map[string]string{"route_id": "vpc_routes requires vpc_id, which Tab has no value for"}},
 	"dns_zones":        {Project: true, Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"dns_zone_get":     {IDArgs: []idArg{{name: "id", kind: kindDNSZone}}, Untrusted: untrustedAnswer{whole: true}},
 	// DNS.
@@ -539,7 +544,7 @@ var decls = map[string]Decl{
 	"cert_get":      {IDArgs: []idArg{{name: "id", kind: kindCert}}, Untrusted: untrustedAnswer{whole: true}},
 	"cert_issue_le": {Project: true, Created: created{id: "certificate_id", list: "cert_list", field: "certificates", delete: "cert_delete"}, CreateName: createName{args: []string{"name"}, what: "certificate", whRU: "сертификат"}, EchoedArgs: []echoedArg{{name: "description"}}},
 	"cert_import":   {Project: true, Created: created{id: "certificate.id", lost: "certificate_id", list: "cert_list", field: "certificates", delete: "cert_delete"}, CreateName: createName{args: []string{"name"}, what: "certificate", whRU: "сертификат"}, EchoedArgs: []echoedArg{{name: "description"}, {name: "intermediate_certificate", summary: certChainSummary}}},
-	"cert_renew":    {IDArgs: []idArg{{name: "certificate_id", kind: kindCert, target: true}}},
+	"cert_renew":    {ValidateArgs: validateCertRenewArgs, IDArgs: []idArg{{name: "certificate_id", kind: kindCert, target: true}}},
 	"cert_delete":   {Delete: deleteTarget{arg: "id", what: "certificate", whRU: "сертификат"}, IDArgs: []idArg{{name: "id", kind: kindCert, target: true}}},
 	"cert_usage":    {IDArgs: []idArg{{name: "id", kind: kindCert}}, Untrusted: untrustedAnswer{whole: true}},
 	"cert_versions": {IDArgs: []idArg{{name: "certificate_id", kind: kindCert}}},

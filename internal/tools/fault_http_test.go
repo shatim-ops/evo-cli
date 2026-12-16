@@ -396,7 +396,7 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			a.unlisted[c.ID] = a.lag
 		}
-		op := fmt.Sprintf("op-%d", a.next)
+		op := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x900+a.next)
 		a.mu.Unlock()
 		if faultCollections[path].async {
 			// resource_id in dbaas/v1, resourceId in Artifact Registry.
@@ -418,7 +418,7 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		a.next++
 		a.made = append(a.made, faultResource{host: host, path: "/v1/certificate", ID: fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x500+a.next), Name: body.Name})
-		op := fmt.Sprintf("op-%d", a.next)
+		op := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x900+a.next)
 		a.mu.Unlock()
 		_, _ = io.WriteString(w, `{"id":"`+op+`","done":false}`)
 	case strings.HasPrefix(path, "/v1/operations/"), strings.HasPrefix(path, "/v1/operation/"),

@@ -879,14 +879,23 @@ func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, _ 
 			}
 			c.fips[i].State = "in_use"
 			c.fips[i].IfaceID = ifaceID
-			fip := &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}
-			if c.fips[i].VMID != "" {
-				fip.VM = json.RawMessage(`{"id":` + strconv.Quote(c.fips[i].VMID) + `}`)
-			}
+			res := &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}
 			if ifaceID != "" {
-				fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`)
+				res.Interface = json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`)
 			}
-			return fip, nil
+			if c.fips[i].VMID != "" {
+				res.VM = json.RawMessage(`{"id":` + strconv.Quote(c.fips[i].VMID) + `}`)
+			} else {
+				for j := range c.vms {
+					if !c.vms[j].gone && c.vms[j].FIPID == "" {
+						c.vms[j].FIPID = fipID
+						c.fips[i].VMID = c.vms[j].ID
+						res.VM = json.RawMessage(`{"id":` + strconv.Quote(c.vms[j].ID) + `}`)
+						break
+					}
+				}
+			}
+			return res, nil
 		}
 	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")

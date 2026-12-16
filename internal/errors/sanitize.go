@@ -152,9 +152,14 @@ var secretJSONKeySet = map[string]bool{
 	"certificateauthoritydata":             true,
 	"password":                             true,
 	"passwd":                               true,
+	"pwd":                                  true,
 	"passphrase":                           true,
 	"secret":                               true,
 	"token":                                true,
+	"auth_token":                           true,
+	"authtoken":                            true,
+	"session_token":                        true,
+	"sessiontoken":                         true,
 }
 
 // OmittedBodyTooLarge returns the localized fail-closed placeholder used when
@@ -172,6 +177,17 @@ func bodyOmittedOther() string     { return i18n.T(bodyOmittedGenEN, bodyOmitted
 // RedactedBody returns the localized fail-closed placeholder used when an error
 // response body cannot be safely displayed without risking credential leakage.
 func RedactedBody() string { return bodyRedacted() }
+
+// IsBodyRedacted reports whether s is the fail-closed body-redacted
+// placeholder produced when a short active secret appears in a response body.
+func IsBodyRedacted(s string) bool {
+	return s == bodyRedactedEN || s == bodyRedactedRU
+}
+
+// IsUUID reports whether s is a standard 36-character UUID.
+func IsUUID(s string) bool {
+	return headerUUIDRe.MatchString(s)
+}
 
 // IsOmittedBody reports whether s is one of the fail-closed response body
 // placeholders produced by the error sanitizer (in either CLI language).
@@ -254,9 +270,9 @@ const secretPairKeys = `CLOUDRU_SECRET|CLOUDRU_KEY_SECRET|CLOUDRU_API_KEY|CLOUDR
 // "=" assignments (password=..., secret=..., token=...) and non-prose ":"
 // assignments (password: <val>, token: <val>, secret: <val>) so ordinary
 // English prose (e.g. "invalid Bearer token: expired") remains untouched.
-const secretAssignKeys = `password|passwd|passphrase|secret|token`
+const secretAssignKeys = `password|passwd|pwd|passphrase|secret|token|auth_token|authToken|session_token|sessionToken`
 
-const secretJSONKeys = secretPairKeys + `|password|passwd|passphrase|secret|token`
+const secretJSONKeys = secretPairKeys + `|` + secretAssignKeys
 
 var (
 	// JSON "authorization": "..." (plain and escaped).
@@ -400,7 +416,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		lowSec := strings.ToLower(sec)
 		secIsUUID := headerUUIDRe.MatchString(lowSec)
 		prefixAnchor := secretPrefixAnchorLen(len(lowSec))
-		if !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
+		if !isUUID && !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
 			prefixAnchor = minHeaderSecretPrefix
 		}
 		for _, v := range views {
@@ -414,7 +430,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			if allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
 				return true
 			}
-			if allowPrefix && !isUUID && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
+			if allowPrefix && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
 				return true
 			}
 		}
@@ -431,6 +447,27 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		}
 	}
 	return SanitizeCloudBodyWithExtra(val, extraSecrets...) != val
+}
+
+// SanitizeCloudIdentifier sanitizes a cloud-supplied identifier (such as an
+// operation ID or resource ID) while preserving ordinary non-secret UUIDs
+// that do not echo active secrets or their significant prefixes.
+func SanitizeCloudIdentifier(val string, extraSecrets ...string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return ""
+	}
+	if headerUUIDRe.MatchString(trimmed) {
+		if EchoesActiveSecret(trimmed, extraSecrets...) {
+			return redactedPlaceholder
+		}
+		return trimmed
+	}
+	clean := SanitizeCloudBodyWithExtra(trimmed, extraSecrets...)
+	if IsOmittedBody(clean) || EchoesActiveSecret(clean, extraSecrets...) {
+		return redactedPlaceholder
+	}
+	return clean
 }
 
 func sanitizeCloudBody(body string, extraSecrets []string) string {

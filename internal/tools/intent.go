@@ -27,6 +27,10 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+type madeCreateScopeKey struct{}
+
+var madePublishLockTimeout = engine.PreviewLookupTimeout
+
 // beginIntent writes the intent of a consented call before it goes to the
 // cloud, at the one gate of consent (D35): a process cut between the
 // consent and the cloud's answer leaves it, and the next run names it
@@ -38,9 +42,9 @@ import (
 // the same call another key left is not settled by this one
 // (intent.Settle), and the answer names it (namedKept). An intent that
 // cannot be written refuses the call before it goes out.
-func (r *Registry) beginIntent(ctx context.Context, name string, args map[string]any) (end func(answer string), err error) {
+func (r *Registry) beginIntent(ctx context.Context, name string, args map[string]any) (end func(answer string) string, err error) {
 	if r.newEngine == nil {
-		return func(string) {}, nil
+		return func(answer string) string { return answer }, nil
 	}
 	// The directory is the registry's, declared at its build: a record
 	// that cannot be placed refuses the call before it goes out.
@@ -48,7 +52,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if !ok {
 		return nil, errNoStateDir()
 	}
-	in := intent.Intent{Tool: name, Surface: "mcp", PID: os.Getpid(), StartedAt: clock.Now(), Canon: r.canonArgs(name, args)}
+	in := intent.Intent{Tool: name, Surface: "mcp", PID: os.Getpid(), StartedAt: clock.Now(), Canon: r.canonArgs(name, args), TrimSelectors: decls[name].TrimSelectors}
 	// Its writes are counted (intended): the first marks the record
 	// before it goes out, and a record of a killed call without the mark
 	// sent nothing (intent.Intent.Counts).
@@ -107,7 +111,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		own.open, own.hasOpen = rec, true
 	}
 	forgetPending(ctx)
-	return func(answer string) {
+	madeScope, _ := ctx.Value(madeCreateScopeKey{}).(string)
+	return func(answer string) string {
 		// Whatever the end does to the record, the call reads the
 		// directory anew after it.
 		defer forgetPending(ctx)
@@ -125,6 +130,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ID == rec.ID {
 			rec.Parties = own.open.Parties
 			rec.Target = own.open.Target
+			rec.SentAt = own.open.SentAt
 		}
 		if eng != nil {
 			if pm := pinnedMaker(ctx, eng); pm != nil && pm.ServiceAccountID != "" {
@@ -136,7 +142,10 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 		out := historyOutcome(name, args, answer)
 		if networkCreate(name) {
-			rec.AcceptedID, rec.AcceptedOperation = out.ResourceID, out.OperationID
+			rec.AcceptedID = madeReceiptID(name, out.ResourceID)
+			if opID, ok := validCloudUUID(out.OperationID); ok {
+				rec.AcceptedOperation = opID
+			}
 			rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
 		}
 		if name == "deploy" && out.ResourceID != "" {
@@ -145,6 +154,14 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			}
 			if json.Unmarshal([]byte(answer), &res) == nil && res.Region != "" {
 				rec.Zone = res.Region
+			}
+		}
+		if answerStatus(answer) == "confirmation_required" {
+			if n, counted := httpretry.Writes(ctx); !counted || n == 0 {
+				// Stopped at a re-preview before any cloud write: discard the
+				// intent without recording a creation or settling prior calls.
+				intent.Discard(rec)
+				return answer
 			}
 		}
 		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) {
@@ -158,13 +175,13 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 					out.Reason = clierrors.ReasonInterrupted
 				}
 				intent.Close(rec, out)
-				return
+				return answer
 			}
 			// The call returned, the record stays: a later call of the
 			// same may settle it (intent.Settle).
 			rec.Sent = rec.Sent || callSent(ctx)
 			intent.End(rec, out)
-			return
+			return answer
 		}
 		// The call ended and the operation goes on: its answer names the
 		// same tool as the next step. The record stays, named as that
@@ -184,22 +201,58 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			intent.Hold(rec, out)
 			rec.Held = true
 			intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
-			return
+			return answer
 		}
 		// A create the platform took whose operation goes on: the same
 		// call again reads it (rememberMade, repeatOfMade); a delete that
-		// answers its resource gone ends it (forgetMadeOf).
-		if !r.rememberMade(rec, answer, eng) && networkCreate(name) {
-			rec.Sent = rec.Sent || callSent(ctx)
-			intent.End(rec, out)
-			return
+		// answers its resource gone ends it (forgetMadeOf). When madeScope is
+		// set, serialize made/ publication and intent retirement under the
+		// shared target lock; if acquiring that lock fails, never publish made/
+		// unlocked — keep the sent intent with the accepted identifiers so
+		// repeats never send a second create.
+		if id, _, nextArgs, goesOn := madeGoesOn(name, answer); goesOn {
+			var publishLock *os.File
+			var lockErr error
+			if madeScope != "" {
+				lockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), madePublishLockTimeout)
+				publishLock, lockErr = intent.LockCreate(lockCtx, dir, madeScope)
+				cancel()
+				if publishLock != nil {
+					defer publishLock.Close()
+				}
+			}
+			published := lockErr == nil && r.rememberMade(rec, args, answer, eng)
+			if !published && (networkCreate(name) || rec.Key != nil || madeScope != "") {
+				rec.Sent = true
+				rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, madeReceiptID(name, id), madeReceiptID(name, out.ResourceID))
+				if rec.AcceptedOperation == "" {
+					for _, cand := range []string{strings.TrimSpace(stringArg(nextArgs, "operation_id")), answerOperationID(answer), out.OperationID} {
+						if opID, ok := validCloudUUID(cand); ok {
+							rec.AcceptedOperation = opID
+							break
+						}
+					}
+				}
+				if rec.AcceptedOperation != "" && len(rec.OperationMAC) == 0 && eng != nil {
+					if rec.KeyFingerprint == "" {
+						rec.KeyFingerprint = makerFingerprint(eng)
+					}
+					rec.OperationMAC = networkReceipt(rec).operationMAC(eng)
+				}
+				intent.End(rec, out)
+				return answer
+			}
 		}
 		forgetDeletedMade(root, name, args, answer, r.sameRecordProject(rec.ProjectID))
 		intent.Close(rec, out)
 		if networkCreate(name) {
-			return // Earlier sends are closed only by observed evidence or a redeemed decision.
+			return answer // Earlier sends are closed only by observed evidence or a redeemed decision.
 		}
-		intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+		if !answerSettlesEarlier(name, answer, out) {
+			return answer
+		}
+		settled, _ := intent.SettleRecords(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+		return enrichSettledDelete(name, answer, settled)
 	}, nil
 }
 
@@ -217,6 +270,218 @@ func listsCreatedVM(tool string) bool {
 		}
 	}
 	return false
+}
+
+// recordResolvedTarget attaches a resolved resource ID (such as a floating IP
+// UUID resolved from ip_address) to the open intent record before the write is
+// sent, so interrupted receipts carry both the caller's selector and the ID.
+func recordResolvedTarget(ctx context.Context, arg, id string) {
+	if arg == "" || id == "" {
+		return
+	}
+	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
+		target := arg + "=" + id
+		if own.resolvedTarget == "" {
+			own.resolvedTarget = target
+		}
+		if own.hasOpen && own.open.Target == "" {
+			own.open.Target = target
+		}
+	}
+}
+
+// answerSettlesEarlier reports whether this call's answer confirms enough about
+// the resource to retire earlier pending receipts of the same call. A failed
+// pre-check read (such as 403/401/429) or a refusal closes only the current
+// call's own intent; an earlier sent delete receipt stays open until a later
+// call observes the resource's actual state.
+func answerSettlesEarlier(tool, answer string, out history.Outcome) bool {
+	if out.CleanupPending {
+		return false
+	}
+	reason := answerReason(answer)
+	if _, isDelete := deleteOf(tool); isDelete {
+		if reason != "" {
+			return false
+		}
+		switch answerStatus(answer) {
+		case "confirmation_required", "refused", "error", "partial":
+			return false
+		}
+		return true
+	}
+	return !refusedTheCall[reason]
+}
+
+// priorDeleteTargetMismatch reports whether an unresolved sent delete receipt
+// for the same tool, key, project, and mutable selector targeted a different
+// resolved resource ID than resolvedID.
+func (r *Registry) priorDeleteTargetMismatch(ctx context.Context, eng *engine.Engine, tool, projectID, selector, targetArg, resolvedID string) (string, bool) {
+	selector = strings.TrimSpace(selector)
+	resolvedID = strings.TrimSpace(resolvedID)
+	if tool == "" || selector == "" || targetArg == "" || resolvedID == "" {
+		return "", false
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return "", false
+	}
+	sameProject := r.sameRecordProject(projectID)
+	records := intent.PendingFor(intent.Dir(root), sameProject)
+	if len(records) == 0 {
+		return "", false
+	}
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	cur := pinnedMaker(ctx, eng)
+	fp := makerFingerprint(eng)
+	wantProject := projectscope.Canonical(projectID)
+	var (
+		matched   intent.Intent
+		matchedID string
+		found     bool
+	)
+	for _, in := range records {
+		if own != nil && own.hasOpen && in.ID == own.open.ID {
+			continue
+		}
+		if in.Tool != tool || strings.TrimSpace(in.Name) != selector {
+			continue
+		}
+		if !(in.Sent || !in.Counts) {
+			continue
+		}
+		if sameProject == nil && projectscope.Canonical(in.ProjectID) != wantProject {
+			continue
+		}
+		if sameProject != nil {
+			if !in.SameMaker(cur, fp) {
+				continue
+			}
+		} else if in.DifferentMaker(cur, fp) {
+			continue
+		}
+		arg, priorID, ok := strings.Cut(in.Target, "=")
+		priorID = strings.TrimSpace(priorID)
+		if !ok || arg != targetArg || priorID == "" || priorID == resolvedID {
+			continue
+		}
+		if !found || in.StartedAt.After(matched.StartedAt) {
+			matched, matchedID, found = in, priorID, true
+		}
+	}
+	return matchedID, found
+}
+
+// settleConfirmedDelete settles earlier open delete intents when a CLI caller
+// gave advance consent (--yes, not --dry-run) and the preview read already
+// established already_deleted or deleting without sending another DELETE.
+func (r *Registry) settleConfirmedDelete(ctx context.Context, name string, args map[string]any, answer string) string {
+	if _, isDelete := deleteOf(name); !isDelete {
+		return answer
+	}
+	c := callerOf(ctx)
+	if c == nil || !c.consented() {
+		return answer
+	}
+	st := answerStatus(answer)
+	if st != "already_deleted" && st != "deleting" {
+		return answer
+	}
+	root, ok := r.stateDir()
+	if !ok {
+		return answer
+	}
+	resource, target := r.named(ctx, name, args)
+	if resource == "" && target == "" {
+		return answer
+	}
+	eng, _ := r.engineOfProjectCall(ctx, args)
+	rec := intent.Intent{
+		Tool:          name,
+		Name:          resource,
+		Target:        target,
+		StartedAt:     clock.Now(),
+		Canon:         r.canonArgs(name, args),
+		TrimSelectors: decls[name].TrimSelectors,
+		Parties:       r.partiesOf(ctx, name, args),
+	}
+	if eng != nil {
+		rec.Key = pinnedMaker(ctx, eng)
+		rec.KeyFingerprint = makerFingerprint(eng)
+	}
+	rec.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, rec, args))
+	if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && rec.Target == "" && own.resolvedTarget != "" {
+		rec.Target = own.resolvedTarget
+	}
+	out := historyOutcome(name, args, answer)
+	settled, _ := intent.SettleRecords(intent.Dir(root), rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+	if len(settled) == 0 {
+		return answer
+	}
+	forgetPending(ctx)
+	return enrichSettledDelete(name, answer, settled)
+}
+
+// enrichSettledDelete carries facts from a settled earlier sent DELETE receipt
+// into a confirmed repeat's already_deleted or deleting answer, so the caller
+// sees that a prior DELETE was sent rather than a generic wrong-ID caveat.
+func enrichSettledDelete(tool, answer string, settled []intent.Intent) string {
+	t, ok := deleteOf(tool)
+	if !ok || len(settled) == 0 {
+		return answer
+	}
+	var last intent.Intent
+	hasSent := false
+	for _, in := range settled {
+		if in.Sent || !in.Counts {
+			if !hasSent || in.StartedAt.After(last.StartedAt) {
+				last = in
+				hasSent = true
+			}
+		}
+	}
+	if !hasSent {
+		return answer
+	}
+	st := answerStatus(answer)
+	if st != "already_deleted" && st != "deleting" {
+		return answer
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(answer), &m) != nil || m == nil {
+		return answer
+	}
+	prev := map[string]any{
+		"tool":       last.Tool,
+		"started_at": last.StartedAt.UTC().Format(time.RFC3339),
+		"sent":       true,
+		"settled":    true,
+	}
+	if last.Target != "" {
+		prev["target"] = last.Target
+	}
+	if last.Name != "" {
+		prev["name"] = last.Name
+	}
+	m["previous_delete"] = prev
+	cloudText(m, "previous_delete")
+	if st == "already_deleted" {
+		what := i18n.T(t.what, t.whRU)
+		if stringArg(m, "resource_status") != "" {
+			m["note"] = i18n.Tf(
+				"after an earlier %s was sent (see previous_delete), this %s is in a terminal deleted state (see resource_status); nothing was sent",
+				"после ранее отправленного %s (см. previous_delete) этот %s находится в терминальном состоянии (см. resource_status); ничего не отправлено",
+				tool, what,
+			)
+		} else {
+			m["note"] = i18n.Tf(
+				"after an earlier %s was sent (see previous_delete), this %s is no longer visible; its absence is observed now, though this read does not prove what removed it",
+				"после ранее отправленного %s (см. previous_delete) этот %s больше не виден; сейчас фиксируется отсутствие, хотя само чтение не доказывает причину исчезновения",
+				tool, what,
+			)
+		}
+	}
+	return toJSON(m)
 }
 
 // Record the accepted create against the original call before reporting progress.
@@ -377,6 +642,36 @@ func projectOfCall(eng *engine.Engine, in intent.Intent, args map[string]any) st
 // it does: two calls that differ in them are the same call.
 var waitArgs = map[string]bool{"wait": true, "wait_seconds": true}
 
+// normalizeDeleteSelector applies the whitespace trimming declared on
+// Decl.TrimSelectors so intent names, canonical arguments, and repeat checks
+// agree with the planner.
+func normalizeDeleteSelector(tool, arg, value string) string {
+	if slices.Contains(decls[tool].TrimSelectors, arg) {
+		return strings.TrimSpace(value)
+	}
+	return value
+}
+
+func sameIntentName(tool, a, b string) bool {
+	if len(decls[tool].TrimSelectors) > 0 {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return a == b
+}
+
+func sameIntentTarget(tool, a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(decls[tool].TrimSelectors) == 0 {
+		return false
+	}
+	argA, valA, okA := strings.Cut(a, "=")
+	argB, valB, okB := strings.Cut(b, "=")
+	return okA && okB && argA == argB && slices.Contains(decls[tool].TrimSelectors, argA) &&
+		strings.TrimSpace(valA) == strings.TrimSpace(valB)
+}
+
 // canonArgs is the canonical form of the arguments that make a call of
 // tool name what it is, for the print of its record (intent.Intent.Print):
 // its arguments as JSON with sorted keys, without the consent and the wait
@@ -389,6 +684,9 @@ func (r *Registry) canonArgs(name string, args map[string]any) []byte {
 	sig := make(map[string]any, len(args))
 	for k, v := range args {
 		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
+			if sv, ok := v.(string); ok {
+				v = normalizeDeleteSelector(name, k, sv)
+			}
 			sig[k] = v
 		}
 	}
@@ -425,6 +723,10 @@ type changeRule struct {
 	// observe reports the live ID for the full key and whether the list
 	// was complete enough to establish presence or absence.
 	observe func(context.Context, *Registry, intent.Intent) (map[string]any, bool)
+	// projectScopedObserve marks tools whose observed key (name and shared
+	// catalogue zone) is only unique within a project, so a historical receipt
+	// without project_id must not be settled from the active project's list.
+	projectScopedObserve bool
 	// checkList checks a recorded create against its list when the tool
 	// scopes names to a source resource or requires a specific state
 	// (backup_create: resource_id + resource_type + state == "created", #2517).
@@ -498,7 +800,7 @@ func nameArg(args map[string]any) string { return stringArg(args, "name") }
 var everySendIsAChange = map[string]changeRule{
 	"dns_record_create": {read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, nameSeparator: "\x00", observe: observedDNSRecord},
 	"vpc_route_create":  {read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute},
-	"snat_create":       {read: "snat_list", made: true, target: snatTarget, observe: observedGateway},
+	"snat_create":       {read: "snat_list", made: true, projectScopedObserve: true, target: snatTarget, observe: observedGateway},
 	// A reboot has no «already»: the VM runs before it and after it
 	// (docs/internal/briefs/ops-wave-1.md §5).
 	"vm_reboot": {read: "vm_get", target: vmTarget("vm_reboot")},
@@ -700,10 +1002,11 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 		// What the cut call made is listed: its outcome is read, the
 		// record closes, and nobody is asked about it.
 		if everySendIsAChange[name].made {
-			if _, listed, id := r.checkByList(ctx, in, in.ProjectID); listed {
-				intent.Close(in, settledOutcome(in, id))
-				forgetPending(ctx)
-				continue
+			if _, listed, id, row := r.checkListedResourceObserved(ctx, in, in.ProjectID, ""); listed {
+				if r.settleObservedIntent(in, id, row, eng) {
+					forgetPending(ctx)
+					continue
+				}
 			}
 		}
 		// The resource tells the outcome (settledBy): made — the record
@@ -1082,7 +1385,7 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 		if r.projectBound && (in.OpenedHere() || (own != nil && slices.Contains(own.ids, in.ID))) {
 			continue
 		}
-		if in.Tool == name && in.Name == resource && in.Target == target && in.Key != nil {
+		if in.Tool == name && sameIntentName(name, in.Name, resource) && sameIntentTarget(name, in.Target, target) && in.Key != nil {
 			same = append(same, in)
 		}
 	}
@@ -1096,7 +1399,8 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 	var notes []string
 	for _, in := range same {
 		if (r.projectBound && in.DifferentMaker(eng.Maker(), makerFingerprint(eng))) || (!r.projectBound && in.Key.Other(eng.Maker())) {
-			notes = append(notes, r.pendingNote(in, eng))
+			note, _ := r.pendingNote(in, eng)
+			notes = append(notes, note)
 			if r.projectBound && own != nil {
 				if own.kept == nil {
 					own.kept = make(map[pendingRecordID]bool)
@@ -1136,7 +1440,30 @@ func intentResource(tool string, args map[string]any) (name, target string) {
 			continue
 		}
 		if v, _ := args[a.name].(string); v != "" {
-			return name, a.name + "=" + v
+			if v = normalizeDeleteSelector(tool, a.name, v); v != "" {
+				return name, a.name + "=" + v
+			}
+		}
+	}
+	// A delete that also accepts an alternative selector (such as ip_address
+	// alongside id) still names its resource when called by that selector.
+	if name == "" {
+		if d, ok := deleteOf(tool); ok {
+			for _, set := range decls[tool].RequiredOneOf {
+				if !slices.Contains(set, d.arg) {
+					continue
+				}
+				for _, alt := range set {
+					if alt == d.arg {
+						continue
+					}
+					if v, _ := args[alt].(string); v != "" {
+						if v = normalizeDeleteSelector(tool, alt, v); v != "" {
+							return v, ""
+						}
+					}
+				}
+			}
 		}
 	}
 	return name, ""
@@ -1164,6 +1491,18 @@ func intentTarget(in intent.Intent) (a idArg, id string, ok bool) {
 const apiStatusField = "_api_status"
 
 const apiRefusedField = "_api_refused"
+
+const apiLocalTimeoutField = "_api_local_timeout"
+
+func answerLocalTimeout(answer string) bool {
+	if !strings.Contains(answer, `"`+apiLocalTimeoutField+`"`) {
+		return false
+	}
+	var a struct {
+		LocalTimeout bool `json:"_api_local_timeout"`
+	}
+	return json.Unmarshal([]byte(answer), &a) == nil && a.LocalTimeout
+}
 
 func answerOutcomeUnknown(answer string) bool {
 	if strings.Contains(answer, `"`+apiRefusedField+`"`) {
@@ -1194,7 +1533,9 @@ func answerHTTPStatus(answer string) int {
 // record's, not the caller's — the answer stays the same whichever 4xx
 // the platform gave (CMP-7).
 func withoutAPIStatus(answer string) string {
-	if !strings.Contains(answer, `"`+apiStatusField+`"`) && !strings.Contains(answer, `"`+apiRefusedField+`"`) {
+	if !strings.Contains(answer, `"`+apiStatusField+`"`) &&
+		!strings.Contains(answer, `"`+apiRefusedField+`"`) &&
+		!strings.Contains(answer, `"`+apiLocalTimeoutField+`"`) {
 		return answer
 	}
 	var m map[string]any
@@ -1203,6 +1544,7 @@ func withoutAPIStatus(answer string) string {
 	}
 	delete(m, apiStatusField)
 	delete(m, apiRefusedField)
+	delete(m, apiLocalTimeoutField)
 	return toJSON(m)
 }
 
@@ -1236,16 +1578,23 @@ func (r *Registry) PendingNotes(root string) []string {
 	return notes
 }
 
+// PendingNotesReadOnly returns the same notes as PendingNotes without
+// cleaning up abandoned unsent receipts or creating lock files on disk.
+func (r *Registry) PendingNotesReadOnly(root string) []string {
+	notes, _, _ := r.selectPending(root, nil, callResource{}, nil, nil, true)
+	return notes
+}
+
 // pendingNotes are PendingNotes without the records of the ids own, and
 // whether any was left out.
 func (r *Registry) pendingNotes(root string, own []string, call callResource) (notes []string, leftOut bool) {
-	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil)
+	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil, false)
 	return notes, leftOut
 }
 
 type pendingRecordID struct{ dir, id string }
 
-func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
+func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool, readOnly bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
 	engineFor := func(in intent.Intent) *engine.Engine {
@@ -1262,7 +1611,13 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
-	for _, in := range r.pendingIntents(root) {
+	var records []intent.Intent
+	if readOnly {
+		records = r.pendingIntentsReadOnly(root)
+	} else {
+		records = r.pendingIntents(root)
+	}
+	for _, in := range records {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
 			continue
@@ -1306,7 +1661,8 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 			folded++
 			continue
 		}
-		notes = append(notes, r.pendingNote(in, engineFor(in)))
+		note, _ := r.pendingNote(in, engineFor(in))
+		notes = append(notes, note)
 	}
 	if folded > 0 {
 		// One text on both surfaces; over HTTP the server has no doctor
@@ -1333,7 +1689,7 @@ func callOn(tool string, args map[string]any) callResource {
 // names tells a record of the resource: by its name or by its target,
 // whichever tool left it — a delete after a cut create of it.
 func (c callResource) names(in intent.Intent) bool {
-	return c.name != "" && in.Name == c.name || c.target != "" && in.Target == c.target
+	return c.name != "" && sameIntentName(in.Tool, in.Name, c.name) || c.target != "" && sameIntentTarget(in.Tool, in.Target, c.target)
 }
 
 // foldPendingAfter is how many records of cut calls the first answer and
@@ -1350,27 +1706,48 @@ func (r *Registry) pendingIntents(root string) []intent.Intent {
 	return out
 }
 
+// pendingIntentsReadOnly reads pending intents without cleaning up abandoned
+// unsent receipts or creating lock files on disk.
+func (r *Registry) pendingIntentsReadOnly(root string) []intent.Intent {
+	var out []intent.Intent
+	for _, dir := range intent.Dirs(root) {
+		out = append(out, intent.PendingForReadOnly(dir, r.admitRecordProject)...)
+	}
+	return out
+}
+
 // pendingNote is one intent in words. A record is a file of the project
 // directory, which comes with git clone as well as evo wrote it: each of
 // its strings goes into evo's sentence on one line and in quotes, as a
 // name from the cloud does (quoteCloud; FB180-2, R-67).
-func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note string) {
+func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pendingAccessSnap) (note string, hasAccess bool) {
 	var cur *state.Maker
 	if eng != nil {
 		cur = eng.Maker()
-		defer func() { note += r.pendingAccessHint(in, eng) }()
+		defer func() {
+			var ah string
+			if len(snap) > 0 && snap[0] != nil {
+				ah = r.pendingAccessHintFrom(snap[0].sf, in, eng, snap[0].shown)
+			} else {
+				ah = r.pendingAccessHint(in, eng)
+			}
+			if ah != "" {
+				note += ah
+				hasAccess = true
+			}
+		}()
 	}
 	started := in.StartedAt.Local().Format("02.01.2006 15:04")
 	if in.Note != "" {
 		if r.projectBound {
 			return i18n.Tf("An earlier call in project %s needs review. Ask the server operator to check its local record.",
-				"Прежний вызов в проекте %s требует проверки. Попросите оператора сервера проверить локальную запись.", quoteCloud(in.ProjectID))
+				"Прежний вызов в проекте %s требует проверки. Попросите оператора сервера проверить локальную запись.", quoteCloud(in.ProjectID)), false
 		}
 		// Its own words; the record stays until the person removes it:
 		// no list of a tool tells its outcome.
 		return i18n.Tf("%s, started %s (%s, pid %d); once checked, delete the record %s",
 			"%s, начат %s (%s, pid %d); после проверки удалите запись %s",
-			quoteCloud(in.Note), started, quoteCloud(in.Surface), in.PID, filepath.Join(in.Dir, in.ID+".json"))
+			quoteCloud(in.Note), started, quoteCloud(in.Surface), in.PID, filepath.Join(in.Dir, in.ID+".json")), false
 	}
 	where := ""
 	if in.ProjectID != "" {
@@ -1393,7 +1770,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	if in.InFlight() {
 		return i18n.Tf("%s %s%s, started %s (%s, pid %d): the call has not returned yet, it is going on",
 			"%s %s%s, начат %s (%s, pid %d): вызов ещё не вернулся, он идёт",
-			tool, name, where, started, quoteCloud(in.Surface), in.PID)
+			tool, name, where, started, quoteCloud(in.Surface), in.PID), false
 	}
 	outcome := i18n.T("the cloud did not answer, the outcome is unknown", "облако не ответило, исход неизвестен")
 	if in.Tool == "ca_delete" {
@@ -1415,39 +1792,43 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine) (note strin
 	if in.Held && same {
 		return i18n.Tf("%s %s%s, started %s (%s, pid %d): the call ended at its time limit and the operation was still going — the same %s on it goes on; the record stays while evo goes on with the operation, and closes when a call of %s ends it or stops waiting for it",
 			"%s %s%s, начат %s (%s, pid %d): вызов закончился на пределе времени, операция ещё шла — тот же %s на нём продолжит; запись остаётся, пока evo сам продолжает операцию, и закрывается, когда вызов %s её завершит или перестанет её ждать",
-			tool, name, where, started, quoteCloud(in.Surface), in.PID, tool, tool)
+			tool, name, where, started, quoteCloud(in.Surface), in.PID, tool, tool), false
 	}
 	// A record another key left: a call with this key does not settle it
 	// (intent.Settle), and this key may not see what that one changed.
 	if other {
 		return head + i18n.Tf(" — sent with another key (%s): a call with this key does not close the record; run evo doctor with that key",
-			" — отправлено другим ключом (%s): вызов этим ключом запись не закроет; запустите evo doctor с тем ключом", quoteCloud(in.Key.KeyID))
+			" — отправлено другим ключом (%s): вызов этим ключом запись не закроет; запустите evo doctor с тем ключом", quoteCloud(in.Key.KeyID)), false
 	}
 	if in.Tool == "ca_delete" {
 		return head + i18n.T(" — check the app by name with ca_get (evo ca get in the CLI)",
-			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)")
+			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)"), false
 	}
 	// Every call of the tool is one more change: the same call again does
 	// not settle the record, it changes the resource a second time.
 	if read := everySendIsAChange[in.Tool].read; read != "" {
-		return head + i18n.Tf(" — %s shows it; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
-			" — его показывает %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool)
+		return head + i18n.Tf(" — check the result with %s; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
+			" — проверьте результат через %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool), false
 	}
 	// A delete addressed by id is not looked up in the list of the call's
 	// project, which does not tell a deleted resource from one of another
 	// project (R-82): doctor reads it by id and says what to do.
 	if _, k, id, byID := deleteByID(in); byID {
 		if k.card == nil {
+			if in.Name != "" && in.ProjectID != "" && k.listTool != "" {
+				return head + i18n.Tf(" — check %s for %s (id %s); the same %s with the same arguments settles the record",
+					" — проверьте %s по %s (id %s); тот же %s с теми же аргументами закроет запись", quoteCloud(k.listTool), name, quoteCloud(id), tool), false
+			}
 			// No read by id closes it: doctor says the same and no more.
 			return head + i18n.Tf(" — evo has no read by id that tells a deleted %s from one of another project: check %s where it was — the same %s with the same arguments settles the record",
-				" — у evo нет чтения по id, которое отличит удалённый ресурс «%s» от ресурса другого проекта: проверьте %s там, где он был, — тот же %s с теми же аргументами закроет запись", k.what, quoteCloud(id), tool)
+				" — у evo нет чтения по id, которое отличит удалённый ресурс «%s» от ресурса другого проекта: проверьте %s там, где он был, — тот же %s с теми же аргументами закроет запись", k.what, quoteCloud(id), tool), false
 		}
-		return head + i18n.T(" — evo doctor checks it by id", " — evo doctor проверит по id")
+		return head + i18n.T(" — evo doctor checks it by id", " — evo doctor проверит по id"), false
 	}
 	// The same call is the same arguments (intent.Settle): another call
 	// of the tool on the resource leaves the record.
 	return head + i18n.Tf(" — check %s for %s; the same %s with the same arguments settles it",
-		" — проверьте %s по %s; тот же %s с теми же аргументами закроет запись", quoteCloud(r.listToolOf(in.Tool)), name, tool)
+		" — проверьте %s по %s; тот же %s с теми же аргументами закроет запись", quoteCloud(r.listToolOf(in.Tool)), name, tool), false
 }
 
 // noticeEngine uses the admitted record's project even if the default
@@ -1482,19 +1863,27 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 // its outcome is now known (the record closes): a delete of a resource
 // addressed by id is checked by a read of that id (checkByID), any other
 // by the list of what it names (checkByList).
-func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string) {
+func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
 	_, k, id, byID := deleteByID(in)
 	if r.projectBound {
 		// Disk cards verify the key for both diagnostics in readSkipOf.
 		if in.InFlight() || (k != kindDisk && !in.SameMaker(eng.Maker(), makerFingerprint(eng))) {
-			return "", false, ""
+			return "", false, "", nil
 		}
 		ctx = withCallProject(ctx, in.ProjectID)
 	}
 	if byID {
-		return r.checkByID(ctx, in, k, id, eng)
+		found, settled, listedID = r.checkByID(ctx, in, k, id, eng)
+		return found, settled, listedID, nil
 	}
-	return r.checkListedResource(ctx, in, eng.Config.ProjectID, recordedVMID)
+	return r.checkListedResourceObserved(ctx, in, eng.Config.ProjectID, recordedVMID)
+}
+
+func settledRecordSuffix(ctx context.Context) string {
+	if isDryRun(ctx) {
+		return i18n.T("; dry-run: record remains open", "; dry-run: запись оставлена открытой")
+	}
+	return i18n.T("; the record is closed", "; запись закрыта")
 }
 
 // checkByID checks a cut delete of the resource id by reading it by id
@@ -1523,8 +1912,8 @@ func (r *Registry) checkByID(ctx context.Context, in intent.Intent, k *ownerKind
 		return i18n.Tf("%s %s is still there (status %s): the delete did not take effect, or is still going — run doctor again, or the same %s",
 			"%s %s ещё есть (статус %s): удаление не прошло или ещё идёт — повторите doctor или тот же %s", k.what, what, quoteCloud(status), tool), false, ""
 	case isGone:
-		return i18n.Tf("the read of %s %s by id, with the key that sent the delete, answers that it is not there: the delete took effect; the record is closed",
-			"чтение ресурса «%s» %s по id ключом, который отправил удаление, отвечает, что его нет: удаление прошло; запись закрыта", k.what, what), true, ""
+		return i18n.Tf("the read of %s %s by id, with the key that sent the delete, answers that it is not there: the delete took effect%s",
+			"чтение ресурса «%s» %s по id ключом, который отправил удаление, отвечает, что его нет: удаление прошло%s", k.what, what, settledRecordSuffix(ctx)), true, ""
 	}
 	reason, _, _ := errReason(err, nil)
 	return i18n.Tf("could not read %s %s by id (%s): not checked — run doctor again",
@@ -1604,37 +1993,63 @@ func readSkipOf(k *ownerKind, key *state.Maker, fingerprint string, eng *engine.
 	return readSent
 }
 
-// checkByList settles a create by its recorded VM ID or a unique name
-// in the declared list. A delete is settled when its target is absent.
-func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID string) {
-	return r.checkListedResource(ctx, in, active, "")
+// checkByListWithStatus settles a create by its recorded VM ID or a unique
+// name in the declared list and returns its status. A delete is settled when
+// its target is absent.
+func (r *Registry) checkByListWithStatus(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID, listedStatus string) {
+	found, settled, listedID, listedStatus, _ = r.checkListedResourceDetail(ctx, in, active, "")
+	return found, settled, listedID, listedStatus
 }
 
-func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string) {
+func (r *Registry) checkListedResourceObserved(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
+	found, settled, listedID, _, row = r.checkListedResourceDetail(ctx, in, active, recordedVMID)
+	return found, settled, listedID, row
+}
+
+func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID, listedStatus string, row map[string]any) {
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
-	if in.ProjectID != "" && active != "" && in.ProjectID != active {
-		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, ""
+	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
+		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", "", nil
 	}
-	if checkList := everySendIsAChange[in.Tool].checkList; checkList != nil {
+	rule := everySendIsAChange[in.Tool]
+	if checkList := rule.checkList; checkList != nil {
 		if active != "" {
 			ctx = withCallProject(ctx, active)
 		}
-		return checkList(ctx, r, in)
+		found, settled, listedID = checkList(ctx, r, in)
+		return found, settled, listedID, "", nil
 	}
-	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
+	if observe := rule.observe; observe != nil {
+		// When the observed resource key is scoped to a project rather than a
+		// globally unique parent ID, a historical receipt without project_id
+		// cannot be attributed to the active project from the list alone.
+		if rule.projectScopedObserve && projectscope.Canonical(in.ProjectID) == "" {
+			return i18n.Tf("the record does not specify a project: check %s in the original project before closing it",
+				"в записи не указан проект: проверьте %s в исходном проекте перед закрытием", quoteCloud(rule.read)), false, "", "", nil
+		}
 		if active != "" {
 			ctx = withCallProject(ctx, active)
 		}
-		row, _ := observe(ctx, r, in)
+		row, _ = observe(ctx, r, in)
 		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
-			return "", false, ""
+			return "", false, "", "", nil
 		}
 		list := decls[in.Tool].Created.list
-		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id
+		st := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
+		if isDryRun(ctx) {
+			return i18n.Tf("%s lists the resource with ID %s (dry-run: record remains open).",
+				"%s показывает ресурс с ID %s (dry-run: запись оставлена открытой).", list, quoteCloud(id)), true, id, st, row
+		}
+		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, st, row
 	}
+	found, settled, listedID, listedStatus = r.checkListedResourceFallback(ctx, in, recordedVMID)
+	return found, settled, listedID, listedStatus, nil
+}
+
+func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.Intent, recordedVMID string) (found string, settled bool, listedID, listedStatus string) {
 	c, isCreate := createdOf(in.Tool)
 	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)
@@ -1660,7 +2075,7 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	// create inside it names the parent as its target.
 	inParent := isCreate && len(c.listArgs) == 1 && c.listArgs[0] == parentArg && targetID != ""
 	if c.list == "" || c.field == "" || (len(c.listArgs) > 0 && !inParent) || !ok || h == nil || (isCreate && in.Name == "" && recordedVMID == "") || (!isCreate && !isDelete) {
-		return "", false, ""
+		return "", false, "", ""
 	}
 	listArgs := map[string]any{}
 	if inParent {
@@ -1669,16 +2084,20 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	if props, _ := t.InputSchema["properties"].(map[string]any); props["project_id"] != nil && in.ProjectID != "" {
 		listArgs["project_id"] = in.ProjectID
 	}
+	for k, v := range listedCheckArgs(in.Tool) {
+		listArgs[k] = v
+	}
 	text, isErr := h(ctx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
-		return "", false, ""
+		return "", false, "", ""
 	}
 	items, _ := m[c.field].([]any)
 	// Count matching rows even for lists that omit IDs, such as PostgreSQL users.
 	matches := 0
 	listed := ""
 	listedName := in.Name
+	matchedStatus := ""
 	var ids []string
 	wantedID := recordedVMID
 	if !isCreate {
@@ -1686,19 +2105,24 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 	}
 	for _, it := range items {
 		o, _ := it.(map[string]any)
+		if !listedRowMatchesTool(in.Tool, o) {
+			continue
+		}
 		id, _ := o["id"].(string)
 		name, _ := o["name"].(string)
-		if isCreate && statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {
+		st := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
+		if isCreate && statusGone(st) {
 			continue
 		}
 		if !isCreate || wantedID != "" {
 			if projectscope.Canonical(id) == projectscope.Canonical(wantedID) {
-				matches, listed, listedName = 1, id, name
+				matches, listed, listedName, matchedStatus = 1, id, name, st
 				break
 			}
 		} else if name == in.Name {
 			matches++
 			listed = id
+			matchedStatus = st
 			if id != "" {
 				ids = append(ids, quoteCloud(id))
 			}
@@ -1717,18 +2141,18 @@ func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, ac
 		if len(ids) != 0 {
 			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
 		}
-		return detail, false, ""
+		return detail, false, "", ""
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
-		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed
+		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", c.list, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed, matchedStatus
 	case recordedVMID != "":
 		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
-			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, ""
+			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, "", ""
 	case isCreate:
-		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, ""
+		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, "", ""
 	case matches == 0:
-		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, ""
+		return i18n.Tf("%s no longer lists %s: the delete took effect%s", "%s больше не показывает %s: удаление прошло%s", c.list, quoteCloud(targetID), settledRecordSuffix(ctx)), true, "", ""
 	}
-	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, ""
+	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, "", ""
 }
 
 // checkBackupCreateList settles a cut backup_create intent only when
@@ -1786,8 +2210,8 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 		}
 		idPart := i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
 		if strings.ToLower(strings.TrimSpace(listedState)) == "created" {
-			return i18n.Tf("backup_list lists %s%s: the create took effect; the record is closed",
-				"backup_list показывает %s%s: создание прошло; запись закрыта", quoteCloud(in.Name), idPart), true, listed
+			return i18n.Tf("backup_list lists %s%s: the create took effect%s",
+				"backup_list показывает %s%s: создание прошло%s", quoteCloud(in.Name), idPart, settledRecordSuffix(ctx)), true, listed
 		}
 		st := strings.TrimSpace(listedState)
 		switch strings.ToLower(st) {
@@ -1835,6 +2259,13 @@ func (r *Registry) listToolOf(tool string) string {
 		if base, ok := strings.CutSuffix(tool, suffix); ok {
 			if _, found := r.Lookup(base + "_list"); found {
 				return base + "_list"
+			}
+		}
+	}
+	if d, ok := deleteOf(tool); ok {
+		for _, a := range decls[tool].IDArgs {
+			if a.name == d.arg && a.kind != nil && a.kind.listTool != "" {
+				return a.kind.listTool
 			}
 		}
 	}
@@ -1907,7 +2338,7 @@ func (r *Registry) notePending(ctx context.Context, answer string, own []string,
 	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		kept = c.kept
 	}
-	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept)
+	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept, isReadOnlyPreview(ctx))
 	answer, _ = withNotes(answer, notes)
 	n.done = !deferred
 	if r.projectBound && deferred {

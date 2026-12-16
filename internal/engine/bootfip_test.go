@@ -11,6 +11,7 @@ import (
 	stderrors "errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -71,7 +72,7 @@ func TestDeploy_FIPAttachedAtCreation(t *testing.T) {
 // A VM that was not created leaves no billed FIP behind.
 func TestDeploy_CreateVMFails_ReleasesBootFIP(t *testing.T) {
 	cloud := &mockCloudAPI{createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
-		return nil, stderrors.New("422 quota")
+		return nil, &provision.StatusError{Status: 422, Body: "quota"}
 	}}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 
@@ -97,7 +98,7 @@ func TestDeploy_BootFIPFails_AttachesAfterBoot(t *testing.T) {
 			ID:        "fip-late",
 			IPAddress: "203.0.113.8",
 			State:     "in_use",
-			Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+			Interface: json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`),
 		}, nil
 	}}
 	var out bytes.Buffer
@@ -131,7 +132,7 @@ func TestDeploy_CreateVMFailsButVMExists_Recorded(t *testing.T) {
 		},
 	}
 	cloud.listVMsInProjectFn = func(context.Context, string) ([]*provision.VM, error) {
-		return []*provision.VM{{ID: "vm-lost", Name: cloud.createReq.Name, CreatedAt: time.Now()}}, nil
+		return []*provision.VM{{ID: "vm-lost", Name: cloud.createReq.Name, CreatedAt: time.Now(), CreationDescription: cloud.createReq.Description}}, nil
 	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 
@@ -651,7 +652,7 @@ func TestDeploy_RecoverFloatingIP_UnconfirmedAndForeignOwnerStopWithoutSecondFIP
 		{
 			name:     "incomplete_card_no_binding",
 			fip:      &provision.FloatingIP{ID: fipUUID, IPAddress: "192.0.2.17", State: "in_use"},
-			wantPuts: 1,
+			wantPuts: 0,
 		},
 		{
 			name: "bound_to_other_vm",
@@ -1537,17 +1538,6 @@ func TestDeploy_ExistingVMIPWithFloatingIPID_RequiresConfirmedActiveFIP(t *testi
 			ifaces:    nil,
 			readyStat: "active",
 		},
-		{
-			name:     "primary_interface_without_fip",
-			fipState: "in_use",
-			ifaces: []provision.VMInterface{{
-				ID:        ifaceID,
-				IPAddress: "10.0.0.8",
-				Primary:   true,
-				State:     "created",
-			}},
-			readyStat: "in_use",
-		},
 	}
 
 	for _, tc := range cases {
@@ -1670,6 +1660,64 @@ func TestDeploy_ExistingVMIPWithFloatingIPID_RequiresConfirmedActiveFIP(t *testi
 			}
 		})
 	}
+
+	t.Run("primary_interface_without_fip_allowed_when_get_fip_confirms_owner", func(t *testing.T) {
+		fipCreates := 0
+		cloud := &mockCloudAPI{
+			getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+				return &provision.VMDetail{
+					ID:    id,
+					Name:  "test-vm",
+					State: "running",
+					Interfaces: []provision.VMInterface{{
+						ID:        ifaceID,
+						IPAddress: "10.0.0.8",
+						Primary:   true,
+						State:     "created",
+					}},
+				}, nil
+			},
+			getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{
+					ID:        id,
+					IPAddress: vmIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+				}, nil
+			},
+			createFloatingIPFn: func(_ context.Context, _ provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				fipCreates++
+				return &provision.FloatingIP{ID: "fip-unexpected", IPAddress: "192.0.2.99", State: "in_use"}, nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:           vmUUID,
+			VMID:         vmUUID,
+			VMIP:         vmIP,
+			FloatingIPID: fipUUID,
+			ProjectID:    eng.Config.ProjectID,
+			Region:       testZoneID,
+			SSHUser:      "user1",
+			Status:       "provisioned",
+			ComposeHash:  "old-hash",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+			t.Fatalf("deploy failed despite GetFloatingIP confirming in_use + owner on explicit primary: %v", err)
+		}
+		if fipCreates != 0 {
+			t.Fatalf("reserved %d new floating IPs, want 0", fipCreates)
+		}
+		if !dep.connectCalled || dep.connectHost != vmIP {
+			t.Fatalf("SSH connect = (%v, %q), want (true, %s)", dep.connectCalled, dep.connectHost, vmIP)
+		}
+	})
 
 	t.Run("cancel_and_d69_during_attaching", func(t *testing.T) {
 		for _, mode := range []string{"cancel", "d69"} {
@@ -2604,10 +2652,12 @@ func TestDeploy_PrimaryInterfaceInvariantMatrix(t *testing.T) {
 					{ID: iface1ID, Primary: cfg.p1, State: "created"},
 					{ID: iface2ID, Primary: cfg.p2, State: "created"},
 				}
-				if st.fipID != "" && st.vmIP != "" {
-					// Both recorded: attach the matching FIP card onto iface2ID.
-					ifaces[1].FloatingIPID = fipA
-					ifaces[1].FloatingIP = &provision.IfaceFloatingIP{ID: fipA, IPAddress: vmIP, State: "in_use"}
+				if st.vmIP != "" {
+					// Attach the matching FIP card onto iface2ID so pre-first-SSH
+					// ownership proof succeeds on explicit primary while ambiguous
+					// primary configs still fail closed.
+					ifaces[1].FloatingIPID = st.fipID
+					ifaces[1].FloatingIP = &provision.IfaceFloatingIP{ID: st.fipID, IPAddress: vmIP, State: "in_use"}
 				}
 
 				cloud := &mockCloudAPI{

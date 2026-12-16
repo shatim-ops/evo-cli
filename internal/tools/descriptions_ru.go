@@ -58,7 +58,8 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 }
 
 const networkRetryHelpRU = "\n\nЕсли ответ на создание потерялся, пустой список сразу после обрыва ещё не доказывает отсутствие ресурса. " +
-	"Для повторной отправки ответьте на отдельный вопрос в терминале. Скрипт с --yes останавливается с кодом 3."
+	"Пока действует окно видимости облака (или не завершилась полная проверка списка), повтор после тайм-аута или обрыва останавливается с кодом 3 без вопроса. " +
+	"После полной проверки для повторной отправки ответьте на отдельный вопрос в терминале; скрипт с --yes останавливается с кодом 3."
 
 // toolsRU are the Russian descriptions of the tools, by tool name, grouped
 // as the commands are (cliSpecs). New sets Tool.ShortRU,
@@ -390,7 +391,9 @@ var toolsRU = map[string]toolRU{
 	},
 	"disk_delete": {
 		Short: "Удалить диск и все данные на нём (безвозвратно)",
-		Long:  "Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'.",
+		Long: "Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'. " +
+			"Живой диск требует подтверждения (1 DELETE); если диск уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); " +
+			"если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"disk_id": "UUID диска (список: evo disk list)",
 		},
@@ -466,7 +469,9 @@ var toolsRU = map[string]toolRU{
 	"vpc_route_delete": {
 		Short: "Удалить статический маршрут из VPC (асинхронно)",
 		Long: "Удалить статический маршрут из VPC по id маршрута (список: 'evo vpc routes <vpc-id>'). " +
-			"Операция асинхронная: ход — 'evo vpc operation <operation-id>'.",
+			"Операция асинхронная: ход — 'evo vpc operation <operation-id>'. " +
+			"Живой маршрут требует подтверждения (1 DELETE); если маршрут уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); " +
+			"если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"route_id": "UUID статического маршрута (список: evo vpc routes), обязательный",
 			"vpc_id":   "UUID VPC (обязательный)",
@@ -521,7 +526,9 @@ var toolsRU = map[string]toolRU{
 		Long: "Освободить (удалить) публичный IP: адрес уходит из проекта. Адрес задаётся аргументом <id> " +
 			"или флагом --ip-address. Адрес, занятый ВМ, не освобождается: сначала отвяжите его или удалите ВМ " +
 			"('evo vm delete'). Адрес SNAT-шлюза тоже не освобождается: он удаляется вместе со шлюзом " +
-			"('evo snat delete').",
+			"('evo snat delete'). Живой адрес требует подтверждения (1 DELETE); если адрес уже удаляется — " +
+			"status=deleting (already_deleting=true, 0 DELETE, без вопроса); если удалён или отсутствует — " +
+			"already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"id":         "UUID floating IP (список: evo vpc fips). Нужен id или ip_address, не оба",
 			"ip_address": "Публичный IP-адрес, например 203.0.113.11 (вместо аргумента <id>)",
@@ -1174,8 +1181,7 @@ var toolsRU = map[string]toolRU{
 			"L4 TCP и TLS не завершает, поэтому HTTPS завершается на ВМ (веб-сервер вроде Caddy или nginx держит " +
 			"сертификат или выпускает свой). Зоны " +
 			"доменов должны быть заранее делегированы в Evolution DNS, иначе — ошибка ERROR_CODE_NOT_DELEGATED. " +
-			"Операция асинхронная: ответ содержит id операции, ход — 'evo cert operation <operation-id>' (до " +
-			"done=true).",
+			"Операция асинхронная: следуйте next_tool/next_args — при наличии UUID операции опрашивайте 'evo cert operation <operation-id>' (до done=true), иначе проверяйте состояние через 'evo cert get' или 'evo cert list'.",
 		Args: map[string]string{
 			"description": "Описание (необязательно)",
 			"dns_names":   "Домены для CN и SAN, например example.com и www.example.com (обязательный)",
@@ -1197,8 +1203,9 @@ var toolsRU = map[string]toolRU{
 	},
 	"cert_renew": {
 		Short: "Перевыпустить сертификат Let's Encrypt (асинхронно)",
-		Long: "Запустить перевыпуск сертификата Let's Encrypt. Операция асинхронная: ответ содержит id операции, " +
-			"ход — 'evo cert operation <operation-id>'. Каждый вызов отправляет запрос на перевыпуск: повтор отправит ещё один.",
+		Long: "Запустить перевыпуск сертификата Let's Encrypt. Операция асинхронная: следуйте next_tool/next_args — " +
+			"при наличии UUID операции опрашивайте 'evo cert operation <operation-id>', иначе проверяйте состояние через 'evo cert get'. " +
+			"Каждый вызов отправляет запрос на перевыпуск: повтор отправит ещё один.",
 		Args: map[string]string{
 			"certificate_id": "id сертификата (обязательный)",
 		},
@@ -2020,18 +2027,19 @@ var toolsRU = map[string]toolRU{
 		Long: "Развернуть локальный проект docker-compose на ВМ Cloud.ru evo-<project_name> (project_name из .evo.yaml, " +
 			"иначе имя каталога), платно, если создаёт ВМ (с публичным floating IP): загрузить файлы compose по SSH и запустить их; порты compose открываются для --cidr в " +
 			"общей группе безопасности зоны. Проект — каталог, где запущен evo (у сервера MCP — каталог его запуска); " +
-			"compose-файл другого развёртывания отклоняется. Подтверждение нужно и для обновления (в превью — compose_changed).",
+			"compose-файл другого развёртывания отклоняется. Подтверждение нужно и для обновления (в превью — compose_changed); в CLI выполняется интерактивно или через --yes, а при повторном вызове по превью передаётся preview_token.",
 		Args: map[string]string{
-			"compose_file": "Файл compose (по умолчанию docker-compose.yml)",
-			"compose_hash": "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
-			"cidr":         "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
-			"disk_size":    "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
-			"flavor":       "Flavor ВМ или auto (по умолчанию)",
-			"force":        "Развернуть заново неизменный compose",
-			"image":        "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
-			"image_id":     "UUID загрузочного образа",
-			"project_id":   "UUID проекта",
-			"region":       "UUID зоны",
+			"compose_file":  "Файл compose (по умолчанию docker-compose.yml)",
+			"compose_hash":  "Хеш compose-файла, на который дано согласие (next_args незаконченного deploy); файл другой — снова превью",
+			"preview_token": "Одноразовый токен превью из ответа с запросом подтверждения; передаётся при подтверждении превью",
+			"cidr":          "CIDR источника правил портов (по умолчанию 0.0.0.0/0 — откуда угодно). Уже открытые правила не меняются",
+			"disk_size":     "Загрузочный диск, ГБ (по умолчанию 10, или минимум образа)",
+			"flavor":        "Flavor ВМ или auto (по умолчанию)",
+			"force":         "Развернуть заново неизменный compose",
+			"image":         "Загрузочный образ, Ubuntu или Debian (не Astra Linux, Альт, РЕД ОС)",
+			"image_id":      "UUID загрузочного образа",
+			"project_id":    "UUID проекта",
+			"region":        "UUID зоны",
 		},
 	},
 	"status": {

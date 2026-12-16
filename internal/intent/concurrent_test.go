@@ -5,11 +5,14 @@
 package intent
 
 import (
-	"github.com/shatim-ops/evo-cli/internal/history"
+	"context"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/history"
 )
 
 // Many calls of one process write, mark, read and close records in one
@@ -50,5 +53,40 @@ func TestConcurrent_WriteMarkReadCloseInOneDirectory(t *testing.T) {
 	}
 	if left := Pending(dir); len(left) != 0 {
 		t.Errorf("%d records left of calls that all closed", len(left))
+	}
+}
+
+// Concurrent callers racing to create the same lock file in a fresh state
+// directory must all serialize cleanly without spurious ENOENT errors from
+// concurrent O_CREAT|O_NOFOLLOW openat calls on Darwin.
+func TestLockCreate_ConcurrentColdStart(t *testing.T) {
+	const rounds, workers = 24, 6
+	for round := range rounds {
+		root := filepath.Join(t.TempDir(), "state")
+		dir := Dir(root)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		start := make(chan struct{})
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				f, err := LockCreate(ctx, dir, "snat_create\x00project-1")
+				if err != nil {
+					errs <- err
+					return
+				}
+				_ = f.Close()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		cancel()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d: LockCreate failed: %v", round, err)
+		}
 	}
 }

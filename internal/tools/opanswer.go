@@ -236,19 +236,32 @@ func (s *Registry) goingOn(ctx context.Context, ans map[string]any, opTool, opID
 		return
 	}
 	nextStep(ans, opTool, map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+	s.goingOnResourceStatus(ctx, ans, opTool, id, listed)
+}
+
+// goingOnResourceStatus reads the current resource state once within
+// goingOnLimit and copies resource_status, resource_status_error,
+// resource_status_note, and _untrusted markings onto ans. When opTool is empty,
+// the fallback notes direct the caller to the list read instead of an operation.
+func (s *Registry) goingOnResourceStatus(ctx context.Context, ans map[string]any, opTool, id string, listed func(context.Context) (map[string]any, error)) {
 	ctx, cancel := context.WithTimeout(httpretry.Once(ctx), goingOnLimit)
 	defer cancel()
 	m := map[string]any{"resource_id": id}
+	found := false
 	switch {
 	case listed != nil:
 		item, err := listed(ctx)
 		switch {
 		case err != nil:
 			m["resource_status_error"] = clierrors.Reason(err)
+			if note := readFailedFor(opTool); note != "" {
+				m["resource_status_note"] = note
+			}
 		case item == nil:
 			m["resource_status"] = "not_found"
-			m["resource_status_note"] = notFoundYet()
+			m["resource_status_note"] = notFoundYetFor(opTool)
 		default:
+			found = true
 			for _, k := range []string{"status", "state", "phase"} {
 				if v, _ := item[k].(string); v != "" {
 					m["resource_status"] = v
@@ -257,11 +270,12 @@ func (s *Registry) goingOn(ctx context.Context, ans map[string]any, opTool, opID
 				}
 			}
 		}
-	case id != "":
+	case id != "" && opTool != "":
+		found = true
 		s.addResourceStatus(ctx, opTool, m)
 		switch note, _ := m["resource_status_note"].(string); {
 		case m["resource_status"] == "not_found":
-			m["resource_status_note"] = notFoundYet()
+			m["resource_status_note"] = notFoundYetFor(opTool)
 		case note != "":
 			// A create's answer: the step is the read, not a repeat.
 			m["resource_status_note"] = note + i18n.T(" — do not create it again", " — не создавайте его повторно")
@@ -272,7 +286,7 @@ func (s *Registry) goingOn(ctx context.Context, ans map[string]any, opTool, opID
 	// resource.
 	if m["resource_status"] == nil && m["resource_status_error"] == nil && m["resource_status_note"] == nil {
 		m["resource_status_error"] = clierrors.CodeAPIError
-		m["resource_status_note"] = noStateRead(id)
+		m["resource_status_note"] = noStateReadFor(opTool, found || id != "")
 	}
 	for _, k := range []string{"resource_status", "resource_status_error", "resource_status_note"} {
 		if v, ok := m[k]; ok {
@@ -294,16 +308,44 @@ func notFoundYet() string {
 		"чтение его ещё не находит: он может быть ещё в пути; чтение операции скажет, когда и чем она кончится, — не создавайте его повторно")
 }
 
+func notFoundYetFor(opTool string) string {
+	if opTool == "" {
+		return i18n.T("the reads do not find it yet: it may still be on its way; check the list again to follow its progress — do not create it again",
+			"чтение его ещё не находит: он может быть ещё в пути; проверьте список снова — не создавайте его повторно")
+	}
+	return notFoundYet()
+}
+
+func readFailedFor(opTool string) string {
+	if opTool == "" {
+		return i18n.T("the create was accepted, but reading its current state failed; check the list again to follow its progress — do not create it again",
+			"создание принято, но прочитать текущее состояние не удалось; проверьте список снова — не создавайте его повторно")
+	}
+	return ""
+}
+
 // noStateRead is resource_status_note when the create's answer cannot
-// name the state of resource id: the read found it with no state, or the
-// cloud's answer named no resource ("").
-func noStateRead(id string) string {
-	if id == "" {
+// name the state of the resource: the read found it with no state (found=true),
+// or the cloud's answer named no resource (found=false).
+func noStateRead(found bool) string {
+	if !found {
 		return i18n.T("the cloud's answer to the create names no id of the resource, so its state is not read; the read of the operation says when it ends and what it made — do not create it again",
 			"ответ облака на создание не назвал id ресурса, и его состояние не прочитано; чтение операции скажет, когда она кончится и что создала, — не создавайте его повторно")
 	}
 	return i18n.T("the read finds the resource with no state; the read of the operation says when it ends and how — do not create it again",
 		"чтение находит ресурс без состояния; чтение операции скажет, когда и чем она кончится, — не создавайте его повторно")
+}
+
+func noStateReadFor(opTool string, found bool) string {
+	if opTool == "" {
+		if !found {
+			return i18n.T("the cloud's answer to the create names no id of the resource, so its state is not read; check the list again to follow its progress — do not create it again",
+				"ответ облака на создание не назвал id ресурса, и его состояние не прочитано; проверьте список снова — не создавайте его повторно")
+		}
+		return i18n.T("the read finds the resource with no state; check the list again to follow its progress — do not create it again",
+			"чтение находит ресурс без состояния; проверьте список снова — не создавайте его повторно")
+	}
+	return noStateRead(found)
 }
 
 // cloudText adds fields to the "_untrusted" of answer m: their text is the

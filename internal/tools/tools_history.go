@@ -100,7 +100,12 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		}
 	}
 
-	pending := s.pendingIntents(root)
+	var pending []intent.Intent
+	if isDryRun(ctx) {
+		pending = s.pendingIntentsReadOnly(root)
+	} else {
+		pending = s.pendingIntents(root)
+	}
 	check := boolArg(args, "check", false)
 	var j, projectless history.Journal
 	shown := func(p string) bool { return project == "" || p == project }

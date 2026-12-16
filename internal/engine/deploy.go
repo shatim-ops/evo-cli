@@ -7,6 +7,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"net"
@@ -58,6 +60,59 @@ func (e *Engine) SetMCP(mcp bool) {
 	}
 }
 
+type deployTargetChangedErr struct{}
+
+func (deployTargetChangedErr) Error() string {
+	return i18n.T("deploy target changed since consent", "цель развёртывания изменилась после согласия")
+}
+
+// ErrDeployTargetChanged reports that under state.Lock the effective project,
+// deploy action (create vs update), planned VM name, compose hash, or target
+// VM/attempt identity no longer matches DeployOptions.ExpectedTarget approved
+// at preview time.
+var ErrDeployTargetChanged error = deployTargetChangedErr{}
+
+type composeHashMismatchErr struct{}
+
+func (composeHashMismatchErr) Error() string {
+	return i18n.T("compose hash mismatch", "хеш compose-файла не совпадает")
+}
+
+// ErrComposeHashMismatch reports that the single Compose snapshot parsed for
+// execution no longer matches DeployOptions.ExpectedComposeHash (R-38).
+var ErrComposeHashMismatch error = composeHashMismatchErr{}
+
+func composeChangedConsentError() error {
+	return clerrors.Wrap(clerrors.CodeConfirmationRequired,
+		i18n.T("the compose file changed since the consent this call carries (compose_hash): its services or ports may differ; nothing was deployed",
+			"compose-файл изменился после согласия, с которым пришёл этот вызов (compose_hash): сервисы или порты могут отличаться; ничего не развёрнуто"),
+		i18n.T("Run deploy without --compose-hash: it shows the preview of this file and asks.",
+			"Запустите deploy без --compose-hash: он покажет превью этого файла и спросит."),
+		ErrComposeHashMismatch)
+}
+
+// DeployErrorStateError reports that a deployment's VM is in an error state
+// (e.g. error_creating). When fromPendingAttempt is true, the VM is not yet
+// recorded as an active deployment, so the hint directs to targeted deletion
+// by VM UUID instead of untargeted 'evo destroy'.
+func DeployErrorStateError(rec *state.DeploymentRecord, fromPendingAttempt bool) error {
+	vmID := ""
+	if rec != nil {
+		vmID = rec.VMID
+	}
+	if fromPendingAttempt {
+		return clerrors.New(clerrors.CodeVMProvisionFailed,
+			i18n.Tf("VM %q of this pending deploy attempt is in an error state", "ВМ %q из незавершённой попытки развёртывания находится в состоянии ошибки", vmID),
+			i18n.Tf("Ask the person whether to delete VM %q ('evo vm delete %q'; MCP: destroy with vm_id %q) after reviewing its preview — it releases the held floating IP and clears the receipt — then deploy again (in another zone if it repeats).",
+				"Спросите человека, удалить ли ВМ %q ('evo vm delete %q'; в MCP: destroy с vm_id %q) после просмотра превью — удаление освободит удерживаемый floating IP и закроет квитанцию — затем разверните заново (если повторится — в другой зоне).",
+				vmID, vmID, vmID))
+	}
+	return clerrors.New(clerrors.CodeVMProvisionFailed,
+		i18n.Tf("VM %q of this deployment is in an error state", "ВМ %q этого развёртывания в состоянии ошибки", vmID),
+		i18n.T("Ask the person whether to delete it ('evo destroy'), then deploy again (in another zone if it repeats).",
+			"Спросите человека, удалить ли её ('evo destroy'), и разверните заново (если повторится — в другой зоне)."))
+}
+
 // Deploy orchestrates the full deploy lifecycle.
 func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) {
 	e.until, e.boundFrom, e.phase, e.decided, e.mcp = opts.Until, time.Now(), "", false, opts.MCP
@@ -70,6 +125,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		project, err = compose.Parse(opts.ComposeFile)
 		if err != nil {
 			return err
+		}
+		if opts.ExpectedComposeHash != "" && project.Hash != opts.ExpectedComposeHash {
+			return composeChangedConsentError()
 		}
 	}
 
@@ -104,15 +162,53 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if err != nil {
 			return err
 		}
+		if opts.ExpectedComposeHash != "" && project.Hash != opts.ExpectedComposeHash {
+			return composeChangedConsentError()
+		}
 		// Read-only calculations use the version under this lock. All
 		// checkpoints below operate on stateFile, including its neighbors.
 		e.DeploymentView = stateFile.ProjectView(func(id string) bool {
 			return projectscope.Canonical(id) == projectscope.Canonical(e.Config.ProjectID)
 		})
 	}
+	var reconciledMatch *pendingDeployMatch
+	if existing == nil {
+		var rerr error
+		existing, reconciledMatch, rerr = e.resolvePendingDeployTarget(ctx, e.deployReadState(stateFile), project, opts)
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if want := opts.ExpectedTarget; want != nil {
+		actualAction := "create"
+		actualVMID := ""
+		actualVMName := ""
+		actualAttempt := ""
+		actualProject := projectscope.Canonical(e.Config.ProjectID)
+		if existing != nil {
+			actualAction = "update"
+			actualVMID = existing.VMID
+			actualProject = projectscope.Canonical(e.projectOf(existing))
+			if reconciledMatch != nil {
+				actualAttempt = reconciledMatch.attempt.Description
+			}
+		} else {
+			actualVMName = e.deployVMName()
+		}
+		if want.Action != actualAction ||
+			want.VMID != actualVMID ||
+			want.Attempt != actualAttempt ||
+			(want.ProjectID != "" && projectscope.Canonical(want.ProjectID) != actualProject) ||
+			want.ComposeHash == "" || project == nil || project.Hash != want.ComposeHash ||
+			(want.Cidr != "" && sgrules.Source(opts.Cidr) != want.Cidr) ||
+			want.Force != opts.Force ||
+			(want.Action == "create" && (want.VMName == "" || want.VMName != actualVMName || want.Flavor != opts.Flavor || want.Region != opts.Region || want.Image != e.Config.Image || want.ImageID != e.Config.ImageID || want.DiskSize != e.Config.DiskSize || want.SecurityGroup != e.Config.SecurityGroup)) {
+			return ErrDeployTargetChanged
+		}
+	}
 	isNewDeploy := existing == nil
 	// Another project's compose file is never sent to this VM (D62).
-	w, err := e.composeCheck(existing, opts.ComposeFile)
+	w, err := e.composeCheckTarget(existing, opts.ComposeFile, reconciledMatch != nil)
 	if err != nil {
 		return err
 	}
@@ -132,10 +228,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	// (release QA, B-lifecycle 4; register CMP-9: such a VM is deleted
 	// through the API).
 	if !isNewDeploy && existing.Status == "error" {
-		return clerrors.New(clerrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s of this deployment is in an error state", "ВМ %s этого развёртывания в состоянии ошибки", strconv.Quote(existing.VMID)),
-			i18n.T("Ask the person whether to delete it ('evo destroy'), then deploy again (in another zone if it repeats).",
-				"Спросите человека, удалить ли её ('evo destroy'), и разверните заново (если повторится — в другой зоне)."))
+		return DeployErrorStateError(existing, reconciledMatch != nil)
 	}
 	// One directory holds one deployment: never send this compose file to
 	// a VM of another project, nor open its ports there.
@@ -184,19 +277,23 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				e.Printer.Warning(w)
 			}
 		}
-		// Verify the VM's floating IP interface card before probing TCP 22
-		// or asking to redeploy, so a conflicting or unexpected floating IP
-		// stops before any SSH probe or connect.
-		if err := e.VerifyDeployFloatingIP(ctx, existing); err != nil {
-			var going *InProgress
-			if ctx.Err() == nil && !stderrors.As(err, &going) {
-				e.decided = true
+		var probed bool
+		var reach error
+		if existing.Status != "creating" {
+			// Verify the VM's floating IP interface card before probing TCP 22
+			// or asking to redeploy, so a conflicting or unexpected floating IP
+			// stops before any SSH probe or connect.
+			if err := e.VerifyDeployFloatingIP(ctx, existing); err != nil {
+				var going *InProgress
+				if ctx.Err() == nil && !stderrors.As(err, &going) {
+					e.decided = true
+				}
+				return err
 			}
-			return err
+			// Port 22 from here, before the question (M2): the update uploads
+			// over SSH and would wait for it after consent.
+			probed, reach = e.ReachSSH(ctx, existing.VMIP)
 		}
-		// Port 22 from here, before the question (M2): the update uploads
-		// over SSH and would wait for it after consent.
-		probed, reach := e.ReachSSH(ctx, existing.VMIP)
 		preview := redeployPreview(existing, e.projectOf(existing), e.projectFrom(existing),
 			existing.ComposeHash != project.Hash, opts.Force, probed, reach)
 		if opts.Gate == nil && (opts.DryRun || !opts.Yes) {
@@ -213,6 +310,18 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		}
 		if !proceed {
 			return nil // --dry-run
+		}
+		if reconciledMatch != nil {
+			toCommit := *existing
+			toCommit.ComposePath = composePath(opts.ComposeFile)
+			if project != nil {
+				toCommit.ComposeHash = project.Hash
+				toCommit.ExposedPorts = project.Ports
+			}
+			if err := e.commitReconciledDeploy(stateFile, statePath, toCommit, reconciledMatch.attempt); err != nil {
+				return err
+			}
+			*existing = toCommit
 		}
 	}
 
@@ -315,7 +424,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		// Records from before v1.0.1 have no names: they are looked up
 		// once and saved with the record.
 		rec = e.withNames(ctx, *existing, nil, true)
-		rec.ComposeHash = project.Hash
+		// Preserve the last deployed identity on legacy "running" records
+		// without DeployedHash until SSH succeeds and status moves to
+		// "deploying": otherwise a pre-SSH failure (such as FIP verification)
+		// persists the new un-uploaded ComposeHash on a "running" record and
+		// causes the next Deploy without --force to report UpToDate.
+		if rec.Status != "running" || rec.DeployedHash != "" {
+			rec.ComposeHash = project.Hash
+		}
 		rec.ComposePath = composePath(opts.ComposeFile)
 		rec.ExposedPorts = project.Ports
 		rec.UpdatedAt = time.Now()
@@ -329,12 +445,18 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			// confirmed attached yet; verify or attach it below.
 			if rec.FloatingIPID != "" {
 				rec.VMIP = ""
+				rec.FloatingIPUnconfirmed = true
 			}
 		}
+		needStrictFIP := reconciledMatch != nil || rec.FloatingIPUnconfirmed || rec.SSHHostKeyFingerprint == ""
 		if rec.VMIP == "" && rec.VMID != "" {
 			// The floating IP failed or was not confirmed on an earlier run:
 			// verify or attach it before attempting SSH.
 			ferr := e.recoverFloatingIP(ctx, &rec, stateFile, existing.Status == "creating")
+			if needStrictFIP || existing.Status == "creating" || ferr != nil {
+				rec.FloatingIPUnconfirmed = true
+			}
+			rec.UpdatedAt = time.Now()
 			stateFile.UpsertDeployment(rec)
 			if ferr != nil {
 				if ctx.Err() != nil {
@@ -345,12 +467,59 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			}
 			_ = state.Write(statePath, stateFile)
 		} else if rec.VMID != "" && rec.VMIP != "" {
-			if ferr := e.verifyExistingVMFloatingIP(ctx, &rec, false); ferr != nil {
-				var going *InProgress
-				if ctx.Err() == nil && !stderrors.As(ferr, &going) {
-					e.decided = true
+			if rec.FloatingIPID != "" {
+				ferr := e.verifyExistingVMFloatingIP(ctx, &rec, false)
+				if ferr != nil {
+					var going *InProgress
+					rec.FloatingIPUnconfirmed = true
+					if ctx.Err() != nil || stderrors.As(ferr, &going) {
+						rec.UpdatedAt = time.Now()
+						stateFile.UpsertDeployment(rec)
+						_ = state.Write(statePath, stateFile)
+						return ferr
+					}
+					rec.VMIP = ""
+					rec.UpdatedAt = time.Now()
+					stateFile.UpsertDeployment(rec)
+					return e.writeDecided(statePath, stateFile, ferr)
 				}
-				return ferr
+				if needStrictFIP {
+					// Keep FloatingIPUnconfirmed set until the first successful SSH
+					// connection persists the host key fingerprint.
+					rec.FloatingIPUnconfirmed = true
+					rec.UpdatedAt = time.Now()
+					stateFile.UpsertDeployment(rec)
+					_ = state.Write(statePath, stateFile)
+				}
+			} else {
+				var ferr error
+				if err := e.verifyExistingVMFloatingIP(ctx, &rec, false); err != nil {
+					ferr = err
+				} else if needStrictFIP {
+					fipID, verr := e.verifyVMIPReadOnly(ctx, rec.VMID, rec.VMIP)
+					if verr == nil && fipID != "" && rec.FloatingIPID == "" {
+						rec.FloatingIPID = fipID
+					}
+					if verr != nil {
+						ferr = e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, verr)
+					}
+				}
+				if needStrictFIP || ferr != nil {
+					rec.FloatingIPUnconfirmed = true
+					rec.UpdatedAt = time.Now()
+					stateFile.UpsertDeployment(rec)
+				}
+				if ferr != nil {
+					var going *InProgress
+					if ctx.Err() != nil || stderrors.As(ferr, &going) {
+						_ = state.Write(statePath, stateFile)
+						return ferr
+					}
+					return e.writeDecided(statePath, stateFile, ferr)
+				}
+				if needStrictFIP {
+					_ = state.Write(statePath, stateFile)
+				}
 			}
 		}
 		// An earlier run may have stopped before the ports were opened, or
@@ -450,10 +619,15 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	if rec.SSHHostKeyFingerprint == "" {
 		rec.SSHHostKeyFingerprint = e.Deployer.HostKeyFingerprint()
 	}
+	rec.ComposeHash = project.Hash
+	rec.FloatingIPUnconfirmed = false
 	rec.Status = "deploying"
 	rec.UpdatedAt = time.Now()
 	stateFile.UpsertDeployment(rec)
-	_ = state.Write(statePath, stateFile)
+	if err := state.Write(statePath, stateFile); err != nil {
+		e.decided = true
+		return e.deployStateError(err)
+	}
 
 	// Install Docker if the image has none (Ubuntu/Debian chosen by init).
 	if err := e.prepareDocker(ctx, rec.VMIP, sshUserForConnect, rec.SSHHostKeyFingerprint); err != nil {
@@ -473,19 +647,10 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	}
 	e.Printer.StepDone(i18n.T("SSH connected, docker compose ready", "SSH подключён, docker compose готов"))
 
-	// Upload compose file.
-	composeData, err := os.ReadFile(opts.ComposeFile)
-	if err != nil {
-		if e.DeploymentView != nil {
-			return clerrors.New(clerrors.CodeComposeNotFound,
-				i18n.T("Cannot read the Compose file.", "Не удалось прочитать Compose-файл."),
-				i18n.T("Ask the server operator to check its permissions.", "Попросите оператора сервера проверить права доступа."))
-		}
-		return clerrors.Wrap(clerrors.CodeComposeNotFound,
-			i18n.Tf("cannot read compose file: %s", "не удалось прочитать compose-файл: %s", opts.ComposeFile),
-			i18n.T("Check file permissions.", "Проверьте права на файл."),
-			err)
-	}
+	// Upload the exact verified Compose snapshot read before waiting for
+	// VM/SSH/Docker so disk edits during the wait cannot swap uploaded bytes
+	// or desync DeployedHash.
+	composeData := project.Raw
 
 	files := []deploy.FileEntry{
 		{RemotePath: remoteComposeFile, Content: composeData},
@@ -557,7 +722,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	e.Printer.StepDone(i18n.T("Application deployed", "Приложение развёрнуто"))
 
 	// Update state to running: compose up finished with this file.
-	rec.Status, rec.DeployedHash = "running", project.Hash
+	rec.Status, rec.ComposeHash, rec.DeployedHash = "running", project.Hash, project.Hash
 	rec.UpdatedAt = time.Now()
 	stateFile.UpsertDeployment(rec)
 	if err := state.Write(statePath, stateFile); err != nil {
@@ -638,6 +803,9 @@ type DeployUpdate struct {
 	// Creates are the billable resources the update makes: a floating IP
 	// for a VM that has no public address.
 	Creates []string
+	// AttemptDescription is set when this update target came from a pending
+	// Engine.Deploy attempt receipt rather than an already-recorded deployment.
+	AttemptDescription string
 }
 
 func (e *Engine) deployStateError(err error) error {
@@ -659,14 +827,27 @@ func (e *Engine) deployReadState(full *state.File) *state.File {
 // none — or the state cannot be read: deploy creates a VM or stops then.
 // Reads the state and the compose file only; the deploy tool answers it
 // without confirmed=true.
+// DeployUpdateOf returns what deploy would update from local state only.
 func (e *Engine) DeployUpdateOf(force bool) *DeployUpdate {
 	sf, err := e.ReadDeploymentView()
 	if err != nil || sf.ActiveComposeDeployment() == nil {
 		return nil
 	}
+	return e.deployUpdateFrom(sf, force, nil)
+}
+
+func (e *Engine) deployUpdateFrom(sf *state.File, force bool, project *compose.Project) *DeployUpdate {
 	existing := sf.ActiveComposeDeployment()
+	if existing == nil {
+		return nil
+	}
 	u := &DeployUpdate{state: sf, Deployment: *existing, ProjectID: e.projectOf(existing), Creates: redeployCreates(existing)}
-	if project, err := compose.Parse(e.Config.ComposeFile); err == nil {
+	if project == nil {
+		if parsed, err := e.parseCompose(e.Config.ComposeFile); err == nil {
+			project = parsed
+		}
+	}
+	if project != nil {
 		u.compose = project
 		changed := existing.ComposeHash != project.Hash
 		u.ComposeChanged = &changed
@@ -676,6 +857,257 @@ func (e *Engine) DeployUpdateOf(force bool) *DeployUpdate {
 		u.Unchanged = existing.UpToDate(project.Hash) && !force && !otherProject
 	}
 	return u
+}
+
+// ParseComposeSnapshot parses the configured Compose file once using the
+// engine's privacy rules so preview and consent bind to one verified snapshot.
+func (e *Engine) ParseComposeSnapshot() (*compose.Project, error) {
+	return e.parseCompose(e.Config.ComposeFile)
+}
+
+// PlannedVMName returns the VM name deploy would create for this directory.
+func (e *Engine) PlannedVMName() string {
+	return e.deployVMName()
+}
+
+// HasPendingDeployAttempts reports whether the folder's state holds an
+// unresolved Engine.Deploy attempt for the active project and VM name.
+func (e *Engine) HasPendingDeployAttempts() bool {
+	sf, err := e.ReadDeploymentView()
+	if err != nil || sf.ActiveComposeDeployment() != nil {
+		return false
+	}
+	return len(sf.PendingEngineDeployAttempts(e.Config.ProjectID, e.deployVMName())) > 0
+}
+
+// ResolveDeployUpdate returns what deploy would update: either the existing
+// active Compose deployment, or a VM from a pending Engine.Deploy attempt
+// that has become visible in the cloud. Strictly read-only: never writes
+// state or clears receipts. Local state read errors are returned so callers
+// never fall through to a create preview when state cannot be read.
+func (e *Engine) ResolveDeployUpdate(ctx context.Context, force bool) (*DeployUpdate, error) {
+	return e.ResolveDeployUpdateWithCompose(ctx, force, nil)
+}
+
+// ResolveDeployUpdateWithCompose resolves the update target using a single
+// pre-parsed Compose snapshot when provided so preview metadata and consent
+// hashes always match one read.
+func (e *Engine) ResolveDeployUpdateWithCompose(ctx context.Context, force bool, project *compose.Project) (*DeployUpdate, error) {
+	sf, err := e.ReadDeploymentView()
+	if err != nil {
+		return nil, e.deployStateError(err)
+	}
+	if sf.ActiveComposeDeployment() != nil {
+		return e.deployUpdateFrom(sf, force, project), nil
+	}
+	projectID := e.Config.ProjectID
+	vmName := e.deployVMName()
+	pending := sf.PendingEngineDeployAttempts(projectID, vmName)
+	if len(pending) == 0 {
+		return nil, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	match, err := e.resolvePendingDeployAttempt(lctx, sf, projectID, vmName)
+	if err != nil {
+		return nil, err
+	}
+	if project == nil {
+		if p, perr := e.parseCompose(e.Config.ComposeFile); perr == nil {
+			project = p
+		}
+	}
+	rec := e.reconciledDeployRecord(match, project, e.Config.ComposeFile, e.Config.Region, e.Config.Flavor)
+	changed := true
+	if project != nil && match.attempt.ComposeHash != "" {
+		changed = match.attempt.ComposeHash != project.Hash
+	}
+	return &DeployUpdate{
+		state:              sf,
+		compose:            project,
+		Deployment:         rec,
+		ProjectID:          e.projectOf(&rec),
+		ComposeChanged:     &changed,
+		Creates:            redeployCreates(&rec),
+		AttemptDescription: match.attempt.Description,
+	}, nil
+}
+
+type pendingDeployMatch struct {
+	attempt state.EngineDeployAttempt
+	vm      *provision.VM
+}
+
+func (e *Engine) resolvePendingDeployTarget(ctx context.Context, sf *state.File, project *compose.Project, opts DeployOptions) (*state.DeploymentRecord, *pendingDeployMatch, error) {
+	projectID := e.Config.ProjectID
+	vmName := e.deployVMName()
+	if len(sf.PendingEngineDeployAttempts(projectID, vmName)) == 0 {
+		return nil, nil, nil
+	}
+	match, err := e.resolvePendingDeployAttempt(ctx, sf, projectID, vmName)
+	if err != nil {
+		return nil, nil, err
+	}
+	rec := e.reconciledDeployRecord(match, project, opts.ComposeFile, firstNonEmpty(opts.Region, e.Config.Region), firstNonEmpty(opts.Flavor, e.Config.Flavor))
+	return &rec, match, nil
+}
+
+// resolvePendingDeployAttempt reconciles pending Engine.Deploy attempts in
+// read-only mode by reading the project's VM list once under ctx and checking
+// for the recorded attempt marker. Cancellation and list errors are returned
+// directly rather than swallowed.
+func (e *Engine) resolvePendingDeployAttempt(ctx context.Context, sf *state.File, projectID, vmName string) (*pendingDeployMatch, error) {
+	pendingAttempts := sf.PendingEngineDeployAttempts(projectID, vmName)
+	if len(pendingAttempts) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.Auth == nil || e.Cloud == nil {
+		return nil, pendingDeployUnresolvedError(vmName, pendingAttempts[0])
+	}
+	tok, err := e.Auth.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
+		ts.SetToken(tok.Value)
+	}
+	vms, err := e.Cloud.ListVMsInProject(ctx, projectID)
+	if err != nil {
+		if ctx.Err() != nil {
+			if stderrors.Is(err, ctx.Err()) {
+				return nil, err
+			}
+			return nil, ctx.Err()
+		}
+		return nil, clerrors.Wrap(clerrors.Reason(err),
+			i18n.Tf("could not read project VMs to check pending deploy attempt for %q: %v",
+				"не удалось прочитать список ВМ проекта для проверки незавершённой попытки deploy %q: %v", vmName, err),
+			i18n.T("Check network connectivity and credentials, then retry.",
+				"Проверьте сеть и учётные данные, затем повторите."),
+			err)
+	}
+	for _, a := range pendingAttempts {
+		since := a.StartedAt
+		if since.IsZero() {
+			since = time.Now().Add(-24 * time.Hour)
+		}
+		found := provision.MatchCreatedVM(vms, vmName, since, a.Description)
+		if found != nil {
+			// If the receipt has no full CreatedBy record to preserve, refuse a
+			// different owner rather than overwriting the VM creator.
+			if a.CreatedBy == nil && a.Owner != "" && a.Owner != e.Maker().VMAccessOwner() {
+				return nil, clerrors.New(clerrors.CodeConfigInvalid,
+					i18n.T("a pending VM creation attempt in this folder belongs to another profile; the receipt was kept",
+						"незавершённая попытка создания ВМ в этой папке принадлежит другому профилю; квитанция сохранена"),
+					i18n.T("Select the original profile that started the deploy and run 'evo deploy' again.",
+						"Выберите исходный профиль, запустивший deploy, и повторите 'evo deploy'."))
+			}
+			return &pendingDeployMatch{attempt: a, vm: found}, nil
+		}
+	}
+	return nil, pendingDeployUnresolvedError(vmName, pendingAttempts[0])
+}
+
+func pendingDeployUnresolvedError(vmName string, a state.EngineDeployAttempt) error {
+	fipNoteEN, fipNoteRU := "", ""
+	if a.FloatingIPID != "" {
+		addr := firstNonEmpty(a.FloatingIP, a.FloatingIPID)
+		fipNoteEN = fmt.Sprintf(" (held floating IP %q, id %q)", addr, a.FloatingIPID)
+		fipNoteRU = fmt.Sprintf(" (удерживается floating IP %q, id %q)", addr, a.FloatingIPID)
+	}
+	return clerrors.New(clerrors.CodeVMProvisionFailed,
+		i18n.Tf("previous VM creation attempt for %s%s still has an unknown outcome; no new VM was requested",
+			"исход предыдущей попытки создания ВМ %s%s всё ещё неизвестен; новая ВМ не запрашивалась", vmName, i18n.T(fipNoteEN, fipNoteRU)),
+		i18n.T("Check the VM list ('evo vm list') and 'evo doctor' before retrying 'evo deploy'. If the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'.",
+			"Проверьте список ВМ ('evo vm list') и 'evo doctor' перед повтором 'evo deploy'. Если ВМ так и не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'."))
+}
+
+func (e *Engine) reconciledDeployRecord(match *pendingDeployMatch, project *compose.Project, composeFile, region, flavor string) state.DeploymentRecord {
+	a := match.attempt
+	vm := match.vm
+	createdAt := a.StartedAt
+	if createdAt.IsZero() {
+		createdAt = vm.CreatedAt
+	}
+	if createdAt.IsZero() {
+		createdAt = time.Now()
+	}
+	creator := a.CreatedBy
+	if creator == nil {
+		creator = e.Maker()
+	}
+	status := "creating"
+	if provision.VMFailed(vm.Status) {
+		status = "error"
+	}
+	rec := state.DeploymentRecord{
+		ID:                    vm.ID,
+		VMID:                  vm.ID,
+		VMIP:                  firstNonEmpty(vm.PublicIP, a.FloatingIP),
+		FloatingIPID:          a.FloatingIPID,
+		FloatingIPUnconfirmed: a.FloatingIPID != "",
+		ProjectID:             a.ProjectID,
+		CreatedBy:             creator,
+		VMFlavor:              firstNonEmpty(a.VMFlavor, flavor),
+		Region:                firstNonEmpty(a.Region, region),
+		VMName:                firstNonEmpty(vm.Name, a.VMName),
+		ZoneName:              a.ZoneName,
+		FlavorName:            a.FlavorName,
+		SSHUser:               a.SSHUser,
+		SecurityGroupID:       a.SecurityGroupID,
+		SecurityGroupName:     a.SecurityGroupName,
+		Status:                status,
+		ComposePath:           a.ComposePath,
+		ComposeHash:           a.ComposeHash,
+		CreatedAt:             createdAt,
+		UpdatedAt:             time.Now(),
+	}
+	if project != nil {
+		rec.ExposedPorts = project.Ports
+	}
+	return rec
+}
+
+func (e *Engine) checkDeployRecordConflict(stateFile *state.File, rec state.DeploymentRecord, projectID string) error {
+	prior := stateFile.FindDeployment(rec.ID)
+	if prior == nil {
+		return nil
+	}
+	otherProject := prior.ProjectID != "" && projectscope.Canonical(prior.ProjectID) != projectscope.Canonical(projectID)
+	otherVM := prior.VMID != "" && prior.VMID != rec.VMID
+	protectedBinding := prior.VMAccessID(prior.ProjectID, prior.CreatedBy) != "" &&
+		(prior.ProjectID != rec.ProjectID || prior.Source != rec.Source || prior.VMID != rec.VMID)
+	if otherProject || otherVM || protectedBinding {
+		return e.deployRecordConflictError(rec.VMID)
+	}
+	return nil
+}
+
+func (e *Engine) deployRecordConflictError(vmID string) error {
+	return clerrors.New(clerrors.CodeVMProvisionFailed,
+		i18n.Tf("VM %q was created, but its deployment record could not be saved", "ВМ %q создана, но записать развёртывание не удалось", vmID),
+		i18n.T("Ask the server operator to reconcile the billed VM in the deployment state.", "Попросите оператора сервера сверить оплачиваемую ВМ с записями состояния."))
+}
+
+func (e *Engine) commitReconciledDeploy(stateFile *state.File, statePath string, rec state.DeploymentRecord, attempt state.EngineDeployAttempt) error {
+	if err := e.checkDeployRecordConflict(stateFile, rec, rec.ProjectID); err != nil {
+		return err
+	}
+	if !stateFile.TryUpsertDeployment(rec) {
+		return e.deployRecordConflictError(rec.VMID)
+	}
+	stateFile.ForgetDeployAttempt(attempt.Description)
+	if werr := state.Write(statePath, stateFile); werr != nil {
+		return clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+			i18n.Tf("VM %q was created, but the state file could not be saved", "ВМ %q создана, но файл state не удалось сохранить", rec.VMID),
+			i18n.Tf("VM %q is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
+				"ВМ %q работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", rec.VMID),
+			e.deployStateError(werr))
+	}
+	return nil
 }
 
 // DeployAddressAsked is the question a deploy of this directory asks
@@ -887,18 +1319,21 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, err
 	}
 
-	selectNetwork := e.resolveNetwork
-	if opts.Gate != nil {
-		// The gate's preview will inspect the chosen group before consent.
-		selectNetwork = e.selectNetwork
-	}
 	parentErr := ctx.Err()
-	network, err := selectNetwork(ctx, projectID, region)
+	network, err := e.selectNetwork(ctx, projectID, region)
 	if parentErr == nil && ctx.Err() != nil {
 		return state.DeploymentRecord{}, ctx.Err()
 	}
 	if err != nil {
 		return state.DeploymentRecord{}, err
+	}
+	if want := opts.ExpectedTarget; want != nil && want.Action == "create" {
+		if want.SubnetID != network.SubnetID || want.SecurityGroupID != network.SecurityGroupID {
+			return state.DeploymentRecord{}, ErrDeployTargetChanged
+		}
+	}
+	if opts.Gate == nil {
+		network.warnGroupRules(ctx, e)
 	}
 	region = network.ZoneID // a zone named by its name, as its UUID
 	flavorAPIName, err := e.flavorAPIName(ctx, flavorName)
@@ -911,6 +1346,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	req := provision.CreateVMRequest{
 		ProjectID:          projectID,
 		Name:               vmName,
+		Description:        "evo-vm-" + crand.Text(),
 		FlavorName:         flavorAPIName,
 		AvailabilityZoneID: region,
 		ImageName:          imgDetail.Name,
@@ -1013,12 +1449,36 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		return state.DeploymentRecord{}, createErr
 	}
 	if createErr != nil {
-		// The VM can exist although the call failed (timeout, Ctrl-C, a
-		// lost answer). Then it is billed and its FIP is attached: record
-		// both below instead of releasing the FIP and forgetting the VM.
-		vm = provision.FindCreatedVM(e.Cloud, projectID, vmName, createStart)
+		// The VM can exist although the call failed (HTTP 408, 5xx, timeout,
+		// Ctrl-C, a lost answer): an empty list does not prove the VM was not
+		// created. Reconcile by this attempt's marker; if not yet visible or
+		// unreadable, keep a recovery receipt and retain the boot FIP.
+		vm, _ = provision.FindCreatedVMChecked(ctx, e.Cloud, projectID, vmName, createStart, req.Description)
 		if vm == nil {
-			_ = e.releaseBootFIP(bootFIP, projectID) // the warning is printed
+			var fipID, fipAddr string
+			if bootFIP != nil {
+				fipID, fipAddr = bootFIP.ID, bootFIP.IPAddress
+			}
+			stateFile.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+				ProjectID:         projectID,
+				VMName:            vmName,
+				Description:       req.Description,
+				FloatingIPID:      fipID,
+				FloatingIP:        fipAddr,
+				SSHUser:           sshUser,
+				Region:            region,
+				VMFlavor:          flavorName,
+				ZoneName:          network.ZoneName,
+				FlavorName:        flavorAPIName,
+				SecurityGroupID:   network.SecurityGroupID,
+				SecurityGroupName: network.SecurityGroup,
+				ComposePath:       composePath(opts.ComposeFile),
+				ComposeHash:       project.Hash,
+				StartedAt:         createStart,
+			}, e.Maker())
+			if werr := state.Write(statePath, stateFile); werr != nil {
+				e.Printer.Warning(i18n.Tf("the state file could not be saved (%v)", "файл state не удалось сохранить (%v)", e.deployStateError(werr)))
+			}
 			return state.DeploymentRecord{}, createErr
 		}
 	}
@@ -1056,15 +1516,17 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	}
 	if bootFIP != nil {
 		// Recorded at once: destroy releases it even if deploy stops here.
-		// VMIP stays empty until attachment to this VM is confirmed.
+		// VMIP stays empty and FloatingIPUnconfirmed stays true until attachment
+		// and first SSH are confirmed.
 		rec.FloatingIPID = bootFIP.ID
+		rec.FloatingIPUnconfirmed = true
 	}
-	if prior := stateFile.FindDeployment(rec.ID); e.DeploymentView != nil && prior != nil && projectscope.Canonical(prior.ProjectID) != projectscope.Canonical(projectID) {
-		return rec, clerrors.New(clerrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %q was created, but its deployment record could not be saved", "ВМ %q создана, но записать развёртывание не удалось", vm.ID),
-			i18n.T("Ask the server operator to reconcile the billed VM in the deployment state.", "Попросите оператора сервера сверить оплачиваемую ВМ с записями состояния."))
+	if err := e.checkDeployRecordConflict(stateFile, rec, projectID); err != nil {
+		return rec, err
 	}
-	stateFile.UpsertDeployment(rec)
+	if !stateFile.TryUpsertDeployment(rec) {
+		return rec, e.deployRecordConflictError(vm.ID)
+	}
 	if err := state.Write(statePath, stateFile); err != nil {
 		// The VM exists and is billed; without its ID here nothing would
 		// point to it.
@@ -1182,7 +1644,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				defer cancel()
 				var publicIP, fipID string
 				if bootFIP != nil {
-					publicIP, fipID, err = e.waitBootFIP(ctx, bootFIP, vm.ID, projectID)
+					publicIP, fipID, err = e.confirmHeldFIP(ctx, bootFIP, vm.ID, projectID)
 				} else {
 					publicIP, fipID, err = e.assignFloatingIP(ctx, vm.ID, rec.VMName, projectID, region, stateFile)
 				}
@@ -1202,6 +1664,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				// Record the FIP even if it is not confirmed: destroy releases it.
 				rec.VMIP = publicIP
 				rec.FloatingIPID = firstNonEmpty(fipID, rec.FloatingIPID)
+				if bootFIP != nil || err != nil {
+					// Stay unconfirmed until the first SSH connection succeeds
+					// and stores the host key fingerprint.
+					rec.FloatingIPUnconfirmed = true
+				} else {
+					rec.FloatingIPUnconfirmed = false
+				}
 				rec.Status = "provisioned" // VM up; "running" once compose up succeeds
 				rec.UpdatedAt = time.Now()
 				stateFile.UpsertDeployment(rec)
@@ -1299,21 +1768,56 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		return "", "", askAddress(err)
 	}
 	if f != nil {
+		if f.Available() {
+			return e.attachToPrimary(ctx, f, vmID, projectID)
+		}
+		if !fipOwnerRefsConsistentWithVM(f, vmID) {
+			return "", f.ID, fipBoundElsewhereError(fipDisplay(f), vmID)
+		}
+		var detail *provision.VMDetail
 		var ifaceID string
 		if f.Bound() {
-			var ierr error
-			ifaceID, _, ierr = e.primaryInterfaceID(ctx, vmID, f.ID)
-			if ierr != nil {
-				return "", f.ID, ierr
+			var derr error
+			detail, derr = e.Cloud.GetVMDetail(ctx, vmID)
+			if derr != nil {
+				return "", f.ID, derr
 			}
-		}
-		if fipConfirmedOnVM(f, f.ID, vmID, ifaceID) && f.IPAddress != "" {
-			return f.IPAddress, f.ID, nil
+			if detail != nil {
+				if detail.ID != "" && detail.ID != vmID {
+					return "", f.ID, fipBoundElsewhereError(fipDisplay(f), vmID)
+				}
+				if ierr := checkVMInterfacesFIP(detail, vmID, f.ID, false); ierr != nil {
+					return "", f.ID, ierr
+				}
+				if len(detail.Interfaces) > 0 {
+					primary := detail.ExplicitPrimaryInterface()
+					if primary == nil || strings.TrimSpace(primary.ID) == "" {
+						return "", f.ID, noPrimaryInterfaceError(vmID, f.ID)
+					}
+					ifaceID = primary.ID
+				}
+			}
 		}
 		if fipBoundElsewhere(f, vmID, ifaceID) {
 			return "", f.ID, fipBoundElsewhereError(fipDisplay(f), vmID)
 		}
-		return e.attachToPrimary(ctx, f, vmID, projectID)
+		if fipConfirmedOnVM(f, f.ID, vmID, ifaceID) {
+			if detail != nil {
+				if primary := detail.ExplicitPrimaryInterface(); primary != nil && primary.FloatingIP != nil && !ifaceFIPConsistent(primary.FloatingIP, f) {
+					return "", f.ID, fipNotConfirmedError(f, vmID)
+				}
+			}
+			ip := strings.TrimSpace(f.IPAddress)
+			if ip == "" {
+				resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, f.ID, "", false)
+				if rerr != nil {
+					return "", f.ID, rerr
+				}
+				ip = resolved
+			}
+			return ip, f.ID, nil
+		}
+		return e.confirmHeldFIP(ctx, f, vmID, projectID)
 	}
 	// After a person's yes the address of the lost create may still come:
 	// the new one bears another name (floatingip.NameFor).
@@ -1353,7 +1857,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			report(i18n.T("Still waiting for the network interface (%s)", "Всё ещё ждём сетевой интерфейс (%s)"), elapsed())
 		}
 		vmDetail, err := cloud.GetVMDetail(ctx, vmID)
-		if err != nil {
+		if err != nil || vmDetail == nil || (vmDetail.ID != "" && vmDetail.ID != vmID) {
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
@@ -1436,12 +1940,17 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		if fipIDMismatch(fip, fipID) {
 			return "", fipID, fipIDMismatchError(fip.ID, fipID, vmID)
 		}
-		if fipBoundElsewhere(fip, vmID, ifaceID) {
+		if !fipOwnerRefsConsistentWithVM(fip, vmID) || fipBoundElsewhere(fip, vmID, ifaceID) {
 			return "", fipID, fipBoundElsewhereError(fipDisplay(fip), vmID)
 		}
 		if fipConfirmedOnVM(fip, fipID, vmID, ifaceID) {
-			if ip := firstNonEmpty(fip.IPAddress, knownIP); ip != "" {
+			if ip := firstNonEmpty(strings.TrimSpace(fip.IPAddress), knownIP); ip != "" {
 				return ip, fipID, nil
+			}
+			if detail, derr := cloud.GetVMDetail(ctx, vmID); derr == nil {
+				if ip, rerr := confirmFIPAddressInDetail(detail, vmID, fipID, "", false); rerr == nil && ip != "" {
+					return ip, fipID, nil
+				}
 			}
 		}
 		if attempt == 0 {
@@ -1456,7 +1965,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		case <-time.After(t.FIPPollInterval):
 		}
 		updated, err := cloud.GetFloatingIP(ctx, fipID)
-		if err != nil {
+		if err != nil || updated == nil {
 			continue
 		}
 		if updated != nil {
@@ -1469,12 +1978,17 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 	if fipIDMismatch(fip, fipID) {
 		return "", fipID, fipIDMismatchError(fip.ID, fipID, vmID)
 	}
-	if fipBoundElsewhere(fip, vmID, ifaceID) {
+	if !fipOwnerRefsConsistentWithVM(fip, vmID) || fipBoundElsewhere(fip, vmID, ifaceID) {
 		return "", fipID, fipBoundElsewhereError(fipDisplay(fip), vmID)
 	}
 	if fipConfirmedOnVM(fip, fipID, vmID, ifaceID) {
-		if ip := firstNonEmpty(fip.IPAddress, knownIP); ip != "" {
+		if ip := firstNonEmpty(strings.TrimSpace(fip.IPAddress), knownIP); ip != "" {
 			return ip, fipID, nil
+		}
+		if detail, derr := cloud.GetVMDetail(ctx, vmID); derr == nil {
+			if ip, rerr := confirmFIPAddressInDetail(detail, vmID, fipID, "", false); rerr == nil && ip != "" {
+				return ip, fipID, nil
+			}
 		}
 	}
 
@@ -1716,23 +2230,378 @@ func (e *Engine) releaseBootFIP(fip *provision.FloatingIP, projectID string) err
 	}
 }
 
+type strictHeldFIPKey struct{}
+
+// confirmHeldFIP positively verifies that a held/boot floating IP is attached
+// to vmID (or its primary interface) before SSH/upload. If it is free, it
+// attaches it to vmID's primary interface. Any read failure, attach failure,
+// transitional state, NAT binding, foreign binding, or unverified in_use state
+// returns an error so deploy stops with 0 SSH connects and 0 uploads while
+// keeping the deployment resumable.
+func (e *Engine) confirmHeldFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (string, string, error) {
+	return e.waitBootFIP(context.WithValue(ctx, strictHeldFIPKey{}, true), fip, vmID, projectID)
+}
+
+func rawRefID(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == "{}" || s == "[]" || s == `""` {
+		return ""
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.TrimSpace(str)
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(obj.ID)
+	}
+	return ""
+}
+
+// fipOwnerRefsConsistentWithVM reports whether every structural owner reference
+// on a floating IP card (nat_gateway, vm, interface.vm_id, interface.vm,
+// interface.nat_gateway) is consistent with vmID and free of foreign or
+// conflicting owners.
+func fipOwnerRefsConsistentWithVM(f *provision.FloatingIP, vmID string) bool {
+	if f == nil || vmID == "" {
+		return false
+	}
+	if f.OnNATGateway() {
+		return false
+	}
+	if !isEmptyRawMsg(f.VM) && rawRefID(f.VM) != vmID {
+		return false
+	}
+	if !ifaceRefsConsistentWithVM(f.Interface, vmID) {
+		return false
+	}
+	return true
+}
+
+// ifaceFIPConsistent reports whether a VM interface's embedded floating_ip
+// object is in a confirmed attached state and agrees with f's ID and IP address
+// when both sides supply them.
+func ifaceFIPConsistent(ifaceFIP *provision.IfaceFloatingIP, f *provision.FloatingIP) bool {
+	if ifaceFIP == nil {
+		return true
+	}
+	if !isConfirmedFIPState(ifaceFIP.State) {
+		return false
+	}
+	if f != nil && f.ID != "" && ifaceFIP.ID != "" && !provision.SameFloatingIPID(ifaceFIP.ID, f.ID) {
+		return false
+	}
+	if f != nil && f.IPAddress != "" && ifaceFIP.IPAddress != "" && ifaceFIP.IPAddress != f.IPAddress {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) fipOwnedByVM(ctx context.Context, f *provision.FloatingIP, vmID string, strict bool) (owned bool, foreign bool, detailErr error) {
+	if f == nil || vmID == "" {
+		return false, false, nil
+	}
+	if !fipOwnerRefsConsistentWithVM(f, vmID) {
+		return false, true, nil
+	}
+	if fVMID := rawRefID(f.VM); fVMID != "" {
+		return true, false, nil
+	}
+	fIfaceID := rawRefID(f.Interface)
+	if fIfaceID == "" && !strict {
+		if f.Bound() {
+			return false, true, nil
+		}
+		return false, false, nil
+	}
+	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
+	if err != nil {
+		return false, false, err
+	}
+	if detail != nil {
+		if detail.ID != "" && detail.ID != vmID {
+			return false, true, nil
+		}
+		if fIfaceID != "" {
+			for _, iface := range detail.Interfaces {
+				if iface.ID == fIfaceID {
+					if iface.FloatingIP != nil && !ifaceFIPConsistent(iface.FloatingIP, f) {
+						return false, false, nil
+					}
+					return true, false, nil
+				}
+			}
+			return false, true, nil
+		}
+		for _, iface := range detail.Interfaces {
+			if iface.FloatingIP != nil && iface.FloatingIP.ID != "" && iface.FloatingIP.ID == f.ID && ifaceFIPConsistent(iface.FloatingIP, f) {
+				return true, false, nil
+			}
+		}
+	}
+	if f.Bound() {
+		return false, true, nil
+	}
+	return false, false, nil
+}
+
+type heldFIPUnconfirmedError struct {
+	err error
+}
+
+func (e *heldFIPUnconfirmedError) Error() string { return e.err.Error() }
+func (e *heldFIPUnconfirmedError) Unwrap() error { return e.err }
+
+func heldFIPUnconfirmedErr(fipID, vmID, msgEN, msgRU string, cause error) error {
+	hint := i18n.T("The deployment record was kept so you can resume 'evo deploy' once the floating IP binding is confirmed (or inspect with 'evo vpc fips').",
+		"Запись развёртывания сохранена: повторите 'evo deploy', когда привязка floating IP подтвердится (или проверьте 'evo vpc fips').")
+	if cause != nil {
+		return &heldFIPUnconfirmedError{err: clerrors.Wrap(clerrors.CodeVMProvisionFailed, i18n.T(msgEN, msgRU), hint, cause)}
+	}
+	return &heldFIPUnconfirmedError{err: clerrors.New(clerrors.CodeVMProvisionFailed, i18n.T(msgEN, msgRU), hint)}
+}
+
+// isConfirmedFIPState reports whether state is an established attached floating
+// IP state, rejecting transitional states (such as detaching, attaching,
+// creating, updating), available, deleting, error*, and empty/unknown states.
+func isConfirmedFIPState(state string) bool {
+	switch state {
+	case "in_use", "active", "down":
+		return true
+	default:
+		return false
+	}
+}
+
+// confirmFIPAddressOnVM independently confirms the destination IP address for
+// fipID on vmID by inspecting vmID's current network interfaces. When
+// requireExpected is true (read-only verification of a fixed target address),
+// the confirmed interface address must equal expectedIP.
+func (e *Engine) confirmFIPAddressOnVM(ctx context.Context, vmID, fipID, expectedIP string, requireExpected bool) (string, error) {
+	if vmID == "" || (requireExpected && expectedIP == "") {
+		return "", heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+			fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+	}
+	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
+	if err != nil {
+		return "", heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("could not confirm floating IP %q address on VM %q before SSH", fipID, vmID),
+			fmt.Sprintf("не удалось подтвердить адрес floating IP %q на ВМ %q перед SSH", fipID, vmID), err)
+	}
+	return confirmFIPAddressInDetail(detail, vmID, fipID, expectedIP, requireExpected)
+}
+
+func confirmFIPAddressInDetail(detail *provision.VMDetail, vmID, fipID, expectedIP string, requireExpected bool) (string, error) {
+	if vmID == "" || (requireExpected && expectedIP == "") || detail == nil || (detail.ID != "" && detail.ID != vmID) {
+		return "", heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+			fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+	}
+	var matched string
+	for _, iface := range detail.Interfaces {
+		if iface.FloatingIP == nil || iface.FloatingIP.IPAddress == "" {
+			continue
+		}
+		if !isConfirmedFIPState(iface.FloatingIP.State) {
+			continue
+		}
+		if fipID != "" && iface.FloatingIP.ID != "" && !provision.SameFloatingIPID(iface.FloatingIP.ID, fipID) {
+			continue
+		}
+		if requireExpected {
+			if iface.FloatingIP.IPAddress == expectedIP {
+				return expectedIP, nil
+			}
+			continue
+		}
+		if iface.FloatingIP.ID != "" && provision.SameFloatingIPID(iface.FloatingIP.ID, fipID) {
+			return iface.FloatingIP.IPAddress, nil
+		}
+		if expectedIP != "" && iface.FloatingIP.IPAddress == expectedIP {
+			return expectedIP, nil
+		}
+		if matched != "" && matched != iface.FloatingIP.IPAddress {
+			return "", heldFIPUnconfirmedErr(fipID, vmID,
+				fmt.Sprintf("floating IP %q address for VM %q is ambiguous before SSH", fipID, vmID),
+				fmt.Sprintf("адрес floating IP %q для ВМ %q неоднозначен перед SSH", fipID, vmID), nil)
+		}
+		matched = iface.FloatingIP.IPAddress
+	}
+	if matched != "" && !requireExpected && expectedIP == "" {
+		return matched, nil
+	}
+	return "", heldFIPUnconfirmedErr(fipID, vmID,
+		fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+		fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+}
+
+// verifyHeldFIPReadOnly confirms via read-only cloud calls that fipID is
+// currently attached to vmID (by structural VM ID or one of vmID's interfaces)
+// and resolves to expectedIP before starting a first SSH connection without a
+// stored host key fingerprint.
+func (e *Engine) verifyHeldFIPReadOnly(ctx context.Context, fipID, vmID, expectedIP string) error {
+	if fipID == "" || vmID == "" || expectedIP == "" {
+		return heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", fipID, vmID),
+			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", fipID, vmID), nil)
+	}
+	f, err := e.Cloud.GetFloatingIP(ctx, fipID)
+	if err != nil {
+		return heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", fipID, vmID),
+			fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", fipID, vmID), err)
+	}
+	if f == nil || (f.ID != "" && f.ID != fipID) {
+		return heldFIPUnconfirmedErr(fipID, vmID,
+			fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", fipID, vmID),
+			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", fipID, vmID), nil)
+	}
+	if f.OnNATGateway() {
+		return heldFIPUnconfirmedErr(f.ID, vmID,
+			fmt.Sprintf("floating IP %q is attached to a NAT gateway, not to VM %q", f.ID, vmID),
+			fmt.Sprintf("floating IP %q привязан к NAT-шлюзу, а не к ВМ %q", f.ID, vmID), nil)
+	}
+	if strings.HasPrefix(f.State, "error") || f.State == "deleting" || f.Available() {
+		return heldFIPUnconfirmedErr(f.ID, vmID,
+			fmt.Sprintf("floating IP %q (state %q) is not attached to VM %q", f.ID, f.State, vmID),
+			fmt.Sprintf("floating IP %q (состояние %q) не привязан к ВМ %q", f.ID, f.State, vmID), nil)
+	}
+	if f.IPAddress != "" && f.IPAddress != expectedIP {
+		return heldFIPUnconfirmedErr(f.ID, vmID,
+			fmt.Sprintf("floating IP %q now has address %q, not %q for VM %q", f.ID, f.IPAddress, expectedIP, vmID),
+			fmt.Sprintf("floating IP %q теперь имеет адрес %q, а не %q для ВМ %q", f.ID, f.IPAddress, expectedIP, vmID), nil)
+	}
+	owned, foreign, derr := e.fipOwnedByVM(ctx, f, vmID, true)
+	if derr != nil {
+		return heldFIPUnconfirmedErr(f.ID, vmID,
+			fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", f.ID, vmID),
+			fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", f.ID, vmID), derr)
+	}
+	if foreign || !owned {
+		return heldFIPUnconfirmedErr(f.ID, vmID,
+			fmt.Sprintf("floating IP %q is not confirmed attached to VM %q", f.ID, vmID),
+			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена", f.ID, vmID), nil)
+	}
+	if !isConfirmedFIPState(f.State) {
+		return heldFIPUnconfirmedErr(f.ID, vmID,
+			fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", f.ID, f.State, vmID),
+			fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", f.ID, f.State, vmID), nil)
+	}
+	if f.IPAddress == "" {
+		if _, err := e.confirmFIPAddressOnVM(ctx, vmID, fipID, expectedIP, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifyVMIPReadOnly confirms via read-only VM interface inspection that ip is
+// currently bound on one of vmID's interfaces when a pre-first-SSH record lacks
+// FloatingIPID. Returns the verified floating IP ID if present on the interface.
+func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) (string, error) {
+	if vmID == "" || ip == "" {
+		return "", heldFIPUnconfirmedErr("", vmID,
+			fmt.Sprintf("public IP %q is not confirmed attached to VM %q before SSH", ip, vmID),
+			fmt.Sprintf("привязка внешнего IP %q к ВМ %q не подтверждена перед SSH", ip, vmID), nil)
+	}
+	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
+	if err != nil {
+		return "", heldFIPUnconfirmedErr("", vmID,
+			fmt.Sprintf("could not verify public IP %q on VM %q before SSH", ip, vmID),
+			fmt.Sprintf("не удалось проверить внешний IP %q на ВМ %q перед SSH", ip, vmID), err)
+	}
+	if detail != nil && (detail.ID == "" || detail.ID == vmID) {
+		for _, iface := range detail.Interfaces {
+			if iface.FloatingIP != nil && iface.FloatingIP.IPAddress == ip {
+				if !isConfirmedFIPState(iface.FloatingIP.State) {
+					continue
+				}
+				if iface.FloatingIP.ID != "" {
+					if err := e.verifyHeldFIPReadOnly(ctx, iface.FloatingIP.ID, vmID, ip); err != nil {
+						return "", err
+					}
+					return iface.FloatingIP.ID, nil
+				}
+				return "", nil
+			}
+			if iface.Type == "direct_ip" && iface.IPAddress == ip {
+				return "", nil
+			}
+		}
+	}
+	return "", heldFIPUnconfirmedErr("", vmID,
+		fmt.Sprintf("public IP %q is not confirmed attached to VM %q before SSH", ip, vmID),
+		fmt.Sprintf("привязка внешнего IP %q к ВМ %q не подтверждена перед SSH", ip, vmID), nil)
+}
+
+func fipConfirmedOnVMAllowDown(f *provision.FloatingIP, expectedFIPID, vmID, ifaceID string) bool {
+	if f == nil {
+		return false
+	}
+	if f.EffectiveState() == "down" {
+		cp := *f
+		cp.State = "in_use"
+		return cp.ConfirmedOnVM(expectedFIPID, vmID, ifaceID)
+	}
+	return f.ConfirmedOnVM(expectedFIPID, vmID, ifaceID)
+}
+
+func fipNotConfirmedError(f *provision.FloatingIP, vmID string) error {
+	st := ""
+	if f != nil {
+		st = f.EffectiveState()
+	}
+	return clerrors.New(clerrors.CodeAPIError,
+		i18n.Tf("floating IP %s attachment to VM %s was not confirmed (state %s)",
+			"привязка floating IP %s к ВМ %s не подтверждена (состояние %s)",
+			fipDisplay(f), vmDisplay(vmID), quoteCloud(st)),
+		"")
+}
+
 // waitBootFIP waits for the FIP attached at creation to be confirmed bound to
-// vmID (or its primary interface). If the platform did not confirm it, it is
+// vmID (or its primary interface). If the platform left it available, it is
 // attached to the primary interface and verified via bounded control reads.
 func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (string, string, error) {
+	strict, _ := ctx.Value(strictHeldFIPKey{}).(bool)
+	expectedIP := ""
+	expectedFIPID := ""
+	origName := ""
+	knownIP := ""
+	knownState := ""
+	if fip != nil {
+		expectedIP = fip.IPAddress
+		expectedFIPID = fip.ID
+		origName = fip.Name
+		knownIP = trustedFIPAddress(fip, expectedFIPID)
+		knownState = fip.State
+	}
 	t := e.timings()
 	last := ""
-	expectedFIPID := fip.ID
-	origName := fip.Name
-	knownIP := trustedFIPAddress(fip, expectedFIPID)
-	knownState := fip.State
-	var ifaceID string
-	var ifaceChecked bool
+	var observed *provision.FloatingIP
+	var observedDetail *provision.VMDetail
+	var observedOwned bool
+	var lastGetErr, lastDetailErr error
 	for attempt := 0; attempt < 12; attempt++ {
-		if f, err := e.Cloud.GetFloatingIP(ctx, expectedFIPID); err == nil && f != nil {
+		f, err := e.Cloud.GetFloatingIP(ctx, expectedFIPID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", expectedFIPID, ctx.Err()
+			}
+			lastGetErr = err
+			observed = nil
+			observedDetail = nil
+			observedOwned = false
+		} else if f != nil {
 			if fipIDMismatch(f, expectedFIPID) {
 				return "", expectedFIPID, fipIDMismatchError(f.ID, expectedFIPID, vmID)
 			}
+			lastGetErr = nil
+			observed = f
+			observedDetail = nil
+			observedOwned = false
 			fip = f
 			if fip.Name == "" {
 				fip.Name = origName
@@ -1744,26 +2613,75 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 				knownIP = ""
 				knownState = ""
 			}
-			if f.Bound() && !ifaceChecked {
-				id, ok, ierr := e.primaryInterfaceID(ctx, vmID, expectedFIPID)
-				if ierr != nil {
-					return "", expectedFIPID, ierr
-				}
-				if ok && id != "" {
-					ifaceID = id
-					ifaceChecked = true
-				}
-			}
-			if fipBoundElsewhere(f, vmID, ifaceID) {
+			if f.OnNATGateway() || !fipOwnerRefsConsistentWithVM(f, vmID) {
 				return "", expectedFIPID, fipBoundElsewhereError(fipDisplay(f), vmID)
 			}
-			if fipConfirmedOnVM(f, expectedFIPID, vmID, ifaceID) {
-				if ip := firstNonEmpty(f.IPAddress, knownIP); ip != "" {
-					return ip, expectedFIPID, nil
+			st := f.EffectiveState()
+			if strings.HasPrefix(st, "error") || st == "deleting" {
+				return "", expectedFIPID, fipNotConfirmedError(f, vmID)
+			}
+			var primaryID string
+			if f.Bound() || st == "in_use" || st == "active" || st == "down" {
+				detail, derr := e.Cloud.GetVMDetail(ctx, vmID)
+				if derr != nil {
+					if ctx.Err() != nil {
+						return "", expectedFIPID, ctx.Err()
+					}
+					lastDetailErr = derr
+				} else {
+					lastDetailErr = nil
+					observedDetail = detail
+					if detail != nil {
+						if detail.ID != "" && detail.ID != vmID {
+							return "", expectedFIPID, fipBoundElsewhereError(fipDisplay(f), vmID)
+						}
+						if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID, false); ierr != nil {
+							return "", expectedFIPID, ierr
+						}
+						if len(detail.Interfaces) > 0 {
+							primary := detail.ExplicitPrimaryInterface()
+							if primary == nil || strings.TrimSpace(primary.ID) == "" {
+								return "", expectedFIPID, noPrimaryInterfaceError(vmID, expectedFIPID)
+							}
+							primaryID = primary.ID
+							if fipBoundElsewhere(f, vmID, primaryID) {
+								return "", expectedFIPID, fipBoundElsewhereError(fipDisplay(f), vmID)
+							}
+							if primary.FloatingIP != nil && !ifaceFIPConsistent(primary.FloatingIP, f) {
+								observedOwned = false
+							} else if fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, primaryID) {
+								observedOwned = true
+							} else if !f.Bound() && primary.FloatingIP != nil && primary.FloatingIP.ID != "" && provision.SameFloatingIPID(primary.FloatingIP.ID, expectedFIPID) && ifaceFIPConsistent(primary.FloatingIP, f) {
+								observedOwned = true
+							}
+						} else if f.BoundInterfaceID() == "" && fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, "") {
+							observedOwned = true
+						}
+					} else if f.BoundInterfaceID() == "" && fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, "") {
+						observedOwned = true
+					}
 				}
 			}
+			if fipBoundElsewhere(f, vmID, primaryID) {
+				return "", expectedFIPID, fipBoundElsewhereError(fipDisplay(f), vmID)
+			}
+			if lastGetErr == nil && lastDetailErr == nil && observedOwned && (st == "in_use" || st == "active") {
+				ip := strings.TrimSpace(f.IPAddress)
+				if ip == "" {
+					resolved, rerr := confirmFIPAddressInDetail(observedDetail, vmID, expectedFIPID, expectedIP, false)
+					if rerr != nil {
+						return "", expectedFIPID, rerr
+					}
+					ip = resolved
+				}
+				return ip, expectedFIPID, nil
+			}
+		} else {
+			observed = nil
+			observedDetail = nil
+			observedOwned = false
 		}
-		if fip.State != last {
+		if fip != nil && fip.State != last {
 			last = fip.State
 			e.Printer.Step(0, 0, i18n.Tf("Floating IP %s: %s, waiting until it is attached to the VM…", "Floating IP %s: %s, жду, пока он привяжется к ВМ…", fip.IPAddress, strconv.Quote(fip.State)))
 		}
@@ -1773,18 +2691,42 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 		case <-time.After(t.FIPPollInterval):
 		}
 	}
-	if fip != nil && fip.Bound() && !ifaceChecked {
-		id, ok, ierr := e.primaryInterfaceID(ctx, vmID, expectedFIPID)
-		if ierr != nil {
-			return "", expectedFIPID, ierr
+	if observed == nil && strict {
+		if lastGetErr != nil {
+			return "", expectedFIPID, clerrors.Wrap(clerrors.CodeAPIError,
+				i18n.Tf("could not verify floating IP %s attachment to VM %s",
+					"не удалось проверить привязку floating IP %s к ВМ %s", quoteCloud(expectedFIPID), vmDisplay(vmID)),
+				"", lastGetErr)
 		}
-		if ok && id != "" {
-			ifaceID = id
-			ifaceChecked = true
-		}
+		return "", expectedFIPID, fipNotConfirmedError(fip, vmID)
 	}
-	if fipConfirmedOnVM(fip, expectedFIPID, vmID, ifaceID) {
-		return firstNonEmpty(fip.IPAddress, knownIP), expectedFIPID, nil
+	if strict && observed != nil && !observed.Available() {
+		// An attached port on Cloud.ru can report state "down" while positively
+		// bound to this exact VM; accept it only when the latest GET and
+		// ownership check both succeeded without error.
+		if lastGetErr == nil && lastDetailErr == nil && observed.EffectiveState() == "down" && observedOwned {
+			ip := strings.TrimSpace(observed.IPAddress)
+			if ip == "" {
+				resolved, rerr := confirmFIPAddressInDetail(observedDetail, vmID, expectedFIPID, expectedIP, false)
+				if rerr != nil {
+					return "", expectedFIPID, rerr
+				}
+				ip = resolved
+			}
+			return ip, expectedFIPID, nil
+		}
+		cause := lastDetailErr
+		if cause == nil {
+			cause = lastGetErr
+		}
+		if cause != nil {
+			return "", expectedFIPID, clerrors.Wrap(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s (state %s) is not confirmed attached to VM %s",
+					"привязка floating IP %s (состояние %s) к ВМ %s не подтверждена",
+					fipDisplay(observed), quoteCloud(observed.EffectiveState()), vmDisplay(vmID)),
+				"", cause)
+		}
+		return "", expectedFIPID, fipNotConfirmedError(observed, vmID)
 	}
 	// Not attached at creation: bind it to the primary interface.
 	target := *fip
@@ -1889,18 +2831,20 @@ func checkVMInterfacesFIP(detail *provision.VMDetail, vmID, expectedFIPID string
 				vmDisplay(vmID), quoteCloud(conflict.InterfaceID), quoteCloud(conflict.FlatID), quoteCloud(conflict.NestedID)),
 			"")
 	}
-	if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, fallbackToFirst); missingID {
-		return clerrors.New(clerrors.CodeAPIError,
-			i18n.Tf("floating IP on VM %[1]s interface %[2]s has no ID",
-				"у floating IP на интерфейсе %[2]s ВМ %[1]s отсутствует ID",
-				vmDisplay(vmID), quoteCloud(misIfaceID)),
-			"")
-	} else if gotID != "" {
-		return clerrors.New(clerrors.CodeAPIError,
-			i18n.Tf("VM %[1]s interface %[2]s has floating IP %[3]s instead of expected %[4]s",
-				"на интерфейсе %[2]s ВМ %[1]s обнаружен floating IP %[3]s вместо ожидаемого %[4]s",
-				vmDisplay(vmID), quoteCloud(misIfaceID), quoteCloud(gotID), quoteCloud(expectedFIPID)),
-			"")
+	if strings.TrimSpace(expectedFIPID) != "" {
+		if misIfaceID, gotID, missingID := detail.PrimaryFloatingIPMismatch(expectedFIPID, fallbackToFirst); missingID {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP on VM %[1]s interface %[2]s has no ID",
+					"у floating IP на интерфейсе %[2]s ВМ %[1]s отсутствует ID",
+					vmDisplay(vmID), quoteCloud(misIfaceID)),
+				"")
+		} else if gotID != "" {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("VM %[1]s interface %[2]s has floating IP %[3]s instead of expected %[4]s",
+					"на интерфейсе %[2]s ВМ %[1]s обнаружен floating IP %[3]s вместо ожидаемого %[4]s",
+					vmDisplay(vmID), quoteCloud(misIfaceID), quoteCloud(gotID), quoteCloud(expectedFIPID)),
+				"")
+		}
 	}
 	return nil
 }
@@ -2067,6 +3011,9 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, derr)
 		}
 		vmRefused.keyRefused(nil)
+		if detail != nil && detail.ID != "" && detail.ID != rec.VMID {
+			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, fipBoundElsewhereError(fipDisplay(fip), rec.VMID))
+		}
 		var primary *provision.VMInterface
 		var primaryID string
 		if detail != nil && len(detail.Interfaces) > 0 {
@@ -2088,15 +3035,18 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				}
 			}
 		}
-		if fipBoundElsewhere(fip, rec.VMID, primaryID) {
+		if !fipOwnerRefsConsistentWithVM(fip, rec.VMID) || fipBoundElsewhere(fip, rec.VMID, primaryID) {
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, fipBoundElsewhereError(fipDisplay(fip), rec.VMID))
 		}
 
 		pendingState := ""
-		if fip.State == "creating" || fip.State == "attaching" {
-			pendingState = fip.State
+		fipState := fip.EffectiveState()
+		if fipState == "creating" || fipState == "attaching" {
+			pendingState = fipState
 		} else if primary != nil && primary.FloatingIP != nil && (primary.FloatingIP.State == "creating" || primary.FloatingIP.State == "attaching") {
 			pendingState = primary.FloatingIP.State
+		} else if fipState == "down" && primary != nil && strings.TrimSpace(primary.ID) != "" && fipConfirmedOnVMAllowDown(fip, expectedFIPID, rec.VMID, primary.ID) && (primary.FloatingIP == nil || ifaceFIPConsistent(primary.FloatingIP, fip)) && poll < maxPolls {
+			pendingState = "down"
 		}
 		if pendingState != "" {
 			if poll < maxPolls {
@@ -2136,7 +3086,7 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				"")
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
 		}
-		if primary == nil {
+		if primary == nil || strings.TrimSpace(primary.ID) == "" {
 			ierr := clerrors.New(clerrors.CodeAPIError,
 				i18n.Tf("VM %s has no confirmed primary interface to verify floating IP %s",
 					"у ВМ %s нет подтверждённого основного интерфейса для проверки floating IP %s",
@@ -2144,15 +3094,7 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				"")
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
 		}
-		if primary.FloatingIP == nil && strings.TrimSpace(primary.FloatingIPID) == "" {
-			ierr := clerrors.New(clerrors.CodeAPIError,
-				i18n.Tf("VM %[1]s primary interface %[2]s does not report floating IP %[3]s",
-					"основной интерфейс %[2]s ВМ %[1]s не содержит floating IP %[3]s",
-					vmDisplay(rec.VMID), quoteCloud(primaryID), quoteCloud(expectedFIPID)),
-				"")
-			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
-		}
-		if primary.FloatingIP != nil && primary.FloatingIP.State != "" && primary.FloatingIP.State != "in_use" && primary.FloatingIP.State != "active" {
+		if primary.FloatingIP != nil && !isConfirmedFIPState(primary.FloatingIP.State) {
 			ierr := clerrors.New(clerrors.CodeAPIError,
 				i18n.Tf("floating IP %[1]s on VM %[2]s interface %[3]s is in state %[4]s",
 					"floating IP %[1]s на интерфейсе %[3]s ВМ %[2]s находится в состоянии %[4]s",
@@ -2160,7 +3102,7 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				"")
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
 		}
-		if !fipConfirmedOnVM(fip, expectedFIPID, rec.VMID, primary.ID) {
+		if !fipConfirmedOnVMAllowDown(fip, expectedFIPID, rec.VMID, primary.ID) {
 			ierr := clerrors.New(clerrors.CodeAPIError,
 				i18n.Tf("floating IP %s attachment to VM %s was not confirmed (state %s)",
 					"привязка floating IP %s к ВМ %s не подтверждена (состояние %s)",
@@ -2170,12 +3112,11 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 		}
 		gotIP := strings.TrimSpace(fip.IPAddress)
 		if gotIP == "" {
-			ierr := clerrors.New(clerrors.CodeAPIError,
-				i18n.Tf("floating IP %s did not report a public IP address for VM %s",
-					"floating IP %s не сообщил публичный IP-адрес для ВМ %s",
-					quoteCloud(expectedFIPID), vmDisplay(rec.VMID)),
-				"")
-			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, ierr)
+			resolved, rerr := confirmFIPAddressInDetail(detail, rec.VMID, expectedFIPID, wantIP, true)
+			if rerr != nil {
+				return e.deployNoPublicIPError(rec.VMID, expectedFIPID, rerr)
+			}
+			gotIP = resolved
 		}
 		if gotIP != wantIP {
 			ierr := clerrors.New(clerrors.CodeAPIError,
@@ -2220,24 +3161,6 @@ func anyInterfacePending(ifaces []provision.VMInterface) bool {
 	return false
 }
 
-func (e *Engine) primaryInterfaceID(ctx context.Context, vmID, expectedFIPID string) (string, bool, error) {
-	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
-	if err != nil || detail == nil {
-		return "", false, nil
-	}
-	if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID, false); ierr != nil {
-		return "", true, ierr
-	}
-	if len(detail.Interfaces) > 0 {
-		primary := detail.ExplicitPrimaryInterface()
-		if primary == nil || strings.TrimSpace(primary.ID) == "" {
-			return "", true, noPrimaryInterfaceError(vmID, expectedFIPID)
-		}
-		return primary.ID, true, nil
-	}
-	return "", true, nil
-}
-
 func fipDisplay(fip *provision.FloatingIP) string {
 	if fip == nil {
 		return ""
@@ -2270,12 +3193,15 @@ func (e *Engine) confirmAttachedFIP(ctx context.Context, fipID, label, vmID, ifa
 		if fipIDMismatch(cur, fipID) {
 			return "", fipID, fipIDMismatchError(cur.ID, fipID, vmID)
 		}
-		if fipBoundElsewhere(cur, vmID, ifaceID) {
+		if cur != nil && (!fipOwnerRefsConsistentWithVM(cur, vmID) || fipBoundElsewhere(cur, vmID, ifaceID)) {
 			return "", fipID, fipBoundElsewhereError(label, vmID)
 		}
 		if fipConfirmedOnVM(cur, fipID, vmID, ifaceID) {
-			if ip := firstNonEmpty(cur.IPAddress, fallbackIP); ip != "" {
+			if ip := firstNonEmpty(strings.TrimSpace(cur.IPAddress), fallbackIP); ip != "" {
 				return ip, fipID, nil
+			}
+			if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fipID, "", false); rerr == nil && resolved != "" {
+				return resolved, fipID, nil
 			}
 		}
 		if cur != nil && cur.State != lastState {
@@ -2306,6 +3232,10 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 	if err != nil {
 		return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: %w", "привязка floating IP %s: %w"), label, err)
 	}
+	if detail == nil || (detail.ID != "" && detail.ID != vmID) {
+		return "", fip.ID, fmt.Errorf(i18n.T("attach floating IP %s: unexpected VM detail for %s",
+			"привязка floating IP %s: неожиданная карточка ВМ %s"), label, vmDisplay(vmID))
+	}
 	if ierr := checkVMInterfacesFIP(detail, vmID, fip.ID, false); ierr != nil {
 		return "", fip.ID, ierr
 	}
@@ -2320,9 +3250,12 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 			// After a failed PUT (e.g. 500 or timeout), verify whether the
 			// cloud actually bound this address to the target VM.
 			if ctx.Err() == nil {
-				if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && fipConfirmedOnVM(cur, fip.ID, vmID, iface.ID) {
-					if ip := firstNonEmpty(cur.IPAddress, trustedFIPAddress(fip, fip.ID)); ip != "" {
+				if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && cur != nil && fipOwnerRefsConsistentWithVM(cur, vmID) && fipConfirmedOnVM(cur, fip.ID, vmID, iface.ID) {
+					if ip := firstNonEmpty(strings.TrimSpace(cur.IPAddress), trustedFIPAddress(fip, fip.ID)); ip != "" {
 						return ip, fip.ID, nil
+					}
+					if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fip.ID, "", false); rerr == nil && resolved != "" {
+						return resolved, fip.ID, nil
 					}
 				}
 			}
@@ -2331,12 +3264,17 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 		if fipIDMismatch(attached, fip.ID) {
 			return "", fip.ID, fipIDMismatchError(attached.ID, fip.ID, vmID)
 		}
-		if fipBoundElsewhere(attached, vmID, iface.ID) {
+		if attached != nil && (!fipOwnerRefsConsistentWithVM(attached, vmID) || fipBoundElsewhere(attached, vmID, iface.ID)) {
 			return "", fip.ID, fipBoundElsewhereError(label, vmID)
 		}
 		fallbackIP := trustedAttachFallbackIP(fip, attached)
-		if fipConfirmedOnVM(attached, fip.ID, vmID, iface.ID) && fallbackIP != "" {
-			return fallbackIP, fip.ID, nil
+		if fipConfirmedOnVM(attached, fip.ID, vmID, iface.ID) {
+			if ip := firstNonEmpty(strings.TrimSpace(attached.IPAddress), fallbackIP); ip != "" {
+				return ip, fip.ID, nil
+			}
+			if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fip.ID, "", false); rerr == nil && resolved != "" {
+				return resolved, fip.ID, nil
+			}
 		}
 		return e.confirmAttachedFIP(ctx, fip.ID, label, vmID, iface.ID, fallbackIP)
 	}
@@ -2388,6 +3326,8 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		// Never a second one next to the recorded FIP.
 		f, err := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
 		if err != nil {
+			rec.VMIP = ""
+			rec.FloatingIPUnconfirmed = true
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -2395,28 +3335,74 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		}
 		if fipIDMismatch(f, rec.FloatingIPID) {
 			rec.VMIP = ""
+			rec.FloatingIPUnconfirmed = true
 			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipIDMismatchError(f.ID, rec.FloatingIPID, rec.VMID))
 		}
+		if f != nil && (f.OnNATGateway() || !fipOwnerRefsConsistentWithVM(f, rec.VMID)) {
+			rec.VMIP = ""
+			rec.FloatingIPUnconfirmed = true
+			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipBoundElsewhereError(fipDisplay(f), rec.VMID))
+		}
+		var detail *provision.VMDetail
 		var ifaceID string
 		if f != nil && f.Bound() {
-			var ierr error
-			ifaceID, _, ierr = e.primaryInterfaceID(ctx, rec.VMID, rec.FloatingIPID)
-			if ierr != nil {
+			var derr error
+			detail, derr = e.Cloud.GetVMDetail(ctx, rec.VMID)
+			if derr != nil {
 				rec.VMIP = ""
-				return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, ierr)
+				rec.FloatingIPUnconfirmed = true
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, derr)
+			}
+			if detail != nil {
+				if detail.ID != "" && detail.ID != rec.VMID {
+					rec.VMIP = ""
+					rec.FloatingIPUnconfirmed = true
+					return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipBoundElsewhereError(fipDisplay(f), rec.VMID))
+				}
+				if ierr := checkVMInterfacesFIP(detail, rec.VMID, rec.FloatingIPID, false); ierr != nil {
+					rec.VMIP = ""
+					rec.FloatingIPUnconfirmed = true
+					return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, ierr)
+				}
+				if len(detail.Interfaces) > 0 {
+					primary := detail.ExplicitPrimaryInterface()
+					if primary == nil || strings.TrimSpace(primary.ID) == "" {
+						rec.VMIP = ""
+						rec.FloatingIPUnconfirmed = true
+						return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, noPrimaryInterfaceError(rec.VMID, rec.FloatingIPID))
+					}
+					ifaceID = primary.ID
+				}
 			}
 		}
 		if fipBoundElsewhere(f, rec.VMID, ifaceID) {
 			rec.VMIP = ""
+			rec.FloatingIPUnconfirmed = true
 			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipBoundElsewhereError(fipDisplay(f), rec.VMID))
 		}
 		if fipConfirmedOnVM(f, rec.FloatingIPID, rec.VMID, ifaceID) {
-			if f.IPAddress != "" {
-				rec.VMIP = f.IPAddress
-				return nil
+			if detail != nil {
+				if primary := detail.ExplicitPrimaryInterface(); primary != nil && primary.FloatingIP != nil && !ifaceFIPConsistent(primary.FloatingIP, f) {
+					rec.VMIP = ""
+					rec.FloatingIPUnconfirmed = true
+					return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipNotConfirmedError(f, rec.VMID))
+				}
 			}
-			rec.VMIP = ""
-			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, nil)
+			ip := strings.TrimSpace(f.IPAddress)
+			if ip == "" {
+				resolved, rerr := e.confirmFIPAddressOnVM(ctx, rec.VMID, rec.FloatingIPID, "", false)
+				if rerr != nil {
+					rec.VMIP = ""
+					rec.FloatingIPUnconfirmed = true
+					return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, rerr)
+				}
+				ip = resolved
+			}
+			rec.VMIP = ip
+			return nil
 		}
 		target := provision.FloatingIP{ID: rec.FloatingIPID}
 		if f != nil {
@@ -2427,13 +3413,14 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		if !waitFirst && target.Available() {
 			ip, fipID, err = e.attachToPrimary(ctx, &target, rec.VMID, e.projectOf(rec))
 		} else {
-			ip, fipID, err = e.waitBootFIP(ctx, &target, rec.VMID, e.projectOf(rec))
+			ip, fipID, err = e.confirmHeldFIP(ctx, &target, rec.VMID, e.projectOf(rec))
 		}
 		if fipID != "" {
 			rec.FloatingIPID = fipID
 		}
 		if err != nil {
 			rec.VMIP = ""
+			rec.FloatingIPUnconfirmed = true
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -2441,7 +3428,8 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		}
 		if ip == "" {
 			rec.VMIP = ""
-			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, nil)
+			rec.FloatingIPUnconfirmed = true
+			return e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, fipNotConfirmedError(&target, rec.VMID))
 		}
 		rec.VMIP = ip
 		return nil
@@ -2452,6 +3440,7 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	}
 	if err != nil {
 		rec.VMIP = ""
+		rec.FloatingIPUnconfirmed = true
 		if _, lost := floatingip.AsLost(err); lost {
 			return err
 		}

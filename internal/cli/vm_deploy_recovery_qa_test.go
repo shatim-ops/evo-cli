@@ -427,7 +427,11 @@ func TestDeploy_ErrorCreating_CLIAndMCP_HintsAndQuoting(t *testing.T) {
 
 					case "mcp":
 						i18n.SetLang(i18n.EN)
-						raw := stdioRaw(t, parityServers(t).stdio, "deploy", map[string]any{"confirmed": true})
+						srv := parityServers(t).stdio
+						pRaw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": false})
+						pReply, _ := roDecode(t, pRaw)
+						tok, _ := parseObject(pReply.text)["preview_token"].(string)
+						raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true, "preview_token": tok})
 						reply, _ := roDecode(t, raw)
 						fields := parseObject(reply.text)
 						if !reply.isErr || fields["reason"] != clerrors.CodeVMProvisionFailed {
@@ -671,8 +675,8 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			fipState:   "in_use",
 			fipBoundVM: true,
 			putStatus:  0,
-			wantCode:   clerrors.ExitGeneral,
-			wantReason: clerrors.CodeVMProvisionFailed,
+			wantCode:   clerrors.ExitAPI,
+			wantReason: clerrors.CodeAPIError,
 			wantPuts:   0,
 		},
 		{
@@ -682,7 +686,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 			putStatus:  0,
 			wantCode:   clerrors.ExitAPI,
 			wantReason: clerrors.CodeAPIError,
-			wantPuts:   1,
+			wantPuts:   0,
 		},
 	}
 
@@ -769,7 +773,11 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 
 					case "mcp":
 						i18n.SetLang(i18n.EN)
-						raw := stdioRaw(t, parityServers(t).stdio, "deploy", map[string]any{"confirmed": true})
+						srv := parityServers(t).stdio
+						pRaw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": false})
+						pReply, _ := roDecode(t, pRaw)
+						tok, _ := parseObject(pReply.text)["preview_token"].(string)
+						raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true, "preview_token": tok})
 						reply, _ := roDecode(t, raw)
 						fields := parseObject(reply.text)
 						if !reply.isErr || fields["reason"] != tc.wantReason {

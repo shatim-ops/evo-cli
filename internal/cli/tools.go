@@ -785,7 +785,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("cli"))
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
-	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), DryRun: flagDryRun, Yes: flagYes})
+	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun})
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
@@ -799,6 +799,28 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		if !ok {
 			return "", err
 		}
+	}
+
+	explicitDeployToken := false
+	if t.Name == "deploy" {
+		if v, ok := args["preview_token"]; ok && v != nil {
+			explicitDeployToken = true
+		}
+	}
+	if explicitDeployToken && flagYes && !flagDryRun {
+		confirmed := make(map[string]any, len(args)+1)
+		maps.Copy(confirmed, args)
+		confirmed["confirmed"] = true
+		text, isErr := t.Handler(ctx, confirmed)
+		if isErr {
+			if flagJSON {
+				if resp := parseObject(text); resp["status"] == "confirmation_required" {
+					return "", confirmDeployReconfirm(ctx, t.Name, resp, opts)
+				}
+			}
+			return text, toolError(text, hints)
+		}
+		return text, nil
 	}
 
 	text, isErr := t.Handler(ctx, args)
@@ -824,7 +846,16 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		// cannot authorize a retry, cannot proceed on a terminal answer.
 		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || blocked || props["retry_confirmation"] != nil)
 		if resp["going_on"] != nil || blockedRetry {
-			return text, toolError(text, hints)
+			err := toolError(text, hints)
+			if human {
+				var ce *clerrors.CLIError
+				if stderrors.As(err, &ce) && ce.Hint == "" {
+					if hint := blockedRetryHint(cmd, resp, args); hint != "" {
+						ce.Hint = hint
+					}
+				}
+			}
+			return text, err
 		}
 		confirmed := make(map[string]any, len(args)+1)
 		maps.Copy(confirmed, args)
@@ -848,6 +879,23 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 					confirmed["vm_id"] = vmID
 				}
 			}
+		}
+		if t.Name == "deploy" && !explicitDeployToken {
+			if tok, _ := resp["preview_token"].(string); tok != "" {
+				confirmed["preview_token"] = tok
+			}
+		}
+		if t.Name == "destroy" && args["name"] != nil && args["vm_id"] == nil {
+			// A VM name can move while the prompt is open. The confirmation
+			// and the journal must use the UUID shown here.
+			target, _ := resp["target"].(map[string]any)
+			id, _ := target["id"].(string)
+			if !uuidPattern.MatchString(id) {
+				return "", clerrors.New(clerrors.CodeUsage, i18n.T("the VM preview has no target UUID", "в превью ВМ отсутствует UUID цели"),
+					i18n.T("Select the VM by UUID from 'evo vm list'.", "Выберите ВМ по UUID в «evo vm list»."))
+			}
+			delete(confirmed, "name")
+			confirmed["vm_id"] = id
 		}
 		var preview confirm.Preview
 		if !human {
@@ -892,9 +940,28 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		text, isErr = t.Handler(ctx, confirmed)
 	}
 	if isErr {
+		if flagJSON && t.Name == "deploy" {
+			if resp := parseObject(text); resp["status"] == "confirmation_required" {
+				return "", confirmDeployReconfirm(ctx, t.Name, resp, opts)
+			}
+		}
 		return text, toolError(text, hints)
 	}
 	return text, nil
+}
+
+func confirmDeployReconfirm(ctx context.Context, name string, resp map[string]any, opts confirm.Options) error {
+	ask := opts
+	ask.NoPrompt = true
+	ask.PersonOnly = true
+	if w, _ := resp["warning"].(string); w != "" {
+		ask.Hint = w
+	} else {
+		ask.Hint = i18n.T("Review the updated preview and re-run with the new preview_token and --yes.",
+			"Проверьте обновлённое превью и повторите вызов с новым preview_token и --yes.")
+	}
+	_, err := confirm.Ask(ctx, toolPreview(name, resp), ask)
+	return err
 }
 
 // toolCommandPath is the command CLISpec gives the tool ("evo vm create";
@@ -904,6 +971,51 @@ func toolCommandPath(t tools.Tool) string {
 		return ""
 	}
 	return strings.Join(strings.Fields("evo "+t.CLI.Group+" "+t.CLI.Verb), " ")
+}
+
+func readCommandForCLI(cmd *cobra.Command, readTool string, args map[string]any) string {
+	if readTool == "" {
+		return ""
+	}
+	rt, ok := registryOf(cmd).Lookup(readTool)
+	if !ok {
+		return ""
+	}
+	base := toolCommandPath(rt)
+	if base == "" {
+		return ""
+	}
+	for _, arg := range rt.CLI.Args {
+		if v, _ := args[arg].(string); uuidPattern.MatchString(v) {
+			base += " " + v
+		} else {
+			base += " <" + strings.ReplaceAll(arg, "_", "-") + ">"
+		}
+	}
+	return base
+}
+
+func blockedRetryHint(cmd *cobra.Command, resp, args map[string]any) string {
+	if recovery, _ := resp["interrupted"].(map[string]any); recovery != nil {
+		readName, _ := recovery["read_tool"].(string)
+		readCmd := readCommandForCLI(cmd, readName, args)
+		if readCmd != "" {
+			if wait, ok := recovery["wait_seconds"].(float64); ok && wait > 0 {
+				return i18n.Tf("Wait %d s, check the resource with '%s', then run the command again at a terminal.",
+					"Подождите %d с, проверьте ресурс командой «%s», затем повторите команду в терминале.", int(wait), readCmd)
+			}
+			return i18n.Tf("Check the resource with '%s', then run the command again at a terminal.",
+				"Проверьте ресурс командой «%s», затем повторите команду в терминале.", readCmd)
+		}
+	}
+	if going, _ := resp["going_on"].(map[string]any); going != nil {
+		readName, _ := going["read"].(string)
+		if readCmd := readCommandForCLI(cmd, readName, args); readCmd != "" {
+			return i18n.Tf("Wait for the earlier command to finish and check the resource with '%s'.",
+				"Дождитесь окончания предыдущей команды и проверьте ресурс командой «%s».", readCmd)
+		}
+	}
+	return ""
 }
 
 // cutCallHint is the hint of the refusal to answer a question about a cut
@@ -1322,9 +1434,13 @@ func toolError(text string, h toolHints) error {
 		code, msg = prefix, rest
 	}
 	if code == "" {
-		code = clerrors.CodeAPIError
-		if low := strings.ToLower(text); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
-			code = clerrors.CodeNotFound
+		if m := parseObject(text); m != nil && m["status"] == "confirmation_required" {
+			code = clerrors.CodeConfirmationRequired
+		} else {
+			code = clerrors.CodeAPIError
+			if low := strings.ToLower(text); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
+				code = clerrors.CodeNotFound
+			}
 		}
 	}
 	if hint == "" {

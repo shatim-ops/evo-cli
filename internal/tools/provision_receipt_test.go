@@ -64,7 +64,8 @@ func TestProvisionAccessRecoveryScope(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			project, key = test.project, test.key
 			cur, _ := reg.newEngine(nil)
-			if strings.Contains(reg.pendingNote(in, cur), id) != test.visible {
+			note, _ := reg.pendingNote(in, cur)
+			if strings.Contains(note, id) != test.visible {
 				t.Fatal("wrong file visibility in pending note")
 			}
 			status, _ := reg.Lookup("status")

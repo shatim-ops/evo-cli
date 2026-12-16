@@ -28,6 +28,8 @@ const (
 	diskRowAttachedUsage diskStateRow = "refused: attached to VM"
 	// Already detached (available with no VM): already_detached, 0 writes.
 	diskRowAlreadyDetached diskStateRow = "already_detached"
+	// Platform is already deleting the disk (D61): status deleting, already_deleting=true; 0 writes.
+	diskRowAlreadyDeleting diskStateRow = "under way"
 	// Preview and question on confirmed=false; 1 write after confirmed=true.
 	diskRowAsks diskStateRow = "asks"
 )
@@ -96,7 +98,7 @@ var diskStateRows = map[string]map[string]diskStateRow{
 		"error_deleting": diskRowAsks,
 		"creating":       diskRowAsks,
 		"updating":       diskRowAsks,
-		"deleting":       diskRowAsks,
+		"deleting":       diskRowAlreadyDeleting,
 		"attaching":      diskRowAsks,
 		"detaching":      diskRowAsks,
 	},
@@ -146,6 +148,10 @@ func TestStates_Disks_EveryStateOfTheSpecHasAWorld(t *testing.T) {
 				case diskRowAlreadyDetached:
 					if isErr || m["status"] != "already_detached" {
 						problem = "not already_detached"
+					}
+				case diskRowAlreadyDeleting:
+					if isErr || m["status"] != "deleting" || m["already_deleting"] != true || m["resource_status"] != state {
+						problem = "not deleting with already_deleting and resource_status"
 					}
 				case diskRowAsks:
 					if confirmed {

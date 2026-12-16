@@ -7,6 +7,7 @@ package provision
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -873,7 +874,9 @@ type FloatingIP struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	IPAddress   string          `json:"ip_address"`
+	ProjectID   string          `json:"project_id,omitempty"`
 	State       string          `json:"state"`
+	Status      string          `json:"status,omitempty"`
 	Interface   json.RawMessage `json:"interface,omitempty"`
 	VM          json.RawMessage `json:"vm,omitempty"`
 	Description string          `json:"description,omitempty"`
@@ -886,6 +889,41 @@ type FloatingIP struct {
 	// Zone is the zone of the address (PublicFloatingIpResponse.
 	// availability_zone); nil when the answer does not name it.
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
+}
+
+// UnmarshalJSON decodes a FloatingIP while rejecting duplicate JSON keys and
+// ambiguous or conflicting project identity fields across project_id,
+// projectId, projectID, project_uuid, and nested project.* representations.
+func (f *FloatingIP) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	fields, ok := decodeUniqueObject(trimmed)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or invalid floating IP JSON object", "неоднозначный или некорректный JSON-объект плавающего IP"))
+	}
+	projectID, ok := extractObjectProjectID(fields)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or conflicting project identity in floating IP response", "неоднозначный или противоречивый идентификатор проекта в ответе плавающего IP"))
+	}
+	type floatingIPAlias FloatingIP
+	var decoded floatingIPAlias
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return err
+	}
+	decoded.ProjectID = projectID
+	*f = FloatingIP(decoded)
+	return nil
+}
+
+// EffectiveState returns the trimmed state of the floating IP: State when
+// non-blank, otherwise Status.
+func (f FloatingIP) EffectiveState() string {
+	if s := strings.TrimSpace(f.State); s != "" {
+		return s
+	}
+	return strings.TrimSpace(f.Status)
 }
 
 // BoundVMIDs returns all distinct non-empty structured VM identifiers present
@@ -963,7 +1001,7 @@ func SameFloatingIPID(a, b string) bool {
 // HasResourceIdentity reports whether f carries a non-empty state and a
 // non-empty ID matching expectedID (when expectedID is non-empty).
 func (f FloatingIP) HasResourceIdentity(expectedID string) bool {
-	return strings.TrimSpace(f.ID) != "" && (strings.TrimSpace(expectedID) == "" || SameFloatingIPID(f.ID, expectedID)) && f.State != ""
+	return strings.TrimSpace(f.ID) != "" && (strings.TrimSpace(expectedID) == "" || SameFloatingIPID(f.ID, expectedID)) && f.EffectiveState() != ""
 }
 
 // BoundElsewhere reports whether f is bound to a NAT gateway, carries
@@ -996,7 +1034,7 @@ func (f FloatingIP) ConfirmedOnVM(expectedFIPID, vmID, ifaceID string) bool {
 	if strings.TrimSpace(expectedFIPID) != "" && !SameFloatingIPID(f.ID, expectedFIPID) {
 		return false
 	}
-	switch f.State {
+	switch f.EffectiveState() {
 	case "in_use", "active":
 	default:
 		return false
@@ -1051,7 +1089,8 @@ func (f FloatingIP) Bound() bool { return !isEmptyRaw(f.VM) || !isEmptyRaw(f.Int
 // Pending reports an address still being created or attached, not bound
 // to anything yet: one a create that named an interface has just made.
 func (f FloatingIP) Pending() bool {
-	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (f.State == "creating" || f.State == "attaching")
+	st := f.EffectiveState()
+	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (st == "creating" || st == "attaching")
 }
 
 // OnNATGateway reports an address bound to a SNAT gateway.
@@ -1065,20 +1104,18 @@ func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
 // deleting, error*): an address stuck in error_deleting has no binding but
 // can be neither attached nor deleted (cloud-e2e 17.10.2026, register NET-7).
 func (f FloatingIP) Available() bool {
-	if f.OnNATGateway() {
+	if f.OnNATGateway() || f.Bound() {
 		return false
 	}
-	switch f.State {
-	case "available":
+	switch f.EffectiveState() {
+	case "available", "":
 		return true
-	case "":
-		return isEmptyRaw(f.Interface) && isEmptyRaw(f.VM)
 	}
 	return false
 }
 
 func isEmptyRaw(r json.RawMessage) bool {
-	s := string(r)
+	s := strings.TrimSpace(string(r))
 	return s == "" || s == "null" || s == "\"\"" || s == "{}" || s == "[]"
 }
 

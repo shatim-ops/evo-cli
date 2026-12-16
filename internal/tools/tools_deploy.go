@@ -2611,33 +2611,115 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	if err != nil {
 		return nil, err
 	}
-	projectID := eng.Config.ProjectID
+	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
 
 	// Resolve to a concrete FIP (id, address, state), before the question:
 	// one that is not there is already released (D26).
 	var fipID, fipIP, state string
 	onNAT := false
 	if id != "" {
-		f, e := eng.Cloud.GetFloatingIP(ctx, id)
+		f, e := eng.Cloud.GetFloatingIP(provision.WithExpectedProject(ctx, projectID), id)
 		if e != nil {
 			return answered(s.deleteFailed("release_floating_ip", id, fmt.Errorf(i18n.T("floating IP %q: %w", "адрес floating IP %q: %w"), id, e))), nil
 		}
-		fipID, fipIP, state, onNAT = id, f.IPAddress, f.State, f.OnNATGateway()
+		if p := strings.TrimSpace(f.ProjectID); p != "" && projectID != "" && projectscope.Canonical(p) != projectscope.Canonical(projectID) {
+			if s.projectBound {
+				return nil, notInProject(kindFIP, id)
+			}
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("floating IP %q belongs to project %s, not %s; nothing was released",
+					"адрес floating IP %q принадлежит проекту %s, а не %s; ничего не освобождено", id, quoteCloud(p), projectID),
+				i18n.T("Check the active project and list_floating_ips before retrying.",
+					"Проверьте активный проект и list_floating_ips перед повтором."))
+		}
+		fipID, fipIP, state, onNAT = id, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 	} else {
 		fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
 		if e != nil {
 			return nil, e
 		}
 		for _, f := range fips {
-			if f.IPAddress == ip {
-				fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.State, f.OnNATGateway()
-				break
+			if f.IPAddress != ip {
+				continue
 			}
+			if p := strings.TrimSpace(f.ProjectID); p != "" && projectID != "" && projectscope.Canonical(p) != projectscope.Canonical(projectID) {
+				if s.projectBound {
+					return nil, clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("floating IP %q in the list does not belong to the allowed project; nothing was released",
+							"адрес floating IP %q в списке не принадлежит разрешённому проекту; ничего не освобождено", ip),
+						i18n.T("Check list_floating_ips before retrying.",
+							"Проверьте list_floating_ips перед повтором."))
+				}
+				return nil, clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("floating IP %q in the list belongs to project %s, not %s; nothing was released",
+						"адрес floating IP %q в списке принадлежит проекту %s, а не %s; ничего не освобождено", ip, quoteCloud(p), projectID),
+					i18n.T("Check the active project and list_floating_ips before retrying.",
+						"Проверьте активный проект и list_floating_ips перед повтором."))
+			}
+			if f.ID == "" {
+				return nil, clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("floating IP %q in the list has no ID; nothing was released",
+						"у floating IP %q в списке отсутствует ID; ничего не освобождено", ip),
+					i18n.T("Check list_floating_ips before retrying.",
+						"Проверьте list_floating_ips перед повтором."))
+			}
+			if fipID != "" && fipID != f.ID {
+				return nil, clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("multiple floating IPs share address %q; pass id explicitly",
+						"несколько floating IP имеют адрес %q; укажите id явно", ip),
+					i18n.T("Check list_floating_ips and select the target floating IP by its id.",
+						"Проверьте list_floating_ips и выберите нужный floating IP по его id."))
+			}
+			fipID, fipIP, state, onNAT = f.ID, f.IPAddress, f.EffectiveState(), f.OnNATGateway()
 		}
 		if fipID == "" {
 			return answered(s.deleteFailedAs("release_floating_ip", "ip_address", ip, clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("no floating IP with address %q in this project", "в проекте нет floating IP с адресом %q", ip), ""))), nil
 		}
+	}
+
+	recordResolvedTarget(ctx, "id", fipID)
+
+	if ip != "" {
+		if priorID, ok := s.priorDeleteTargetMismatch(ctx, eng, "release_floating_ip", projectID, ip, "id", fipID); ok {
+			readCmd := "list_floating_ips"
+			releaseCmd := "release_floating_ip"
+			if callerOf(ctx) != nil {
+				readCmd = cliCommand("list_floating_ips")
+				releaseCmd = cliCommand("release_floating_ip")
+			}
+			msg := i18n.Tf(
+				"floating IP %s now resolves to a different ID (%s) than the earlier pending release (%s); automatic repeat stopped, nothing was released",
+				"floating IP %s теперь соответствует другому ID (%s), чем в предыдущем незавершённом освобождении (%s); автоматический повтор остановлен, ничего не освобождено",
+				quoteCloud(fipIP), quoteCloud(fipID), quoteCloud(priorID),
+			)
+			hint := i18n.Tf(
+				"Check %s to verify the current floating IP owner. To release the new resource explicitly, run %s with its explicit ID after asking the person.",
+				"Проверьте %s, чтобы убедиться в текущем владельце адреса. Чтобы освободить новый ресурс явно, выполните %s с явным ID после подтверждения человека.",
+				readCmd, releaseCmd,
+			)
+			fields := map[string]any{
+				"status":      "refused",
+				"message":     msg,
+				"id":          fipID,
+				"previous_id": priorID,
+				"ip_address":  fipIP,
+			}
+			cloudText(fields, "id", "previous_id", "ip_address")
+			return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg, hint), fields), true), nil
+		}
+	}
+
+	state = strings.TrimSpace(state)
+	if statusGone(state) {
+		if id != "" {
+			return answered(s.alreadyDeletedStatus("release_floating_ip", "", id, state)), nil
+		}
+		return answered(s.alreadyDeletedStatusWith("release_floating_ip", "ip_address", ip, state, map[string]any{"id": fipID})), nil
+	}
+	target := map[string]any{"id": fipID, "ip_address": fipIP, "status": state}
+	if deleting := alreadyDeleting(firstNonEmptyStr(fipIP, fipID), state, target); deleting != nil {
+		return deleting, nil
 	}
 
 	// A SNAT gateway's address goes with the gateway: the API refuses to
@@ -2655,7 +2737,7 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	}
 
 	// Safety: never release an IP that is attached to a VM.
-	if state == "in_use" {
+	if strings.EqualFold(state, "in_use") {
 		msg := i18n.Tf("floating IP %s (%s) is in use by a VM — detach it from the VM first; not released",
 			"плавающий IP %s (%s) используется ВМ — сначала отвяжите его от ВМ; адрес не освобождён", fipIP, quoteCloud(fipID))
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg,
@@ -2663,7 +2745,7 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 			map[string]any{"status": "refused", "message": msg, "id": fipID, "ip_address": fipIP}), true), nil
 	}
 
-	if refused := passingRefusal(fipIP, fipID, state, map[string]any{"id": fipID, "ip_address": fipIP, "status": state}); refused != nil {
+	if refused := passingRefusal(fipIP, fipID, state, target); refused != nil {
 		return refused, nil
 	}
 	preview := map[string]any{"message": i18n.Tf("release_floating_ip releases floating IP %s: the address leaves the project.",
@@ -2711,7 +2793,7 @@ func (s *Registry) handleListFloatingIPs(ctx context.Context, args map[string]an
 			"id":          f.ID,
 			"name":        f.Name,
 			"ip_address":  f.IPAddress,
-			"state":       f.State,
+			"state":       f.EffectiveState(),
 			"available":   f.Available(),
 			"nat_gateway": f.OnNATGateway(),
 		}

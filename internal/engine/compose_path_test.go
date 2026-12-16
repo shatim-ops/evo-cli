@@ -57,7 +57,7 @@ func TestDeploy_AnotherProjectsComposeIsRefused(t *testing.T) {
 
 	t.Run("a record from before 1.6", func(t *testing.T) {
 		rec := runningRecord()
-		cloud := &mockCloudAPI{lastVMID: rec.VMID, lastIfaceID: "iface-1", lastFIPID: rec.FloatingIPID, lastFIPIP: rec.VMIP}
+		cloud := &mockCloudAPI{lastVMID: rec.VMID, lastIfaceID: "iface-1", lastFIPID: rec.FloatingIPID, lastFIPIP: rec.VMIP, fipVM: map[string]string{rec.FloatingIPID: rec.VMID}}
 		eng, dir := newTestEngine(t, cloud, newMockDeployer())
 		var out bytes.Buffer
 		eng.Printer = output.NewWithWriters(&out, &out, output.ModePlain, false)

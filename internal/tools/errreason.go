@@ -155,7 +155,7 @@ var parseAnswerRE = regexp.MustCompile(`\bparse [a-z_ ]+: |(?:^|[\s(:])разб�
 // operationFailedRE is an asynchronous operation the cloud reported failed,
 // in either English or Russian (RE2's \b does not see Cyrillic). Accepts both
 // plain and strconv.Quote-escaped operation IDs.
-var operationFailedRE = regexp.MustCompile(`\boperation\b(?:\s+(?:[^\s"{}]+|"(?:\\.|[^"\n\\])*"))*\s+failed\b|(?:^|[\s(:])операция(?:\s+(?:[^\s"{}]+|"(?:\\.|[^"\n\\])*"))*\s+завершилась ошибкой(?::|$|\s)`)
+var operationFailedRE = regexp.MustCompile(`\boperation\b(?:\s+(?:[^\s"{}]+|"(?:\\.|[^"\n\\])*"))*\s+failed\b|(?:^|[\s(:])операция(?:\s+(?:[^\s"{}]+|"(?:\\.|[^"\n\\])*"))*\s+завершилась ошибкой(?:$|[\s:,.);])`)
 
 // definiteRefusal reports whether err is an answer of the API that says
 // the request was not carried out (intent.DefiniteRefusal). Anything else
@@ -195,6 +195,19 @@ func apiStatus(err error) int {
 		return n
 	}
 	return 0
+}
+
+// isTypedLocalTimeout reports whether err represents a local transport or
+// deadline timeout with no HTTP response from the server.
+func isTypedLocalTimeout(err error) bool {
+	if err == nil || apiStatus(err) != 0 {
+		return false
+	}
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return stderrors.As(err, &netErr) && netErr.Timeout()
 }
 
 // unreachable reports an error without an answer from the API: the
