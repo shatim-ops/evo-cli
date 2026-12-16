@@ -1424,6 +1424,56 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			wantExecStatus:     "partial",
 			wantStateRetained:  true,
 		},
+		{
+			name: "legacy_no_vmname_no_owned_fip_address_conflict",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "",
+				VMIP:            "203.0.113.10",
+				FloatingIPID:    fipID,
+				FloatingIPOwned: false,
+			},
+			vmFloatingIP: "203.0.113.10",
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "",
+				IPAddress: "203.0.113.99",
+				State:     "available",
+			}},
+			wantFIPAction:      "keep",
+			wantStateAction:    "keep",
+			wantCLIText:        []string{"keep floating IP", "keep the deployment in local state for retry"},
+			forbidCLIText:      []string{"release floating IP", "remove the deployment from local state"},
+			wantTargetedFIP:    "will be kept",
+			forbidTargetedFIP:  "will be released",
+			wantTargetedRetain: true,
+			wantFIPDeletes:     0,
+			wantExecStatus:     "partial",
+			wantStateRetained:  true,
+		},
+		{
+			name: "vm_ip_only_no_local_fip_or_ip_empty_fip_list",
+			rec: state.DeploymentRecord{
+				ID:           vmID,
+				VMID:         vmID,
+				VMName:       "web-vm-ip-only",
+				VMIP:         "",
+				FloatingIPID: "",
+			},
+			vmFloatingIP:       fipIP,
+			fips:               nil,
+			wantFIPAction:      "keep",
+			wantStateAction:    "remove",
+			wantCLIText:        []string{"keep floating IP", fipIP, "remove the deployment from local state"},
+			forbidCLIText:      []string{"release floating IP", "keep the deployment in local state for retry"},
+			wantTargetedFIP:    "will be kept",
+			forbidTargetedFIP:  "will be released",
+			wantTargetedRetain: false,
+			wantFIPDeletes:     0,
+			wantExecStatus:     "destroyed",
+			wantStateRetained:  false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := func(t *testing.T) (parityWorld, *parityDestroyCloud) {
@@ -1530,11 +1580,13 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			if !strings.Contains(targetFIP, tc.wantTargetedFIP) || strings.Contains(targetFIP, tc.forbidTargetedFIP) {
 				t.Errorf("MCP targeted floating_ip = %q, want %q and forbid %q", targetFIP, tc.wantTargetedFIP, tc.forbidTargetedFIP)
 			}
+			msg, _ := mcpTarget["message"].(string)
 			if tc.wantTargetedRetain {
-				msg, _ := mcpTarget["message"].(string)
 				if !strings.Contains(msg, "kept for retry") {
 					t.Errorf("MCP targeted message = %q, want mention that local record is kept for retry", msg)
 				}
+			} else if strings.Contains(msg, "kept for retry") {
+				t.Errorf("MCP targeted message = %q, must not mention kept for retry", msg)
 			}
 			afterPreview, err := os.ReadFile(state.DefaultPath(w.dir))
 			if err != nil {
@@ -1592,4 +1644,151 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			}
 		})
 	}
+}
+
+type sequentialDestroyCloud struct {
+	*parityDestroyCloud
+}
+
+func (c *sequentialDestroyCloud) ListVMsInProject(ctx context.Context, projectID string) ([]*provision.VM, error) {
+	if c.vmDel > 0 {
+		return nil, nil
+	}
+	return c.parityDestroyCloud.ListVMsInProject(ctx, projectID)
+}
+
+func (c *sequentialDestroyCloud) DeleteVMInProject(ctx context.Context, id, projectID string) error {
+	if c.vmDel > 0 {
+		return clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+	}
+	return c.parityDestroyCloud.DeleteVMInProject(ctx, id, projectID)
+}
+
+// Two sequential destroy runs (CLI and targeted MCP) in the same world when
+// local state has empty VMIP, the live VM carries an IP, and the recorded FIP
+// card reports a different IP without confirmed VM binding must both return
+// partial, retain the record, and issue 0 FIP DELETEs across both runs.
+func TestDestroy_EmptyRecordedVMIP_SequentialDestroyPreservesConflict(t *testing.T) {
+	const (
+		vmID  = "22222222-2222-4222-8222-222222229e01"
+		fipID = "33333333-3333-4333-8333-333333339f01"
+	)
+
+	setup := func(t *testing.T) (parityWorld, *sequentialDestroyCloud) {
+		t.Helper()
+		w := withParityWorld(t)
+		cloud := &sequentialDestroyCloud{
+			parityDestroyCloud: &parityDestroyCloud{
+				cliDestroyUntrustedCloud: &cliDestroyUntrustedCloud{
+					vm: &provision.VM{ID: vmID, Name: "web-seq", Status: "active", FloatingIP: "203.0.113.10"},
+					fips: []*provision.FloatingIP{{
+						ID:        fipID,
+						Name:      "fip-" + vmID,
+						IPAddress: "203.0.113.99",
+						State:     "available",
+					}},
+				},
+				returnVM: true,
+			},
+		}
+		base := toolEngine
+		toolEngine = func(o map[string]any) (*engine.Engine, error) {
+			e, err := base(o)
+			if err != nil {
+				return nil, err
+			}
+			e.Cloud = cloud
+			return e, nil
+		}
+		t.Cleanup(func() { toolEngine = base })
+
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:              vmID,
+			VMID:            vmID,
+			VMName:          "web-seq",
+			VMIP:            "",
+			FloatingIPID:    fipID,
+			FloatingIPOwned: true,
+			ProjectID:       pvProject,
+			Region:          "az-1",
+			ZoneName:        "ru.AZ-1",
+			Status:          "running",
+			CreatedAt:       time.Now().Add(-time.Minute),
+		})
+		if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return w, cloud
+	}
+
+	t.Run("cli_two_sequential_runs", func(t *testing.T) {
+		w, cloud := setup(t)
+		for run := 1; run <= 2; run++ {
+			code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+			if code != 0 {
+				t.Fatalf("run %d: CLI destroy --yes --json exit=%d: %s %s", run, code, out, errOut)
+			}
+			var execOut map[string]any
+			if err := json.Unmarshal([]byte(out), &execOut); err != nil {
+				t.Fatalf("run %d: decode CLI destroy JSON: %v\n%s", run, err, out)
+			}
+			if execOut["status"] != "partial" {
+				t.Fatalf("run %d: CLI destroy status = %v, want partial (out=%s)", run, execOut["status"], out)
+			}
+			if cloud.fipDel != 0 {
+				t.Fatalf("run %d: FIP deletes = %d, want 0", run, cloud.fipDel)
+			}
+			sf, err := state.Read(state.DefaultPath(w.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			active := sf.ActiveDeployment()
+			if active == nil || active.FloatingIPID != fipID || active.VMIP != "203.0.113.10" || !active.FloatingIPConflict {
+				t.Fatalf("run %d: retained record = %+v, want FloatingIPID=%q VMIP=203.0.113.10 FloatingIPConflict=true", run, active, fipID)
+			}
+		}
+		if cloud.vmDel != 1 || cloud.fipDel != 0 {
+			t.Fatalf("after 2 CLI runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
+		}
+	})
+
+	t.Run("mcp_two_sequential_runs", func(t *testing.T) {
+		w, cloud := setup(t)
+		reg := newRegistry()
+		tool, ok := reg.Lookup("destroy")
+		if !ok {
+			t.Fatal("destroy tool not found")
+		}
+		for run := 1; run <= 2; run++ {
+			raw, isErr := tool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			if isErr {
+				t.Fatalf("run %d: MCP targeted destroy returned error: %s", run, raw)
+			}
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+				t.Fatalf("run %d: decode MCP destroy JSON: %v\n%s", run, err, raw)
+			}
+			if ans["status"] != "partial" {
+				t.Fatalf("run %d: MCP destroy status = %v, want partial (out=%s)", run, ans["status"], raw)
+			}
+			if ans["cleanup_pending"] != true {
+				t.Fatalf("run %d: MCP destroy cleanup_pending = %v, want true (out=%s)", run, ans["cleanup_pending"], raw)
+			}
+			if cloud.fipDel != 0 {
+				t.Fatalf("run %d: FIP deletes = %d, want 0", run, cloud.fipDel)
+			}
+			sf, err := state.Read(state.DefaultPath(w.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			active := sf.ActiveDeployment()
+			if active == nil || active.FloatingIPID != fipID || active.VMIP != "203.0.113.10" || !active.FloatingIPConflict {
+				t.Fatalf("run %d: retained record = %+v, want FloatingIPID=%q VMIP=203.0.113.10 FloatingIPConflict=true", run, active, fipID)
+			}
+		}
+		if cloud.vmDel != 1 || cloud.fipDel != 0 {
+			t.Fatalf("after 2 MCP runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
+		}
+	})
 }

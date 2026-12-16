@@ -94,6 +94,8 @@ type mockCloudAPI struct {
 	deletedFIPs  []string
 	releasedFIPs map[string]bool
 	fipVM        map[string]string
+	fipIP        map[string]string
+	listedFIPs   map[string]*provision.FloatingIP
 }
 
 func (m *mockCloudAPI) SetToken(t string) {
@@ -311,20 +313,47 @@ func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision
 	if m.releasedFIPs[id] {
 		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 	}
+	if listed, ok := m.listedFIPs[id]; ok {
+		cp := *listed
+		if vmID := m.fipVM[id]; vmID != "" && !cp.Bound() {
+			cp.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+			cp.State = "in_use"
+		}
+		return &cp, nil
+	}
 	fip := &provision.FloatingIP{
 		ID:        id,
 		IPAddress: "127.0.0.1",
 		State:     "in_use",
 	}
+	if ip := m.fipIP[id]; ip != "" {
+		fip.IPAddress = ip
+		fip.State = "available"
+	}
 	if vmID := m.fipVM[id]; vmID != "" {
 		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+		fip.State = "in_use"
 	}
 	return fip, nil
 }
 
 func (m *mockCloudAPI) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
 	if m.listFloatingIPsFn != nil {
-		return m.listFloatingIPsFn(ctx, projectID)
+		fips, err := m.listFloatingIPsFn(ctx, projectID)
+		if err == nil {
+			m.mu.Lock()
+			if m.listedFIPs == nil {
+				m.listedFIPs = map[string]*provision.FloatingIP{}
+			}
+			for _, f := range fips {
+				if f != nil && f.ID != "" {
+					cp := *f
+					m.listedFIPs[f.ID] = &cp
+				}
+			}
+			m.mu.Unlock()
+		}
+		return fips, err
 	}
 	return nil, nil
 }

@@ -29,6 +29,14 @@ func destroyFixture(t *testing.T, rec state.DeploymentRecord) (*Engine, *mockClo
 	cloud := &mockCloudAPI{getVMFn: func(context.Context, string) (*provision.VM, error) {
 		return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 	}}
+	if rec.FloatingIPID != "" {
+		if rec.VMIP != "" {
+			cloud.fipIP = map[string]string{rec.FloatingIPID: rec.VMIP}
+		}
+		if rec.VMID != "" {
+			cloud.fipVM = map[string]string{rec.FloatingIPID: rec.VMID}
+		}
+	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 	var out bytes.Buffer
 	eng.Printer = output.NewWithWriter(&out, output.ModePlain, false)
