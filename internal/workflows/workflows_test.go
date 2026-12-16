@@ -214,9 +214,23 @@ func TestWorkflows_CIOncePerChange(t *testing.T) {
 			t.Errorf("ci: no %s", ev)
 		}
 	}
+	wantCancel := "${{github.event_name=='pull_request'||(github.event_name=='workflow_dispatch'&&github.ref!='refs/heads/main'&&github.ref!='refs/heads/release/1.10-integration')}}"
 	if !strings.Contains(w.Concurrency.Group, "github.ref") ||
-		strings.ReplaceAll(w.Concurrency.CancelInProgress, " ", "") != "${{github.event_name=='pull_request'}}" {
-		t.Errorf("ci: concurrency %+v, want a group per ref that cancels on pull_request only", w.Concurrency)
+		strings.ReplaceAll(w.Concurrency.CancelInProgress, " ", "") != wantCancel {
+		t.Errorf("ci: concurrency %+v, want a group per ref that cancels on pull_request and non-release workflow_dispatch only", w.Concurrency)
+	}
+	wantTimeout := "-timeout ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && '30m' || '20m' }}"
+	var gotestSteps int
+	for _, st := range w.Jobs["test"].Steps {
+		if strings.Contains(st.Run, "go test -race -count=1") && strings.Contains(st.Run, "-timeout ") {
+			gotestSteps++
+			if !strings.Contains(st.Run, wantTimeout) {
+				t.Errorf("ci: test step %q missing 30m timeout for macOS and Windows: %s", st.Name, strings.TrimSpace(st.Run))
+			}
+		}
+	}
+	if gotestSteps != 2 {
+		t.Errorf("ci: expected 2 go test -race -timeout steps (main + runtime crash retry), found %d", gotestSteps)
 	}
 	// A push to main has a group of its own commit: in a shared group
 	// GitHub keeps one pending run, and the next push replaced it even

@@ -20,7 +20,8 @@ on:
   # Windows, краснели только на main (#789, #793). Запускает автор PR.
   workflow_dispatch:
 
-# Новый push в PR отменяет его идущую проверку; main и релиз
+# Новый push в PR и повторный ручной прогон ветки PR отменяют устаревшую
+# проверку этой же ветки; main, release/1.10-integration и релиз
 # (workflow_call из release.yml) не отменяются никогда. Push в main — своя
 # группа на коммит: в общей группе GitHub держит один ожидающий прогон, и
 # следующий push вытеснял его и без cancel-in-progress — 14.11 с 09:13 до
@@ -30,7 +31,7 @@ on:
 # делят группу матрицы test (job test, ниже) только между собой.
 concurrency:
   group: ci-${{ github.ref }}${{ github.event_name == 'push' && format('-{0}', github.sha) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release/1.10-integration') }}
 
 # GITHUB_TOKEN только на чтение: сборке и тестам писать в репозиторий
 # незачем, а код PR и зависимостей выполняется в этих job.
@@ -234,11 +235,11 @@ jobs:
       # Число — умолчание × 2: запас на рост до правки самих тестов (план
       # 1.9, «CI: main красный на Windows… и предел macOS», М1 и М2). Это
       # не лечение: время пакета растёт как «инструменты × миры».
-      # macOS — 30m (решение «релиза» 18.11, #2551): 18.11 internal/tools и
-      # internal/cli на macOS шли 570–1200 с на соседних push-прогонах
-      # почти одного кода (нагрузка раннера, три пакета -race параллельно)
-      # и упёрлись в 20m. Срез тяжёлых обходов реестра — бэклог 1.10;
-      # сигнал «больше половины предела» в сводке остаётся.
+      # macOS и Windows — 30m (для macOS — решение «релиза» 18.11, #2551; для
+      # Windows — решение владельца 16.12.2026): на macOS и Windows под -race
+      # internal/tools и internal/cli упирались в 20m. Срез тяжёлых обходов
+      # реестра и разбор сбоя рантайма Windows — в плане 1.10; сигнал «больше
+      # половины предела» в сводке остаётся.
       # Сбой кучи рантайма Go на windows/amd64 приходит не на каждом
       # раннере (golang/go#81238: восстановление аппаратного исключения на
       # части процессоров Xeon). Модель процессора — в лог и сводку, чтобы
@@ -254,7 +255,7 @@ jobs:
       - id: gotest
         name: go test
         shell: bash
-        run: .github/scripts/go_test_ci.sh go test -race -count=1 -timeout ${{ matrix.os == 'macos-latest' && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }}
+        run: .github/scripts/go_test_ci.sh go test -race -count=1 -timeout ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }}
         env:
           GORACE: atexit_sleep_ms=0
       - name: "go test: повтор после сбоя рантайма Go"
@@ -262,7 +263,7 @@ jobs:
         shell: bash
         run: |
           # shellcheck disable=SC2086 # the package list is split on purpose
-          go test -race -count=1 -timeout ${{ matrix.os == 'macos-latest' && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }} $RETRY
+          go test -race -count=1 -timeout ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && '30m' || '20m' }} -shuffle=${{ github.ref == 'refs/heads/main' && 'on' || 'off' }} $RETRY
         env:
           GORACE: atexit_sleep_ms=0
           RETRY: ${{ steps.gotest.outputs.retry }}
