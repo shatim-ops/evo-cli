@@ -8,6 +8,8 @@ import (
 	"context"
 	"iter"
 	"slices"
+
+	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
 // Decl is the declaration of a tool: what the registry, the server and the
@@ -112,6 +114,17 @@ type Decl struct {
 	// review and execution, returning a derived context and an idempotent
 	// release function deferred by the gate.
 	ReserveTarget func(ctx context.Context, r *Registry, t Tool, args map[string]any) (context.Context, func(), error)
+	// IntentScope optionally extracts extra scope identity attributes (such as
+	// visibility and linked VPC ID) from call arguments when opening an intent.
+	IntentScope func(args map[string]any) (visibility, linkedVPCID string)
+	// MatchListedRow optionally checks whether a listed resource row belongs to
+	// the open intent's scope. Returning valid=false fails closed on name-only
+	// settlement so ambiguous or malformed scope metadata keeps the receipt open.
+	MatchListedRow func(in intent.Intent, row map[string]any) (matches, valid bool)
+	// MatchDeletedScope optionally verifies that a deleted resource's scope
+	// metadata (visibility and linked VPC IDs) matches an open create intent
+	// before name-only delete settlement may close it.
+	MatchDeletedScope func(in intent.Intent, deletedVisibility string, deletedVPCIDs []string) bool
 
 	// Created: the tool is a create, and this is what names what it makes
 	// (created.go).
@@ -506,7 +519,7 @@ var decls = map[string]Decl{
 	"dns_zones":        {Project: true, Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"dns_zone_get":     {IDArgs: []idArg{{name: "id", kind: kindDNSZone}}, Untrusted: untrustedAnswer{whole: true}},
 	// DNS.
-	"dns_zone_create":   {Place: []string{"vpc_id"}, Project: true, Created: created{id: "zone_id", list: "dns_zones", field: "zones", delete: "dns_zone_delete"}, CreateName: createName{args: []string{"name", "domain"}, what: "DNS zone", whRU: "DNS-зона"}, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}, EchoedArgs: []echoedArg{{name: "description"}}},
+	"dns_zone_create":   {Place: []string{"vpc_id"}, Project: true, Created: created{id: "zone_id", list: "dns_zones", field: "zones", delete: "dns_zone_delete"}, CreateName: createName{args: []string{"name", "domain"}, what: "DNS zone", whRU: "DNS-зона"}, IntentScope: dnsZoneIntentScope, MatchListedRow: dnsZoneMatchListedRow, MatchDeletedScope: dnsZoneMatchDeletedScope, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}, EchoedArgs: []echoedArg{{name: "description"}}},
 	"dns_zone_delete":   {Delete: deleteTarget{arg: "id", what: "DNS zone", whRU: "DNS-зона"}, IDArgs: []idArg{{name: "id", kind: kindDNSZone, target: true}}},
 	"dns_zone_unlink":   {Destructive: true, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}, {name: "vpc_id", why: whyInParent}}},
 	"dns_operation":     {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},

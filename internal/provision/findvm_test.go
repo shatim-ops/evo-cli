@@ -115,6 +115,49 @@ func TestFindCreatedVM_RequiresTheCreateMarker(t *testing.T) {
 	}
 }
 
+type completeCheckVMsCloud struct {
+	CloudAPI
+	vms            []*VM
+	err            error
+	sawCompleteCtx bool
+}
+
+func (c *completeCheckVMsCloud) ListVMsInProject(ctx context.Context, _ string) ([]*VM, error) {
+	c.sawCompleteCtx = completeListRequested(ctx)
+	return c.vms, c.err
+}
+
+func TestFindCreatedVM_RequiresCompleteListAndUniqueValidRows(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	t.Run("requests complete list", func(t *testing.T) {
+		cloud := &completeCheckVMsCloud{
+			vms: []*VM{{ID: "00000019-1111-4111-8111-000000000001", Name: "web", CreatedAt: now}},
+		}
+		vm, err := FindCreatedVMChecked(context.Background(), cloud, "p", "web", now)
+		if err != nil || vm == nil || !cloud.sawCompleteCtx {
+			t.Fatalf("FindCreatedVMChecked = (%v, %v), sawCompleteCtx=%v", vm, err, cloud.sawCompleteCtx)
+		}
+	})
+	t.Run("duplicate name without marker fails closed", func(t *testing.T) {
+		vms := []*VM{
+			{ID: "00000019-1111-4111-8111-000000000001", Name: "web", CreatedAt: now},
+			{ID: "00000019-1111-4111-8111-000000000002", Name: "web", CreatedAt: now.Add(time.Second)},
+		}
+		if vm := MatchCreatedVM(vms, "p", "web", now); vm != nil {
+			t.Fatalf("duplicate candidates returned %v, want nil", vm)
+		}
+	})
+	t.Run("second live VM with empty name fails closed", func(t *testing.T) {
+		vms := []*VM{
+			{ID: "00000019-1111-4111-8111-000000000001", Name: "web", CreatedAt: now},
+			{ID: "00000019-1111-4111-8111-000000000002", Name: "", CreatedAt: now},
+		}
+		if vm := MatchCreatedVM(vms, "p", "web", now); vm != nil {
+			t.Fatalf("unnamed second live VM allowed match %v, want nil", vm)
+		}
+	})
+}
+
 func TestVMCreationDescriptionIsUsedOnlyForRecovery(t *testing.T) {
 	const marker = "evo-vm-test-attempt"
 	body, err := json.Marshal(CreateVMRequest{Description: marker})

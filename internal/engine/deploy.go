@@ -3480,9 +3480,7 @@ func (e *Engine) ReleaseBootFIP(fip *provision.FloatingIP, projectID string) err
 }
 
 func sameVMID(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	return a != "" && b != "" && strings.EqualFold(a, b)
+	return projectscope.SameResourceID(a, b)
 }
 
 func isVMStatusGone(status string) bool {
@@ -3525,7 +3523,7 @@ func (e *Engine) listedVMInProject(ctx context.Context, projectID, vmID string) 
 		if rawID == "" || (targetIsUUID && !projectscope.IsUUID(rawID)) {
 			valid = false
 		} else {
-			canon := strings.ToLower(rawID)
+			canon := projectscope.CanonicalResourceIDKey(rawID)
 			if seen[canon] {
 				valid = false
 			} else {

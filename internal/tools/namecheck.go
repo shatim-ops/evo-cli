@@ -83,20 +83,38 @@ func isAmbiguousMatch(err error) bool {
 }
 
 // uniqueLiveMatch finds the single non-gone resource named name in items.
-// When requireID is true (server-assigned identities), any matching row
-// without a non-empty id or a second live match fails reconciliation.
+// Any malformed live row (nil, non-string status/state, missing/empty/non-string
+// name), a matching row without a valid id when requireID is true, or a second
+// live match fails reconciliation so ambiguous/incomplete lists never claim uniqueness.
 func uniqueLiveMatch(items []map[string]any, name string, requireID bool) (map[string]any, error) {
 	var match map[string]any
 	var missingID bool
 	for _, row := range items {
-		if stringArg(row, "name") != name || statusGone(rowStatus(row)) {
+		if row == nil {
+			return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
+		}
+		st, stOK := intentRowStatus(row)
+		if !stOK {
+			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
+		}
+		if statusGone(st) {
 			continue
+		}
+		rawName, hasName := row["name"]
+		nameStr, nameOK := rawName.(string)
+		if !hasName || !nameOK || strings.TrimSpace(nameStr) == "" {
+			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
+		}
+		if nameStr != name {
+			continue
+		}
+		if requireID {
+			if _, ok := intentRowID(row); !ok {
+				missingID = true
+			}
 		}
 		if match != nil {
 			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
-		}
-		if requireID && strings.TrimSpace(stringArg(row, "id")) == "" {
-			missingID = true
 		}
 		match = row
 	}

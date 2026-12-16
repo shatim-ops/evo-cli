@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -103,6 +104,12 @@ type Intent struct {
 	// where the resource is, which the call's project does not tell (R-82).
 	ProjectID string `json:"project_id,omitempty"`
 	Zone      string `json:"zone,omitempty"`
+	// Visibility distinguishes resource visibility scopes that share a list
+	// endpoint and name namespace (e.g. "public" vs "private" DNS zones).
+	Visibility string `json:"visibility,omitempty"`
+	// LinkedVPCID records the VPC linked at creation time for VPC-scoped
+	// resources (e.g. a private DNS zone).
+	LinkedVPCID string `json:"linked_vpc_id,omitempty"`
 	// Key is the key the call was sent with: a read by id answers for the
 	// resource only with the key that saw it (state.Maker.Other). Nil in a
 	// record of evo before 1.9.
@@ -657,7 +664,7 @@ func MarkFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
 			continue
 		}
 		if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
-			return strings.EqualFold(existing, id)
+			return projectscope.SameResourceID(existing, id)
 		}) {
 			in.RetainedFloatingIPIDs = append(in.RetainedFloatingIPIDs, id)
 		}
@@ -682,7 +689,7 @@ func SetFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
 			continue
 		}
 		if !slices.ContainsFunc(cleaned, func(existing string) bool {
-			return strings.EqualFold(existing, id)
+			return projectscope.SameResourceID(existing, id)
 		}) {
 			cleaned = append(cleaned, id)
 		}
@@ -840,10 +847,28 @@ func write(in Intent) error {
 	return writeInRoot(intentsRoot, in)
 }
 
+// DurableSyncFile and DurableSyncDir flush intent receipt files and directory
+// entries to durable storage. Tests may replace them to inject sync faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
+// needsDurableSync reports whether writing in represents a crash-critical
+// checkpoint that must be fsynced (file + directory) before returning.
+// An initial pre-send open (Counts && !Sent with no durable metadata) precedes
+// any cloud write and is followed by a durable MarkSent before the first HTTP
+// write leaves the process.
+func needsDurableSync(in Intent) bool {
+	return !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
+		in.AcceptedID != "" || in.AcceptedOperation != "" || !in.ObservedAt.IsZero() || !in.CutSend.IsZero()
+}
+
 func writeInRoot(root *os.Root, in Intent) error {
 	if root == nil || !validID(in.ID) {
 		return os.ErrInvalid
 	}
+	durable := needsDurableSync(in)
 	data, err := json.MarshalIndent(in, "", "  ")
 	if err != nil {
 		return err
@@ -863,12 +888,34 @@ func writeInRoot(root *os.Root, in Intent) error {
 		_ = f.Close()
 		return err
 	}
+	if durable {
+		syncFile := DurableSyncFile
+		if syncFile == nil {
+			syncFile = func(f *os.File) error { return f.Sync() }
+		}
+		if err := syncFile(f); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return config.YieldingToReaders(func() error {
+	if err := config.YieldingToReaders(func() error {
 		return root.Rename(tmpName, name)
-	})
+	}); err != nil {
+		return err
+	}
+	if durable && in.Dir != "" {
+		syncDir := DurableSyncDir
+		if syncDir == nil {
+			syncDir = config.SyncDir
+		}
+		if err := syncDir(in.Dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Hold keeps the record in as an operation that goes on (Held), as the
@@ -1542,6 +1589,56 @@ func closeIntent(in Intent, out history.Outcome, requireJournal bool) error {
 	return removeReceiptFiles(intentsRoot, in.Dir, in.ID, lockFile)
 }
 
+// RemoveSettled removes an open receipt file whose terminal outcome was already
+// durably persisted to the journal (for example after an earlier unlink failed),
+// without writing a duplicate journal line.
+func RemoveSettled(in Intent) error {
+	defer releaseOwner(in)
+	if in.Dir == "" || !validID(in.ID) {
+		return nil
+	}
+	intentsRoot, err := OpenExistingIntentsRoot(in.Dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer intentsRoot.Close()
+	if openedHereLive(in.Dir, in.ID) {
+		removeErr := removeInRoot(intentsRoot, in.Dir, in.ID, ".json")
+		releaseOwner(in)
+		if removeErr != nil {
+			return removeErr
+		}
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+		return nil
+	}
+	jsonName := in.ID + ".json"
+	if _, err := intentsRoot.Lstat(jsonName); errors.Is(err, os.ErrNotExist) {
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+		return nil
+	}
+	lockFile, err := acquireReceiptMetaLock(intentsRoot, in.Dir, in.ID, receiptCloseWait)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+			_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+			return nil
+		}
+		return err
+	}
+	if _, err := intentsRoot.Lstat(jsonName); errors.Is(err, os.ErrNotExist) {
+		_ = lockFile.Close()
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+		return nil
+	}
+	return removeReceiptFiles(intentsRoot, in.Dir, in.ID, lockFile)
+}
+
 // CloseErr removes the intent in like Close and returns any error deleting its
 // local intent files so callers can log or retry cleanup.
 func CloseErr(in Intent, out history.Outcome) error {
@@ -1583,7 +1680,11 @@ func journalLine(in Intent, out history.Outcome, require bool) error {
 		in.Tool == "snat_delete" || in.Tool == "dns_record_delete" || in.Tool == "vpc_route_delete" {
 		l.KeyFingerprint = in.KeyFingerprint
 	}
-	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
+	fn := appendLine
+	if require && reflect.ValueOf(appendLine).Pointer() == reflect.ValueOf(history.Append).Pointer() {
+		fn = history.AppendDurable
+	}
+	if err := fn(history.DirOf(in.Dir), l); err != nil {
 		if require {
 			return err
 		}

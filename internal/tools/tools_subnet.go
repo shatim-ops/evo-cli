@@ -183,13 +183,13 @@ func (s *Registry) planSubnetCreate(ctx context.Context, args map[string]any) (*
 	if err != nil {
 		return nil, err
 	}
-	subnets, err := eng.Cloud.ListSubnets(ctx, pid)
+	subnets, err := eng.Cloud.ListSubnets(provision.WithCompleteList(ctx), pid)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("check the name and the network are free: list subnets: %w",
 			"проверка, что имя и сеть свободны: список подсетей: %w"), err)
 	}
 	list := func(ctx context.Context) ([]map[string]any, error) {
-		sns, err := eng.Cloud.ListSubnets(ctx, pid)
+		sns, err := eng.Cloud.ListSubnets(provision.WithCompleteList(ctx), pid)
 		return subnetItems(sns), err
 	}
 	if id, st, ok := takenName(subnetItems(subnets), name); ok {
@@ -290,7 +290,7 @@ func (s *Registry) subnetDeleteArgs(ctx context.Context, args map[string]any, co
 	if err != nil {
 		return nil, err
 	}
-	subnets, err := eng.Cloud.ListSubnets(ctx, eng.Config.ProjectID)
+	subnets, err := eng.Cloud.ListSubnets(provision.WithCompleteList(ctx), eng.Config.ProjectID)
 	if err != nil {
 		return nil, err
 	}

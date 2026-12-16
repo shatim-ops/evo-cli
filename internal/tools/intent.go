@@ -112,6 +112,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if z, _ := args["zone"].(string); z != "" {
 		in.Zone = z
 	}
+	if scopeFn := decls[name].IntentScope; scopeFn != nil {
+		in.Visibility, in.LinkedVPCID = scopeFn(args)
+	}
 	dir := intent.Dir(root)
 	rec, err := intent.Open(dir, in)
 	if err != nil {
@@ -150,6 +153,8 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			rec.Parties = own.open.Parties
 			rec.Target = own.open.Target
 			rec.ProjectID = firstNonEmptyStr(rec.ProjectID, own.open.ProjectID)
+			rec.Visibility = firstNonEmptyStr(rec.Visibility, own.open.Visibility)
+			rec.LinkedVPCID = firstNonEmptyStr(rec.LinkedVPCID, own.open.LinkedVPCID)
 			rec.AcceptedID = firstNonEmptyStr(rec.AcceptedID, own.open.AcceptedID)
 			rec.Sent = rec.Sent || own.open.Sent
 			rec.SentAt = own.open.SentAt
@@ -978,6 +983,7 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		return
 	}
 	deletedProject, deletedNames, deletedParent := deletedTargetOf(ctx)
+	deletedVis, deletedVPCIDs := deletedTargetScopeOf(ctx)
 	callProj := firstNonEmptyStr(callProject(ctx), done.ProjectID)
 	if callProj == "" && eng != nil {
 		callProj = eng.Config.ProjectID
@@ -1057,7 +1063,8 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 				ambiguousName = true
 			} else if !hasSpecializedCreateMatcher(in.Tool) && c.arg == "" && c.id != "" && in.AcceptedID == "" && !hasTargetID &&
 				in.Name != "" && slices.Contains(deletedNames, in.Name) &&
-				createListParentMatches(in, c, out, deletedParent) {
+				createListParentMatches(in, c, out, deletedParent) &&
+				(decls[in.Tool].MatchDeletedScope == nil || decls[in.Tool].MatchDeletedScope(in, deletedVis, deletedVPCIDs)) {
 				ambiguousName = true
 			}
 			continue
@@ -1081,7 +1088,7 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 	var nameOnlyMatches []intent.Intent
 	for _, in := range eligible {
 		c, _ := createdOf(in.Tool)
-		switch classifyCreateMatch(in, c, d, out, journalIDs[in.ID], ambiguousJournal[in.ID], journalComplete, deletedNames, deletedParent) {
+		switch classifyCreateMatch(in, c, d, out, journalIDs[in.ID], ambiguousJournal[in.ID], journalComplete, deletedNames, deletedParent, deletedVis, deletedVPCIDs) {
 		case createMatchExact:
 			exactMatches = append(exactMatches, in)
 		case createMatchNameOnly:
@@ -1089,11 +1096,11 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		}
 	}
 	for _, in := range exactMatches {
-		intent.Close(in, settled)
+		_ = intent.CloseWithDurableJournal(in, settled)
 	}
 	// Close an ID-less create receipt by name only when the mapping is
 	// unambiguous: no exact-ID receipt (open or previously recorded as
-	// history.Found in the journal) already claimed the deleted resource,
+	// history.Found/Deleted in the journal) already claimed the deleted resource,
 	// exactly one open ID-less receipt matches the name, and the complete
 	// cloud list confirms no other live resource with that name remains.
 	if len(exactMatches) == 0 && !ambiguousName && len(nameOnlyMatches) == 1 {
@@ -1101,7 +1108,7 @@ func (r *Registry) settleCreatedByDelete(ctx context.Context, dir string, done i
 		c, _ := createdOf(in.Tool)
 		if !r.resourceClaimedByJournalFound(ctx, intentJournalScanDirs(dir), in, out.ResourceID, deleteProject) &&
 			r.noOtherLiveNamedResource(ctx, in, c, deleteProject, out.ResourceID) {
-			intent.Close(in, settled)
+			_ = intent.CloseWithDurableJournal(in, settled)
 		}
 	}
 }
@@ -1186,7 +1193,7 @@ func hasSpecializedCreateMatcher(tool string) bool {
 	return rule.observe != nil || rule.checkList != nil
 }
 
-func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent string) createMatchKind {
+func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out history.Outcome, journalID string, journalAmbiguous, journalComplete bool, deletedNames []string, deletedParent, deletedVis string, deletedVPCIDs []string) createMatchKind {
 	if out.ResourceID == "" {
 		return createMatchNone
 	}
@@ -1239,13 +1246,17 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 	if !createListParentMatches(in, c, out, deletedParent) {
 		return createMatchNone
 	}
+	if matchScope := decls[in.Tool].MatchDeletedScope; matchScope != nil && !matchScope(in, deletedVis, deletedVPCIDs) {
+		return createMatchNone
+	}
 	return createMatchNameOnly
 }
 
 // noOtherLiveNamedResource checks the declared cloud list after a confirmed
 // delete to verify that no other live resource with the same name remains.
-// Any list failure or unexpected shape fails closed (returns false) so an
-// ambiguous ID-less receipt stays open for operator review.
+// Any list failure, malformed row (missing/invalid name, ID, status, or scope),
+// or unexpected shape fails closed (returns false) so an ambiguous ID-less
+// receipt stays open for operator review.
 func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Intent, c created, activeProject, deletedID string) bool {
 	if hasSpecializedCreateMatcher(in.Tool) {
 		return false
@@ -1290,23 +1301,105 @@ func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Inten
 	if !ok {
 		return false
 	}
+	matchScope := decls[in.Tool].MatchListedRow
 	for _, it := range items {
 		o, ok := it.(map[string]any)
 		if !ok || o == nil {
 			return false
 		}
-		if statusGone(firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))) {
+		if matchScope != nil {
+			matched, valid := matchScope(in, o)
+			if !valid {
+				return false
+			}
+			if !matched {
+				continue
+			}
+		}
+		st, stOK := intentRowStatus(o)
+		if !stOK {
+			return false
+		}
+		if statusGone(st) {
 			continue
 		}
-		id := stringArg(o, "id")
+		id, hasID := intentRowID(o)
+		if c.arg == "" && !hasID {
+			return false
+		}
 		if id != "" && sameResourceID(id, deletedID) {
 			continue
+		}
+		if !intentRowHasValidName(in.Tool, o) {
+			return false
 		}
 		if itemMatchesIntentName(in.Tool, o, in.Name) {
 			return false
 		}
 	}
 	return true
+}
+
+func intentRowStatus(item map[string]any) (string, bool) {
+	if item == nil {
+		return "", false
+	}
+	var statusStr, stateStr string
+	if raw, present := item["status"]; present && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		statusStr = s
+	}
+	if raw, present := item["state"]; present && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		stateStr = s
+	}
+	return firstNonEmptyStr(statusStr, stateStr), true
+}
+
+func intentRowID(item map[string]any) (string, bool) {
+	if item == nil {
+		return "", false
+	}
+	raw, present := item["id"]
+	if !present || raw == nil {
+		return "", false
+	}
+	s, ok := raw.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return "", false
+	}
+	return s, true
+}
+
+func intentRowHasValidName(tool string, item map[string]any) bool {
+	if item == nil {
+		return false
+	}
+	fields := []string{"name"}
+	if cn, ok := createNameOf(tool); ok && len(cn.args) > 0 {
+		fields = cn.args
+	}
+	found := false
+	for _, f := range fields {
+		raw, present := item[f]
+		if !present || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return false
+		}
+		if strings.TrimSpace(s) != "" {
+			found = true
+		}
+	}
+	return found
 }
 
 func itemMatchesIntentName(tool string, item map[string]any, name string) bool {
@@ -1374,7 +1467,7 @@ func (r *Registry) recordedCreateIDsChecked(ctx context.Context, dir string, pen
 	ids = make(map[string]string, len(pending))
 	for _, line := range j.Lines {
 		in, ok := records[line.IntentID]
-		if !ok || line.Tool != in.Tool || line.Outcome != history.Unknown || line.ResourceID == "" ||
+		if !ok || line.Tool != in.Tool || (line.Outcome != history.Unknown && line.Outcome != history.Found) || line.ResourceID == "" ||
 			projectscope.Canonical(line.ProjectID) != projectscope.Canonical(in.ProjectID) ||
 			line.Key.Other(in.Key) || (in.KeyFingerprint != "" && line.KeyFingerprint != "" && line.KeyFingerprint != in.KeyFingerprint) {
 			continue
@@ -1427,6 +1520,40 @@ func deletedTargetOf(ctx context.Context) (project string, names []string, paren
 		return "", nil, ""
 	}
 	return own.deletedProject, own.deletedNames, own.deletedParent
+}
+
+func noteDeletedTargetScope(ctx context.Context, visibility string, vpcIDs []string) {
+	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
+	if !ok || own == nil {
+		return
+	}
+	if v := strings.ToLower(strings.TrimSpace(visibility)); v != "" {
+		own.deletedVisibility = v
+	}
+	if cleaned := nonEmptyStrings(vpcIDs...); len(cleaned) > 0 {
+		own.deletedVPCIDs = cleaned
+	}
+}
+
+func deletedTargetScopeOf(ctx context.Context) (visibility string, vpcIDs []string) {
+	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
+	if !ok || own == nil {
+		return "", nil
+	}
+	return own.deletedVisibility, own.deletedVPCIDs
+}
+
+func noteIntentScope(ctx context.Context, visibility, linkedVPCID string) {
+	own, ok := ctx.Value(callRecordsKey{}).(*callRecords)
+	if !ok || own == nil || !own.hasOpen {
+		return
+	}
+	if v := strings.ToLower(strings.TrimSpace(visibility)); v != "" && own.open.Visibility == "" {
+		own.open.Visibility = v
+	}
+	if vpc := strings.TrimSpace(linkedVPCID); vpc != "" && own.open.LinkedVPCID == "" {
+		own.open.LinkedVPCID = vpc
+	}
 }
 
 func listsCreatedVM(tool string) bool {
@@ -3725,9 +3852,12 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 // by the list of what it names (checkByList).
 func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
 	_, k, id, byID := deleteByID(in)
+	if in.InFlight() {
+		return "", false, "", nil
+	}
 	if r.projectBound {
 		// Disk cards verify the key for both diagnostics in readSkipOf.
-		if in.InFlight() || (k != kindDisk && !in.SameMaker(eng.Maker(), makerFingerprint(eng))) {
+		if k != kindDisk && !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
 			return "", false, "", nil
 		}
 		ctx = withCallProject(ctx, in.ProjectID)
@@ -4066,7 +4196,13 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 	}
 	idScan := newListIDScan(wantedID, len(items))
 	invalidRow := false
-	wantDNSVis := dnsZoneVisibilityOf(ctx)
+	invalidNameRow := false
+	if in.Visibility == "" {
+		if ctxVis := dnsZoneVisibilityOf(ctx); ctxVis != "" {
+			in.Visibility = ctxVis
+		}
+	}
+	matchScope := decls[in.Tool].MatchListedRow
 	for _, it := range items {
 		o, ok := it.(map[string]any)
 		if !ok || o == nil {
@@ -4074,23 +4210,28 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 			idScan.markInvalid()
 			continue
 		}
-		if wantDNSVis != "" {
-			vis := strings.TrimSpace(stringArg(o, "visibility"))
-			if !strings.EqualFold(vis, "public") && !strings.EqualFold(vis, "private") {
+		if matchScope != nil {
+			matched, valid := matchScope(in, o)
+			if !valid {
 				invalidRow = true
 				idScan.markInvalid()
 				continue
 			}
-			if !strings.EqualFold(vis, wantDNSVis) {
+			if !matched {
 				continue
 			}
 		}
 		if !listedRowMatchesTool(in.Tool, o) {
 			continue
 		}
+		st, stOK := intentRowStatus(o)
+		if !stOK {
+			invalidRow = true
+			idScan.markInvalid()
+			continue
+		}
 		id, hasID := o["id"].(string)
 		name, _ := o["name"].(string)
-		st := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
 		if isCreate && statusGone(st) {
 			continue
 		}
@@ -4106,12 +4247,27 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 				matches, listed, listedName, matchedStatus = 1, id, name, st
 				break
 			}
-		} else if name == in.Name || (wantDNSVis != "" && itemMatchesIntentName(in.Tool, o, in.Name)) {
-			matches++
-			listed = id
-			matchedStatus = st
-			if id != "" {
-				ids = append(ids, quoteCloud(id))
+		} else {
+			if !intentRowHasValidName(in.Tool, o) {
+				invalidNameRow = true
+				continue
+			}
+			if c.arg == "" {
+				if _, ok := intentRowID(o); !ok {
+					invalidNameRow = true
+					continue
+				}
+			}
+			if itemMatchesIntentName(in.Tool, o, in.Name) {
+				matches++
+				listed = id
+				if name != "" {
+					listedName = name
+				}
+				matchedStatus = st
+				if id != "" {
+					ids = append(ids, quoteCloud(id))
+				}
 			}
 		}
 	}
@@ -4122,7 +4278,7 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 		return i18n.Tf(" (id %s)", " (id %s)", quoteCloud(id))
 	}
 	switch {
-	case isCreate && wantedID == "" && invalidRow:
+	case isCreate && wantedID == "" && (invalidRow || invalidNameRow):
 		return "", false, "", "", false
 	case matches > 1:
 		detail := i18n.Tf("the name %s is ambiguous (%d matches). The record remains open.",

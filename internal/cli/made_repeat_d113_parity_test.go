@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -583,6 +585,270 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 				}
 				if gotFiles := countMade(w.dir); gotFiles != 1 {
 					t.Fatalf("made receipt count = %d, want 1 (receipt must be preserved)", gotFiles)
+				}
+			})
+		}
+	}
+
+	// subnet_create and disk_create with known ID and incomplete list
+	// (missing total) on both reads past madeMaxAge must keep the receipt, send
+	// only 1 POST, and return CONFIRMATION_REQUIRED (CLI exit 3 / MCP isError).
+	const diskID = "00000019-3333-4333-8333-000000000004"
+	for _, kind := range []string{"subnet_create", "disk_create"} {
+		for _, surface := range []string{"cli_yes", "mcp_confirmed"} {
+			t.Run("incomplete_list_known_id_"+kind+"/"+surface, func(t *testing.T) {
+				w, _ := withJSONWorld(t)
+				// Route ListSubnets / ListDisks through the real HTTP CloudRuAdapter
+				// (not previewCloud's static stub) so incomplete envelopes hit w.rt.extra.
+				compute := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
+				compute.SetToken("fake-token")
+				prevEngine := toolEngine
+				toolEngine = func(o map[string]any) (*engine.Engine, error) {
+					e, err := prevEngine(o)
+					if err != nil {
+						return nil, err
+					}
+					e.Cloud = compute
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prevEngine })
+
+				now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+				prevClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = prevClock })
+
+				var mu sync.Mutex
+				posts := 0
+				phase2 := false
+				inner := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					inPhase2 := phase2
+					mu.Unlock()
+					if r.URL.Host == "compute.api.cloud.ru" {
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones":
+							_, _ = io.WriteString(rec, `[{"id":"`+pvZone+`","name":"ru.AZ-1"}]`)
+							return rec.Result(), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disk-types":
+							_, _ = io.WriteString(rec, `[{"id":"dt-1","name":"SSD"}]`)
+							return rec.Result(), nil
+						case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/price-calculation"):
+							_, _ = io.WriteString(rec, `{"total_price":0}`)
+							return rec.Result(), nil
+						case kind == "subnet_create" && r.URL.Path == "/api/v1/subnets":
+							if r.Method == http.MethodPost {
+								mu.Lock()
+								posts++
+								mu.Unlock()
+								_, _ = io.WriteString(rec, `{"id":"`+subID+`","name":"sub-inc","subnet_address":"10.23.0.0/24","state":"creating"}`)
+								return rec.Result(), nil
+							}
+							if inPhase2 {
+								_, _ = io.WriteString(rec, `{"items":[]}`)
+								return rec.Result(), nil
+							}
+							_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
+							return rec.Result(), nil
+						case kind == "disk_create" && r.URL.Path == "/api/v1/disks":
+							if r.Method == http.MethodPost {
+								mu.Lock()
+								posts++
+								mu.Unlock()
+								_, _ = io.WriteString(rec, `{"id":"`+diskID+`","name":"disk-inc","size":10,"state":"creating"}`)
+								return rec.Result(), nil
+							}
+							if inPhase2 {
+								_, _ = io.WriteString(rec, `{"items":[]}`)
+								return rec.Result(), nil
+							}
+							_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
+							return rec.Result(), nil
+						}
+					}
+					return inner(r)
+				}
+
+				invoke := func() (int, string, string, bool) {
+					newProcess()
+					if surface == "cli_yes" {
+						var cliArgs []string
+						if kind == "subnet_create" {
+							cliArgs = []string{"--json", "--yes", "vpc", "subnet-create", "sub-inc", "--cidr", "10.23.0.0/24"}
+						} else {
+							cliArgs = []string{"--json", "--yes", "disk", "create", "disk-inc", "--size-gb", "10"}
+						}
+						code, out, errOut := runCLI(t, "", cliArgs...)
+						return code, out, errOut, code != 0
+					}
+					agent := mcp.New(toolEngine, "fixture")
+					declareStateDir(agent)
+					var mcpArgs map[string]any
+					if kind == "subnet_create" {
+						mcpArgs = map[string]any{"name": "sub-inc", "cidr": "10.23.0.0/24", "confirmed": true}
+					} else {
+						mcpArgs = map[string]any{"name": "disk-inc", "size_gb": 10, "confirmed": true}
+					}
+					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+						"name":      kind,
+						"arguments": mcpArgs,
+					})
+					return 0, reply.text, reply.rpcErr, reply.isErr || reply.rpcErr != ""
+				}
+
+				if code, out, errOut, isErr := invoke(); isErr {
+					t.Fatalf("initial %s failed (code=%d): %s %s", kind, code, out, errOut)
+				}
+				if got := countMade(w.dir); got != 1 {
+					t.Fatalf("expected 1 made receipt after initial %s, got %d", kind, got)
+				}
+
+				now = now.Add(2*time.Hour + time.Minute)
+				mu.Lock()
+				phase2 = true
+				mu.Unlock()
+
+				code, out, errOut, isErr := invoke()
+				if surface == "cli_yes" {
+					if code != 3 {
+						t.Fatalf("CLI exit code = %d, want 3\nstdout: %s\nstderr: %s", code, out, errOut)
+					}
+					if !strings.Contains(out+errOut, "CONFIRMATION_REQUIRED") {
+						t.Fatalf("CLI output missing CONFIRMATION_REQUIRED:\nstdout: %s\nstderr: %s", out, errOut)
+					}
+				} else {
+					if !isErr {
+						t.Fatalf("MCP expected isError=true, got text=%s", out)
+					}
+					var parsed map[string]any
+					if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+						t.Fatalf("decode MCP JSON: %v\n%s", err, out)
+					}
+					if parsed["status"] != "confirmation_required" || parsed["reason"] != "CONFIRMATION_REQUIRED" {
+						t.Fatalf("MCP want confirmation_required/CONFIRMATION_REQUIRED, got %s", out)
+					}
+				}
+				mu.Lock()
+				gotPosts := posts
+				mu.Unlock()
+				if gotPosts != 1 {
+					t.Fatalf("%s POST count = %d, want 1", kind, gotPosts)
+				}
+				if gotFiles := countMade(w.dir); gotFiles != 1 {
+					t.Fatalf("%s made receipt count = %d, want 1", kind, gotFiles)
+				}
+			})
+		}
+	}
+}
+
+// HTTP 202 with {"id": "<operation-id>", "done": false} and no
+// resource_id for dns_zone_create (public + private, CLI + MCP) must save a
+// made/ receipt by operation_id; repeating the call polls the operation,
+// returns status=waiting + repeat_of, and sends exactly 1 POST.
+func TestMadeRepeat_HTTP202_OperationWithoutResourceID_DNSZone_CLIAndMCP(t *testing.T) {
+	const opID = "00000019-5555-4555-8555-000000000001"
+	for _, vis := range []string{"public", "private"} {
+		for _, surface := range []string{"cli_yes", "mcp_confirmed"} {
+			t.Run(vis+"/"+surface, func(t *testing.T) {
+				w, _ := withJSONWorld(t)
+				now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+				prevClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = prevClock })
+
+				var mu sync.Mutex
+				posts := 0
+				opReads := 0
+				inner := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "dns.api.cloud.ru" {
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						switch {
+						case r.Method == http.MethodGet && (r.URL.Path == "/v1/publicZones" || r.URL.Path == "/v1/privateZones"):
+							_, _ = io.WriteString(rec, `{"zones":[]}`)
+							return rec.Result(), nil
+						case r.Method == http.MethodPost && (r.URL.Path == "/v1/publicZones" || r.URL.Path == "/v1/privateZones"):
+							mu.Lock()
+							posts++
+							mu.Unlock()
+							rec.WriteHeader(http.StatusAccepted)
+							_, _ = io.WriteString(rec, `{"id":"`+opID+`","done":false}`)
+							return rec.Result(), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/"+opID:
+							mu.Lock()
+							opReads++
+							mu.Unlock()
+							_, _ = io.WriteString(rec, `{"id":"`+opID+`","done":false}`)
+							return rec.Result(), nil
+						}
+					}
+					return inner(r)
+				}
+
+				callCreate := func() (int, string, string, bool) {
+					newProcess()
+					if surface == "cli_yes" {
+						cliArgs := []string{"--json", "--yes", "dns", "zone-create", "noresid.example.com."}
+						if vis == "private" {
+							cliArgs = append(cliArgs, "--type", "private")
+						}
+						code, out, errOut := runCLI(t, "", cliArgs...)
+						return code, out, errOut, code != 0
+					}
+					agent := mcp.New(toolEngine, "fixture")
+					declareStateDir(agent)
+					mcpArgs := map[string]any{"domain": "noresid.example.com.", "confirmed": true}
+					if vis == "private" {
+						mcpArgs["type"] = "private"
+					}
+					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+						"name":      "dns_zone_create",
+						"arguments": mcpArgs,
+					})
+					return 0, reply.text, reply.rpcErr, reply.isErr || reply.rpcErr != ""
+				}
+
+				if code, out, errOut, isErr := callCreate(); isErr {
+					t.Fatalf("initial %s create failed (code=%d): %s %s", vis, code, out, errOut)
+				}
+				entries, err := os.ReadDir(tools.MadeDir(w.dir))
+				if err != nil {
+					t.Fatalf("read made dir: %v", err)
+				}
+				if len(entries) != 1 {
+					t.Fatalf("expected 1 made receipt for HTTP 202 without resource_id, got %d", len(entries))
+				}
+
+				// Repeat past madeMaxAge too to verify full D113 operation protection.
+				now = now.Add(2*time.Hour + time.Minute)
+				code, out, errOut, isErr := callCreate()
+				if isErr {
+					t.Fatalf("repeat %s create failed (code=%d): %s %s", vis, code, out, errOut)
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+					t.Fatalf("decode repeat output: %v\n%s", err, out)
+				}
+				if parsed["status"] != "waiting" {
+					t.Fatalf("repeat status = %v, want waiting\n%s", parsed["status"], out)
+				}
+				rep, _ := parsed["repeat_of"].(map[string]any)
+				if rep == nil || rep["operation_id"] != opID {
+					t.Fatalf("repeat_of = %v, want operation_id=%s\n%s", parsed["repeat_of"], opID, out)
+				}
+				mu.Lock()
+				gotPosts, gotOpReads := posts, opReads
+				mu.Unlock()
+				if gotPosts != 1 {
+					t.Fatalf("POST count = %d, want 1", gotPosts)
+				}
+				if gotOpReads == 0 {
+					t.Fatalf("expected repeat to poll GET /v1/operations/%s, got 0 reads", opID)
 				}
 			})
 		}

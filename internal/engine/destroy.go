@@ -1120,7 +1120,7 @@ func FIPBoundToVM(f *provision.FloatingIP, vm *provision.VM) bool {
 func ConflictingExternalIPs(fips []*provision.FloatingIP, ifaceFIPs ...provision.IfaceFloatingIP) map[string]bool {
 	uuidsByIP := map[string]map[string]bool{}
 	record := func(ip, id string) {
-		idKey := strings.ToLower(strings.TrimSpace(id))
+		idKey := projectscope.CanonicalResourceIDKey(id)
 		if idKey == "" {
 			return
 		}
@@ -1295,7 +1295,7 @@ func DedupFloatingIPs(fips []*provision.FloatingIP) []*provision.FloatingIP {
 		if id == "" && ip == "" {
 			continue
 		}
-		idKey := strings.ToLower(id)
+		idKey := projectscope.CanonicalResourceIDKey(id)
 		if idKey != "" {
 			if idx, ok := seenIDs[idKey]; ok {
 				if out[idx].IPAddress == "" && ip != "" {
@@ -1354,13 +1354,13 @@ func (c RetainedFloatingIPCheck) Deduplicated() (bounds, candidates []*provision
 	}
 	candIDs := map[string]bool{}
 	for _, cand := range rawCands {
-		if idKey := strings.ToLower(strings.TrimSpace(cand.ID)); idKey != "" {
+		if idKey := projectscope.CanonicalResourceIDKey(cand.ID); idKey != "" {
 			candIDs[idKey] = true
 		}
 	}
 	boundIPs := map[string]bool{}
 	for _, b := range rawBounds {
-		if idKey := strings.ToLower(strings.TrimSpace(b.ID)); idKey != "" && candIDs[idKey] {
+		if idKey := projectscope.CanonicalResourceIDKey(b.ID); idKey != "" && candIDs[idKey] {
 			continue
 		}
 		bounds = append(bounds, b)
@@ -1369,7 +1369,7 @@ func (c RetainedFloatingIPCheck) Deduplicated() (bounds, candidates []*provision
 		}
 	}
 	for _, cand := range rawCands {
-		idKey := strings.ToLower(strings.TrimSpace(cand.ID))
+		idKey := projectscope.CanonicalResourceIDKey(cand.ID)
 		// Drop an IP-only candidate when the same external IP is already
 		// confirmed in bounds; keep candidates with a different non-empty UUID
 		// on the same IP so the conflict remains visible.
@@ -1427,7 +1427,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 
 	releaseIDSet := map[string]bool{}
 	for _, id := range opts.ReleaseIDs {
-		if k := strings.ToLower(strings.TrimSpace(id)); k != "" {
+		if k := projectscope.CanonicalResourceIDKey(id); k != "" {
 			releaseIDSet[k] = true
 		}
 	}
@@ -1464,7 +1464,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		if f == nil || f.OnNATGateway() {
 			continue
 		}
-		if k := strings.ToLower(strings.TrimSpace(f.ID)); k != "" && releaseIDSet[k] {
+		if k := projectscope.CanonicalResourceIDKey(f.ID); k != "" && releaseIDSet[k] {
 			if kind, canon, _ := provision.ClassifyIP(f.IPAddress); kind == provision.IPExternal {
 				coveredIPSet[canon] = true
 				observedTargetIPs[canon] = true
@@ -1492,7 +1492,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 	for _, in := range vmAddrs.IfaceFIPs {
 		noteObservedIP(in.IPAddress)
 		allTargetIfaceFIPs = append(allTargetIfaceFIPs, in)
-		if k := strings.ToLower(strings.TrimSpace(in.ID)); k != "" && releaseIDSet[k] {
+		if k := projectscope.CanonicalResourceIDKey(in.ID); k != "" && releaseIDSet[k] {
 			if kind, canon, _ := provision.ClassifyIP(in.IPAddress); kind == provision.IPExternal {
 				coveredIPSet[canon] = true
 			}
@@ -1533,7 +1533,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 							IPAddress: strings.TrimSpace(in.FloatingIP.IPAddress),
 							State:     strings.TrimSpace(in.FloatingIP.State),
 						}
-						if k := strings.ToLower(cp.ID); k == "" || !releaseIDSet[k] {
+						if k := projectscope.CanonicalResourceIDKey(cp.ID); k == "" || !releaseIDSet[k] {
 							if cp.ID != "" || cp.IPAddress != "" {
 								unknownIfaceFIPs = append(unknownIfaceFIPs, cp)
 							}
@@ -1557,7 +1557,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 						}
 						noteObservedIP(cp.IPAddress)
 						allTargetIfaceFIPs = append(allTargetIfaceFIPs, cp)
-						if k := strings.ToLower(cp.ID); k != "" && releaseIDSet[k] {
+						if k := projectscope.CanonicalResourceIDKey(cp.ID); k != "" && releaseIDSet[k] {
 							if kind, canon, _ := provision.ClassifyIP(cp.IPAddress); kind == provision.IPExternal {
 								coveredIPSet[canon] = true
 							}
@@ -1572,7 +1572,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 							extraIfaceFIPs = append(extraIfaceFIPs, cp)
 						}
 					}
-				} else if id := strings.ToLower(strings.TrimSpace(in.ID)); id != "" {
+				} else if id := projectscope.CanonicalResourceIDKey(in.ID); id != "" {
 					otherIfaceIDs[id] = true
 				}
 			}
@@ -1589,7 +1589,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		if f == nil {
 			return
 		}
-		idKey := strings.ToLower(strings.TrimSpace(f.ID))
+		idKey := projectscope.CanonicalResourceIDKey(f.ID)
 		kind, canon, _ := provision.ClassifyIP(f.IPAddress)
 		if idKey != "" && seenBoundIDs[idKey] {
 			return
@@ -1631,7 +1631,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 		if f == nil {
 			return
 		}
-		idKey := strings.ToLower(strings.TrimSpace(f.ID))
+		idKey := projectscope.CanonicalResourceIDKey(f.ID)
 		if idKey != "" && seenCandIDs[idKey] {
 			return
 		}
@@ -1723,7 +1723,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 			continue
 		}
 
-		if fIfState == provision.RefID && otherIfaceIDs[strings.ToLower(fIfID)] {
+		if fIfState == provision.RefID && otherIfaceIDs[projectscope.CanonicalResourceIDKey(fIfID)] {
 			continue
 		}
 		if provision.IsEvoFIPOf(f.Name, targetID, targetName) {
@@ -1744,7 +1744,7 @@ func FindRetainedFloatingIPWithOptions(ctx context.Context, cloud provision.Clou
 	}
 
 	for _, in := range allIfaceFIPs {
-		idKey := strings.ToLower(strings.TrimSpace(in.ID))
+		idKey := projectscope.CanonicalResourceIDKey(in.ID)
 		if idKey != "" && (seenBoundIDs[idKey] || seenCandIDs[idKey]) {
 			continue
 		}

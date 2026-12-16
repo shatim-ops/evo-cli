@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // createdVMLookupTimeout bounds FindCreatedVM: it runs after a failed or
@@ -46,31 +48,51 @@ func FindCreatedVMChecked(ctx context.Context, cloud CloudAPI, projectID, name s
 }
 
 func findCreatedVM(ctx context.Context, cloud CloudAPI, projectID, name string, since time.Time, description ...string) (*VM, error) {
-	vms, err := cloud.ListVMsInProject(ctx, projectID)
+	vms, err := cloud.ListVMsInProject(WithCompleteList(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}
 	return MatchCreatedVM(vms, projectID, name, since, description...), nil
 }
 
+func vmRowStatusGone(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "DELETED", "ERASED":
+		return true
+	}
+	return false
+}
+
 // MatchCreatedVM finds the unique VM in vms matching projectID (when populated
 // on the VM row), name, creation time (>= since minus clock skew), and optional
-// exact creation description marker.
+// exact creation description marker. Any malformed live row (nil, missing ID,
+// or missing name) or duplicate candidate fails closed by returning nil.
 func MatchCreatedVM(vms []*VM, projectID, name string, since time.Time, description ...string) *VM {
 	var found *VM
+	wantDesc := ""
+	if len(description) > 0 {
+		wantDesc = description[0]
+	}
 	for _, vm := range vms {
-		if vm == nil || !vm.MatchesProject(projectID) || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
+		if vm == nil {
+			return nil
+		}
+		if !vm.MatchesProject(projectID) || vmRowStatusGone(vm.Status) {
 			continue
 		}
-		if len(description) == 0 || description[0] == "" {
-			return vm
+		if strings.TrimSpace(vm.ID) == "" || strings.TrimSpace(vm.Name) == "" {
+			return nil
 		}
-		if vm.CreationDescription == description[0] {
-			if found != nil && found.ID != vm.ID {
-				return nil
-			}
-			found = vm
+		if vm.Name != name || !MadeSince(vm, since) {
+			continue
 		}
+		if wantDesc != "" && vm.CreationDescription != wantDesc {
+			continue
+		}
+		if found != nil && !projectscope.SameResourceID(found.ID, vm.ID) {
+			return nil
+		}
+		found = vm
 	}
 	return found
 }

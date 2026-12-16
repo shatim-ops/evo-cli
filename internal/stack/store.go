@@ -495,10 +495,28 @@ func secretHolders(dir, path, excludeID string, admit func(string) bool) []strin
 	return out
 }
 
+// DurableSyncFile and DurableSyncDir flush stack job checkpoints to durable
+// storage in SaveDurable. Tests may replace them to inject sync faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
 // Save persists a job to disk: the directory 0700, the file 0600 via a
 // temporary file and rename. Secret values and S3 object bodies that are
 // already in the cloud are dropped first (see redactSpent).
 func (j *Job) Save() error {
+	return j.save(false)
+}
+
+// SaveDurable persists a job to disk like Save and fsyncs both the temporary
+// file before rename and the jobs directory after rename so critical cleanup
+// checkpoints survive crashes before destructive operations run.
+func (j *Job) SaveDurable() error {
+	return j.save(true)
+}
+
+func (j *Job) save(durable bool) error {
 	dir, err := jobsDir()
 	if err != nil {
 		return err
@@ -516,7 +534,14 @@ func (j *Job) Save() error {
 	if err != nil {
 		return err
 	}
-	return config.WriteFilePrivate(filepath.Join(dir, j.ID+".json"), data)
+	target := filepath.Join(dir, j.ID+".json")
+	if durable {
+		return config.WriteFileAtomic(target, data, 0o600,
+			config.WithDurableSync(),
+			config.WithSyncHooks(DurableSyncFile, DurableSyncDir),
+		)
+	}
+	return config.WriteFilePrivate(target, data)
 }
 
 // redactedValue replaces a secret value or object body on disk.

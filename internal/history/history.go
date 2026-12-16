@@ -24,6 +24,7 @@ package history
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -148,6 +150,14 @@ func DirOf(intentsDir string) string {
 // a line is a write of a few hundred bytes.
 const lockWait = 2 * time.Second
 
+// DurableSyncFile and DurableSyncDir flush journal data and directory entries
+// to durable storage in AppendDurable. Tests may replace them to inject sync
+// faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
 // Append writes l as one line of the file of its day (UTC) in dir, under
 // the lock of the directory. A line whose outcome is not of the list, or
 // whose time is not a time, is not written. The directory and the file
@@ -156,6 +166,26 @@ func Append(dir string, l Line) error {
 	if !Known(l.Outcome) {
 		return fmt.Errorf("outcome %q is not of the journal", l.Outcome)
 	}
+	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory of evo", dir)
+	}
+	return writeLine(dir, l, false)
+}
+
+// AppendDurable writes l like Append and fsyncs both the journal file and its
+// directory before returning so critical settlement records survive an OS
+// crash or power loss.
+func AppendDurable(dir string, l Line) error {
+	if !Known(l.Outcome) {
+		return errors.New(i18n.Tf("outcome %q is not of the journal", "исход %q не относится к журналу", l.Outcome))
+	}
+	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
+		return errors.New(i18n.Tf("%s is not a directory of evo", "%s не является каталогом evo", dir))
+	}
+	return writeLine(dir, l, true)
+}
+
+func writeLine(dir string, l Line, durable bool) error {
 	l.Format = Format
 	// What evo writes evo reads: a text longer than a reader takes is cut,
 	// with a mark, not dropped with its line (311, У1).
@@ -176,9 +206,6 @@ func Append(dir string, l Line) error {
 	// the times (Астра, #2229). Lines of one second keep the order they
 	// are written in.
 	l.Time = at.UTC().Format(time.RFC3339)
-	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory of evo", dir)
-	}
 	if err := config.MkdirPrivate(dir); err != nil {
 		return err
 	}
@@ -213,7 +240,29 @@ func Append(dir string, l Line) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if durable {
+		syncFile := DurableSyncFile
+		if syncFile == nil {
+			syncFile = func(f *os.File) error { return f.Sync() }
+		}
+		if err := syncFile(f); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if durable {
+		syncDir := DurableSyncDir
+		if syncDir == nil {
+			syncDir = config.SyncDir
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // FileOf is the file of the day of at in dir.

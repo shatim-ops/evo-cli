@@ -690,7 +690,7 @@ func (s *Registry) loadJournalFoundClaims(ctx context.Context, dirs []string, ba
 			out.unverifiedDirs[dir] = true
 		}
 		for _, line := range j.Lines {
-			if line.Format != history.Format || line.Outcome != history.Found {
+			if line.Format != history.Format || (line.Outcome != history.Found && line.Outcome != history.Deleted && line.Outcome != history.AlreadyDeleted) {
 				continue
 			}
 			idKey := canonicalResourceIDKey(line.ResourceID)
@@ -853,6 +853,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		pending = append(pending, recs...)
 	}
 	vmIDs := s.doctorVMIDs(pending)
+	ownFoundIDs, ownFoundConflict := s.doctorOwnFoundIDs(pending, vmIDs)
 	nameGroupCounts := map[doctorNameGroup]int{}
 	claimedIDs := map[resourceListScope]map[string]bool{}
 	claimID := func(scope resourceListScope, id string) {
@@ -869,11 +870,12 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		if s.projectBound && in.OpenedHere() {
 			continue
 		}
-		recordedID, _ := vmIDs[pendingRecordID{in.Dir, in.ID}]
+		key := pendingRecordID{in.Dir, in.ID}
+		recordedID := firstNonEmptyStr(vmIDs[key], ownFoundIDs[key])
 		scope, exactID, nameOnly := s.createListKey(in, recordedID)
 		if exactID != "" {
 			claimID(scope, exactID)
-		} else if nameOnly {
+		} else if nameOnly && !ownFoundConflict[key] {
 			nameGroupCounts[doctorNameGroup{scope: scope, name: in.Name}]++
 		}
 	}
@@ -911,12 +913,13 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				continue
 			}
 		}
-		if manualReviewClosed(root, in, eng) {
+		if !in.InFlight() && manualReviewClosed(root, in, eng) {
 			manuallyClosed++
 			continue
 		}
-		recordedID, recorded := vmIDs[pendingRecordID{in.Dir, in.ID}]
-		if recorded && recordedID == "" {
+		key := pendingRecordID{in.Dir, in.ID}
+		recordedID, recorded := vmIDs[key]
+		if (recorded && recordedID == "") || ownFoundConflict[key] {
 			var note string
 			var access bool
 			if accessSnap != nil {
@@ -928,9 +931,34 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				hasAccessFile = true
 			}
 			checks = append(checks, pendingCheck(CheckWarn, note+"; "+i18n.T(
-				"the journal could not establish a VM ID; the record remains open",
-				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
+				"the journal could not establish a unique resource ID; the record remains open",
+				"не удалось подтвердить однозначный ID ресурса по журналу; запись остаётся открытой")))
 			continue
+		}
+		if ownID := ownFoundIDs[key]; ownID != "" {
+			if !in.InFlight() && !in.Held && (!s.projectBound || in.SameMaker(eng.Maker(), makerFingerprint(eng))) {
+				msg := i18n.Tf("the journal already recorded %s with ID %s%s",
+					"журнал уже зафиксировал %s с ID %s%s",
+					quoteCloud(in.Tool), quoteCloud(ownID), settledRecordSuffix(ctx))
+				if dryRun {
+					checks = append(checks, pendingCheck(CheckWarn, msg))
+					continue
+				}
+				if err := intent.RemoveSettled(in); err != nil {
+					detail := noteFor(in, eng) + "; " + i18n.Tf(
+						"the journal already recorded %s with ID %s, but the record file could not be removed; it remains open",
+						"журнал уже зафиксировал %s с ID %s, но не удалось удалить файл записи; запись остаётся открытой",
+						quoteCloud(in.Tool), quoteCloud(ownID))
+					checks = append(checks, pendingCheck(CheckWarn, detail))
+					continue
+				}
+				forgetPending(ctx)
+				checks = append(checks, pendingCheck(CheckOK, msg))
+				continue
+			}
+			if recordedID == "" {
+				recordedID = ownID
+			}
 		}
 		found, settled, id, row := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
@@ -1151,6 +1179,69 @@ func (s *Registry) doctorVMIDs(pending []intent.Intent) map[pendingRecordID]stri
 		}
 	}
 	return ids
+}
+
+// doctorOwnFoundIDs detects open create receipts whose own IntentID already has
+// a persisted history.Found line in the journal (for example after an earlier
+// unlink failure). That ID is treated as the receipt's exact ID so a later
+// doctor run never rebinds the leftover file by name to a different namesake
+// resource; contradictory IDs are marked in conflict so the receipt stays open.
+func (s *Registry) doctorOwnFoundIDs(pending []intent.Intent, vmIDs map[pendingRecordID]string) (ownFound map[pendingRecordID]string, conflict map[pendingRecordID]bool) {
+	byDir := make(map[string]map[string]intent.Intent)
+	for _, in := range pending {
+		c, isCreate := createdOf(in.Tool)
+		if !isCreate || c.arg != "" || c.id == "" {
+			continue
+		}
+		if byDir[in.Dir] == nil {
+			byDir[in.Dir] = make(map[string]intent.Intent)
+		}
+		byDir[in.Dir][in.ID] = in
+	}
+	ownFound = make(map[pendingRecordID]string)
+	conflict = make(map[pendingRecordID]bool)
+	for dir, records := range byDir {
+		projects := make(map[string]bool)
+		for _, in := range records {
+			projects[projectscope.Canonical(in.ProjectID)] = true
+		}
+		j, err := history.ReadSelected(history.DirOf(dir), s.historyCheck, func(p string) bool {
+			return projects[projectscope.Canonical(p)]
+		})
+		if err != nil {
+			continue
+		}
+		for _, line := range j.Lines {
+			in, ok := records[line.IntentID]
+			if !ok || line.Tool != in.Tool || line.Outcome != history.Found || line.ResourceID == "" ||
+				projectscope.Canonical(line.ProjectID) != projectscope.Canonical(in.ProjectID) ||
+				line.Key.Other(in.Key) || (in.KeyFingerprint != "" && line.KeyFingerprint != "" && line.KeyFingerprint != in.KeyFingerprint) {
+				continue
+			}
+			key := pendingRecordID{dir, in.ID}
+			if prev, exists := ownFound[key]; exists && !sameResourceID(prev, line.ResourceID) {
+				conflict[key] = true
+				delete(ownFound, key)
+				continue
+			}
+			if !conflict[key] {
+				ownFound[key] = line.ResourceID
+			}
+		}
+		for _, in := range records {
+			key := pendingRecordID{dir, in.ID}
+			foundID := ownFound[key]
+			if foundID == "" {
+				continue
+			}
+			if (in.AcceptedID != "" && !sameResourceID(in.AcceptedID, foundID)) ||
+				(vmIDs[key] != "" && !sameResourceID(vmIDs[key], foundID)) {
+				conflict[key] = true
+				delete(ownFound, key)
+			}
+		}
+	}
+	return ownFound, conflict
 }
 
 // configChecks show where the key settings come from.

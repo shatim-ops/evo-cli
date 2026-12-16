@@ -48,6 +48,7 @@ type madeCall struct {
 	Target          string         `json:"target,omitempty"`
 	ProjectID       string         `json:"project_id,omitempty"`
 	Visibility      string         `json:"visibility,omitempty"`
+	LinkedVPCID     string         `json:"linked_vpc_id,omitempty"`
 	KeyFingerprint  string         `json:"key_fingerprint,omitempty"`
 	Key             *state.Maker   `json:"key,omitempty"`
 	ID              string         `json:"id,omitempty"`
@@ -118,7 +119,9 @@ func madeCreateLockScope(tool, project, resource string) string {
 
 // madeOperationMatches verifies that an operation-read JSON payload matches
 // the expected operation ID and, when resource_id is returned, matches one of
-// the allowed resource IDs for the create tool's service contract.
+// the allowed resource IDs for the create tool's service contract. Standard
+// hyphenated UUIDs compare case-insensitively while opaque non-UUID IDs keep
+// case sensitivity.
 func madeOperationMatches(read, expectedOpID string, allowedResourceIDs ...string) bool {
 	var m map[string]any
 	if json.Unmarshal([]byte(read), &m) != nil {
@@ -126,7 +129,7 @@ func madeOperationMatches(read, expectedOpID string, allowedResourceIDs ...strin
 	}
 	expectedOpID = strings.TrimSpace(expectedOpID)
 	gotID := strings.TrimSpace(stringArg(m, "id"))
-	if expectedOpID == "" || gotID == "" || gotID != expectedOpID {
+	if !projectscope.SameResourceID(gotID, expectedOpID) {
 		return false
 	}
 	var allowed []string
@@ -137,7 +140,7 @@ func madeOperationMatches(read, expectedOpID string, allowedResourceIDs ...strin
 	}
 	if len(allowed) > 0 {
 		resID := strings.TrimSpace(firstNonEmptyStr(stringArg(m, "resource_id"), stringArg(m, "resourceId")))
-		if resID != "" && !slices.Contains(allowed, resID) {
+		if resID != "" && !slices.ContainsFunc(allowed, func(a string) bool { return projectscope.SameResourceID(a, resID) }) {
 			return false
 		}
 	}
@@ -156,7 +159,7 @@ func madeOperationAllowedResources(tool string, mc madeCall, args map[string]any
 	if tool == "pg_backup_create" {
 		clusterID, _ := strings.CutPrefix(mc.Target, "cluster_id=")
 		clusterID = strings.TrimSpace(firstNonEmptyStr(clusterID, stringArg(args, "cluster_id")))
-		if clusterID != "" && !slices.Contains(allowed, clusterID) {
+		if clusterID != "" && !slices.ContainsFunc(allowed, func(a string) bool { return projectscope.SameResourceID(a, clusterID) }) {
 			allowed = append(allowed, clusterID)
 		}
 	}
@@ -255,7 +258,7 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 	}
 	id = madeReceiptID(tool, id)
 	if opTool := receiptOperation(tool); opTool != "" && networkCreate(tool) {
-		if op, ok := validCloudUUID(stringArg(m, "operation_id")); next == opTool && ok && op == stringArg(nextArgs, "operation_id") {
+		if op, ok := validCloudUUID(stringArg(m, "operation_id")); next == opTool && ok && projectscope.SameResourceID(op, stringArg(nextArgs, "operation_id")) {
 			return id, next, nextArgs, true
 		}
 		if next == c.list && strings.TrimSpace(stringArg(m, "status")) == "creating" && len(c.listArgs) > 0 {
@@ -268,14 +271,14 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 		}
 		return "", "", nil, false
 	}
-	if id == "" && next != "" && next == receiptOperation(tool) {
+	if id == "" && next != "" && next == asyncCreateOperation(tool) {
 		op, ok := validCloudUUID(stringArg(m, "operation_id"))
 		if !ok {
 			if opObj, isMap := m["operation"].(map[string]any); isMap {
 				op, ok = validCloudUUID(stringArg(opObj, "id"))
 			}
 		}
-		return "", next, nextArgs, ok && op == stringArg(nextArgs, "operation_id")
+		return "", next, nextArgs, ok && projectscope.SameResourceID(op, stringArg(nextArgs, "operation_id"))
 	}
 	if id == "" && tool == "cert_issue_le" && next == "cert_list" &&
 		strings.TrimSpace(stringArg(m, "status")) == "issuing" &&
@@ -322,18 +325,45 @@ func receiptOperation(tool string) string {
 	return ""
 }
 
+// asyncCreateOperation returns the *_operation polling tool for any async
+// create that may return HTTP 202 with an operation_id before a resource_id is
+// assigned.
+func asyncCreateOperation(tool string) string {
+	if op := receiptOperation(tool); op != "" {
+		return op
+	}
+	switch tool {
+	case "dns_zone_create":
+		return "dns_operation"
+	case "vpc_create":
+		return "vpc_operation"
+	case "lb_create", "tg_create":
+		return "lb_operation"
+	case "pg_create":
+		return "pg_operation"
+	case "kafka_create":
+		return "kafka_operation"
+	case "redis_create":
+		return "redis_operation"
+	case "k8s_create", "k8s_addon_install":
+		return "k8s_operation"
+	case "ar_create":
+		return "ar_operation"
+	}
+	return ""
+}
+
 // madeEnded tells a read of the step of a create that says nothing goes
 // on: the resource is not found by the read (NOT_FOUND), it or its
 // operation is in a state of error, its operation is done with an error,
-// or — past madeListGrace — a read by id lists none of it, the read of
+// or — past madeListGrace — a complete read by id lists none of it, the read of
 // the operation (op) does not find it, or the operation is done and the
 // list before the step was read (listRead) and does not show it: made,
-// then gone (A19-8, #2428). A list that did not answer tells nothing of
-// the resource: the file stays («Риск», conclusion 405, У1). An
-// operation not found sooner is
-// one the platform does not show yet, not a resource gone: it goes on, as
-// a list that lags («Риск», conclusion 310, У1). A read that fails
-// otherwise tells nothing.
+// then gone (A19-8, #2428). A list that did not answer or was incomplete tells
+// nothing of the resource: the file stays («Риск», conclusion 405, У1; D113).
+// An operation not found sooner is one the platform does not show yet, not a
+// resource gone: it goes on, as a list that lags («Риск», conclusion 310, У1).
+// A read that fails otherwise tells nothing.
 func madeEnded(read string, isErr bool, age time.Duration, op, listRead bool) bool {
 	if isErr {
 		return madeNotFound(read) && (!op || (listRead && age > madeListGrace))
@@ -355,7 +385,18 @@ func madeEnded(read string, isErr bool, age time.Duration, op, listRead bool) bo
 		}
 	}
 	count, counted := m["count"].(float64)
-	return counted && count == 0 && age > madeListGrace
+	if !counted || count != 0 || age <= madeListGrace || !listRead {
+		return false
+	}
+	// Filtered list reads omit "total" whenever the handler or cloud narrowed
+	// the collection; never treat an unconfirmed count=0 without total as
+	// confirmed absence.
+	if _, hasFilters := m["filters"]; hasFilters {
+		if _, hasTotal := m["total"].(float64); !hasTotal {
+			return false
+		}
+	}
+	return true
 }
 
 // madeNotFound tells a refusal of a read that does not find what it reads.
@@ -454,15 +495,18 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 			}
 		}
 	}
-	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
+	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Visibility: rec.Visibility, LinkedVPCID: rec.LinkedVPCID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
 		ID: madeReceiptID(rec.Tool, id), Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
 	if rec.Tool == "dns_zone_create" {
-		mc.Visibility = dnsVisibility(args)
+		mc.Visibility = firstNonEmptyStr(mc.Visibility, dnsVisibility(args))
+		if mc.Visibility == "private" {
+			mc.LinkedVPCID = firstNonEmptyStr(mc.LinkedVPCID, strings.TrimSpace(stringArg(args, "vpc_id")))
+		}
 	}
 	if networkCreate(rec.Tool) && mc.KeyFingerprint == "" && eng != nil {
 		mc.KeyFingerprint = makerFingerprint(eng)
 	}
-	if next == receiptOperation(rec.Tool) && (networkCreate(rec.Tool) || rec.Tool == "cert_issue_le") {
+	if next != "" && next == asyncCreateOperation(rec.Tool) && rec.Tool != "pg_backup_create" {
 		if opID, ok := validCloudUUID(stringArg(nextArgs, "operation_id")); ok {
 			mc.OperationID = opID
 			nextArgs["operation_id"] = opID
@@ -470,9 +514,11 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 			if mc.KeyFingerprint == "" && eng != nil {
 				mc.KeyFingerprint = makerFingerprint(eng)
 			}
-			mc.OperationMAC = mc.operationMAC(eng)
-			if r.projectBound {
-				r.ops.rememberOwner(groupOf(next), mc.OperationID, mc.operationOwner())
+			if networkCreate(rec.Tool) || rec.Tool == "cert_issue_le" || rec.Tool == "dns_zone_create" {
+				mc.OperationMAC = mc.operationMAC(eng)
+				if r.projectBound {
+					r.ops.rememberOwner(groupOf(next), mc.OperationID, mc.operationOwner())
+				}
 			}
 		} else if rec.Tool == "cert_issue_le" {
 			mc.Next = "cert_list"
@@ -597,10 +643,10 @@ func (r *Registry) verifySignedOperationReceipt(mc madeCall, expectedTool, group
 	if expectedTool != "" && mc.Tool != expectedTool {
 		return operationOwner{}, false
 	}
-	if (!networkCreate(mc.Tool) && mc.Tool != "cert_issue_le") || receiptOperation(mc.Tool) != group+"_operation" {
+	if (!networkCreate(mc.Tool) && mc.Tool != "cert_issue_le" && mc.Tool != "dns_zone_create") || asyncCreateOperation(mc.Tool) != group+"_operation" {
 		return operationOwner{}, false
 	}
-	if mc.OperationID != opID && mc.DeleteOperation != opID {
+	if !projectscope.SameResourceID(mc.OperationID, opID) && !projectscope.SameResourceID(mc.DeleteOperation, opID) {
 		return operationOwner{}, false
 	}
 	if mc.ProjectID == "" || !r.admitRecordProject(mc.ProjectID) || len(mc.OperationMAC) == 0 {
@@ -613,7 +659,7 @@ func (r *Registry) verifySignedOperationReceipt(mc madeCall, expectedTool, group
 	if !mc.sameNetworkMaker(eng) || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) {
 		return operationOwner{}, false
 	}
-	if mc.OperationID != opID && !mc.deleting(eng) {
+	if !projectscope.SameResourceID(mc.OperationID, opID) && !mc.deleting(eng) {
 		return operationOwner{}, false
 	}
 	return owner, true
@@ -629,7 +675,7 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 	}
 	var owner operationOwner
 	verify := func(mc madeCall) {
-		if (!networkCreate(mc.Tool) && mc.Tool != "cert_issue_le") || receiptOperation(mc.Tool) != group+"_operation" || (mc.OperationID != id && mc.DeleteOperation != id) ||
+		if (!networkCreate(mc.Tool) && mc.Tool != "cert_issue_le" && mc.Tool != "dns_zone_create") || asyncCreateOperation(mc.Tool) != group+"_operation" || (!projectscope.SameResourceID(mc.OperationID, id) && !projectscope.SameResourceID(mc.DeleteOperation, id)) ||
 			mc.ProjectID == "" || !r.admitRecordProject(mc.ProjectID) || len(mc.OperationMAC) == 0 {
 			return
 		}
@@ -658,7 +704,7 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 			}
 			data, err := config.ReadFileNoFollowLimit(filepath.Join(dir, entry.Name()), maxReceiptFileBytes)
 			var mc madeCall
-			if err == nil && json.Unmarshal(data, &mc) == nil && (mc.Tool == "cert_issue_le" || entry.Name() == networkMadeKey(mc)) {
+			if err == nil && json.Unmarshal(data, &mc) == nil && (mc.Tool == "cert_issue_le" || mc.Tool == "dns_zone_create" || entry.Name() == networkMadeKey(mc)) {
 				verify(mc)
 			}
 		}
@@ -1499,7 +1545,7 @@ func listedMadeRepeatAnswer(name, resource string, args map[string]any, mc madeC
 		text, isErr := nameTakenResult(i18n.T("node pool", "группа узлов"), mc.Name, listedID, listedStatus, "k8s_nodepools cluster_id="+quoteCloud(clusterID))
 		return text, isErr, true
 	case "image_create":
-		if strings.TrimSpace(mc.ID) == "" || strings.TrimSpace(listedID) == strings.TrimSpace(mc.ID) {
+		if strings.TrimSpace(mc.ID) == "" || projectscope.SameResourceID(listedID, mc.ID) {
 			// Answer directly from the first list read and keep the receipt so
 			// a stale second list read cannot allow another Create.
 			text, isErr := nameTakenResult(i18n.T("image", "образ"), mc.Name, listedID, listedStatus, "image_list type=private")
@@ -1517,7 +1563,7 @@ func listedMadeRepeatAnswer(name, resource string, args map[string]any, mc madeC
 		}
 		clusterID = strings.TrimSpace(clusterID)
 		opID := firstNonEmptyStr(mc.OperationID, stringArg(mc.NextArgs, "operation_id"))
-		if pgBackupID(listedID, clusterID, opID) && (!pgBackupID(mc.ID, clusterID, opID) || strings.EqualFold(strings.TrimSpace(listedID), strings.TrimSpace(mc.ID))) {
+		if pgBackupID(listedID, clusterID, opID) && (!pgBackupID(mc.ID, clusterID, opID) || projectscope.SameResourceID(listedID, mc.ID)) {
 			// Answer directly from the first list read and keep the receipt so
 			// a stale second list read cannot allow another Create.
 			text, isErr := nameTakenResult(i18n.T("backup", "резервная копия"), mc.Name, listedID, listedStatus, "pg_backups cluster_id="+quoteCloud(clusterID))
@@ -1531,8 +1577,13 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	age := clock.Since(mc.StartedAt)
 	expired := age > madeMaxAge
 	listCtx := ctx
+	wantVis := mc.Visibility
+	wantVPC := mc.LinkedVPCID
 	if name == "dns_zone_create" {
-		wantVis := firstNonEmptyStr(mc.Visibility, dnsVisibility(args))
+		wantVis = firstNonEmptyStr(mc.Visibility, dnsVisibility(args))
+		if wantVis == "private" {
+			wantVPC = firstNonEmptyStr(mc.LinkedVPCID, strings.TrimSpace(stringArg(args, "vpc_id")))
+		}
 		listCtx = withDNSZoneVisibility(listCtx, wantVis)
 	}
 	var acceptedID string
@@ -1540,11 +1591,13 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		acceptedID = madeReceiptID(name, mc.ID)
 	}
 	_, listed, listedID, listedStatus, listConfirmedAbsent := r.checkByListWithAbsence(listCtx, intent.Intent{
-		Tool:       name,
-		Name:       mc.Name,
-		Target:     mc.Target,
-		ProjectID:  mc.ProjectID,
-		AcceptedID: acceptedID,
+		Tool:        name,
+		Name:        mc.Name,
+		Target:      mc.Target,
+		ProjectID:   mc.ProjectID,
+		Visibility:  wantVis,
+		LinkedVPCID: wantVPC,
+		AcceptedID:  acceptedID,
 	}, mc.ProjectID)
 	if listed {
 		if text, isErr, handled := listedMadeRepeatAnswer(name, resource, args, mc, listedID, listedStatus); handled {
@@ -1556,8 +1609,8 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		}
 	}
 	ref, refField := madeReceiptID(name, mc.ID), "id"
-	if (name == "pg_backup_create" && mc.Next == "pg_operation") || (name == "cert_issue_le" && mc.Next == "cert_operation" && mc.ID == "") {
-		op, ok := validCloudUUID(stringArg(mc.NextArgs, "operation_id"))
+	if (name == "pg_backup_create" && mc.Next == "pg_operation") || (strings.HasSuffix(mc.Next, "_operation") && ref == "") {
+		op, ok := validCloudUUID(firstNonEmptyStr(mc.OperationID, stringArg(mc.NextArgs, "operation_id")))
 		// Older pg_backup_create records may have saved the cluster ID as the backup ID.
 		if ok && (name != "pg_backup_create" || !pgBackupID(mc.ID, stringArg(args, "cluster_id"), op)) {
 			ref, refField = op, "operation_id"
@@ -1579,8 +1632,11 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	// with no consent, for the caller to take (A19-1, #2418).
 	nextTool := mc.Next
 	step := withoutConsent(mc.NextArgs)
-	if nextTool == "cert_operation" || nextTool == "vpc_operation" || nextTool == "dns_operation" || nextTool == "pg_operation" {
-		if opID, ok := validCloudUUID(stringArg(step, "operation_id")); ok {
+	if strings.HasSuffix(nextTool, "_operation") {
+		if opID, ok := validCloudUUID(firstNonEmptyStr(stringArg(step, "operation_id"), mc.OperationID)); ok {
+			if step == nil {
+				step = map[string]any{}
+			}
 			step["operation_id"] = opID
 		} else if name == "cert_issue_le" {
 			nextTool = "cert_list"
@@ -1601,16 +1657,23 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 			}
 		}
 	}
-	if r.projectBound && name == "cert_issue_le" && nextTool == "cert_operation" {
+	if r.projectBound && (name == "cert_issue_le" || name == "dns_zone_create") && nextTool == asyncCreateOperation(name) {
 		opID := strings.TrimSpace(stringArg(step, "operation_id"))
-		if owner, ok := r.verifySignedOperationReceipt(mc, "cert_issue_le", "cert", opID, eng); ok && mc.OperationID == opID {
-			r.ops.rememberOwner("cert", opID, owner)
-		} else if _, known := r.ops.lookup("cert", opID); !known {
+		grp := groupOf(nextTool)
+		if owner, ok := r.verifySignedOperationReceipt(mc, name, grp, opID, eng); ok && projectscope.SameResourceID(mc.OperationID, opID) {
+			r.ops.rememberOwner(grp, opID, owner)
+		} else if _, known := r.ops.lookup(grp, opID); !known {
 			// A receipt that fails type, group, project, or MAC validation
-			// cannot authorize cert_operation after restart in project-bound
-			// mode; fall back to the permitted cert_list read.
-			nextTool = "cert_list"
-			step = map[string]any{"name": resource}
+			// cannot authorize *_operation after restart in project-bound
+			// mode; fall back to the permitted list read.
+			if name == "cert_issue_le" {
+				nextTool = "cert_list"
+				step = map[string]any{"name": resource}
+			} else if c, ok := createdOf(name); ok && c.list != "" {
+				if listArgs, ok := listArgsFromCall(c, args, mc.Target); ok {
+					nextTool, step = c.list, listArgs
+				}
+			}
 		}
 	}
 	t, found := r.Lookup(nextTool)
@@ -1636,7 +1699,16 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 			// Poll the operation once on repeat rather than blocking for wait_seconds.
 			delete(readArgs, "wait_seconds")
 		}
-		read, readErr := t.Handler(ctx, readArgs)
+		readCtx := ctx
+		if !isOp {
+			// A list read used to decide whether an accepted create ended
+			// must enforce complete paginated envelopes (D113).
+			readCtx = provision.WithCompleteList(readCtx)
+		}
+		if name == "dns_zone_create" {
+			readCtx = withDNSZoneVisibility(readCtx, wantVis)
+		}
+		read, readErr := t.Handler(readCtx, readArgs)
 		// Verify operation identity before allowing a terminal operation answer
 		// to retire this receipt (a response for another operation or empty ID
 		// must keep the receipt and report an uncertain outcome).
@@ -1706,8 +1778,13 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 					}
 				}
 				isErr = readErr
-				if expired && readErr {
+				if expired && (readErr || (!isOp && !listConfirmedAbsent)) {
 					expiredUnknown = true
+				}
+				if expired && !isOp && !readErr {
+					if cnt, counted := m["count"].(float64); counted && cnt == 0 {
+						expiredUnknown = true
+					}
 				}
 			default:
 				if isBackupList {
@@ -1716,8 +1793,13 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 					}
 				}
 				isErr = readErr
-				if expired && readErr {
+				if expired && (readErr || (!isOp && !listConfirmedAbsent)) {
 					expiredUnknown = true
+				}
+				if expired && !isOp && !readErr {
+					if cnt, counted := m["count"].(float64); counted && cnt == 0 {
+						expiredUnknown = true
+					}
 				}
 			}
 		}

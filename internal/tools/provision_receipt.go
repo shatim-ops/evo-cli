@@ -254,10 +254,10 @@ type provisionListedVM struct {
 	status string
 }
 
-func listProvisionVMs(ctx context.Context, r *Registry, project string) ([]provisionListedVM, bool) {
+func listProvisionVMs(ctx context.Context, r *Registry, project string) (vms []provisionListedVM, listOK, namesValid bool) {
 	t, ok := r.Lookup("vm_list")
 	if !ok || t.Handler == nil {
-		return nil, false
+		return nil, false, false
 	}
 	listCtx := provision.WithCompleteList(ctx)
 	if project != "" {
@@ -270,37 +270,50 @@ func listProvisionVMs(ctx context.Context, r *Registry, project string) ([]provi
 	text, isErr := t.Handler(listCtx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
-		return nil, false
+		return nil, false, false
 	}
 	raw, present := m["vms"]
 	if !present || raw == nil {
-		return nil, false
+		return nil, false, false
 	}
 	items, ok := raw.([]any)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	out := make([]provisionListedVM, 0, len(items))
+	namesValid = true
 	for _, it := range items {
 		o, ok := it.(map[string]any)
 		if !ok || o == nil {
-			return nil, false
+			return nil, false, false
 		}
-		id := strings.TrimSpace(stringArg(o, "id"))
-		if id == "" {
-			return nil, false
+		id, hasID := intentRowID(o)
+		if !hasID {
+			return nil, false, false
 		}
-		status := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
+		id = strings.TrimSpace(id)
+		status, stOK := intentRowStatus(o)
+		if !stOK {
+			return nil, false, false
+		}
 		if statusGone(status) {
 			continue
 		}
+		nameStr := ""
+		if rawName, hasName := o["name"]; !hasName || rawName == nil {
+			namesValid = false
+		} else if s, ok := rawName.(string); !ok || strings.TrimSpace(s) == "" {
+			namesValid = false
+		} else {
+			nameStr = s
+		}
 		out = append(out, provisionListedVM{
 			id:     id,
-			name:   stringArg(o, "name"),
+			name:   nameStr,
 			status: status,
 		})
 	}
-	return out, true
+	return out, true, namesValid
 }
 
 func receiptExactVMID(in intent.Intent) string {
@@ -475,12 +488,57 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 	var listedVMs []provisionListedVM
 	listLoaded := false
 	listOK := false
-	getListed := func() ([]provisionListedVM, bool) {
+	listNamesValid := false
+	getListed := func() ([]provisionListedVM, bool, bool) {
 		if !listLoaded {
-			listedVMs, listOK = listProvisionVMs(ctx, r, project)
+			listedVMs, listOK, listNamesValid = listProvisionVMs(ctx, r, project)
 			listLoaded = true
 		}
-		return listedVMs, listOK
+		return listedVMs, listOK, listNamesValid
+	}
+
+	// Resolve exact VM IDs already recorded in the journal (either Unknown or
+	// an earlier Found line whose receipt file unlink failed) for ID-less
+	// receipts so they are never rebound by name to a different namesake VM.
+	journalIDsByKey := map[pendingRecordID]string{}
+	journalAmbigByKey := map[pendingRecordID]bool{}
+	journalIncompleteDir := map[string]bool{}
+	if len(idlessEligible) > 0 {
+		byDir := map[string][]intent.Intent{}
+		for _, in := range idlessEligible {
+			byDir[in.Dir] = append(byDir[in.Dir], in)
+		}
+		for dir, group := range byDir {
+			jIDs, jAmbig, complete := r.recordedCreateIDsChecked(ctx, dir, group)
+			if !complete {
+				journalIncompleteDir[dir] = true
+				continue
+			}
+			for id, resID := range jIDs {
+				if resID != "" {
+					journalIDsByKey[pendingRecordID{dir, id}] = resID
+				}
+			}
+			for id, amb := range jAmbig {
+				if amb {
+					journalAmbigByKey[pendingRecordID{dir, id}] = true
+				}
+			}
+		}
+		var stillIDless []intent.Intent
+		for _, in := range idlessEligible {
+			key := pendingRecordID{in.Dir, in.ID}
+			if resID := journalIDsByKey[key]; resID != "" {
+				claimedIDs[canonicalResourceIDKey(resID)] = true
+				if in.Name != "" && nameOnlyCount > 0 {
+					nameOnlyCount--
+				}
+				exactEligible = append(exactEligible, in)
+				continue
+			}
+			stillIDless = append(stillIDless, in)
+		}
+		idlessEligible = stillIDless
 	}
 
 	var pending []intent.Intent
@@ -490,12 +548,15 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 
 	for _, in := range exactEligible {
 		exactID := receiptExactVMID(in)
+		if exactID == "" {
+			exactID = journalIDsByKey[pendingRecordID{in.Dir, in.ID}]
+		}
 		adoptable := provisionHasCreatingStateFor(sf, project, vmName, exactID, eng)
 		if in.Held && adoptable {
 			adoptID = exactID
 			continue
 		}
-		vms, ok := getListed()
+		vms, ok, _ := getListed()
 		var matched *provisionListedVM
 		if ok {
 			for i := range vms {
@@ -523,16 +584,18 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 	}
 
 	for _, in := range idlessEligible {
-		// Unnamed receipts and ambiguous multi-receipt name groups cannot be
-		// matched unambiguously to a single listed VM and must stay open.
-		if in.Name == "" || nameOnlyCount > 1 {
+		key := pendingRecordID{in.Dir, in.ID}
+		// Unnamed receipts, ambiguous multi-receipt name groups, and receipts
+		// with incomplete/ambiguous journal history cannot be matched
+		// unambiguously by name and must stay open.
+		if in.Name == "" || nameOnlyCount > 1 || journalIncompleteDir[in.Dir] || journalAmbigByKey[key] {
 			pending = append(pending, in)
 			sources = append(sources, in.Dir+"\x00"+in.ID)
 			continue
 		}
-		vms, ok := getListed()
+		vms, ok, namesValid := getListed()
 		var matches []provisionListedVM
-		if ok {
+		if ok && namesValid {
 			for _, vm := range vms {
 				if vm.name == in.Name {
 					matches = append(matches, vm)

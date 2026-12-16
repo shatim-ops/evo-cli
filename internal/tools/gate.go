@@ -71,8 +71,10 @@ type Plan struct {
 	// provenNames and provenParent carry the cloud-verified name(s) and
 	// optional parent ("arg=id") of the target read by a delete planner before
 	// deletion so the gate records them on the call context before execution.
-	provenNames  []string
-	provenParent string
+	provenNames      []string
+	provenParent     string
+	provenVisibility string
+	provenVPCIDs     []string
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -165,8 +167,20 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			if p.provenProject != "" || len(p.provenNames) > 0 || p.provenParent != "" {
 				noteDeletedTarget(ctx, p.provenProject, p.provenNames, p.provenParent)
 			}
-		} else if p.provenProject != "" {
-			noteIntentProject(ctx, p.provenProject)
+			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+				noteDeletedTargetScope(ctx, p.provenVisibility, p.provenVPCIDs)
+			}
+		} else {
+			if p.provenProject != "" {
+				noteIntentProject(ctx, p.provenProject)
+			}
+			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+				firstVPC := ""
+				if len(p.provenVPCIDs) > 0 {
+					firstVPC = p.provenVPCIDs[0]
+				}
+				noteIntentScope(ctx, p.provenVisibility, firstVPC)
+			}
 		}
 		if tr != nil {
 			tr.executed = true

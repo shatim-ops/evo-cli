@@ -1010,11 +1010,13 @@ type callRecords struct {
 	// forgetDeletedMadeFor can match the resource's real project and close an
 	// earlier cut create receipt without altering the delete call's own
 	// intent/journal project scope.
-	deletedProject  string
-	deletedNames    []string
-	deletedParent   string
-	resolvedTarget  string
-	readOnlyPreview bool
+	deletedProject    string
+	deletedNames      []string
+	deletedParent     string
+	deletedVisibility string
+	deletedVPCIDs     []string
+	resolvedTarget    string
+	readOnlyPreview   bool
 
 	// resolved is what the call has resolved of the cloud by a read that
 	// more than one of its layers needs (onceACall).

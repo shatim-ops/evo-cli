@@ -49,7 +49,7 @@ func listRaw(a *CloudRuAdapter, ctx context.Context, path, projectID string, sha
 func listProjectScoped[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string) ([]*T, error) {
 	shape := listCompatible
 	if completeListRequested(ctx) {
-		shape = listComplete
+		shape = listCompleteEnvelope
 	}
 	return listProjectPages[T](a, ctx, path, projectID, shape)
 }
@@ -1224,8 +1224,23 @@ func (a *CloudRuAdapter) ListDiskTypes(ctx context.Context, projectID string) ([
 }
 
 // ListSubnets lists subnets via GET /api/v1/subnets.
+// When WithCompleteList(ctx) is set, every page must use the paginated
+// {items, total} envelope (listCompleteEnvelope) and every row must carry a
+// usable ID.
 func (a *CloudRuAdapter) ListSubnets(ctx context.Context, projectID string) ([]*Subnet, error) {
-	return listProjectScoped[Subnet](a, ctx, "/api/v1/subnets", projectID)
+	const path = "/api/v1/subnets"
+	subnets, err := listProjectScoped[Subnet](a, ctx, path, projectID)
+	if err != nil {
+		return nil, err
+	}
+	if completeListRequested(ctx) {
+		for _, sn := range subnets {
+			if sn == nil || strings.TrimSpace(sn.ID) == "" {
+				return nil, invalidListPage(path)
+			}
+		}
+	}
+	return subnets, nil
 }
 
 // ListSecurityGroups lists security groups via GET /api/v1/security-groups.

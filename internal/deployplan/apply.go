@@ -882,21 +882,38 @@ func (e *ForeignVMError) Error() string {
 		"ВМ с именем %q уже есть (%s), и её создал не evo этой папки (в её state её нет); ничего не создано", e.Name, provision.VMIDStatus(e.ID, e.Status))
 }
 
-// findVMByName looks the plan's VM up in its project. GET /vms without a
-// project_id returns no VMs (.github/review-context/cloudru-api.md), so the
-// adoption that a retry of deploy_apply promises never happened and the
-// retry created a second VM (QA H5).
+// findVMByName looks the plan's VM up in its project using a strict complete
+// list. Malformed live rows (missing ID or name) or multiple live VMs sharing
+// the same name return an error so deploy_apply never picks an arbitrary first
+// match or creates a duplicate.
 func findVMByName(ctx context.Context, cloud provision.CloudAPI, projectID, name string) (*provision.VM, error) {
-	vms, err := cloud.ListVMsInProject(ctx, projectID)
+	vms, err := cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}
+	var match *provision.VM
 	for _, v := range vms {
-		if v != nil && v.MatchesProject(projectID) && v.Name == name {
-			return v, nil
+		if v == nil {
+			return nil, errors.New(i18n.T("incomplete VM list: nil entry", "неполный список ВМ: пустая запись"))
+		}
+		if !v.MatchesProject(projectID) {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(v.Status)) {
+		case "DELETED", "ERASED":
+			continue
+		}
+		if strings.TrimSpace(v.ID) == "" || strings.TrimSpace(v.Name) == "" {
+			return nil, errors.New(i18n.T("incomplete VM list: a VM row is missing id or name", "неполный список ВМ: у строки ВМ отсутствует id или name"))
+		}
+		if v.Name == name {
+			if match != nil && match.ID != v.ID {
+				return nil, errors.New(i18n.Tf("multiple VMs named %q exist in project %s; cannot uniquely identify the target", "найдено несколько ВМ с именем %q в проекте %s; невозможно однозначно определить цель", name, projectID))
+			}
+			match = v
 		}
 	}
-	return nil, nil
+	return match, nil
 }
 
 func sshString(login, ip string) string {
