@@ -4758,7 +4758,7 @@ func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) 
 	}
 }
 
-// F5-02 + QA-F5-01 + QA-F5-02: Targeted and untargeted destroy previews after a
+// Targeted and untargeted destroy previews after a
 // partial deploy or provision (FloatingIPUnconfirmed=true) must honestly explain
 // conditional cloud ownership re-verification (without contradicting
 // floating_ip_rule and without claiming unconditional release or unconditional
@@ -5079,7 +5079,7 @@ func TestTargetedDestroyPreview_UnconfirmedFIPHonestPreview_CLIAndMCP(t *testing
 	}
 }
 
-// F5-04: When a newly created VM enters "error" or "error_creating" with a
+// When a newly created VM enters "error" or "error_creating" with a
 // reserved boot FIP, CLI RU, CLI EN, CLI --json, and MCP must keep
 // reason=VM_PROVISION_FAILED and never promise unconditional FIP release or
 // claim confirmed FIP attachment.
@@ -5221,7 +5221,7 @@ func TestProvision_VMFailedWithBootFIP_HonestWording_CLIAndMCP(t *testing.T) {
 	}
 }
 
-// QA-F5-03 + QA-F5-04: Pending operation notices emitted by CLI commands after
+// Pending operation notices emitted by CLI commands after
 // an interrupted VM creation or partial provision must use CLI commands
 // ("evo vm list", "evo vm create") instead of MCP tool names ("vm_list",
 // "provision"), while MCP preserves its tool names; destroy cleanup_pending
@@ -5380,7 +5380,7 @@ func TestCLI_PendingOperationNoticeUsesCLICommandsAndNoDoubleDot(t *testing.T) {
 			}
 
 			// 5. Confirmed CLI vm delete with retained unconfirmed FIP triggers
-			// cleanup_pending message: must have 0 occurrences of ".." (QA-F5-04).
+			// cleanup_pending message must not contain duplicate punctuation ("..").
 			newProcess()
 			c, out, errOut := runCLI(t, "", "vm", "delete", vmUUID, "--yes")
 			if c != 0 {

@@ -24,7 +24,7 @@ var budgetReach = map[string][]string{
 	"internal/engine/deploy.go\tEngine.waitBootFIP":                     {"deploy", "provision", "stack_apply"},
 	"internal/engine/deploy.go\tEngine.settledBootFIP":                  {"deploy", "provision", "stack_apply"},
 	"internal/engine/deploy.go\tEngine.verifyExistingVMFloatingIP":      {"deploy"},
-	"internal/engine/deploy.go\tEngine.verifyHeldFIPReadOnlyWithDetail": {"deploy"},
+	"internal/engine/deploy.go\tEngine.verifyHeldFIPReadOnlyWithDetail": {"deploy", "logs"},
 	"internal/engine/destroy.go\tEngine.Destroy":                        {"destroy", "stack_destroy"},
 	"internal/engine/destroy.go\tEngine.releaseFloatingIP":              {"destroy", "stack_destroy"},
 	"internal/engine/destroy.go\tEngine.waitAndDeleteVM":                {"destroy", "stack_destroy"},

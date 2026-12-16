@@ -3525,7 +3525,7 @@ func TestWaitBootFIP_DownConfirmCountPredicate(t *testing.T) {
 	}
 }
 
-// F5-01: When the latest confirmed floating IP card omits IPAddress (""),
+// When the latest confirmed floating IP card omits IPAddress (""),
 // deploy must never silently return a previously seen IP (knownIP/fallbackIP)
 // without confirming the address on the VM's unambiguous primary interface.
 func TestDeploy_EmptyCurIPAddressRequiresPrimaryInterfaceConfirmation(t *testing.T) {
@@ -3721,7 +3721,7 @@ func TestDeploy_EmptyCurIPAddressRequiresPrimaryInterfaceConfirmation(t *testing
 	})
 }
 
-// F5-03: Three consecutive "down" reads with matching VM ID but empty
+// Three consecutive "down" reads with matching VM ID but empty
 // interfaces (or missing VM detail) must be rejected with API_ERROR (exit 5,
 // partial, 0 SSH), whereas an unambiguous confirmed primary interface succeeds.
 func TestWaitBootFIP_DownRequiresConfirmedPrimaryInterface(t *testing.T) {

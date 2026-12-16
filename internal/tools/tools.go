@@ -2241,6 +2241,9 @@ func (s *Registry) deployAnswerWithOptions(ctx context.Context, args map[string]
 				if err := eng.VerifyDeployFloatingIP(ctx, &rec); err != nil {
 					return "", err
 				}
+				if rec.FloatingIPID != "" {
+					answer["creates"] = []string{}
+				}
 			}
 			ports, err := eng.UpdatePortPreview(ctx, u, stringArg(args, "cidr"), s.projectBound)
 			if err != nil {
@@ -3615,7 +3618,24 @@ func (s *Registry) handleLogs(ctx context.Context, args map[string]any) (string,
 		eng.Printer = c.Printer
 		opts.Follow = c.Follow
 	}
+	if callerOf(ctx) == nil && s.callBudget > 0 {
+		opts.Until = time.Now().Add(s.callBudget)
+	}
 	if err := eng.Logs(ctx, opts); err != nil {
+		var going *engine.InProgress
+		if callerOf(ctx) == nil && stderrors.As(err, &going) {
+			nextArgs := map[string]any{"tail": opts.Tail}
+			if opts.Service != "" {
+				nextArgs["service"] = opts.Service
+			}
+			return toJSON(map[string]any{
+				"status":    "waiting",
+				"note":      i18n.T("floating IP verification is still in progress within this call's time budget; call logs again to retry.", "проверка floating IP ещё не завершилась в пределах бюджета вызова; повторите вызов logs."),
+				"next":      i18n.T("Call logs again to retry once the floating IP binding settles.", "Повторите вызов logs после подтверждения привязки floating IP."),
+				"next_tool": "logs",
+				"next_args": nextArgs,
+			}), false
+		}
 		fields := logField(buf.String())
 		return failed(ctx, err, engineStep(err, fields)), true
 	}
@@ -5054,7 +5074,8 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	case destroyFIPKeptNoAutoRelease:
 		fip = i18n.Tf("will be kept: %s — %s",
 			"будет сохранён: %s — %s", engine.PreviewText(keptFIP), keptWhy)
-		fipRule = defaultRule
+		fipRule = i18n.T("this deployment plan was created without a floating IP: evo keeps the floating IP found on the VM and does not release it automatically (even when release_ip=true is passed); release it separately if needed",
+			"этот план развёртывания создан без floating IP: evo сохраняет найденный на ВМ floating IP и не освобождает его автоматически (даже при указании release_ip=true / --release-ip); при необходимости освободите его отдельно")
 	case destroyFIPKeptOther:
 		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
 			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)

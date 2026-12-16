@@ -386,12 +386,17 @@ func SanitizeCloudBodyWithExtra(body string, extraSecrets ...string) string {
 	return sanitizeCloudBody(body, extraSecrets)
 }
 
-// EchoesActiveSecret reports whether val contains, is a substring/prefix of,
-// or carries a leading prefix of any active secret (pinned, ephemeral,
-// environment, or caller-supplied), or matches credential patterns (such as
-// JWTs or Bearer tokens). Ordinary non-secret request IDs (such as random
-// UUIDs) return false so they remain visible for support diagnostics.
-func EchoesActiveSecret(val string, extraSecrets ...string) bool {
+// ContainsActiveSecret reports whether val contains an active secret (pinned,
+// ephemeral, environment, or caller-supplied) or its body-level prefix anchor.
+// Unlike EchoesActiveSecret, it does not trigger on generic credential patterns
+// (such as unrelated Bearer/password placeholders) or short header-only prefix
+// probes, so callers can apply full fail-closed body redaction only when an
+// active secret is reflected in a response payload.
+func ContainsActiveSecret(val string, extraSecrets ...string) bool {
+	return containsActiveSecret(val, false, extraSecrets)
+}
+
+func containsActiveSecret(val string, headerMode bool, extraSecrets []string) bool {
 	if val == "" {
 		return false
 	}
@@ -401,13 +406,15 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		if containsAnyShortSecret(val, shortSecrets) {
 			return true
 		}
-		lowVal := strings.ToLower(val)
-		for _, sec := range shortSecrets {
-			if strings.EqualFold(val, sec) {
-				return true
-			}
-			if !isUUID && len(sec) >= 2 && strings.Contains(lowVal, strings.ToLower(sec)) {
-				return true
+		if headerMode {
+			lowVal := strings.ToLower(val)
+			for _, sec := range shortSecrets {
+				if strings.EqualFold(val, sec) {
+					return true
+				}
+				if !isUUID && len(sec) >= 2 && strings.Contains(lowVal, strings.ToLower(sec)) {
+					return true
+				}
 			}
 		}
 	}
@@ -416,7 +423,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		lowSec := strings.ToLower(sec)
 		secIsUUID := headerUUIDRe.MatchString(lowSec)
 		prefixAnchor := secretPrefixAnchorLen(len(lowSec))
-		if !isUUID && !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
+		if headerMode && !isUUID && !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
 			prefixAnchor = minHeaderSecretPrefix
 		}
 		for _, v := range views {
@@ -427,10 +434,10 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			if strings.Contains(lowView, lowSec) {
 				return true
 			}
-			if allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
+			if headerMode && allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
 				return true
 			}
-			if allowPrefix && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
+			if headerMode && allowPrefix && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
 				return true
 			}
 		}
@@ -445,6 +452,21 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		if checkSecret(sec, false) {
 			return true
 		}
+	}
+	return false
+}
+
+// EchoesActiveSecret reports whether val contains, is a substring/prefix of,
+// or carries a leading prefix of any active secret (pinned, ephemeral,
+// environment, or caller-supplied), or matches credential patterns (such as
+// JWTs or Bearer tokens). Ordinary non-secret request IDs (such as random
+// UUIDs) return false so they remain visible for support diagnostics.
+func EchoesActiveSecret(val string, extraSecrets ...string) bool {
+	if val == "" {
+		return false
+	}
+	if containsActiveSecret(val, true, extraSecrets) {
+		return true
 	}
 	return SanitizeCloudBodyWithExtra(val, extraSecrets...) != val
 }

@@ -785,7 +785,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 	ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("cli"))
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
-	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun})
+	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON})
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
@@ -1060,6 +1060,26 @@ func toolPreview(name string, resp map[string]any) confirm.Preview {
 
 func toolPreviewForView(name string, resp map[string]any, view string) confirm.Preview {
 	p := confirm.Preview{Action: name, Summary: callSummary(name), Details: resp}
+	if name == "destroy" {
+		if target, _ := resp["target"].(map[string]any); target != nil {
+			vmID, _ := target["id"].(string)
+			vmName, _ := target["name"].(string)
+			switch {
+			case vmName != "" && vmID != "":
+				p.Summary = i18n.Tf("delete VM %s (%s)", "удалить ВМ %s (%s)", engine.PreviewText(vmName), engine.PreviewText(vmID))
+			case vmID != "":
+				p.Summary = i18n.Tf("delete VM %s", "удалить ВМ %s", engine.PreviewText(vmID))
+			case vmName != "":
+				p.Summary = i18n.Tf("delete VM %s", "удалить ВМ %s", engine.PreviewText(vmName))
+			default:
+				p.Summary = i18n.T("delete VM", "удалить ВМ")
+			}
+			p.JSONSummary = i18n.T("delete VM", "удалить ВМ")
+		} else {
+			p.Summary = i18n.T("delete deployment", "удалить развёртывание")
+			p.JSONSummary = i18n.T("delete deployment", "удалить развёртывание")
+		}
+	}
 	if name == "deploy_apply" {
 		if cont, _ := resp["continue_existing_vm"].(bool); cont {
 			if vmID, _ := resp["vm_id"].(string); vmID != "" {
@@ -1175,6 +1195,45 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 		return confirm.Preview{}, false
 	}
 	p := engine.ShowCreatePreview(name, cp)
+	if name == "provision" {
+		if adopts, ok := resp["adopts"].(map[string]any); ok {
+			vmID, _ := adopts["vm_id"].(string)
+			vmStatus, _ := adopts["vm_status"].(string)
+			if vmID != "" {
+				safeID := engine.PreviewText(vmID)
+				p.Summary = i18n.Tf("continue existing VM %s", "продолжить настройку существующей ВМ %s", safeID)
+				p.JSONSummary = i18n.T("continue existing VM", "продолжить настройку существующей ВМ")
+				header := i18n.Tf("Will continue existing VM %s: no new VM or boot disk is created",
+					"Продолжение настройки существующей ВМ %s: новая ВМ и загрузочный диск не создаются", safeID)
+				if vmStatus != "" {
+					header = i18n.Tf("Will continue existing VM %s (%s): no new VM or boot disk is created",
+						"Продолжение настройки существующей ВМ %s (%s): новая ВМ и загрузочный диск не создаются",
+						safeID, engine.PreviewText(vmStatus))
+				}
+				actions := []string{
+					i18n.T("- wait for the existing VM to become ready", "- дождаться готовности существующей ВМ"),
+				}
+				if cp.PublicIP == nil || *cp.PublicIP {
+					actions = append(actions, i18n.T("- confirm or attach a floating IP if needed", "- подтвердить или привязать floating IP при необходимости"))
+				}
+				for _, prm := range cp.Params {
+					if prm.Key == "ports" && fmt.Sprint(prm.Value) != "" {
+						actions = append(actions, i18n.T("- open requested ports in the security group", "- открыть запрошенные порты в группе безопасности"))
+						break
+					}
+				}
+				restLines := p.Lines
+				if len(restLines) > 0 {
+					restLines = restLines[1:]
+				}
+				nextLines := make([]string, 0, 1+len(actions)+len(restLines))
+				nextLines = append(nextLines, header)
+				nextLines = append(nextLines, actions...)
+				nextLines = append(nextLines, restLines...)
+				p.Lines = nextLines
+			}
+		}
+	}
 	if name == "deploy" {
 		if upd, ok := resp["update"].(bool); ok {
 			val := i18n.T("no (creates a new VM)", "нет (создаст новую ВМ)")

@@ -3859,7 +3859,7 @@ func TestConfirmFIPAddress_EmptyFIPAddressStrictPrimaryOnly(t *testing.T) {
 	})
 }
 
-// QA-F5-01: When FloatingIPUnconfirmed=true and the cloud card has an empty
+// When FloatingIPUnconfirmed=true and the cloud card has an empty
 // IPAddress="" (even if state=in_use and VM matches) or an IPAddress that
 // disagrees with rec.VMIP, unconfirmedFIPDeletable must refuse auto-delete
 // (0 DELETE FIP) and keep the receipt on disk.

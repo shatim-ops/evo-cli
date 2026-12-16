@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // isolate points the config directory at a temp dir and blanks every
@@ -354,9 +355,24 @@ func TestResolve_InvalidInputs(t *testing.T) {
 		t.Errorf("invalid YAML: %v", err)
 	}
 	t.Setenv("CLOUDRU_TIMEOUT", "not-a-number")
-	if _, err := resolveConfig(Options{}); err == nil {
-		t.Error("non-integer CLOUDRU_TIMEOUT accepted")
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		i18n.SetLang(lang)
+		_, err := resolveConfig(Options{})
+		if err == nil {
+			t.Fatalf("%s: non-integer CLOUDRU_TIMEOUT accepted", lang)
+		}
+		if lang == i18n.RU {
+			if strings.Contains(err.Error(), "strconv.Atoi") || strings.Contains(err.Error(), "parsing ") {
+				t.Errorf("RU CLOUDRU_TIMEOUT error leaked raw strconv output: %q", err.Error())
+			}
+			if !strings.Contains(err.Error(), "ожидается целое число") {
+				t.Errorf("RU CLOUDRU_TIMEOUT error = %q, want localized integer expectation", err.Error())
+			}
+		}
 	}
+	i18n.SetLang(prevLang)
 	t.Setenv("CLOUDRU_TIMEOUT", "")
 	writeFile(t, CredentialsPath(), "profiles: [broken\n")
 	if _, err := resolveConfig(Options{}); exitCode(err) != clerrors.ExitAuth {

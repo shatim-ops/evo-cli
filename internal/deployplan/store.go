@@ -159,6 +159,9 @@ type Plan struct {
 	// this plan's VM (e.g. discovered while attaching on a previous attempt).
 	// Filled by the caller, not saved in the plan file.
 	RecordedFIPID string `json:"-"`
+	// RecordedVMIP is the public IP address already recorded in local state
+	// for this plan's VM. Filled by the caller, not saved in the plan file.
+	RecordedVMIP string `json:"-"`
 	// DisallowCreateFIP forbids reserving a new paid floating IP when the
 	// approved continuation preview declared creates: []. Runtime-only, never
 	// persisted in the plan file.

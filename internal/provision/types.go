@@ -1123,6 +1123,21 @@ func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
 	return false
 }
 
+// ConfirmedIPAddress trims whitespace and validates raw as an IP address
+// (without a zone suffix) via netip.ParseAddr. Shared across deploy,
+// provision, and deploy_apply so all floating IP checks enforce one rule.
+func ConfirmedIPAddress(raw string) (string, bool) {
+	ip := strings.TrimSpace(raw)
+	if ip == "" {
+		return "", false
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	return ip, true
+}
+
 // ConfirmedOnVM reports whether f is confirmed attached to vmID (or its
 // interface ifaceID) in an explicit active/in_use state with matching FIP ID
 // and mutually consistent structured VM and interface identifiers.

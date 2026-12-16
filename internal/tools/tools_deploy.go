@@ -244,12 +244,23 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	// size anew.
 	plan.SourceParams = sourceParams
 
-	apply := i18n.T("On explicit approval, call deploy_apply with this plan_id.",
-		"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
-	if plan.ComposeRequired {
-		// deploy_apply makes the VM and nothing on it (G13-7).
-		apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
-			" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
+	var apply string
+	if c := callerOf(ctx); c != nil && !c.JSON {
+		apply = i18n.T("On explicit approval, run evo deploy apply <plan_id>.",
+			"После явного согласия примените план: evo deploy apply <plan_id>.")
+		if plan.ComposeRequired {
+			// deploy_apply makes the VM and nothing on it (G13-7).
+			apply += i18n.T(" evo deploy apply creates the VM without the application: to deploy the compose project, run evo deploy instead.",
+				" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
+		}
+	} else {
+		apply = i18n.T("On explicit approval, call deploy_apply with this plan_id.",
+			"После явного согласия вызовите deploy_apply с этим plan_id.")
+		if plan.ComposeRequired {
+			// deploy_apply makes the VM and nothing on it (G13-7).
+			apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
+				" deploy_apply создаёт ВМ без приложения: чтобы развернуть проект compose, вызовите deploy.")
+		}
 	}
 	// Compact, user-facing view (omit internal fields like meta_fields/public_key).
 	view := map[string]any{
@@ -1221,8 +1232,13 @@ func planRecordedDeployment(eng *engine.Engine, plan *deployplan.Plan) *state.De
 
 // populatePlanState binds adoption and floating IP recovery to the same snapshot.
 func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
-	if rec := planRecordedDeployment(eng, plan); rec != nil && rec.FloatingIPID != "" {
-		plan.RecordedFIPID = rec.FloatingIPID
+	if rec := planRecordedDeployment(eng, plan); rec != nil {
+		if rec.FloatingIPID != "" {
+			plan.RecordedFIPID = rec.FloatingIPID
+		}
+		if ip := strings.TrimSpace(rec.VMIP); ip != "" {
+			plan.RecordedVMIP = ip
+		}
 	}
 	if sf := eng.DeploymentView; sf != nil {
 		plan.Owned = folderVMs(eng)
@@ -1253,9 +1269,13 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			if plan.RecordedFIPID == "" && rec.FloatingIPID != "" {
 				plan.RecordedFIPID = rec.FloatingIPID
 			}
+			if plan.RecordedVMIP == "" && strings.TrimSpace(rec.VMIP) != "" {
+				plan.RecordedVMIP = strings.TrimSpace(rec.VMIP)
+			}
 		} else {
-			// Do not borrow a recorded FIP from a different VM record.
+			// Do not borrow a recorded FIP or VMIP from a different VM record.
 			plan.RecordedFIPID = ""
+			plan.RecordedVMIP = ""
 		}
 	} else if plan.RecordedFIPID == "" && continuedID != "" && plan.Continuation != nil && plan.Continuation.VMID == continuedID {
 		if id := strings.TrimSpace(plan.Continuation.FloatingIPID); id != "" {

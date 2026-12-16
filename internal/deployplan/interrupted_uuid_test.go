@@ -17,7 +17,8 @@ import (
 )
 
 func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
-	t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
 
 	const validID = "00000000-0000-4000-8000-0000000000a1"
 	badIDs := []string{

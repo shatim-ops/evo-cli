@@ -614,9 +614,9 @@ func errText(err error) string {
 func setField(cfg *Config, field, val string) error {
 	switch field {
 	case "DiskSize", "Timeout":
-		n, err := strconv.Atoi(val)
+		n, err := parseIntValue(val)
 		if err != nil {
-			return fmt.Errorf(i18n.T("invalid integer: %w", "не целое число: %w"), err)
+			return err
 		}
 		return setFieldAny(cfg, field, n)
 	}
@@ -684,6 +684,14 @@ func toString(v any) string {
 	}
 }
 
+func parseIntValue(val string) (int, error) {
+	n, err := strconv.Atoi(val)
+	if err != nil {
+		return 0, fmt.Errorf(i18n.T("expected an integer, got %q", "ожидается целое число, получено %q"), val)
+	}
+	return n, nil
+}
+
 func toInt(v any) (int, error) {
 	switch n := v.(type) {
 	case int:
@@ -693,7 +701,7 @@ func toInt(v any) (int, error) {
 	case float64:
 		return int(n), nil
 	case string:
-		return strconv.Atoi(n)
+		return parseIntValue(n)
 	default:
 		return 0, fmt.Errorf(i18n.T("cannot convert %T to int", "не удалось преобразовать %T в целое число"), v)
 	}

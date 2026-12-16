@@ -98,7 +98,7 @@ func TestSSHUnreachedNote_SaysTheFactNotACause(t *testing.T) {
 	}
 }
 
-// QA-R4-03 regression: when SSH port 22 is open, finishApply must localize the
+// Regression: when SSH port 22 is open, finishApply must localize the
 // note in Russian without leaking English phrases and without trailing "."
 // that produces ".;" when joined with follow-up notes.
 func TestFinishApply_SSHOpenNoteLocalizedWithoutDoublePunctuation(t *testing.T) {

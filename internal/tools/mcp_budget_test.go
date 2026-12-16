@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // mcpBudgetSeconds is D69's limit of one MCP call (MCPCallBudget).
@@ -308,6 +309,50 @@ var mcpWaits = map[string]budgetWait{
 		r := stageRegistry(t, newStageVM(), worldBudget)
 		return func(ctx context.Context) (string, bool) {
 			return r.handlers["deploy"](ctx, map[string]any{"confirmed": true})
+		}, nil
+	}},
+	"logs": {run: func(t *testing.T) (func(context.Context) (string, bool), func()) {
+		faultToolsIsolate(t)
+		const (
+			vmID    = "00000000-0000-4000-8000-0000000000b1"
+			fipID   = "00000000-0000-4000-8000-0000000000f1"
+			ifaceID = "00000000-0000-4000-8000-0000000000e1"
+			ip      = "203.0.113.55"
+		)
+		cloud := &logsDownFIPBudgetCloud{faultCloud: &faultCloud{}, vmID: vmID, fipID: fipID, ifaceID: ifaceID, ip: ip}
+		dir := t.TempDir()
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:                    vmID,
+			VMID:                  vmID,
+			VMName:                "web",
+			VMIP:                  ip,
+			FloatingIPID:          fipID,
+			FloatingIPUnconfirmed: true,
+			ProjectID:             faultProject,
+			Status:                "running",
+			SSHUser:               "ubuntu",
+		})
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		r := New(func(map[string]any) (*engine.Engine, error) {
+			var buf bytes.Buffer
+			return &engine.Engine{
+				Config:    config.Config{ProjectID: faultProject, Region: faultZone, KeyID: "k", Secret: "fixture-budget-secret"},
+				Auth:      staticToken{},
+				Cloud:     cloud,
+				Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+				StateDir:  dir,
+				SSHKeyPEM: []byte("fake-key"),
+				SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+				Timings:   engine.Timings{},
+			}, nil
+		})
+		r.SetStateDir(dir)
+		r.SetCallBudget(worldBudget)
+		return func(ctx context.Context) (string, bool) {
+			return r.handlers["logs"](ctx, map[string]any{"tail": 50})
 		}, nil
 	}},
 	"stack_apply":   stackBudget(),
@@ -713,4 +758,98 @@ func checkNoTerminalCodes(t *testing.T, tool, text string) {
 	if strings.ContainsAny(text, "\r\x1b") {
 		t.Errorf("%s: the answer carries a terminal's codes (F9): %s", tool, terminalCode.Replace(text))
 	}
+}
+
+type logsDownFIPBudgetCloud struct {
+	*faultCloud
+	vmID    string
+	fipID   string
+	ifaceID string
+	ip      string
+}
+
+func (c *logsDownFIPBudgetCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	return &provision.VM{ID: c.vmID, Name: "web", Status: "running", PublicIP: c.ip}, nil
+}
+
+func (c *logsDownFIPBudgetCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:    c.vmID,
+		Name:  "web",
+		State: "running",
+		Interfaces: []provision.VMInterface{{
+			ID:        c.ifaceID,
+			Primary:   true,
+			State:     "created",
+			IPAddress: "10.0.0.5",
+			FloatingIP: &provision.IfaceFloatingIP{
+				ID:        c.fipID,
+				IPAddress: c.ip,
+				State:     "down",
+			},
+		}},
+	}, nil
+}
+
+func (c *logsDownFIPBudgetCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        c.fipID,
+		IPAddress: c.ip,
+		State:     "down",
+		VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+		Interface: json.RawMessage(`{"id":"` + c.ifaceID + `"}`),
+	}, nil
+}
+
+// TestMCP_LogsRespectsBudgetAndCancellation verifies that MCP logs waiting
+// inside verifyHeldFIPReadOnlyWithDetail honours both D69's bounded call
+// budget (returning a non-error waiting status with next_tool: logs) and
+// explicit parent context cancellation (returning promptly as an error).
+func TestMCP_LogsRespectsBudgetAndCancellation(t *testing.T) {
+	type callRes struct {
+		text  string
+		isErr bool
+	}
+	runBounded := func(t *testing.T, ctx context.Context, call func(context.Context) (string, bool)) callRes {
+		t.Helper()
+		got := make(chan callRes, 1)
+		go func() {
+			text, isErr := call(ctx)
+			got <- callRes{text: text, isErr: isErr}
+		}()
+		select {
+		case res := <-got:
+			return res
+		case <-time.After(budgetWatch):
+			t.Fatalf("logs did not return within budgetWatch (%v)", budgetWatch)
+			return callRes{}
+		}
+	}
+
+	t.Run("bounded_budget", func(t *testing.T) {
+		call, cleanup := mcpWaits["logs"].run(t)
+		if cleanup != nil {
+			t.Cleanup(cleanup)
+		}
+		res := runBounded(t, context.Background(), call)
+		if msg := budgetAnswerProblem(mcpWaits["logs"], res.text, res.isErr); msg != "" {
+			t.Fatalf("logs budget answer problem: %s\n%s", msg, res.text)
+		}
+	})
+
+	t.Run("explicit_cancel", func(t *testing.T) {
+		call, cleanup := mcpWaits["logs"].run(t)
+		if cleanup != nil {
+			t.Cleanup(cleanup)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			cancel()
+		}()
+		res := runBounded(t, ctx, call)
+		if !res.isErr {
+			t.Fatalf("expected error on cancelled logs call, got ok: %s", res.text)
+		}
+	})
 }

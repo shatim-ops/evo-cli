@@ -182,7 +182,11 @@ func sanitizeMK8sControlChars(s string) string {
 // private_key, access_key, secret_key) and stripping control characters (ESC,
 // BEL, CR/LF, etc.) before CLI/JSON/MCP error formatting.
 func (c *Client) sanitizeErrorPayload(body []byte) string {
-	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	raw := string(body)
+	if clierrors.ContainsActiveSecret(raw, c.token) {
+		return clierrors.RedactedBody()
+	}
+	clean := clierrors.SanitizeCloudBodyWithExtra(raw, c.token)
 	msg := clean
 	if !clierrors.IsOmittedBody(clean) {
 		var e struct {

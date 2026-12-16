@@ -1540,7 +1540,7 @@ func TestDeployApply_ContinuationPreview_RenamedVM_DoesNotSayCreateVM(t *testing
 	}
 }
 
-// R5-01 regression: recorded FIP A -> adopted stopped VM reporting FIP B ->
+// Regression: recorded FIP A -> adopted stopped VM reporting FIP B ->
 // later running VM reporting FIP B must preserve A in state, keep the plan,
 // never write B's IP into VMIP, never dial SSH, and never reserve a second FIP.
 func TestDeployApply_StoppedVM_PreservesRecordedFIP_AndBlocksSwappedRunningFIP(t *testing.T) {
@@ -1679,7 +1679,7 @@ func TestDeployApply_StoppedVM_PreservesRecordedFIP_AndBlocksSwappedRunningFIP(t
 	}
 }
 
-// R5-02 CLI regression: when CLI `evo deploy apply <plan-id> --yes` (without
+// CLI regression: when CLI `evo deploy apply <plan-id> --yes` (without
 // --vm-id) gets a continuation preview from local state, and the VM vanishes +
 // state is cleared before the confirmed call runs, CLI must refuse with
 // VM_NOT_FOUND (exit 4), 0 CreateVM/CreateFloatingIP/DialSSH, and keep the plan.
@@ -1774,7 +1774,7 @@ func TestDeployApply_CLI_StateContinuationPreview_TOCTOU_NoNewVM(t *testing.T) {
 	}
 }
 
-// R5-04 regression: continuation preview when rec.VMIP != "" but
+// Regression: continuation preview when rec.VMIP != "" but
 // rec.FloatingIPID == "" (and no recorded/attached FIP ID in plan) must still
 // disclose conditional floating_ip creation and floating_ip_monthly_rub across
 // CLI (RU/EN/JSON) and MCP.
@@ -1864,7 +1864,7 @@ func TestDeployApply_ContinuationPreview_VMIPWithoutFloatingIPID_ShowsFIPCost(t 
 	}
 }
 
-// R5-05 regression: primary interface has consistent FIP A while secondary
+// Regression: primary interface has consistent FIP A while secondary
 // interface has conflicting B/A with empty expectedFIPID -> call 1 stops with
 // API_ERROR + partial, 0 SSH, does NOT save B into state -> once cloud fixes
 // secondary interface, call 2 recovers on primary A with 0 new FIP reserves.
@@ -1982,7 +1982,7 @@ func TestDeployApply_SecondaryInterfaceConflict_DoesNotPoisonStateAndRecovers(t 
 	}
 }
 
-// R6-01 / QA-R4-01 + QA-R4-03 regression: persistent continuation binding on
+// Regression: persistent continuation binding on
 // the saved plan must survive (a) same MCP stdio session, (b) stateless MCP
 // HTTP without Mcp-Session-Id, (c) MCP stdio server restart, and (d) separate
 // CLI processes (--dry-run -> VM & state deleted -> --yes without --vm-id).
@@ -2177,7 +2177,7 @@ func TestDeployApply_R601_PersistentContinuationBinding_AllTransports(t *testing
 		})
 	}
 
-	// Control case + QA-R4-03 check: with VM + state + FIP intact, continuation
+	// Control case: with VM + state + FIP intact, continuation
 	// after MCP restart finishes running (0 CreateVM, 0 CreateFloatingIP), and
 	// CLI RU continuation renders localized Russian note with no English SSH
 	// fragment and no ".;" double punctuation.
@@ -2278,7 +2278,7 @@ func TestDeployApply_R601_PersistentContinuationBinding_AllTransports(t *testing
 	}
 }
 
-// R6-02 regression: if continuation preview declared creates: [] (relying on
+// Regression: if continuation preview declared creates: [] (relying on
 // recorded FloatingIPID A), and FloatingIPID is removed from state before
 // confirmation while the VM is alive with no attached FIP, confirmed
 // deploy_apply (CLI --yes --json and MCP stdio, with or without vm_id) must
@@ -2503,7 +2503,7 @@ func TestDeployApply_R602_ApprovedCreatesEmptyBlocksNewFIPUntilReconfirmed(t *te
 	}
 }
 
-// QA-R4-02 regression: all 6 MK8s HTTP 400 error body formats carrying
+// Regression: all 6 MK8s HTTP 400 error body formats carrying
 // synthetic secrets (message+token, Authorization: Bearer, token=/password=,
 // kubeconfig client-key-data, {"detail":"...","token":"..."} without message,
 // and malformed JSON with secret) must leak 0 secrets across CLI RU, CLI EN,
@@ -2648,7 +2648,7 @@ func unwrapJSONWorldCloud(t *testing.T) {
 	t.Cleanup(func() { toolEngine = prev })
 }
 
-// R7-01 regression: requesting deploy_apply preview twice (confirmed=false)
+// Regression: requesting deploy_apply preview twice (confirmed=false)
 // after local state is cleared — whether the initial continuation binding came
 // from a CLI --dry-run preview or an MCP preview — must preserve the original
 // vm_id, continue_existing_vm=true, creates=[], and plan.Continuation on disk;
@@ -2819,7 +2819,7 @@ func (d countingParityDeployer) Connect(ctx context.Context, host string, port i
 	return d.parityDeployer.Connect(ctx, host, port, user, key, known)
 }
 
-// R7-03 regression: early interface conflict in deploy with populated VMIP must
+// Regression: early interface conflict in deploy with populated VMIP must
 // return top-level vm_id (marked in _untrusted), deployment.floating_ip_id,
 // status=partial, API_ERROR, and 0 TCP 22 / 0 SSH in MCP, matching CLI JSON.
 func TestDeploy_R703_EarlyConflict_CLIAndMCPTopLevelVMID(t *testing.T) {

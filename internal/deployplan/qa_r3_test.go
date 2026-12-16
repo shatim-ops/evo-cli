@@ -133,9 +133,22 @@ func (c *unlistedFIPCloud) ListFloatingIPs(context.Context, string) ([]*provisio
 // adopts the VM with the address on it, never to the console, where a
 // second billed address would be attached (Qwen review of #211).
 func TestApply_LostFIPUnlistedRetryNotConsole(t *testing.T) {
-	got := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-	if !strings.Contains(got.note, "deploy_apply again") || strings.Contains(got.note, "console") {
-		t.Fatalf("note %q: want deploy_apply again, not the console", got.note)
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			got := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+			if lang == i18n.RU {
+				if !strings.Contains(got.note, "повторите deploy_apply") || strings.Contains(strings.ToLower(got.note), "консол") {
+					t.Fatalf("RU note %q: want repeat deploy_apply, not console", got.note)
+				}
+			} else {
+				if !strings.Contains(got.note, "deploy_apply again") || strings.Contains(got.note, "console") {
+					t.Fatalf("EN note %q: want deploy_apply again, not the console", got.note)
+				}
+			}
+		})
 	}
 }
 
@@ -257,9 +270,20 @@ func (c *orphanOnlyFIPCloud) ListFloatingIPs(context.Context, string) ([]*provis
 // the note sends the user to deploy_apply again, which adopts the VM with
 // the address it has.
 func TestApply_LostFIPOrphanByNameNotTaken(t *testing.T) {
-	got := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-	if got.ip != "" || got.id != "" || !strings.Contains(got.note, "deploy_apply again") {
-		t.Errorf("orphan taken: ip %q id %q note %q", got.ip, got.id, got.note)
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			got := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+			want := "deploy_apply again"
+			if lang == i18n.RU {
+				want = "повторите deploy_apply"
+			}
+			if got.ip != "" || got.id != "" || !strings.Contains(got.note, want) {
+				t.Errorf("%s orphan taken: ip %q id %q note %q", lang, got.ip, got.id, got.note)
+			}
+		})
 	}
 }
 
