@@ -22,6 +22,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
@@ -4126,5 +4127,116 @@ func TestDestroy_PrimaryFIPPreDeleteNATAndForeignAvailable_PersistsConflictBefor
 				}
 			})
 		}
+	}
+}
+
+type interactivePreviewFailFIPCloud struct {
+	*parityDestroyCloud
+	failFirstGet bool
+	getCalls     int
+}
+
+func (c *interactivePreviewFailFIPCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	c.getCalls++
+	if c.failFirstGet && c.getCalls == 1 {
+		return nil, &provision.StatusError{Status: http.StatusInternalServerError}
+	}
+	return c.parityDestroyCloud.GetFloatingIP(ctx, id)
+}
+
+// In interactive 'evo destroy' (without --yes), if GET /floating-ips/{id} fails
+// during preview (so the user sees keep/conflict and confirms that preview) and
+// then succeeds during execution, execution must NOT DELETE the floating IP
+// until the user reviews and confirms a fresh preview showing release.
+func TestDestroyCLI_InteractivePreviewFIPReadError_BlocksDeleteOnExecution(t *testing.T) {
+	const (
+		vmID  = "22222222-2222-4222-8222-222222229e98"
+		fipID = "33333333-3333-4333-8333-333333339f98"
+		fipIP = "203.0.113.198"
+	)
+	w := withParityWorld(t)
+	cloud := &interactivePreviewFailFIPCloud{
+		parityDestroyCloud: &parityDestroyCloud{
+			cliDestroyUntrustedCloud: &cliDestroyUntrustedCloud{
+				vm: &provision.VM{ID: vmID, Name: "web-interactive-fip", Status: "active", FloatingIP: fipIP},
+				fips: []*provision.FloatingIP{{
+					ID:        fipID,
+					Name:      "fip-" + vmID,
+					IPAddress: fipIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				}},
+			},
+			returnVM: true,
+		},
+		failFirstGet: true,
+	}
+	base := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := base(o)
+		if err != nil {
+			return nil, err
+		}
+		e.Cloud = cloud
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = base })
+
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:              vmID,
+		VMID:            vmID,
+		VMName:          "web-interactive-fip",
+		VMIP:            fipIP,
+		FloatingIPID:    fipID,
+		FloatingIPOwned: true,
+		ProjectID:       pvProject,
+		Region:          "az-1",
+		ZoneName:        "ru.AZ-1",
+		Status:          "running",
+		CreatedAt:       time.Now().Add(-time.Minute),
+	})
+	if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTTY := confirm.StdinIsTTY
+	oldIn := confirm.Stdin
+	confirm.StdinIsTTY = func() bool { return true }
+	confirm.Stdin = strings.NewReader("y\n")
+	t.Cleanup(func() {
+		confirm.StdinIsTTY = oldTTY
+		confirm.Stdin = oldIn
+	})
+
+	// Interactive 'evo destroy' (no --yes): preview GET fails (shows keep/conflict),
+	// user answers y, execution GET succeeds -> must NOT DELETE the FIP yet.
+	code, out, errOut := runCLI(t, "", "destroy")
+	if code != 0 {
+		t.Fatalf("interactive destroy exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
+	}
+	if cloud.fipDel != 0 {
+		t.Fatalf("interactive destroy deleted %d FIPs after preview GET error, want 0", cloud.fipDel)
+	}
+	if cloud.getCalls < 2 {
+		t.Fatalf("GetFloatingIP calls = %d, want >= 2 (preview + execution)", cloud.getCalls)
+	}
+	sfAfter, err := state.Read(state.DefaultPath(w.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active := sfAfter.ActiveDeployment(); active == nil || active.FloatingIPID != fipID {
+		t.Fatalf("expected deployment record with FloatingIPID=%q retained for fresh release consent, got %+v", fipID, active)
+	}
+
+	// Second interactive 'evo destroy': preview GET now succeeds (shows release),
+	// user answers y -> now DELETE FIP is authorized and runs.
+	confirm.Stdin = strings.NewReader("y\n")
+	code2, out2, errOut2 := runCLI(t, "", "destroy")
+	if code2 != 0 {
+		t.Fatalf("second interactive destroy exit=%d\nstdout=%s\nstderr=%s", code2, out2, errOut2)
+	}
+	if cloud.fipDel != 1 {
+		t.Fatalf("second interactive destroy deleted %d FIPs after explicit release preview, want 1", cloud.fipDel)
 	}
 }

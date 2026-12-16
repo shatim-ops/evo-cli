@@ -267,9 +267,6 @@ func TestDeployApplyCLI_TargetVMDisappearsAfterLateFIPCollision_RefusesWithToken
 // stderr, or plan JSON, and confirming the updated preview must preserve
 // owner access via the 0600 vm-access file.
 func TestDeployApplyCLI_PersonalPassword_LateFIPCollisionPreservesAccess(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("vm-access 0600 storage requires Unix permissions")
-	}
 	world := withParityWorld(t)
 	t.Setenv(config.EnvConfigDir, filepath.Join(world.dir, "config", "evo"))
 	if err := (loginStore{name: config.DefaultProfile}).Save(login.ForMe, login.Saved{
@@ -320,6 +317,17 @@ func TestDeployApplyCLI_PersonalPassword_LateFIPCollisionPreservesAccess(t *test
 	t.Cleanup(func() { toolEngine = base })
 
 	code, out, errOut := runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--yes")
+	if !config.VMAccessSupported() {
+		if code == 0 {
+			t.Fatalf("unsupported platform must refuse password-only personal CLI before POST /vms, got exit 0:\nstdout=%s\nstderr=%s", out, errOut)
+		}
+		env := decodeCLIErrEnv(t, errOut)
+		if env.Error.Reason != clerrors.CodeConfigInvalid || cloud.vmPosts.Load() != 0 || cloud.fipPosts.Load() != 0 {
+			t.Fatalf("unsupported platform: reason=%q vmPosts=%d fipPosts=%d stderr=%s",
+				env.Error.Reason, cloud.vmPosts.Load(), cloud.fipPosts.Load(), errOut)
+		}
+		return
+	}
 	if code != clerrors.ExitConfirmationRequired {
 		t.Fatalf("step 1 exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
 	}
@@ -660,6 +668,9 @@ func TestDeployApplyCLI_PersistErrHintAndMessage_RUAndEN(t *testing.T) {
 						}
 					}
 					for _, bad := range []string{"list_floating_ips", "deploy_apply"} {
+						if strings.Contains(env.Error.Message, bad) {
+							t.Errorf("error.message = %q, must not contain MCP tool name %q", env.Error.Message, bad)
+						}
 						if strings.Contains(env.Error.Hint, bad) {
 							t.Errorf("error.hint = %q, must not contain MCP tool name %q", env.Error.Hint, bad)
 						}
@@ -681,10 +692,508 @@ func TestDeployApplyCLI_PersistErrHintAndMessage_RUAndEN(t *testing.T) {
 						t.Errorf("text mode missing CLI hint %q:\n%s", want, combinedText)
 					}
 				}
-				if strings.Contains(combinedText, "list_floating_ips") {
-					t.Errorf("text mode must not contain MCP tool name list_floating_ips:\n%s", combinedText)
+				for _, bad := range []string{"list_floating_ips", "deploy_apply"} {
+					if strings.Contains(combinedText, bad) {
+						t.Errorf("text mode must not contain MCP tool name %q:\n%s", bad, combinedText)
+					}
 				}
 			})
 		}
+	}
+}
+
+type cliVanishingProvisionCloud struct {
+	provision.CloudAPI
+	targetID  string
+	failAfter int32
+	getCount  atomic.Int32
+	vmPosts   atomic.Int32
+	fipPosts  atomic.Int32
+}
+
+func (c *cliVanishingProvisionCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	if id == c.targetID {
+		limit := c.failAfter
+		if limit == 0 {
+			limit = 2
+		}
+		if c.getCount.Add(1) > limit {
+			return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+		}
+		return &provision.VM{ID: c.targetID, Name: "cli-vanish", Status: "creating", CreatedAt: time.Now().Add(-time.Minute)}, nil
+	}
+	return c.CloudAPI.GetVM(ctx, id)
+}
+
+func (c *cliVanishingProvisionCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: id, State: "creating"}, nil
+}
+
+func (c *cliVanishingProvisionCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.vmPosts.Add(1)
+	return c.CloudAPI.CreateVM(ctx, req)
+}
+
+func (c *cliVanishingProvisionCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipPosts.Add(1)
+	return c.CloudAPI.CreateFloatingIP(ctx, req)
+}
+
+// In CLI 'evo vm create' (including --no-public-ip), when planning pins an
+// existing creating VM to adopt and that VM vanishes before provisionVM
+// executes, the command must fail with VM_NOT_FOUND and send 0 POST /vms.
+func TestProvisionCLI_PinnedAdoptDisappearsBeforeExecute_NoPublicIP(t *testing.T) {
+	for _, noPublicIP := range []bool{false, true} {
+		mode := "public"
+		if noPublicIP {
+			mode = "no_public_ip"
+		}
+		t.Run(mode, func(t *testing.T) {
+			world := withParityWorld(t)
+			const vmID = "00000000-0000-4000-8000-000000000841"
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:        vmID,
+				VMID:      vmID,
+				VMName:    "cli-vanish",
+				Source:    state.SourceProvision,
+				ProjectID: pvProject,
+				Region:    pvZone,
+				Status:    "creating",
+				CreatedAt: time.Now().Add(-time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(world.dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			cloud := &cliVanishingProvisionCloud{targetID: vmID, failAfter: 2}
+			base := toolEngine
+			toolEngine = func(over map[string]any) (*engine.Engine, error) {
+				e, err := base(over)
+				if err != nil {
+					return nil, err
+				}
+				cloud.CloudAPI = e.Cloud
+				e.Cloud = cloud
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+
+			args := []string{"--json", "--yes", "vm", "create", "cli-vanish"}
+			if noPublicIP {
+				args = append(args, "--no-public-ip")
+			}
+			code, out, errOut := runCLI(t, "", args...)
+			if code == 0 {
+				t.Fatalf("expected VM_NOT_FOUND exit != 0, got 0:\nstdout=%s\nstderr=%s", out, errOut)
+			}
+			env := decodeCLIErrEnv(t, errOut)
+			if env.Error.Reason != clerrors.CodeVMNotFound {
+				t.Fatalf("reason = %q, want %q\nstderr=%s", env.Error.Reason, clerrors.CodeVMNotFound, errOut)
+			}
+			if cloud.vmPosts.Load() != 0 || cloud.fipPosts.Load() != 0 {
+				t.Fatalf("vmPosts=%d fipPosts=%d, want 0/0", cloud.vmPosts.Load(), cloud.fipPosts.Load())
+			}
+		})
+	}
+}
+
+type cliWaitFalsePrivatePublicCloud struct {
+	provision.CloudAPI
+	mu          sync.Mutex
+	vmID        string
+	vmName      string
+	attachedFIP *provision.FloatingIP
+	vmPosts     atomic.Int32
+	fipPosts    atomic.Int32
+}
+
+func (c *cliWaitFalsePrivatePublicCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	n := c.vmPosts.Add(1)
+	id := "00000000-0000-4000-8000-00000000086" + string(rune('0'+n))
+	c.mu.Lock()
+	c.vmID = id
+	c.vmName = req.Name
+	c.mu.Unlock()
+	return &provision.VM{ID: id, Name: req.Name, Status: "creating", Region: "z1", CreatedAt: time.Now()}, nil
+}
+
+func (c *cliWaitFalsePrivatePublicCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	c.mu.Lock()
+	curID := c.vmID
+	curName := c.vmName
+	c.mu.Unlock()
+	if id == curID && curID != "" {
+		return &provision.VM{ID: curID, Name: curName, Status: "creating", Region: "z1", CreatedAt: time.Now()}, nil
+	}
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+}
+
+func (c *cliWaitFalsePrivatePublicCloud) ListVMsInProject(_ context.Context, _ string) ([]*provision.VM, error) {
+	c.mu.Lock()
+	curID := c.vmID
+	curName := c.vmName
+	c.mu.Unlock()
+	if curID == "" {
+		return nil, nil
+	}
+	return []*provision.VM{{ID: curID, Name: curName, Status: "creating", Region: "z1", CreatedAt: time.Now()}}, nil
+}
+
+func (c *cliWaitFalsePrivatePublicCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	c.mu.Lock()
+	fip := c.attachedFIP
+	c.mu.Unlock()
+	var ifaceFIP *provision.IfaceFloatingIP
+	if fip != nil {
+		ifaceFIP = &provision.IfaceFloatingIP{ID: fip.ID, Name: fip.Name, IPAddress: fip.IPAddress, State: fip.State}
+	}
+	return &provision.VMDetail{
+		ID:    id,
+		State: "creating",
+		Interfaces: []provision.VMInterface{{
+			ID:         "00000000-0000-4000-8000-000000000869",
+			Primary:    true,
+			State:      "created",
+			FloatingIP: ifaceFIP,
+		}},
+	}, nil
+}
+
+func (c *cliWaitFalsePrivatePublicCloud) ListFloatingIPs(_ context.Context, _ string) ([]*provision.FloatingIP, error) {
+	c.mu.Lock()
+	fip := c.attachedFIP
+	c.mu.Unlock()
+	if fip == nil {
+		return nil, nil
+	}
+	cp := *fip
+	return []*provision.FloatingIP{&cp}, nil
+}
+
+func (c *cliWaitFalsePrivatePublicCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	fip := c.attachedFIP
+	c.mu.Unlock()
+	if fip != nil && fip.ID == id {
+		cp := *fip
+		return &cp, nil
+	}
+	return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
+}
+
+func (c *cliWaitFalsePrivatePublicCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipPosts.Add(1)
+	return c.CloudAPI.CreateFloatingIP(ctx, req)
+}
+
+// Real --wait=false followed by repeat --dry-run (without --vm-id) must show
+// continuation of the existing VM for BOTH public AND private VMs (no
+// FloatingIP) in RU and EN, text and JSON.
+func TestContinuePreview_PublicAndPrivateVM_WaitFalseAndDryRun_RUAndEN(t *testing.T) {
+	for _, floatingIP := range []bool{true, false} {
+		netKind := "public"
+		if !floatingIP {
+			netKind = "private"
+		}
+		for _, tc := range []struct {
+			lang        string
+			wantSummary string
+			wantNoText  []string
+		}{
+			{
+				lang:        i18n.EN,
+				wantSummary: "continue existing VM",
+				wantNoText:  []string{"create VM ", "Will create: VM "},
+			},
+			{
+				lang:        i18n.RU,
+				wantSummary: "продолжить существующую ВМ",
+				wantNoText:  []string{"создать ВМ ", "Будет создано: ВМ "},
+			},
+		} {
+			t.Run(netKind+"_"+tc.lang, func(t *testing.T) {
+				world := withParityWorld(t)
+				prevLang := i18n.Lang()
+				t.Cleanup(func() { i18n.SetLang(prevLang) })
+				t.Setenv("EVO_LANG", tc.lang)
+				i18n.SetLang(tc.lang)
+
+				ownerKey, err := deployplan.ParseOwnerPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example")
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan := &deployplan.Plan{
+					PlanID:             "plan-778899001122",
+					CreatedAt:          time.Now().Add(-time.Minute),
+					ExpiresAt:          time.Now().Add(time.Hour),
+					ProjectID:          pvProject,
+					Product:            "app",
+					PublicKey:          ownerKey,
+					CallerSSHKey:       true,
+					MetaSchemaVerified: true,
+					MetaFields:         []string{"public_key"},
+					SSHKeyFields:       []string{"public_key"},
+					SSHKeyFingerprint:  deployplan.KeyFingerprint(ownerKey),
+					MetaStatic:         map[string]string{"public_key": ownerKey},
+					VM: deployplan.VMSpec{
+						Name:   "wf-" + netKind,
+						Flavor: deployplan.FlavorSpec{ID: "f1", Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+						Image:  deployplan.RefSpec{ID: "i1", Name: "Ubuntu-24.04"},
+						Zone:   deployplan.RefSpec{ID: "z1", Name: "ru.AZ-1"},
+						Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+					},
+					Network: deployplan.NetworkSpec{
+						SubnetID:        "sub-1",
+						SecurityGroupID: "sg-1",
+						FloatingIP:      floatingIP,
+					},
+					SSH: deployplan.SSHSpec{Login: "user1"},
+				}
+				if err := deployplan.Save(world.dir, plan); err != nil {
+					t.Fatal(err)
+				}
+
+				cloud := &cliWaitFalsePrivatePublicCloud{}
+				base := toolEngine
+				toolEngine = func(over map[string]any) (*engine.Engine, error) {
+					e, err := base(over)
+					if err != nil {
+						return nil, err
+					}
+					cloud.CloudAPI = e.Cloud
+					e.Cloud = cloud
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = base })
+
+				// Step 1: real --wait=false leaves VM in creating state.
+				code, out, errOut := runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--yes", "--wait=false")
+				if code != 0 {
+					t.Fatalf("wait=false exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
+				}
+
+				// Step 2: repeat --dry-run (text, NO --vm-id) must show continuation.
+				code, outText, errText := runCLI(t, "", "deploy", "apply", plan.PlanID, "--dry-run")
+				if code != 0 {
+					t.Fatalf("dry-run text exit=%d\nstdout=%s\nstderr=%s", code, outText, errText)
+				}
+				combined := outText + errText
+				if !strings.Contains(combined, tc.wantSummary) {
+					t.Errorf("text dry-run (%s/%s) missing %q:\n%s", netKind, tc.lang, tc.wantSummary, combined)
+				}
+				for _, bad := range tc.wantNoText {
+					if strings.Contains(combined, bad) {
+						t.Errorf("text dry-run (%s/%s) must not contain %q:\n%s", netKind, tc.lang, bad, combined)
+					}
+				}
+
+				// Step 3: repeat --dry-run --json (NO --vm-id) must show continuation (EN per D6).
+				code, outJSON, errJSON := runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--dry-run")
+				if code != 0 {
+					t.Fatalf("dry-run json exit=%d\nstdout=%s\nstderr=%s", code, outJSON, errJSON)
+				}
+				var dryEnv struct {
+					Preview struct {
+						Summary string   `json:"summary"`
+						Lines   []string `json:"lines"`
+					} `json:"preview"`
+				}
+				if err := json.Unmarshal([]byte(outJSON), &dryEnv); err != nil {
+					t.Fatalf("decode dry-run json: %v\n%s", err, outJSON)
+				}
+				if !strings.Contains(dryEnv.Preview.Summary, "continue existing VM") {
+					t.Errorf("json dry-run (%s) summary = %q, want %q", netKind, dryEnv.Preview.Summary, "continue existing VM")
+				}
+			})
+		}
+	}
+}
+
+// When a floating IP is already attached to the VM being continued, text
+// preview in both 'evo vm create <name> --dry-run' and 'evo deploy apply <plan> --dry-run'
+// must NOT promise creating a new floating IP (in both RU and EN) and must send 0 POST /floating-ips.
+func TestDryRunTextPreview_AlreadyAttachedFIP_DoesNotPromiseCreate_RUAndEN(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-000000000871"
+		fipID = "00000000-0000-4000-8000-000000000872"
+		fipIP = "203.0.113.172"
+	)
+	for _, tc := range []struct {
+		lang       string
+		forbidLine string
+		wantSubstr string
+	}{
+		{
+			lang:       i18n.EN,
+			forbidLine: "a floating IP will be created and attached",
+			wantSubstr: "existing floating IP already attached",
+		},
+		{
+			lang:       i18n.RU,
+			forbidLine: "будет создан и привязан floating IP",
+			wantSubstr: "используется уже привязанный к ВМ floating IP",
+		},
+	} {
+		t.Run("deploy_apply_"+tc.lang, func(t *testing.T) {
+			world := withParityWorld(t)
+			prevLang := i18n.Lang()
+			t.Cleanup(func() { i18n.SetLang(prevLang) })
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+
+			ownerKey, err := deployplan.ParseOwnerPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := &deployplan.Plan{
+				PlanID:             "plan-990011223344",
+				CreatedAt:          time.Now().Add(-time.Minute),
+				ExpiresAt:          time.Now().Add(time.Hour),
+				ProjectID:          pvProject,
+				Product:            "app",
+				PublicKey:          ownerKey,
+				CallerSSHKey:       true,
+				MetaSchemaVerified: true,
+				MetaFields:         []string{"public_key"},
+				SSHKeyFields:       []string{"public_key"},
+				SSHKeyFingerprint:  deployplan.KeyFingerprint(ownerKey),
+				MetaStatic:         map[string]string{"public_key": ownerKey},
+				VM: deployplan.VMSpec{
+					Name:   "attached-fip-vm",
+					Flavor: deployplan.FlavorSpec{ID: "f1", Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+					Image:  deployplan.RefSpec{ID: "i1", Name: "Ubuntu-24.04"},
+					Zone:   deployplan.RefSpec{ID: "z1", Name: "ru.AZ-1"},
+					Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+				},
+				Network: deployplan.NetworkSpec{
+					SubnetID:        "sub-1",
+					SecurityGroupID: "sg-1",
+					FloatingIP:      true,
+				},
+				SSH: deployplan.SSHSpec{Login: "user1"},
+			}
+			if err := deployplan.Save(world.dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          plan.VM.Name,
+				VMIP:            fipIP,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+				PlanID:          plan.PlanID,
+				Source:          state.SourceDeployApply,
+				ProjectID:       pvProject,
+				Region:          "z1",
+				Status:          "creating",
+				CreatedAt:       time.Now().Add(-time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(world.dir), sf); err != nil {
+				t.Fatal(err)
+			}
+			cloud := &cliWaitFalsePrivatePublicCloud{
+				vmID:   vmID,
+				vmName: plan.VM.Name,
+				attachedFIP: &provision.FloatingIP{
+					ID:        fipID,
+					Name:      "attached-fip-vm-fip",
+					IPAddress: fipIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				},
+			}
+			base := toolEngine
+			toolEngine = func(over map[string]any) (*engine.Engine, error) {
+				e, err := base(over)
+				if err != nil {
+					return nil, err
+				}
+				cloud.CloudAPI = e.Cloud
+				e.Cloud = cloud
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+
+			code, out, errOut := runCLI(t, "", "deploy", "apply", plan.PlanID, "--dry-run")
+			if code != 0 {
+				t.Fatalf("deploy apply --dry-run exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
+			}
+			combined := out + errOut
+			if strings.Contains(combined, tc.forbidLine) {
+				t.Errorf("deploy apply dry-run (%s) promised creating already-attached FIP (%q):\n%s", tc.lang, tc.forbidLine, combined)
+			}
+			if !strings.Contains(combined, tc.wantSubstr) {
+				t.Errorf("deploy apply dry-run (%s) missing %q:\n%s", tc.lang, tc.wantSubstr, combined)
+			}
+			if cloud.fipPosts.Load() != 0 {
+				t.Fatalf("fipPosts = %d, want 0", cloud.fipPosts.Load())
+			}
+		})
+
+		t.Run("vm_create_"+tc.lang, func(t *testing.T) {
+			world := withParityWorld(t)
+			prevLang := i18n.Lang()
+			t.Cleanup(func() { i18n.SetLang(prevLang) })
+			t.Setenv("EVO_LANG", tc.lang)
+			i18n.SetLang(tc.lang)
+
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "attached-prov",
+				VMIP:            fipIP,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+				Source:          state.SourceProvision,
+				ProjectID:       pvProject,
+				Region:          pvZone,
+				Status:          "creating",
+				CreatedAt:       time.Now().Add(-time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(world.dir), sf); err != nil {
+				t.Fatal(err)
+			}
+			cloud := &cliWaitFalsePrivatePublicCloud{
+				vmID:   vmID,
+				vmName: "attached-prov",
+				attachedFIP: &provision.FloatingIP{
+					ID:        fipID,
+					Name:      "fip-" + vmID,
+					IPAddress: fipIP,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				},
+			}
+			base := toolEngine
+			toolEngine = func(over map[string]any) (*engine.Engine, error) {
+				e, err := base(over)
+				if err != nil {
+					return nil, err
+				}
+				cloud.CloudAPI = e.Cloud
+				e.Cloud = cloud
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+
+			code, out, errOut := runCLI(t, "", "vm", "create", "attached-prov", "--dry-run")
+			if code != 0 {
+				t.Fatalf("vm create --dry-run exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
+			}
+			combined := out + errOut
+			if strings.Contains(combined, tc.forbidLine) {
+				t.Errorf("vm create dry-run (%s) promised creating already-attached FIP (%q):\n%s", tc.lang, tc.forbidLine, combined)
+			}
+			if !strings.Contains(combined, tc.wantSubstr) {
+				t.Errorf("vm create dry-run (%s) missing %q:\n%s", tc.lang, tc.wantSubstr, combined)
+			}
+			if cloud.fipPosts.Load() != 0 {
+				t.Fatalf("fipPosts = %d, want 0", cloud.fipPosts.Load())
+			}
+		})
 	}
 }

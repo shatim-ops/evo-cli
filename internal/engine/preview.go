@@ -129,7 +129,7 @@ func (e *Engine) deployPreview(ctx context.Context, req provision.CreateVMReques
 		bootDiskLine(vm.Disk.SizeGB),
 		previewLabel("network", "сеть") + i18n.Tf("subnet %s, security group %s", "подсеть %s, группа безопасности %s",
 			quotePreview(firstNonEmpty(network.SubnetName, network.SubnetID)), quotePreview(firstNonEmpty(network.SecurityGroup, network.SecurityGroupID))),
-		publicIPLine(true),
+		publicIPLine(true, ""),
 		previewLabel("upload", "загрузка") + SSHUpload(""),
 	}
 	var exposed CreatePreview
@@ -200,12 +200,19 @@ func bootDiskLine(sizeGB int) string {
 		"загрузочный, %d ГБ (цена по тарифу SSD)", sizeGB)
 }
 
-// publicIPLine says whether a VM preview gets a public address.
-func publicIPLine(public bool) string {
+// publicIPLine says whether a VM preview gets a public address and how.
+func publicIPLine(public bool, action string) string {
 	if !public {
 		return previewLabel("public IP", "внешний IP") + i18n.T("none (private VM, no floating IP)", "нет (ВМ без floating IP)")
 	}
-	return previewLabel("public IP", "внешний IP") + i18n.T("a floating IP will be created and attached", "будет создан и привязан floating IP")
+	switch action {
+	case "attached":
+		return previewLabel("public IP", "внешний IP") + i18n.T("existing floating IP already attached to the VM (no new floating IP will be created)", "используется уже привязанный к ВМ floating IP (новый floating IP не создаётся)")
+	case "reuse":
+		return previewLabel("public IP", "внешний IP") + i18n.T("existing floating IP will be reused and attached (no new floating IP will be created)", "будет использован и привязан существующий floating IP (новый floating IP не создаётся)")
+	default:
+		return previewLabel("public IP", "внешний IP") + i18n.T("a floating IP will be created and attached", "будет создан и привязан floating IP")
+	}
 }
 
 // vmCostLines is the price of a VM preview with its source: the

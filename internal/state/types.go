@@ -125,6 +125,7 @@ type DeploymentRecord struct {
 	vmAccessID                   string
 	vmAccessIntent               string
 	vmAccessPlanID               string
+	clearVMAccess                bool
 	floatingIPOwnedExplicitFalse bool
 }
 

@@ -994,7 +994,7 @@ func TestDestroy_ReleaseFloatingIP_RequiresVerifiedCardAllStatusesAndAttempts(t 
 	}
 }
 
-func TestDestroy_ReleaseFloatingIP_RefusedTokenRetryPreservesR2F1(t *testing.T) {
+func TestDestroy_ReleaseFloatingIP_RefusedTokenRetryPreservesGuard(t *testing.T) {
 	t.Run("one_refused_token_retries_and_releases", func(t *testing.T) {
 		rec := runningRecord()
 		rec.FloatingIPOwned = true

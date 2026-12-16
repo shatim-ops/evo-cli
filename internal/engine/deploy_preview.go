@@ -184,6 +184,7 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 	}
 	fip := e.InspectBootFIP(ctx, cfg.ProjectID, receiptProject, p.Name, sf)
 	p.BootFIP = fip
+	p.FloatingIPAction = fip.PreviewAction()
 	p.Add("floating_ip_name", fip.Name)
 	if !fip.Checked && fip.Err != nil {
 		p.Add("floating_ip_name_checked", false)
@@ -496,12 +497,26 @@ func AsFIPChoiceChanged(err error) (*FIPChoiceChangedError, bool) {
 // verified, whether an existing address is reused, and any unresolved-receipt
 // AskError or lookup error.
 type BootFIPPreview struct {
-	Name    string
-	ID      string
-	Checked bool
-	Reused  bool
-	Ask     *floatingip.AskError
-	Err     error
+	Name     string
+	ID       string
+	Checked  bool
+	Reused   bool
+	Attached bool
+	Ask      *floatingip.AskError
+	Err      error
+}
+
+// PreviewAction returns the CreatePreview FloatingIPAction for this preview:
+// "attached" when a floating IP is already attached to the VM, "reuse" when an
+// existing address will be reused, or "" for creating a new floating IP.
+func (p BootFIPPreview) PreviewAction() string {
+	if p.Attached {
+		return "attached"
+	}
+	if p.Reused {
+		return "reuse"
+	}
+	return ""
 }
 
 // Choice returns the FIPChoice corresponding to this preview.
@@ -590,7 +605,8 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 			if authed {
 				if f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID); err == nil && f != nil {
 					cancel()
-					return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true}
+					attached := vmID != "" && (f.BoundTo(vmID) || (!f.Available() && f.Bound()))
+					return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true, Attached: attached}
 				}
 			}
 			cancel()
@@ -634,12 +650,6 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 		cancel()
 	}
 	binding := resolveVMBoundFIP(detail, vmID, fips)
-	own := floatingip.FreeOrOf(binding.MatchIDs(vmID)...)
-	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, own); f != nil {
-		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true}
-	} else if ask != nil {
-		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
-	}
 	if binding.Ambiguous {
 		return BootFIPPreview{
 			Name:    floatingip.FreeName(sf, fips, receiptProject, base),
@@ -647,8 +657,15 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 			Err:     binding.AmbiguousErr(vmID),
 		}
 	}
+	matchIDs := binding.MatchIDs(vmID)
+	own := floatingip.FreeOrOf(matchIDs...)
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, own); f != nil {
+		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true, Attached: f.BoundToAny(matchIDs...)}
+	} else if ask != nil {
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
+	}
 	if binding.Attached != nil {
-		return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: checked, Reused: true}
+		return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: checked, Reused: true, Attached: true}
 	}
 	if vmID != "" && detailErr != nil {
 		checked = false

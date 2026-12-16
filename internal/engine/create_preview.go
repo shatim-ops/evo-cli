@@ -94,7 +94,11 @@ type CreatePreview struct {
 	Zone        *deployplan.RefSpec `json:"zone,omitempty"` // of a resource other than a VM
 	VM          *deployplan.VMSpec  `json:"vm,omitempty"`
 	PublicIP    *bool               `json:"public_ip,omitempty"`
-	SubnetID    string              `json:"subnet_id,omitempty"`
+	// FloatingIPAction distinguishes how the public IP is obtained when PublicIP
+	// is true: ""/"create" creates a new floating IP, "reuse" reuses an existing
+	// one, and "attached" keeps a floating IP already attached to the VM.
+	FloatingIPAction string `json:"floating_ip_action,omitempty"`
+	SubnetID         string `json:"subnet_id,omitempty"`
 	// SubnetName and SecurityGroup: the network deploy plugs its new VM
 	// into (DeployPreview), as the preview of evo deploy named it.
 	SubnetName    string               `json:"subnet_name,omitempty"`
@@ -793,7 +797,7 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}
 		if p.PublicIP != nil {
-			lines = append(lines, publicIPLine(*p.PublicIP))
+			lines = append(lines, publicIPLine(*p.PublicIP, p.FloatingIPAction))
 		}
 		source, group := sgrules.Anywhere, ""
 		for _, prm := range namedParams(p.Params) {
@@ -958,6 +962,13 @@ func createdLine(p CreatePreview) string {
 	case ResourceVM:
 		if p.AdoptingVMID != "" {
 			if p.PublicIP == nil || *p.PublicIP {
+				if p.FloatingIPAction == "attached" {
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; completes remaining setup steps",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; будут выполнены оставшиеся шаги настройки",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				}
 				return i18n.Tf(
 					"Will continue existing VM %s (%s): no new VM or boot disk will be created; completes remaining network and setup steps (floating IP, ports)",
 					"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются; будут выполнены оставшиеся сетевые и настроечные шаги (floating IP, порты)",

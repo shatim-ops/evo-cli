@@ -47,6 +47,12 @@ func CreateVMAccess(password string) (*VMAccess, error) {
 	return a, nil
 }
 
+// VMAccessSupported reports whether this platform enforces owner-only local
+// permissions for storing VM access files.
+func VMAccessSupported() bool {
+	return vmAccessSupported()
+}
+
 // CheckVMAccess checks existing directories before asking for consent.
 // Creation repeats the checks on the directory descriptors used for writing.
 func CheckVMAccess() error {

@@ -1814,7 +1814,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		// The API refused the create: no VM came of it, and one found by
 		// the name is another (a 409 for a name already taken). It is not
 		// adopted or recorded over; a boot FIP created by this call is
-		// released (release audit, L-01), whereas a pre-existing/reused FIP
+		// released, whereas a pre-existing/reused FIP
 		// is never deleted on rollback.
 		var relErr error
 		if bootFIPCreated {
@@ -2323,6 +2323,9 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		}
 	}
 	binding := resolveVMBoundFIP(detail, vmID, fips)
+	if vmID != "" && binding.Ambiguous {
+		return AssignedFIP{}, binding.AmbiguousErr(vmID)
+	}
 	matchIDs := binding.MatchIDs(vmID)
 	own := floatingip.FreeOrOf(matchIDs...)
 	f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, vmID, own)
@@ -2401,11 +2404,6 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 			}
 			ip, id, err := e.attachToPrimary(ctx, f, vmID, projectID)
 			return AssignedFIP{IP: ip, ID: id}, err
-		}
-	}
-	if ask == nil && vmID != "" {
-		if binding.Ambiguous {
-			return AssignedFIP{}, binding.AmbiguousErr(vmID)
 		}
 	}
 	if ask == nil && vmID != "" && binding.Attached != nil {
@@ -2581,16 +2579,38 @@ func (r vmFIPBindingResult) MatchIDs(vmID string) []string {
 	return ids
 }
 
+// AmbiguousFIPBindingError reports conflicting or multiple floating IP bindings
+// observed on a VM. Callers must stop without attaching/creating a floating IP
+// or proceeding to security group / running transitions.
+type AmbiguousFIPBindingError struct {
+	VMID   string
+	Detail string
+	err    error
+}
+
+func (e *AmbiguousFIPBindingError) Error() string { return e.err.Error() }
+func (e *AmbiguousFIPBindingError) Unwrap() error { return e.err }
+
+// AsAmbiguousFIPBinding unwraps AmbiguousFIPBindingError from err.
+func AsAmbiguousFIPBinding(err error) (*AmbiguousFIPBindingError, bool) {
+	var target *AmbiguousFIPBindingError
+	return target, stderrors.As(err, &target)
+}
+
 func (r vmFIPBindingResult) AmbiguousErr(vmID string) error {
 	detail := strings.Join(r.AmbiguousIDs, ", ")
 	if detail == "" {
 		detail = i18n.T("conflicting or multiple addresses", "конфликтующие или несколько адресов")
 	}
-	return clerrors.New(clerrors.CodeAPIError,
-		i18n.Tf("floating IP binding for VM %q is ambiguous (%s); no new floating IP was created",
-			"привязка floating IP для ВМ %q неоднозначна (%s); новый floating IP не создан", vmID, detail),
-		i18n.T("Check the VM interfaces and floating IPs before retrying.",
-			"Проверьте интерфейсы ВМ и список floating IP перед повтором."))
+	return &AmbiguousFIPBindingError{
+		VMID:   vmID,
+		Detail: detail,
+		err: clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("floating IP binding for VM %q is ambiguous (%s); no new floating IP was created",
+				"привязка floating IP для ВМ %q неоднозначна (%s); новый floating IP не создан", vmID, detail),
+			i18n.T("Check the VM interfaces and floating IPs before retrying.",
+				"Проверьте интерфейсы ВМ и список floating IP перед повтором.")),
+	}
 }
 
 func fipStateUsableForVM(st string) bool {

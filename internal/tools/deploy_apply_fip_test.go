@@ -644,7 +644,7 @@ func (c *attachTrackingCloud) CreateFloatingIP(ctx context.Context, req provisio
 }
 
 func recordedPlanFIP(sf *state.File, plan *deployplan.Plan, vmID string) (fipID, boundVMID string, owned bool, pendingID, pendingVMID string) {
-	fipID, boundVMID, owned, pendingID, pendingVMID, _ = recordedPlanFIPState(sf, plan, vmID)
+	fipID, boundVMID, owned, _, pendingID, pendingVMID, _ = recordedPlanFIPState(sf, plan, vmID)
 	return fipID, boundVMID, owned, pendingID, pendingVMID
 }
 

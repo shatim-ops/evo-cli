@@ -181,9 +181,11 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	completedScans, pendingErr := e.retryRuleScans(ctx, stateFile, pending)
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
 	var fipDecision DestroyFIPPreviewDecision
+	previewedFIP := false
 	needJSONConfirmPreview := opts.Force && e.Printer.IsJSON() && (opts.Gate != nil || (e.Printer.ErrWriter() != nil && e.Printer.ErrWriter() != io.Discard))
 	if opts.DryRun || !opts.Force || needJSONConfirmPreview {
 		fipDecision = e.PreviewDestroyFIP(ctx, stateFile, active, vm, false, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
+		previewedFIP = !opts.Force
 	}
 	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithFIP(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipDecision))
 	if err != nil {
@@ -369,7 +371,13 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 					"Floating IP %s сохранён: %s — освободите его явно, если нужно удалить.", fipLabel(active.VMIP, active.FloatingIPID), keptWhy))
 			}
 		} else {
-			fipErr = e.releaseFloatingIP(ctx, &receipt)
+			releaseCtx := ctx
+			if previewedFIP && receipt.FloatingIPID != "" {
+				if fipDecision.Action != DestroyFIPRelease || (fipDecision.ID != "" && fipDecision.ID != receipt.FloatingIPID) {
+					releaseCtx = WithBlockFIPDelete(ctx)
+				}
+			}
+			fipErr = e.releaseFloatingIP(releaseCtx, &receipt)
 		}
 		if receipt.FloatingIPConflict && !active.FloatingIPConflict {
 			active.FloatingIPConflict = true

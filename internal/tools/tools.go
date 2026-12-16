@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -2961,7 +2960,8 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			if err != nil {
 				return nil, err
 			}
-			if delivery == passwordFile || (delivery == personalPassword && !noPublicIP && callerOf(ctx) != nil && runtime.GOOS != "windows") {
+			hasSSHKey := filled.CallerKey || len(filled.KeyFields) > 0
+			if delivery == passwordFile || (delivery == personalPassword && needPersonalAccessFile(!noPublicIP, callerOf(ctx) != nil, hasSSHKey)) {
 				if err := config.CheckVMAccess(); err != nil {
 					return nil, err
 				}
@@ -2999,9 +2999,10 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 					ID:     rec.PlannedFloatingIP.ID,
 					Reused: rec.PlannedFloatingIP.Reused,
 				}
-				previewAnchorSig = fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, savedChoice.Sig(), noPublicIP)
+				previewAnchorSig = fmt.Sprintf("vm=%s|adopt=%q|fip=%s|no_ip=%t", vmName, rec.VMID, savedChoice.Sig(), noPublicIP)
 			}
 		}
+		preview.FloatingIPAction = plannedFIP.PreviewAction()
 		if plannedFIP.Name != "" {
 			preview.Add("floating_ip_name", plannedFIP.Name)
 		}
@@ -3013,6 +3014,10 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			return answered(s.addressQuestion(ctx, "provision", eng, plannedFIP.Ask, answer), false), nil
 		}
 	}
+	expectedAdoptVMID := stringArg(args, continuedVMArg)
+	if vm != nil && rec != nil && rec.VMID != "" {
+		expectedAdoptVMID = rec.VMID
+	}
 	nameScope := "unnamed"
 	if explicit := stringArg(args, "name"); explicit != "" {
 		nameScope = "name=" + explicit
@@ -3021,7 +3026,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	if vm != nil && rec != nil && rec.VMID != "" {
 		previewKey = fmt.Sprintf("%s|adopt=%q", previewKey, rec.VMID)
 	}
-	previewSig := fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, plannedFIP.Sig(), noPublicIP)
+	previewSig := fmt.Sprintf("vm=%s|adopt=%q|fip=%s|no_ip=%t", vmName, expectedAdoptVMID, plannedFIP.Sig(), noPublicIP)
 	return &Plan{
 		Preview:          answer,
 		PreviewKey:       previewKey,
@@ -3030,7 +3035,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		PreviewChangedWarning: i18n.T("The chosen VM or floating IP name changed since the previous preview. Review the updated preview and confirm again.",
 			"Выбранное имя ВМ или floating IP изменилось после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.provisionVM(ctx, eng, args, vmName, plannedFIP, metaValues, tcpPorts, udpPorts, mode)
+			return s.provisionVM(ctx, eng, args, vmName, expectedAdoptVMID, plannedFIP, metaValues, tcpPorts, udpPorts, mode)
 		},
 	}, nil
 }
@@ -3057,20 +3062,23 @@ func defaultProvisionVMName(ctx context.Context, eng *engine.Engine, projectID s
 		return base
 	}
 	sf, _ := eng.ReadDeploymentView()
-	creatingInFolder := func(v *provision.VM) bool {
-		if sf == nil || v == nil {
-			return false
-		}
-		for _, d := range sf.ActiveDeployments() {
-			if d.VMID == v.ID && isAdoptableCreatingRecord(ctx, eng, d, v.Name) {
-				return true
+	type vmIDName struct{ id, name string }
+	var creating map[vmIDName]struct{}
+	if sf != nil {
+		active := sf.ActiveDeployments()
+		creating = make(map[vmIDName]struct{}, len(active))
+		for _, d := range active {
+			if d.VMID != "" && isAdoptableCreatingRecord(ctx, eng, d, "") {
+				creating[vmIDName{id: d.VMID, name: d.VMName}] = struct{}{}
 			}
 		}
-		return false
 	}
 	used := make(map[string]bool, len(vms))
 	for _, v := range vms {
-		if v != nil && v.Name != "" && !creatingInFolder(v) {
+		if v != nil && v.Name != "" {
+			if _, ok := creating[vmIDName{id: v.ID, name: v.Name}]; ok {
+				continue
+			}
 			used[v.Name] = true
 		}
 	}
@@ -3086,7 +3094,7 @@ func defaultProvisionVMName(ctx context.Context, eng *engine.Engine, projectID s
 }
 
 // provisionVM is the execution of a provision planned by planProvision.
-func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any, vmName string, plannedFIP engine.BootFIPPreview,
+func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map[string]any, vmName, expectedAdoptVMID string, plannedFIP engine.BootFIPPreview,
 	metaValues map[string]string, tcpPorts, udpPorts []int, mode VMAccessMode) (answer string, failed bool) {
 	if vmName == "" {
 		vmName = stringArg(args, "name")
@@ -3151,9 +3159,25 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	diskSize, diskNote := provision.BootDiskGB(eng.Config.DiskSize, imgDetail.MinDisk)
 
 	// Continue the recorded VM with the access methods installed at its creation.
-	adoptRec, adopted, err := creatingVM(ctx, eng, vmName, true)
+	// When planning pinned an adopt UUID, never silently fall through to POST /vms
+	// if that VM disappeared before execution.
+	adoptRec, adopted, err := creatingVM(ctx, eng, vmName, expectedAdoptVMID == "")
 	if err != nil {
 		return errResult(err), true
+	}
+	if expectedAdoptVMID != "" && (adopted == nil || adoptRec == nil || adopted.ID != expectedAdoptVMID) {
+		hint := i18n.Tf("A new VM needs a new consent: ask the person; a call of provision without %s and without confirmed shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (destroy vm_id=%s from the same folder) — ask the person.",
+			"Новой ВМ нужно новое согласие: спросите человека; вызов provision без %s и без confirmed покажет превью. Оборванный вызов мог оставить floating IP и запись этой ВМ в папке: убирать ли их (destroy vm_id=%s из той же папки) — спросите человека.",
+			continuedVMArg, quoteCloud(expectedAdoptVMID))
+		if callerOf(ctx) != nil {
+			hint = i18n.Tf("Request a fresh preview ('evo vm create %s --dry-run') before creating a new VM, or clean up any remaining record with 'evo vm delete %s'.",
+				"Запросите новое превью ('evo vm create %s --dry-run') перед созданием новой ВМ или уберите оставшуюся запись командой 'evo vm delete %s'.",
+				shellQuoteMCP(vmName), shellQuoteMCP(expectedAdoptVMID))
+		}
+		return errResult(clierrors.New(clierrors.CodeVMNotFound,
+			i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created",
+				"ВМ, которую продолжал вызов (%s), больше нет; новая не создана", quoteCloud(expectedAdoptVMID)),
+			hint)), true
 	}
 	// image_metadata by the image's declared fields (internal/images, the
 	// same rules as the CLI deploy and deploy_apply). An EMPTY public_key
@@ -3337,27 +3361,26 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		switch delivery {
 		case personalPassword:
 			access.password = password
-			if !noPublicIP && password != "" && callerOf(ctx) != nil {
+			if password != "" && needPersonalAccessFile(!noPublicIP, callerOf(ctx) != nil, filled.CallerKey || filled.KeyUsed) {
 				file, ferr := config.CreateVMAccess(password)
-				if ferr == nil {
-					access.fileID = file.ID
-					defer func() {
-						err := file.Finish(removeFile)
-						if err == nil && removeFile {
-							err = forgetProvisionAccess(eng.StateDir, file.ID)
-						}
-						if err != nil {
-							answer = withAccessCleanupWarning(answer)
-						}
-					}()
-					if err := recordProvisionAccess(ctx, eng, projectID, vmName, file.ID); err != nil {
-						if s.projectBound {
-							err = state.UnavailableError(err)
-						}
-						return errResult(err), true
-					}
-				} else if runtime.GOOS != "windows" {
+				if ferr != nil {
 					return errResult(ferr), true
+				}
+				access.fileID = file.ID
+				defer func() {
+					err := file.Finish(removeFile)
+					if err == nil && removeFile {
+						err = forgetProvisionAccess(eng.StateDir, file.ID)
+					}
+					if err != nil {
+						answer = withAccessCleanupWarning(answer)
+					}
+				}()
+				if err := recordProvisionAccess(ctx, eng, projectID, vmName, file.ID); err != nil {
+					if s.projectBound {
+						err = state.UnavailableError(err)
+					}
+					return errResult(err), true
 				}
 			}
 		case passwordFile:
@@ -3505,6 +3528,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// ports holds what sgrules.Open recorded (the group, the ports, the
 	// rules it created): destroy deletes those rules.
 	var ports state.DeploymentRecord
+	clearPersonalAccess := false
 	saveState := func(vmID, status, publicIP string) error {
 		return state.Update(statePath, stateLockWait, func(sf *state.File) error {
 			recordProject := projectID
@@ -3542,7 +3566,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				CreatedAt:          createdAt,
 				UpdatedAt:          time.Now(),
 			}
-			rec.SetVMAccessID(access.fileID)
+			if clearPersonalAccess {
+				rec.ClearVMAccess()
+			} else {
+				rec.SetVMAccessID(access.fileID)
+			}
 			sf.UpsertDeployment(rec)
 			if fipID != "" && !fipExternal {
 				floatingip.ForgetByID(sf, recordProject, fipID)
@@ -3582,7 +3610,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			// The API refused the create: this call made no VM. A VM found by
 			// the name now is another one (a 409 for a name already taken) —
 			// it is not adopted and its record is not touched; a boot FIP
-			// created by this call is released (release audit, L-01), while a
+			// created by this call is released, while a
 			// pre-existing/reused FIP is never deleted on rollback.
 			var fipErr error
 			if bootFIPCreated {
@@ -3768,6 +3796,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if _, changed := engine.AsFIPChoiceChanged(err); changed {
 						return fipChangedAnswer(vm.ID)
 					}
+					if _, amb := engine.AsAmbiguousFIPBinding(err); amb {
+						serr := saveState(vm.ID, "provisioned", "")
+						fields := leftFields(s.addressFields(err, werr))
+						msg := err.Error() + notInState(vm.ID, serr)
+						reason, _, hint := errReason(err, fields)
+						return errAnswer(clierrors.New(reason, msg, hint), fields), true
+					}
 					if persist, ok := floatingip.AsPersist(err); ok {
 						if persist.FIP != nil && persist.FIP.ID != "" {
 							fipID = persist.FIP.ID
@@ -3825,14 +3860,17 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				if access.password != "" && access.fileID != "" {
 					savedPersonalFileID = access.fileID
 					access.fileID = ""
+					clearPersonalAccess = true
 				}
 				if serr := saveState(vm.ID, "running", publicIP); serr != nil {
+					clearPersonalAccess = false
 					if savedPersonalFileID != "" {
 						access.fileID = savedPersonalFileID
 					}
 					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))),
 						leftFields(map[string]any{"vm_ip": publicIP})), true
 				}
+				clearPersonalAccess = false
 				if savedPersonalFileID != "" {
 					removeFile = true
 				}
@@ -4820,15 +4858,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	primaryDecisionComputed := false
 	if !needPrimaryCheck && lostPreviewKey != "" {
 		if priorSig, st := s.checkPreviewSigWithToken(ctx, lostPreviewKey, ""); st != previewSigAbsent {
-			priorAct, priorID, _ := parseDestroyTargetPreviewSig(priorSig)
-			if st != previewSigValid || priorAct != engine.DestroyFIPRelease || (priorID != "" && fipRec.FloatingIPID != "" && priorID != fipRec.FloatingIPID) {
+			priorAct, priorID, priorLost := parseDestroyTargetPreviewSig(priorSig)
+			if st != previewSigValid || priorLost != lostOnlySig || priorAct != engine.DestroyFIPRelease || (priorID != "" && fipRec.FloatingIPID != "" && priorID != fipRec.FloatingIPID) {
 				needPrimaryCheck = true
 			} else {
 				primaryDecision = engine.DestroyFIPPreviewDecision{Action: priorAct, ID: firstNonEmptyStr(fipRec.FloatingIPID, priorID)}
 			}
 		} else if savedLostSig != "" {
-			priorAct, priorID, _ := parseDestroyTargetPreviewSig(savedLostSig)
-			if priorAct != engine.DestroyFIPRelease || (priorID != "" && fipRec.FloatingIPID != "" && priorID != fipRec.FloatingIPID) {
+			priorAct, priorID, priorLost := parseDestroyTargetPreviewSig(savedLostSig)
+			if priorLost != lostOnlySig || priorAct != engine.DestroyFIPRelease || (priorID != "" && fipRec.FloatingIPID != "" && priorID != fipRec.FloatingIPID) {
 				needPrimaryCheck = true
 			} else {
 				primaryDecision = engine.DestroyFIPPreviewDecision{Action: priorAct, ID: firstNonEmptyStr(fipRec.FloatingIPID, priorID)}
@@ -4846,10 +4884,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 
 	lostPreviewSig := destroyTargetPreviewSig(trackedRequests, primaryDecision)
+	var plan *Plan
 	buildPreview := func(pctx context.Context) (map[string]any, error) {
 		if !primaryDecisionComputed {
 			primaryDecision = computePrimaryDecision(pctx)
 			primaryDecisionComputed = true
+		}
+		lostPreviewSig = destroyTargetPreviewSig(trackedRequests, primaryDecision)
+		if plan != nil {
+			plan.PreviewSig = lostPreviewSig
 		}
 		fipDecision := primaryDecision
 		if len(fipDecision.Lost) == 0 && len(trackedRequests) > 0 {
@@ -4939,7 +4982,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		return preview, nil
 	}
-	plan := &Plan{
+	plan = &Plan{
 		PreviewOf:         buildPreview,
 		PreviewKey:        lostPreviewKey,
 		PreviewSig:        lostPreviewSig,

@@ -14,7 +14,6 @@ import (
 	"net/netip"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -415,12 +414,23 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			if rec.FloatingIPExternal {
 				rec.FloatingIPID = ""
 				rec.FloatingIPOwned = false
+				if samePlanVM && old.FloatingIPID != "" && old.ExplicitForeignFloatingIP() && !old.FloatingIPExternal {
+					rec.FloatingIPID = old.FloatingIPID
+					rec.FloatingIPExternal = false
+					rec.MarkFloatingIPNotOwned()
+				}
 			} else if rec.FloatingIPID == "" && samePlanVM {
 				rec.FloatingIPID = old.FloatingIPID
 				rec.FloatingIPOwned = old.FloatingIPOwned
+				if old.ExplicitForeignFloatingIP() && !old.FloatingIPOwned {
+					rec.MarkFloatingIPNotOwned()
+				}
 				if rec.FloatingIPID == "" {
 					rec.FloatingIPExternal = old.FloatingIPExternal
 				}
+			} else if samePlanVM && rec.FloatingIPID != "" && rec.FloatingIPID == old.FloatingIPID && old.ExplicitForeignFloatingIP() {
+				rec.FloatingIPOwned = false
+				rec.MarkFloatingIPNotOwned()
 			}
 			if rec.PendingFloatingIPID == "" && rec.VMIP == "" && samePlanVM {
 				rec.PendingFloatingIPID = old.PendingFloatingIPID
@@ -440,7 +450,9 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			rec.SecurityGroupPorts = mergeStrings(old.SecurityGroupPorts, rec.SecurityGroupPorts)
 			rec.OpenedRules = mergeRules(old.OpenedRules, rec.OpenedRules)
 		}
-		if fileID != "" {
+		if fileID == clearVMAccessSentinel {
+			rec.ClearVMAccess()
+		} else if fileID != "" {
 			sameRuleOwner, knownRuleOwner := oldRuleOwner.MatchRuleOwner(rec.CreatedBy)
 			if !preserveRuleOwner || (sameRuleOwner && knownRuleOwner && oldRuleProject == rec.ProjectID) {
 				rec.SetDeployVMAccessID(fileID, plan.PlanID)
@@ -608,11 +620,11 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			return nil, err
 		}
 	}
-	delivery, _, _, err := deployPlanDelivery(ctx, eng, plan)
+	delivery, filled, localKey, err := deployPlanDelivery(ctx, eng, plan)
 	if err != nil {
 		return nil, err
 	}
-	if delivery == passwordFile || (delivery == personalPassword && plan.Network.FloatingIP && callerOf(ctx) != nil && runtime.GOOS != "windows") {
+	if delivery == passwordFile || (delivery == personalPassword && needPersonalAccessFile(plan.Network.FloatingIP, callerOf(ctx) != nil, filled.CallerKey || localKey)) {
 		if err := config.CheckVMAccess(); err != nil {
 			return nil, err
 		}
@@ -683,6 +695,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 				}
 			}
 		}
+		preview.FloatingIPAction = fip.previewAction()
 		if !fip.OmitPreviewKey && fip.Name != "" {
 			preview.Add("floating_ip_name", fip.Name)
 		}
@@ -692,6 +705,33 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		deployApplyAsk = fip.Ask
 		previewSig = fip.sig()
 		previewDeferCheck = !fip.Checked
+	} else {
+		targetVMID, checked := resolveDeployApplyTargetVM(ctx, eng, plan, resumeVMID, false)
+		resumeVMID = firstNonEmptyStr(targetVMID, resumeVMID)
+		previewKey = deployApplyPreviewKey(eng, plan)
+		previewToken := stringArg(args, "preview_token")
+		if previewToken != "" {
+			if tokSig, tokStatus := s.checkPreviewSigWithToken(ctx, previewKey, previewToken); tokStatus == previewSigValid {
+				if tokenTargetVMID := sigTargetVMID(tokSig); tokenTargetVMID != "" {
+					explicitVMID := stringArg(args, continuedVMArg)
+					if explicitVMID != "" && explicitVMID != tokenTargetVMID {
+						return nil, clierrors.New(clierrors.CodeUsage,
+							i18n.Tf("%s %s does not match the VM %s bound to preview_token; nothing was created",
+								"%s %s не совпадает с ВМ %s, к которой привязан preview_token; ничего не создано",
+								continuedVMArg, quoteCloud(explicitVMID), quoteCloud(tokenTargetVMID)),
+							i18n.T("Request a fresh preview and confirm again.", "Запросите новое превью и подтвердите снова."))
+					}
+					if explicitVMID == "" {
+						if err := s.continuedVMID(ctx, "deploy_apply", tokenTargetVMID, plan.VM.Name); err != nil {
+							return nil, err
+						}
+					}
+					resumeVMID = firstNonEmptyStr(resumeVMID, tokenTargetVMID)
+				}
+			}
+		}
+		previewSig = deployApplyFIPPlan{TargetVMID: resumeVMID, OmitPreviewKey: true}.sig()
+		previewDeferCheck = !checked
 	}
 	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
 	if len(approvedKeys) > 0 {
@@ -760,11 +800,11 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		}
 	}
 	// Re-verify the actual plan and access delivery under the apply lock.
-	delivery, _, localKey, err := deployPlanDelivery(ctx, eng, plan)
+	delivery, filled, localKey, err := deployPlanDelivery(ctx, eng, plan)
 	if err != nil {
 		return errResult(err), true
 	}
-	if delivery == passwordFile || (delivery == personalPassword && plan.Network.FloatingIP && callerOf(ctx) != nil && runtime.GOOS != "windows") {
+	if delivery == passwordFile || (delivery == personalPassword && needPersonalAccessFile(plan.Network.FloatingIP, callerOf(ctx) != nil, filled.CallerKey || localKey)) {
 		if err := config.CheckVMAccess(); err != nil {
 			return errResult(err), true
 		}
@@ -801,6 +841,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		}
 	}
 	adoptOnlyVMID := requiredVMID
+	requireCreate := false
 	if plan.Network.FloatingIP {
 		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, requiredVMID, true)
 		if fip.Ask != nil {
@@ -850,6 +891,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			if resumeVMID != "" {
 				updated.AdoptingVMID = resumeVMID
 			}
+			updated.FloatingIPAction = fip.previewAction()
 			if !fip.OmitPreviewKey && fip.Name != "" {
 				updated.Add("floating_ip_name", fip.Name)
 			}
@@ -860,10 +902,14 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			if len(approvedKeys) > 0 {
 				updated.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
 			}
+			warning := fipSelectionChangeWarning(sigFIPName(expectedSig), fip.Name)
+			if sigVMAction(expectedSig) == "create" && resumeVMID != "" {
+				warning = vmActionChangeWarning(plan.VM.Name, resumeVMID)
+			}
 			out := map[string]any{
 				"status":     "confirmation_required",
 				"message":    deployApplyPreviewMessage(plan, resumeVMID),
-				"warning":    fipSelectionChangeWarning(sigFIPName(expectedSig), fip.Name),
+				"warning":    warning,
 				"plan_id":    plan.PlanID,
 				"expires_at": plan.ExpiresAt,
 				"preview":    updated,
@@ -885,15 +931,57 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			return toJSON(out), true
 		}
 		adoptOnlyVMID = firstNonEmptyStr(requiredVMID, fip.TargetVMID)
+		requireCreate = adoptOnlyVMID == "" && ((hasExpectedSig && sigVMAction(expectedSig) == "create") || fip.VMListChecked)
 		populatePlanStateWithFIP(eng, plan, fip, adoptOnlyVMID)
 	} else {
-		populatePlanState(eng, plan, requiredVMID)
+		targetVMID, vmListChecked := resolveDeployApplyTargetVM(ctx, eng, plan, requiredVMID, true)
+		curPlan := deployApplyFIPPlan{TargetVMID: targetVMID, OmitPreviewKey: true}
+		if hasExpectedSig && expectedSig != curPlan.sig() {
+			resumeVMID := firstNonEmptyStr(targetVMID, requiredVMID)
+			updated := engine.PlanPreview(plan)
+			if resumeVMID != "" {
+				updated.AdoptingVMID = resumeVMID
+			}
+			updated.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
+			if len(approvedKeys) > 0 {
+				updated.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+			}
+			out := map[string]any{
+				"status":     "confirmation_required",
+				"message":    deployApplyPreviewMessage(plan, resumeVMID),
+				"warning":    vmActionChangeWarning(plan.VM.Name, resumeVMID),
+				"plan_id":    plan.PlanID,
+				"expires_at": plan.ExpiresAt,
+				"preview":    updated,
+			}
+			if resumeVMID != "" {
+				out["vm_id"] = resumeVMID
+			}
+			previewKey := deployApplyPreviewKey(eng, plan)
+			if tok := s.resetPreviewSig(ctx, previewKey, curPlan.sig()); tok != "" {
+				out["preview_token"] = tok
+				if callerOf(ctx) != nil {
+					out["hint"] = fipSelectionChangeCLIHint(plan.PlanID, resumeVMID, "", tok)
+				}
+			}
+			return toJSON(out), true
+		}
+		adoptOnlyVMID = requiredVMID
+		requireCreate = adoptOnlyVMID == "" && targetVMID == "" && ((hasExpectedSig && sigVMAction(expectedSig) == "create") || vmListChecked)
+		populatePlanState(eng, plan, firstNonEmptyStr(requiredVMID, targetVMID))
 	}
-	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show, localKey, adoptOnlyVMID)
+	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show, localKey, adoptOnlyVMID, requireCreate)
 }
 
 func deployApplyPreviewMessage(plan *deployplan.Plan, vmID string) string {
 	if vmID != "" {
+		if !plan.Network.FloatingIP {
+			return i18n.Tf(
+				"deploy_apply finishes existing VM %s (%s) for plan %s: no new VM is created; it completes the remaining setup steps. preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
+				"deploy_apply завершает существующую ВМ %s (%s) по плану %s: новая ВМ не создаётся; будут выполнены оставшиеся шаги настройки. В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.",
+				quoteCloud(vmID), quoteCloud(plan.VM.Name), plan.PlanID,
+			)
+		}
 		return i18n.Tf(
 			"deploy_apply finishes existing VM %s (%s) for plan %s: no new VM is created; it completes the remaining network and setup steps (floating IP, SSH, ports). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
 			"deploy_apply завершает существующую ВМ %s (%s) по плану %s: новая ВМ не создаётся; будут выполнены оставшиеся сетевые и настроечные шаги (floating IP, SSH, порты). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.",
@@ -1033,9 +1121,23 @@ func fipSelectionChangeWarning(prevName, nextName string) string {
 	)
 }
 
-func recordedPlanFIPState(sf *state.File, plan *deployplan.Plan, vmID string) (fipID, boundVMID string, owned bool, pendingID, pendingVMID string, conflict bool) {
+func vmActionChangeWarning(vmName, vmID string) string {
+	if vmID != "" {
+		return i18n.Tf(
+			"An existing VM %s (%s) was found after the create preview; no VM, floating IP, or security group was modified. Review the updated preview and confirm again.",
+			"После превью создания найдена существующая ВМ %s (%s); ВМ, floating IP и группа безопасности не изменялись. Проверьте обновлённое превью и подтвердите снова.",
+			quoteCloud(vmName), quoteCloud(vmID),
+		)
+	}
+	return i18n.T(
+		"The target VM state changed since the previous preview. Review the updated preview and confirm again.",
+		"Состояние целевой ВМ изменилось после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.",
+	)
+}
+
+func recordedPlanFIPState(sf *state.File, plan *deployplan.Plan, vmID string) (fipID, boundVMID string, owned, explicitForeign bool, pendingID, pendingVMID string, conflict bool) {
 	if sf == nil || plan == nil || plan.PlanID == "" {
-		return "", "", false, "", "", false
+		return "", "", false, false, "", "", false
 	}
 	planProject := projectscope.Canonical(plan.ProjectID)
 	for _, d := range sf.ActiveDeployments() {
@@ -1049,13 +1151,13 @@ func recordedPlanFIPState(sf *state.File, plan *deployplan.Plan, vmID string) (f
 			continue
 		}
 		if d.FloatingIPID != "" {
-			return d.FloatingIPID, d.VMID, d.FloatingIPOwned, d.PendingFloatingIPID, d.VMID, d.FloatingIPConflict
+			return d.FloatingIPID, d.VMID, d.FloatingIPOwned, d.ExplicitForeignFloatingIP(), d.PendingFloatingIPID, d.VMID, d.FloatingIPConflict
 		}
 		if d.PendingFloatingIPID != "" {
-			return "", "", false, d.PendingFloatingIPID, d.VMID, d.FloatingIPConflict
+			return "", "", false, d.ExplicitForeignFloatingIP(), d.PendingFloatingIPID, d.VMID, d.FloatingIPConflict
 		}
 	}
-	return "", "", false, "", "", false
+	return "", "", false, false, "", "", false
 }
 
 func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip deployApplyFIPPlan, vmID string) {
@@ -1072,7 +1174,7 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 		plan.Owned = folderVMs(eng)
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
 		plan.AllLostFIPs = slices.Clone(sf.LostFloatingIPs)
-		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
+		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.RecordedFIPExplicitForeign, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
 		if fip.Name != "" {
 			plan.FloatingIPName = fip.Name
 		} else {
@@ -1088,7 +1190,7 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 	if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
 		plan.AllLostFIPs = slices.Clone(sf.LostFloatingIPs)
-		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
+		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.RecordedFIPExplicitForeign, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
 		if fip.Name != "" {
 			plan.FloatingIPName = fip.Name
 		} else {
@@ -1100,7 +1202,9 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 	applyExpected()
 }
 
-func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool, adoptOnlyVMID string) (answer string, failed bool) {
+const clearVMAccessSentinel = "-"
+
+func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool, adoptOnlyVMID string, requireCreate bool) (answer string, failed bool) {
 	planID := plan.PlanID
 	var access provisionAccess
 	var accessFile *config.VMAccess
@@ -1343,8 +1447,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	} else {
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
 			RequireAdoptVMID: adoptOnlyVMID,
+			RequireCreate:    requireCreate && adoptOnlyVMID == "",
 			BeforeCreate: func() (string, string, error) {
-				delivery, filled, _, derr := deployPlanDelivery(ctx, eng, plan)
+				delivery, filled, localKeyCreate, derr := deployPlanDelivery(ctx, eng, plan)
 				if derr != nil {
 					return "", "", derr
 				}
@@ -1356,22 +1461,21 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				switch delivery {
 				case personalPassword:
 					access.password = password
-					if plan.Network.FloatingIP && password != "" && callerOf(ctx) != nil {
+					if password != "" && needPersonalAccessFile(plan.Network.FloatingIP, callerOf(ctx) != nil, filled.CallerKey || localKeyCreate) {
 						file, ferr := config.CreateVMAccess(password)
-						if ferr == nil {
-							accessFile = file
-							access.fileID = file.ID
-							removeFile = true
-							if rerr := recordDeployAccess(ctx, eng, plan.ProjectID, plan.VM.Name, planID, file.ID, reqDesc); rerr != nil {
-								access.password = ""
-								if s.projectBound {
-									rerr = state.UnavailableError(rerr)
-								}
-								return "", "", rerr
-							}
-						} else if runtime.GOOS != "windows" {
+						if ferr != nil {
 							access.password = ""
 							return "", "", ferr
+						}
+						accessFile = file
+						access.fileID = file.ID
+						removeFile = true
+						if rerr := recordDeployAccess(ctx, eng, plan.ProjectID, plan.VM.Name, planID, file.ID, reqDesc); rerr != nil {
+							access.password = ""
+							if s.projectBound {
+								rerr = state.UnavailableError(rerr)
+							}
+							return "", "", rerr
 						}
 					}
 				case passwordFile:
@@ -1425,6 +1529,62 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	var foreign *deployplan.ForeignVMError
 	if stderrors.As(err, &foreign) {
 		return foreignVMResult(foreign.Name, foreign.ID, foreign.Status)
+	}
+	var unexpectedExisting *deployplan.UnexpectedExistingVMError
+	if stderrors.As(err, &unexpectedExisting) {
+		resumeVMID := ""
+		if unexpectedExisting.VM != nil {
+			resumeVMID = unexpectedExisting.VM.ID
+		}
+		if s.projectBound {
+			eng = planDeploymentView(ctx, eng)
+		}
+		updated := engine.PlanPreview(plan)
+		if resumeVMID != "" {
+			updated.AdoptingVMID = resumeVMID
+		}
+		var updatedFIP deployApplyFIPPlan
+		if plan.Network.FloatingIP {
+			updatedFIP = resolveDeployApplyFloatingIP(ctx, eng, plan, resumeVMID, true)
+			updated.FloatingIPAction = updatedFIP.previewAction()
+			if !updatedFIP.OmitPreviewKey && updatedFIP.Name != "" {
+				updated.Add("floating_ip_name", updatedFIP.Name)
+			}
+			if !updatedFIP.Checked && !updatedFIP.OmitPreviewKey {
+				updated.Add("floating_ip_name_checked", false)
+			}
+		} else {
+			updatedFIP = deployApplyFIPPlan{TargetVMID: resumeVMID, OmitPreviewKey: true}
+		}
+		updated.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
+		if len(approvedKeys) > 0 {
+			updated.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+		}
+		out := map[string]any{
+			"status":     "confirmation_required",
+			"message":    deployApplyPreviewMessage(plan, resumeVMID),
+			"warning":    vmActionChangeWarning(plan.VM.Name, resumeVMID),
+			"plan_id":    plan.PlanID,
+			"expires_at": plan.ExpiresAt,
+			"preview":    updated,
+		}
+		if resumeVMID != "" {
+			out["vm_id"] = resumeVMID
+		}
+		previewKey := deployApplyPreviewKey(eng, plan)
+		if tok := s.resetPreviewSig(ctx, previewKey, updatedFIP.sig()); tok != "" {
+			if plan.Network.FloatingIP {
+				if perr := s.persistDeployApplyFIPPreview(ctx, eng, plan, updatedFIP, tok); perr != nil {
+					s.forgetPreviewToken(ctx, previewKey, tok)
+					return s.deployApplyFIPPreviewPersistError(plan, updatedFIP, resumeVMID, perr), true
+				}
+			}
+			out["preview_token"] = tok
+			if callerOf(ctx) != nil {
+				out["hint"] = fipSelectionChangeCLIHint(plan.PlanID, resumeVMID, updatedFIP.Name, tok)
+			}
+		}
+		return toJSON(out), true
 	}
 
 	// On adopt (no new password generated), recover the proven access_file link
@@ -1501,11 +1661,17 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	directPersonalSuccess := res.Status == "running" && access.password != "" && accessFile != nil &&
 		!(plan.Network.FloatingIP && (res.FIPActionChanged || res.LostFloatingIP != "" || res.PublicIP == ""))
 	recordAccessID := access.fileID
+	savedPersonalFileID := ""
 	if directPersonalSuccess {
-		recordAccessID = ""
+		savedPersonalFileID = access.fileID
+		access.fileID = ""
+		recordAccessID = clearVMAccessSentinel
 	}
 	if res.VMID != "" {
 		if err := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, res.Status, recordAccessID); err != nil {
+			if savedPersonalFileID != "" {
+				access.fileID = savedPersonalFileID
+			}
 			fields := access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
 			if res.FloatingIPID != "" {
 				fields["floating_ip_id"] = res.FloatingIPID
@@ -1543,6 +1709,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			if res.VMID != "" {
 				updated.AdoptingVMID = res.VMID
 			}
+			updated.FloatingIPAction = updatedFIP.previewAction()
 			if !updatedFIP.OmitPreviewKey && updatedFIP.Name != "" {
 				updated.Add("floating_ip_name", updatedFIP.Name)
 			}

@@ -543,13 +543,26 @@ func (f *File) TryUpsertDeployment(rec DeploymentRecord) bool {
 	}
 
 	if idx >= 0 {
-		rec.PreserveVMAccessFrom(&f.Deployments[idx])
+		if rec.clearVMAccess {
+			old := &f.Deployments[idx]
+			if old.vmAccessID != "" && old.CreatedBy != nil {
+				if same, known := old.CreatedBy.MatchRuleOwner(rec.CreatedBy); !same || !known {
+					rec.PreserveVMAccessFrom(old)
+				} else {
+					delete(f.pendingAccess, old.vmAccessID)
+				}
+			}
+		} else {
+			rec.PreserveVMAccessFrom(&f.Deployments[idx])
+		}
+		rec.clearVMAccess = false
 		if pendingID != "" && rec.vmAccessID == pendingID && rec.CreatedBy.VMAccessOwner() == pendingOwner {
 			delete(f.pendingAccess, pendingID)
 		}
 		f.Deployments[idx] = rec
 		return true
 	}
+	rec.clearVMAccess = false
 	if pendingID != "" {
 		delete(f.pendingAccess, pendingID)
 	}

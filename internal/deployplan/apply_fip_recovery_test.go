@@ -37,7 +37,7 @@ func (c *adoptFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloati
 	return &provision.FloatingIP{ID: "fip-second", IPAddress: "203.0.113.6"}, nil
 }
 
-// R2: a retried deploy_apply uses the FIP already on the VM and returns its
+// A retried deploy_apply uses the FIP already on the VM and returns its
 // id for the state, instead of creating a second one.
 func TestApply_AdoptUsesAttachedFIP(t *testing.T) {
 	c := &adoptFIPCloud{}
@@ -69,7 +69,7 @@ func (c *lostFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.Fl
 		{ID: "fip-made", Description: c.attempt, Name: "x-fip", IPAddress: "203.0.113.7", State: "in_use", VM: json.RawMessage(`{"id":"vm-old"}`)}}, nil
 }
 
-// R2/R9: the lost create is found by its name and recorded; a free FIP of
+// The lost create is found by its name and recorded; a free FIP of
 // the user is never taken.
 func TestApply_LostFIPCreateFoundByName(t *testing.T) {
 	c := &lostFIPCloud{}
@@ -134,7 +134,7 @@ func TestApply_LostFIPUnlistedRetryNotConsole(t *testing.T) {
 	}
 }
 
-// R8: a VM with the plan's name in another zone is not adopted; a stopped
+// A VM with the plan's name in another zone is not adopted; a stopped
 // one is reported as stopped, not running.
 type zoneCloud struct {
 	existingCloud

@@ -45,7 +45,7 @@ type ApplyResult struct {
 	Status   string `json:"status"`
 	PublicIP string `json:"public_ip,omitempty"`
 	// FloatingIPID is the VM's evo-owned floating IP, kept in the state so
-	// destroy releases exactly it (QA r3 R2).
+	// destroy releases exactly it.
 	FloatingIPID string `json:"floating_ip_id,omitempty"`
 	// PendingFloatingIPID is a floating IP ID tracked only to resume an
 	// unfinished attachment without granting default destroy release rights
@@ -108,6 +108,9 @@ type ApplyOptions struct {
 	// RequireAdoptVMID, when non-empty, forbids creating a new VM: Apply must
 	// adopt this exact existing VM UUID or refuse without calling CreateVMChecked.
 	RequireAdoptVMID string
+	// RequireCreate forbids silently switching from an agreed create to adopting
+	// a same-named VM found on a re-read.
+	RequireCreate bool
 	// AdoptNote overrides the note on an Adopted VM.
 	AdoptNote string
 	// BeforeCreate runs only when Apply decides to create a new VM and before
@@ -316,6 +319,9 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		return nil, &ForeignVMError{ID: existing.ID, Name: existing.Name, Status: existing.Status}
 	}
 	if existing != nil {
+		if opts.RequireCreate {
+			return nil, &UnexpectedExistingVMError{VM: existing}
+		}
 		return adoptVM(existing, "VM already existed — adopted (idempotent), nothing recreated")
 	}
 
@@ -1076,6 +1082,9 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 	getFIP func(string) (*provision.FloatingIP, error),
 	listFIPs func() ([]*provision.FloatingIP, error)) (ownedID string, external bool) {
 	recorded := planRecordedFIPIDForVM(plan, vmID)
+	if plan != nil && plan.RecordedFIPExplicitForeign && recorded != "" && id != "" && id == recorded {
+		return "", true
+	}
 	matchesRecorded := plan != nil && plan.RecordedFIPOwned && recorded != "" && id != "" && id == recorded
 	if matchesRecorded && len(plan.LostFIPs) == 0 {
 		return id, false
@@ -1120,6 +1129,9 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 		if floatingip.ReceiptConflict(fips, f, plan.LostFIPs, plan.ProjectID) {
 			return "", true
 		}
+	}
+	if plan != nil && plan.RecordedFIPExplicitForeign && recorded != "" && f != nil && f.ID == recorded {
+		return "", true
 	}
 	if matchesRecorded {
 		return id, false
@@ -1709,8 +1721,8 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			fresh, ferr := opts.FreshLostFIPs()
 			if ferr != nil {
 				msg := i18n.T(
-					"could not read local floating IP receipts before reserving an address — retry deploy_apply with the same plan_id once local state is readable",
-					"не удалось прочитать локальные квитанции floating IP до резервирования адреса — повторите deploy_apply с тем же plan_id, когда локальное состояние станет доступно",
+					"could not read local floating IP receipts before reserving an address",
+					"не удалось прочитать локальные квитанции floating IP до резервирования адреса",
 				)
 				return ensureFIPResult{persistErr: ferr, note: msg, localizedErr: msg}
 			}
@@ -1756,23 +1768,23 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if persist, ok := floatingip.AsPersist(e); ok {
 		if persist.Stage == floatingip.PersistAfterCreate && persist.FIP != nil && persist.FIP.ID != "" {
 			msg := i18n.Tf(
-				"floating IP %s (%s) was created and is billed, but its recovery state could not be saved — restore write access to local state before retrying deploy_apply with the same plan_id; ask the person before creating or releasing another address",
-				"floating IP %s (%s) создан и оплачивается, но не удалось сохранить его состояние для восстановления — восстановите права записи в локальное состояние перед повтором deploy_apply с тем же plan_id; перед созданием или освобождением другого адреса спросите человека",
+				"floating IP %s (%s) was created and is billed, but its recovery state could not be saved; ask the person before creating or releasing another address",
+				"floating IP %s (%s) создан и оплачивается, но не удалось сохранить его состояние для восстановления; перед созданием или освобождением другого адреса спросите человека",
 				quoteCloud(persist.Name), quoteCloud(persist.FIP.ID),
 			)
 			return ensureFIPResult{fipID: persist.FIP.ID, persistErr: e, note: msg, localizedErr: msg}
 		}
 		if persist.Stage == floatingip.PersistAfterRefusal {
 			msg := i18n.Tf(
-				"floating IP %s creation was refused, and its local recovery receipt could not be cleared — restore write access to local state before retrying deploy_apply with the same plan_id",
-				"создание floating IP %s отклонено, но не удалось удалить его локальную квитанцию восстановления — восстановите права записи в локальное состояние перед повтором deploy_apply с тем же plan_id",
+				"floating IP %s creation was refused, and its local recovery receipt could not be cleared",
+				"создание floating IP %s отклонено, но не удалось удалить его локальную квитанцию восстановления",
 				quoteCloud(persist.Name),
 			)
 			return ensureFIPResult{persistErr: e, note: msg, localizedErr: msg}
 		}
 		msg := i18n.Tf(
-			"could not save floating IP recovery state before creating %s — no floating IP was created; restore write access to local state and retry deploy_apply with the same plan_id",
-			"не удалось сохранить состояние восстановления до создания floating IP %s — новый floating IP не создан; восстановите права записи в локальное состояние и повторите deploy_apply с тем же plan_id",
+			"could not save floating IP recovery state before creating %s — no floating IP was created",
+			"не удалось сохранить состояние восстановления до создания floating IP %s — новый floating IP не создан",
 			quoteCloud(persist.Name),
 		)
 		return ensureFIPResult{persistErr: e, note: msg, localizedErr: msg}
@@ -1965,6 +1977,22 @@ type ForeignVMError struct {
 func (e *ForeignVMError) Error() string {
 	return i18n.Tf("a VM named %q already exists (%s), and this folder's evo did not create it (its state does not record it); nothing was created",
 		"ВМ с именем %q уже есть (%s), и её создал не evo этой папки (в её state её нет); ничего не создано", e.Name, provision.VMIDStatus(e.ID, e.Status))
+}
+
+// UnexpectedExistingVMError reports that the caller agreed to create a new VM
+// (RequireCreate=true), but a re-read found an adoptable VM with the same name.
+// No VM, floating IP, or security group changes were made.
+type UnexpectedExistingVMError struct {
+	VM *provision.VM
+}
+
+func (e *UnexpectedExistingVMError) Error() string {
+	id, name := "", ""
+	if e != nil && e.VM != nil {
+		id, name = e.VM.ID, e.VM.Name
+	}
+	return i18n.Tf("an existing VM %q (%s) appeared after the create preview; review the updated preview and confirm again",
+		"существующая ВМ %q (%s) появилась после превью создания; проверьте обновлённое превью и подтвердите снова", name, quoteCloud(id))
 }
 
 // findVMByName looks the plan's VM up in its project. GET /vms without a
