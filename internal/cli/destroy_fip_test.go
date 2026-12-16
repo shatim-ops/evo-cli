@@ -1020,6 +1020,19 @@ func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.
 type parityDestroyCloud struct {
 	*cliDestroyUntrustedCloud
 	getFIPNotFound bool
+	returnVM       bool
+}
+
+func (c *parityDestroyCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if c.returnVM && c.vmDel == 0 && c.vm != nil && c.vm.ID == id {
+		cp := *c.vm
+		return &cp, nil
+	}
+	return c.cliDestroyUntrustedCloud.GetVM(context.Background(), id)
+}
+
+func (*parityDestroyCloud) GetVMDetail(_ context.Context, _ string) (*provision.VMDetail, error) {
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
 }
 
 func (*parityDestroyCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {
@@ -1331,6 +1344,58 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			wantExecStatus:    "destroyed",
 			wantStateRetained: false,
 		},
+		{
+			name: "explicit_foreign_owned_false_empty_id_and_ip_from_vm_card",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "evo-foreign-vmcard",
+				VMIP:            "",
+				FloatingIPID:    "",
+				FloatingIPOwned: false,
+			},
+			markOwnedFalse:    true,
+			vmFloatingIP:      fipIP,
+			fips:              nil,
+			wantFIPAction:     "keep",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"keep floating IP", fipIP, "remove the deployment from local state"},
+			forbidCLIText:     []string{"release floating IP"},
+			wantTargetedFIP:   "will be kept",
+			forbidTargetedFIP: "will be released",
+			wantFIPDeletes:    0,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
+		{
+			name: "explicit_foreign_owned_false_empty_id_and_ip_from_bound_fip",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "evo-foreign-boundfip",
+				VMIP:            "",
+				FloatingIPID:    "",
+				FloatingIPOwned: false,
+			},
+			markOwnedFalse: true,
+			vmFloatingIP:   "",
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "corp-static-bound",
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+			}},
+			wantFIPAction:     "keep",
+			wantStateAction:   "remove",
+			wantCLIText:       []string{"keep floating IP", fipIP, "remove the deployment from local state"},
+			forbidCLIText:     []string{"release floating IP"},
+			wantTargetedFIP:   "will be kept",
+			forbidTargetedFIP: "will be released",
+			wantFIPDeletes:    0,
+			wantExecStatus:    "destroyed",
+			wantStateRetained: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := func(t *testing.T) (parityWorld, *parityDestroyCloud) {
@@ -1346,6 +1411,7 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 						fips: tc.fips,
 					},
 					getFIPNotFound: tc.getFIPNotFound,
+					returnVM:       tc.vmFloatingIP != "",
 				}
 				base := toolEngine
 				toolEngine = func(o map[string]any) (*engine.Engine, error) {

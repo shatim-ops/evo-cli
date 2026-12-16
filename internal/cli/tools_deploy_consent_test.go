@@ -1683,3 +1683,169 @@ func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 		}
 	}
 }
+
+// Interactive PTY deploy: if the actual IP in the held floating IP's cloud card
+// changes (203.0.113.9 -> 203.0.113.10) between the interactive preview prompt and
+// the user's "y" confirmation while UUID and local state.json receipt stay identical,
+// interactive 'evo deploy' must refuse BEFORE commitReconciledDeploy with exit 3,
+// show an updated preview with 203.0.113.10 and a fresh preview_token, keep
+// deploy_attempts open (deployments=0), perform 0 cloud writes/SSH/uploads, and
+// leave state.json byte-for-byte unchanged. Confirming the refreshed IP succeeds.
+func TestCLIDeployInteractive_HeldFIPCardIPChanged_RefusesBeforeCommit(t *testing.T) {
+	const (
+		vmID   = "00000000-0000-4000-8000-00000000c601"
+		fip009 = "00000000-0000-4000-8000-00000000c609"
+		marker = "evo-vm-cli-pty-held-ip-drift"
+	)
+
+	w := withParityWorld(t)
+	composeFile := filepath.Join(w.dir, "docker-compose.yml")
+	writeFile(t, composeFile, "services:\n  web:\n    image: nginx:1.25\n    ports:\n      - \"8080:80\"\n")
+	absCompose, err := filepath.Abs(composeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cloud := &cliPendingRecoveryCloud{
+		vm: &provision.VM{
+			ID:                  vmID,
+			CreationDescription: marker,
+			Status:              "active",
+			CreatedAt:           time.Now().Add(-time.Minute),
+		},
+		fips: []*provision.FloatingIP{{
+			ID:        fip009,
+			Name:      "fip-" + vmID,
+			IPAddress: "203.0.113.9",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+		}},
+	}
+	dep := &cliDeployConsentDeployer{}
+	prev := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := prev(o)
+		if err != nil {
+			return nil, err
+		}
+		cloud.CloudAPI = e.Cloud
+		e.Cloud = cloud
+		e.Deployer = dep
+		e.Stages = dep
+		e.SSHKeyLoader = func() ([]byte, string, error) { return []byte("k"), "ssh-ed25519 AAAA", nil }
+		e.SSHDial = func(context.Context, string) error { return nil }
+		e.Config.ComposeFile = composeFile
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = prev })
+
+	e0, err := toolEngine(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloud.vm.Name = e0.DeployVMName()
+
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+		ProjectID:         e0.Config.ProjectID,
+		VMName:            cloud.vm.Name,
+		Description:       marker,
+		FloatingIPID:      fip009,
+		FloatingIP:        "203.0.113.9",
+		SSHUser:           "ubuntu",
+		Region:            e0.Config.Region,
+		VMFlavor:          "lowcost10-1-1",
+		SecurityGroupID:   "sg-rec-1",
+		SecurityGroupName: "default",
+		ComposePath:       absCompose,
+		ComposeHash:       "previous-hash",
+		StartedAt:         time.Now().Add(-2 * time.Minute),
+	}, e0.Maker())
+	statePath := state.DefaultPath(w.dir)
+	if err := state.Write(statePath, sf); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate ONLY the cloud FIP card IP while the user is answering "y\n" at the
+	// PTY prompt; keep fip009 UUID and local state.json receipt completely intact.
+	var drifted atomic.Bool
+	oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+	confirm.StdinIsTTY = func() bool { return true }
+	confirm.Stdin = &mutateOnReadReader{
+		onRead: func() {
+			if drifted.CompareAndSwap(false, true) {
+				cloud.setFIPs([]*provision.FloatingIP{{
+					ID:        fip009,
+					Name:      "fip-" + vmID,
+					IPAddress: "203.0.113.10",
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				}})
+			}
+		},
+		r: strings.NewReader("y\n"),
+	}
+	t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+
+	newProcess()
+	code, stdout, stderr := runCLI(t, "", "deploy")
+	if !drifted.Load() {
+		t.Fatal("expected PTY confirm reader to trigger cloud FIP IP drift")
+	}
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("interactive deploy after held FIP IP drift exit = %d, want %d\nstdout=%s\nstderr=%s",
+			code, clerrors.ExitConfirmationRequired, stdout, stderr)
+	}
+	combined := stdout + "\n" + stderr
+	if !strings.Contains(combined, "203.0.113.9") || !strings.Contains(combined, "203.0.113.10") {
+		t.Fatalf("interactive output must show old 203.0.113.9 prompt and refreshed 203.0.113.10 preview:\n%s", combined)
+	}
+	if !strings.Contains(combined, "preview_token:") && !strings.Contains(combined, "preview token:") && !strings.Contains(combined, "токен превью:") {
+		t.Fatalf("interactive refusal missing fresh preview token:\n%s", combined)
+	}
+	if cloud.totalMutations() != 0 || dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
+		t.Fatalf("interactive refusal performed writes/SSH: mutations=%d connects=%d uploads=%d",
+			cloud.totalMutations(), dep.connects.Load(), dep.uploads.Load())
+	}
+	afterBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("interactive refusal mutated state.json:\nbefore: %s\nafter:  %s", beforeBytes, afterBytes)
+	}
+	sfAfter, err := state.Read(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sfAfter.AllPendingEngineDeployAttempts()) != 1 || len(sfAfter.Deployments) != 0 {
+		t.Fatalf("interactive refusal committed state prematurely: attempts=%d deployments=%d",
+			len(sfAfter.AllPendingEngineDeployAttempts()), len(sfAfter.Deployments))
+	}
+
+	// Re-running interactive 'evo deploy' with stable 203.0.113.10 succeeds and
+	// records the confirmed 203.0.113.10 with 0 extra VMs or FIPs.
+	confirm.Stdin = strings.NewReader("y\n")
+	newProcess()
+	code, stdout, stderr = runCLI(t, "", "deploy")
+	if code != 0 {
+		t.Fatalf("re-confirm interactive deploy exit = %d, want 0\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	if cloud.vmCreates != 0 || cloud.fipCreates != 0 || dep.uploads.Load() != 1 {
+		t.Fatalf("re-confirm counts = (vmCreates=%d fipCreates=%d uploads=%d), want (0, 0, 1)",
+			cloud.vmCreates, cloud.fipCreates, dep.uploads.Load())
+	}
+	sfFinal, err := state.Read(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := sfFinal.ActiveComposeDeployment()
+	if len(sfFinal.AllPendingEngineDeployAttempts()) != 0 || rec == nil || rec.FloatingIPID != fip009 || rec.VMIP != "203.0.113.10" {
+		t.Fatalf("final state = (attempts=%d rec=%+v), want 0 attempts and fip=%s ip=203.0.113.10",
+			len(sfFinal.AllPendingEngineDeployAttempts()), rec, fip009)
+	}
+}

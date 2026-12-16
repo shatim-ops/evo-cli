@@ -2203,7 +2203,16 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 				shownChoice = &ch
 			}
 		} else {
-			fipSig = engine.UpdateHeldFIPSig(rec.FloatingIPID, rec.VMIP)
+			if rec.FloatingIPID != "" {
+				snap := eng.InspectHeldFIP(ctx, rec.FloatingIPID, rec.VMID, rec.VMIP)
+				if snap.Checked && snap.IPAddress != "" {
+					rec.VMIP = snap.IPAddress
+					answer["vm_ip"] = rec.VMIP
+				}
+				fipSig = snap.Sig()
+			} else {
+				fipSig = engine.UpdateHeldFIPSig(rec.FloatingIPID, rec.VMIP)
+			}
 		}
 		// What the update needs of this host's network, and port 22 of
 		// the VM probed from here before the question (M2). A warning,
@@ -2582,25 +2591,43 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	var currentAskSig string
 	var currentChoice engine.FIPChoice
 	var hasChoice bool
+	fipChecked := true
+	var fipErr error
 	if u != nil {
 		if slices.Contains(u.Creates, "floating_ip") {
 			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, u.Deployment.VMID, u.Deployment.VMName, u.Deployment.FloatingIPID)
 			currentAskSig = engine.LostFIPAskSig(fip.Ask)
 			currentChoice = fip.Choice()
 			currentSig = "update|" + fip.Sig()
+			fipChecked = fip.Checked
+			fipErr = fip.Err
 			hasChoice = true
 		} else {
-			currentSig = engine.UpdateHeldFIPSig(u.Deployment.FloatingIPID, u.Deployment.VMIP)
+			if u.Deployment.FloatingIPID != "" {
+				snap := eng.InspectHeldFIP(ctx, u.Deployment.FloatingIPID, u.Deployment.VMID, u.Deployment.VMIP)
+				currentSig = snap.Sig()
+			} else {
+				currentSig = engine.UpdateHeldFIPSig(u.Deployment.FloatingIPID, u.Deployment.VMIP)
+			}
 		}
 	} else {
 		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
 		currentAskSig = engine.LostFIPAskSig(fip.Ask)
 		currentChoice = fip.Choice()
 		currentSig = "create|" + fip.Sig()
+		fipChecked = fip.Checked
+		fipErr = fip.Err
 		hasChoice = true
 	}
 	if currentSig == "" && currentAskSig == "" {
 		return nil, "", false
+	}
+	if hasChoice && !fipChecked {
+		reason := clierrors.Reason(fipErr)
+		if reason != clierrors.CodeAuthRequired && reason != clierrors.CodeAuthFailed {
+			ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, deployChoiceSigFIPName(priorSig), currentChoice.Name)
+			return nil, ans, true
+		}
 	}
 	if currentSig != priorSig || currentAskSig != expectedTarget.LostFIPAsk {
 		ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, deployChoiceSigFIPName(priorSig), currentChoice.Name)
@@ -4544,7 +4571,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// An external (user-owned) or explicitly unowned floating IP is kept by
 	// default on destroy unless release_ip=true was explicitly passed.
 	if fipRec.ExplicitForeignFloatingIP() && fipRec.FloatingIPID == "" && !hasPriorIPDecision {
-		addr := firstNonEmptyStr(fipRec.VMIP, target.FloatingIP, target.PublicIP)
+		_, addr := eng.ObservedVMFloatingIP(ctx, &fipRec, target)
 		if explicitRelease {
 			fipRec.FloatingIPExternal = false
 			fipRec.ClearExplicitForeignFloatingIP()

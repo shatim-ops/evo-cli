@@ -197,7 +197,11 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			wantHeld := strings.HasPrefix(want.FIPSig, "update|held|")
 			actualNeedsFIP := needsFloatingIP(existing)
 			if wantHeld {
-				heldSigMismatch = actualNeedsFIP || UpdateHeldFIPSig(existing.FloatingIPID, existing.VMIP) != want.FIPSig
+				if actualNeedsFIP {
+					heldSigMismatch = true
+				} else if existing.FloatingIPID == "" {
+					heldSigMismatch = UpdateHeldFIPSig("", existing.VMIP) != want.FIPSig
+				}
 			} else {
 				heldSigMismatch = !actualNeedsFIP
 			}
@@ -279,6 +283,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	// gate for both surfaces). Before v1.2 only a VM without a public IP
 	// was gated here, for the billed floating IP deploy makes for it
 	// (release QA, B-lifecycle 1); the preview still says so.
+	var approvedLostAsk string
+	var wantHeldSig string
+	var pendingReconcile *pendingDeployMatch
 	if !isNewDeploy {
 		if opts.DryRun {
 			// --dry-run must not touch the VM. It stops before step 2,
@@ -289,12 +296,22 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		}
 		// Port 22 from here, before the question (M2): the update uploads
 		// over SSH and would wait for it after consent.
-		probed, reach := e.ReachSSH(ctx, existing.VMIP)
-		preview := redeployPreview(existing, e.projectOf(existing), e.projectFrom(existing),
-			existing.ComposeHash != project.Hash, opts.Force, probed, reach)
 		var shownRedeployFIP *FIPChoice
+		var shownHeldSig string
+		var shownLostAsk string
+		previewRec := *existing
+		if opts.Gate == nil && (opts.DryRun || !opts.Yes) && !needsFloatingIP(existing) && existing.FloatingIPID != "" {
+			snap := e.InspectHeldFIP(ctx, existing.FloatingIPID, existing.VMID, existing.VMIP)
+			shownHeldSig = snap.Sig()
+			if snap.Checked && snap.IPAddress != "" {
+				previewRec.VMIP = snap.IPAddress
+			}
+		}
+		probed, reach := e.ReachSSH(ctx, previewRec.VMIP)
+		preview := redeployPreview(&previewRec, e.projectOf(existing), e.projectFrom(existing),
+			existing.ComposeHash != project.Hash, opts.Force, probed, reach)
 		if opts.Gate == nil && (opts.DryRun || !opts.Yes) {
-			u := DeployUpdate{Deployment: *existing, state: stateFile, compose: project}
+			u := DeployUpdate{Deployment: previewRec, state: stateFile, compose: project}
 			ports, err := e.UpdatePortPreview(ctx, &u, opts.Cidr, false)
 			if err != nil {
 				return err
@@ -307,6 +324,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				}
 				fip := e.InspectVMFloatingIP(ctx, e.projectOf(existing), receiptProject, existing.VMID, existing.VMName, existing.FloatingIPID, stateFile)
 				addRedeployFloatingIPPreview(&preview, fip)
+				shownLostAsk = LostFIPAskSig(fip.Ask)
 				if fip.Name != "" || fip.ID != "" {
 					ch := fip.Choice()
 					shownRedeployFIP = &ch
@@ -362,11 +380,6 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 						want.AttemptFloatingIP != freshAttempt.FloatingIP {
 						return ErrDeployTargetChanged
 					}
-					if want.FIPSig != "" && strings.HasPrefix(want.FIPSig, "update|held|") {
-						if needsFloatingIP(existing) || UpdateHeldFIPSig(existing.FloatingIPID, existing.VMIP) != want.FIPSig {
-							return ErrDeployTargetChanged
-						}
-					}
 				}
 			} else {
 				if freshActive == nil ||
@@ -377,13 +390,45 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 					return ErrDeployTargetChanged
 				}
 			}
+			if want := opts.GateExpectedTarget; want != nil && want.Action == "update" && want.FIPSig != "" {
+				wantHeld := strings.HasPrefix(want.FIPSig, "update|held|")
+				if wantHeld {
+					if needsFloatingIP(existing) {
+						return ErrDeployTargetChanged
+					}
+					if existing.FloatingIPID == "" && UpdateHeldFIPSig("", existing.VMIP) != want.FIPSig {
+						return ErrDeployTargetChanged
+					}
+				} else if !needsFloatingIP(existing) {
+					return ErrDeployTargetChanged
+				}
+			}
 			stateFile = freshState
 		}
-		approvedLostAsk := ""
+		wantHeldSig = ""
+		if opts.ExpectedTarget != nil && opts.ExpectedTarget.Action == "update" && strings.HasPrefix(opts.ExpectedTarget.FIPSig, "update|held|") {
+			wantHeldSig = opts.ExpectedTarget.FIPSig
+		} else if opts.GateExpectedTarget != nil && opts.GateExpectedTarget.Action == "update" && strings.HasPrefix(opts.GateExpectedTarget.FIPSig, "update|held|") {
+			wantHeldSig = opts.GateExpectedTarget.FIPSig
+		} else if shownHeldSig != "" {
+			wantHeldSig = shownHeldSig
+		}
+		if !needsFloatingIP(existing) && existing.FloatingIPID != "" && (wantHeldSig != "" || reconciledMatch != nil) {
+			snap := e.InspectHeldFIP(ctx, existing.FloatingIPID, existing.VMID, existing.VMIP)
+			if wantHeldSig != "" && !snap.MatchesSig(wantHeldSig) {
+				return ErrDeployTargetChanged
+			}
+			if snap.Checked && snap.IPAddress != "" {
+				existing.VMIP = snap.IPAddress
+			}
+		}
+		approvedLostAsk = ""
 		if opts.ExpectedTarget != nil {
 			approvedLostAsk = opts.ExpectedTarget.LostFIPAsk
 		} else if opts.GateExpectedTarget != nil {
 			approvedLostAsk = opts.GateExpectedTarget.LostFIPAsk
+		} else if shownLostAsk != "" {
+			approvedLostAsk = shownLostAsk
 		}
 		if needsFloatingIP(existing) && (reconciledMatch != nil || opts.Gate != nil || !opts.Yes || approvedLostAsk != "") {
 			receiptState := e.deployReadState(stateFile)
@@ -392,33 +437,28 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				receiptProject = projectscope.Canonical(receiptProject)
 			}
 			fip := e.InspectVMFloatingIP(ctx, e.projectOf(existing), receiptProject, existing.VMID, existing.VMName, existing.FloatingIPID, receiptState)
-			actualAskSig := LostFIPAskSig(fip.Ask)
-			if fip.Ask != nil && (approvedLostAsk == "" || actualAskSig != approvedLostAsk) {
-				return askAddress(fip.Ask)
-			}
-			if expectedFIP, hasExpected := ExpectedFIP(ctx); hasExpected && fip.Checked {
-				if actual := fip.Choice(); actual != expectedFIP {
-					return &FIPChoiceChangedError{Expected: expectedFIP, Actual: actual}
-				}
-			}
-			if fip.Ask != nil && approvedLostAsk != "" && actualAskSig == approvedLostAsk {
-				answerLostFIPMark(stateFile, fip.Ask.Mark)
-				if e.DeploymentView != nil {
-					answerLostFIPMark(e.DeploymentView, fip.Ask.Mark)
-				}
+			if err := checkDeployFIPConsent(ctx, fip, approvedLostAsk); err != nil {
+				return err
 			}
 		}
 		if reconciledMatch != nil {
-			toCommit := *existing
-			toCommit.ComposePath = composePath(opts.ComposeFile)
-			if project != nil {
-				toCommit.ComposeHash = project.Hash
-				toCommit.ExposedPorts = project.Ports
+			if needsFloatingIP(existing) {
+				// Defer committing the reconciled deploy until giveFloatingIP's
+				// final ListFloatingIPs check confirms the FIP choice right
+				// before any write.
+				pendingReconcile = reconciledMatch
+			} else {
+				toCommit := *existing
+				toCommit.ComposePath = composePath(opts.ComposeFile)
+				if project != nil {
+					toCommit.ComposeHash = project.Hash
+					toCommit.ExposedPorts = project.Ports
+				}
+				if err := e.commitReconciledDeploy(stateFile, statePath, toCommit, reconciledMatch.attempt); err != nil {
+					return err
+				}
+				*existing = toCommit
 			}
-			if err := e.commitReconciledDeploy(stateFile, statePath, toCommit, reconciledMatch.attempt); err != nil {
-				return err
-			}
-			*existing = toCommit
 		}
 	}
 
@@ -535,14 +575,24 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		// A deploy whose bound came while the VM was created left it
 		// creating: wait for it before its floating IP and SSH.
 		if existing.Status == "creating" {
-			if err := e.awaitCreated(ctx, &rec, stateFile, statePath); err != nil {
+			awaitStatePath := statePath
+			if pendingReconcile != nil {
+				awaitStatePath = ""
+			}
+			if err := e.awaitCreated(ctx, &rec, stateFile, awaitStatePath); err != nil {
 				return err
 			}
 		}
 		needStrictFIP := reconciledMatch != nil || rec.FloatingIPUnconfirmed || rec.SSHHostKeyFingerprint == ""
 		if rec.FloatingIPID != "" && (needStrictFIP || existing.Status == "creating") {
-			publicIP, fipID, ferr := e.confirmHeldFIP(ctx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(&rec))
-			if publicIP != "" {
+			heldCtx := ctx
+			if wantHeldSig != "" && rec.VMIP != "" {
+				heldCtx = context.WithValue(heldCtx, pinnedHeldIPKey{}, rec.VMIP)
+			}
+			publicIP, fipID, ferr := e.confirmHeldFIP(heldCtx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(&rec))
+			if ferr == nil && publicIP != "" {
+				rec.VMIP = publicIP
+			} else if rec.VMIP == "" && publicIP != "" {
 				rec.VMIP = publicIP
 			}
 			if fipID != "" {
@@ -587,9 +637,48 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if rec.VMIP == "" && rec.VMID != "" {
 			// The floating IP failed on an earlier run: try again instead
 			// of failing on "no public IP" on every re-run.
-			ferr := e.recoverFloatingIP(ctx, &rec, stateFile, statePath)
+			committed := pendingReconcile == nil
+			beforeWrite := func(commitView func(), answered bool) error {
+				if commitView != nil {
+					commitView()
+				}
+				if pendingReconcile != nil {
+					toCommit := rec
+					if err := e.commitReconciledDeploy(stateFile, statePath, toCommit, pendingReconcile.attempt); err != nil {
+						return &preWriteCommitError{err: err}
+					}
+					pendingReconcile = nil
+					committed = true
+					return nil
+				}
+				if answered && statePath != "" {
+					if werr := state.Write(statePath, stateFile); werr != nil {
+						return &preWriteCommitError{err: e.deployStateError(werr)}
+					}
+				}
+				return nil
+			}
+			fipCtx := withFIPConsentHooks(ctx, approvedLostAsk, beforeWrite)
+			ferr := e.recoverFloatingIP(fipCtx, &rec, stateFile, statePath)
 			if _, changed := AsFIPChoiceChanged(ferr); changed {
 				return ferr
+			}
+			if _, ask := floatingip.AsAsk(ferr); ask {
+				return ferr
+			}
+			if cerr, ok := asPreWriteCommitError(ferr); ok {
+				return cerr
+			}
+			if !committed {
+				if ferr != nil {
+					return ferr
+				}
+				if pendingReconcile != nil {
+					if err := e.commitReconciledDeploy(stateFile, statePath, rec, pendingReconcile.attempt); err != nil {
+						return err
+					}
+					pendingReconcile = nil
+				}
 			}
 			if rec.FloatingIPID != "" {
 				rs, rp, cp, _ := e.deployAddressState(stateFile, e.projectOf(&rec))
@@ -1521,29 +1610,14 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	} else if opts.GateExpectedTarget != nil {
 		approvedLostAsk = opts.GateExpectedTarget.LostFIPAsk
 	}
-	if approvedLostAsk != "" {
-		fip := e.InspectBootFIP(ctx, projectID, receiptProject, vmName, receiptState)
-		actualAskSig := LostFIPAskSig(fip.Ask)
-		if fip.Ask != nil && actualAskSig != approvedLostAsk {
-			return state.DeploymentRecord{}, askAddress(fip.Ask)
-		}
-		if expectedFIP, hasExpected := ExpectedFIP(ctx); hasExpected && fip.Checked {
-			if actual := fip.Choice(); actual != expectedFIP {
-				return state.DeploymentRecord{}, &FIPChoiceChangedError{Expected: expectedFIP, Actual: actual}
-			}
-		}
-		if fip.Ask != nil && actualAskSig == approvedLostAsk {
-			answerLostFIPMark(stateFile, fip.Ask.Mark)
-			if e.DeploymentView != nil {
-				answerLostFIPMark(e.DeploymentView, fip.Ask.Mark)
-			}
-			checkpoint()
-		}
-	}
 	flushMarks := func() error {
 		return flushState(statePath)
 	}
-	bootFIP, bootFIPCreated, err := e.createBootFIP(ctx, receiptProject, region, vmName, receiptState, flushMarks)
+	bootCtx := ctx
+	if approvedLostAsk != "" {
+		bootCtx = withFIPConsentHooks(ctx, approvedLostAsk, nil)
+	}
+	bootFIP, bootFIPCreated, err := e.createBootFIP(bootCtx, receiptProject, region, vmName, receiptState, flushMarks)
 	checkpoint()
 	if _, lost := floatingip.AsLost(err); lost {
 		// The mark of the address goes to the state before the answer:
@@ -1970,6 +2044,12 @@ func (e *Engine) assignFloatingIP(ctx context.Context, vmID, vmName, fipBase, pr
 			return flushState(statePath)
 		}
 	}
+	if hooks := fipConsentHooksFrom(ctx); hooks.beforeWrite != nil {
+		origBefore := hooks.beforeWrite
+		ctx = withFIPConsentHooks(ctx, hooks.approvedLostAsk, func(_ func(), answered bool) error {
+			return origBefore(checkpoint, answered)
+		})
+	}
 	return e.giveFloatingIP(ctx, e.Printer.StepDone, vmID, vmName, fipBase, receiptProject, azID, view, save)
 }
 
@@ -2009,10 +2089,31 @@ func (e *Engine) deployAddressState(full *state.File, project string) (*state.Fi
 func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID, vmName, fipBase, projectID, azID string, sf *state.File, save func() error) (AssignedFIP, error) {
 	strict, _ := ctx.Value(strictHeldFIPKey{}).(bool)
 	expected, hasExpected := ExpectedFIP(ctx)
+	consentHooks := fipConsentHooksFrom(ctx)
+	approvedLostAsk := consentHooks.approvedLostAsk
+	runBeforeWrite := func(answeredMark *state.LostFloatingIP) error {
+		if answeredMark != nil {
+			answerLostFIPMark(sf, *answeredMark)
+		}
+		if consentHooks.beforeWrite != nil {
+			return consentHooks.beforeWrite(nil, answeredMark != nil)
+		}
+		if answeredMark != nil && save != nil {
+			if err := save(); err != nil {
+				return &preWriteCommitError{err: err}
+			}
+		}
+		return nil
+	}
 	fips, listErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if listErr != nil {
 		if _, ask := floatingip.PeekSettle(nil, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID)); ask != nil {
-			return AssignedFIP{}, askAddress(ask)
+			if approvedLostAsk == "" || LostFIPAskSig(ask) != approvedLostAsk {
+				return AssignedFIP{}, askAddress(ask)
+			}
+		}
+		if (hasExpected || approvedLostAsk != "") && !isAuthLookupErr(listErr) {
+			return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected}
 		}
 		code := clerrors.Reason(listErr)
 		if code == "" || code == clerrors.ReasonGeneral {
@@ -2026,10 +2127,41 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 				"Повторите вызов, когда API облака будет доступен."),
 			listErr)
 	}
-	if f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID)); f != nil {
+	f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
+	actualAskSig := LostFIPAskSig(ask)
+	if actualAskSig != approvedLostAsk {
+		if ask != nil {
+			return AssignedFIP{}, askAddress(ask)
+		}
+		actual := FIPChoice{}
+		if f != nil {
+			actual = FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+		} else {
+			if vmID != "" {
+				for _, bound := range fips {
+					if bound != nil && bound.BoundTo(vmID) && !bound.OnNATGateway() && bound.IPAddress != "" {
+						actual = FIPChoice{Name: bound.Name, ID: bound.ID, Reused: true}
+						break
+					}
+				}
+			}
+			if actual.Name == "" && actual.ID == "" {
+				base := fipBase
+				if base == "" {
+					base = fipName(vmID)
+				}
+				actual = FIPChoice{Name: floatingip.FreeName(sf, fips, projectID, base), Reused: false}
+			}
+		}
+		return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+	}
+	if f != nil {
 		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
 		if hasExpected && actual != expected {
 			return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+		}
+		if err := runBeforeWrite(nil); err != nil {
+			return AssignedFIP{}, err
 		}
 		var err error
 		if save != nil {
@@ -2080,15 +2212,16 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 			ip, id, err := e.attachToPrimary(ctx, f, vmID, projectID)
 			return AssignedFIP{IP: ip, ID: id}, err
 		}
-	} else if ask != nil {
-		return AssignedFIP{}, askAddress(ask)
 	}
-	if vmID != "" {
+	if ask == nil && vmID != "" {
 		for _, bound := range fips {
 			if bound != nil && bound.BoundTo(vmID) && !bound.OnNATGateway() && bound.IPAddress != "" {
 				actual := FIPChoice{Name: bound.Name, ID: bound.ID, Reused: true}
 				if hasExpected && actual != expected {
 					return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+				}
+				if err := runBeforeWrite(nil); err != nil {
+					return AssignedFIP{}, err
 				}
 				if provision.IsEvoFIPOf(bound.Name, vmID, vmName) {
 					return AssignedFIP{IP: bound.IPAddress, ID: bound.ID}, nil
@@ -2112,6 +2245,14 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	actual := FIPChoice{Name: name, Reused: false}
 	if hasExpected && actual != expected {
 		return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+	}
+	var approvedMark *state.LostFloatingIP
+	if ask != nil {
+		cp := ask.Mark
+		approvedMark = &cp
+	}
+	if err := runBeforeWrite(approvedMark); err != nil {
+		return AssignedFIP{}, err
 	}
 	var pendingMark state.LostFloatingIP
 	hooks := floatingip.ReserveHooks{
@@ -2354,10 +2495,17 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 // (D107; «Риск», conclusion 180, (а)). sf is changed in memory only.
 func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName string, sf *state.File, save func() error) (*provision.FloatingIP, bool, error) {
 	expected, hasExpected := ExpectedFIP(ctx)
+	consentHooks := fipConsentHooksFrom(ctx)
+	approvedLostAsk := consentHooks.approvedLostAsk
 	fips, fipErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if fipErr != nil {
 		if _, ask := floatingip.PeekSettle(nil, sf, projectID, vmName, "", floatingip.Free); ask != nil {
-			return nil, false, askAddress(ask)
+			if approvedLostAsk == "" || LostFIPAskSig(ask) != approvedLostAsk {
+				return nil, false, askAddress(ask)
+			}
+		}
+		if (hasExpected || approvedLostAsk != "") && !isAuthLookupErr(fipErr) {
+			return nil, false, &FIPChoiceChangedError{Expected: expected}
 		}
 		code := clerrors.Reason(fipErr)
 		if code == "" || code == clerrors.ReasonGeneral {
@@ -2371,7 +2519,23 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 				"Ничего не создано. Повторите вызов, когда API облака будет доступен."),
 			fipErr)
 	}
-	if f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, "", floatingip.Free); f != nil {
+	f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, "", floatingip.Free)
+	actualAskSig := LostFIPAskSig(ask)
+	if actualAskSig != approvedLostAsk {
+		if ask != nil {
+			return nil, false, askAddress(ask)
+		}
+		actual := FIPChoice{}
+		if f != nil {
+			actual = FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+		} else if left := leftBootFIPIn(fips, projectID, vmName, sf); left != nil {
+			actual = FIPChoice{Name: left.Name, ID: left.ID, Reused: true}
+		} else {
+			actual = FIPChoice{Name: floatingip.FreeName(sf, fips, projectID, provision.DefaultBootFIPName(vmName)), Reused: false}
+		}
+		return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+	}
+	if f != nil {
 		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
 		if hasExpected && actual != expected {
 			return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
@@ -2393,25 +2557,28 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 				"Беру floating IP %s, который прошлый вызов зарезервировал без ответа облака", f.IPAddress))
 			return e.settledBootFIP(ctx, f, projectID, false), false, nil
 		}
-	} else if ask != nil {
-		return nil, false, askAddress(ask)
 	}
 	// A free boot FIP of this VM name left by an earlier evo run (its release
 	// failed after a 409, break r3a R3A-2) is taken instead of a second
 	// billed address. An unresolved create is reconciled only by its receipt.
-	if f := leftBootFIPIn(fips, projectID, vmName, sf); f != nil {
-		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
-		if hasExpected && actual != expected {
-			return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+	if ask == nil {
+		if f := leftBootFIPIn(fips, projectID, vmName, sf); f != nil {
+			actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+			if hasExpected && actual != expected {
+				return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+			}
+			e.Printer.StepDone(i18n.Tf("Reusing floating IP %s left by an earlier run",
+				"Использую floating IP %s, оставшийся от прошлого запуска", f.IPAddress))
+			return f, false, nil
 		}
-		e.Printer.StepDone(i18n.Tf("Reusing floating IP %s left by an earlier run",
-			"Использую floating IP %s, оставшийся от прошлого запуска", f.IPAddress))
-		return f, false, nil
 	}
 	name := floatingip.FreeName(sf, fips, projectID, provision.DefaultBootFIPName(vmName))
 	actual := FIPChoice{Name: name, Reused: false}
 	if hasExpected && actual != expected {
 		return nil, false, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+	}
+	if ask != nil {
+		answerLostFIPMark(sf, ask.Mark)
 	}
 	var pendingMark state.LostFloatingIP
 	fip, err := floatingip.Reserve(ctx, e.Cloud, provision.CreateFloatingIPRequest{
@@ -2735,6 +2902,8 @@ func (e *Engine) releaseBootFIP(fip *provision.FloatingIP, projectID string) err
 }
 
 type strictHeldFIPKey struct{}
+
+type pinnedHeldIPKey struct{}
 
 // confirmHeldFIP positively verifies that a held/boot floating IP is attached
 // to vmID (or one of vmID's interfaces) before SSH/upload. If it is free, it
@@ -3065,6 +3234,7 @@ func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) (strin
 // platform did not attach it, it is attached to the primary interface now.
 func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (string, string, error) {
 	strict, _ := ctx.Value(strictHeldFIPKey{}).(bool)
+	pinnedIP, _ := ctx.Value(pinnedHeldIPKey{}).(string)
 	expectedIP := ""
 	wantFIPID := ""
 	if fip != nil {
@@ -3087,6 +3257,11 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 				return fip.IPAddress, wantFIPID, heldFIPUnconfirmedErr(wantFIPID, vmID,
 					fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", wantFIPID, vmID),
 					fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", wantFIPID, vmID), nil)
+			}
+			if strict && pinnedIP != "" && f.IPAddress != "" && f.IPAddress != pinnedIP {
+				return pinnedIP, firstNonEmpty(f.ID, wantFIPID), heldFIPUnconfirmedErr(firstNonEmpty(f.ID, wantFIPID), vmID,
+					fmt.Sprintf("floating IP %q now has address %q, not %q for VM %q", firstNonEmpty(f.ID, wantFIPID), f.IPAddress, pinnedIP, vmID),
+					fmt.Sprintf("floating IP %q теперь имеет адрес %q, а не %q для ВМ %q", firstNonEmpty(f.ID, wantFIPID), f.IPAddress, pinnedIP, vmID), nil)
 			}
 			if f.Name == "" {
 				f.Name = fip.Name
@@ -3121,7 +3296,7 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 				if owned || !strict {
 					ip := f.IPAddress
 					if strict && ip == "" {
-						resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, f.ID, expectedIP, false)
+						resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, f.ID, expectedIP, pinnedIP != "")
 						if rerr != nil {
 							return "", f.ID, rerr
 						}
@@ -3156,7 +3331,7 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 		if lastGetErr == nil && lastDetailErr == nil && observed.State == "down" && observedOwned {
 			ip := observed.IPAddress
 			if ip == "" {
-				resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, observed.ID, expectedIP, false)
+				resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, observed.ID, expectedIP, pinnedIP != "")
 				if rerr != nil {
 					return "", observed.ID, rerr
 				}
@@ -3383,6 +3558,9 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	if _, changed := AsFIPChoiceChanged(err); changed {
 		return err
 	}
+	if _, ok := asPreWriteCommitError(err); ok {
+		return err
+	}
 	if assigned.External {
 		rec.FloatingIPID = ""
 		rec.FloatingIPOwned = false
@@ -3458,18 +3636,24 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 			case vm.Status == "active" || vm.Status == "running":
 				rec.Status = "provisioned"
 				rec.UpdatedAt = time.Now()
-				stateFile.UpsertDeployment(*rec)
-				_ = state.Write(statePath, stateFile)
+				if statePath != "" {
+					stateFile.UpsertDeployment(*rec)
+					_ = state.Write(statePath, stateFile)
+				}
 				e.Printer.StepDone(i18n.Tf("VM %s active", "ВМ %s активна", vmText(rec)))
 				return nil
 			case provision.VMFailed(vm.Status):
 				rec.Status = "error"
 				rec.UpdatedAt = time.Now()
+				errFailed := clerrors.New(clerrors.CodeVMProvisionFailed,
+					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", strconv.Quote(rec.VMID), strconv.Quote(vm.Status)),
+					i18n.T("Check Cloud.ru console for details.", "Подробности — в консоли Cloud.ru."))
+				if statePath == "" {
+					return errFailed
+				}
 				stateFile.UpsertDeployment(*rec)
 				// As in provisionVM (FB171-4).
-				return e.writeDecided(statePath, stateFile, clerrors.New(clerrors.CodeVMProvisionFailed,
-					i18n.Tf("VM %s entered state %s", "ВМ %s перешла в состояние %s", strconv.Quote(rec.VMID), strconv.Quote(vm.Status)),
-					i18n.T("Check Cloud.ru console for details.", "Подробности — в консоли Cloud.ru.")))
+				return e.writeDecided(statePath, stateFile, errFailed)
 			}
 		}
 	}

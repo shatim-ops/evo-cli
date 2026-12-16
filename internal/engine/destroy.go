@@ -798,6 +798,57 @@ type DestroyFIPPreviewDecision struct {
 	RetainWhy   string
 }
 
+// ObservedVMFloatingIP performs a read-only lookup for an existing floating or
+// public IP attached to rec.VMID when local state lacks FloatingIPID and VMIP.
+// Used to report a consistent "keep" preview decision for explicitly foreign
+// addresses across all preview surfaces without authorizing automatic release.
+func (e *Engine) ObservedVMFloatingIP(ctx context.Context, rec *state.DeploymentRecord, vm *provision.VM) (id, addr string) {
+	if rec != nil {
+		addr = rec.VMIP
+	}
+	if addr == "" && vm != nil {
+		addr = firstNonEmpty(vm.FloatingIP, vm.PublicIP)
+	}
+	if addr != "" || rec == nil || rec.VMID == "" || e.Cloud == nil {
+		return "", addr
+	}
+	pctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	if e.Auth != nil {
+		tok, err := e.Auth.Token(pctx)
+		if err != nil {
+			return "", ""
+		}
+		if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
+			ts.SetToken(tok.Value)
+		}
+	}
+	if vm == nil {
+		if fetched, err := e.Cloud.GetVM(pctx, rec.VMID); err == nil && fetched != nil {
+			if a := firstNonEmpty(fetched.FloatingIP, fetched.PublicIP); a != "" {
+				return "", a
+			}
+		}
+	}
+	if projectID := e.projectOf(rec); projectID != "" {
+		if fips, err := e.Cloud.ListFloatingIPs(pctx, projectID); err == nil {
+			for _, f := range fips {
+				if f != nil && f.BoundTo(rec.VMID) && !f.OnNATGateway() && f.IPAddress != "" {
+					return f.ID, f.IPAddress
+				}
+			}
+		}
+	}
+	if detail, err := e.Cloud.GetVMDetail(pctx, rec.VMID); err == nil && detail != nil && (detail.ID == "" || detail.ID == rec.VMID) {
+		for _, iface := range detail.Interfaces {
+			if iface.FloatingIP != nil && iface.FloatingIP.IPAddress != "" {
+				return iface.FloatingIP.ID, iface.FloatingIP.IPAddress
+			}
+		}
+	}
+	return "", ""
+}
+
 // PreviewDestroyFIP runs the same legacy-binding, provenance, and cloud card
 // checks as destroy execution (without mutating rec or sf) so CLI text, CLI
 // JSON, untargeted MCP, and targeted MCP previews stay aligned with execution.
@@ -806,12 +857,14 @@ func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *sta
 		return DestroyFIPPreviewDecision{}
 	}
 	if rec.ExplicitForeignFloatingIP() && rec.FloatingIPID == "" && !explicitRelease {
-		if rec.VMIP == "" {
+		fipID, addr := e.ObservedVMFloatingIP(ctx, rec, vm)
+		if addr == "" {
 			return DestroyFIPPreviewDecision{}
 		}
 		return DestroyFIPPreviewDecision{
 			Action:  DestroyFIPKeep,
-			Address: rec.VMIP,
+			ID:      fipID,
+			Address: addr,
 			Reason:  i18n.T("evo did not make it", "его создал не evo"),
 		}
 	}

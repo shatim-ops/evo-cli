@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -246,6 +247,174 @@ func (c FIPChoice) Sig() string {
 // already holds a floating IP ID or public IP (no new FIP selection required).
 func UpdateHeldFIPSig(fipID, vmIP string) string {
 	return fmt.Sprintf("update|held|id=%q|ip=%q", fipID, vmIP)
+}
+
+// HeldFIPSnapshot is the read-only cloud state of an update target's held
+// floating IP (ID, actual IP address, and VM attachment status).
+type HeldFIPSnapshot struct {
+	ID        string
+	IPAddress string
+	Binding   string // "vm", "available", "foreign", "mismatch", "unconfirmed", or "" when fipID is empty
+	Checked   bool
+	Err       error
+}
+
+// Sig returns a stable comparison key for this held floating IP snapshot.
+func (s HeldFIPSnapshot) Sig() string {
+	if s.Binding == "" {
+		return UpdateHeldFIPSig(s.ID, s.IPAddress)
+	}
+	return fmt.Sprintf("update|held|id=%q|ip=%q|bind=%q", s.ID, s.IPAddress, s.Binding)
+}
+
+// MatchesSig reports whether this snapshot matches a previously confirmed
+// held floating IP signature.
+func (s HeldFIPSnapshot) MatchesSig(want string) bool {
+	if want == "" {
+		return true
+	}
+	if strings.Contains(want, "|bind=") {
+		return s.Sig() == want
+	}
+	if s.Binding == "foreign" || s.Binding == "mismatch" {
+		return false
+	}
+	return UpdateHeldFIPSig(s.ID, s.IPAddress) == want
+}
+
+// InspectHeldFIP performs a read-only check of a deployment's held floating IP
+// card (ID, actual IP address, and attachment to vmID) without mutating cloud
+// or local state.
+func (e *Engine) InspectHeldFIP(ctx context.Context, fipID, vmID, fallbackIP string) HeldFIPSnapshot {
+	if fipID == "" {
+		return HeldFIPSnapshot{IPAddress: fallbackIP}
+	}
+	if e.Cloud == nil {
+		return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed"}
+	}
+	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	if e.Auth != nil {
+		tok, err := e.Auth.Token(lctx)
+		if err != nil {
+			return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed", Err: err}
+		}
+		if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
+			ts.SetToken(tok.Value)
+		}
+	}
+	f, err := e.Cloud.GetFloatingIP(lctx, fipID)
+	if err != nil || f == nil {
+		return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed", Err: err}
+	}
+	if f.ID != "" && f.ID != fipID {
+		return HeldFIPSnapshot{ID: f.ID, IPAddress: f.IPAddress, Binding: "mismatch", Checked: true}
+	}
+	ip := f.IPAddress
+	if ip == "" && vmID != "" {
+		if resolved, rerr := e.confirmFIPAddressOnVM(lctx, vmID, fipID, fallbackIP, false); rerr == nil && resolved != "" {
+			ip = resolved
+		}
+	}
+	if ip == "" {
+		ip = fallbackIP
+	}
+	binding := "unconfirmed"
+	var bindErr error
+	switch {
+	case f.OnNATGateway() || strings.HasPrefix(f.State, "error") || f.State == "deleting":
+		binding = "foreign"
+	case f.Available():
+		binding = "available"
+	case vmID != "":
+		owned, foreign, derr := e.fipOwnedByVM(lctx, f, vmID, true)
+		bindErr = derr
+		switch {
+		case foreign:
+			binding = "foreign"
+		case derr != nil:
+			binding = "unconfirmed"
+		case owned && isConfirmedFIPState(f.State):
+			binding = "vm"
+		default:
+			binding = "unconfirmed"
+		}
+	}
+	return HeldFIPSnapshot{
+		ID:        firstNonEmpty(f.ID, fipID),
+		IPAddress: ip,
+		Binding:   binding,
+		Checked:   true,
+		Err:       bindErr,
+	}
+}
+
+type fipConsentHooksKey struct{}
+
+type fipConsentHooks struct {
+	approvedLostAsk string
+	beforeWrite     func(commitView func(), answered bool) error
+}
+
+func withFIPConsentHooks(ctx context.Context, approvedLostAsk string, beforeWrite func(commitView func(), answered bool) error) context.Context {
+	return context.WithValue(ctx, fipConsentHooksKey{}, fipConsentHooks{
+		approvedLostAsk: approvedLostAsk,
+		beforeWrite:     beforeWrite,
+	})
+}
+
+func fipConsentHooksFrom(ctx context.Context) fipConsentHooks {
+	h, _ := ctx.Value(fipConsentHooksKey{}).(fipConsentHooks)
+	return h
+}
+
+type preWriteCommitError struct {
+	err error
+}
+
+func (e *preWriteCommitError) Error() string { return e.err.Error() }
+func (e *preWriteCommitError) Unwrap() error { return e.err }
+
+func asPreWriteCommitError(err error) (error, bool) {
+	var target *preWriteCommitError
+	if errors.As(err, &target) {
+		return target.err, true
+	}
+	return nil, false
+}
+
+func isAuthLookupErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	r := clerrors.Reason(err)
+	return r == clerrors.CodeAuthRequired || r == clerrors.CodeAuthFailed
+}
+
+// checkDeployFIPConsent symmetrically verifies that the current floating IP
+// choice and unresolved-receipt prompt (LostFIPAsk) match the consent captured
+// at preview time, refusing unchecked lists when a prior choice was pinned.
+func checkDeployFIPConsent(ctx context.Context, fip BootFIPPreview, approvedLostAsk string) error {
+	actualAskSig := LostFIPAskSig(fip.Ask)
+	if actualAskSig != approvedLostAsk {
+		if fip.Ask != nil {
+			return askAddress(fip.Ask)
+		}
+		expected, _ := ExpectedFIP(ctx)
+		return &FIPChoiceChangedError{Expected: expected, Actual: fip.Choice()}
+	}
+	if expectedFIP, hasExpected := ExpectedFIP(ctx); hasExpected {
+		if !fip.Checked {
+			if isAuthLookupErr(fip.Err) {
+				return fip.Err
+			}
+			return &FIPChoiceChangedError{Expected: expectedFIP, Actual: fip.Choice()}
+		}
+		if actual := fip.Choice(); actual != expectedFIP {
+			return &FIPChoiceChangedError{Expected: expectedFIP, Actual: actual}
+		}
+	}
+	return nil
 }
 
 // LostFIPAskSig returns a stable comparison key for an unresolved

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -1910,6 +1911,7 @@ type recoveryFIPDriftCloud struct {
 	hookMu          sync.Mutex
 	listFIPCalls    int
 	onListFIPs      func(call int)
+	onListFIPsErr   func(call int) error
 	createdFIPNames []string
 }
 
@@ -1918,9 +1920,15 @@ func (c *recoveryFIPDriftCloud) ListFloatingIPs(ctx context.Context, projectID s
 	c.listFIPCalls++
 	call := c.listFIPCalls
 	fn := c.onListFIPs
+	errFn := c.onListFIPsErr
 	c.hookMu.Unlock()
 	if fn != nil {
 		fn(call)
+	}
+	if errFn != nil {
+		if err := errFn(call); err != nil {
+			return nil, err
+		}
 	}
 	return c.faultCloud.ListFloatingIPs(ctx, projectID)
 }
@@ -2157,18 +2165,23 @@ func TestMCPDeploy_PendingRecoveryFIPConsent(t *testing.T) {
 	t.Run("recovery_fip_changed_right_before_post_then_reconfirm", func(t *testing.T) {
 		w := newWorld(t)
 		ctx := WithDeployScope(context.Background(), "stdio")
+		beforeBytes, err := os.ReadFile(state.DefaultPath(w.dir))
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		// Call 1 to ListFloatingIPs is inside Preview 1.
 		prevText, prevErr := w.r.handlers["deploy"](ctx, map[string]any{})
 		_, tok1 := assertPreview(t, prevText, prevErr, baseFIP)
 
-		// Call 2 is inside deployFloatingIPChangedSincePreview (still sees baseFIP free
-		// and passes WithExpectedFIP into eng.Deploy). Call 3 is inside eng.Deploy's
-		// giveFloatingIP right before POST /floating-ips -> occupy baseFIP there.
+		// Call 2 is inside deployFloatingIPChangedSincePreview, Call 3 is inside
+		// eng.Deploy's pre-check (InspectVMFloatingIP), and Call 4 is inside
+		// eng.Deploy's giveFloatingIP right before POST /floating-ips -> occupy
+		// baseFIP on Call 4 so we exercise the final pre-POST guard.
 		var injected atomic.Bool
 		w.cloud.hookMu.Lock()
 		w.cloud.onListFIPs = func(call int) {
-			if call == 3 && injected.CompareAndSwap(false, true) {
+			if call == 4 && injected.CompareAndSwap(false, true) {
 				occupyBaseFIP(w.cloud)
 			}
 		}
@@ -2177,7 +2190,7 @@ func TestMCPDeploy_PendingRecoveryFIPConsent(t *testing.T) {
 		// Case 4: FIP changes right before POST -> refuses before CreateFloatingIP, returns updated preview.
 		driftText, driftErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
 		if !injected.Load() {
-			t.Fatal("expected pre-POST ListFloatingIPs injection to fire inside giveFloatingIP")
+			t.Fatal("expected pre-POST ListFloatingIPs injection to fire inside giveFloatingIP (call 4)")
 		}
 		driftObj, tok2 := assertPreview(t, driftText, driftErr, nextFIP)
 		if tok2 == tok1 {
@@ -2186,8 +2199,23 @@ func TestMCPDeploy_PendingRecoveryFIPConsent(t *testing.T) {
 		if warn, _ := driftObj["warning"].(string); warn == "" {
 			t.Fatalf("expected non-empty pre-POST FIP change warning: %s", driftText)
 		}
-		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 0 || w.dep.uploads.Load() != 0 {
-			t.Fatalf("pre-POST FIP drift performed writes: vms=%d fips=%d uploads=%d", vms, fips, w.dep.uploads.Load())
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 0 || w.cloud.mutatingCallCount() != 0 || w.dep.uploads.Load() != 0 {
+			t.Fatalf("pre-POST FIP drift performed writes: vms=%d fips=%d mutations=%d uploads=%d", vms, fips, w.cloud.mutatingCallCount(), w.dep.uploads.Load())
+		}
+		afterDriftBytes, err := os.ReadFile(state.DefaultPath(w.dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(beforeBytes, afterDriftBytes) {
+			t.Fatalf("pre-POST FIP drift mutated state.json:\nbefore: %s\nafter:  %s", beforeBytes, afterDriftBytes)
+		}
+		sfDrift, err := state.Read(state.DefaultPath(w.dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sfDrift.AllPendingEngineDeployAttempts()) != 1 || len(sfDrift.Deployments) != 0 {
+			t.Fatalf("pre-POST FIP drift closed pending attempt prematurely: attempts=%d deployments=%d",
+				len(sfDrift.AllPendingEngineDeployAttempts()), len(sfDrift.Deployments))
 		}
 
 		// Case 5 (after pre-POST drift): re-confirming updated preview allocates the approved nextFIP.
@@ -2586,6 +2614,58 @@ func TestMCPDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 			t.Fatalf("recovered deployment = %+v, want vm=%s fip=%s", rec, vmID, fip009)
 		}
 	})
+
+	t.Run("held_fip_card_ip_changed_with_same_id_and_local_receipt", func(t *testing.T) {
+		w := newWorld(t, fip009, "203.0.113.9", false)
+		ctx := WithDeployScope(context.Background(), "stdio")
+		beforeBytes, err := os.ReadFile(state.DefaultPath(w.dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		prevText, prevErr := w.r.handlers["deploy"](ctx, map[string]any{})
+		if !prevErr {
+			t.Fatalf("preview unexpectedly succeeded: %s", prevText)
+		}
+		prevObj := decode(t, prevText)
+		tok1, _ := prevObj["preview_token"].(string)
+		if len(tok1) != 32 || prevObj["vm_ip"] != "203.0.113.9" {
+			t.Fatalf("preview = %s, want token and vm_ip=203.0.113.9", prevText)
+		}
+
+		// Change ONLY the cloud FIP card IP (203.0.113.9 -> 203.0.113.10) while
+		// keeping fip009 UUID and local state.json receipt completely unchanged.
+		w.cloud.faultCloud.mu.Lock()
+		w.cloud.faultCloud.fips = makeFaultFIPs(fip009, "203.0.113.10", false)
+		w.cloud.faultCloud.mu.Unlock()
+
+		refusedText, refusedErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		tok2 := assertRefusedNoWrites(t, w, refusedText, refusedErr, tok1)
+		if gotIP := decode(t, refusedText)["vm_ip"]; gotIP != "203.0.113.10" {
+			t.Fatalf("refreshed preview vm_ip = %v, want 203.0.113.10: %s", gotIP, refusedText)
+		}
+		if afterBytes, rerr := os.ReadFile(state.DefaultPath(w.dir)); rerr != nil || !bytes.Equal(beforeBytes, afterBytes) {
+			t.Fatalf("refusal mutated state.json: err=%v", rerr)
+		}
+
+		// Re-confirming the refreshed preview commits the confirmed 203.0.113.10.
+		okText, okErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok2})
+		if okErr || decode(t, okText)["status"] != "ok" {
+			t.Fatalf("re-confirm after cloud FIP IP change failed: %s (err=%t)", okText, okErr)
+		}
+		if vms, fips := w.cloud.createCallCounts(); vms != 0 || fips != 0 || w.dep.uploads.Load() != 1 {
+			t.Fatalf("re-confirm counts = (vms=%d, fips=%d, uploads=%d), want (0, 0, 1)", vms, fips, w.dep.uploads.Load())
+		}
+		sf, err := state.Read(state.DefaultPath(w.dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := sf.ActiveComposeDeployment()
+		if len(sf.AllPendingEngineDeployAttempts()) != 0 || rec == nil || rec.FloatingIPID != fip009 || rec.VMIP != "203.0.113.10" {
+			t.Fatalf("recovered state = (attempts=%d rec=%+v), want 0 attempts and fip=%s ip=203.0.113.10",
+				len(sf.AllPendingEngineDeployAttempts()), rec, fip009)
+		}
+	})
 }
 
 // MCP deploy with an unhandled lost_floating_ips receipt (answered=true,
@@ -2706,92 +2786,118 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 
 	for _, answeredMode := range []string{"true", "false", "omitted"} {
 		for _, scenario := range []string{"A02-U_auto_to_existing", "A03-U_auto_to_auto_r1", "A05-U_existing_to_auto"} {
-			t.Run(answeredMode+"/"+scenario, func(t *testing.T) {
-				var initFIPs []faultFIP
-				if scenario == "A05-U_existing_to_auto" {
-					initFIPs = []faultFIP{{
-						ID:          fipLostID,
-						Name:        baseFIP,
-						Description: lostAttempt,
-						IP:          "203.0.113.154",
-						State:       "available",
-					}}
-				}
-				r, cloud, dep, dir, beforeBytes := setupWorld(t, answeredMode, initFIPs)
-				ctx := WithDeployScope(context.Background(), "stdio")
+			for _, stage := range []string{"before_confirm", "right_before_post"} {
+				t.Run(answeredMode+"/"+scenario+"/"+stage, func(t *testing.T) {
+					var initFIPs []faultFIP
+					if scenario == "A05-U_existing_to_auto" {
+						initFIPs = []faultFIP{{
+							ID:          fipLostID,
+							Name:        baseFIP,
+							Description: lostAttempt,
+							IP:          "203.0.113.154",
+							State:       "available",
+						}}
+					}
+					r, cloud, dep, dir, beforeBytes := setupWorld(t, answeredMode, initFIPs)
+					ctx := WithDeployScope(context.Background(), "stdio")
 
-				// 1. Unconfirmed MCP deploy preview must be strictly read-only on state.json.
-				prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
-				if !prevErr {
-					t.Fatalf("preview unexpectedly succeeded: %s", prevText)
-				}
-				prevObj := decode(t, prevText)
-				tok1, _ := prevObj["preview_token"].(string)
-				if prevObj["status"] != "confirmation_required" || len(tok1) != 32 {
-					t.Fatalf("preview missing confirmation_required/token: %s", prevText)
-				}
-				afterPreviewBytes, err := os.ReadFile(state.DefaultPath(dir))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(beforeBytes, afterPreviewBytes) {
-					t.Fatalf("MCP deploy preview mutated state.json (%s/%s):\nbefore: %s\nafter:  %s", answeredMode, scenario, beforeBytes, afterPreviewBytes)
-				}
+					// 1. Unconfirmed MCP deploy preview must be strictly read-only on state.json.
+					prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
+					if !prevErr {
+						t.Fatalf("preview unexpectedly succeeded: %s", prevText)
+					}
+					prevObj := decode(t, prevText)
+					tok1, _ := prevObj["preview_token"].(string)
+					if prevObj["status"] != "confirmation_required" || len(tok1) != 32 {
+						t.Fatalf("preview missing confirmation_required/token: %s", prevText)
+					}
+					afterPreviewBytes, err := os.ReadFile(state.DefaultPath(dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(beforeBytes, afterPreviewBytes) {
+						t.Fatalf("MCP deploy preview mutated state.json (%s/%s/%s):\nbefore: %s\nafter:  %s", answeredMode, scenario, stage, beforeBytes, afterPreviewBytes)
+					}
 
-				// 2. Apply scenario drift between preview and confirm.
-				cloud.faultCloud.mu.Lock()
-				switch scenario {
-				case "A02-U_auto_to_existing":
-					cloud.faultCloud.fips = []faultFIP{{
-						ID:          fipLostID,
-						Name:        baseFIP,
-						Description: lostAttempt,
-						IP:          "203.0.113.154",
-						State:       "available",
-					}}
-				case "A03-U_auto_to_auto_r1":
-					nextName := provision.NextFIPName(baseFIP, 1)
-					cloud.faultCloud.fips = []faultFIP{{
-						ID:    "fip-occupied-r1",
-						Name:  nextName,
-						IP:    "203.0.113.155",
-						State: "in_use",
-						VMID:  "vm-unrelated",
-					}}
-				case "A05-U_existing_to_auto":
-					cloud.faultCloud.fips = nil
-				}
-				cloud.faultCloud.mu.Unlock()
+					applyDrift := func() {
+						cloud.faultCloud.mu.Lock()
+						switch scenario {
+						case "A02-U_auto_to_existing":
+							cloud.faultCloud.fips = []faultFIP{{
+								ID:          fipLostID,
+								Name:        baseFIP,
+								Description: lostAttempt,
+								IP:          "203.0.113.154",
+								State:       "available",
+							}}
+						case "A03-U_auto_to_auto_r1":
+							nextName := provision.NextFIPName(baseFIP, 1)
+							cloud.faultCloud.fips = []faultFIP{{
+								ID:    "fip-occupied-r1",
+								Name:  nextName,
+								IP:    "203.0.113.155",
+								State: "in_use",
+								VMID:  "vm-unrelated",
+							}}
+						case "A05-U_existing_to_auto":
+							cloud.faultCloud.fips = nil
+						}
+						cloud.faultCloud.mu.Unlock()
+					}
 
-				// 3. Stale token confirm must refuse with 0 cloud writes, 0 local recovery,
-				// byte-for-byte unchanged state.json, and a fresh preview_token.
-				refusedText, refusedErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
-				if !refusedErr {
-					t.Fatalf("stale confirm succeeded: %s", refusedText)
-				}
-				refusedObj := decode(t, refusedText)
-				tok2, _ := refusedObj["preview_token"].(string)
-				if refusedObj["status"] != "confirmation_required" || len(tok2) != 32 || tok2 == tok1 {
-					t.Fatalf("refusal missing fresh 32-hex token (prev=%q, got=%q): %s", tok1, tok2, refusedText)
-				}
-				if cloud.mutatingCallCount() != 0 || dep.uploads.Load() != 0 {
-					t.Fatalf("refusal performed writes/SSH: mutations=%d calls=%v uploads=%d", cloud.mutatingCallCount(), cloud.callLog(), dep.uploads.Load())
-				}
-				afterConfirmBytes, err := os.ReadFile(state.DefaultPath(dir))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(beforeBytes, afterConfirmBytes) {
-					t.Fatalf("refusal mutated state.json (%s/%s):\nbefore: %s\nafter:  %s", answeredMode, scenario, beforeBytes, afterConfirmBytes)
-				}
-				sf, err := state.Read(state.DefaultPath(dir))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 {
-					t.Fatalf("premature local recovery on refusal: attempts=%d deployments=%d", len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments))
-				}
-			})
+					var injected atomic.Bool
+					if stage == "before_confirm" {
+						applyDrift()
+					} else {
+						// Call 1: preview; Call 2: deployFloatingIPChangedSincePreview;
+						// Call 3: eng.Deploy pre-check InspectVMFloatingIP;
+						// Call 4: giveFloatingIP final ListFloatingIPs right before POST/Attach.
+						cloud.hookMu.Lock()
+						cloud.onListFIPs = func(call int) {
+							if call == 4 && injected.CompareAndSwap(false, true) {
+								applyDrift()
+							}
+						}
+						cloud.hookMu.Unlock()
+					}
+
+					// 3. Stale token confirm must refuse with 0 cloud writes, 0 local recovery,
+					// byte-for-byte unchanged state.json, and a fresh preview_token.
+					refusedText, refusedErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+					if stage == "right_before_post" && !injected.Load() {
+						t.Fatalf("expected call-4 ListFloatingIPs drift inside giveFloatingIP (%s/%s)", answeredMode, scenario)
+					}
+					if !refusedErr {
+						t.Fatalf("stale confirm succeeded: %s", refusedText)
+					}
+					refusedObj := decode(t, refusedText)
+					tok2, _ := refusedObj["preview_token"].(string)
+					if refusedObj["status"] != "confirmation_required" || len(tok2) != 32 || tok2 == tok1 {
+						t.Fatalf("refusal missing fresh 32-hex token (prev=%q, got=%q): %s", tok1, tok2, refusedText)
+					}
+					if cloud.mutatingCallCount() != 0 || dep.uploads.Load() != 0 {
+						t.Fatalf("refusal performed writes/SSH: mutations=%d calls=%v uploads=%d", cloud.mutatingCallCount(), cloud.callLog(), dep.uploads.Load())
+					}
+					afterConfirmBytes, err := os.ReadFile(state.DefaultPath(dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(beforeBytes, afterConfirmBytes) {
+						t.Fatalf("refusal mutated state.json (%s/%s/%s):\nbefore: %s\nafter:  %s", answeredMode, scenario, stage, beforeBytes, afterConfirmBytes)
+					}
+					sf, err := state.Read(state.DefaultPath(dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 {
+						t.Fatalf("premature local recovery on refusal: attempts=%d deployments=%d", len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments))
+					}
+					wantAnswered := answeredMode == "true"
+					if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].Answered != wantAnswered {
+						t.Fatalf("lost_floating_ips answered changed on refusal: %+v, want Answered=%t", sf.LostFloatingIPs, wantAnswered)
+					}
+				})
+			}
 		}
 
 		if answeredMode != "true" {
@@ -2828,4 +2934,127 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 			})
 		}
 	}
+
+	// Temporary ListFloatingIPs unavailability at pre-check (call 3)
+	// or giveFloatingIP (call 4) must refuse BEFORE commitReconciledDeploy and
+	// before mutating lost_floating_ips[].answered.
+	for _, failCall := range []int{3, 4} {
+		t.Run(fmt.Sprintf("list_unavailable_call_%d_refuses_without_commit", failCall), func(t *testing.T) {
+			r, cloud, dep, dir, beforeBytes := setupWorld(t, "false", nil)
+			ctx := WithDeployScope(context.Background(), "stdio")
+
+			prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
+			if !prevErr {
+				t.Fatalf("preview unexpectedly succeeded: %s", prevText)
+			}
+			tok1, _ := decode(t, prevText)["preview_token"].(string)
+
+			var failedOnce atomic.Bool
+			cloud.hookMu.Lock()
+			cloud.onListFIPsErr = func(call int) error {
+				if call == failCall && failedOnce.CompareAndSwap(false, true) {
+					return clierrors.New(clierrors.CodeAPIUnreachable, "temporary FIP list outage", "")
+				}
+				return nil
+			}
+			cloud.hookMu.Unlock()
+
+			refusedText, refusedErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+			if !failedOnce.Load() {
+				t.Fatalf("expected ListFloatingIPs outage injection on call %d", failCall)
+			}
+			if !refusedErr {
+				t.Fatalf("confirm during FIP list outage unexpectedly succeeded: %s", refusedText)
+			}
+			refusedObj := decode(t, refusedText)
+			tok2, _ := refusedObj["preview_token"].(string)
+			if refusedObj["status"] != "confirmation_required" || len(tok2) != 32 || tok2 == tok1 {
+				t.Fatalf("refusal = %s, want confirmation_required with fresh preview_token", refusedText)
+			}
+			if cloud.mutatingCallCount() != 0 || dep.uploads.Load() != 0 {
+				t.Fatalf("outage refusal performed writes: mutations=%d uploads=%d", cloud.mutatingCallCount(), dep.uploads.Load())
+			}
+			if afterBytes, err := os.ReadFile(state.DefaultPath(dir)); err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+				t.Fatalf("outage refusal mutated state.json: err=%v\nbefore: %s\nafter:  %s", err, beforeBytes, afterBytes)
+			}
+			sf, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 || sf.LostFloatingIPs[0].Answered {
+				t.Fatalf("state after outage refusal = (attempts=%d deployments=%d answered=%t), want (1, 0, false)",
+					len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments), sf.LostFloatingIPs[0].Answered)
+			}
+		})
+	}
+
+	// When a previously shown LostFIPAsk disappears while the selected FIP name
+	// stays identical, symmetric LostFIPAsk comparison refuses with confirmation_required,
+	// 0 POST FIP, open deploy_attempts, empty deployments.
+	t.Run("lost_fip_ask_disappeared_with_same_fip_choice_refuses", func(t *testing.T) {
+		// Occupy baseFIP in cloud so even if the lost_floating_ips mark is marked
+		// answered (making LostFIPAsk disappear: non-empty -> empty), FreeName
+		// still selects the exact same nextName (fip-<vmID>-r1).
+		r, cloud, dep, dir, _ := setupWorld(t, "false", []faultFIP{{
+			ID:    "fip-unrelated-base",
+			Name:  baseFIP,
+			IP:    "203.0.113.199",
+			State: "in_use",
+			VMID:  "vm-unrelated",
+		}})
+		ctx := WithDeployScope(context.Background(), "stdio")
+
+		prevText, prevErr := r.handlers["deploy"](ctx, map[string]any{})
+		if !prevErr {
+			t.Fatalf("preview unexpectedly succeeded: %s", prevText)
+		}
+		prevObj := decode(t, prevText)
+		tok1, _ := prevObj["preview_token"].(string)
+		wantName := provision.NextFIPName(baseFIP, 1)
+		if prevObj["floating_ip_name"] != wantName {
+			t.Fatalf("preview floating_ip_name = %v, want %q: %s", prevObj["floating_ip_name"], wantName, prevText)
+		}
+
+		// Mark lost_floating_ips[0].answered=true on disk during call 2 (inside
+		// deployFloatingIPChangedSincePreview after it already read state.json)
+		// so deployFloatingIPChangedSincePreview passes through to Engine.Deploy,
+		// and Engine.Deploy's own symmetric LostFIPAsk check must catch the
+		// non-empty -> empty transition even though the FIP name (wantName) is unchanged.
+		var flipped atomic.Bool
+		cloud.hookMu.Lock()
+		cloud.onListFIPs = func(call int) {
+			if call == 2 && flipped.CompareAndSwap(false, true) {
+				sf, err := state.Read(state.DefaultPath(dir))
+				if err == nil && len(sf.LostFloatingIPs) == 1 {
+					sf.LostFloatingIPs[0].Answered = true
+					_ = state.Write(state.DefaultPath(dir), sf)
+				}
+			}
+		}
+		cloud.hookMu.Unlock()
+
+		refusedText, refusedErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+		if !flipped.Load() {
+			t.Fatal("expected LostFIPAsk disappearance injection to fire on call 2 before Engine.Deploy")
+		}
+		if !refusedErr {
+			t.Fatalf("confirm after LostFIPAsk disappeared unexpectedly succeeded: %s", refusedText)
+		}
+		refusedObj := decode(t, refusedText)
+		tok2, _ := refusedObj["preview_token"].(string)
+		if refusedObj["status"] != "confirmation_required" || len(tok2) != 32 || tok2 == tok1 {
+			t.Fatalf("refusal = %s, want confirmation_required with fresh preview_token", refusedText)
+		}
+		if cloud.mutatingCallCount() != 0 || dep.uploads.Load() != 0 {
+			t.Fatalf("LostFIPAsk disappearance performed writes: mutations=%d calls=%v uploads=%d", cloud.mutatingCallCount(), cloud.callLog(), dep.uploads.Load())
+		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 {
+			t.Fatalf("state after LostFIPAsk disappearance = (attempts=%d deployments=%d), want (1, 0)",
+				len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments))
+		}
+	})
 }
