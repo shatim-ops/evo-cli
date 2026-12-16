@@ -38,7 +38,7 @@ func FindCreatedVM(cloud CloudAPI, projectID, name string, since time.Time, desc
 	}
 	var found *VM
 	for _, vm := range vms {
-		if vm == nil || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
+		if vm == nil || !vm.MatchesProject(projectID) || vm.ID == "" || vm.Name != name || !MadeSince(vm, since) {
 			continue
 		}
 		if len(description) == 0 || description[0] == "" {

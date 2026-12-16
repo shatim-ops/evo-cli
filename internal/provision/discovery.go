@@ -487,14 +487,17 @@ func (a *CloudRuAdapter) ListVMsInProject(ctx context.Context, projectID string)
 	if err != nil {
 		return nil, err
 	}
-	if complete {
-		for _, vm := range vms {
-			if vm == nil || strings.TrimSpace(vm.ID) == "" {
-				return nil, invalidListPage(path)
-			}
+	filtered := make([]*VM, 0, len(vms))
+	for _, vm := range vms {
+		if complete && (vm == nil || strings.TrimSpace(vm.ID) == "") {
+			return nil, invalidListPage(path)
 		}
+		if vm != nil && !vm.MatchesProject(projectID) {
+			continue
+		}
+		filtered = append(filtered, vm)
 	}
-	return vms, nil
+	return filtered, nil
 }
 
 // DeleteVMInProject deletes a VM by ID, passing project_id.

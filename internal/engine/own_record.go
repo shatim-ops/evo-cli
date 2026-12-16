@@ -314,7 +314,13 @@ func (e *Engine) cleanupVMsInProject(ctx context.Context, project string) (map[s
 	}
 	listed := make(map[string]bool, len(vms))
 	for _, vm := range vms {
-		if vm == nil || vm.ID == "" || listed[vm.ID] {
+		if vm == nil || vm.ID == "" {
+			return nil, clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
+		}
+		if !vm.MatchesProject(project) {
+			continue
+		}
+		if listed[vm.ID] {
 			return nil, clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
 		}
 		listed[vm.ID] = true

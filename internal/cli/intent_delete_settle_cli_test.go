@@ -488,8 +488,12 @@ func TestIntent_CutProvisionClosedByVMDeleteByUUID_CLIAndMCP(t *testing.T) {
 		if code != 0 || !strings.Contains(out, `"ok"`) {
 			t.Fatalf("vm delete failed (code %d):\nstdout: %s\nstderr: %s", code, out, errOut)
 		}
-		if strings.Contains(out, `"cleanup_pending"`) {
-			t.Fatalf("expected clean vm delete without cleanup_pending, got:\n%s", out)
+		var delOut map[string]any
+		if err := json.Unmarshal([]byte(out), &delOut); err != nil {
+			t.Fatalf("vm delete invalid JSON: %v\nstdout: %s", err, out)
+		}
+		if cp, ok := delOut["cleanup_pending"].(bool); !ok || cp {
+			t.Fatalf("expected clean vm delete with cleanup_pending=false, got:\n%s", out)
 		}
 		assertReceiptFilesAbsent(t, dir, recID)
 		if left := intent.Pending(dir); len(left) != 0 {
@@ -1240,8 +1244,12 @@ func TestIntent_AcceptedProvisionWaitFalseClosedByVMDelete_CLIAndMCP(t *testing.
 			if code != 0 || !strings.Contains(out, `"ok"`) {
 				t.Fatalf("vm delete failed (code %d):\nstdout: %s\nstderr: %s", code, out, errOut)
 			}
-			if strings.Contains(out, `"cleanup_pending"`) {
-				t.Fatalf("expected clean vm delete without cleanup_pending, got:\n%s", out)
+			var delOut map[string]any
+			if err := json.Unmarshal([]byte(out), &delOut); err != nil {
+				t.Fatalf("vm delete invalid JSON: %v\nstdout: %s", err, out)
+			}
+			if cp, ok := delOut["cleanup_pending"].(bool); !ok || cp {
+				t.Fatalf("expected clean vm delete with cleanup_pending=false, got:\n%s", out)
 			}
 			assertReceiptFilesAbsent(t, dir, recID)
 			if left := intent.Pending(dir); len(left) != 0 {

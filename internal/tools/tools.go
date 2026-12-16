@@ -3600,6 +3600,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			idScan.markInvalid()
 			continue
 		}
+		if !v.MatchesProject(projectID) {
+			continue
+		}
 		if vmID != "" {
 			if idScan.observe(v.ID, true) {
 				matchedTargets = append(matchedTargets, v)
@@ -4152,7 +4155,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if !alreadyGone && target.Name != "" {
 		sameName := 0
 		for _, v := range vms {
-			if v.Name == target.Name {
+			if v != nil && v.MatchesProject(projectID) && v.Name == target.Name {
 				sameName++
 			}
 		}

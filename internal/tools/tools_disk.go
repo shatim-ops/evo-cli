@@ -66,6 +66,9 @@ func (s *Registry) listedVM(ctx context.Context, tool, ref, projectID string) (*
 	}
 	var found []*provision.VM
 	for _, v := range vms {
+		if v == nil || !v.MatchesProject(projectID) {
+			continue
+		}
 		if v.ID == ref || v.Name == ref {
 			found = append(found, v)
 		}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // VM represents a Cloud.ru virtual machine.
@@ -24,6 +25,7 @@ type VM struct {
 	// arbitrary text written by another caller and is never exported.
 	CreationDescription string `json:"-"`
 	ID                  string `json:"id"`
+	ProjectID           string `json:"project_id,omitempty"`
 	Name                string `json:"name"`
 	Status              string `json:"state"` // running, stopped, error, creating
 	FlavorID            string `json:"flavor_id"`
@@ -135,6 +137,24 @@ func (v *VM) ZoneID() string {
 		return v.AvailabilityZone.ID
 	}
 	return ""
+}
+
+// MatchesProject reports whether the VM's explicitly reported project_id (if
+// any) matches projectID. When v.ProjectID is empty after trimming whitespace,
+// it returns true so mocks and responses that omit project_id keep working.
+func (v *VM) MatchesProject(projectID string) bool {
+	if v == nil {
+		return false
+	}
+	got := strings.TrimSpace(v.ProjectID)
+	if got == "" {
+		return true
+	}
+	want := strings.TrimSpace(projectID)
+	if want == "" {
+		return false
+	}
+	return projectscope.Canonical(got) == projectscope.Canonical(want)
 }
 
 // CreateVMRequest contains parameters for VM creation (v1.1 schema).

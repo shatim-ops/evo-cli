@@ -20,6 +20,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -563,4 +564,140 @@ func TestDestroyTargeted_RefusedForGoodNamesTheWayOutAndTheFIP(t *testing.T) {
 		t.Errorf("refused VM deletion with release_ip=false: %s, address deletes=%d", text, cloud.fipTries)
 	}
 
+}
+
+type foreignProjectVMCloud struct {
+	provision.CloudAPI
+	vms         []*provision.VM
+	deleteCalls int
+	detailCalls int
+}
+
+func (*foreignProjectVMCloud) SetToken(string) {}
+func (*foreignProjectVMCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	return nil, nil
+}
+func (*foreignProjectVMCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+func (*foreignProjectVMCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	return nil, nil
+}
+func (c *foreignProjectVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return c.vms, nil
+}
+func (c *foreignProjectVMCloud) DeleteVMInProject(context.Context, string, string) error {
+	c.deleteCalls++
+	return nil
+}
+func (c *foreignProjectVMCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+}
+func (c *foreignProjectVMCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	c.detailCalls++
+	return &provision.VMDetail{ID: "unexpected"}, nil
+}
+
+func TestDestroy_AllowProjectRejectsForeignProjectVMRow(t *testing.T) {
+	const (
+		allowedProj = "00000000-0000-4000-8000-000000000001"
+		foreignProj = "00000000-0000-4000-8000-000000000002"
+		foreignVMID = "0000a1a1-0000-4000-8000-0000000000f2"
+		omittedVMID = "0000a1a1-0000-4000-8000-0000000000a1"
+	)
+	cloud := &foreignProjectVMCloud{
+		vms: []*provision.VM{
+			{
+				ID:         foreignVMID,
+				ProjectID:  "  " + foreignProj + "  ",
+				Name:       "foreign-secret-vm",
+				Status:     "running",
+				FloatingIP: "198.51.100.77",
+			},
+			{
+				ID:     omittedVMID,
+				Name:   "allowed-no-project-id",
+				Status: "running",
+			},
+		},
+	}
+	dir := t.TempDir()
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		return &engine.Engine{
+			Config:   config.Config{ProjectID: allowedProj, KeyID: "k", Secret: "s"},
+			Auth:     staticToken{},
+			Cloud:    cloud,
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: dir,
+		}, nil
+	})
+	r.SetStateDir(dir)
+	r.SetProjectPolicy(projectscope.New([]string{allowedProj}))
+	r.SetProjectBound()
+
+	destroyTool, ok := r.Lookup("destroy")
+	if !ok {
+		t.Fatal("destroy tool missing")
+	}
+	for _, tc := range []struct {
+		label string
+		args  map[string]any
+		leaks []string
+	}{
+		{
+			label: "destroy_by_vm_id_confirmed",
+			args:  map[string]any{"vm_id": foreignVMID, "confirmed": true},
+			leaks: []string{"foreign-secret-vm", foreignProj, "198.51.100.77"},
+		},
+		{
+			label: "destroy_by_vm_id_preview",
+			args:  map[string]any{"vm_id": foreignVMID},
+			leaks: []string{"foreign-secret-vm", foreignProj, "198.51.100.77"},
+		},
+		{
+			label: "destroy_by_name_confirmed",
+			args:  map[string]any{"name": "foreign-secret-vm", "confirmed": true},
+			leaks: []string{foreignVMID, foreignProj, "198.51.100.77"},
+		},
+	} {
+		text, isErr := destroyTool.Handler(context.Background(), tc.args)
+		var out map[string]any
+		if !isErr || json.Unmarshal([]byte(text), &out) != nil || out["reason"] != clerrors.CodeNotFound {
+			t.Fatalf("%s: got isErr=%v text=%s, want NOT_FOUND", tc.label, isErr, text)
+		}
+		for _, leak := range tc.leaks {
+			if strings.Contains(text, leak) {
+				t.Fatalf("%s: response leaked %q: %s", tc.label, leak, text)
+			}
+		}
+	}
+	if cloud.deleteCalls != 0 {
+		t.Fatalf("foreign VM triggered %d DELETE calls, want 0", cloud.deleteCalls)
+	}
+
+	vmGetTool, ok := r.Lookup("vm_get")
+	if !ok {
+		t.Fatal("vm_get tool missing")
+	}
+	text, isErr := vmGetTool.Handler(context.Background(), map[string]any{"vm_id": foreignVMID})
+	var getOut map[string]any
+	if !isErr || json.Unmarshal([]byte(text), &getOut) != nil || getOut["reason"] != clerrors.CodeNotFound {
+		t.Fatalf("vm_get foreign VM: got isErr=%v text=%s, want NOT_FOUND", isErr, text)
+	}
+	if cloud.detailCalls != 0 {
+		t.Fatalf("vm_get foreign VM called GetVMDetail %d times, want 0", cloud.detailCalls)
+	}
+
+	vmListTool, ok := r.Lookup("vm_list")
+	if !ok {
+		t.Fatal("vm_list tool missing")
+	}
+	listText, listErr := vmListTool.Handler(context.Background(), nil)
+	if listErr || strings.Contains(listText, foreignVMID) || strings.Contains(listText, "foreign-secret-vm") {
+		t.Fatalf("vm_list leaked foreign VM: err=%v text=%s", listErr, listText)
+	}
+	if !strings.Contains(listText, omittedVMID) {
+		t.Fatalf("vm_list dropped VM with empty project_id: %s", listText)
+	}
 }

@@ -397,7 +397,7 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 	if err != nil {
 		return nil, err
 	}
-	if !slices.ContainsFunc(vms, func(v *provision.VM) bool { return v.ID == id }) {
+	if !slices.ContainsFunc(vms, func(v *provision.VM) bool { return v != nil && v.MatchesProject(eng.Config.ProjectID) && v.ID == id }) {
 		return nil, backupSourceElsewhere("VM", "ВМ", id, eng.Config.ProjectID)
 	}
 	disks, err := eng.Cloud.ListDisks(ctx, eng.Config.ProjectID)

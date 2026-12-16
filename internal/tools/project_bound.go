@@ -676,6 +676,9 @@ func vmOwnerKind() *ownerKind {
 		vms, err := eng.Cloud.ListVMsInProject(ctx, eng.Config.ProjectID)
 		ids := make([]string, 0, len(vms))
 		for _, v := range vms {
+			if v == nil || !v.MatchesProject(eng.Config.ProjectID) {
+				continue
+			}
 			ids = append(ids, v.ID)
 		}
 		return ids, err

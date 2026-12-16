@@ -2736,7 +2736,13 @@ func (s *Registry) stackVMGone(ctx context.Context, project, id string) bool {
 		return false
 	}
 	for _, vm := range vms {
-		if vm == nil || !projectscope.IsUUID(vm.ID) || strings.EqualFold(vm.ID, id) {
+		if vm == nil || !projectscope.IsUUID(vm.ID) {
+			return false
+		}
+		if !vm.MatchesProject(project) {
+			continue
+		}
+		if strings.EqualFold(vm.ID, id) {
 			return false
 		}
 	}

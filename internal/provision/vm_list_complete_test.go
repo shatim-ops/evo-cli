@@ -139,3 +139,54 @@ func TestListVMsInProject_WithCompleteListMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestListVMsInProject_FiltersForeignProjectID(t *testing.T) {
+	const (
+		allowedProject = "00000000-0000-4000-8000-0000000000aa"
+		foreignProject = "00000000-0000-4000-8000-0000000000ff"
+		vmAllowedID    = "00000019-1111-4111-8111-000000000401"
+		vmUpperID      = "00000019-1111-4111-8111-000000000402"
+		vmEmptyProjID  = "00000019-1111-4111-8111-000000000403"
+		vmForeignID    = "00000019-1111-4111-8111-000000000404"
+		vmForeignPadID = "00000019-1111-4111-8111-000000000405"
+	)
+	body := `{"items":[` +
+		`{"id":"` + vmAllowedID + `","name":"vm-allowed","state":"running","project_id":"` + allowedProject + `"},` +
+		`{"id":"` + vmUpperID + `","name":"vm-upper","state":"running","project_id":"  00000000-0000-4000-8000-0000000000AA  "},` +
+		`{"id":"` + vmEmptyProjID + `","name":"vm-empty-proj","state":"running"},` +
+		`{"id":"` + vmForeignID + `","name":"vm-foreign","state":"running","project_id":"` + foreignProject + `"},` +
+		`{"id":"` + vmForeignPadID + `","name":"vm-foreign-pad","state":"running","project_id":"  ` + foreignProject + `  "}` +
+		`],"total":5}`
+
+	for _, strict := range []bool{false, true} {
+		srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/api/v1/vms" || r.URL.Query().Get("project_id") != allowedProject {
+				t.Errorf("unexpected request: %s %s", r.Method, r.URL.String())
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		})
+		ctx := t.Context()
+		if strict {
+			ctx = WithCompleteList(ctx)
+		}
+		got, err := adapter.ListVMsInProject(ctx, allowedProject)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("strict=%v: unexpected err=%v", strict, err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("strict=%v: got %d VMs (%+v), want 3 (allowed, uppercase-allowed, omitted)", strict, len(got), got)
+		}
+		wantIDs := map[string]bool{vmAllowedID: true, vmUpperID: true, vmEmptyProjID: true}
+		for _, vm := range got {
+			if !wantIDs[vm.ID] {
+				t.Fatalf("strict=%v: unexpected VM returned: %+v", strict, vm)
+			}
+			delete(wantIDs, vm.ID)
+		}
+		if len(wantIDs) != 0 {
+			t.Fatalf("strict=%v: missing expected VMs: %v", strict, wantIDs)
+		}
+	}
+}

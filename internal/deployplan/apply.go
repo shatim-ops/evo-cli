@@ -892,7 +892,7 @@ func findVMByName(ctx context.Context, cloud provision.CloudAPI, projectID, name
 		return nil, err
 	}
 	for _, v := range vms {
-		if v.Name == name {
+		if v != nil && v.MatchesProject(projectID) && v.Name == name {
 			return v, nil
 		}
 	}

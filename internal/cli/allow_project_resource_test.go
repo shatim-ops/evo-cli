@@ -269,3 +269,163 @@ func TestAllowProject_DeniedTargetLeavesSharedRecordsUntouched(t *testing.T) {
 		})
 	}
 }
+
+func TestAllowProject_ForeignProjectVMRowInComputeList(t *testing.T) {
+	const (
+		foreignVMID   = "00000000-0000-4000-8000-0000000000f9"
+		foreignVMName = "foreign-secret-vm"
+		foreignFIP    = "198.51.100.77"
+		allowedVMID   = "00000000-0000-4000-8000-0000000000a9"
+		allowedVMName = "allowed-omitted-project-vm"
+	)
+
+	setupCLI(t)
+	saveProfile(t, "default", allowedProject)
+
+	var (
+		mu             sync.Mutex
+		deleteRequests []string
+		vmDeleted      bool
+	)
+	base := httpretry.DefaultBase
+	httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(r.URL.Hostname(), ".cloud.ru") {
+			return base.RoundTrip(r)
+		}
+		mu.Lock()
+		if r.Method == http.MethodDelete {
+			deleteRequests = append(deleteRequests, r.Method+" "+r.URL.String())
+		}
+		deleted := vmDeleted
+		mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Host != "compute.api.cloud.ru":
+			http.Error(rec, "unexpected host "+r.URL.Host, http.StatusInternalServerError)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+			items := []map[string]any{
+				{
+					"id":          foreignVMID,
+					"name":        foreignVMName,
+					"state":       "running",
+					"project_id":  " " + otherProject + " ",
+					"floating_ip": foreignFIP,
+				},
+			}
+			if !deleted {
+				items = append(items, map[string]any{
+					"id":    allowedVMID,
+					"name":  allowedVMName,
+					"state": "running",
+				})
+			}
+			_ = json.NewEncoder(rec).Encode(map[string]any{"items": items, "total": len(items)})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+allowedVMID:
+			mu.Lock()
+			vmDeleted = true
+			mu.Unlock()
+			rec.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+allowedVMID:
+			if deleted {
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			} else {
+				_ = json.NewEncoder(rec).Encode(map[string]any{"id": allowedVMID, "name": allowedVMName, "state": "running"})
+			}
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/security-groups" || r.URL.Path == "/api/v1/interfaces" || r.URL.Path == "/api/v1/floating-ips"):
+			_ = json.NewEncoder(rec).Encode(map[string]any{"items": []any{}, "total": 0})
+		default:
+			http.Error(rec, "unexpected "+r.Method+" "+r.URL.String(), http.StatusInternalServerError)
+		}
+		return rec.Result(), nil
+	})
+	t.Cleanup(func() { httpretry.DefaultBase = base })
+
+	for transport, call := range mcpTransports(t, []string{allowedProject}) {
+		for _, tc := range []struct {
+			tool  string
+			args  map[string]any
+			leaks []string
+		}{
+			{
+				tool:  "destroy",
+				args:  map[string]any{"vm_id": foreignVMID, "confirmed": true},
+				leaks: []string{foreignVMName, otherProject, foreignFIP},
+			},
+			{
+				tool:  "destroy",
+				args:  map[string]any{"vm_id": foreignVMID},
+				leaks: []string{foreignVMName, otherProject, foreignFIP},
+			},
+			{
+				tool:  "destroy",
+				args:  map[string]any{"name": foreignVMName, "confirmed": true},
+				leaks: []string{foreignVMID, otherProject, foreignFIP},
+			},
+			{
+				tool:  "vm_get",
+				args:  map[string]any{"vm_id": foreignVMID},
+				leaks: []string{foreignVMName, otherProject, foreignFIP},
+			},
+			{
+				tool:  "vm_stop",
+				args:  map[string]any{"vm_id": foreignVMID, "confirmed": true},
+				leaks: []string{foreignVMName, otherProject, foreignFIP},
+			},
+		} {
+			a := call(tc.tool, tc.args)
+			obj := parseObject(a.text)
+			if !a.isErr || obj["reason"] != clerrors.CodeNotFound {
+				t.Fatalf("%s %s %v: got isErr=%v text=%s, want NOT_FOUND", transport, tc.tool, tc.args, a.isErr, a.text)
+			}
+			for _, leak := range tc.leaks {
+				if strings.Contains(a.text, leak) {
+					t.Fatalf("%s %s leaked %q: %s", transport, tc.tool, leak, a.text)
+				}
+			}
+		}
+
+		listAns := call("vm_list", nil)
+		if listAns.isErr || strings.Contains(listAns.text, foreignVMID) || strings.Contains(listAns.text, foreignVMName) || strings.Contains(listAns.text, otherProject) {
+			t.Fatalf("%s vm_list leaked foreign VM: %+v", transport, listAns)
+		}
+		if !strings.Contains(listAns.text, allowedVMID) {
+			t.Fatalf("%s vm_list must keep VM with omitted project_id: %s", transport, listAns.text)
+		}
+	}
+
+	// CLI evo vm delete (unrestricted targeted destroy, D26) also ignores the
+	// foreign VM row: answers already_deleted (existed=false), leaks nothing,
+	// and sends 0 DELETEs.
+	code, stdout, stderr := runCLI(t, "", "--json", "vm", "delete", foreignVMID, "--yes")
+	combined := stdout + stderr
+	cliObj := parseObject(stdout)
+	if code != 0 || cliObj["status"] != "already_deleted" || cliObj["existed"] != false {
+		t.Fatalf("evo vm delete foreign VM: exit=%d out=%s err=%s, want already_deleted existed=false", code, stdout, stderr)
+	}
+	for _, leak := range []string{foreignVMName, otherProject, foreignFIP} {
+		if strings.Contains(combined, leak) {
+			t.Fatalf("evo vm delete leaked %q: %s", leak, combined)
+		}
+	}
+
+	mu.Lock()
+	gotDeletes := slices.Clone(deleteRequests)
+	mu.Unlock()
+	if len(gotDeletes) != 0 {
+		t.Fatalf("foreign VM row triggered %d DELETE requests (%v), want 0", len(gotDeletes), gotDeletes)
+	}
+
+	// Sanity check: an allowed VM whose Compute list row omits project_id still deletes cleanly.
+	a := mcpTransports(t, []string{allowedProject})["stdio"]("destroy", map[string]any{"vm_id": allowedVMID, "confirmed": true})
+	if a.isErr {
+		t.Fatalf("destroy allowed VM with omitted project_id failed: %s", a.text)
+	}
+	mu.Lock()
+	gotDeletesAfter := slices.Clone(deleteRequests)
+	mu.Unlock()
+	if len(gotDeletesAfter) != 1 || !strings.Contains(gotDeletesAfter[0], "/api/v1/vms/"+allowedVMID) {
+		t.Fatalf("expected 1 DELETE for allowed VM %s, got %v", allowedVMID, gotDeletesAfter)
+	}
+}

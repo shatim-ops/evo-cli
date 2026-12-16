@@ -2457,6 +2457,9 @@ func (e *Engine) listedVMInProject(ctx context.Context, projectID, vmID string) 
 			valid = false
 			continue
 		}
+		if !v.MatchesProject(projectID) {
+			continue
+		}
 		rawID := strings.TrimSpace(v.ID)
 		if rawID == "" || (targetIsUUID && !projectscope.IsUUID(rawID)) {
 			valid = false

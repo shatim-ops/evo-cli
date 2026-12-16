@@ -447,6 +447,9 @@ func (s *Registry) handleVMList(ctx context.Context, args map[string]any) (strin
 			out = append(out, map[string]any{})
 			continue
 		}
+		if !v.MatchesProject(eng.Config.ProjectID) {
+			continue
+		}
 		row := map[string]any{
 			"id":    v.ID,
 			"name":  v.Name,
