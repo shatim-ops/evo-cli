@@ -731,6 +731,14 @@ func TestDestroy_ConflictingFIP_ZeroDeleteAndPartial(t *testing.T) {
 	if active == nil || active.FloatingIPID != rec.FloatingIPID || !active.FloatingIPConflict || active.Status != "destroying" {
 		t.Fatalf("state receipt = %+v, want preserved FloatingIPID=%q FloatingIPConflict=true status=destroying", active, rec.FloatingIPID)
 	}
+	var payload map[string]any
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("decode JSON output: %v\n%s", err, out.String())
+	}
+	warn, _ := payload["floating_ip_warning"].(string)
+	if !strings.Contains(warn, "Conflicting evidence") || !strings.Contains(warn, "Automatic release is blocked") || strings.Contains(warn, "bound to another VM") {
+		t.Fatalf("floating_ip_warning = %q, want neutral conflict explanation without claiming another VM binding", warn)
+	}
 }
 
 // Even without FloatingIPConflict recorded yet, destroy must verify the live

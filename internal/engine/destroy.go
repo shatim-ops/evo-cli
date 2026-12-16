@@ -1056,10 +1056,10 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	}
 	if rec.FloatingIPConflict {
 		return false, "", clerrors.Wrap(clerrors.CodeAPIError,
-			i18n.T("Conflicting evidence for the deployment's floating IP: it was previously observed bound to another VM. Automatic release is blocked and the receipt was kept.",
-				"Обнаружен конфликт для floating IP развёртывания: ранее он был привязан к другой ВМ. Автоматическое освобождение заблокировано, квитанция сохранена."),
-			i18n.T("Verify the floating IP ID and its current attachment in the Cloud.ru console before deciding whether to release it manually.",
-				"Проверьте ID floating IP и его текущую привязку в консоли Cloud.ru перед решением об освобождении вручную."),
+			i18n.T("Conflicting evidence for the deployment's floating IP: previously recorded cloud card data contradicted this deployment record. Automatic release is blocked and the receipt was kept.",
+				"Обнаружен конфликт для floating IP развёртывания: ранее данные карточки floating IP в облаке противоречили записи развёртывания. Автоматическое освобождение заблокировано, квитанция сохранена."),
+			i18n.T("Verify the floating IP ID, address, state, and current attachment in the Cloud.ru console before deciding whether to release it manually.",
+				"Проверьте ID, адрес, состояние и текущую привязку floating IP в консоли Cloud.ru перед решением об освобождении вручную."),
 			errFloatingIPReleaseUnconfirmed)
 	}
 	if err := e.CheckRecordedFIPReceiptConflict(ctx, rec, lost...); err != nil {
@@ -1098,12 +1098,12 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	if card.OnNATGateway() {
 		return true, i18n.T("it belongs to a NAT gateway", "он принадлежит NAT-шлюзу"), nil
 	}
-	if rec.ExplicitForeignFloatingIP() {
-		return true, i18n.T("evo ownership is not confirmed", "принадлежность evo не подтверждена"), nil
-	}
 	if conflict, reason := fipCardConflictsWithRecord(card, rec); conflict {
 		rec.FloatingIPConflict = true
 		return false, "", clerrors.Wrap(clerrors.CodeAPIError, reason, "", errFloatingIPReleaseUnconfirmed)
+	}
+	if rec.ExplicitForeignFloatingIP() {
+		return true, i18n.T("evo ownership is not confirmed", "принадлежность evo не подтверждена"), nil
 	}
 	if !rec.FloatingIPUnconfirmed && provision.IsRecordedEvoFIPOf(card.Name, rec.VMID, rec.VMName) {
 		return false, "", nil
