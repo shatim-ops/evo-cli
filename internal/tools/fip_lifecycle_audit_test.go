@@ -1376,7 +1376,13 @@ func TestMCPDeploy_PreviewTokenTTL15Minutes_CreateAndUpdate(t *testing.T) {
 
 type countingDeployer struct {
 	noopToolsDeployer
-	uploads atomic.Int32
+	connects atomic.Int32
+	uploads  atomic.Int32
+}
+
+func (d *countingDeployer) Connect(ctx context.Context, host string, port int, user string, key []byte, hostKey string) error {
+	d.connects.Add(1)
+	return d.noopToolsDeployer.Connect(ctx, host, port, user, key, hostKey)
 }
 
 func (d *countingDeployer) Upload(ctx context.Context, files []deploy.FileEntry) error {

@@ -354,12 +354,14 @@ type fipConsentHooksKey struct{}
 type fipConsentHooks struct {
 	approvedLostAsk string
 	beforeWrite     func(commitView func(), answered bool) error
+	reloadState     func() error
 }
 
-func withFIPConsentHooks(ctx context.Context, approvedLostAsk string, beforeWrite func(commitView func(), answered bool) error) context.Context {
+func withFIPConsentHooks(ctx context.Context, approvedLostAsk string, beforeWrite func(commitView func(), answered bool) error, reloadState func() error) context.Context {
 	return context.WithValue(ctx, fipConsentHooksKey{}, fipConsentHooks{
 		approvedLostAsk: approvedLostAsk,
 		beforeWrite:     beforeWrite,
+		reloadState:     reloadState,
 	})
 }
 
@@ -383,6 +385,18 @@ func asPreWriteCommitError(err error) (error, bool) {
 	return nil, false
 }
 
+type fipCheckError struct {
+	err error
+}
+
+func (e *fipCheckError) Error() string { return e.err.Error() }
+func (e *fipCheckError) Unwrap() error { return e.err }
+
+func isFIPCheckError(err error) bool {
+	var target *fipCheckError
+	return errors.As(err, &target)
+}
+
 func isAuthLookupErr(err error) bool {
 	if err == nil {
 		return false
@@ -395,6 +409,9 @@ func isAuthLookupErr(err error) bool {
 // choice and unresolved-receipt prompt (LostFIPAsk) match the consent captured
 // at preview time, refusing unchecked lists when a prior choice was pinned.
 func checkDeployFIPConsent(ctx context.Context, fip BootFIPPreview, approvedLostAsk string) error {
+	if !fip.Checked && isAuthLookupErr(fip.Err) {
+		return fip.Err
+	}
 	actualAskSig := LostFIPAskSig(fip.Ask)
 	if actualAskSig != approvedLostAsk {
 		if fip.Ask != nil {
@@ -405,9 +422,6 @@ func checkDeployFIPConsent(ctx context.Context, fip BootFIPPreview, approvedLost
 	}
 	if expectedFIP, hasExpected := ExpectedFIP(ctx); hasExpected {
 		if !fip.Checked {
-			if isAuthLookupErr(fip.Err) {
-				return fip.Err
-			}
 			return &FIPChoiceChangedError{Expected: expectedFIP, Actual: fip.Choice()}
 		}
 		if actual := fip.Choice(); actual != expectedFIP {
