@@ -4692,10 +4692,26 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		default:
 			fipDecision = eng.PreviewDestroyFIP(pctx, sf, &fipRec, target, explicitRelease, trackedRequests...)
 		}
+		if len(fipDecision.Lost) == 0 && len(trackedRequests) > 0 {
+			scoped := fipRec
+			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
+			if scoped.FloatingIPID == "" && scoped.FloatingIPConflict {
+				scoped.FloatingIPID = scoped.PendingFloatingIPID
+			}
+			primaryKept := fipDecision.Action == engine.DestroyFIPKeep || fipDecision.Action == engine.DestroyFIPConflict
+			lostItems, lostRetain, lostWhy := eng.PreviewDestroyLostFIPs(pctx, &scoped, previewReleaseIP, primaryKept, trackedRequests)
+			fipDecision.Lost = lostItems
+			if lostRetain {
+				fipDecision.RetainState = true
+				if fipDecision.RetainWhy == "" {
+					fipDecision.RetainWhy = lostWhy
+				}
+			}
+		}
 		preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, fipDecision, rulesPlanned)
 		previewMsg := destroyTargetMessage(alreadyGone)
 		var previewFacts []string
-		if fipDecision.RetainState && recordedHere {
+		if fipDecision.RetainState && (recordedHere || len(fipDecision.Lost) > 0) {
 			previewFacts = append(previewFacts, i18n.T(
 				"The local deployment record will be kept for retry because floating IP cleanup is blocked or unverified",
 				"Локальная запись развёртывания будет сохранена для повтора, так как уборка floating IP заблокирована или не подтверждена"))
@@ -4784,7 +4800,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			eng.Printer = pp
 		}
 
-		var preDeleteFIPCheck engine.PreDeleteFIPCheck
+		var preDeleteFIPGone bool
 		var preDeleteFIPConflictErr error
 		deleteVM := func() error {
 			// This binding is available only while the VM still exists. Keep
@@ -4807,8 +4823,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				}
 				return err
 			}
-			if releaseIP && hasFIP && keptFIP == "" && !onlyRuleReceipts && identifyErr == nil {
-				preDeleteFIPCheck, preDeleteFIPConflictErr = eng.CheckFIPCardConflictBeforeDelete(ctx, &fipRec)
+			if !alreadyGone && releaseIP && hasFIP && keptFIP == "" && !onlyRuleReceipts && identifyErr == nil {
+				preDeleteFIPGone, preDeleteFIPConflictErr = eng.CheckFIPCardConflictBeforeDelete(ctx, &fipRec)
 			}
 			conflictChanged := !slices.Equal(original.FloatingIPResolutions, fipRec.FloatingIPResolutions)
 			fipConflictChanged := recordedHere && matchedRecords == 1 && fipRec.FloatingIPConflict && !original.FloatingIPConflict
@@ -4992,8 +5008,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
 						"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
 				}
-			} else if ferr == nil {
-				ferr = eng.ReleaseFloatingIP(ctx, &fipRec, preDeleteFIPCheck)
+			} else if ferr == nil && !preDeleteFIPGone {
+				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
 			}
 			if ferr != nil {
 				fipLeft = true
@@ -5010,7 +5026,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		// An unresolved create stays on the deployment until its own address is gone.
 		var lostReleased, lostMissing, unconfirmedIDs []string
-		var extraPending bool
+		var extraPending, extraDeleting bool
 		if releaseIP {
 			scoped := fipRec
 			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
@@ -5037,6 +5053,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			if lerr != nil {
 				extraPending = true
+				extraDeleting = floatingip.IsDeleting(lerr)
 				warnings = append(warnings, i18n.Tf("cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
 					"уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr))
 				msg += i18n.T("; cleanup of the floating IPs requested with no answer is unconfirmed (see warning)",
@@ -5159,7 +5176,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
 		}
-		if fipLeft && (fipRec.FloatingIPConflict || fipDeleting) {
+		if (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && extraDeleting) {
 			out["status"] = "partial"
 		} else if alreadyGone {
 			out["status"] = "already_deleted"
@@ -5415,6 +5432,44 @@ func addrLabel(ip, id string) string {
 	return ip + " (" + id + ")"
 }
 
+func lostTargetFIPLabel(item engine.DestroyLostFIPPreview) string {
+	base := addrLabel(item.Address, item.ID)
+	if item.Name != "" {
+		quoted := quoteCloud(item.Name)
+		if base == "" {
+			return quoted
+		}
+		return base + " / " + quoted
+	}
+	return base
+}
+
+func formatLostFIPPreview(item engine.DestroyLostFIPPreview, releaseIP bool) string {
+	label := lostTargetFIPLabel(item)
+	switch item.Action {
+	case engine.DestroyFIPAlreadyGone:
+		return i18n.T("already absent in the cloud (no release needed): ", "уже отсутствует в облаке (освобождение не требуется): ") + label
+	case engine.DestroyFIPConflict:
+		return i18n.Tf("will be kept (automatic release blocked): %s — %s",
+			"будет сохранён (автоматическое освобождение заблокировано): %s — %s",
+			label, item.Reason)
+	case engine.DestroyFIPKeep:
+		if !releaseIP {
+			return i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") + label
+		}
+		return i18n.Tf("will be kept: %s — %s", "будет сохранён: %s — %s", label, item.Reason)
+	case engine.DestroyFIPRelease:
+		if item.Reason != "" {
+			return i18n.Tf("will be released: %s — %s", "будет освобождён: %s — %s", label, item.Reason)
+		}
+		return i18n.T("will be released: ", "будет освобождён: ") + label
+	default:
+		return i18n.Tf("will be released if listed: %s — %s",
+			"будет освобождён, если есть в списке: %s — %s",
+			label, i18n.T("requested with no answer from the cloud", "запрошен без ответа облака"))
+	}
+}
+
 // destroyTargetSummary describes the VM destroy targets without the approval
 // prompt, so warnings such as open_to_internet_left can be placed between the
 // target summary and the approval prompt cleanly.
@@ -5491,6 +5546,23 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 		if hasFIP && !releaseIP {
 			fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") +
 				addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		}
+	}
+	hasPrimaryPreview := fipDecision.Action != "" || (hasFIP && !releaseIP)
+	if len(fipDecision.Lost) > 0 {
+		lostParts := make([]string, 0, len(fipDecision.Lost))
+		for _, item := range fipDecision.Lost {
+			if hasPrimaryPreview && fipID != "" && item.ID == fipID {
+				continue
+			}
+			lostParts = append(lostParts, formatLostFIPPreview(item, releaseIP))
+		}
+		if len(lostParts) > 0 {
+			if hasPrimaryPreview {
+				fip += "; " + strings.Join(lostParts, "; ")
+			} else {
+				fip = strings.Join(lostParts, "; ")
+			}
 		}
 	}
 	out := map[string]any{

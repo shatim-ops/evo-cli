@@ -402,8 +402,9 @@ func ForgetByID(sf *state.File, projectID, id string) {
 // name: the mark stays (the first address may still come), and asks no
 // more.
 func Answer(sf *state.File, projectID, name string) {
+	want := projectscope.Canonical(projectID)
 	for i := range sf.LostFloatingIPs {
-		if m := &sf.LostFloatingIPs[i]; m.ProjectID == projectID && m.Name == name && !m.Answered {
+		if m := &sf.LostFloatingIPs[i]; projectscope.Canonical(m.ProjectID) == want && m.Name == name && !m.Answered {
 			m.Answered = true
 			return
 		}
@@ -416,9 +417,10 @@ func Of(sf *state.File, projectID, vmName, vmID string) []state.LostFloatingIP {
 	if sf == nil {
 		return nil
 	}
+	want := projectscope.Canonical(projectID)
 	var out []state.LostFloatingIP
 	for _, m := range sf.LostFloatingIPs {
-		if m.ProjectID != projectID {
+		if projectscope.Canonical(m.ProjectID) != want {
 			continue
 		}
 		// By the name alone when one side has no id: a mark made before the
@@ -568,12 +570,19 @@ func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own fun
 //
 // When ReceiptConflict returns true, automatic release must be blocked even if
 // target bears a canonical evo floating IP name.
+// MatchMark returns the unique floating IP in fips that satisfies m and own
+// using the same receipt-matching rule as Settle and Release.
+func MatchMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
+	return addressOfMark(fips, m, own)
+}
+
 func ReceiptConflict(fips []*provision.FloatingIP, target *provision.FloatingIP, receipts []state.LostFloatingIP, projectID string) bool {
 	if target == nil {
 		return false
 	}
+	want := projectscope.Canonical(projectID)
 	for _, m := range receipts {
-		if projectID != "" && m.ProjectID != projectID {
+		if want != "" && projectscope.Canonical(m.ProjectID) != want {
 			continue
 		}
 		matchesName := m.Name != "" && target.Name == m.Name
@@ -611,8 +620,9 @@ func ConfirmedByReceipt(fips []*provision.FloatingIP, target *provision.Floating
 	if target == nil || target.ID == "" {
 		return false
 	}
+	want := projectscope.Canonical(projectID)
 	for _, m := range receipts {
-		if projectID != "" && m.ProjectID != projectID {
+		if want != "" && projectscope.Canonical(m.ProjectID) != want {
 			continue
 		}
 		if matched := addressOfMark(fips, m, own); matched != nil && matched.ID == target.ID {
@@ -801,6 +811,28 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	return released, missing, err
 }
 
+// IsDeleting reports whether err indicates a floating IP receipt matched a
+// cloud card that is already in a deleting state (such as deleting or ERASING)
+// and was held without sending another DELETE.
+func IsDeleting(err error) bool {
+	return stderrors.Is(err, errFloatingIPDeleting)
+}
+
+type floatingIPDeletingErr struct{}
+
+func (floatingIPDeletingErr) Error() string {
+	return i18n.T("floating IP is deleting", "floating IP удаляется")
+}
+
+var errFloatingIPDeleting error = floatingIPDeletingErr{}
+
+type deletingError struct {
+	msg string
+}
+
+func (e deletingError) Error() string { return e.msg }
+func (deletingError) Unwrap() error   { return errFloatingIPDeleting }
+
 func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.LostFloatingIP, vmID, keep string) error {
 	// A retry still owns the ID in its receipt, but it may now be in use
 	// by another VM or gateway. Check the card before sending the DELETE.
@@ -815,7 +847,7 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 		return stderrors.New(i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name))
 	}
 	if provision.DeletingState(f.EffectiveState()) {
-		return stderrors.New(i18n.Tf("floating IP %q is still deleting; retry destroy", "floating IP %q ещё удаляется. Повторите destroy", m.Name))
+		return deletingError{msg: i18n.Tf("floating IP %q is still deleting; retry destroy", "floating IP %q ещё удаляется. Повторите destroy", m.Name)}
 	}
 	if m.ID != keep {
 		// If the reply is lost, the next destroy checks this receipt's ID first.
@@ -851,10 +883,11 @@ func FreeName(sf *state.File, fips []*provision.FloatingIP, projectID, base stri
 	if sf != nil {
 		nMarks = len(sf.LostFloatingIPs)
 	}
+	wantProject := projectscope.Canonical(projectID)
 	used := make(map[string]struct{}, nMarks+len(fips))
 	if sf != nil {
 		for _, m := range sf.LostFloatingIPs {
-			if m.ProjectID == projectID && m.Name != "" {
+			if projectscope.Canonical(m.ProjectID) == wantProject && m.Name != "" {
 				used[m.Name] = struct{}{}
 			}
 		}

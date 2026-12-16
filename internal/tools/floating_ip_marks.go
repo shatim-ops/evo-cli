@@ -110,7 +110,8 @@ func forgetProvisionAddressMark(ctx context.Context, path, projectID, fipID stri
 }
 
 func addressProjectView(sf *state.File, project string) *state.File {
-	return sf.ProjectView(func(id string) bool { return projectscope.Canonical(id) == project })
+	want := projectscope.Canonical(project)
+	return sf.ProjectView(func(id string) bool { return projectscope.Canonical(id) == want })
 }
 
 // releaseTargetAddresses keeps the IDs of receipts that could not be settled
@@ -216,9 +217,10 @@ func settleStateForTarget(sf *state.File, projectID, vmName, targetVMID string) 
 	if sf == nil || targetVMID != "" {
 		return sf
 	}
+	want := projectscope.Canonical(projectID)
 	var filtered []state.LostFloatingIP
 	for _, m := range sf.LostFloatingIPs {
-		if m.ProjectID == projectID && m.VMName == vmName && m.VMID == "" {
+		if projectscope.Canonical(m.ProjectID) == want && m.VMName == vmName && m.VMID == "" {
 			filtered = append(filtered, m)
 		}
 	}

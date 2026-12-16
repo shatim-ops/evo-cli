@@ -1930,11 +1930,17 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 	// with web-fip-r1, and finish with 1 CreateVM and 1 CreateFloatingIP after
 	// fresh consent.
 	for _, tc := range []struct {
-		name         string
-		projectBound bool
+		name             string
+		projectBound     bool
+		planProjectID    string
+		receiptProjectID string
 	}{
-		{name: "late_local_receipt_unrestricted", projectBound: false},
-		{name: "late_local_receipt_allow_project", projectBound: true},
+		{name: "late_local_receipt_unrestricted", projectBound: false, planProjectID: faultProject, receiptProjectID: faultProject},
+		{name: "late_local_receipt_allow_project", projectBound: true, planProjectID: faultProject, receiptProjectID: faultProject},
+		{name: "late_local_receipt_unrestricted_lower_to_upper", projectBound: false, planProjectID: strings.ToLower(faultProject), receiptProjectID: strings.ToUpper(faultProject)},
+		{name: "late_local_receipt_unrestricted_upper_to_lower", projectBound: false, planProjectID: strings.ToUpper(faultProject), receiptProjectID: strings.ToLower(faultProject)},
+		{name: "late_local_receipt_allow_project_lower_to_upper", projectBound: true, planProjectID: strings.ToLower(faultProject), receiptProjectID: strings.ToUpper(faultProject)},
+		{name: "late_local_receipt_allow_project_upper_to_lower", projectBound: true, planProjectID: strings.ToUpper(faultProject), receiptProjectID: strings.ToLower(faultProject)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := &faultCloud{}
@@ -1953,7 +1959,7 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 					floatingip.Note(sf, state.LostFloatingIP{
 						Name:        "web-fip",
 						Attempt:     "attempt-concurrent-1",
-						ProjectID:   faultProject,
+						ProjectID:   tc.receiptProjectID,
 						VMName:      "other-web",
 						VMID:        faultID(0xbc),
 						RequestedAt: time.Now(),
@@ -1968,7 +1974,7 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 				PlanID:    "plan-f5f5f5f5f5f5",
 				CreatedAt: time.Now().Add(-time.Minute),
 				ExpiresAt: time.Now().Add(time.Hour),
-				ProjectID: faultProject,
+				ProjectID: tc.planProjectID,
 				VM: deployplan.VMSpec{
 					Name:   "web",
 					Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
@@ -2237,5 +2243,127 @@ func TestDeployApply_NonReadyFIPStatesKeepPlanAndZeroExtraPosts(t *testing.T) {
 				}
 			})
 		}
+	}
+
+	// When the nested GetVMDetail floating IP card omits both state and status,
+	// apply must require positive full-card confirmation (matching ID, IP, and
+	// target VM/interface binding). A 404/empty list, a full card bound to
+	// another VM, or a full card carrying a different IP must never report
+	// running, must keep plan_id and FloatingIPID, and must send 0 extra POSTs.
+	vmID := faultID(0xf3)
+	otherVMID := faultID(0xf4)
+	fipID := faultID(0xf5)
+	for _, tc := range []struct {
+		name    string
+		fipCard *provision.FloatingIP
+	}{
+		{
+			name:    "nested_empty_state_get_404_empty_list",
+			fipCard: nil,
+		},
+		{
+			name: "nested_empty_state_full_bound_to_other_vm",
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				Name:      "web-nonready-fip",
+				IPAddress: "203.0.113.88",
+				State:     "in_use",
+				VM:        json.RawMessage(fmt.Sprintf(`{"id":%q}`, otherVMID)),
+			},
+		},
+		{
+			name: "nested_empty_state_full_different_ip",
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				Name:      "web-nonready-fip",
+				IPAddress: "203.0.113.99",
+				State:     "in_use",
+				VM:        json.RawMessage(fmt.Sprintf(`{"id":%q}`, vmID)),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &faultCloud{
+				vms: []faultVM{{ID: vmID, Name: "web-nonready", Status: "running", CreatedAt: time.Now()}},
+			}
+			cloud := &nonReadyDeployApplyCloud{
+				faultCloud: base,
+				detailFIP: &provision.IfaceFloatingIP{
+					ID:        fipID,
+					IPAddress: "203.0.113.88",
+				},
+				fipCard: tc.fipCard,
+			}
+			r, dir := faultToolsRegistryOver(t, cloud)
+
+			plan := &deployplan.Plan{
+				PlanID:    "plan-f6f6f6f6f6f6",
+				CreatedAt: time.Now().Add(-time.Minute),
+				ExpiresAt: time.Now().Add(time.Hour),
+				ProjectID: faultProject,
+				VM: deployplan.VMSpec{
+					Name:   "web-nonready",
+					Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+					Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+					Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+					Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+				},
+				Network: deployplan.NetworkSpec{
+					SubnetID:        faultSubnet,
+					SecurityGroupID: faultSG,
+					FloatingIP:      true,
+				},
+				SSH:        deployplan.SSHSpec{Login: "user1"},
+				PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+				MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+			}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID: vmID, VMID: vmID, VMName: "web-nonready", PlanID: plan.PlanID,
+				ProjectID: faultProject, Region: faultZone,
+				FloatingIPID: fipID, FloatingIPOwned: true,
+				Status: "running", Source: state.SourceDeployApply, CreatedAt: time.Now(),
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			ansText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{
+				"plan_id":   plan.PlanID,
+				"confirmed": true,
+				"vm_id":     vmID,
+			})
+			if !isErr {
+				t.Fatalf("%s: deploy_apply returned ok instead of error: %s", tc.name, ansText)
+			}
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(ansText), &ans); err != nil {
+				t.Fatalf("%s: decode answer: %v\n%s", tc.name, err, ansText)
+			}
+			if ans["status"] == "running" {
+				t.Fatalf("%s: falsely reported running: %s", tc.name, ansText)
+			}
+			if ans["plan_id"] != plan.PlanID || ans["floating_ip_id"] != fipID {
+				t.Fatalf("%s: answer missing plan_id=%q or floating_ip_id=%q: %s", tc.name, plan.PlanID, fipID, ansText)
+			}
+			if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+				t.Fatalf("%s: plan was deleted: %v", tc.name, err)
+			}
+			for _, call := range base.callLog() {
+				if call == "CreateFloatingIP" {
+					t.Fatalf("%s: unexpected paid CreateFloatingIP: %v", tc.name, base.callLog())
+				}
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if active := sfAfter.ActiveDeployment(); active == nil || active.FloatingIPID != fipID {
+				t.Fatalf("%s: state did not preserve FloatingIPID=%q: %+v", tc.name, fipID, active)
+			}
+		})
 	}
 }

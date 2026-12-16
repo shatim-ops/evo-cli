@@ -472,13 +472,43 @@ func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending 
 			lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(fipAddr, fipID)))
 		}
 	}
-	// The addresses asked for this VM with no answer (floatingip): each
-	// is released if the list shows it by its name, else named.
-	for _, m := range floatingip.Of(sf, project, rec.VMName, rec.VMID) {
-		res = append(res, destroyResource{Type: "floating_ip", Name: m.Name, Action: "release_if_listed",
-			Note: i18n.T("requested with no answer from the cloud", "запрошен без ответа облака")})
-		lines = append(lines, i18n.Tf("release floating IP %s if the list shows it (requested %s with no answer from the cloud)",
-			"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", strconv.Quote(m.Name), m.RequestedAt.Local().Format("02.01.2006 15:04")))
+	// The addresses asked for this VM with no answer (floatingip): evaluate
+	// with the same readiness, DeletingState(EffectiveState()), and conflict
+	// rules as execution so preview matches what destroy will actually do.
+	if len(fip.Lost) > 0 {
+		for _, item := range fip.Lost {
+			if fip.Action != "" && fipID != "" && item.ID == fipID {
+				continue
+			}
+			label := lostFIPLabel(item)
+			switch item.Action {
+			case DestroyFIPKeep, DestroyFIPConflict:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "keep", Note: item.Reason})
+				lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", label, item.Reason))
+			case DestroyFIPAlreadyGone:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "already_gone", Note: item.Reason})
+				lines = append(lines, i18n.Tf("floating IP %s is already absent in the cloud (no release needed)", "floating IP %s уже отсутствует в облаке (освобождение не требуется)", label))
+			case DestroyFIPRelease:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "release", Note: item.Reason})
+				if item.Reason != "" {
+					lines = append(lines, i18n.Tf("release floating IP %s (%s)", "освободить floating IP %s (%s)", label, item.Reason))
+				} else {
+					lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", label))
+				}
+			default:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "release_if_listed",
+					Note: i18n.T("requested with no answer from the cloud", "запрошен без ответа облака")})
+				lines = append(lines, i18n.Tf("release floating IP %s if the list shows it (requested %s with no answer from the cloud)",
+					"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", strconv.Quote(item.Name), item.RequestedAt.Local().Format("02.01.2006 15:04")))
+			}
+		}
+	} else {
+		for _, m := range floatingip.Of(sf, project, rec.VMName, rec.VMID) {
+			res = append(res, destroyResource{Type: "floating_ip", ID: m.ID, Name: m.Name, Action: "release_if_listed",
+				Note: i18n.T("requested with no answer from the cloud", "запрошен без ответа облака")})
+			lines = append(lines, i18n.Tf("release floating IP %s if the list shows it (requested %s with no answer from the cloud)",
+				"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", strconv.Quote(m.Name), m.RequestedAt.Local().Format("02.01.2006 15:04")))
+		}
 	}
 	ruleRes, ruleLines := rulePreview(sf, append([]string{rec.ID}, pending...), labeled)
 	res = append(res, ruleRes...)
@@ -524,6 +554,18 @@ func destroyTargetArgs(vmID, project string) map[string]string {
 		return nil
 	}
 	return map[string]string{"vm_id": vmID, "project_id": project}
+}
+
+func lostFIPLabel(item DestroyLostFIPPreview) string {
+	base := fipLabel(item.Address, item.ID)
+	if item.Name != "" {
+		quoted := strconv.Quote(item.Name)
+		if base == "" {
+			return quoted
+		}
+		return base + " / " + quoted
+	}
+	return base
 }
 
 // destroyDetails are the details of destroy's preview; what stays open to

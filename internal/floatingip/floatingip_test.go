@@ -449,6 +449,25 @@ func TestFreeName_LongSequenceAndOrderIndependent(t *testing.T) {
 	}
 }
 
+func TestFreeName_CanonicalizesProjectUUIDCase(t *testing.T) {
+	const (
+		lowerProj = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		upperProj = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+	)
+	base := provision.FitName("web", "-fip")
+	want := provision.NextFIPName(base, 1)
+
+	sfUpper := &state.File{LostFloatingIPs: []state.LostFloatingIP{{Name: base, ProjectID: upperProj}}}
+	if got := FreeName(sfUpper, nil, lowerProj, base); got != want {
+		t.Fatalf("FreeName(upper receipt, lower project) = %q, want %q", got, want)
+	}
+
+	sfLower := &state.File{LostFloatingIPs: []state.LostFloatingIP{{Name: base, ProjectID: lowerProj}}}
+	if got := FreeName(sfLower, nil, upperProj, base); got != want {
+		t.Fatalf("FreeName(lower receipt, upper project) = %q, want %q", got, want)
+	}
+}
+
 func TestConfirmedByReceipt_StrictIDAndUniqueAttempt(t *testing.T) {
 	bound := json.RawMessage(`{"id":"vm-1"}`)
 	otherBound := json.RawMessage(`{"id":"vm-other"}`)

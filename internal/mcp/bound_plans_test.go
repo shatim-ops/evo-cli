@@ -110,7 +110,7 @@ func planCall(t *testing.T, s *Server, transport, tool string, args map[string]a
 
 func (*savedPlanCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
 	return &provision.VMDetail{Interfaces: []provision.VMInterface{{FloatingIP: &provision.IfaceFloatingIP{
-		ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21",
+		ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "in_use",
 	}}}}, nil
 }
 

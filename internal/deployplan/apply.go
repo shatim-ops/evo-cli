@@ -834,9 +834,11 @@ func fipStateInProgress(st string) bool {
 
 // detailFIPCardReady reports whether an interface's nested floating IP object
 // is in a ready attached state. When the nested card omits both state and
-// status (EffectiveState() == ""), it verifies the full floating IP card via
-// getFIP / listFIPs so a deleting, attaching, error*, deleted, erased, or
-// failed full card cannot slip through as ready.
+// status (EffectiveState() == ""), it requires positive confirmation from the
+// full floating IP card via getFIP / listFIPs (matching ID, IP address, VM or
+// interface binding, and ready state via fipReadyForApply) so a missing/404,
+// foreign-bound, mismatched-IP, deleting, attaching, or error full card cannot
+// slip through as ready.
 func detailFIPCardReady(
 	in provision.VMInterface,
 	vmID string,
@@ -851,7 +853,7 @@ func detailFIPCardReady(
 	}
 	var full *provision.FloatingIP
 	if in.FloatingIP.ID != "" && getFIP != nil {
-		if card, err := getFIP(in.FloatingIP.ID); err == nil && card != nil && (card.ID == "" || card.ID == in.FloatingIP.ID) {
+		if card, err := getFIP(in.FloatingIP.ID); err == nil && card != nil && card.ID == in.FloatingIP.ID {
 			full = card
 		}
 	}
@@ -875,15 +877,10 @@ func detailFIPCardReady(
 			}
 		}
 	}
-	if full != nil {
-		if full.OnNATGateway() {
-			return false
-		}
-		if st := full.EffectiveState(); st != "" {
-			return fipStateReady(st)
-		}
+	if full == nil || full.IPAddress != in.FloatingIP.IPAddress {
+		return false
 	}
-	return true
+	return fipReadyForApply(full, in.FloatingIP.ID, vmID, in.ID)
 }
 
 // detailAttachedFIP returns the ready floating IP on detail (matching
@@ -1197,6 +1194,14 @@ func fipActionChangedResult() ensureFIPResult {
 }
 
 func fipNameChangedResult(prevName, nextName string) ensureFIPResult {
+	if nextName == "" || nextName == prevName {
+		msg := i18n.Tf(
+			"floating IP name %s became occupied after VM creation — review the updated preview and confirm again",
+			"имя floating IP %s оказалось занято после создания ВМ — проверьте обновлённое превью и подтвердите снова",
+			quoteCloud(prevName),
+		)
+		return ensureFIPResult{actionChanged: true, note: msg, localizedErr: msg}
+	}
 	msg := i18n.Tf(
 		"floating IP name %s became occupied after VM creation; next free name is %s — review the updated preview and confirm again",
 		"имя floating IP %s оказалось занято после создания ВМ; следующее свободное имя — %s — проверьте обновлённое превью и подтвердите снова",
@@ -1581,9 +1586,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if len(receipts) == 0 {
 			receipts = plan.LostFIPs
 		}
-		base := provision.FitName(plan.VM.Name, "-fip")
-		freshName := floatingip.FreeName(&state.File{LostFloatingIPs: receipts}, fips, plan.ProjectID, base)
-		if fipNameOccupied(name, fips, receipts, plan.ProjectID) && freshName != name {
+		if fipNameOccupied(name, fips, receipts, plan.ProjectID) {
+			base := provision.FitName(plan.VM.Name, "-fip")
+			freshName := floatingip.FreeName(&state.File{LostFloatingIPs: receipts}, fips, plan.ProjectID, base)
 			return fipNameChangedResult(name, freshName)
 		}
 	}

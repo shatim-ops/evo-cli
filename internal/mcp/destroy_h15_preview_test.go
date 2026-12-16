@@ -838,3 +838,215 @@ func TestMCPDestroy_AllowProjectNameConfirmHint(t *testing.T) {
 		}
 	})
 }
+
+type lostFIPDestroyCloud struct {
+	destroyPreviewCloud
+	fips        []*provision.FloatingIP
+	deletedFIPs []string
+}
+
+func (c *lostFIPDestroyCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*provision.FloatingIP, 0, len(c.fips))
+	for _, f := range c.fips {
+		if f != nil {
+			cp := *f
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
+}
+
+func (c *lostFIPDestroyCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, f := range c.fips {
+		if f != nil && f.ID == id {
+			cp := *f
+			return &cp, nil
+		}
+	}
+	return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
+}
+
+func (c *lostFIPDestroyCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.deletedFIPs = append(c.deletedFIPs, id)
+	kept := c.fips[:0]
+	for _, f := range c.fips {
+		if f != nil && f.ID != id {
+			kept = append(kept, f)
+		}
+	}
+	c.fips = kept
+	return nil
+}
+
+func (c *lostFIPDestroyCloud) fipDeletes() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.deletedFIPs...)
+}
+
+func TestDestroyTargeted_LostFloatingIPsShownInPreviewOverStdio(t *testing.T) {
+	const (
+		projectID = "00000000-0000-4000-8000-000000000001"
+		vmID      = "00000000-0000-4000-8000-0000000000e1"
+		fipID     = "00000000-0000-4000-8000-0000000000f7"
+		fipIP     = "203.0.113.71"
+		fipName   = "lost-extra-fip"
+		attempt   = "evo-fip-stdio-lost-1"
+	)
+
+	newWorld := func(t *testing.T, receipt state.LostFloatingIP, card *provision.FloatingIP) (*Server, *lostFIPDestroyCloud, string) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+		t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+		t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+		dir := t.TempDir()
+		cloud := &lostFIPDestroyCloud{
+			destroyPreviewCloud: destroyPreviewCloud{
+				vm: &provision.VM{ID: vmID, Name: "evo-lost-demo", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+			},
+			fips: []*provision.FloatingIP{card},
+		}
+		sf := &state.File{
+			Version: state.CurrentVersion,
+			Deployments: []state.DeploymentRecord{{
+				ID:        vmID,
+				VMID:      vmID,
+				VMName:    "evo-lost-demo",
+				ProjectID: projectID,
+				Status:    "running",
+				CreatedAt: time.Now().Add(-time.Hour),
+				UpdatedAt: time.Now(),
+			}},
+			LostFloatingIPs: []state.LostFloatingIP{receipt},
+		}
+		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+			t.Fatal(err)
+		}
+		return provisionServerAt(dir, cloud), cloud, dir
+	}
+
+	for _, withID := range []bool{true, false} {
+		label := "without_id"
+		recID := ""
+		if withID {
+			label = "with_id"
+			recID = fipID
+		}
+
+		t.Run("releasable_"+label, func(t *testing.T) {
+			receipt := state.LostFloatingIP{
+				ID:          recID,
+				Name:        fipName,
+				Attempt:     attempt,
+				ProjectID:   projectID,
+				VMName:      "evo-lost-demo",
+				VMID:        vmID,
+				RequestedAt: time.Now().Add(-time.Minute),
+			}
+			card := &provision.FloatingIP{
+				ID:          fipID,
+				Name:        fipName,
+				Description: attempt,
+				IPAddress:   fipIP,
+				State:       "available",
+			}
+			s, cloud, dir := newWorld(t, receipt, card)
+
+			prev, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr || prev["status"] != "confirmation_required" {
+				t.Fatalf("preview = %v (isErr=%v), want confirmation_required", prev, isErr)
+			}
+			fipText, _ := prev["floating_ip"].(string)
+			if strings.Contains(strings.ToLower(fipText), "none:") || !strings.Contains(fipText, "will be released") || !strings.Contains(fipText, fipName) || !strings.Contains(fipText, fipID) {
+				t.Fatalf("targeted preview floating_ip = %q, want release of %s/%s and no none", fipText, fipID, fipName)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("preview sent DELETE FIP: %v", got)
+			}
+
+			execAns, execErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if execErr || execAns["status"] != "ok" {
+				t.Fatalf("confirmed destroy = %v (isErr=%v), want ok", execAns, execErr)
+			}
+			if got := cloud.fipDeletes(); len(got) != 1 || got[0] != fipID {
+				t.Fatalf("deleted FIPs = %v, want [%s]", got, fipID)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sfAfter.LostFloatingIPs) != 0 || sfAfter.ActiveDeployment() != nil {
+				t.Fatalf("state after release = %+v, want empty", sfAfter)
+			}
+		})
+
+		for _, delTC := range []struct {
+			name   string
+			state  string
+			status string
+		}{
+			{name: "status_deleting", status: "deleting"},
+			{name: "state_erasing", state: "ERASING"},
+			{name: "state_padded_deleting", state: " deleting "},
+		} {
+			t.Run("deleting_"+label+"_"+delTC.name, func(t *testing.T) {
+				receipt := state.LostFloatingIP{
+					ID:          recID,
+					Name:        fipName,
+					Attempt:     attempt,
+					ProjectID:   projectID,
+					VMName:      "evo-lost-demo",
+					VMID:        vmID,
+					RequestedAt: time.Now().Add(-time.Minute),
+				}
+				card := &provision.FloatingIP{
+					ID:          fipID,
+					Name:        fipName,
+					Description: attempt,
+					IPAddress:   fipIP,
+					State:       delTC.state,
+					Status:      delTC.status,
+				}
+				s, cloud, dir := newWorld(t, receipt, card)
+
+				prev, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+				if !isErr || prev["status"] != "confirmation_required" {
+					t.Fatalf("preview = %v (isErr=%v), want confirmation_required", prev, isErr)
+				}
+				fipText, _ := prev["floating_ip"].(string)
+				if strings.Contains(strings.ToLower(fipText), "none:") || strings.Contains(fipText, "will be released") || !strings.Contains(fipText, "will be kept") || !strings.Contains(fipText, fipName) {
+					t.Fatalf("targeted preview floating_ip = %q, want keep of %s and no none/release", fipText, fipName)
+				}
+				msgText, _ := prev["message"].(string)
+				if !strings.Contains(msgText, "kept for retry") {
+					t.Fatalf("targeted preview message = %q, want kept for retry", msgText)
+				}
+
+				execAns, execErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+				if execErr || execAns["status"] != "partial" || execAns["cleanup_pending"] != true {
+					t.Fatalf("confirmed destroy = %v (isErr=%v), want status=partial cleanup_pending=true", execAns, execErr)
+				}
+				if got := cloud.fipDeletes(); len(got) != 0 {
+					t.Fatalf("deleting FIP must not be deleted, got %v", got)
+				}
+				sfAfter, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sfAfter.LostFloatingIPs) != 1 || sfAfter.ActiveDeployment() == nil {
+					t.Fatalf("state after partial deleting = %+v, want preserved receipt and deployment", sfAfter)
+				}
+			})
+		}
+	}
+}
