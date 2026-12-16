@@ -1136,7 +1136,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return nil
 		}
 		uerr := state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
-			updatedRec := false
+			updated := false
 			if old := sf.FindDeployment(vmID); old != nil {
 				if admits := s.sameRecordProject(plan.ProjectID); admits == nil || admits(old.ProjectID) {
 					if owned {
@@ -1150,15 +1150,24 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					}
 					old.FloatingIPConflict = true
 					old.UpdatedAt = time.Now()
-					updatedRec = true
+					updated = true
 				}
 			}
-			if !updatedRec {
+			if !updated {
 				for i := range sf.LostFloatingIPs {
 					if sf.LostFloatingIPs[i].ID == fipID && projectscope.Canonical(sf.LostFloatingIPs[i].ProjectID) == projectscope.Canonical(plan.ProjectID) {
 						sf.LostFloatingIPs[i].Conflict = true
+						updated = true
 					}
 				}
+			}
+			if !updated {
+				return clierrors.New(clierrors.CodeStateCorrupted,
+					i18n.Tf("could not persist floating IP conflict for %s: no matching deployment record or receipt found in local state",
+						"не удалось сохранить конфликт floating IP %s: в локальном состоянии не найдена подходящая запись развёртывания или квитанция",
+						quoteCloud(fipID)),
+					i18n.T("Check local state and reconcile the floating IP before retrying deploy_apply with the same plan_id.",
+						"Проверьте локальное состояние и сверьте floating IP перед повтором deploy_apply с тем же plan_id."))
 			}
 			return nil
 		})

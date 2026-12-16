@@ -399,3 +399,199 @@ func TestD69_DestroyDeletingPreservesApprovedLostFloatingIPs(t *testing.T) {
 		})
 	}
 }
+
+type lateReceiptInjectCloud struct {
+	*faultCloud
+	onDeleteFIP func(id string)
+}
+
+func (c *lateReceiptInjectCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
+	if c.onDeleteFIP != nil {
+		c.onDeleteFIP(id)
+	}
+	return c.faultCloud.DeleteFloatingIP(ctx, id, projectID)
+}
+
+func TestDestroy_ForeignReceiptAddedBeforeFinalStateUpdateRequiresPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		withDeletingB bool
+		freshRegistry bool
+	}{
+		{name: "released_approved_then_foreign_same_registry", withDeletingB: false, freshRegistry: false},
+		{name: "released_approved_then_foreign_fresh_registry", withDeletingB: false, freshRegistry: true},
+		{name: "partial_approved_then_foreign_same_registry", withDeletingB: true, freshRegistry: false},
+		{name: "partial_approved_then_foreign_fresh_registry", withDeletingB: true, freshRegistry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			faultToolsIsolate(t)
+			base := &faultCloud{}
+			cloud := &lateReceiptInjectCloud{faultCloud: base}
+			dir := t.TempDir()
+			r, _ := faultToolsRegistryOverDir(t, cloud, dir)
+
+			m := decode(t, mustCall(t, r, "provision", map[string]any{"name": "web", "flavor": faultFlavor, "confirmed": true}))
+			vmID, _ := m["vm_id"].(string)
+			if m["status"] != "ok" || vmID == "" {
+				t.Fatalf("provision: %v", m)
+			}
+
+			statePath := state.DefaultPath(dir)
+			approvedA := faultID(0xd1)
+			approvedB := faultID(0xd2)
+			foreignC := faultID(0xd3)
+
+			base.mu.Lock()
+			base.fips = append(base.fips,
+				faultFIP{ID: approvedA, Name: "web-lost-a", Description: "evo-fip-approved-a", IP: "203.0.113.151", State: "available"},
+				faultFIP{ID: foreignC, Name: "web-lost-c", Description: "evo-fip-foreign-c", IP: "203.0.113.153", State: "available"},
+			)
+			if tc.withDeletingB {
+				base.fips = append(base.fips, faultFIP{ID: approvedB, Name: "web-lost-b", Description: "evo-fip-approved-b", IP: "203.0.113.152", State: "deleting"})
+			}
+			base.mu.Unlock()
+
+			initialMarks := []state.LostFloatingIP{
+				{
+					ID:          approvedA,
+					Name:        "web-lost-a",
+					Attempt:     "evo-fip-approved-a",
+					ProjectID:   faultProject,
+					VMName:      "web",
+					VMID:        vmID,
+					RequestedAt: time.Now().Add(-2 * time.Minute),
+				},
+			}
+			if tc.withDeletingB {
+				initialMarks = append(initialMarks, state.LostFloatingIP{
+					ID:          approvedB,
+					Name:        "web-lost-b",
+					Attempt:     "evo-fip-approved-b",
+					ProjectID:   faultProject,
+					VMName:      "web",
+					VMID:        vmID,
+					RequestedAt: time.Now().Add(-time.Minute),
+				})
+			}
+			if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+				sf.LostFloatingIPs = append(sf.LostFloatingIPs, initialMarks...)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Preview destroy: approves A (and B if present), NOT C.
+			prevText, prevErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+			if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
+				t.Fatalf("preview: isErr=%v text=%s", prevErr, prevText)
+			}
+
+			// 2. Inject foreign receipt C into state.json right after releaseTargetAddresses
+			// has taken its snapshot (during DeleteFloatingIP of approvedA) and before
+			// the final state.Update under the state lock.
+			var injected bool
+			var foreignDeletes int
+			cloud.onDeleteFIP = func(id string) {
+				if id == foreignC {
+					foreignDeletes++
+				}
+				if id == approvedA && !injected {
+					injected = true
+					if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+						sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
+							ID:          foreignC,
+							Name:        "web-lost-c",
+							Attempt:     "evo-fip-foreign-c",
+							ProjectID:   faultProject,
+							VMName:      "web",
+							VMID:        vmID,
+							RequestedAt: time.Now(),
+						})
+						return nil
+					}); err != nil {
+						t.Errorf("inject foreign receipt: %v", err)
+					}
+				}
+			}
+
+			// Confirm destroy: A is released, C arrives before final state.Update.
+			// Must return partial, keep C untouched with 0 DELETEs, and NOT fold C
+			// into the persisted or in-memory approved signature.
+			delText, delErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			delAns := decode(t, delText)
+			if !injected {
+				t.Fatalf("expected foreign receipt injection during DeleteFloatingIP(%s)", approvedA)
+			}
+			if delErr || delAns["status"] != "partial" || delAns["cleanup_pending"] != true {
+				t.Fatalf("first destroy after late foreign receipt: isErr=%v text=%s, want status=partial cleanup_pending=true", delErr, delText)
+			}
+			if foreignDeletes != 0 {
+				t.Fatalf("foreign FIP %s DELETE count after first destroy = %d, want 0", foreignC, foreignDeletes)
+			}
+			sfAfter1, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasC := false
+			for _, mark := range sfAfter1.LostFloatingIPs {
+				if mark.ID == foreignC {
+					hasC = true
+				}
+			}
+			if !hasC {
+				t.Fatalf("foreign receipt %s was dropped from state: %+v", foreignC, sfAfter1.LostFloatingIPs)
+			}
+
+			// 3. Continuation (same Registry or fresh Registry): must require a new
+			// preview (confirmation_required), keep C on disk, and send 0 DELETEs for C.
+			reg := r
+			if tc.freshRegistry {
+				reg, _ = faultToolsRegistryOverDir(t, cloud, dir)
+			}
+			retryText, retryErr := reg.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			retryAns := decode(t, retryText)
+			if !retryErr || retryAns["status"] != "confirmation_required" {
+				t.Fatalf("retry without fresh preview: isErr=%v text=%s, want confirmation_required", retryErr, retryText)
+			}
+			if foreignDeletes != 0 {
+				t.Fatalf("foreign FIP %s DELETE count after unapproved retry = %d, want 0", foreignC, foreignDeletes)
+			}
+			sfAfterRetry, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasC = false
+			for _, mark := range sfAfterRetry.LostFloatingIPs {
+				if mark.ID == foreignC {
+					hasC = true
+				}
+			}
+			if !hasC {
+				t.Fatalf("foreign receipt %s was dropped on unapproved retry: %+v", foreignC, sfAfterRetry.LostFloatingIPs)
+			}
+
+			// 4. Fresh preview + confirm finishes cleanly and releases C (and B once available).
+			if tc.withDeletingB {
+				base.mu.Lock()
+				for i := range base.fips {
+					if base.fips[i].ID == approvedB {
+						base.fips[i].State = "available"
+					}
+				}
+				base.mu.Unlock()
+			}
+			prev2Text, prev2Err := reg.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+			if !prev2Err || decode(t, prev2Text)["status"] != "confirmation_required" {
+				t.Fatalf("fresh preview: isErr=%v text=%s", prev2Err, prev2Text)
+			}
+			doneText, doneErr := reg.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			doneAns := decode(t, doneText)
+			if doneErr || (doneAns["status"] != "ok" && doneAns["status"] != "already_deleted") {
+				t.Fatalf("finish after fresh preview: isErr=%v text=%s", doneErr, doneText)
+			}
+			if foreignDeletes != 1 {
+				t.Fatalf("foreign FIP %s DELETE count after fresh approval = %d, want 1", foreignC, foreignDeletes)
+			}
+		})
+	}
+}

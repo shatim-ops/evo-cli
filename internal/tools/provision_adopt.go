@@ -114,12 +114,15 @@ func provisionVMReadError(id string, err error) error {
 // when the call's budget or wait=false ends the wait (D69): not an error —
 // the VM, the state read last and the next step, the same call, which
 // adopts the VM (creatingVM). next_args leave out wait (wait=false would
-// answer this again) and image_metadata (its values may be passwords; the
-// repeat does not use them).
+// answer this again), image_metadata (its values may be passwords; the
+// repeat does not use them), and one-use preview tokens (already spent by
+// the confirmed call that created the VM).
 func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string) map[string]any {
 	repeat := maps.Clone(args)
 	delete(repeat, "wait")
 	delete(repeat, "image_metadata")
+	delete(repeat, "preview_token")
+	delete(repeat, "preview_id")
 	repeat["name"] = vmName
 	repeat["confirmed"] = true
 	// The consent goes on for this VM and no other (continuedVM, D102).

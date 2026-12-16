@@ -2999,6 +2999,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		nameScope = "name=" + explicit
 	}
 	previewKey := fmt.Sprintf("provision|%s|%s|%s|%s", eng.StateDir, projectscope.Canonical(project), eng.Config.Region, nameScope)
+	if vm != nil && rec != nil && rec.VMID != "" {
+		previewKey = fmt.Sprintf("%s|adopt=%q", previewKey, rec.VMID)
+	}
 	previewSig := fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, plannedFIP.Sig(), noPublicIP)
 	return &Plan{
 		Preview:    answer,
@@ -5005,6 +5008,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				return errAnswer(fmt.Errorf(i18n.T("delete VM: %w", "удаление ВМ: %w"), err), fields), true
 			}
 		}
+		approvedOnDisk := slices.Clone(approvedRequests)
 		if len(previewBlocked) > 0 {
 			for i := range approvedRequests {
 				for _, b := range previewBlocked {
@@ -5111,13 +5115,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		// An unresolved create stays on the deployment until its own address is gone.
 		var lostReleased, lostMissing, unconfirmedIDs []string
 		var extraPending, extraDeleting, extraBlocked, extraUnapproved bool
+		approvedAfterRelease := slices.Clone(approvedOnDisk)
 		if releaseIP {
 			scoped := fipRec
 			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
 			if scoped.FloatingIPID == "" && scoped.FloatingIPConflict {
 				scoped.FloatingIPID = scoped.PendingFloatingIPID
 			}
-			rel, miss, ids, unapproved, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, approvedRequests)
+			rel, miss, afterApproved, ids, unapproved, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, approvedRequests, approvedOnDisk)
+			approvedAfterRelease = afterApproved
 			unconfirmedIDs = ids
 			extraUnapproved = unapproved
 			for _, m := range rel {
@@ -5153,10 +5159,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		var rules sgrules.CloseResult
 		var receiptPending bool
 		var nextLostSig string
-		if extraUnapproved {
-			nextLostSig = approvedLostSig
-		}
+		var lockedUnapproved bool
+		var lockedUnconfirmedIDs []string
 		stateErr := state.Update(statePath, stateLockWait, func(sf *state.File) error {
+			nextLostSig = ""
+			lockedUnapproved = false
+			lockedUnconfirmedIDs = nil
 			// release_ip=false cannot settle a previous create or its receipt.
 			// Re-read under the lock before retiring the deployment.
 			legacyPending := fipRec.LegacyFloatingIPPending
@@ -5196,7 +5204,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return err
 				}
 			}
-			receiptPending = legacyPending || len(floatingip.Of(sf, projectID, firstNonEmptyStr(fipRec.VMName, target.Name), target.ID)) > 0
+			diskMarks := floatingip.Of(sf, projectID, firstNonEmptyStr(fipRec.VMName, target.Name), target.ID)
+			receiptPending = legacyPending || len(diskMarks) > 0
 			for _, id := range ids {
 				rules.Add(sgrules.Close(ctx, eng.Cloud, sf, id, projectID, eng.Maker()))
 			}
@@ -5222,9 +5231,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				rec.VMIP = firstNonEmptyStr(fipRec.VMIP, rec.VMIP)
 				rec.UpdatedAt = time.Now()
 				sf.UpsertDeployment(rec)
-				if !extraUnapproved {
-					nextLostSig = destroyTargetLostPreviewSig(floatingip.Of(sf, projectID, firstNonEmptyStr(fipRec.VMName, target.Name), target.ID))
+				// Re-verify disk receipts under the state lock against only the
+				// preview-approved set (adjusted for this call's own confirmed
+				// changes) so a receipt added or modified after releaseTargetAddresses
+				// is never folded into the next approved signature.
+				diskApproved, diskUnapproved := partitionExactApprovedMarks(approvedAfterRelease, diskMarks)
+				if len(diskUnapproved) > 0 && eng.CheckDestroyReceipt(sf, &rec, projectID) == nil {
+					lockedUnapproved = true
+					if releaseIP {
+						lockedUnconfirmedIDs = floatingip.ReceiptIDs(diskMarks)
+					}
 				}
+				nextLostSig = destroyTargetLostPreviewSig(diskApproved)
 				if nextLostSig != "" {
 					sf.SetDestroyLostApproval(projectID, target.ID, releaseIP, nextLostSig)
 				}
@@ -5240,6 +5258,22 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			sf.ClearDestroyLostApproval(projectID, target.ID)
 			return nil
 		})
+		if stateErr == nil && releaseIP && lockedUnapproved {
+			if !extraUnapproved {
+				extraUnapproved = true
+				extraPending = true
+				unapprovedErr := unapprovedDestroyReceiptsError()
+				warnings = append(warnings, i18n.Tf("cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
+					"уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", unapprovedErr))
+				msg += i18n.T("; cleanup of the floating IPs requested with no answer is unconfirmed (see warning)",
+					"; уборка floating IP, запрошенных без ответа облака, не подтверждена (см. warning)")
+			}
+			for _, id := range lockedUnconfirmedIDs {
+				if !slices.Contains(unconfirmedIDs, id) {
+					unconfirmedIDs = append(unconfirmedIDs, id)
+				}
+			}
+		}
 		if (fipLeft || extraPending || receiptPending) && nextLostSig == "" {
 			nextLostSig = approvedLostSig
 		}
@@ -5263,17 +5297,27 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if len(warnings) > 0 {
 			out["warning"] = strings.Join(warnings, "; ")
 		}
+		appendSentence := func(s string) {
+			if s == "" {
+				return
+			}
+			if strings.HasSuffix(msg, ".") {
+				msg += " " + s
+			} else {
+				msg += ". " + s
+			}
+		}
 		if receiptPending {
 			hint := receiptHint(ctx)
 			out["hint"] = hint
-			msg += ". " + hint
+			appendSentence(hint)
 		}
 		if fipLeft {
 			if id := firstNonEmptyStr(fipRec.FloatingIPID, fipRec.PendingFloatingIPID); id != "" {
 				out["floating_ip_id"] = id
 				if stateErr == nil {
-					msg += i18n.T(". The deployment record keeps this address ID for the next cleanup attempt.",
-						". ID этого адреса сохранён в записи развёртывания для следующей попытки уборки.")
+					appendSentence(i18n.T("The deployment record keeps this address ID for the next cleanup attempt",
+						"ID этого адреса сохранён в записи развёртывания для следующей попытки уборки"))
 				}
 			}
 		}
@@ -5305,7 +5349,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if len(rules.Failed) > 0 || uncheckedErr != nil || fipLeft || extraPending {
 			retry := destroyRetry(ctx, target.ID, args, s.projectBound)
 			appendCleanupHint(out, retry)
-			msg += i18n.T(". See hint for the next step.", ". Следующий шаг — в поле hint.")
+			appendSentence(i18n.T("See hint for the next step.", "Следующий шаг — в поле hint."))
 		}
 		if !rules.Empty() {
 			out["security_group_rules"] = rules

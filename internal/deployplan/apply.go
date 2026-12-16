@@ -640,6 +640,28 @@ poll:
 	if ip != "" {
 		show.done(i18n.Tf("Public IP %s", "Публичный IP %s", ip))
 	}
+	if fipRes.persistErr != nil {
+		code := clierrors.Reason(fipRes.persistErr)
+		if code == "" {
+			code = clierrors.CodeStateCorrupted
+		}
+		return &ApplyResult{
+				VMID:                vm.ID,
+				Status:              status,
+				FloatingIPID:        fipRes.fipID,
+				PendingFloatingIPID: fipRes.pendingFIPID,
+				FloatingIPExternal:  fipRes.external,
+				FloatingIPConflict:  fipRes.conflict,
+				LostFloatingIP:      lostName,
+				FIPReceipt:          lostFIP,
+				ElapsedSec:          int(clock.Since(start).Seconds()),
+				Note:                joinNotes(note, fipRes.note),
+				FIPNote:             fipRes.localizedErr,
+			}, clierrors.Wrap(code, fipRes.localizedErr,
+				i18n.T("Restore write access to local state and check the floating IP state before retrying deploy_apply with the same plan_id.",
+					"Восстановите права записи в локальное состояние и проверьте состояние floating IP перед повтором deploy_apply с тем же plan_id."),
+				fipRes.persistErr)
+	}
 	if ctx.Err() != nil {
 		// The steps below would only fail on the cancelled context and
 		// report a half-done VM as "running".
@@ -661,26 +683,6 @@ poll:
 			Note:                joinNotes(note, fipRes.note),
 			FIPNote:             fipRes.localizedErr,
 		}, nil
-	}
-	if fipRes.persistErr != nil {
-		code := clierrors.Reason(fipRes.persistErr)
-		if code == "" {
-			code = clierrors.CodeStateCorrupted
-		}
-		return &ApplyResult{
-				VMID:                vm.ID,
-				Status:              status,
-				FloatingIPID:        fipRes.fipID,
-				PendingFloatingIPID: fipRes.pendingFIPID,
-				FloatingIPExternal:  fipRes.external,
-				FloatingIPConflict:  fipRes.conflict,
-				ElapsedSec:          int(clock.Since(start).Seconds()),
-				Note:                joinNotes(note, fipRes.note),
-				FIPNote:             fipRes.localizedErr,
-			}, clierrors.Wrap(code, fipRes.localizedErr,
-				i18n.T("Restore write access to local state and check the floating IP state before retrying deploy_apply with the same plan_id.",
-					"Восстановите права записи в локальное состояние и проверьте состояние floating IP перед повтором deploy_apply с тем же plan_id."),
-				fipRes.persistErr)
 	}
 
 	// --- Wait until SSH (port 22) is actually reachable, so the agent's very

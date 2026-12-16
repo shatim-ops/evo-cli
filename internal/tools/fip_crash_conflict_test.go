@@ -1206,6 +1206,112 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 			t.Fatalf("plan was dropped on OnFIPConflict failure: %v", err)
 		}
 	})
+
+	for _, cancelCtx := range []bool{false, true} {
+		name := "conflict_missing_record_and_receipt_aborts_before_sg_calls"
+		if cancelCtx {
+			name = "conflict_missing_record_and_receipt_preserved_on_canceled_ctx"
+		}
+		t.Run(name, func(t *testing.T) {
+			i18n.SetLang(i18n.EN)
+			origFIPID := faultID(0x26)
+			if cancelCtx {
+				origFIPID = faultID(0x27)
+			}
+			otherVMID := faultID(0xe6)
+			fc := &faultCloud{}
+			base := &conflict404Cloud{
+				faultCloud: fc,
+				fipID:      origFIPID,
+				fipState:   "other_vm",
+				otherVMID:  otherVMID,
+			}
+			cloud := &nestedNoStateConflictCloud{
+				conflict404Cloud: base,
+			}
+			r, dir := faultToolsRegistryOver(t, cloud)
+			statePath := state.DefaultPath(dir)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var clearedOnce bool
+			cloud.onBeforeGetFIP = func() {
+				base.mu.Lock()
+				created := base.fipCreates > 0
+				base.mu.Unlock()
+				if created && !clearedOnce {
+					clearedOnce = true
+					// Remove both deployment records and receipts while keeping state.json
+					// writable so OnFIPConflict finds nothing matching to update.
+					if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+						sf.Deployments = nil
+						sf.LostFloatingIPs = nil
+						return nil
+					}); err != nil {
+						t.Errorf("clear state before OnFIPConflict: %v", err)
+					}
+					if cancelCtx {
+						cancel()
+					}
+				}
+			}
+
+			plan := &deployplan.Plan{
+				PlanID:    "plan-aa11bb22cc16",
+				CreatedAt: time.Now().Add(-time.Minute),
+				ExpiresAt: time.Now().Add(time.Hour),
+				ProjectID: faultProject,
+				VM: deployplan.VMSpec{
+					Name:   "qa-vm",
+					Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+					Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+					Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+					Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+				},
+				Network: deployplan.NetworkSpec{
+					SubnetID:        faultSubnet,
+					SecurityGroupID: faultSG,
+					FloatingIP:      true,
+				},
+				Ports:      []int{80},
+				SSH:        deployplan.SSHSpec{Login: "user1"},
+				PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+				MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+			}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+
+			text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{
+				"plan_id":   plan.PlanID,
+				"confirmed": true,
+			})
+			if !isErr {
+				t.Fatalf("deploy_apply succeeded despite missing deployment record/receipt in OnFIPConflict: %s", text)
+			}
+			if !clearedOnce {
+				t.Fatalf("expected onBeforeGetFIP to clear state before OnFIPConflict")
+			}
+			var ans map[string]any
+			_ = json.Unmarshal([]byte(text), &ans)
+			if ans["floating_ip_id"] != origFIPID {
+				t.Fatalf("error answer missing floating_ip_id=%q: %s", origFIPID, text)
+			}
+			if ans["reason"] == clierrors.ReasonInterrupted {
+				t.Fatalf("OnFIPConflict persistence error was swallowed into INTERRUPTED: %s", text)
+			}
+			if errStr, _ := ans["error"].(string); !strings.Contains(errStr, "no matching deployment record or receipt") {
+				t.Fatalf("error answer missing explicit missing-record/receipt message: %s", text)
+			}
+			if cloud.sgCalls != 0 {
+				t.Fatalf("SG cloud calls after OnFIPConflict failure = %d, want 0", cloud.sgCalls)
+			}
+			if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+				t.Fatalf("plan was dropped on OnFIPConflict failure: %v", err)
+			}
+		})
+	}
 }
 
 type stateFailOnCreateFIPCloud struct {

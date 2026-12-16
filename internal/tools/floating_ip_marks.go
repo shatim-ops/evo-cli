@@ -26,14 +26,24 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
-func saveAddressMarks(path string, before, after []state.LostFloatingIP) error {
+func saveAddressMarksCommitted(path string, before, after []state.LostFloatingIP) ([]state.LostFloatingIP, error) {
 	if len(before) == 0 && len(after) == 0 {
-		return nil
+		return nil, nil
 	}
-	return state.Update(path, stateLockWait, func(f *state.File) error {
-		floatingip.Apply(f, before, after)
+	var committed []state.LostFloatingIP
+	err := state.Update(path, stateLockWait, func(f *state.File) error {
+		committed = floatingip.ApplyCommitted(f, before, after)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return committed, nil
+}
+
+func saveAddressMarks(path string, before, after []state.LostFloatingIP) error {
+	_, err := saveAddressMarksCommitted(path, before, after)
+	return err
 }
 
 func withAddressMarksFlush(statePath string, reserve func(sf *state.File, flush func() error) error) (rerr, werr error) {
@@ -120,40 +130,51 @@ func addressProjectView(sf *state.File, project string) *state.File {
 // in this directory, including when their cloud check succeeded but saving failed.
 // Only receipts whose identity matches the preview-approved snapshot are passed
 // to floatingip.ReleaseMarks; any new or modified receipts stay untouched for a
-// new destroy preview and consent.
-func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.DeploymentRecord, project string, approved []state.LostFloatingIP) (released, missing []state.LostFloatingIP, ids []string, hasUnapproved bool, err error) {
+// new destroy preview and consent. approvedAfter returns the caller's
+// preview-approved set adjusted only for this operation's own confirmed
+// persistence changes (removed released receipts and resolved address IDs).
+func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.DeploymentRecord, project string, approved, approvedOnDisk []state.LostFloatingIP) (released, missing, approvedAfter []state.LostFloatingIP, ids []string, hasUnapproved bool, err error) {
+	approvedAfter = slices.Clone(approvedOnDisk)
 	path := state.DefaultPath(eng.StateDir)
 	sf, err := state.Read(path)
 	if err != nil {
-		return nil, nil, floatingip.ReceiptIDs(approved), false, err
+		return nil, nil, approvedAfter, floatingip.ReceiptIDs(approved), false, err
 	}
 	if err := eng.CheckDestroyReceipt(sf, &rec, project); err != nil {
 		// The refreshed snapshot can contain another profile's receipts.
 		current := floatingip.ReceiptIDs(floatingip.Of(sf, project, rec.VMName, rec.VMID))
 		ids = slices.DeleteFunc(floatingip.ReceiptIDs(approved), func(id string) bool { return !slices.Contains(current, id) })
-		return nil, nil, ids, false, err
+		return nil, nil, approvedAfter, ids, false, err
 	}
 	currentMarks := floatingip.Of(sf, project, rec.VMName, rec.VMID)
 	eligible, unapproved := partitionApprovedMarks(approved, currentMarks)
 	var saveErr error
+	var committed []state.LostFloatingIP
 	if len(eligible) > 0 {
 		before := slices.Clone(sf.LostFloatingIPs)
 		released, missing, err = floatingip.ReleaseMarks(ctx, eng.Cloud, sf, project, rec.VMName, rec.VMID, rec.FloatingIPID, eligible)
-		saveErr = saveAddressMarks(path, before, sf.LostFloatingIPs)
+		committed, saveErr = saveAddressMarksCommitted(path, before, sf.LostFloatingIPs)
+		if saveErr == nil {
+			approvedAfter = reconcileApprovedMarks(approvedOnDisk, released, committed)
+		}
 	}
 	if len(unapproved) > 0 {
 		hasUnapproved = true
-		unapprovedErr := errors.New(i18n.T(
-			"new or modified floating IP create receipts appeared after the preview and were left untouched; ask the person to review the new destroy preview before confirming",
-			"после предпросмотра появились новые или изменённые квитанции floating IP — они оставлены нетронутыми; попросите человека проверить новый предпросмотр удаления перед подтверждением",
-		))
+		unapprovedErr := unapprovedDestroyReceiptsError()
 		err = errors.Join(err, unapprovedErr)
 	}
 	remaining := floatingip.Of(sf, project, rec.VMName, rec.VMID)
 	if saveErr != nil {
 		remaining = append(remaining, released...)
 	}
-	return released, missing, floatingip.ReceiptIDs(remaining), hasUnapproved, errors.Join(err, saveErr)
+	return released, missing, approvedAfter, floatingip.ReceiptIDs(remaining), hasUnapproved, errors.Join(err, saveErr)
+}
+
+func unapprovedDestroyReceiptsError() error {
+	return errors.New(i18n.T(
+		"new or modified floating IP create receipts appeared after the preview and were left untouched; ask the person to review the new destroy preview before confirming",
+		"после предпросмотра появились новые или изменённые квитанции floating IP — они оставлены нетронутыми; попросите человека проверить новый предпросмотр удаления перед подтверждением",
+	))
 }
 
 func partitionApprovedMarks(approved, current []state.LostFloatingIP) (eligible, unapproved []state.LostFloatingIP) {
@@ -180,6 +201,74 @@ func partitionApprovedMarks(approved, current []state.LostFloatingIP) (eligible,
 		}
 	}
 	return eligible, unapproved
+}
+
+// partitionExactApprovedMarks splits current disk receipts under the state lock
+// into receipts that exactly match approved (including Conflict) and any
+// newly arrived or modified receipts that were never part of the approved set.
+func partitionExactApprovedMarks(approved, current []state.LostFloatingIP) (matched, unapproved []state.LostFloatingIP) {
+	used := make([]bool, len(approved))
+	for _, cur := range current {
+		matchedIdx := -1
+		for i, app := range approved {
+			if used[i] {
+				continue
+			}
+			if sameApprovedReceipt(app, cur) && app.Conflict == cur.Conflict {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx >= 0 {
+			used[matchedIdx] = true
+			matched = append(matched, cur)
+		} else {
+			unapproved = append(unapproved, cur)
+		}
+	}
+	return matched, unapproved
+}
+
+// reconcileApprovedMarks updates the preview-approved receipts with only this
+// operation's own confirmed mutations: dropping receipts that were released and
+// removed, and adopting address IDs that ReleaseMarks itself resolved and
+// persisted onto disk.
+func reconcileApprovedMarks(approved, released, committed []state.LostFloatingIP) []state.LostFloatingIP {
+	usedReleased := make([]bool, len(released))
+	out := make([]state.LostFloatingIP, 0, len(approved))
+	for _, app := range approved {
+		wasReleased := false
+		for i, rel := range released {
+			if usedReleased[i] {
+				continue
+			}
+			if sameApprovedReceiptOrResolvedID(app, rel) {
+				usedReleased[i] = true
+				wasReleased = true
+				break
+			}
+		}
+		if wasReleased {
+			continue
+		}
+		if app.ID == "" && app.Attempt != "" {
+			for _, cur := range committed {
+				if cur.ID != "" && cur.Conflict == app.Conflict && sameApprovedReceiptOrResolvedID(app, cur) {
+					app.ID = cur.ID
+					break
+				}
+			}
+		}
+		out = append(out, app)
+	}
+	return out
+}
+
+func sameApprovedReceiptOrResolvedID(app, cur state.LostFloatingIP) bool {
+	if app.ID == "" && cur.ID != "" {
+		app.ID = cur.ID
+	}
+	return sameApprovedReceipt(app, cur)
 }
 
 func sameApprovedReceipt(a, b state.LostFloatingIP) bool {
