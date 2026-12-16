@@ -743,6 +743,138 @@ func TestDeployApply_RecordedFIPConflict_Survives404(t *testing.T) {
 	}
 }
 
+type nestedNoStateConflictCloud struct {
+	*conflict404Cloud
+	includeNestedNoState bool
+}
+
+func (c *nestedNoStateConflictCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	detail, err := c.conflict404Cloud.GetVMDetail(ctx, id)
+	if err != nil || detail == nil {
+		return detail, err
+	}
+	c.mu.Lock()
+	include := c.includeNestedNoState
+	fipID := c.fipID
+	c.mu.Unlock()
+	if include && len(detail.Interfaces) > 0 {
+		detail.Interfaces[0].FloatingIP = &provision.IfaceFloatingIP{
+			ID:        fipID,
+			IPAddress: "192.0.2.14",
+		}
+	}
+	return detail, nil
+}
+
+// Nested interface FIP with empty state/status (EffectiveState() == "") plus
+// full FIP card in_use on another VM must persist floating_ip_conflict=true;
+// on subsequent GET FIP 404, retry deploy_apply must send 0 second POST FIPs
+// and preserve the original floating_ip_id, plan, and floating_ip_conflict=true.
+func TestDeployApply_NestedFIPNoEffectiveState_ConflictSurvives404(t *testing.T) {
+	origFIPID := faultID(0x14)
+	otherVMID := faultID(0xef)
+	base := &conflict404Cloud{
+		faultCloud: &faultCloud{},
+		fipID:      origFIPID,
+		fipState:   "pending",
+		otherVMID:  otherVMID,
+	}
+	cloud := &nestedNoStateConflictCloud{conflict404Cloud: base}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	plan := &deployplan.Plan{
+		PlanID:    "plan-112233445566",
+		CreatedAt: time.Now().Add(-time.Minute),
+		ExpiresAt: time.Now().Add(time.Hour),
+		ProjectID: faultProject,
+		VM: deployplan.VMSpec{
+			Name:   "qa-vm",
+			Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+			Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+			Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+		},
+		Network: deployplan.NetworkSpec{
+			SubnetID:        faultSubnet,
+			SecurityGroupID: faultSG,
+			FloatingIP:      true,
+		},
+		SSH:        deployplan.SSHSpec{Login: "user1"},
+		PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+		MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+	}
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: initial apply creates origFIPID (pending) and saves it.
+	text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{
+		"plan_id":   plan.PlanID,
+		"confirmed": true,
+	})
+	if !isErr1 {
+		t.Fatalf("step 1 unexpectedly succeeded: %s", text1)
+	}
+	sf1, err := state.Read(state.DefaultPath(dir))
+	if err != nil || len(sf1.Deployments) != 1 || sf1.Deployments[0].FloatingIPID != origFIPID {
+		t.Fatalf("step 1 state = %+v (%v), want recorded FloatingIPID %q", sf1, err, origFIPID)
+	}
+
+	// Step 2: GetVMDetail returns nested interface FIP with empty state/status,
+	// while full GET FIP reports in_use on otherVMID.
+	base.mu.Lock()
+	base.fipState = "other_vm"
+	cloud.includeNestedNoState = true
+	base.mu.Unlock()
+
+	r2, _ := faultToolsRegistryOverDir(t, cloud, dir)
+	text2, isErr2 := r2.handlers["deploy_apply"](context.Background(), map[string]any{
+		"plan_id":   plan.PlanID,
+		"confirmed": true,
+	})
+	if !isErr2 {
+		t.Fatalf("step 2 unexpectedly succeeded: %s", text2)
+	}
+	sf2, err := state.Read(state.DefaultPath(dir))
+	if err != nil || len(sf2.Deployments) != 1 || sf2.Deployments[0].FloatingIPID != origFIPID || !sf2.Deployments[0].FloatingIPConflict {
+		t.Fatalf("step 2 state = %+v (%v), want FloatingIPID=%q and FloatingIPConflict=true", sf2, err, origFIPID)
+	}
+	if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+		t.Fatalf("step 2 dropped plan: %v", err)
+	}
+
+	// Step 3: GET FIP now returns 404 and detail no longer lists the FIP.
+	// Retry must send 0 new POST FIPs, keep origFIPID, keep plan, and keep FloatingIPConflict=true.
+	base.mu.Lock()
+	base.fipState = "gone"
+	cloud.includeNestedNoState = false
+	base.mu.Unlock()
+
+	r3, _ := faultToolsRegistryOverDir(t, cloud, dir)
+	text3, isErr3 := r3.handlers["deploy_apply"](context.Background(), map[string]any{
+		"plan_id":   plan.PlanID,
+		"confirmed": true,
+	})
+	if !isErr3 {
+		t.Fatalf("step 3 unexpectedly succeeded: %s", text3)
+	}
+	var ans3 map[string]any
+	_ = json.Unmarshal([]byte(text3), &ans3)
+	if ans3["reason"] != clierrors.CodeVMProvisionFailed || ans3["floating_ip_id"] != origFIPID {
+		t.Fatalf("step 3 answer = %s, want VM_PROVISION_FAILED with floating_ip_id=%q", text3, origFIPID)
+	}
+	if base.fipCreates != 1 {
+		t.Fatalf("CreateFloatingIP calls = %d (%v), want 1 (0 second POST FIPs)", base.fipCreates, base.createdFIPIDs)
+	}
+	if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+		t.Fatalf("step 3 dropped plan: %v", err)
+	}
+	sf3, err := state.Read(state.DefaultPath(dir))
+	if err != nil || len(sf3.Deployments) != 1 || sf3.Deployments[0].FloatingIPID != origFIPID || !sf3.Deployments[0].FloatingIPConflict {
+		t.Fatalf("step 3 state = %+v (%v), want original FloatingIPID=%q and FloatingIPConflict=true preserved", sf3, err, origFIPID)
+	}
+}
+
 type stateFailOnCreateFIPCloud struct {
 	*crashBoundaryCloud
 	onBeforeCreateFIPReturn func()

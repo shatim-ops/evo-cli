@@ -1929,20 +1929,25 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 	// stop before POST /floating-ips, keep the plan, return an updated preview
 	// with web-fip-r1, and finish with 1 CreateVM and 1 CreateFloatingIP after
 	// fresh consent.
+	const hexCaseProject = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	for _, tc := range []struct {
 		name             string
 		projectBound     bool
+		policyProjectID  string
 		planProjectID    string
 		receiptProjectID string
 	}{
-		{name: "late_local_receipt_unrestricted", projectBound: false, planProjectID: faultProject, receiptProjectID: faultProject},
-		{name: "late_local_receipt_allow_project", projectBound: true, planProjectID: faultProject, receiptProjectID: faultProject},
-		{name: "late_local_receipt_unrestricted_lower_to_upper", projectBound: false, planProjectID: strings.ToLower(faultProject), receiptProjectID: strings.ToUpper(faultProject)},
-		{name: "late_local_receipt_unrestricted_upper_to_lower", projectBound: false, planProjectID: strings.ToUpper(faultProject), receiptProjectID: strings.ToLower(faultProject)},
-		{name: "late_local_receipt_allow_project_lower_to_upper", projectBound: true, planProjectID: strings.ToLower(faultProject), receiptProjectID: strings.ToUpper(faultProject)},
-		{name: "late_local_receipt_allow_project_upper_to_lower", projectBound: true, planProjectID: strings.ToUpper(faultProject), receiptProjectID: strings.ToLower(faultProject)},
+		{name: "late_local_receipt_unrestricted", projectBound: false, policyProjectID: faultProject, planProjectID: faultProject, receiptProjectID: faultProject},
+		{name: "late_local_receipt_allow_project", projectBound: true, policyProjectID: faultProject, planProjectID: faultProject, receiptProjectID: faultProject},
+		{name: "late_local_receipt_unrestricted_lower_to_upper", projectBound: false, policyProjectID: hexCaseProject, planProjectID: strings.ToLower(hexCaseProject), receiptProjectID: strings.ToUpper(hexCaseProject)},
+		{name: "late_local_receipt_unrestricted_upper_to_lower", projectBound: false, policyProjectID: hexCaseProject, planProjectID: strings.ToUpper(hexCaseProject), receiptProjectID: strings.ToLower(hexCaseProject)},
+		{name: "late_local_receipt_allow_project_lower_to_upper", projectBound: true, policyProjectID: hexCaseProject, planProjectID: strings.ToLower(hexCaseProject), receiptProjectID: strings.ToUpper(hexCaseProject)},
+		{name: "late_local_receipt_allow_project_upper_to_lower", projectBound: true, policyProjectID: hexCaseProject, planProjectID: strings.ToUpper(hexCaseProject), receiptProjectID: strings.ToLower(hexCaseProject)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if (strings.Contains(tc.name, "lower_to_upper") || strings.Contains(tc.name, "upper_to_lower")) && tc.planProjectID == tc.receiptProjectID {
+				t.Fatalf("case-mismatch subtest must use distinct cases: plan=%q receipt=%q", tc.planProjectID, tc.receiptProjectID)
+			}
 			base := &faultCloud{}
 			cloud := &lateFIPCollisionCloud{
 				faultCloud:    base,
@@ -1951,8 +1956,17 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 			}
 			r, dir := faultToolsRegistryOver(t, cloud)
 			r.SetStateDir(dir)
+			origNewEngine := r.newEngine
+			r.newEngine = func(overrides map[string]any) (*engine.Engine, error) {
+				eng, err := origNewEngine(overrides)
+				if err != nil {
+					return nil, err
+				}
+				eng.Config.ProjectID = tc.policyProjectID
+				return eng, nil
+			}
 			if tc.projectBound {
-				r.SetProjectPolicy(projectscope.New([]string{faultProject}))
+				r.SetProjectPolicy(projectscope.New([]string{tc.policyProjectID}))
 			}
 			cloud.afterCreateVM = func() {
 				if err := state.Update(state.DefaultPath(dir), time.Second, func(sf *state.File) error {

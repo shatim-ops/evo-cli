@@ -251,7 +251,11 @@ type LostFloatingIP struct {
 	// address while this one is not found, and said it: the next deploy
 	// reserves one without asking again. The mark stays all the same —
 	// the first address may still come and be billed.
-	Answered  bool   `json:"answered,omitempty"`
+	Answered bool `json:"answered,omitempty"`
+	// Conflict records that pre-delete verification observed conflicting or
+	// unconfirmed ownership for this address (for example, in_use without
+	// confirmed VM binding); automatic release stays blocked until reconciled.
+	Conflict  bool   `json:"conflict,omitempty"`
 	CreatedBy *Maker `json:"created_by,omitempty"`
 	// storedProject retains the original receipt identity in a project view.
 	storedProject string

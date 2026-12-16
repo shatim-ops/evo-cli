@@ -116,26 +116,87 @@ func addressProjectView(sf *state.File, project string) *state.File {
 
 // releaseTargetAddresses keeps the IDs of receipts that could not be settled
 // in this directory, including when their cloud check succeeded but saving failed.
-func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.DeploymentRecord, project string, approved []state.LostFloatingIP) (released, missing []state.LostFloatingIP, ids []string, err error) {
+// Only receipts whose identity matches the preview-approved snapshot are passed
+// to floatingip.ReleaseMarks; any new or modified receipts stay untouched for a
+// new destroy preview and consent.
+func releaseTargetAddresses(ctx context.Context, eng *engine.Engine, rec state.DeploymentRecord, project string, approved []state.LostFloatingIP) (released, missing []state.LostFloatingIP, ids []string, hasUnapproved bool, err error) {
 	path := state.DefaultPath(eng.StateDir)
 	sf, err := state.Read(path)
 	if err != nil {
-		return nil, nil, floatingip.ReceiptIDs(approved), err
+		return nil, nil, floatingip.ReceiptIDs(approved), false, err
 	}
 	if err := eng.CheckDestroyReceipt(sf, &rec, project); err != nil {
 		// The refreshed snapshot can contain another profile's receipts.
 		current := floatingip.ReceiptIDs(floatingip.Of(sf, project, rec.VMName, rec.VMID))
 		ids = slices.DeleteFunc(floatingip.ReceiptIDs(approved), func(id string) bool { return !slices.Contains(current, id) })
-		return nil, nil, ids, err
+		return nil, nil, ids, false, err
 	}
-	before := slices.Clone(sf.LostFloatingIPs)
-	released, missing, err = floatingip.Release(ctx, eng.Cloud, sf, project, rec.VMName, rec.VMID, rec.FloatingIPID)
-	saveErr := saveAddressMarks(path, before, sf.LostFloatingIPs)
+	currentMarks := floatingip.Of(sf, project, rec.VMName, rec.VMID)
+	eligible, unapproved := partitionApprovedMarks(approved, currentMarks)
+	var saveErr error
+	if len(eligible) > 0 {
+		before := slices.Clone(sf.LostFloatingIPs)
+		released, missing, err = floatingip.ReleaseMarks(ctx, eng.Cloud, sf, project, rec.VMName, rec.VMID, rec.FloatingIPID, eligible)
+		saveErr = saveAddressMarks(path, before, sf.LostFloatingIPs)
+	}
+	if len(unapproved) > 0 {
+		hasUnapproved = true
+		unapprovedErr := errors.New(i18n.T(
+			"new or modified floating IP create receipts appeared after the preview and were left untouched; ask the person to review the new destroy preview before confirming",
+			"после предпросмотра появились новые или изменённые квитанции floating IP — они оставлены нетронутыми; попросите человека проверить новый предпросмотр удаления перед подтверждением",
+		))
+		err = errors.Join(err, unapprovedErr)
+	}
 	remaining := floatingip.Of(sf, project, rec.VMName, rec.VMID)
 	if saveErr != nil {
 		remaining = append(remaining, released...)
 	}
-	return released, missing, floatingip.ReceiptIDs(remaining), errors.Join(err, saveErr)
+	return released, missing, floatingip.ReceiptIDs(remaining), hasUnapproved, errors.Join(err, saveErr)
+}
+
+func partitionApprovedMarks(approved, current []state.LostFloatingIP) (eligible, unapproved []state.LostFloatingIP) {
+	used := make([]bool, len(approved))
+	for _, cur := range current {
+		matchedIdx := -1
+		for i, app := range approved {
+			if used[i] {
+				continue
+			}
+			if sameApprovedReceipt(app, cur) {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx >= 0 {
+			used[matchedIdx] = true
+			if approved[matchedIdx].Conflict {
+				cur.Conflict = true
+			}
+			eligible = append(eligible, cur)
+		} else {
+			unapproved = append(unapproved, cur)
+		}
+	}
+	return eligible, unapproved
+}
+
+func sameApprovedReceipt(a, b state.LostFloatingIP) bool {
+	return projectscope.Canonical(a.ProjectID) == projectscope.Canonical(b.ProjectID) &&
+		a.ProjectID == b.ProjectID &&
+		a.Name == b.Name &&
+		a.VMName == b.VMName &&
+		a.VMID == b.VMID &&
+		a.Attempt == b.Attempt &&
+		a.ID == b.ID &&
+		a.RequestedAt.Equal(b.RequestedAt) &&
+		sameReceiptMaker(a.CreatedBy, b.CreatedBy)
+}
+
+func sameReceiptMaker(a, b *state.Maker) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.ServiceAccountID == b.ServiceAccountID && a.KeyID == b.KeyID
 }
 
 // plannedBootFloatingIP previews the boot floating IP step for provision:

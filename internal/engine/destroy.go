@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -180,7 +181,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	completedScans, pendingErr := e.retryRuleScans(ctx, stateFile, pending)
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
 	var fipDecision DestroyFIPPreviewDecision
-	if opts.DryRun || !opts.Force {
+	needJSONConfirmPreview := opts.Force && e.Printer.IsJSON() && (opts.Gate != nil || (e.Printer.ErrWriter() != nil && e.Printer.ErrWriter() != io.Discard))
+	if opts.DryRun || !opts.Force || needJSONConfirmPreview {
 		fipDecision = e.PreviewDestroyFIP(ctx, stateFile, active, vm, false, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
 	}
 	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithFIP(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipDecision))
@@ -227,8 +229,8 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		active.VMIP = preparedFIP.VMIP
 	}
 	vmAlreadyGone := active.VMID == "" || (vm == nil && !active.CreatedAt.IsZero() && passed == nil && e.Auth != nil && e.Cloud != nil)
-	var preDeleteFIPGone bool
-	if fipErr == nil && !vmAlreadyGone {
+	preDeleteFIPGone := fipDecision.Action == DestroyFIPAlreadyGone && active.FloatingIPID != "" && fipDecision.ID == active.FloatingIPID
+	if fipErr == nil && !vmAlreadyGone && !preDeleteFIPGone {
 		checkRec := *active
 		if checkRec.VMIP == "" {
 			checkRec.VMIP = firstNonEmpty(preparedFIP.VMIP, observedVMIP(&checkRec, vm))
@@ -239,6 +241,13 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 			active.FloatingIPConflict = active.FloatingIPConflict || checkRec.FloatingIPConflict
 			fipErr = cerr
 		}
+	}
+	if active.VMID != "" && len(lostFIPs) > 0 {
+		keepID := active.FloatingIPID
+		if keepID == "" && active.FloatingIPConflict {
+			keepID = active.PendingFloatingIPID
+		}
+		e.CheckLostFIPsBeforeDelete(ctx, stateFile, e.projectOf(active), active.VMID, keepID, lostFIPs)
 	}
 	if opts.Result != nil {
 		opts.Result.FloatingIPID = active.FloatingIPID
@@ -1033,7 +1042,16 @@ func (e *Engine) PreviewDestroyLostFIPs(ctx context.Context, rec *state.Deployme
 			ID:          m.ID,
 			RequestedAt: m.RequestedAt,
 		}
+		if m.Conflict {
+			item.Action = DestroyFIPConflict
+			item.Reason = i18n.T("conflicting or unconfirmed floating IP ownership — automatic release is blocked", "конфликт или неподтверждённая привязка floating IP — автоматическое освобождение заблокировано")
+			item.RetainState = true
+			retainState = true
+			items = append(items, item)
+			continue
+		}
 		targetID := m.ID
+		var matchedByIdentity *provision.FloatingIP
 		if targetID == "" {
 			list, lerr := ensureList()
 			if lerr != nil {
@@ -1044,7 +1062,7 @@ func (e *Engine) PreviewDestroyLostFIPs(ctx context.Context, rec *state.Deployme
 				items = append(items, item)
 				continue
 			}
-			matched := floatingip.MatchMark(list, m, floatingip.FreeOrOf(vmID))
+			matched := floatingip.MatchMark(list, m, nil)
 			if matched == nil {
 				item.Action = DestroyFIPConflict
 				item.Reason = i18n.T("requested with no answer from the cloud; address could not be confirmed in the list — automatic release is blocked", "запрошен без ответа облака; адрес не удалось подтвердить в списке — автоматическое освобождение заблокировано")
@@ -1053,6 +1071,7 @@ func (e *Engine) PreviewDestroyLostFIPs(ctx context.Context, rec *state.Deployme
 				items = append(items, item)
 				continue
 			}
+			matchedByIdentity = matched
 			targetID = matched.ID
 			item.ID = targetID
 			item.Address = matched.IPAddress
@@ -1105,6 +1124,14 @@ func (e *Engine) PreviewDestroyLostFIPs(ctx context.Context, rec *state.Deployme
 
 		f, gerr := e.readFloatingIPForCleanup(pctx, targetID)
 		if floatingip.ServiceNotFound(gerr) {
+			if matchedByIdentity != nil && !floatingip.FreeOrOf(vmID)(*matchedByIdentity) {
+				item.Action = DestroyFIPConflict
+				item.Reason = i18n.T("could not confirm floating IP is free or belongs to this VM — automatic release is blocked", "не удалось подтвердить, что floating IP свободен или принадлежит этой ВМ — автоматическое освобождение заблокировано")
+				item.RetainState = true
+				retainState = true
+				items = append(items, item)
+				continue
+			}
 			item.Action = DestroyFIPAlreadyGone
 			item.Reason = i18n.T("already absent in the cloud", "уже отсутствует в облаке")
 			items = append(items, item)
@@ -1711,6 +1738,134 @@ func (e *Engine) CheckFIPCardConflictBeforeDelete(ctx context.Context, rec *stat
 		return false, clerrors.Wrap(clerrors.CodeAPIError, reason, "", errFloatingIPReleaseUnconfirmed)
 	}
 	return false, nil
+}
+
+// CheckLostFIPsBeforeDelete inspects each linked LostFloatingIP receipt before
+// DELETE VM strictly as a prohibition: if a receipt already shows a blocking
+// condition (such as status=in_use/active without confirmed binding to vmID,
+// binding to another VM or interface without VM, NAT gateway, or ID conflict)
+// that made preview promise "keep", the receipt is marked Conflict=true in sf
+// before VM deletion can transition the card to available. Callers must persist
+// sf before sending DELETE VM, and floatingip.ReleaseMarks still reads a fresh
+// card before any DELETE FIP attempt.
+func (e *Engine) CheckLostFIPsBeforeDelete(ctx context.Context, sf *state.File, projectID, vmID, keep string, lost []state.LostFloatingIP) (changed bool) {
+	if sf == nil || len(lost) == 0 || e.Cloud == nil {
+		return false
+	}
+	list, listErr := e.Cloud.ListFloatingIPs(ctx, projectID)
+	if refusedToken(listErr) && ctx.Err() == nil {
+		e.refreshTokenForRetry(ctx)
+		list, listErr = e.Cloud.ListFloatingIPs(ctx, projectID)
+	}
+	var keepCard *provision.FloatingIP
+	var keepChecked bool
+	ensureKeepCard := func() *provision.FloatingIP {
+		if keep == "" || keepChecked {
+			return keepCard
+		}
+		keepChecked = true
+		if listErr == nil {
+			for _, f := range list {
+				if f != nil && f.ID == keep {
+					keepCard = f
+					return keepCard
+				}
+			}
+		}
+		if card, gerr := e.readFloatingIPForCleanup(ctx, keep); gerr == nil && card != nil && card.ID == keep {
+			keepCard = card
+		}
+		return keepCard
+	}
+	markConflict := func(m state.LostFloatingIP) {
+		if m.Conflict {
+			return
+		}
+		m.Conflict = true
+		floatingip.Note(sf, m)
+		changed = true
+	}
+	cardBlockedBeforeDelete := func(card *provision.FloatingIP) bool {
+		if card == nil {
+			return false
+		}
+		deletingOurs := fipIsDeleting(card) && !card.OnNATGateway() && (card.BoundVMID() == "" || (vmID != "" && card.BoundVMID() == vmID))
+		return card.OnNATGateway() || (!deletingOurs && !floatingip.ReleasableOrOf(vmID)(*card))
+	}
+	for _, m := range lost {
+		if m.Conflict {
+			continue
+		}
+		if m.ID == "" {
+			if listErr != nil {
+				continue
+			}
+			matched := floatingip.MatchMark(list, m, nil)
+			if matched == nil {
+				continue
+			}
+			card := matched
+			if cardBlockedBeforeDelete(matched) || matched.EffectiveState() == "" {
+				if fresh, gerr := e.readFloatingIPForCleanup(ctx, matched.ID); floatingip.ServiceNotFound(gerr) {
+					continue
+				} else if gerr == nil && fresh != nil && fresh.ID == matched.ID {
+					card = fresh
+				}
+			}
+			if cardBlockedBeforeDelete(card) {
+				markConflict(m)
+			}
+			continue
+		}
+		if listErr == nil {
+			if keep != "" && keep != m.ID {
+				if kc := ensureKeepCard(); kc != nil && floatingip.ReceiptConflict(list, kc, []state.LostFloatingIP{m}, projectID) {
+					markConflict(m)
+					continue
+				}
+			}
+			if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
+				if f == nil || f.ID == "" || f.ID == m.ID {
+					return false
+				}
+				if m.Attempt != "" && f.Description == m.Attempt {
+					return true
+				}
+				return f.Name == m.Name && ((vmID != "" && f.BoundTo(vmID)) || (keep != "" && f.ID == keep))
+			}) {
+				markConflict(m)
+				continue
+			}
+			var listCard *provision.FloatingIP
+			for _, f := range list {
+				if f != nil && f.ID == m.ID {
+					listCard = f
+					break
+				}
+			}
+			if listCard == nil {
+				continue
+			}
+			card := listCard
+			if cardBlockedBeforeDelete(listCard) || listCard.EffectiveState() == "" {
+				if fresh, gerr := e.readFloatingIPForCleanup(ctx, m.ID); floatingip.ServiceNotFound(gerr) {
+					continue
+				} else if gerr == nil && fresh != nil && fresh.ID == m.ID {
+					card = fresh
+				}
+			}
+			if cardBlockedBeforeDelete(card) {
+				markConflict(m)
+			}
+			continue
+		}
+		if fresh, gerr := e.readFloatingIPForCleanup(ctx, m.ID); gerr == nil && fresh != nil && fresh.ID == m.ID {
+			if cardBlockedBeforeDelete(fresh) {
+				markConflict(m)
+			}
+		}
+	}
+	return changed
 }
 
 func (e *Engine) refreshTokenForRetry(ctx context.Context) {

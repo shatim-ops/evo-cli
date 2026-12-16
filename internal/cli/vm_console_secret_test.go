@@ -408,11 +408,6 @@ func consoleLeaksCompiled(text string, compiled []consoleFieldForms) []string {
 	return out
 }
 
-// consoleLeaks names the marks in text.
-func consoleLeaks(text string, fields []string) []string {
-	return consoleLeaksCompiled(text, compileConsoleForms(fields))
-}
-
 // consoleScan walks every file under root and reports each that holds a
 // mark. Append-only logs (answers.jsonl, journal.jsonl, dated history/*.jsonl)
 // are read by seeking to the newly appended tail with a consoleMargin

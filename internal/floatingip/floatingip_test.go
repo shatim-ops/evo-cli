@@ -758,3 +758,74 @@ func TestRelease_DeletingStatesZeroDeletes(t *testing.T) {
 		})
 	}
 }
+
+// A deleting extra floating IP whose cloud card only names an Interface (without
+// VM) must be classified via IsDeleting with 0 DELETEs, while a non-deleting
+// Interface-only card must remain blocked without expanding DELETE permission.
+func TestRelease_InterfaceOnlyWithoutVM_DeletingAndNonDeleting(t *testing.T) {
+	ifaceOnly := json.RawMessage(`{"id":"iface-only-1"}`)
+	for _, withID := range []bool{true, false} {
+		idLabel := "without_id"
+		if withID {
+			idLabel = "with_id"
+		}
+		for _, tc := range []struct {
+			name         string
+			state        string
+			status       string
+			wantDeleting bool
+		}{
+			{name: "status_deleting", status: "deleting", wantDeleting: true},
+			{name: "state_erasing", state: "ERASING", wantDeleting: true},
+			{name: "state_padded_deleting", state: " deleting ", wantDeleting: true},
+			{name: "state_available_blocked", state: "available", wantDeleting: false},
+			{name: "state_in_use_blocked", state: "in_use", wantDeleting: false},
+		} {
+			t.Run(idLabel+"_"+tc.name, func(t *testing.T) {
+				fipID := "fip-iface-" + idLabel + "-" + tc.name
+				attempt := "evo-fip-iface-" + idLabel + "-" + tc.name
+				cloud := &fakeCloud{
+					fips: []*provision.FloatingIP{{
+						ID:          fipID,
+						Name:        "extra-fip",
+						Description: attempt,
+						IPAddress:   "203.0.113.66",
+						State:       tc.state,
+						Status:      tc.status,
+						Interface:   ifaceOnly,
+					}},
+				}
+				mark := state.LostFloatingIP{
+					Name:      "extra-fip",
+					Attempt:   attempt,
+					ProjectID: "p",
+					VMID:      "vm-1",
+					VMName:    "web",
+				}
+				if withID {
+					mark.ID = fipID
+				}
+				sf := &state.File{LostFloatingIPs: []state.LostFloatingIP{mark}}
+				released, missing, err := Release(context.Background(), cloud, sf, "p", "web", "vm-1", "")
+				if err == nil {
+					t.Fatalf("Release succeeded unexpectedly for Interface-only card (%s/%s)", idLabel, tc.name)
+				}
+				if IsDeleting(err) != tc.wantDeleting {
+					t.Fatalf("IsDeleting(err) = %v, want %v (err=%v)", IsDeleting(err), tc.wantDeleting, err)
+				}
+				if !tc.wantDeleting && !IsConflict(err) {
+					t.Fatalf("IsConflict(err) = false, want true for non-deleting Interface-only card (err=%v)", err)
+				}
+				if len(released) != 0 || len(missing) != 0 {
+					t.Fatalf("released=%+v missing=%+v, want empty", released, missing)
+				}
+				if len(cloud.deleted) != 0 {
+					t.Fatalf("DeleteFloatingIP calls = %v, want 0", cloud.deleted)
+				}
+				if len(sf.LostFloatingIPs) != 1 {
+					t.Fatalf("receipt was dropped: %+v", sf.LostFloatingIPs)
+				}
+			})
+		}
+	}
+}

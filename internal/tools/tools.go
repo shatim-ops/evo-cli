@@ -4802,6 +4802,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 
 		var preDeleteFIPGone bool
 		var preDeleteFIPConflictErr error
+		approvedVMName := firstNonEmptyStr(fipRec.VMName, target.Name)
+		approvedRequests := slices.Clone(trackedRequests)
 		deleteVM := func() error {
 			// This binding is available only while the VM still exists. Keep
 			// the state lock from its checkpoint through the initial DELETE.
@@ -4814,7 +4816,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if err != nil {
 				return err
 			}
-			if err := checkTargetDestroySnapshot(eng, sf, current, projectID, &fipRec, matchedAttempt, releaseIP); err != nil {
+			if err := checkTargetDestroySnapshot(eng, sf, current, projectID, approvedVMName, &fipRec, matchedAttempt, releaseIP); err != nil {
 				if stderrors.Is(err, errDestroyAttemptReleaseConflict) {
 					return err
 				}
@@ -4825,6 +4827,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			if !alreadyGone && releaseIP && hasFIP && keptFIP == "" && !onlyRuleReceipts && identifyErr == nil {
 				preDeleteFIPGone, preDeleteFIPConflictErr = eng.CheckFIPCardConflictBeforeDelete(ctx, &fipRec)
+			}
+			if !alreadyGone && releaseIP && !onlyRuleReceipts && len(approvedRequests) > 0 {
+				keepID := fipRec.FloatingIPID
+				if keepID == "" && fipRec.FloatingIPConflict {
+					keepID = fipRec.PendingFloatingIPID
+				}
+				if eng.CheckLostFIPsBeforeDelete(ctx, current, projectID, target.ID, keepID, approvedRequests) {
+					approvedRequests = floatingip.Of(current, projectID, approvedVMName, target.ID)
+					if err := state.Write(statePath, current); err != nil {
+						return err
+					}
+				}
 			}
 			conflictChanged := !slices.Equal(original.FloatingIPResolutions, fipRec.FloatingIPResolutions)
 			fipConflictChanged := recordedHere && matchedRecords == 1 && fipRec.FloatingIPConflict && !original.FloatingIPConflict
@@ -5026,15 +5040,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		// An unresolved create stays on the deployment until its own address is gone.
 		var lostReleased, lostMissing, unconfirmedIDs []string
-		var extraPending, extraDeleting bool
+		var extraPending, extraDeleting, extraBlocked, extraUnapproved bool
 		if releaseIP {
 			scoped := fipRec
 			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
 			if scoped.FloatingIPID == "" && scoped.FloatingIPConflict {
 				scoped.FloatingIPID = scoped.PendingFloatingIPID
 			}
-			rel, miss, ids, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, trackedRequests)
+			rel, miss, ids, unapproved, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, approvedRequests)
 			unconfirmedIDs = ids
+			extraUnapproved = unapproved
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
 			}
@@ -5054,6 +5069,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if lerr != nil {
 				extraPending = true
 				extraDeleting = floatingip.IsDeleting(lerr)
+				extraBlocked = floatingip.IsConflict(lerr)
 				warnings = append(warnings, i18n.Tf("cleanup of the floating IPs requested with no answer is unconfirmed (%v)",
 					"уборка floating IP, запрошенных без ответа облака, не подтверждена (%v)", lerr))
 				msg += i18n.T("; cleanup of the floating IPs requested with no answer is unconfirmed (see warning)",
@@ -5176,7 +5192,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
 		}
-		if (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && extraDeleting) {
+		if (fipLeft && (fipRec.FloatingIPConflict || fipDeleting)) || (extraPending && (extraDeleting || extraBlocked || extraUnapproved)) {
 			out["status"] = "partial"
 		} else if alreadyGone {
 			out["status"] = "already_deleted"
@@ -5285,7 +5301,7 @@ func markDestroyReleaseConflict(out map[string]any) {
 // Check the records, address requests, and pending deploy attempt of this VM
 // only. An approval for one project, owner, or release_ip decision cannot be
 // applied to a replacement record or conflicting checkpoint.
-func checkTargetDestroySnapshot(eng *engine.Engine, before, now *state.File, project string, target *state.DeploymentRecord, matchedAttempt *state.EngineDeployAttempt, releaseIP bool) error {
+func checkTargetDestroySnapshot(eng *engine.Engine, before, now *state.File, project, vmName string, target *state.DeploymentRecord, matchedAttempt *state.EngineDeployAttempt, releaseIP bool) error {
 	records := func(sf *state.File) []state.DeploymentRecord {
 		var matches []state.DeploymentRecord
 		for _, d := range sf.Deployments {
@@ -5296,7 +5312,7 @@ func checkTargetDestroySnapshot(eng *engine.Engine, before, now *state.File, pro
 		return matches
 	}
 	if !reflect.DeepEqual(records(before), records(now)) ||
-		!reflect.DeepEqual(floatingip.Of(before, project, target.VMName, target.VMID), floatingip.Of(now, project, target.VMName, target.VMID)) {
+		!reflect.DeepEqual(floatingip.Of(before, project, vmName, target.VMID), floatingip.Of(now, project, vmName, target.VMID)) {
 		return clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.T("The recorded cleanup target changed after the preview.", "После предпросмотра изменилась запись цели уборки."),
 			i18n.T("Ask the person to review the new destroy preview.", "Покажите пользователю новый предпросмотр удаления."))

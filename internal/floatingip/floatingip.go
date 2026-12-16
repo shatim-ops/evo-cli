@@ -367,6 +367,7 @@ func Note(sf *state.File, m state.LostFloatingIP) {
 				m.ID = prior.ID
 			}
 			m.Answered = m.Answered || prior.Answered
+			m.Conflict = m.Conflict || prior.Conflict
 			sf.LostFloatingIPs[i] = m
 			return
 		}
@@ -695,7 +696,7 @@ func ApplyCommitted(f *state.File, before, after []state.LostFloatingIP) []state
 
 func sameMark(a, b state.LostFloatingIP) bool {
 	return a.Name == b.Name && a.ProjectID == b.ProjectID && a.VMName == b.VMName && a.VMID == b.VMID &&
-		a.RequestedAt.Equal(b.RequestedAt) && a.Answered == b.Answered && a.Attempt == b.Attempt && a.ID == b.ID && sameMaker(a.CreatedBy, b.CreatedBy)
+		a.RequestedAt.Equal(b.RequestedAt) && a.Answered == b.Answered && a.Conflict == b.Conflict && a.Attempt == b.Attempt && a.ID == b.ID && sameMaker(a.CreatedBy, b.CreatedBy)
 }
 
 func sameMaker(a, b *state.Maker) bool {
@@ -708,7 +709,16 @@ func sameMaker(a, b *state.Maker) bool {
 // Release cleans up addresses identified by the create attempt. Once an ID is
 // established, further attempts and the final GET always use that same ID.
 func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, projectID, vmName, vmID, keep string) (released, missing []state.LostFloatingIP, err error) {
-	marks := Of(sf, projectID, vmName, vmID)
+	return ReleaseMarks(ctx, cloud, sf, projectID, vmName, vmID, keep, Of(sf, projectID, vmName, vmID))
+}
+
+// ReleaseMarks cleans up only the supplied receipts (for example, the
+// preview-approved subset of Of(sf, projectID, vmName, vmID)). Receipts already
+// marked Conflict or failing a fresh cloud card check are kept with 0 DELETEs.
+func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File, projectID, vmName, vmID, keep string, marks []state.LostFloatingIP) (released, missing []state.LostFloatingIP, err error) {
+	if len(marks) == 0 {
+		return nil, nil, nil
+	}
 	var fips []*provision.FloatingIP
 	var listErr error
 	listed := false
@@ -719,7 +729,7 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 		}
 		return fips, listErr
 	}
-	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return m.ID == "" }) {
+	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return !m.Conflict && m.ID == "" }) {
 		ensureList()
 	}
 	var keepCard *provision.FloatingIP
@@ -753,16 +763,40 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	}
 	err = listErr
 	for _, m := range marks {
+		if m.Conflict {
+			err = stderrors.Join(err, conflictError{msg: i18n.Tf(
+				"floating IP %q: automatic release is blocked due to conflicting or unconfirmed ownership; its receipt was kept",
+				"floating IP %q: автоматическое освобождение заблокировано из-за конфликта или неподтверждённой привязки; квитанция сохранена",
+				m.Name,
+			)})
+			continue
+		}
 		if m.ID == "" {
 			if listErr != nil {
 				continue
 			}
-			f := addressOfMark(fips, m, FreeOrOf(vmID))
+			// Establish address identity first (name + unique attempt marker)
+			// before checking automatic DELETE eligibility, so a deleting card
+			// referencing only an Interface (without VM) is classified as
+			// DeletingState without expanding automatic DELETE permission.
+			f := addressOfMark(fips, m, nil)
 			if f == nil {
 				if !slices.ContainsFunc(fips, func(f *provision.FloatingIP) bool { return f != nil && f.Name == m.Name }) {
 					missing = append(missing, m)
 				}
 				err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: could not confirm which address this request created; check its ID in the cloud before releasing it", "floating IP %q: не удалось подтвердить, какой адрес создал этот запрос. Перед освобождением сверьте ID в облаке", m.Name)))
+				continue
+			}
+			if !FreeOrOf(vmID)(*f) {
+				card := f
+				if fresh, gerr := provision.ReadFloatingIPForCleanup(ctx, cloud, f.ID); gerr == nil && fresh != nil && fresh.ID == f.ID {
+					card = fresh
+				}
+				if isDeletingWithoutForeignOwner(card, vmID) {
+					err = stderrors.Join(err, deletingError{msg: i18n.Tf("floating IP %q is still deleting; retry destroy", "floating IP %q ещё удаляется. Повторите destroy", m.Name)})
+					continue
+				}
+				err = stderrors.Join(err, conflictError{msg: i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name)})
 				continue
 			}
 			m.ID = f.ID
@@ -784,7 +818,7 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 					continue
 				}
 				if kc != nil && ReceiptConflict(list, kc, []state.LostFloatingIP{m}, projectID) {
-					err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID %q conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса %q в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, keep, m.ID)))
+					err = stderrors.Join(err, conflictError{msg: i18n.Tf("floating IP %q: cloud address ID %q conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса %q в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, keep, m.ID)})
 					continue
 				}
 			}
@@ -797,7 +831,7 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 				}
 				return f.Name == m.Name && ((vmID != "" && f.BoundTo(vmID)) || (keep != "" && f.ID == keep))
 			}) {
-				err = stderrors.Join(err, stderrors.New(i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)))
+				err = stderrors.Join(err, conflictError{msg: i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)})
 				continue
 			}
 		}
@@ -818,6 +852,12 @@ func IsDeleting(err error) bool {
 	return stderrors.Is(err, errFloatingIPDeleting)
 }
 
+// IsConflict reports whether err indicates a floating IP receipt was blocked
+// due to conflicting or unconfirmed cloud ownership and was held without DELETE.
+func IsConflict(err error) bool {
+	return stderrors.Is(err, errFloatingIPConflict)
+}
+
 type floatingIPDeletingErr struct{}
 
 func (floatingIPDeletingErr) Error() string {
@@ -833,6 +873,31 @@ type deletingError struct {
 func (e deletingError) Error() string { return e.msg }
 func (deletingError) Unwrap() error   { return errFloatingIPDeleting }
 
+type floatingIPConflictErr struct{}
+
+func (floatingIPConflictErr) Error() string {
+	return i18n.T("floating IP conflict blocks automatic release", "конфликт floating IP блокирует автоматическое освобождение")
+}
+
+var errFloatingIPConflict error = floatingIPConflictErr{}
+
+type conflictError struct {
+	msg string
+}
+
+func (e conflictError) Error() string { return e.msg }
+func (conflictError) Unwrap() error   { return errFloatingIPConflict }
+
+func isDeletingWithoutForeignOwner(f *provision.FloatingIP, vmID string) bool {
+	if f == nil || f.OnNATGateway() || !provision.DeletingState(f.EffectiveState()) {
+		return false
+	}
+	if boundVM := f.BoundVMID(); boundVM != "" && boundVM != vmID {
+		return false
+	}
+	return true
+}
+
 func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.LostFloatingIP, vmID, keep string) error {
 	// A retry still owns the ID in its receipt, but it may now be in use
 	// by another VM or gateway. Check the card before sending the DELETE.
@@ -843,11 +908,14 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	if err != nil {
 		return err
 	}
-	if f == nil || f.ID != m.ID || f.OnNATGateway() || !ReleasableOrOf(vmID)(*f) {
+	if f == nil || f.ID != m.ID {
 		return stderrors.New(i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name))
 	}
-	if provision.DeletingState(f.EffectiveState()) {
+	if isDeletingWithoutForeignOwner(f, vmID) {
 		return deletingError{msg: i18n.Tf("floating IP %q is still deleting; retry destroy", "floating IP %q ещё удаляется. Повторите destroy", m.Name)}
+	}
+	if f.OnNATGateway() || !ReleasableOrOf(vmID)(*f) {
+		return conflictError{msg: i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name)}
 	}
 	if m.ID != keep {
 		// If the reply is lost, the next destroy checks this receipt's ID first.

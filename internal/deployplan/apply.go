@@ -832,24 +832,17 @@ func fipStateInProgress(st string) bool {
 	return false
 }
 
-// detailFIPCardReady reports whether an interface's nested floating IP object
-// is in a ready attached state. When the nested card omits both state and
-// status (EffectiveState() == ""), it requires positive confirmation from the
-// full floating IP card via getFIP / listFIPs (matching ID, IP address, VM or
-// interface binding, and ready state via fipReadyForApply) so a missing/404,
-// foreign-bound, mismatched-IP, deleting, attaching, or error full card cannot
-// slip through as ready.
-func detailFIPCardReady(
+// detailFullFIPCard resolves the full cloud floating IP card corresponding to
+// an interface's nested floating IP via getFIP (when ID is present) or
+// listFIPs.
+func detailFullFIPCard(
 	in provision.VMInterface,
 	vmID string,
 	getFIP func(string) (*provision.FloatingIP, error),
 	listFIPs func() ([]*provision.FloatingIP, error),
-) bool {
-	if in.FloatingIP == nil || in.FloatingIP.IPAddress == "" {
-		return false
-	}
-	if st := in.FloatingIP.EffectiveState(); st != "" {
-		return fipStateReady(st)
+) *provision.FloatingIP {
+	if in.FloatingIP == nil {
+		return nil
 	}
 	var full *provision.FloatingIP
 	if in.FloatingIP.ID != "" && getFIP != nil {
@@ -870,13 +863,36 @@ func detailFIPCardReady(
 					}
 					continue
 				}
-				if cand.IPAddress == in.FloatingIP.IPAddress && (cand.BoundTo(vmID) || cand.BoundTo(in.ID)) {
+				if in.FloatingIP.IPAddress != "" && cand.IPAddress == in.FloatingIP.IPAddress && (cand.BoundTo(vmID) || cand.BoundTo(in.ID)) {
 					full = cand
 					break
 				}
 			}
 		}
 	}
+	return full
+}
+
+// detailFIPCardReady reports whether an interface's nested floating IP object
+// is in a ready attached state. When the nested card omits both state and
+// status (EffectiveState() == ""), it requires positive confirmation from the
+// full floating IP card via getFIP / listFIPs (matching ID, IP address, VM or
+// interface binding, and ready state via fipReadyForApply) so a missing/404,
+// foreign-bound, mismatched-IP, deleting, attaching, or error full card cannot
+// slip through as ready.
+func detailFIPCardReady(
+	in provision.VMInterface,
+	vmID string,
+	getFIP func(string) (*provision.FloatingIP, error),
+	listFIPs func() ([]*provision.FloatingIP, error),
+) bool {
+	if in.FloatingIP == nil || in.FloatingIP.IPAddress == "" {
+		return false
+	}
+	if st := in.FloatingIP.EffectiveState(); st != "" {
+		return fipStateReady(st)
+	}
+	full := detailFullFIPCard(in, vmID, getFIP, listFIPs)
 	if full == nil || full.IPAddress != in.FloatingIP.IPAddress {
 		return false
 	}
@@ -912,15 +928,18 @@ func detailAttachedFIP(
 // detailPendingFIP returns a non-ready floating IP already listed on detail
 // (such as attaching, creating, pending, deleting/ERASING, error_deleting,
 // deleted, ERASED, or FAILED), matching expectedID when non-empty, so apply
-// keeps its ID and plan instead of issuing a duplicate paid POST.
+// keeps its ID and plan instead of issuing a duplicate paid POST. When the
+// nested card omits both state and status (EffectiveState() == "") and the full
+// floating IP card is confirmed bound to another resource, conflict is true so
+// callers persist floating_ip_conflict=true across subsequent 404 reads.
 func detailPendingFIP(
 	detail *provision.VMDetail,
 	expectedID, vmID string,
 	getFIP func(string) (*provision.FloatingIP, error),
 	listFIPs func() ([]*provision.FloatingIP, error),
-) (id, ifaceID string) {
+) (id, ifaceID string, conflict bool) {
 	if detail == nil {
-		return "", ""
+		return "", "", false
 	}
 	for _, in := range detail.Interfaces {
 		if in.FloatingIP == nil || in.FloatingIP.ID == "" {
@@ -936,9 +955,15 @@ func detailPendingFIP(
 		if detailFIPCardReady(in, vmID, getFIP, listFIPs) {
 			continue
 		}
-		return in.FloatingIP.ID, in.ID
+		var conflicted bool
+		if st == "" {
+			if full := detailFullFIPCard(in, vmID, getFIP, listFIPs); full != nil && fipBoundToOther(full, vmID, in.ID) {
+				conflicted = true
+			}
+		}
+		return in.FloatingIP.ID, in.ID, conflicted
 	}
-	return "", ""
+	return "", "", false
 }
 
 func planRecordedFIPIDForVM(plan *Plan, vmID string) string {
@@ -1323,10 +1348,13 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if wantPending == "" {
 			wantPending = expectedReuseID
 		}
-		if pid, pIface := detailPendingFIP(detail, wantPending, vmID, cachedGetFIP, cachedListFIPs); pid != "" {
+		if pid, pIface, conflicted := detailPendingFIP(detail, wantPending, vmID, cachedGetFIP, cachedListFIPs); pid != "" {
+			if conflicted {
+				return fipConflictResult(plan, pid, false)
+			}
 			ownedID, contID, ext := pendingFIPOwnership(plan, vmID, pIface, pid, cachedGetFIP, cachedListFIPs)
 			msg := fipPendingNote()
-			return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
+			return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, conflict: plan.RecordedFIPConflict, note: msg, localizedErr: msg}
 		}
 	}
 	ifaceID := ""
