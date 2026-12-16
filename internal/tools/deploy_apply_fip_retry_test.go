@@ -29,6 +29,7 @@ type fipRetryCloud struct {
 	lostFIP      *provision.FloatingIP
 	lostListed   bool
 	successFIP   *provision.FloatingIP
+	createdFIP   *provision.FloatingIP
 	getFIPCard   *provision.FloatingIP
 	fipCards     map[string]*provision.FloatingIP
 	ifaceFIPCard *provision.IfaceFloatingIP
@@ -105,6 +106,20 @@ func (c *fipRetryCloud) CreateFloatingIP(_ context.Context, req provision.Create
 		}
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, "service unavailable", "", &provision.StatusError{Status: http.StatusServiceUnavailable, Body: "unavailable"})
 	default:
+		if c.createdFIP != nil {
+			cp := *c.createdFIP
+			if cp.Name == "" {
+				cp.Name = req.Name
+			}
+			if cp.Description == "" {
+				cp.Description = req.Description
+			}
+			if len(cp.Interface) == 0 && req.InterfaceID != "" {
+				cp.Interface = json.RawMessage(`{"id":"` + req.InterfaceID + `"}`)
+			}
+			c.successFIP = &cp
+			return &cp, nil
+		}
 		fip := &provision.FloatingIP{
 			ID:          "00000000-0000-4000-8000-00000000a502",
 			Name:        req.Name,
@@ -681,6 +696,58 @@ func TestDeployApply_UnconfirmedOrContradictoryFIPStopsBeforeSSH(t *testing.T) {
 				cloud.getFIPCard = &provision.FloatingIP{
 					ID:        otherFIPUUID,
 					IPAddress: "203.0.113.64",
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + faultID(0x11) + `"}`),
+				}
+			},
+			wantFIPID: fipUUID,
+		},
+		{
+			name: "fetched_whitespace_tab_ip_address",
+			setup: func(cloud *fipRetryCloud) {
+				cloud.ifaceFIPCard = &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: " \t ", State: "in_use"}
+				cloud.getFIPCard = &provision.FloatingIP{
+					ID:        fipUUID,
+					IPAddress: " \t ",
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + faultID(0x11) + `"}`),
+					Interface: json.RawMessage(`{"id":"` + faultID(0x50) + `"}`),
+				}
+			},
+			wantFIPID: fipUUID,
+		},
+		{
+			name: "fetched_invalid_ip_address",
+			setup: func(cloud *fipRetryCloud) {
+				cloud.ifaceFIPCard = &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: "not-an-ip", State: "in_use"}
+				cloud.getFIPCard = &provision.FloatingIP{
+					ID:        fipUUID,
+					IPAddress: "not-an-ip",
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + faultID(0x11) + `"}`),
+					Interface: json.RawMessage(`{"id":"` + faultID(0x50) + `"}`),
+				}
+			},
+			wantFIPID: fipUUID,
+		},
+		{
+			name: "created_whitespace_tab_ip_address",
+			setup: func(cloud *fipRetryCloud) {
+				cloud.createdFIP = &provision.FloatingIP{
+					ID:        fipUUID,
+					IPAddress: " \t ",
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + faultID(0x11) + `"}`),
+				}
+			},
+			wantFIPID: fipUUID,
+		},
+		{
+			name: "created_invalid_ip_address",
+			setup: func(cloud *fipRetryCloud) {
+				cloud.createdFIP = &provision.FloatingIP{
+					ID:        fipUUID,
+					IPAddress: "999.999.999.999",
 					State:     "in_use",
 					VM:        json.RawMessage(`{"id":"` + faultID(0x11) + `"}`),
 				}

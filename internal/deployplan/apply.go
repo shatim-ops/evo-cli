@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -771,7 +772,13 @@ poll:
 		}, fip.err
 	}
 	if fip.verified && ip != "" {
-		show.done(i18n.Tf("Public IP %s", "Публичный IP %s", ip))
+		if normIP, ok := confirmedFIPAddress(ip); ok {
+			ip = normIP
+			show.done(i18n.Tf("Public IP %s", "Публичный IP %s", ip))
+		} else {
+			fip.verified = false
+			ip = ""
+		}
 	}
 
 	// --- Wait until SSH (port 22) is actually reachable, so the agent's very
@@ -968,8 +975,8 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, vmID, exp
 		if st := strings.TrimSpace(primary.FloatingIP.State); st == "detaching" || st == "deleting" || st == "available" || strings.HasPrefix(st, "error") {
 			return "", expectedFIPID
 		}
-		if primary.FloatingIP.IPAddress != "" {
-			return primary.FloatingIP.IPAddress, firstNonEmpty(expectedFIPID, gotID)
+		if ip, ok := confirmedFIPAddress(primary.FloatingIP.IPAddress); ok {
+			return ip, firstNonEmpty(expectedFIPID, gotID)
 		}
 	}
 	return "", firstNonEmpty(expectedFIPID, gotID)
@@ -1011,9 +1018,20 @@ func fipRetryCommandsRU(planID, vmID string) (cliCmd, mcpCall string) {
 	return cliCmd, mcpCall
 }
 
+func confirmedFIPAddress(raw string) (string, bool) {
+	ip := strings.TrimSpace(raw)
+	if ip == "" {
+		return "", false
+	}
+	if _, err := netip.ParseAddr(ip); err != nil {
+		return "", false
+	}
+	return ip, true
+}
+
 func fipDisplayLabel(id, ip string) string {
-	if ip != "" {
-		return ip
+	if validIP, ok := confirmedFIPAddress(ip); ok {
+		return validIP
 	}
 	return strconv.Quote(id)
 }
@@ -1072,13 +1090,15 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, 
 				fipUnconfirmedHint(planID, vmID, cli)),
 		}
 	}
-	if ifaceIP != "" && f.IPAddress != "" && f.IPAddress != ifaceIP {
+	ifaceIPNorm := strings.TrimSpace(ifaceIP)
+	rawFIPAddr := strings.TrimSpace(f.IPAddress)
+	if ifaceIPNorm != "" && rawFIPAddr != "" && rawFIPAddr != ifaceIPNorm {
 		return fipOutcome{
 			id: fipID,
 			err: clierrors.New(clierrors.CodeAPIError,
 				i18n.Tf("floating IP %s returned IP %s which disagrees with VM interface IP %s",
 					"floating IP %s вернул адрес %s, который не совпадает с адресом интерфейса ВМ %s",
-					strconv.Quote(fipID), strconv.Quote(f.IPAddress), strconv.Quote(ifaceIP)),
+					strconv.Quote(fipID), strconv.Quote(rawFIPAddr), strconv.Quote(ifaceIPNorm)),
 				fipUnconfirmedHint(planID, vmID, cli)),
 		}
 	}
@@ -1118,9 +1138,9 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, vmID, ifaceID, ifaceIP, 
 			note:     fipPendingNote(fipID, ifaceState, planID, vmID, cli),
 		}
 	}
-	if f.ConfirmedOnVM(fipID, vmID, ifaceID) && f.IPAddress != "" {
+	if validIP, ok := confirmedFIPAddress(f.IPAddress); ok && f.ConfirmedOnVM(fipID, vmID, ifaceID) {
 		return fipOutcome{
-			ip:       f.IPAddress,
+			ip:       validIP,
 			id:       fipID,
 			verified: true,
 			note:     okNote,
@@ -1338,8 +1358,8 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if f.BoundElsewhere(vmID, ifaceID) {
 			return verifyFIPCard(f, f.ID, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)
 		}
-		if f.ConfirmedOnVM(f.ID, vmID, ifaceID) && f.IPAddress != "" {
-			return fipOutcome{ip: f.IPAddress, id: f.ID, verified: true, note: okNote}
+		if validIP, ok := confirmedFIPAddress(f.IPAddress); ok && f.ConfirmedOnVM(f.ID, vmID, ifaceID) {
+			return fipOutcome{ip: validIP, id: f.ID, verified: true, note: okNote}
 		}
 		if st := f.EffectiveState(); st == "creating" || st == "attaching" {
 			return verifyFIPCard(f, f.ID, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)

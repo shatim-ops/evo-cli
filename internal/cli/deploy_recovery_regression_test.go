@@ -5393,3 +5393,238 @@ func TestCLI_PendingOperationNoticeUsesCLICommandsAndNoDoubleDot(t *testing.T) {
 		})
 	}
 }
+
+// When deploy cannot confirm a floating IP binding due to a cause
+// (GET error on a running VM with VMIP and FloatingIPID, HTTP 500 on control
+// read, or floating IP ID contradiction), CLI RU, CLI EN, CLI --json, and MCP
+// must use neutral wording ("could not be confirmed" / "не удалось подтвердить
+// привязку", never asserting "was not attached" / "не привязан") while keeping
+// API_ERROR (exit 5) and status="partial".
+func TestDeploy_NeutralNoPublicIPWordingOnVerificationCause_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmUUID       = "00000000-0000-4000-8000-00000000f604"
+		fipUUID      = "00000000-0000-4000-8000-00000000f614"
+		otherFIPUUID = "00000000-0000-4000-8000-00000000f624"
+		ifaceID      = "00000000-0000-4000-8000-00000000f634"
+		vmIP         = "203.0.113.144"
+	)
+
+	scenarios := []struct {
+		name     string
+		getFIP   func() (*http.Response, error)
+		putFIP   func() (*http.Response, error)
+		recordIP string
+		vmHasFIP bool
+	}{
+		{
+			name:     "get_error_running_vm_with_ip_and_fip_id",
+			recordIP: vmIP,
+			vmHasFIP: true,
+			getFIP: func() (*http.Response, error) {
+				return consentJSON(http.StatusBadGateway, `{"error":"upstream timeout"}`), nil
+			},
+		},
+		{
+			name:     "control_read_http_500",
+			recordIP: "",
+			vmHasFIP: false,
+			getFIP: func() (*http.Response, error) {
+				return consentJSON(http.StatusInternalServerError, `{"error":"internal server error"}`), nil
+			},
+			putFIP: func() (*http.Response, error) {
+				return consentJSON(http.StatusInternalServerError, `{"error":"internal server error"}`), nil
+			},
+		},
+		{
+			name:     "fip_id_contradiction",
+			recordIP: vmIP,
+			vmHasFIP: true,
+			getFIP: func() (*http.Response, error) {
+				return consentJSON(http.StatusOK, `{"id":"`+otherFIPUUID+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceID+`"}}`), nil
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			setupWorld := func(t *testing.T) {
+				t.Helper()
+				w, _ := withJSONWorld(t)
+				unwrapJSONWorldCloud(t)
+				composePath := filepath.Join(w.dir, "docker-compose.yml")
+				if err := os.WriteFile(composePath, []byte("services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"80:80\"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				sf := &state.File{Version: state.CurrentVersion}
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID:           vmUUID,
+					VMID:         vmUUID,
+					VMName:       "evo-f604",
+					VMIP:         sc.recordIP,
+					FloatingIPID: fipUUID,
+					ProjectID:    pvProject,
+					SSHUser:      "ubuntu",
+					Status:       "running",
+					ComposeHash:  "old-hash-forcing-redeploy",
+					ComposePath:  composePath,
+					CreatedAt:    time.Now().Add(-time.Minute),
+					UpdatedAt:    time.Now().Add(-time.Minute),
+				})
+				if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+					t.Fatal(err)
+				}
+
+				var getCalls int
+				var mu sync.Mutex
+				world := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "compute.api.cloud.ru" {
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+							ifaceJSON := `{"id":"` + ifaceID + `","primary":true,"state":"created","ip_address":"10.0.0.8"`
+							if sc.vmHasFIP {
+								ifaceJSON += `,"floating_ip_id":"` + fipUUID + `","floating_ip":{"id":"` + fipUUID + `","ip_address":"` + vmIP + `","state":"in_use"}`
+							}
+							ifaceJSON += `}`
+							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-f604","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+ifaceJSON+`]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+							if sc.name == "control_read_http_500" {
+								mu.Lock()
+								getCalls++
+								n := getCalls
+								mu.Unlock()
+								if n == 1 {
+									return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"available"}`), nil
+								}
+							}
+							return sc.getFIP()
+						case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipUUID && sc.putFIP != nil:
+							return sc.putFIP()
+						}
+					}
+					return world(r)
+				}
+			}
+
+			forbiddenAll := []string{
+				"its public IP was not attached",
+				"внешний IP не привязан",
+				"has no public IP address",
+				"у неё нет внешнего IP-адреса",
+			}
+
+			// 1. CLI RU
+			t.Run("cli_ru", func(t *testing.T) {
+				setupWorld(t)
+				t.Setenv("EVO_LANG", i18n.RU)
+				i18n.SetLang(i18n.RU)
+				newProcess()
+				code, out, errOut := runCLI(t, "", "deploy", "--yes")
+				if code != clerrors.ExitAPI {
+					t.Fatalf("CLI RU exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAPI, out, errOut)
+				}
+				combined := out + "\n" + errOut
+				for _, bad := range forbiddenAll {
+					if strings.Contains(combined, bad) {
+						t.Fatalf("CLI RU asserted unattached IP (%q):\n%s", bad, combined)
+					}
+				}
+				for _, want := range []string{"не удалось подтвердить привязку внешнего IP", "evo vm get " + vmUUID, "evo vpc fips", fipUUID, "только если подходящего внешнего адреса действительно нет"} {
+					if !strings.Contains(combined, want) {
+						t.Errorf("CLI RU missing %q:\n%s", want, combined)
+					}
+				}
+			})
+
+			// 2. CLI EN
+			t.Run("cli_en", func(t *testing.T) {
+				setupWorld(t)
+				t.Setenv("EVO_LANG", i18n.EN)
+				i18n.SetLang(i18n.EN)
+				newProcess()
+				code, out, errOut := runCLI(t, "", "deploy", "--yes")
+				if code != clerrors.ExitAPI {
+					t.Fatalf("CLI EN exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAPI, out, errOut)
+				}
+				combined := out + "\n" + errOut
+				for _, bad := range forbiddenAll {
+					if strings.Contains(combined, bad) {
+						t.Fatalf("CLI EN asserted unattached IP (%q):\n%s", bad, combined)
+					}
+				}
+				for _, want := range []string{"public IP attachment could not be confirmed", "evo vm get " + vmUUID, "evo vpc fips", fipUUID, "only if no suitable public IP is actually attached"} {
+					if !strings.Contains(combined, want) {
+						t.Errorf("CLI EN missing %q:\n%s", want, combined)
+					}
+				}
+			})
+
+			// 3. CLI --json
+			t.Run("cli_json", func(t *testing.T) {
+				setupWorld(t)
+				t.Setenv("EVO_LANG", i18n.EN)
+				i18n.SetLang(i18n.EN)
+				newProcess()
+				code, out, errOut := runCLI(t, "", "deploy", "--yes", "--json")
+				if code != clerrors.ExitAPI || out != "" {
+					t.Fatalf("CLI --json exit=%d, want %d with empty stdout\nstdout=%q\nstderr=%q", code, clerrors.ExitAPI, out, errOut)
+				}
+				for _, bad := range forbiddenAll {
+					if strings.Contains(errOut, bad) {
+						t.Fatalf("CLI --json asserted unattached IP (%q):\n%s", bad, errOut)
+					}
+				}
+				env, ok := errorEnvelope(errOut)
+				if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != "partial" {
+					t.Fatalf("CLI --json envelope = %+v ok=%v, want API_ERROR + status=partial\nstderr=%s", env, ok, errOut)
+				}
+				if !strings.Contains(env.Message, "public IP attachment could not be confirmed") {
+					t.Errorf("CLI --json message not neutral: %q", env.Message)
+				}
+				if !strings.Contains(env.Hint, "only if no suitable public IP is actually attached") {
+					t.Errorf("CLI --json hint not neutral: %q", env.Hint)
+				}
+			})
+
+			// 4. MCP
+			t.Run("mcp", func(t *testing.T) {
+				setupWorld(t)
+				t.Setenv("EVO_LANG", i18n.EN)
+				i18n.SetLang(i18n.EN)
+				srv := parityServers(t).stdio
+				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true})
+				reply, _ := roDecode(t, raw)
+				got := parseObject(reply.text)
+				if tok, _ := got["preview_token"].(string); got["status"] == "confirmation_required" && tok != "" {
+					raw = stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true, "preview_token": tok})
+					reply, _ = roDecode(t, raw)
+					got = parseObject(reply.text)
+				}
+				if !reply.isErr {
+					t.Fatalf("MCP deploy expected isErr=true, got: %s", reply.text)
+				}
+				for _, bad := range forbiddenAll {
+					if strings.Contains(reply.text, bad) {
+						t.Fatalf("MCP asserted unattached IP (%q):\n%s", bad, reply.text)
+					}
+				}
+				if got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
+					t.Fatalf("MCP deploy = %v, want API_ERROR + status=partial", got)
+				}
+				errText, _ := got["error"].(string)
+				hintText, _ := got["hint"].(string)
+				if !strings.Contains(errText, "public IP attachment could not be confirmed") {
+					t.Errorf("MCP error not neutral: %q", errText)
+				}
+				for _, want := range []string{"vm_get", "list_floating_ips", fipUUID, "only if no suitable public IP is actually attached"} {
+					if !strings.Contains(hintText, want) {
+						t.Errorf("MCP hint missing %q: %q", want, hintText)
+					}
+				}
+			})
+		})
+	}
+}

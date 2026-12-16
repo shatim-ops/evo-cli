@@ -1204,6 +1204,31 @@ func TestProvisionNoPublicIP_APIErrorAndHonestFIPNote(t *testing.T) {
 					}
 				})
 			}
+
+			// Empty or whitespace-only floating_ip_id must be omitted from
+			// the partial response, and surrounding whitespace must be trimmed.
+			t.Run(lang+"/"+map[bool]string{true: "cli", false: "mcp"}[cli]+"/empty_and_whitespace_fip_id_omitted", func(t *testing.T) {
+				prevLang := i18n.Lang()
+				t.Cleanup(func() { i18n.SetLang(prevLang) })
+				t.Setenv("EVO_LANG", lang)
+				i18n.SetLang(lang)
+
+				for _, emptyID := range []string{"", "   \t  "} {
+					raw := provisionNoPublicIP(cli, map[string]any{"vm_id": vmID, "floating_ip_id": ""}, vmID, emptyID, errors.New("attach failed"))
+					m := faultJSON(t, raw)
+					if m["reason"] != clierrors.CodeAPIError || m["status"] != "partial" {
+						t.Fatalf("empty fipID=%q: want API_ERROR/partial, got %s", emptyID, raw)
+					}
+					if _, exists := m["floating_ip_id"]; exists {
+						t.Fatalf("empty fipID=%q: floating_ip_id must be omitted, got %s", emptyID, raw)
+					}
+				}
+				rawTrim := provisionNoPublicIP(cli, map[string]any{"vm_id": vmID}, vmID, "  "+fipID+"\t", errors.New("attach failed"))
+				mTrim := faultJSON(t, rawTrim)
+				if mTrim["floating_ip_id"] != fipID {
+					t.Fatalf("trimmed floating_ip_id = %v, want %q (%s)", mTrim["floating_ip_id"], fipID, rawTrim)
+				}
+			})
 		}
 	}
 }
@@ -1264,6 +1289,116 @@ func TestDestroyTargetPreview_UnconfirmedFIPConditionalReverifyAndConsistentRule
 					!strings.Contains(ruleText, "re-verify ownership") {
 					t.Fatalf("EN floating_ip_rule not aligned with unconfirmed FIP: %q", ruleText)
 				}
+			}
+
+			// Explicit release_ip=false for an unconfirmed FIP must take
+			// equal priority in both floating_ip and floating_ip_rule (RU & EN),
+			// and confirmed destroy must send 0 DELETE FIP on both MCP and CLI.
+			prevKeep := destroyTargetPreview(&provision.VM{ID: vmID, Name: "web", Status: "active"}, false, faultProject, false, true, rec, "", "", nil)
+			keepFIPText, _ := prevKeep["floating_ip"].(string)
+			keepRuleText, _ := prevKeep["floating_ip_rule"].(string)
+			for _, forbidden := range []string{
+				"will be released:",
+				"будет освобождён:",
+				"evo releases a floating IP it made for this VM",
+				"evo освобождает floating IP, который сам создал для этой ВМ",
+				"re-verify ownership",
+				"перепроверит принадлежность",
+			} {
+				if strings.Contains(keepFIPText, forbidden) || strings.Contains(keepRuleText, forbidden) {
+					t.Fatalf("release_ip=false preview used contradictory wording (%q): floating_ip=%q floating_ip_rule=%q", forbidden, keepFIPText, keepRuleText)
+				}
+			}
+			if !strings.Contains(keepFIPText, fipID) || !strings.Contains(keepFIPText, "release_ip=false") {
+				t.Fatalf("release_ip=false floating_ip missing FIP ID or release_ip=false: %q", keepFIPText)
+			}
+			if !strings.Contains(keepRuleText, "release_ip=false") {
+				t.Fatalf("release_ip=false floating_ip_rule missing release_ip=false: %q", keepRuleText)
+			}
+			if lang == "ru" {
+				if !strings.Contains(keepFIPText, "будет сохранён") || !strings.Contains(keepRuleText, "сохраняет floating IP") {
+					t.Fatalf("RU release_ip=false preview not aligned: floating_ip=%q floating_ip_rule=%q", keepFIPText, keepRuleText)
+				}
+			} else {
+				if !strings.Contains(keepFIPText, "will be kept (release_ip=false)") || !strings.Contains(keepRuleText, "keeps the VM's floating IP") {
+					t.Fatalf("EN release_ip=false preview not aligned: floating_ip=%q floating_ip_rule=%q", keepFIPText, keepRuleText)
+				}
+			}
+
+			for _, cli := range []bool{false, true} {
+				surf := "mcp"
+				if cli {
+					surf = "cli"
+				}
+				t.Run("release_ip_false_confirmed/"+surf, func(t *testing.T) {
+					base := &faultCloud{}
+					base.mu.Lock()
+					base.vms = append(base.vms, faultVM{ID: vmID, Name: "web", Status: "active", CreatedAt: time.Now()})
+					base.mu.Unlock()
+					cloud := &applyDestroyGuardCloud{
+						faultCloud: base,
+						ifaceFIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: "203.0.113.88", State: "in_use"},
+						fipCard: &provision.FloatingIP{
+							ID:        fipID,
+							IPAddress: "203.0.113.88",
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + faultID(0x50) + `"}`),
+						},
+					}
+					r, dir := faultToolsRegistryOver(t, cloud)
+					sf := &state.File{Version: state.CurrentVersion}
+					sf.UpsertDeployment(state.DeploymentRecord{
+						ID:                    vmID,
+						VMID:                  vmID,
+						VMName:                "web",
+						ProjectID:             faultProject,
+						FloatingIPID:          fipID,
+						FloatingIPUnconfirmed: true,
+						Status:                "partial",
+						CreatedAt:             time.Now().Add(-time.Minute),
+						UpdatedAt:             time.Now(),
+					})
+					if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+						t.Fatal(err)
+					}
+
+					ctx := context.Background()
+					if cli {
+						ctx = WithCaller(ctx, &Caller{})
+					}
+					// Preview with release_ip=false must be consistent on both surfaces.
+					pText, _ := r.handlers["destroy"](ctx, map[string]any{
+						"vm_id":      vmID,
+						"release_ip": false,
+						"confirmed":  false,
+					})
+					pm := faultJSON(t, pText)
+					if pm["status"] != "confirmation_required" {
+						t.Fatalf("%s/%s preview unexpected: %s", lang, surf, pText)
+					}
+					pf, _ := pm["floating_ip"].(string)
+					pr, _ := pm["floating_ip_rule"].(string)
+					if !strings.Contains(pf, "release_ip=false") || !strings.Contains(pr, "release_ip=false") {
+						t.Fatalf("%s/%s preview not aligned for release_ip=false: floating_ip=%q floating_ip_rule=%q", lang, surf, pf, pr)
+					}
+
+					// Confirmed destroy with release_ip=false must send 0 DELETE FIP.
+					dText, dIsErr := r.handlers["destroy"](ctx, map[string]any{
+						"vm_id":      vmID,
+						"release_ip": false,
+						"confirmed":  true,
+					})
+					if dIsErr {
+						t.Fatalf("%s/%s confirmed destroy error: %s", lang, surf, dText)
+					}
+					cloud.mu.Lock()
+					gotDeletes := cloud.deleteFIPs
+					cloud.mu.Unlock()
+					if gotDeletes != 0 {
+						t.Fatalf("%s/%s confirmed destroy(release_ip=false) sent %d DELETE FIP calls, want 0 (answer=%s)", lang, surf, gotDeletes, dText)
+					}
+				})
 			}
 		})
 	}

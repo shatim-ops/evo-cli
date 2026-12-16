@@ -5022,38 +5022,66 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 		tgt["created_at"] = target.CreatedAt
 	}
 	msg := destroyTargetMessage(alreadyGone)
-	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
-	unconfirmedAutoCheck := hasFIP && releaseIP && fipRec != nil && fipRec.FloatingIPUnconfirmed
+	type destroyFIPDecision int
+	const (
+		destroyFIPNone destroyFIPDecision = iota
+		destroyFIPKeptNoAutoRelease
+		destroyFIPKeptOther
+		destroyFIPKeepExplicit
+		destroyFIPUnconfirmedReverify
+		destroyFIPRelease
+	)
+	decision := destroyFIPNone
 	switch {
 	case keptFIP != "" && keptNoAutoRelease:
-		fip = i18n.Tf("will be kept: %s — %s",
-			"будет сохранён: %s — %s", engine.PreviewText(keptFIP), keptWhy)
+		decision = destroyFIPKeptNoAutoRelease
 	case keptFIP != "":
-		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
-			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)
-	case unconfirmedAutoCheck:
-		fip = i18n.Tf("%s: binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
-			"%s: привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки",
-			addrLabel(fipRec.VMIP, fipRec.FloatingIPID))
-	case hasFIP && releaseIP:
-		// Future tense: the preview is before consent; "released:" read as
-		// already done (G130-36). The answer after confirmed=true still says
-		// "released floating IP …".
-		fip = i18n.T("will be released: ", "будет освобождён: ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		decision = destroyFIPKeptOther
+	case hasFIP && !releaseIP:
+		decision = destroyFIPKeepExplicit
+	case hasFIP && releaseIP && fipRec != nil && fipRec.FloatingIPUnconfirmed:
+		decision = destroyFIPUnconfirmedReverify
 	case hasFIP:
-		fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		decision = destroyFIPRelease
 	}
-	fipRule := i18n.T("evo releases a floating IP it made for this VM (recorded here, or named fip-<id>, fip-<name>-…, <name>-fip); "+
+
+	var fip, fipRule string
+	defaultRule := i18n.T("evo releases a floating IP it made for this VM (recorded here, or named fip-<id>, fip-<name>-…, <name>-fip); "+
 		"any other address on the VM is kept unless release_ip=true",
 		"evo освобождает floating IP, который сам создал для этой ВМ (записан здесь или назван fip-<id>, fip-<name>-…, <name>-fip); "+
 			"любой другой адрес ВМ сохраняется, если не указан release_ip=true (в команде — --release-ip)")
-	if unconfirmedAutoCheck {
+	switch decision {
+	case destroyFIPKeptNoAutoRelease:
+		fip = i18n.Tf("will be kept: %s — %s",
+			"будет сохранён: %s — %s", engine.PreviewText(keptFIP), keptWhy)
+		fipRule = defaultRule
+	case destroyFIPKeptOther:
+		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
+			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)
+		fipRule = defaultRule
+	case destroyFIPKeepExplicit:
+		fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		fipRule = i18n.T("release_ip=false was specified: evo keeps the VM's floating IP and does not release it on delete (even if evo created it or its binding is unconfirmed)",
+			"указан release_ip=false (в команде — --release-ip=false): evo сохраняет floating IP этой ВМ и не освобождает его при удалении (даже если адрес создан evo или его привязка не подтверждена)")
+	case destroyFIPUnconfirmedReverify:
+		fip = i18n.Tf("%s: binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
+			"%s: привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки",
+			addrLabel(fipRec.VMIP, fipRec.FloatingIPID))
 		fipRule = i18n.T("when floating IP binding is unconfirmed, evo does not release the recorded address unconditionally: "+
 			"on delete, evo will re-verify ownership in the cloud and release it only if confirmed on this VM (or matching recorded IP), otherwise keep it for manual review; "+
 			"any other address on the VM is kept unless release_ip=true",
 			"если привязка floating IP не подтверждена, evo не освобождает записанный адрес безусловно: "+
 				"при удалении evo перепроверит принадлежность адреса этой ВМ в облаке и освободит его только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки; "+
 				"любой другой адрес ВМ сохраняется, если не указан release_ip=true (в команде — --release-ip)")
+	case destroyFIPRelease:
+		// Future tense: the preview is before consent; "released:" read as
+		// already done (G130-36). The answer after confirmed=true still says
+		// "released floating IP …".
+		fip = i18n.T("will be released: ", "будет освобождён: ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		fipRule = defaultRule
+	default:
+		fip = i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
+		fipRule = defaultRule
 	}
 	out := map[string]any{
 		"message":          msg,
@@ -5296,6 +5324,7 @@ func markDestroying(statePath, projectID string, target *provision.VM, fipRec *s
 // R-02). res is the ok answer; the VM and its FIP are in the state.
 func provisionNoPublicIP(cli bool, res map[string]any, vmID, fipID string, fipErr error) string {
 	code := clierrors.CodeAPIError
+	fipID = strings.TrimSpace(fipID)
 	fipNote := ""
 	if fipID != "" {
 		if cli {
@@ -5309,7 +5338,11 @@ func provisionNoPublicIP(cli bool, res map[string]any, vmID, fipID string, fipEr
 	id := safeVMID(vmID)
 	res["status"] = "partial"
 	res["vm_ip"] = ""
-	res["floating_ip_id"] = fipID
+	if fipID != "" {
+		res["floating_ip_id"] = fipID
+	} else {
+		delete(res, "floating_ip_id")
+	}
 	res["message"] = i18n.Tf("VM %s is active and billed, but its public IP attachment could not be confirmed, so evo did not establish an external SSH address.%s",
 		"ВМ %s работает и тарифицируется, но привязку публичного IP к ней не удалось подтвердить, поэтому внешний адрес для подключения по SSH не установлен.%s", id, fipNote)
 	if pw, _ := res["password"].(string); pw != "" {

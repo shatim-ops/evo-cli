@@ -1076,18 +1076,24 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 				}
 				p.Lines = append(p.Lines, line)
 			}
+			if projectID, _ := resp["project_id"].(string); projectID != "" {
+				p.Lines = append(p.Lines, i18n.Tf("project: %s", "проект: %s", engine.PreviewText(projectID)))
+			}
 			if vmID, _ := resp["vm_id"].(string); vmID != "" {
 				p.Lines = append(p.Lines, i18n.Tf("vm_id: %s", "vm_id: %s", engine.PreviewText(vmID)))
 			}
 			if fipID, _ := resp["floating_ip_id"].(string); fipID != "" {
 				p.Lines = append(p.Lines, i18n.Tf("floating_ip_id: %s", "floating_ip_id: %s", engine.PreviewText(fipID)))
 			}
-			if actions, ok := resp["actions"].([]any); ok {
-				for _, a := range actions {
-					if s, ok := a.(string); ok && s != "" {
-						p.Lines = append(p.Lines, "- "+s)
-					}
+			if keys := previewStringSlice(resp["user_ssh_public_keys"]); len(keys) > 0 {
+				safe := make([]string, 0, len(keys))
+				for _, k := range keys {
+					safe = append(safe, engine.PreviewText(k))
 				}
+				p.Lines = append(p.Lines, engine.ParamLabel("user_ssh_public_keys")+": "+strings.Join(safe, ", "))
+			}
+			for _, s := range previewStringSlice(resp["actions"]) {
+				p.Lines = append(p.Lines, "- "+s)
 			}
 			return p
 		}
@@ -1214,6 +1220,28 @@ func deployPortRuleLines(name string, raw any) []string {
 	switch ports.Status {
 	case "checked", "not_checked", "not_applicable":
 		return ports.HumanLines()
+	}
+	return nil
+}
+
+func previewStringSlice(v any) []string {
+	switch xs := v.(type) {
+	case []string:
+		out := make([]string, 0, len(xs))
+		for _, s := range xs {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, x := range xs {
+			if s, ok := x.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
 	}
 	return nil
 }

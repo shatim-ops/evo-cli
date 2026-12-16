@@ -2424,11 +2424,13 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 
 	for _, status := range []string{"running", "ssh_timeout"} {
 		for _, tc := range []struct {
-			name        string
-			vmDetailErr error
-			vmIfaces    []provision.VMInterface
-			fipCard     *provision.FloatingIP
-			wantOK      bool
+			name         string
+			vmDetailErr  error
+			vmIfaces     []provision.VMInterface
+			fipCard      *provision.FloatingIP
+			fipSeq       []*provision.FloatingIP
+			wantOK       bool
+			wantMinReads int
 		}{
 			{
 				name:     "unproven_ip_missing_from_vm_interfaces_blocks_ssh",
@@ -2491,6 +2493,48 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 				wantOK:  false,
 			},
 			{
+				name: "single_down_then_error_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "down"},
+				}},
+				fipSeq: []*provision.FloatingIP{
+					{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+					{ID: fipID, IPAddress: ip, State: "error", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+				},
+				wantOK: false,
+			},
+			{
+				name: "single_down_then_foreign_owner_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "down"},
+				}},
+				fipSeq: []*provision.FloatingIP{
+					{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+					{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"vm-foreign"}`), Interface: json.RawMessage(`{"id":"iface-foreign"}`)},
+				},
+				wantOK: false,
+			},
+			{
+				name: "embedded_down_without_fip_id_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{IPAddress: ip, State: "down"},
+				}},
+				wantOK: false,
+			},
+			{
+				name: "sustained_confirmed_down_with_unambiguous_primary_succeeds",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "down"},
+				}},
+				fipCard:      &provision.FloatingIP{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+				wantOK:       true,
+				wantMinReads: confirmedDownPolls,
+			},
+			{
 				name: "confirmed_on_vm_interface_with_fip_id_succeeds",
 				vmIfaces: []provision.VMInterface{{
 					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
@@ -2516,6 +2560,7 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 			},
 		} {
 			t.Run(status+"/"+tc.name, func(t *testing.T) {
+				var fipReads atomic.Int32
 				cloud := &mockCloudAPI{
 					getVMFn: func(context.Context, string) (*provision.VM, error) {
 						return &provision.VM{ID: vmID, Name: "evo-app", Status: "active", PublicIP: ip}, nil
@@ -2527,6 +2572,14 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 						return &provision.VMDetail{ID: vmID, Name: "evo-app", State: "running", Interfaces: tc.vmIfaces}, nil
 					},
 					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						idx := int(fipReads.Add(1)) - 1
+						if len(tc.fipSeq) > 0 {
+							if idx >= len(tc.fipSeq) {
+								idx = len(tc.fipSeq) - 1
+							}
+							cp := *tc.fipSeq[idx]
+							return &cp, nil
+						}
 						if tc.fipCard == nil {
 							return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
 						}
@@ -2570,6 +2623,9 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 					if dryErr != nil {
 						t.Fatalf("dry-run Deploy err = %v, want nil", dryErr)
 					}
+					if tc.wantMinReads > 0 && int(fipReads.Load()) < tc.wantMinReads {
+						t.Fatalf("dry-run GetFloatingIP calls = %d, want >= %d", fipReads.Load(), tc.wantMinReads)
+					}
 					if tcpProbes.Load() != 1 {
 						t.Fatalf("dry-run confirmed record tcpProbes = %d, want 1", tcpProbes.Load())
 					}
@@ -2584,11 +2640,17 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 					}
 				}
 
+				// Reset read sequence for confirmed deploy run.
+				fipReads.Store(0)
+
 				// Confirmed deploy must also have 0 TCP 22 on failure and clear rec.VMIP with FloatingIPUnconfirmed=true.
 				err := eng.Deploy(context.Background(), opts)
 				if tc.wantOK {
 					if err != nil {
 						t.Fatalf("Deploy err = %v, want nil", err)
+					}
+					if tc.wantMinReads > 0 && int(fipReads.Load()) < tc.wantMinReads {
+						t.Fatalf("confirmed Deploy GetFloatingIP calls = %d, want >= %d", fipReads.Load(), tc.wantMinReads)
 					}
 					if connects.Load() == 0 || uploads.Load() == 0 {
 						t.Fatalf("confirmed legacy record did not deploy: connects=%d uploads=%d", connects.Load(), uploads.Load())

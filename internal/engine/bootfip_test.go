@@ -1883,6 +1883,63 @@ func TestSleep_VerifyExistingVMFloatingIP_OneRefusedTokenGoesOn(t *testing.T) {
 	}
 }
 
+// One refused token after a sleep between consecutive "down" confirmation polls
+// in verifyHeldFIPReadOnlyWithDetail refreshes the token and finishes verification.
+func TestSleep_VerifyHeldFIPReadOnly_OneRefusedTokenGoesOn(t *testing.T) {
+	const (
+		vmUUID  = "00000000-0000-4000-8000-00000000d721"
+		fipUUID = "00000000-0000-4000-8000-00000000d722"
+		ifaceID = "00000000-0000-4000-8000-00000000d723"
+		vmIP    = "192.0.2.75"
+	)
+
+	var mu sync.Mutex
+	fipCalls := 0
+	cloud := &mockCloudAPI{
+		getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
+			mu.Lock()
+			fipCalls++
+			n := fipCalls
+			mu.Unlock()
+			if n == 2 {
+				return nil, clerrors.New(clerrors.CodeAuthExpired, "token refused after sleep", "")
+			}
+			return &provision.FloatingIP{
+				ID: id, IPAddress: vmIP, State: "down",
+				VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+			}, nil
+		},
+		getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+			return &provision.VMDetail{
+				ID: id, Name: "test-vm", State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID: ifaceID, IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIPID: fipUUID,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "down"},
+				}},
+			}, nil
+		},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud, dep)
+	sf := &state.File{Version: 1}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID: vmUUID, VMID: vmUUID, VMIP: vmIP,
+		ProjectID: eng.Config.ProjectID, Region: testZoneID, SSHUser: "user1",
+		Status: "running", ComposeHash: "old-hash",
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+		t.Fatalf("deploy failed after single refused token during read-only down confirmation: %v", err)
+	}
+	if !dep.connectCalled || dep.connectHost != vmIP {
+		t.Fatalf("SSH connect = (%v, %q), want (true, %s)", dep.connectCalled, dep.connectHost, vmIP)
+	}
+}
+
 type blockingAuthProvider struct {
 	fn func(ctx context.Context) (auth.Token, error)
 }

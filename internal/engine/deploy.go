@@ -525,18 +525,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 					_ = state.Write(statePath, stateFile)
 				}
 			} else {
-				var ferr error
-				if err := e.verifyExistingVMFloatingIP(ctx, &rec, false); err != nil {
-					ferr = err
-				} else if needStrictFIP {
-					fipID, verr := e.verifyVMIPReadOnly(ctx, rec.VMID, rec.VMIP)
-					if verr == nil && fipID != "" && rec.FloatingIPID == "" {
-						rec.FloatingIPID = fipID
-					}
-					if verr != nil {
-						ferr = e.deployNoPublicIPError(rec.VMID, rec.FloatingIPID, verr)
-					}
-				}
+				ferr := e.verifyExistingVMFloatingIP(ctx, &rec, false)
 				if needStrictFIP || ferr != nil {
 					rec.FloatingIPUnconfirmed = true
 					rec.UpdatedAt = time.Now()
@@ -2402,6 +2391,12 @@ func fipAddressUnconfirmedErr(fipID, vmID, msgEN, msgRU string, cause error) err
 	return clerrors.New(clerrors.CodeAPIError, i18n.T(msgEN, msgRU), "")
 }
 
+// isActiveFIPState reports whether state is an active attached floating IP
+// state without requiring consecutive "down" confirmation reads.
+func isActiveFIPState(state string) bool {
+	return state == "in_use" || state == "active"
+}
+
 // isConfirmedFIPState reports whether state is an established attached floating
 // IP state, rejecting transitional states (such as detaching, attaching,
 // creating, updating), available, deleting, error*, and empty/unknown states.
@@ -2494,68 +2489,196 @@ func (e *Engine) verifyHeldFIPReadOnly(ctx context.Context, fipID, vmID, expecte
 }
 
 func (e *Engine) verifyHeldFIPReadOnlyWithDetail(ctx context.Context, fipID, vmID, expectedIP string, detail *provision.VMDetail) error {
+	expectedIP = strings.TrimSpace(expectedIP)
 	if fipID == "" || vmID == "" || expectedIP == "" {
 		return heldFIPUnconfirmedErr(fipID, vmID,
 			fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", fipID, vmID),
 			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", fipID, vmID), nil)
 	}
-	f, err := e.Cloud.GetFloatingIP(ctx, fipID)
-	if err != nil {
-		return heldFIPUnconfirmedErr(fipID, vmID,
-			fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", fipID, vmID),
-			fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", fipID, vmID), err)
-	}
-	if f == nil || (f.ID != "" && !provision.SameFloatingIPID(f.ID, fipID)) {
-		return heldFIPUnconfirmedErr(fipID, vmID,
-			fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", fipID, vmID),
-			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", fipID, vmID), nil)
-	}
-	if f.OnNATGateway() {
-		return heldFIPUnconfirmedErr(f.ID, vmID,
-			fmt.Sprintf("floating IP %q is attached to a NAT gateway, not to VM %q", f.ID, vmID),
-			fmt.Sprintf("floating IP %q привязан к NAT-шлюзу, а не к ВМ %q", f.ID, vmID), nil)
-	}
-	st := f.EffectiveState()
-	if strings.HasPrefix(st, "error") || st == "deleting" || f.Available() {
-		return heldFIPUnconfirmedErr(f.ID, vmID,
-			fmt.Sprintf("floating IP %q (state %q) is not attached to VM %q", f.ID, st, vmID),
-			fmt.Sprintf("floating IP %q (состояние %q) не привязан к ВМ %q", f.ID, st, vmID), nil)
-	}
-	if f.IPAddress != "" && f.IPAddress != expectedIP {
-		return heldFIPUnconfirmedErr(f.ID, vmID,
-			fmt.Sprintf("floating IP %q now has address %q, not %q for VM %q", f.ID, f.IPAddress, expectedIP, vmID),
-			fmt.Sprintf("floating IP %q теперь имеет адрес %q, а не %q для ВМ %q", f.ID, f.IPAddress, expectedIP, vmID), nil)
-	}
-	owned, foreign, derr := e.fipOwnedByVM(ctx, f, vmID, detail)
-	if derr != nil {
-		return heldFIPUnconfirmedErr(f.ID, vmID,
-			fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", f.ID, vmID),
-			fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", f.ID, vmID), derr)
-	}
-	if foreign || !owned {
-		return heldFIPUnconfirmedErr(f.ID, vmID,
-			fmt.Sprintf("floating IP %q is not confirmed attached to VM %q", f.ID, vmID),
-			fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена", f.ID, vmID), nil)
-	}
-	if !isConfirmedFIPState(st) {
-		return heldFIPUnconfirmedErr(f.ID, vmID,
-			fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", f.ID, st, vmID),
-			fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", f.ID, st, vmID), nil)
-	}
-	if f.IPAddress == "" {
-		var rerr error
-		if detail != nil {
-			_, rerr = confirmFIPAddressInDetail(detail, vmID, fipID, expectedIP, true)
-		} else {
-			_, rerr = e.confirmFIPAddressOnVM(ctx, vmID, fipID, expectedIP, true)
+	t := e.timings()
+	maxPolls := t.settlePolls()
+	downConfirmCount := 0
+	notifiedDown := false
+	curDetail := detail
+	var fipRefused, vmRefused refusals
+	retryRefused := func(r *refusals, err error) (bool, error) {
+		if !refusedToken(err) || r.keyRefused(err) {
+			return false, nil
 		}
-		if rerr != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if e.Auth != nil {
+			tok, terr := e.Auth.Token(ctx)
+			if terr != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				return false, heldFIPUnconfirmedErr(fipID, vmID,
+					fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", fipID, vmID),
+					fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", fipID, vmID), terr)
+			}
+			e.Cloud.SetToken(tok.Value)
+		}
+		return true, nil
+	}
+
+	for poll := 0; ; poll++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		f, err := e.Cloud.GetFloatingIP(ctx, fipID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			retry, rerr := retryRefused(&fipRefused, err)
+			if rerr != nil {
+				return rerr
+			}
+			if retry {
+				poll--
+				continue
+			}
 			return heldFIPUnconfirmedErr(fipID, vmID,
-				fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
-				fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), rerr)
+				fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", fipID, vmID),
+				fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", fipID, vmID), err)
 		}
+		fipRefused.keyRefused(nil)
+		if f == nil || (f.ID != "" && !provision.SameFloatingIPID(f.ID, fipID)) {
+			return heldFIPUnconfirmedErr(fipID, vmID,
+				fmt.Sprintf("floating IP %q attachment to VM %q could not be confirmed before SSH", fipID, vmID),
+				fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена перед SSH", fipID, vmID), nil)
+		}
+		if f.OnNATGateway() {
+			return heldFIPUnconfirmedErr(f.ID, vmID,
+				fmt.Sprintf("floating IP %q is attached to a NAT gateway, not to VM %q", f.ID, vmID),
+				fmt.Sprintf("floating IP %q привязан к NAT-шлюзу, а не к ВМ %q", f.ID, vmID), nil)
+		}
+		st := f.EffectiveState()
+		if strings.HasPrefix(st, "error") || st == "deleting" || f.Available() {
+			return heldFIPUnconfirmedErr(f.ID, vmID,
+				fmt.Sprintf("floating IP %q (state %q) is not attached to VM %q", f.ID, st, vmID),
+				fmt.Sprintf("floating IP %q (состояние %q) не привязан к ВМ %q", f.ID, st, vmID), nil)
+		}
+		gotIP := strings.TrimSpace(f.IPAddress)
+		if gotIP != "" && gotIP != expectedIP {
+			return heldFIPUnconfirmedErr(f.ID, vmID,
+				fmt.Sprintf("floating IP %q now has address %q, not %q for VM %q", f.ID, gotIP, expectedIP, vmID),
+				fmt.Sprintf("floating IP %q теперь имеет адрес %q, а не %q для ВМ %q", f.ID, gotIP, expectedIP, vmID), nil)
+		}
+		if poll > 0 || curDetail == nil {
+			d, derr := e.Cloud.GetVMDetail(ctx, vmID)
+			if derr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				retry, rerr := retryRefused(&vmRefused, derr)
+				if rerr != nil {
+					return rerr
+				}
+				if retry {
+					poll--
+					continue
+				}
+				return heldFIPUnconfirmedErr(f.ID, vmID,
+					fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", f.ID, vmID),
+					fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", f.ID, vmID), derr)
+			}
+			vmRefused.keyRefused(nil)
+			curDetail = d
+		}
+		if curDetail != nil && len(curDetail.Interfaces) > 0 {
+			if ierr := checkVMInterfacesFIP(curDetail, vmID, fipID, true); ierr != nil {
+				return heldFIPUnconfirmedErr(f.ID, vmID,
+					fmt.Sprintf("floating IP %q is not confirmed attached to VM %q", f.ID, vmID),
+					fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена", f.ID, vmID), ierr)
+			}
+		}
+		owned, foreign, derr := e.fipOwnedByVM(ctx, f, vmID, curDetail)
+		if derr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return heldFIPUnconfirmedErr(f.ID, vmID,
+				fmt.Sprintf("could not verify floating IP %q attachment to VM %q before SSH", f.ID, vmID),
+				fmt.Sprintf("не удалось проверить привязку floating IP %q к ВМ %q перед SSH", f.ID, vmID), derr)
+		}
+		if foreign || !owned {
+			return heldFIPUnconfirmedErr(f.ID, vmID,
+				fmt.Sprintf("floating IP %q is not confirmed attached to VM %q", f.ID, vmID),
+				fmt.Sprintf("привязка floating IP %q к ВМ %q не подтверждена", f.ID, vmID), nil)
+		}
+		if !isConfirmedFIPState(st) {
+			return heldFIPUnconfirmedErr(f.ID, vmID,
+				fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", f.ID, st, vmID),
+				fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", f.ID, st, vmID), nil)
+		}
+		var primary *provision.VMInterface
+		if curDetail != nil && len(curDetail.Interfaces) > 0 && curDetail.PrimaryInterfaceCount() <= 1 {
+			primary = curDetail.ExplicitPrimaryInterface()
+		}
+		ifaceDown := primary != nil && primary.FloatingIP != nil && strings.TrimSpace(primary.FloatingIP.State) == "down"
+		if st == "down" || ifaceDown {
+			if primary == nil || strings.TrimSpace(primary.ID) == "" ||
+				!fipConfirmedOnVMAllowDown(f, fipID, vmID, primary.ID) ||
+				(primary.FloatingIP != nil && !ifaceFIPConsistent(primary.FloatingIP, f)) {
+				return heldFIPUnconfirmedErr(f.ID, vmID,
+					fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", f.ID, st, vmID),
+					fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", f.ID, st, vmID), nil)
+			}
+			if gotIP == "" {
+				if _, rerr := confirmFIPAddressInDetail(curDetail, vmID, fipID, expectedIP, true); rerr != nil {
+					return heldFIPUnconfirmedErr(fipID, vmID,
+						fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+						fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), rerr)
+				}
+			} else if primary.FloatingIP != nil {
+				if ifaceIP := strings.TrimSpace(primary.FloatingIP.IPAddress); ifaceIP != "" && ifaceIP != expectedIP {
+					return heldFIPUnconfirmedErr(fipID, vmID,
+						fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+						fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), nil)
+				}
+			}
+			downConfirmCount++
+			if !downConfirmedSufficient(ctx, downConfirmCount, t.FIPPollInterval) {
+				if poll < maxPolls {
+					if !notifiedDown && e.Printer != nil {
+						notifiedDown = true
+						e.Printer.Step(0, 0, i18n.Tf("Floating IP %s: %s, waiting until it is attached to the VM…",
+							"Floating IP %s: %s, жду, пока он привяжется к ВМ…", fipDisplay(f), strconv.Quote(st)))
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(t.FIPPollInterval):
+						continue
+					}
+				}
+				return heldFIPUnconfirmedErr(f.ID, vmID,
+					fmt.Sprintf("floating IP %q (state %q) is not confirmed attached to VM %q", f.ID, st, vmID),
+					fmt.Sprintf("привязка floating IP %q (состояние %q) к ВМ %q не подтверждена", f.ID, st, vmID), nil)
+			}
+			if flag, ok := ctx.Value(acceptedDownKey{}).(*bool); ok && flag != nil {
+				*flag = true
+			}
+			return nil
+		}
+		if gotIP == "" {
+			var rerr error
+			if curDetail != nil {
+				_, rerr = confirmFIPAddressInDetail(curDetail, vmID, fipID, expectedIP, true)
+			} else {
+				_, rerr = e.confirmFIPAddressOnVM(ctx, vmID, fipID, expectedIP, true)
+			}
+			if rerr != nil {
+				return heldFIPUnconfirmedErr(fipID, vmID,
+					fmt.Sprintf("floating IP %q address for VM %q could not be confirmed before SSH", fipID, vmID),
+					fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", fipID, vmID), rerr)
+			}
+		}
+		return nil
 	}
-	return nil
 }
 
 // verifyVMIPReadOnly confirms via read-only VM interface inspection that ip is
@@ -2622,7 +2745,9 @@ func (e *Engine) verifyVMIPOnDetail(ctx context.Context, detail *provision.VMDet
 		return resolvedID, nil
 	}
 	if primary.FloatingIP != nil && strings.TrimSpace(primary.FloatingIP.IPAddress) == ip {
-		if isConfirmedFIPState(primary.FloatingIP.State) {
+		// Without a floating IP ID we cannot query GetFloatingIP for structured
+		// VM/interface ownership, so embedded "down" must never be accepted here.
+		if isActiveFIPState(strings.TrimSpace(primary.FloatingIP.State)) {
 			return "", nil
 		}
 	}
@@ -3108,7 +3233,8 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				return nil
 			}
 		}
-		if _, verr := e.verifyVMIPOnDetail(vctx, detail, rec.VMID, wantIP); verr != nil {
+		resolvedID, verr := e.verifyVMIPOnDetail(vctx, detail, rec.VMID, wantIP)
+		if verr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -3116,6 +3242,9 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				return &InProgress{Phase: "vm", Detail: "floating_ip"}
 			}
 			return e.deployNoPublicIPError(rec.VMID, "", verr)
+		}
+		if !needAuth && resolvedID != "" && rec.FloatingIPID == "" {
+			rec.FloatingIPID = resolvedID
 		}
 		return nil
 	}
@@ -4251,70 +4380,151 @@ func (e *Engine) deployNoPublicIPError(vmID, fipID string, cause error) error {
 	if cause != nil {
 		code = clerrors.CodeAPIError
 	}
+	fipID = strings.TrimSpace(fipID)
+	fipRef := ""
+	if fipID != "" {
+		fipRef = quoteCloud(fipID)
+	}
 
 	var msg, hint string
 	switch {
 	case isUUID(vmID):
 		if cause != nil {
-			msg = i18n.Tf("VM %s is active and billed, but its public IP was not attached (%v)",
-				"ВМ %s работает и оплачивается, но внешний IP не привязан (%v)", vmID, cause)
+			msg = i18n.Tf("VM %s is active and billed, but its public IP attachment could not be confirmed (%v)",
+				"ВМ %s работает и оплачивается, но не удалось подтвердить привязку внешнего IP (%v)", vmID, cause)
+			switch {
+			case e.mcp && fipRef != "":
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed. First check it with vm_get (vm_id %[1]s) and inspect the recorded floating IP %[2]s via list_floating_ips; only if no suitable public IP is actually attached, attach a free address with fip_attach (vm %[1]s), then re-run deploy. Whether to delete the VM instead (destroy vm_id %[1]s or destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается. Сначала проверьте её через vm_get (vm_id %[1]s) и проверьте записанный floating IP %[2]s через list_floating_ips; только если подходящего внешнего адреса действительно нет, привяжите свободный адрес через fip_attach (vm %[1]s), затем повторите deploy. Если хотите удалить ВМ (destroy vm_id %[1]s или destroy), сначала спросите человека.",
+					vmID, fipRef,
+				)
+			case e.mcp:
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed. First check it with vm_get (vm_id %[1]s) and inspect floating IPs with list_floating_ips; only if no suitable public IP is actually attached, attach a free address with fip_attach (vm %[1]s), then re-run deploy. Whether to delete the VM instead (destroy vm_id %[1]s or destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается. Сначала проверьте её через vm_get (vm_id %[1]s) и посмотрите адреса через list_floating_ips; только если подходящего внешнего адреса действительно нет, привяжите свободный адрес через fip_attach (vm %[1]s), затем повторите deploy. Если хотите удалить ВМ (destroy vm_id %[1]s или destroy), сначала спросите человека.",
+					vmID,
+				)
+			case fipRef != "":
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed. First check it with evo vm get %[1]s and inspect the recorded floating IP %[2]s with evo vpc fips; only if no suitable public IP is actually attached, attach a free address with evo vpc fip-attach <address> --vm %[1]s, then re-run 'evo deploy'. Whether to delete the VM instead (evo vm delete %[1]s or evo destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается. Сначала проверьте её командой evo vm get %[1]s и проверьте записанный floating IP %[2]s командой evo vpc fips; только если подходящего внешнего адреса действительно нет, привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm %[1]s, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo vm delete %[1]s или evo destroy), сначала спросите человека.",
+					vmID, fipRef,
+				)
+			default:
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed. First check it with evo vm get %[1]s and inspect floating IPs with evo vpc fips; only if no suitable public IP is actually attached, attach a free address with evo vpc fip-attach <address> --vm %[1]s, then re-run 'evo deploy'. Whether to delete the VM instead (evo vm delete %[1]s or evo destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается. Сначала проверьте её командой evo vm get %[1]s и посмотрите адреса командой evo vpc fips; только если подходящего внешнего адреса действительно нет, привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm %[1]s, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo vm delete %[1]s или evo destroy), сначала спросите человека.",
+					vmID,
+				)
+			}
 		} else {
 			msg = i18n.Tf("VM %s is active and billed, but has no public IP address",
 				"ВМ %s работает и оплачивается, но у неё нет внешнего IP-адреса", vmID)
-		}
-		if e.mcp {
-			hint = i18n.Tf(
-				"VM %[1]s was left in the cloud and is billed. Check it with vm_get (vm_id %[1]s), list floating IPs with list_floating_ips, and attach a free address with fip_attach (vm %[1]s), then re-run deploy. Whether to delete the VM instead (destroy vm_id %[1]s or destroy) — ask the person.",
-				"ВМ %[1]s осталась в облаке и оплачивается. Проверьте её через vm_get (vm_id %[1]s), посмотрите адреса через list_floating_ips и привяжите свободный адрес через fip_attach (vm %[1]s), затем повторите deploy. Если хотите удалить ВМ (destroy vm_id %[1]s или destroy), сначала спросите человека.",
-				vmID,
-			)
-		} else {
-			hint = i18n.Tf(
-				"VM %[1]s was left in the cloud and is billed. Check it with evo vm get %[1]s, list free addresses with evo vpc fips, and attach one with evo vpc fip-attach <address> --vm %[1]s, then re-run 'evo deploy'. Whether to delete the VM instead (evo vm delete %[1]s or evo destroy) — ask the person.",
-				"ВМ %[1]s осталась в облаке и оплачивается. Проверьте её командой evo vm get %[1]s, посмотрите свободные адреса командой evo vpc fips и привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm %[1]s, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo vm delete %[1]s или evo destroy), сначала спросите человека.",
-				vmID,
-			)
+			if e.mcp {
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed. Check it with vm_get (vm_id %[1]s), list floating IPs with list_floating_ips, and attach a free address with fip_attach (vm %[1]s), then re-run deploy. Whether to delete the VM instead (destroy vm_id %[1]s or destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается. Проверьте её через vm_get (vm_id %[1]s), посмотрите адреса через list_floating_ips и привяжите свободный адрес через fip_attach (vm %[1]s), затем повторите deploy. Если хотите удалить ВМ (destroy vm_id %[1]s или destroy), сначала спросите человека.",
+					vmID,
+				)
+			} else {
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed. Check it with evo vm get %[1]s, list free addresses with evo vpc fips, and attach one with evo vpc fip-attach <address> --vm %[1]s, then re-run 'evo deploy'. Whether to delete the VM instead (evo vm delete %[1]s or evo destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается. Проверьте её командой evo vm get %[1]s, посмотрите свободные адреса командой evo vpc fips и привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm %[1]s, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo vm delete %[1]s или evo destroy), сначала спросите человека.",
+					vmID,
+				)
+			}
 		}
 	case vmID != "":
 		quoted := quoteCloud(vmID)
 		if cause != nil {
-			msg = i18n.Tf("VM %s is active and billed, but its public IP was not attached (%v)",
-				"ВМ %s работает и оплачивается, но внешний IP не привязан (%v)", quoted, cause)
+			msg = i18n.Tf("VM %s is active and billed, but its public IP attachment could not be confirmed (%v)",
+				"ВМ %s работает и оплачивается, но не удалось подтвердить привязку внешнего IP (%v)", quoted, cause)
+			switch {
+			case e.mcp && fipRef != "":
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed, and its ID is not a valid UUID. First find it with vm_list and inspect the recorded floating IP %[2]s via list_floating_ips; only if no suitable public IP is actually attached, attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Сначала найдите её через vm_list и проверьте записанный floating IP %[2]s через list_floating_ips; только если подходящего внешнего адреса действительно нет, привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
+					quoted, fipRef,
+				)
+			case e.mcp:
+				hint = i18n.Tf(
+					"VM %s was left in the cloud and is billed, and its ID is not a valid UUID. First find it with vm_list and inspect floating IPs with list_floating_ips; only if no suitable public IP is actually attached, attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
+					"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Сначала найдите её через vm_list и посмотрите адреса через list_floating_ips; только если подходящего внешнего адреса действительно нет, привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
+					quoted,
+				)
+			case fipRef != "":
+				hint = i18n.Tf(
+					"VM %[1]s was left in the cloud and is billed, and its ID is not a valid UUID. First find it with evo vm list and inspect the recorded floating IP %[2]s with evo vpc fips; only if no suitable public IP is actually attached, attach a free address with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
+					"ВМ %[1]s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Сначала найдите её командой evo vm list и проверьте записанный floating IP %[2]s командой evo vpc fips; только если подходящего внешнего адреса действительно нет, привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
+					quoted, fipRef,
+				)
+			default:
+				hint = i18n.Tf(
+					"VM %s was left in the cloud and is billed, and its ID is not a valid UUID. First find it with evo vm list and inspect floating IPs with evo vpc fips; only if no suitable public IP is actually attached, attach a free address with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
+					"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Сначала найдите её командой evo vm list и посмотрите адреса командой evo vpc fips; только если подходящего внешнего адреса действительно нет, привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
+					quoted,
+				)
+			}
 		} else {
 			msg = i18n.Tf("VM %s is active and billed, but has no public IP address",
 				"ВМ %s работает и оплачивается, но у неё нет внешнего IP-адреса", quoted)
-		}
-		if e.mcp {
-			hint = i18n.Tf(
-				"VM %s was left in the cloud and is billed, and its ID is not a valid UUID. Find it with vm_list, list floating IPs with list_floating_ips, and attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
-				"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Найдите её через vm_list, посмотрите адреса через list_floating_ips и привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
-				quoted,
-			)
-		} else {
-			hint = i18n.Tf(
-				"VM %s was left in the cloud and is billed, and its ID is not a valid UUID. Find it with evo vm list, list free addresses with evo vpc fips, and attach one with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
-				"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Найдите её командой evo vm list, посмотрите свободные адреса командой evo vpc fips и привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
-				quoted,
-			)
+			if e.mcp {
+				hint = i18n.Tf(
+					"VM %s was left in the cloud and is billed, and its ID is not a valid UUID. Find it with vm_list, list floating IPs with list_floating_ips, and attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
+					"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Найдите её через vm_list, посмотрите адреса через list_floating_ips и привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
+					quoted,
+				)
+			} else {
+				hint = i18n.Tf(
+					"VM %s was left in the cloud and is billed, and its ID is not a valid UUID. Find it with evo vm list, list free addresses with evo vpc fips, and attach one with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
+					"ВМ %s осталась в облаке и оплачивается, но её ID не имеет формата UUID. Найдите её командой evo vm list, посмотрите свободные адреса командой evo vpc fips и привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
+					quoted,
+				)
+			}
 		}
 	default:
 		if cause != nil {
-			msg = i18n.Tf("VM is active and billed, but its public IP was not attached (%v)",
-				"ВМ работает и оплачивается, но внешний IP не привязан (%v)", cause)
+			msg = i18n.Tf("VM is active and billed, but its public IP attachment could not be confirmed (%v)",
+				"ВМ работает и оплачивается, но не удалось подтвердить привязку внешнего IP (%v)", cause)
+			switch {
+			case e.mcp && fipRef != "":
+				hint = i18n.Tf(
+					"The VM was left in the cloud and is billed. First find it with vm_list and inspect the recorded floating IP %s via list_floating_ips; only if no suitable public IP is actually attached, attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
+					"ВМ осталась в облаке и оплачивается. Сначала найдите её через vm_list и проверьте записанный floating IP %s через list_floating_ips; только если подходящего внешнего адреса действительно нет, привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
+					fipRef,
+				)
+			case e.mcp:
+				hint = i18n.T(
+					"The VM was left in the cloud and is billed. First find it with vm_list and inspect floating IPs with list_floating_ips; only if no suitable public IP is actually attached, attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
+					"ВМ осталась в облаке и оплачивается. Сначала найдите её через vm_list и посмотрите адреса через list_floating_ips; только если подходящего внешнего адреса действительно нет, привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
+				)
+			case fipRef != "":
+				hint = i18n.Tf(
+					"The VM was left in the cloud and is billed. First find it with evo vm list and inspect the recorded floating IP %s with evo vpc fips; only if no suitable public IP is actually attached, attach a free address with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
+					"ВМ осталась в облаке и оплачивается. Сначала найдите её командой evo vm list и проверьте записанный floating IP %s командой evo vpc fips; только если подходящего внешнего адреса действительно нет, привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
+					fipRef,
+				)
+			default:
+				hint = i18n.T(
+					"The VM was left in the cloud and is billed. First find it with evo vm list and inspect floating IPs with evo vpc fips; only if no suitable public IP is actually attached, attach a free address with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
+					"ВМ осталась в облаке и оплачивается. Сначала найдите её командой evo vm list и посмотрите адреса командой evo vpc fips; только если подходящего внешнего адреса действительно нет, привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
+				)
+			}
 		} else {
 			msg = i18n.T("VM is active and billed, but has no public IP address",
 				"ВМ работает и оплачивается, но у неё нет внешнего IP-адреса")
-		}
-		if e.mcp {
-			hint = i18n.T(
-				"The VM was left in the cloud and is billed. Find it with vm_list, list floating IPs with list_floating_ips, and attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
-				"ВМ осталась в облаке и оплачивается. Найдите её через vm_list, посмотрите адреса через list_floating_ips и привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
-			)
-		} else {
-			hint = i18n.T(
-				"The VM was left in the cloud and is billed. Find it with evo vm list, list free addresses with evo vpc fips, and attach one with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
-				"ВМ осталась в облаке и оплачивается. Найдите её командой evo vm list, посмотрите свободные адреса командой evo vpc fips и привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
-			)
+			if e.mcp {
+				hint = i18n.T(
+					"The VM was left in the cloud and is billed. Find it with vm_list, list floating IPs with list_floating_ips, and attach a free address with fip_attach, then re-run deploy. Whether to delete the VM instead (destroy) — ask the person.",
+					"ВМ осталась в облаке и оплачивается. Найдите её через vm_list, посмотрите адреса через list_floating_ips и привяжите свободный адрес через fip_attach, затем повторите deploy. Если хотите удалить ВМ (destroy), сначала спросите человека.",
+				)
+			} else {
+				hint = i18n.T(
+					"The VM was left in the cloud and is billed. Find it with evo vm list, list free addresses with evo vpc fips, and attach one with evo vpc fip-attach <address> --vm <id>, then re-run 'evo deploy'. Whether to delete the VM instead (evo destroy) — ask the person.",
+					"ВМ осталась в облаке и оплачивается. Найдите её командой evo vm list, посмотрите свободные адреса командой evo vpc fips и привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>, затем повторите 'evo deploy'. Если хотите удалить ВМ (evo destroy), сначала спросите человека.",
+				)
+			}
 		}
 	}
 
