@@ -314,7 +314,11 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 			if err == nil {
 				err = noID("operation")
 			}
-			return lostCreate(ctx, "dns_zone_create", list, i18n.T("DNS zone", "зона DNS"), name, nil, "dns_zone_get zone_id", fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
+			hint := "dns_zone_get zone_id"
+			if vis == "private" {
+				hint = "dns_zone_get zone_id type=private"
+			}
+			return lostCreate(ctx, "dns_zone_create", list, i18n.T("DNS zone", "зона DNS"), name, nil, hint, fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
 		}
 		out := map[string]any{"status": "creating", "visibility": vis, "operation_id": op.ID, "note": i18n.T("Async — poll dns_operation(operation_id); then dns_zones for the id (public zones return a verification_token to delegate).",
 			"Асинхронно — опрашивайте evo dns operation <operation_id>; затем id покажет evo dns zones (у публичной зоны есть verification_token для делегирования).")}
@@ -955,16 +959,27 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 				"ttl":                ttl,
 			}
 			op, err := z.client.CreateRecord(httpretry.Once(ctx), vis, body)
-			if err != nil || strings.TrimSpace(op.ID) == "" {
-				if err == nil {
-					err = noID("operation")
-				}
+			var rawOpID, rawResID string
+			if op != nil {
+				rawOpID, rawResID = op.ID, op.ResourceID
+			}
+			if err != nil {
 				return lostCreate(ctx, "dns_record_create", z.records, i18n.T("DNS record", "запись DNS"), key, nil, "dns_records zone_id="+zoneID, fmt.Errorf(i18n.T("create record: %w", "создание записи: %w"), err))
 			}
-			out := map[string]any{"status": "creating", "operation_id": op.ID, "note": i18n.T("Async — poll dns_operation(operation_id).", "Асинхронно — опрашивайте evo dns operation <operation_id>.")}
-			nextStep(out, "dns_operation", map[string]any{"operation_id": op.ID})
-			if strings.TrimSpace(op.ResourceID) != "" {
-				out["record_id"] = op.ResourceID
+			if _, ok := nonPlaceholderCloudID(rawOpID); !ok {
+				return lostCreate(ctx, "dns_record_create", z.records, i18n.T("DNS record", "запись DNS"), key, nil, "dns_records zone_id="+zoneID, fmt.Errorf(i18n.T("create record: %w", "создание записи: %w"), noID("operation")))
+			}
+			out := map[string]any{"status": "creating", "operation_id": rawOpID}
+			if strings.TrimSpace(rawResID) != "" {
+				out["record_id"] = rawResID
+			}
+			if opID, ok := validCloudUUID(rawOpID); ok {
+				out["operation_id"] = opID
+				out["note"] = i18n.T("Async — poll dns_operation(operation_id).", "Асинхронно — опрашивайте evo dns operation <operation_id>.")
+				nextStep(out, "dns_operation", map[string]any{"operation_id": opID})
+			} else {
+				out["note"] = i18n.T("Async — check DNS records with dns_records(zone_id).", "Асинхронно — проверяйте записи через evo dns records.")
+				nextStep(out, "dns_records", map[string]any{"zone_id": zoneID})
 			}
 			return toJSON(out), false
 		},
@@ -1018,7 +1033,7 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 			}
 			watch := opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", read)
 			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
-				return deleteOperationRefused(watch, msg, code)
+				return deleteOperationRefused(ctx, watch, msg, code)
 			}
 			return deleteOutcome(ctx, args, watch)
 		}}, nil

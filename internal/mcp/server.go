@@ -343,6 +343,7 @@ type stdioCall struct {
 // lines read before EOF run to the end and are answered. When ctx is done RunContext returns
 // ctx.Err() after the running call returns (at most stdioShutdownGrace).
 func (s *Server) RunContext(ctx context.Context, in io.Reader, out io.Writer) error {
+	ctx = tools.WithDeployScope(ctx, "stdio")
 	if s.reg.ProjectBound() {
 		ctx = tools.WithPendingNotice(ctx, new(tools.PendingNotice))
 	}
@@ -777,11 +778,12 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 	}
 
 	ctx = tools.WithVMAccessMode(ctx, s.vmAccessMode)
+	ctx = tools.WithRequireDestroyUUID(ctx)
 	if !tools.HasConsentSession(ctx) {
 		ctx = tools.WithConsentSession(ctx, "mcp:stdio")
 	}
 	text, isErr := s.callHandler(withProgress(ctx, p.Meta.ProgressToken), handler, p.Name, p.Arguments)
-	text = withApprovalNote(text)
+	text = withApprovalNoteFor(p.Name, p.Arguments, text)
 	if s.configNote != nil {
 		if note := s.configNote(); note != "" {
 			text = withField(text, "config_changed", note)
@@ -790,19 +792,80 @@ func (s *Server) handleToolCall(ctx context.Context, req *rpcRequest) *rpcRespon
 	return s.toolResult(req, text, isErr)
 }
 
-// approvalNote goes into every confirmation_required answer. The gate stops
-// a call, not an agent: a model that reads "call again with confirmed=true"
+// approvalNote goes into every actionable confirmation_required answer. The gate
+// stops a call, not an agent: a model that reads "call again with confirmed=true"
 // can do just that on its own. Each tool words its own message; this one
 // line, the same everywhere, says whose decision it is.
 const approvalNote = "Stop here. Show this preview to the user and ask for explicit approval. " +
 	"Call again with confirmed=true only after the user approved this action in the conversation; never decide it yourself. " +
 	"An empty list immediately after an interrupted request does not prove that the cloud rejected it. Never pass retry_confirmation without fresh, explicit user approval for one additional send."
 
-// withApprovalNote adds approvalNote to a confirmation_required answer and
-// leaves every other answer as it is. Re-encoding sorts the keys and
-// indents: tools already answer that way (toJSON over a map), so nothing a
-// client relies on changes.
-func withApprovalNote(text string) string {
+// waitApprovalNote goes into confirmation_required stops where no preview or
+// actionable retry confirmation has been issued yet (visibility window wait,
+// ongoing operation, or incomplete/unavailable verification list).
+const waitApprovalNote = "Stop here. Do not retry the write and do not request user approval yet: no preview or retry confirmation has been issued. " +
+	"Wait for the visibility window or ongoing operation to finish, or restore read access and re-check the listed read_tool first. " +
+	"Only after a complete check returns a preview (and retry_confirmation when required) may you present it to the user and request explicit approval."
+
+func isWaitOrUnverifiedStop(obj map[string]any) bool {
+	if obj["going_on"] != nil {
+		return true
+	}
+	interrupted, ok := obj["interrupted"]
+	if !ok || interrupted == nil {
+		return false
+	}
+	m, isMap := interrupted.(map[string]any)
+	if !isMap {
+		return true
+	}
+	if _, hasToken := m["retry_confirmation"]; hasToken {
+		return false
+	}
+	if _, hasWait := m["wait_seconds"]; hasWait {
+		return true
+	}
+	_, hasCalls := m["calls"]
+	return !hasCalls && obj["preview"] == nil && obj["will_create"] == nil
+}
+
+// approvalNoteDeployPreview goes into a deploy confirmation_required answer
+// that carries a one-use preview_token: confirming deploy requires both
+// confirmed=true and the returned preview_token so a caller following the
+// preview instruction does not trigger a spurious target_changed_since_consent
+// refusal when parameters are unchanged.
+const approvalNoteDeployPreview = "Stop here. Show this preview to the user and ask for explicit approval. " +
+	"Call again with confirmed=true and the returned preview_token only after the user approved this action in the conversation; never decide it yourself. " +
+	"An empty list immediately after an interrupted request does not prove that the cloud rejected it. Never pass retry_confirmation without fresh, explicit user approval for one additional send."
+
+// approvalNoteDestroyTarget goes into an untargeted destroy preview over MCP
+// when a deployment VM is recorded in the server's folder: H15 rejects
+// confirmed=true without an explicit target with USAGE, so the preview directs
+// the caller to run a targeted preview by the shown vm_id (UUID) and confirm
+// only by that vm_id after explicit user approval (matching destroyRetry in
+// internal/tools/tools.go). Never advise confirming by name from an untargeted
+// preview, as a renamed VM could resolve to a different UUID.
+const approvalNoteDestroyTarget = "Stop here. Show this preview to the user and ask for explicit approval. " +
+	"Confirming destroy with confirmed=true without an explicit target is refused with USAGE (H15): " +
+	"first call destroy with the shown vm_id (UUID) from this preview for a targeted preview, " +
+	"show that targeted preview to the user for explicit approval, and then call destroy with that same vm_id and confirmed=true. " +
+	"Do not confirm by name from this preview. Never decide it yourself."
+
+// approvalNoteDestroyByName is attached when destroy was previewed by name
+// (without vm_id): confirming by name is unsafe if a VM is renamed or
+// recreated between preview and confirmation, so confirmation must pin the
+// UUID from target.id.
+const approvalNoteDestroyByName = "Stop here. Show this preview to the user and ask for explicit approval. " +
+	"Confirming destroy by name after a preview is refused with USAGE because a VM name can move to another VM: " +
+	"after the user approves, call destroy with vm_id set to target.id from this preview and confirmed=true, not by name. " +
+	"Never decide it yourself."
+
+// withApprovalNoteFor adds approvalNote (or waitApprovalNote for non-actionable
+// wait/unverified stops, or a deploy/destroy-specific approval note) to a
+// confirmation_required answer and leaves every other answer as it is.
+// Re-encoding sorts the keys and indents: tools already answer that way
+// (toJSON over a map), so nothing a client relies on changes.
+func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 	if !bytes.Contains([]byte(text), []byte(`"confirmation_required"`)) {
 		return text
 	}
@@ -815,7 +878,18 @@ func withApprovalNote(text string) string {
 	if _, ok := obj["approval"]; ok {
 		return text
 	}
-	obj["approval"] = approvalNote
+	note := approvalNote
+	switch {
+	case isWaitOrUnverifiedStop(obj):
+		note = waitApprovalNote
+	case tool == "deploy" && hasPreviewToken(obj):
+		note = approvalNoteDeployPreview
+	case isUntargetedDestroy(tool, args) && hasPreviewVMTarget(obj):
+		note = approvalNoteDestroyTarget
+	case isNamedDestroy(tool, args) && hasPreviewTargetID(obj):
+		note = approvalNoteDestroyByName
+	}
+	obj["approval"] = note
 	b, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
 		return text
@@ -823,9 +897,57 @@ func withApprovalNote(text string) string {
 	return string(b)
 }
 
+func hasPreviewToken(obj map[string]any) bool {
+	tok, _ := obj["preview_token"].(string)
+	return strings.TrimSpace(tok) != ""
+}
+
+func isUntargetedDestroy(tool string, args map[string]any) bool {
+	if tool != "destroy" {
+		return false
+	}
+	vmID, _ := args["vm_id"].(string)
+	name, _ := args["name"].(string)
+	return strings.TrimSpace(vmID) == "" && strings.TrimSpace(name) == ""
+}
+
+func isNamedDestroy(tool string, args map[string]any) bool {
+	if tool != "destroy" {
+		return false
+	}
+	vmID, _ := args["vm_id"].(string)
+	name, _ := args["name"].(string)
+	return strings.TrimSpace(vmID) == "" && strings.TrimSpace(name) != ""
+}
+
+func hasPreviewTargetID(obj map[string]any) bool {
+	target, _ := obj["target"].(map[string]any)
+	if target == nil {
+		return false
+	}
+	id, _ := target["id"].(string)
+	return strings.TrimSpace(id) != ""
+}
+
+func hasPreviewVMTarget(obj map[string]any) bool {
+	resources, _ := obj["resources"].([]any)
+	for _, item := range resources {
+		res, _ := item.(map[string]any)
+		if res == nil {
+			continue
+		}
+		typ, _ := res["type"].(string)
+		id, _ := res["id"].(string)
+		if typ == "vm" && strings.TrimSpace(id) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // withField adds key to an answer that is a JSON object and leaves any
 // other answer, or one that has key already, as it is (re-encoded as
-// withApprovalNote does).
+// withApprovalNoteFor does).
 func withField(text, key, value string) string {
 	dec := json.NewDecoder(bytes.NewReader([]byte(text)))
 	dec.UseNumber()

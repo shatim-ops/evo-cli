@@ -52,7 +52,9 @@ func (a *subnetAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 		subnetOld, subnetVPC, a.canDelete, subnetZone)
 	switch {
 	case r.URL.Path == "/v1/vpcs":
-		_, _ = fmt.Fprintf(rec, `{"vpcs":%s,"total":2}`, a.vpcs)
+		var items []json.RawMessage
+		_ = json.Unmarshal([]byte(a.vpcs), &items)
+		_, _ = fmt.Fprintf(rec, `{"vpcs":%s,"total":%d}`, a.vpcs, len(items))
 	case r.URL.Path == "/api/v1/availability-zones":
 		_, _ = fmt.Fprintf(rec, `[{"id":%q,"name":"ru.AZ-1"}]`, subnetZone)
 	case r.URL.Path == "/api/v1/subnets" && r.Method == http.MethodGet:

@@ -681,6 +681,12 @@ func (c *cliDeployCloud) GetFloatingIP(ctx context.Context, id string) (*provisi
 	if c.deletedFIPs[id] {
 		return nil, clerrors.New(clerrors.CodeNotFound, "fip not found", "")
 	}
+	if len(c.made) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return &provision.FloatingIP{ID: id, IPAddress: "203.0.113.9", State: "available"}, nil
+	}
 	return c.listingCancelCloud.GetFloatingIP(ctx, id)
 }
 

@@ -6,6 +6,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"net/http"
@@ -32,6 +33,10 @@ type DestroyOptions struct {
 	Result *DestroyResult
 	Force  bool // skip confirmation prompt (--force / --yes)
 	DryRun bool // show what would be deleted and stop
+	// PendingRulesOnly limits an untargeted destroy (H15) to leftover rule
+	// cleanup: under the state lock, any active deployment is refused with
+	// UntargetedDestroyActiveError before touching the VM.
+	PendingRulesOnly bool
 	// Gate, when set, asks for consent to the preview instead of
 	// confirm.Ask: the destroy tool sets it for 'evo destroy', which shows
 	// the preview with the tool's answer as its details (spec REQ-4).
@@ -110,6 +115,22 @@ func (p PriorRetainedFIP) Merge(other PriorRetainedFIP) PriorRetainedFIP {
 	return out
 }
 
+// UntargetedDestroyActiveError reports that an untargeted non-terminal destroy
+// restricted to leftover rule cleanup encountered an active deployment under
+// the state lock (H15).
+type UntargetedDestroyActiveError struct {
+	VMID string
+}
+
+func (e *UntargetedDestroyActiveError) Error() string {
+	return i18n.T("destroy without vm_id or name deletes nothing when confirmed without a terminal: name the target from the preview",
+		"destroy без vm_id или name с подтверждением без терминала ничего не удаляет: назовите цель из превью")
+}
+
+func (e *UntargetedDestroyActiveError) Unwrap() error {
+	return clerrors.New(clerrors.CodeUsage, e.Error(), "")
+}
+
 type DestroyResult struct {
 	Status                           string
 	VMID                             string
@@ -163,6 +184,8 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 	case active == nil && len(pending) > 0:
 		_, unchecked := e.retryRuleScans(ctx, sf, pending)
 		return pendingRulesPreview(sf, pending, unchecked), true, nil
+	case active == nil && len(sf.AllPendingEngineDeployAttempts()) > 0:
+		return confirm.Preview{}, false, pendingDeployAttemptsDestroyError()
 	case active == nil:
 		return confirm.Preview{}, false, nil
 	}
@@ -209,9 +232,15 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	if err := e.checkDestroyScope(ctx, stateFile, active, pending); err != nil {
 		return err
 	}
+	if opts.PendingRulesOnly && active != nil {
+		return &UntargetedDestroyActiveError{VMID: active.VMID}
+	}
 	if active == nil {
 		if len(pending) > 0 {
 			return e.finishPendingRules(ctx, opts, statePath, stateFile, pending)
+		}
+		if len(stateFile.AllPendingEngineDeployAttempts()) > 0 {
+			return pendingDeployAttemptsDestroyError()
 		}
 		if e.Printer.IsJSON() {
 			return e.Printer.JSON(noDeploymentAnswer())
@@ -793,9 +822,17 @@ func noDeploymentAnswer() map[string]any {
 // something to destroy or the state cannot be read (the destroy meets it).
 // The MCP destroy answers it with no question, as the CLI does (owner's
 // decision 24.10, W5).
+func pendingDeployAttemptsDestroyError() error {
+	return clerrors.New(clerrors.CodeUsage,
+		i18n.T("this directory has an unresolved deploy attempt receipt rather than an active deployment; untargeted destroy cannot choose a VM",
+			"в этом каталоге есть незакрытая квитанция попытки deploy, а не активное развёртывание; безадресный destroy не может выбрать ВМ"),
+		i18n.T("Check the VM list ('evo vm list' / vm_list) and 'evo cleanup receipts'. If the VM exists (including in error_creating), ask the person whether to delete it by VM UUID ('evo vm delete <vm_id>'; MCP: destroy with vm_id). If no VM was created, close the receipt explicitly with 'evo cleanup resolve'.",
+			"Проверьте список ВМ ('evo vm list' / vm_list) и 'evo cleanup receipts'. Если ВМ существует (в том числе в состоянии error_creating), спросите человека, удалить ли её по UUID ('evo vm delete <vm_id>'; в MCP: destroy с vm_id). Если ВМ не создавалась, закройте квитанцию явно через 'evo cleanup resolve'."))
+}
+
 func (e *Engine) NothingToDestroy() (map[string]any, bool) {
 	sf, err := state.Read(state.DefaultPath(e.StateDir))
-	if err != nil || sf.ActiveDeployment() != nil || len(sgrules.Pending(sf)) > 0 {
+	if err != nil || sf.ActiveDeployment() != nil || len(sgrules.Pending(sf)) > 0 || len(sf.AllPendingEngineDeployAttempts()) > 0 {
 		return nil, false
 	}
 	return noDeploymentAnswer(), true
@@ -2087,14 +2124,23 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	t := e.timings()
 	var lastErr error
 	for attempt := 0; attempt < fipReleaseAttempts; attempt++ {
-		if rec.Status == "destroying" || attempt > 0 {
-			// A previous DELETE may have landed, or the address may now belong to another VM.
+		if rec.Status == "destroying" || rec.FloatingIPUnconfirmed || attempt > 0 {
+			// A previous DELETE may have landed, the FIP binding was never
+			// confirmed before SSH, or the address may now belong to another VM.
 			fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
 			if floatingip.ServiceNotFound(err) {
 				e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
 				return nil
 			}
-			if err != nil || fip == nil || !sameCanonicalID(fip.ID, fipID) || fip.State == "deleting" || fip.OnNATGateway() || !floatingip.FreeOrOf(rec.VMID)(*fip) {
+			ownedOrFree := fip != nil && floatingip.FreeOrOf(rec.VMID)(*fip)
+			if rec.FloatingIPUnconfirmed {
+				// An unconfirmed floating IP requires a complete,
+				// self-consistent cloud card: explicitly "available" with no
+				// VM/interface/NAT references, or structurally bound to this
+				// exact VM.
+				ownedOrFree = unconfirmedFIPDeletable(fip, rec.VMID)
+			}
+			if err != nil || fip == nil || !sameCanonicalID(fip.ID, fipID) || DeletingState(fip.EffectiveState()) || fip.OnNATGateway() || !ownedOrFree {
 				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 			}
 		}
@@ -2121,6 +2167,62 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 }
 
 var errFloatingIPReleaseUnconfirmed = stderrors.New("floating IP release not confirmed")
+
+// unconfirmedFIPDeletable reports whether a floating IP whose binding was never
+// confirmed before SSH has a complete, self-consistent cloud card proving it is
+// safe to delete: either explicitly "available" with no VM, interface, or NAT
+// gateway binding, or positively bound to vmID with a valid attached state and
+// no contradictory foreign owner. Incomplete cards (such as only an ID with
+// empty state) are refused.
+func unconfirmedFIPDeletable(f *provision.FloatingIP, vmID string) bool {
+	if f == nil || f.OnNATGateway() || f.State == "" || f.State == "deleting" || strings.HasPrefix(f.State, "error") {
+		return false
+	}
+	if f.State == "available" {
+		return !f.Bound()
+	}
+	if vmID == "" || !f.BoundTo(vmID) || !fipOwnerRefsConsistentWithVM(f, vmID) {
+		return false
+	}
+	return f.State == "in_use" || f.State == "active" || f.State == "down" || f.State == "detaching"
+}
+
+func isEmptyRawMsg(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s == "" || s == "null" || s == `""` || s == "{}" || s == "[]"
+}
+
+// ifaceRefsConsistentWithVM reports whether every owner reference carried
+// inside a floating IP's interface field is consistent with vmID (no foreign
+// or conflicting vm_id / vm reference, no unparseable non-empty vm reference,
+// and no NAT gateway reference).
+func ifaceRefsConsistentWithVM(raw json.RawMessage, vmID string) bool {
+	if isEmptyRawMsg(raw) {
+		return true
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return true
+	}
+	var obj struct {
+		VMID       string          `json:"vm_id"`
+		VM         json.RawMessage `json:"vm"`
+		NATGateway json.RawMessage `json:"nat_gateway"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return false
+	}
+	if !isEmptyRawMsg(obj.NATGateway) {
+		return false
+	}
+	if id := strings.TrimSpace(obj.VMID); id != "" && id != vmID {
+		return false
+	}
+	if !isEmptyRawMsg(obj.VM) && rawRefID(obj.VM) != vmID {
+		return false
+	}
+	return true
+}
 
 // An accepted DELETE can leave the address billed. A definite GET 404 on
 // its recorded ID confirms release. An uncertain read keeps it for retry.

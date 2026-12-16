@@ -807,14 +807,15 @@ func TestIntent_RepeatCreateWarningAndDeployDoctor_CLI(t *testing.T) {
 		}
 		assertReceiptPresent(t, dir, recID)
 
-		// Step 3: once VM appears in vm_list, repeating deploy refuses with USAGE (no 2nd VM),
-		// and warning does NOT promise repeat deploy settles it.
+		// Step 3: once VM appears in vm_list, repeating deploy refuses before
+		// sending a second CreateVM POST, and warning does NOT promise repeat
+		// deploy settles it.
 		mu.Lock()
 		listShowsVM = true
 		mu.Unlock()
 		newProcess()
 		code, repOut, repErr := runCLI(t, "", "--json", "--yes", "deploy", "--image", "Ubuntu 22.04")
-		if code != 1 || !strings.Contains(repOut+repErr, "already exists") {
+		if code != 1 || !strings.Contains(repOut+repErr, "VM_PROVISION_FAILED") || !strings.Contains(repOut+repErr, "no new VM was requested") {
 			t.Fatalf("repeat deploy: code=%d stdout=%s stderr=%s", code, repOut, repErr)
 		}
 		mu.Lock()

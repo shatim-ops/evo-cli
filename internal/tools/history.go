@@ -95,6 +95,10 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 	if job != "" && groupOf(name) == "stack" {
 		out.Kind, out.ResourceID, out.JobID = "stack", job, job
 		out.Reason = answerReason(answer)
+		if status == "confirmation_required" {
+			out.Result, out.ResourceID, out.Reason = history.Error, "", clierrors.CodeConfirmationRequired
+			return out
+		}
 		switch status {
 		case "running", "done":
 			out.Result = history.Created
@@ -123,8 +127,9 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 	}
 	switch reason := answerReason(answer); {
 	case status == "confirmation_required":
-		// A read-only consent preview changed nothing in the cloud; any
-		// existing resource ID echoed in the preview is not a new creation.
+		// A read-only consent preview or re-preview (for example after target or
+		// compose change) made nothing in the cloud; any existing resource ID
+		// echoed in the preview is not a new creation.
 		out.Result = history.Error
 		out.Reason = firstNonEmptyStr(reason, clierrors.CodeConfirmationRequired)
 	case name == "destroy" && (status == "partial" || boolArg(res, "cleanup_pending", false)):

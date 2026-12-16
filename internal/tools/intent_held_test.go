@@ -376,8 +376,8 @@ func TestResourceIDComparators_UnifiedCanonicalSemantics(t *testing.T) {
 			if got := sameResourceID(tc.a, tc.b); got != tc.want {
 				t.Errorf("sameResourceID(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
 			}
-			if got := sameIntentTarget("vm_id="+tc.a, "vm_id="+tc.b); got != tc.want {
-				t.Errorf("sameIntentTarget(%q, %q) = %v, want %v", "vm_id="+tc.a, "vm_id="+tc.b, got, tc.want)
+			if got := sameCanonicalIntentTarget("vm_id="+tc.a, "vm_id="+tc.b); got != tc.want {
+				t.Errorf("sameCanonicalIntentTarget(%q, %q) = %v, want %v", "vm_id="+tc.a, "vm_id="+tc.b, got, tc.want)
 			}
 			ans := `{"status":"already_deleted","deleted_vm":"` + tc.a + `"}`
 			if got := answerNames(ans, "vm_id="+tc.b); got != tc.want {
@@ -397,8 +397,8 @@ func TestResourceIDComparators_UnifiedCanonicalSemantics(t *testing.T) {
 		})
 	}
 
-	if sameIntentTarget("", "") {
-		t.Errorf("sameIntentTarget(\"\", \"\") = true, want false")
+	if sameCanonicalIntentTarget("", "") {
+		t.Errorf("sameCanonicalIntentTarget(\"\", \"\") = true, want false")
 	}
 
 	t.Run("stateHasUnresolvedDestroyAddressReceipts_respects_canonical_IDs", func(t *testing.T) {

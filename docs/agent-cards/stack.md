@@ -13,4 +13,4 @@
 
 ## Notes
 
-- `access_files` lists local VM access files by step. Give these paths to the owner. Poll `stack_status` with the same job ID to recover them.
+- `access_files` lists local VM access files by step. Give these paths to the owner and do not read the password files. Poll `stack_status` with the same job ID to recover them.

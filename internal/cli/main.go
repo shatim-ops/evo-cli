@@ -454,7 +454,7 @@ func noArgs(cmd *cobra.Command, args []string) error {
 // place it is decided: the engines are built with it (engine.StateDir) and
 // the registries are told it (tools.Registry.SetStateDir), so the state of
 // a deployment and the records of the calls are of the same directory.
-func stateDir() (string, error) { return os.Getwd() }
+var stateDir = os.Getwd
 
 func newRootCmd() *cobra.Command {
 	// One registry for the run: the trees, the completions and the
@@ -519,7 +519,13 @@ func newRootCmd() *cobra.Command {
 			}
 			// Manual close must not reconcile unrelated receipts during preflight.
 			if cwd, err := stateDir(); err == nil && cmd.CommandPath() != "evo intent close" {
-				printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
+				var notes []string
+				if flagDryRun {
+					notes = reg.PendingNotesReadOnly(cwd)
+				} else {
+					notes = reg.PendingNotes(cwd)
+				}
+				printWarnings(output.New(flagJSON, flagNoColor), notes)
 			}
 			return nil
 		},
@@ -924,6 +930,9 @@ func handleError(p *output.Printer, err error) {
 	}
 	if path, _ := details["access_file"].(string); path != "" {
 		p.Errorf("%s", vmAccessFileLine(path))
+	}
+	for _, line := range vmAccessFilesLines(details["access_files"]) {
+		p.Errorf("%s", line)
 	}
 	if line := portRulePartialLine(details); line != "" {
 		p.Errorf("%s", line)

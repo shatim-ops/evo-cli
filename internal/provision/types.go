@@ -7,6 +7,7 @@ package provision
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -918,7 +919,9 @@ type FloatingIP struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	IPAddress   string          `json:"ip_address"`
+	ProjectID   string          `json:"project_id,omitempty"`
 	State       string          `json:"state"`
+	Status      string          `json:"status,omitempty"`
 	Interface   json.RawMessage `json:"interface,omitempty"`
 	VM          json.RawMessage `json:"vm,omitempty"`
 	Description string          `json:"description,omitempty"`
@@ -933,18 +936,92 @@ type FloatingIP struct {
 	Zone *ZoneRef `json:"availability_zone,omitempty"`
 }
 
-// BoundTo reports whether the answer names vmID — a VM, or its interface —
-// as the address's: in vm, or in the interface it is attached to, using the
-// parsed ID representation. An unrecognized non-empty vm shape returns false.
-func (f FloatingIP) BoundTo(vmID string) bool {
-	vmID = strings.TrimSpace(vmID)
-	if vmID == "" {
+// UnmarshalJSON decodes a FloatingIP while rejecting duplicate JSON keys and
+// ambiguous or conflicting project identity fields across project_id,
+// projectId, projectID, project_uuid, and nested project.* representations.
+func (f *FloatingIP) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	fields, ok := decodeUniqueObject(trimmed)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or invalid floating IP JSON object", "неоднозначный или некорректный JSON-объект плавающего IP"))
+	}
+	projectID, ok := extractObjectProjectID(fields)
+	if !ok {
+		return errors.New(i18n.T("ambiguous or conflicting project identity in floating IP response", "неоднозначный или противоречивый идентификатор проекта в ответе плавающего IP"))
+	}
+	type floatingIPAlias FloatingIP
+	var decoded floatingIPAlias
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return err
+	}
+	decoded.ProjectID = projectID
+	*f = FloatingIP(decoded)
+	return nil
+}
+
+// EffectiveState returns the trimmed state of the floating IP: State when
+// non-blank, otherwise Status.
+func (f FloatingIP) EffectiveState() string {
+	if s := strings.TrimSpace(f.State); s != "" {
+		return s
+	}
+	return strings.TrimSpace(f.Status)
+}
+
+// BoundTo reports whether the answer structurally names id — a VM ID in vm,
+// or an interface ID / VM ID in interface — as the address's owner. Text fields
+// such as vm.name or interface.description never match. An unrecognized
+// non-empty vm shape returns false.
+func (f FloatingIP) BoundTo(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
 		return false
 	}
 	if _, st := f.BoundVM(); st == RefUnknown {
 		return false
 	}
-	return f.BoundToAny(vmID)
+	return f.BoundToAny(id) || rawIfaceRefMatchesID(f.Interface, id)
+}
+
+func rawRefMatchesID(raw json.RawMessage, id string) bool {
+	if isEmptyRaw(raw) {
+		return false
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.EqualFold(strings.TrimSpace(str), id)
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.EqualFold(strings.TrimSpace(obj.ID), id)
+	}
+	return false
+}
+
+func rawIfaceRefMatchesID(raw json.RawMessage, id string) bool {
+	if isEmptyRaw(raw) {
+		return false
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return strings.EqualFold(strings.TrimSpace(str), id)
+	}
+	var obj struct {
+		ID   string          `json:"id"`
+		VMID string          `json:"vm_id"`
+		VM   json.RawMessage `json:"vm"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.EqualFold(strings.TrimSpace(obj.ID), id) ||
+			strings.EqualFold(strings.TrimSpace(obj.VMID), id) ||
+			rawRefMatchesID(obj.VM, id)
+	}
+	return false
 }
 
 // BoundVM parses f.VM as an object {"id":...} or string ID, returning its
@@ -1007,7 +1084,8 @@ func (f FloatingIP) Bound() bool { return !isEmptyRaw(f.VM) || !isEmptyRaw(f.Int
 // Pending reports an address still being created or attached, not bound
 // to anything yet: one a create that named an interface has just made.
 func (f FloatingIP) Pending() bool {
-	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (f.State == "creating" || f.State == "attaching")
+	st := f.EffectiveState()
+	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (st == "creating" || st == "attaching")
 }
 
 // OnNATGateway reports an address bound to a SNAT gateway.
@@ -1021,14 +1099,12 @@ func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
 // deleting, error*): an address stuck in error_deleting has no binding but
 // can be neither attached nor deleted (cloud-e2e 17.10.2026, register NET-7).
 func (f FloatingIP) Available() bool {
-	if f.OnNATGateway() {
+	if f.OnNATGateway() || f.Bound() {
 		return false
 	}
-	switch f.State {
-	case "available":
+	switch f.EffectiveState() {
+	case "available", "":
 		return true
-	case "":
-		return isEmptyRaw(f.Interface) && isEmptyRaw(f.VM)
 	}
 	return false
 }

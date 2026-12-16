@@ -581,7 +581,7 @@ func TestDoctor_RetainedFloatingIPOnDestroyReceipt(t *testing.T) {
 			}
 
 			// 1. VM absent, B still exists -> doctor keeps receipt open and names B.
-			detail, settled, _ := r.checkPending(context.Background(), rec, eng, "")
+			detail, settled, _, _ := r.checkPending(context.Background(), rec, eng, "")
 			if settled || !strings.Contains(detail, fipB) {
 				t.Fatalf("while B exists: settled=%v detail=%q, want settled=false naming %s", settled, detail, fipB)
 			}
@@ -590,7 +590,7 @@ func TestDoctor_RetainedFloatingIPOnDestroyReceipt(t *testing.T) {
 			cloud.mu.Lock()
 			cloud.getFIPErr = clierrors.New(clierrors.CodeAPIUnreachable, "timeout reading FIP", "")
 			cloud.mu.Unlock()
-			detail, settled, _ = r.checkPending(context.Background(), rec, eng, "")
+			detail, settled, _, _ = r.checkPending(context.Background(), rec, eng, "")
 			if settled || !strings.Contains(detail, fipB) {
 				t.Fatalf("on GET B error: settled=%v detail=%q, want settled=false naming %s", settled, detail, fipB)
 			}
@@ -602,12 +602,12 @@ func TestDoctor_RetainedFloatingIPOnDestroyReceipt(t *testing.T) {
 			cloud.getFIPErr = nil
 			cloud.fipsByProject[projA] = nil
 			cloud.mu.Unlock()
-			if _, settled, _ := r.checkPending(context.Background(), unknownRec, eng, ""); settled {
+			if _, settled, _, _ := r.checkPending(context.Background(), unknownRec, eng, ""); settled {
 				t.Fatalf("unknown retained FIP must never settle in doctor")
 			}
 
 			// 4. B confirmed released (GET 404) -> doctor settles and closes receipt.
-			if _, settled, _ := r.checkPending(context.Background(), rec, eng, ""); !settled {
+			if _, settled, _, _ := r.checkPending(context.Background(), rec, eng, ""); !settled {
 				t.Fatalf("once B is confirmed gone (404), doctor should settle receipt")
 			}
 		})
@@ -701,7 +701,7 @@ func TestDestroy_HeldAndNormalRetriesPreserveRetainedBThroughDoctor(t *testing.T
 
 		// Step 4: doctor while B exists keeps receipt open.
 		left := intent.Pending(dir)
-		if detail, settled, _ := r.checkPending(context.Background(), left[0], eng, ""); settled || !strings.Contains(detail, fipB) {
+		if detail, settled, _, _ := r.checkPending(context.Background(), left[0], eng, ""); settled || !strings.Contains(detail, fipB) {
 			t.Fatalf("doctor while B exists: settled=%v detail=%q", settled, detail)
 		}
 
@@ -713,7 +713,7 @@ func TestDestroy_HeldAndNormalRetriesPreserveRetainedBThroughDoctor(t *testing.T
 		if slices.Contains(deletedFIPs, fipB) {
 			t.Fatalf("user FIP B (%s) must never be auto-deleted: %v", fipB, deletedFIPs)
 		}
-		if _, settled, _ := r.checkPending(context.Background(), left[0], eng, ""); !settled {
+		if _, settled, _, _ := r.checkPending(context.Background(), left[0], eng, ""); !settled {
 			t.Fatalf("doctor must settle receipt once B is confirmed gone")
 		}
 	})
@@ -988,7 +988,7 @@ func TestDoctor_RetainedFloatingIP_Strict404Classification(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			detail, settled, _ := r.checkPending(context.Background(), rec, eng, "")
+			detail, settled, _, _ := r.checkPending(context.Background(), rec, eng, "")
 			if settled != tc.wantGone {
 				t.Fatalf("checkPending settled=%v (detail=%q), want %v", settled, detail, tc.wantGone)
 			}

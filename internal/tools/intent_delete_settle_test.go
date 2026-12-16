@@ -1930,7 +1930,7 @@ func TestPendingNote_CreateWarningAndDeployTargetConsistency(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				note := r.pendingNote(tc.in, eng)
+				note, _ := r.pendingNote(tc.in, eng)
 				for _, want := range tc.wantContain {
 					if !strings.Contains(note, want) {
 						t.Errorf("pendingNote missing %q:\n%s", want, note)
@@ -2066,7 +2066,7 @@ func TestSettleCreatedByDelete_AmbiguousDuplicateNamesKeepReceiptsOpen(t *testin
 
 		// Running doctor while diskB is the only remaining disk named "alpha"
 		// must NOT silently close both ambiguous receipts as OK.
-		checks := r.doctorRecords(context.Background(), root, eng, projA)
+		checks, _ := r.doctorRecords(context.Background(), root, eng, projA)
 		warnCount := 0
 		sawDiskB := false
 		for _, chk := range checks {

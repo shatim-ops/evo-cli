@@ -666,7 +666,7 @@ func diskOwnerKind() *ownerKind {
 		if err != nil {
 			return nil, err
 		}
-		return eng.Cloud.GetDisk(ctx, id)
+		return eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, firstNonEmptyStr(callProject(ctx), eng.Config.ProjectID)), id)
 	}
 	return k
 }
@@ -800,11 +800,29 @@ var (
 	kindDisk = diskOwnerKind()
 	kindFIP  = inProjectList("floating IP", "list_floating_ips", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		fips, err := eng.Cloud.ListFloatingIPs(ctx, eng.Config.ProjectID)
-		ids := make([]string, 0, len(fips))
-		for _, f := range fips {
-			ids = append(ids, f.ID)
+		if err != nil {
+			return nil, err
 		}
-		return ids, err
+		wantProject := projectscope.Canonical(eng.Config.ProjectID)
+		conflicting := map[string]bool{}
+		candidates := make([]string, 0, len(fips))
+		for _, f := range fips {
+			if f == nil || strings.TrimSpace(f.ID) == "" {
+				continue
+			}
+			if p := strings.TrimSpace(f.ProjectID); p != "" && wantProject != "" && projectscope.Canonical(p) != wantProject {
+				conflicting[projectscope.Canonical(f.ID)] = true
+				continue
+			}
+			candidates = append(candidates, f.ID)
+		}
+		ids := make([]string, 0, len(candidates))
+		for _, id := range candidates {
+			if !conflicting[projectscope.Canonical(id)] {
+				ids = append(ids, id)
+			}
+		}
+		return ids, nil
 	}))
 	kindNAT = inProjectList("SNAT gateway", "snat_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		gws, err := eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID)
@@ -1015,9 +1033,10 @@ var (
 	// (a mutating call in an allowed project), or a stack job of the
 	// server's project did (crankJob).
 	kindOperation = &ownerKind{what: "operation", check: func(ctx context.Context, c *ownerCall, _ *ownerKind, id string) error {
+		id = strings.TrimSpace(id)
 		owner, known := c.r.ops.lookup(c.group, id)
 		incomplete := known && !owner.conflict && owner.project == ""
-		if (!known || incomplete) && (c.group == "dns" || c.group == "vpc") {
+		if (!known || incomplete) && (c.group == "dns" || c.group == "vpc" || c.group == "cert") {
 			if saved, ok := c.r.savedNetworkOperation(ctx, c.group, id); ok {
 				owner, known, incomplete = saved, true, false
 			}
@@ -1246,6 +1265,7 @@ func (o *operationSet) remember(group, id string) {
 }
 
 func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
+	id = strings.TrimSpace(id)
 	if id == "" {
 		return
 	}
@@ -1290,6 +1310,7 @@ func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
 }
 
 func (o *operationSet) lookup(group, id string) (operationOwner, bool) {
+	id = strings.TrimSpace(id)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	owner, ok := o.ids[group+"/"+id]
@@ -1303,10 +1324,12 @@ func answerOperationID(text string) string {
 	if json.Unmarshal([]byte(text), &m) != nil {
 		return ""
 	}
-	if id, _ := m["operation_id"].(string); id != "" {
+	if id, ok := validCloudID(stringArg(m, "operation_id")); ok {
 		return id
 	}
 	op, _ := m["operation"].(map[string]any)
-	id, _ := op["id"].(string)
-	return id
+	if id, ok := validCloudID(stringArg(op, "id")); ok {
+		return id
+	}
+	return ""
 }

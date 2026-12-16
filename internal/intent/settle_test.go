@@ -258,3 +258,175 @@ func TestSettle_AcceptedIDDistinguishesNamelessCreates(t *testing.T) {
 		t.Fatalf("legacy receipt from another masked key was removed: %+v", left)
 	}
 }
+
+func TestSettleRecords_LegacyTrimmedSelectorPrints(t *testing.T) {
+	t0 := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+	gone := deadPID(t)
+	keyA := &state.Maker{ServiceAccountID: "sa-a", KeyID: "key-a"}
+	keyB := &state.Maker{ServiceAccountID: "sa-b", KeyID: "key-b"}
+	trim := []string{"id", "ip_address"}
+
+	openLegacy := func(t *testing.T, dir string, in Intent) Intent {
+		t.Helper()
+		rec, err := Open(dir, in)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if !in.Held && in.PID != os.Getpid() {
+			End(rec, history.Outcome{Result: history.Unknown})
+		}
+		return rec
+	}
+
+	t.Run("legacy_spaced_ip_settles_with_trimmed_canon", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		openLegacy(t, dir, Intent{
+			Tool: "release_floating_ip", Name: "  203.0.113.10  ", Target: "id=fip-a",
+			ProjectID: "proj-1", Key: keyA, KeyFingerprint: KeyFingerprint("k-a"),
+			PID: gone, StartedAt: t0, Counts: true, Sent: true,
+			Canon: []byte(`{"ip_address":"  203.0.113.10  "}`),
+		})
+		done := Intent{
+			Tool: "release_floating_ip", Name: "203.0.113.10", ProjectID: "proj-1",
+			Key: keyA, KeyFingerprint: KeyFingerprint("k-a"),
+			StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+			TrimSelectors: trim,
+		}
+		settled, kept := SettleRecords(dir, done, history.Outcome{Result: history.Found}, nil)
+		if len(settled) != 1 || len(kept) != 0 || len(Pending(dir)) != 0 {
+			t.Fatalf("want 1 settled, 0 kept, 0 pending; got settled=%d kept=%d pending=%d", len(settled), len(kept), len(Pending(dir)))
+		}
+	})
+
+	t.Run("legacy_spaced_id_settles_with_trimmed_canon", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		openLegacy(t, dir, Intent{
+			Tool: "release_floating_ip", Target: "id=  fip-a  ",
+			ProjectID: "proj-1", Key: keyA, KeyFingerprint: KeyFingerprint("k-a"),
+			PID: gone, StartedAt: t0, Counts: true, Sent: true,
+			Canon: []byte(`{"id":"  fip-a  "}`),
+		})
+		done := Intent{
+			Tool: "release_floating_ip", Target: "id=fip-a", ProjectID: "proj-1",
+			Key: keyA, KeyFingerprint: KeyFingerprint("k-a"),
+			StartedAt: t0.Add(time.Minute), Canon: []byte(`{"id":"fip-a"}`),
+			TrimSelectors: trim,
+		}
+		settled, kept := SettleRecords(dir, done, history.Outcome{Result: history.Found}, nil)
+		if len(settled) != 1 || len(kept) != 0 || len(Pending(dir)) != 0 {
+			t.Fatalf("want 1 settled, 0 kept, 0 pending; got settled=%d kept=%d pending=%d", len(settled), len(kept), len(Pending(dir)))
+		}
+	})
+
+	t.Run("rejects_mismatched_print_target_project_key_parties_or_inflight", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			legacy   Intent
+			done     Intent
+			wantKept int
+		}{
+			{
+				name: "undeclared_trim_selector",
+				legacy: Intent{
+					Tool: "release_floating_ip", Name: " 203.0.113.10 ", Target: "id=fip-a",
+					ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0, Counts: true, Sent: true,
+					Canon: []byte(`{"ip_address":" 203.0.113.10 "}`),
+				},
+				done: Intent{
+					Tool: "release_floating_ip", Name: "203.0.113.10", ProjectID: "proj-1", Key: keyA,
+					StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+				},
+			},
+			{
+				name: "different_extra_arg_in_print",
+				legacy: Intent{
+					Tool: "release_floating_ip", Name: " 203.0.113.10 ", Target: "id=fip-a",
+					ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0, Counts: true, Sent: true,
+					Canon: []byte(`{"extra":"x","ip_address":" 203.0.113.10 "}`),
+				},
+				done: Intent{
+					Tool: "release_floating_ip", Name: "203.0.113.10", ProjectID: "proj-1", Key: keyA,
+					StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+					TrimSelectors: trim,
+				},
+			},
+			{
+				name: "different_resolved_uuid",
+				legacy: Intent{
+					Tool: "release_floating_ip", Name: " 203.0.113.10 ", Target: "id=fip-a",
+					ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0, Counts: true, Sent: true,
+					Canon: []byte(`{"ip_address":" 203.0.113.10 "}`),
+				},
+				done: Intent{
+					Tool: "release_floating_ip", Name: "203.0.113.10", Target: "id=fip-b", ProjectID: "proj-1", Key: keyA,
+					StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+					TrimSelectors: trim,
+				},
+			},
+			{
+				name: "different_project",
+				legacy: Intent{
+					Tool: "release_floating_ip", Name: " 203.0.113.10 ", Target: "id=fip-a",
+					ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0, Counts: true, Sent: true,
+					Canon: []byte(`{"ip_address":" 203.0.113.10 "}`),
+				},
+				done: Intent{
+					Tool: "release_floating_ip", Name: "203.0.113.10", ProjectID: "proj-2", Key: keyA,
+					StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+					TrimSelectors: trim,
+				},
+			},
+			{
+				name: "different_key",
+				legacy: Intent{
+					Tool: "release_floating_ip", Name: " 203.0.113.10 ", Target: "id=fip-a",
+					ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0, Counts: true, Sent: true,
+					Canon: []byte(`{"ip_address":" 203.0.113.10 "}`),
+				},
+				done: Intent{
+					Tool: "release_floating_ip", Name: "203.0.113.10", ProjectID: "proj-1", Key: keyB,
+					StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+					TrimSelectors: trim,
+				},
+				wantKept: 1,
+			},
+			{
+				name: "different_parties",
+				legacy: Intent{
+					Tool: "release_floating_ip", Name: " 203.0.113.10 ", Target: "id=fip-a",
+					Parties: []string{"vm=vm-1"}, ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0, Counts: true, Sent: true,
+					Canon: []byte(`{"ip_address":" 203.0.113.10 "}`),
+				},
+				done: Intent{
+					Tool: "release_floating_ip", Name: "203.0.113.10", Parties: []string{"vm=vm-2"}, ProjectID: "proj-1", Key: keyA,
+					StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+					TrimSelectors: trim,
+				},
+			},
+			{
+				name: "active_inflight_sender",
+				legacy: Intent{
+					Tool: "release_floating_ip", Name: " 203.0.113.10 ", Target: "id=fip-a",
+					ProjectID: "proj-1", Key: keyA, PID: os.Getpid(), StartedAt: t0, Counts: true, Sent: true,
+					Canon: []byte(`{"ip_address":" 203.0.113.10 "}`),
+				},
+				done: Intent{
+					Tool: "release_floating_ip", Name: "203.0.113.10", ProjectID: "proj-1", Key: keyA,
+					StartedAt: t0.Add(time.Minute), Canon: []byte(`{"ip_address":"203.0.113.10"}`),
+					TrimSelectors: trim,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := Dir(t.TempDir())
+				rec := openLegacy(t, dir, tc.legacy)
+				defer Close(rec, history.Outcome{Result: history.Unknown})
+				settled, kept := SettleRecords(dir, tc.done, history.Outcome{Result: history.Found}, nil)
+				if len(settled) != 0 || len(kept) != tc.wantKept || len(Pending(dir)) != 1 {
+					t.Fatalf("%s: settled=%d kept=%d (want %d) pending=%d (want 1)",
+						tc.name, len(settled), len(kept), tc.wantKept, len(Pending(dir)))
+				}
+			})
+		}
+	})
+}

@@ -214,6 +214,9 @@ func sameID(a, b string) bool {
 // binding (vm naming another VM or an unrecognized shape) is rejected.
 func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 	return func(f provision.FloatingIP) bool {
+		if f.OnNATGateway() {
+			return false
+		}
 		if Free(f) {
 			return true
 		}

@@ -89,6 +89,15 @@ type Caller struct {
 	// writes the intent of the call there (engineGated). Its error refuses
 	// the call.
 	consent func(*confirm.Preview) error
+
+	// standaloneDeleteGenMu guards the initial deleting-gen/ snapshot taken
+	// before the first preview GET of a CLI invocation so the subsequent
+	// confirmed execution phase checks against the invocation's starting
+	// generation rather than a newer post-race generation.
+	standaloneDeleteGenMu  sync.Mutex
+	standaloneDeleteGenSet bool
+	standaloneDeleteGenOK  bool
+	standaloneDeleteGens   map[string]uint64
 }
 
 // ask is Gate, noting a yes: the tools call it, never Gate itself, so the

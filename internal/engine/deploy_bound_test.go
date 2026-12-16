@@ -6,8 +6,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -376,7 +378,11 @@ func TestDeploy_RepeatWaitsForTheCreatingVMBeforeTheFloatingIP(t *testing.T) {
 		if !active {
 			fipBeforeActive = true
 		}
-		return &provision.FloatingIP{ID: "fip-new", Name: req.Name, IPAddress: "203.0.113.9", State: "in_use"}, nil
+		fip := &provision.FloatingIP{ID: "fip-new", Name: req.Name, IPAddress: "203.0.113.9", State: "in_use"}
+		if req.InterfaceID != "" {
+			fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`)
+		}
+		return fip, nil
 	}
 	e, dir, _ := qaBEngine(t, cloud)
 	writeRecord(t, dir, state.DeploymentRecord{ID: "vm-new", VMID: "vm-new", ProjectID: e.Config.ProjectID, Region: "az-1", SSHUser: "user1", Status: "creating"})

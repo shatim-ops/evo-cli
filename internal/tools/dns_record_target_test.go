@@ -9,12 +9,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -30,8 +33,9 @@ func TestDNSRecordNameInNotices(t *testing.T) {
 	if err := json.Unmarshal([]byte(goingOnAnswer(in.Tool, mine)), &going); err != nil {
 		t.Fatal(err)
 	}
+	pendingNote, _ := r.pendingNote(in, nil)
 	for surface, text := range map[string]string{
-		"pending and doctor": r.pendingNote(in, nil),
+		"pending and doctor": pendingNote,
 		"cut call":           cut,
 		"in flight":          going.Message,
 		"history":            r.historyLineOf(history.Line{Tool: in.Tool, Name: in.Name}).Name,
@@ -44,6 +48,7 @@ func TestDNSRecordNameInNotices(t *testing.T) {
 
 func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 	const zoneID = "00000000-0000-4000-8000-0000000000a1"
+	const opUUID = "00000000-0000-4000-8000-0000000000b1"
 	for _, visibility := range []string{"public", "private"} {
 		for _, tc := range []struct {
 			name, recordType, second, wantID string
@@ -72,7 +77,7 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 							if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["name"] != "www" || body["type"] != "aaaa" || body[visibility+"_zone_id"] != zoneID {
 								t.Errorf("wrong create body: %v, %v", body, err)
 							}
-							fmt.Fprint(w, `{"id":"op-1"}`)
+							fmt.Fprintf(w, `{"id":%q}`, opUUID)
 							return true
 						}
 						if r.URL.Query().Get(visibility+"_zone_id") != zoneID {
@@ -109,7 +114,7 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 				out, text, failed := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "type": visibility, "name": tc.name, "record_type": tc.recordType, "value": "::1", "confirmed": true})
 				if tc.post {
 					nextArgs, _ := out["next_args"].(map[string]any)
-					if failed || posts != 1 || out["next_tool"] != "dns_operation" || nextArgs["operation_id"] != "op-1" {
+					if failed || posts != 1 || out["operation_id"] != opUUID || out["next_tool"] != "dns_operation" || nextArgs["operation_id"] != opUUID {
 						t.Fatalf("posts=%d: %s", posts, text)
 					}
 				} else if !failed || posts != 0 || (tc.usage && out["reason"] != "USAGE") || stringArg(out, "existing_id") != tc.wantID {
@@ -120,6 +125,46 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 				}
 			})
 		}
+		t.Run(visibility+"/non_uuid_operation_falls_back_to_dns_records", func(t *testing.T) {
+			posts := 0
+			f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/v1/" + visibility + "Zones":
+					fmt.Fprintf(w, `{"zones":[{"id":%q,"domain":"east.example."}]}`, zoneID)
+				case "/v1/publicZones", "/v1/privateZones":
+					io.WriteString(w, `{"zones":[]}`)
+				case "/v1/" + visibility + "RecordsSole":
+					if r.Method == http.MethodPost {
+						posts++
+						fmt.Fprint(w, `{"id":"op-1"}`)
+						return true
+					}
+					io.WriteString(w, `{"records":[]}`)
+				default:
+					return false
+				}
+				return true
+			}}
+			r := apiFakeRegistry(t, f)
+			out, text, failed := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "type": visibility, "name": "WWW.EAST.EXAMPLE", "record_type": "AAAA", "value": "::1", "confirmed": true})
+			nextArgs, _ := out["next_args"].(map[string]any)
+			if failed || posts != 1 || out["operation_id"] != "op-1" || out["next_tool"] != "dns_records" || nextArgs["zone_id"] != zoneID {
+				t.Fatalf("posts=%d: %s", posts, text)
+			}
+			if untrusted, _ := out["_untrusted"].([]any); !slices.Contains(untrusted, any("operation_id")) {
+				t.Fatalf("operation_id missing from _untrusted: %s", text)
+			}
+			tl, ok := r.Lookup("dns_records")
+			if !ok {
+				t.Fatal("missing dns_records tool")
+			}
+			if err := CheckArgs(tl, maps.Clone(nextArgs)); err != nil {
+				t.Fatalf("CheckArgs(dns_records, %v) failed: %v", nextArgs, err)
+			}
+			if _, readText, readErr := callNamed(t, r, "dns_records", maps.Clone(nextArgs)); readErr {
+				t.Fatalf("dns_records(%v) failed: %s", nextArgs, readText)
+			}
+		})
 	}
 }
 
@@ -294,6 +339,39 @@ func TestDNSRecordRetryAcrossProcesses(t *testing.T) {
 			}
 			if got := run(strings.ToUpper(east), "www", "A", 300, ""); got["reason"] != "API_ERROR" {
 				t.Fatalf("lost response: %v", got)
+			}
+			// Before the visibility window elapses, no retry_confirmation is issued.
+			early := run(east, "WWW.east.example.", "a", 60, "AAAA")
+			earlyCut, _ := early["interrupted"].(map[string]any)
+			if early["status"] != "confirmation_required" || early["reason"] != "CONFIRMATION_REQUIRED" || stringArg(earlyCut, "retry_confirmation") != "" || earlyCut["wait_seconds"] == nil {
+				t.Fatalf("within visibility window: %v", early)
+			}
+			// Age the pending intent past the visibility window across processes.
+			for _, in := range intent.Pending(intent.Dir(root)) {
+				path := filepath.Join(in.Dir, in.ID+".json")
+				b, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var rec intent.Intent
+				if err := json.Unmarshal(b, &rec); err != nil {
+					t.Fatal(err)
+				}
+				shift := -networkVisibilityWindow - time.Second
+				rec.StartedAt = rec.StartedAt.Add(shift)
+				if !rec.SentAt.IsZero() {
+					rec.SentAt = rec.SentAt.Add(shift)
+				}
+				if !rec.EndedAt.IsZero() {
+					rec.EndedAt = rec.EndedAt.Add(shift)
+				}
+				updated, err := json.MarshalIndent(rec, "", "  ")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, updated, 0600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			for _, name := range []string{"WWW.east.example.", "WwW"} {
 				got := run(east, name, "a", 60, "AAAA")

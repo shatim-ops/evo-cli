@@ -576,6 +576,9 @@ func configureZones(ctx context.Context, eng *engine.Engine) ([]*provision.Avail
 	if !ok {
 		return nil, stderrors.New("no tool list_zones")
 	}
+	if flagDryRun {
+		ctx = tools.WithCaller(ctx, &tools.Caller{DryRun: true})
+	}
 	text, isErr := t.Handler(ctx, map[string]any{})
 	if isErr {
 		return nil, toolError(text, toolHints{})

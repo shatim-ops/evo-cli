@@ -52,7 +52,8 @@ var engineCommands = []engineCommand{
 		Flags: map[string]string{"compose-file": "compose_file", "flavor": "flavor", "region": "region", "project-id": "project_id",
 			"image-id": "image_id", "image": "image", "disk-size": "disk_size", "force": "force", "cidr": "cidr",
 			"compose-hash": "compose_hash"},
-		CLIOnly: map[string]string{"non-interactive": "не спрашивать на терминале ни согласия, ни об удалении ВМ после Ctrl-C: у MCP нет терминала, согласие в нём — confirmed"}},
+		CLIOnly: map[string]string{"non-interactive": "не спрашивать на терминале ни согласия, ни об удалении ВМ после Ctrl-C: у MCP нет терминала, согласие в нём — confirmed"},
+		Omit:    map[string]string{"preview_token": "одноразовый токен превью для подтверждения по MCP (evo deploy спрашивает на терминале под блокировкой состояния)"}},
 	{Path: "evo status", Tool: "status",
 		// --no-refresh is refresh=false.
 		Flags: map[string]string{"no-refresh": "refresh"}},
@@ -117,6 +118,12 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 	t, ok := registryOf(cmd).Lookup(tool)
 	if !ok {
 		return "", fmt.Errorf("no tool %s", tool)
+	}
+	if c == nil {
+		c = &tools.Caller{}
+	}
+	if flagDryRun {
+		c.DryRun = true
 	}
 	text, isErr := t.Handler(tools.WithCaller(cmd.Context(), c), args)
 	if isErr {

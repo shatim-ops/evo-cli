@@ -12,6 +12,24 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
+// FileTooLargeError reports a local state or receipt file exceeding the caller's byte limit.
+type FileTooLargeError struct {
+	Path     string
+	MaxBytes int64
+}
+
+func (e *FileTooLargeError) Error() string {
+	return i18n.Tf("%s exceeds maximum allowed size (%d bytes)", "Файл %s превышает допустимый размер (%d байт)", e.Path, e.MaxBytes)
+}
+
+func (e *FileTooLargeError) Is(target error) bool {
+	_, ok := target.(*FileTooLargeError)
+	return ok
+}
+
+// ErrFileTooLarge matches any *FileTooLargeError with errors.Is.
+var ErrFileTooLarge error = &FileTooLargeError{}
+
 // FileReplacedError reports two distinct regular files seen during one open.
 type FileReplacedError struct{ Path string }
 
@@ -65,11 +83,30 @@ func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 // («Риск», conclusion 66). A missing file is os.ErrNotExist, as with
 // os.ReadFile.
 func ReadFileNoFollow(path string) ([]byte, error) {
+	return ReadFileNoFollowLimit(path, 0)
+}
+
+// ReadFileNoFollowLimit reads a regular file without following symlinks and
+// refuses files larger than maxBytes when maxBytes > 0.
+func ReadFileNoFollowLimit(path string, maxBytes int64) ([]byte, error) {
 	f, err := OpenNoFollow(path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if maxBytes > 0 {
+		if info, err := f.Stat(); err == nil && info.Size() > maxBytes {
+			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, &FileTooLargeError{Path: path, MaxBytes: maxBytes}
+		}
+		return data, nil
+	}
 	return io.ReadAll(f)
 }
 

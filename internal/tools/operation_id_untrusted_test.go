@@ -24,6 +24,8 @@ func hostileWriteBody() []byte {
 	return hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName,
 		"zones":   []any{map[string]any{"id": meaningfulString("zone_id"), "name": hostileName, "domain": "example.test."}},
 		"records": []any{map[string]any{"id": hostileName, "name": "other", "type": "a", "values": []any{hostileName}}},
+		"vpcs":    []any{map[string]any{"id": meaningfulString("vpc_id"), "name": hostileName}},
+		"routes":  []any{map[string]any{"id": meaningfulString("route_id"), "subnet": "198.51.100.0/24", "status": "ROUTE_STATUS_CREATED"}},
 	})
 }
 

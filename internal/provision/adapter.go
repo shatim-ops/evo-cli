@@ -374,9 +374,7 @@ func ReadFloatingIPForCleanup(ctx context.Context, cloud CloudAPI, id string) (*
 // GetFloatingIP retrieves a floating IP by ID via GET /api/v1/floating-ips/{id}.
 func (a *CloudRuAdapter) GetFloatingIP(ctx context.Context, id string) (*FloatingIP, error) {
 	path := fmt.Sprintf("/api/v1/floating-ips/%s", seg(id))
-	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, func(req *http.Request, resp *http.Response) error {
-		return verifyFloatingIPMissing(req, resp, id)
-	})
+	resp, err := a.computeRequest(ctx, http.MethodGet, path, nil, verifyFloatingIPMissing(id))
 	if err != nil {
 		return nil, err
 	}
@@ -399,17 +397,75 @@ func (a *CloudRuAdapter) GetFloatingIP(ctx context.Context, id string) (*Floatin
 	return &fip, nil
 }
 
-func verifyFloatingIPMissing(req *http.Request, resp *http.Response, requestedID string) error {
-	defer resp.Body.Close()
-	body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
-	if err != nil {
-		return err
+func verifyFloatingIPMissing(fipID string) func(*http.Request, *http.Response) error {
+	return func(req *http.Request, resp *http.Response) error {
+		defer resp.Body.Close()
+		if resp.Header.Get("Content-Range") != "" || resp.Request != nil && resp.Request.URL.String() != req.URL.String() {
+			if resp.StatusCode == http.StatusGone {
+				return clierrors.Wrap(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."), hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode})
+			}
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
+		}
+		body, _, err := httpretry.ReadAPIResponse(req, resp, maxErrorBody)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusGone {
+			if !floatingIPGoneReply(body, fipID, expectedProjectFrom(req.Context())) {
+				return clierrors.Wrap(clierrors.CodeAPIError,
+					i18n.T("The service did not confirm this floating IP is gone.", "Сервис не подтвердил удаление этого плавающего IP."),
+					hintUnexpectedFormat(), &StatusError{Status: resp.StatusCode, Body: clierrors.SanitizeCloudBodyWithExtra(hideConsole(body), httpretry.ActiveSecretsFromContext(req.Context())...)})
+			}
+			return nil
+		}
+		strict, _ := req.Context().Value(cleanupIPReadKey{}).(bool)
+		if strict && !floatingIPMissingReply(body, fipID) {
+			return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
+		}
+		return nil
 	}
-	strict, _ := req.Context().Value(cleanupIPReadKey{}).(bool)
-	if resp.Header.Get("Content-Range") != "" || strict && !floatingIPMissingReply(body, requestedID) {
-		return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
+}
+
+// floatingIPGoneReply requires a service-confirmed 410 Gone specifically for
+// the requested floating IP. Routing/gateway errors, missing-parent errors,
+// wrong resource codes, generic bare messages without a service code, and
+// replies naming a different resource ID or project ID are rejected.
+func floatingIPGoneReply(body []byte, wantID, wantProject string) bool {
+	fields, code, message, ok := computeRefusalFields(body)
+	if !ok || !refusalIdentityMatches(fields, "floating_ip", wantID, wantProject) {
+		return false
 	}
-	return nil
+	if string(code) == "5" {
+		switch message {
+		case "resource not found", "resource gone", "resource is gone", "floating ip gone", "floating ip is gone", "floating ip deleted":
+			return true
+		}
+		return false
+	}
+	hasFIPCode := false
+	if code != nil {
+		var value string
+		if json.Unmarshal(code, &value) != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "floating_ip_not_found", "floating_ip_gone", "floating_ip_deleted":
+			hasFIPCode = true
+		case "resource_gone":
+			// Generic code still requires a floating-IP-specific message below.
+		default:
+			return false
+		}
+	}
+	switch message {
+	case "floating ip not found", "floating ip with this id is not found", "floatingip with this id is not found",
+		"floating ip gone", "floating ip is gone", "floating ip with this id is gone",
+		"floating ip deleted", "floating ip is deleted", "floating ip already deleted", "floating ip has been deleted", "floating ip was deleted":
+		return true
+	case "gone", "resource gone", "resource is gone", "resource deleted", "resource has been deleted":
+		return hasFIPCode
+	}
+	return false
 }
 
 // A complete 404 on GET of the recorded address must describe a missing
@@ -609,6 +665,7 @@ func hintStatusPage() string {
 type StatusError struct {
 	Status int
 	Body   string
+	Quota  bool
 }
 
 func (e *StatusError) Error() string {
@@ -641,9 +698,10 @@ func (a *CloudRuAdapter) firstBackoff() time.Duration {
 }
 
 // computeRetry is what the compute API repeats beyond httpretry's own: a
-// DELETE after a dropped connection (a repeated DELETE answers 404, which
-// this adapter reads as "already gone") and a read after a 500 (the API
-// 500s under bursts of concurrent reads; a couple of retries clear it).
+// DELETE after a dropped connection (tracked via httpretry.WriteRetry so a
+// repeat answering 404 reports API_UNREACHABLE rather than NOT_FOUND) and a
+// read after a 500 (the API 500s under bursts of concurrent reads; a couple of
+// retries clear it).
 // Its Retry-After is not waited out: a 429 is retried after the backoff
 // (TestFault_HTTP_CreateVM429UsesBackoffNotRetryAfter). POST and PUT are
 // never repeated after a dropped connection: the server may have applied
@@ -662,6 +720,10 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
+	}
+	var writeRetry *httpretry.WriteRetry
+	if method != http.MethodGet && method != http.MethodHead {
+		ctx, writeRetry = httpretry.WithWriteRetry(ctx)
 	}
 	tok, activeSecrets := a.getTokenAndSecrets(ctx)
 	req, err := http.NewRequestWithContext(httpretry.WithActiveSecrets(ctx, activeSecrets...), method, a.baseURL+path, bodyReader)
@@ -691,21 +753,28 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 				cause = errors.Join(err, ctxErr)
 			}
 			cleanPath, _, _ := strings.Cut(path, "?")
-			hint := i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите")
-			if method != http.MethodGet && method != http.MethodDelete {
-				hint = i18n.T("The request may have reached Cloud.ru before the connection broke: check the Cloud.ru console for a resource it created before retrying.",
-					"Запрос мог дойти до Cloud.ru до обрыва соединения: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
-			}
 			msg := i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", cleanPath)
-			if method != http.MethodGet {
+			hint := i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите")
+			if method == http.MethodDelete {
+				msg = i18n.T("delete request timed out locally waiting for Cloud.ru API response", "истекло локальное время ожидания ответа API Cloud.ru на запрос удаления")
+				hint = i18n.T("The delete request was sent and timed out locally before a response arrived; it may have already removed the resource. Check its state before retrying.",
+					"Запрос удаления был отправлен, но истекло локальное время ожидания ответа; ресурс уже мог быть удалён. Проверьте его состояние перед повтором.")
+			} else if method != http.MethodGet {
 				msg = i18n.Tf("timed out calling %s", "истекло время ожидания ответа %s", cleanPath)
+				if method != http.MethodHead {
+					hint = i18n.T("The request may have reached Cloud.ru before the connection broke: check the Cloud.ru console for a resource it created before retrying.",
+						"Запрос мог дойти до Cloud.ru до обрыва соединения: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
+				}
 			}
 			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, msg, hint, cause)
 		}
 		// An untrusted certificate stays untrusted; the request never left.
 		untrusted := clierrors.TLSUntrusted(err)
 		hint := clierrors.NetworkHint(err, i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"))
-		if method != http.MethodGet && method != http.MethodDelete && !untrusted {
+		if method == http.MethodDelete && !untrusted {
+			hint = i18n.T("The delete request was sent and may have already removed the resource before the connection broke. Check its state before retrying.",
+				"Запрос удаления был отправлен и мог уже удалить ресурс до обрыва соединения. Проверьте его состояние перед повтором.")
+		} else if method != http.MethodGet && method != http.MethodHead && !untrusted {
 			hint = i18n.T("The request may have reached Cloud.ru before the connection broke: check the Cloud.ru console for a resource it created before retrying.",
 				"Запрос мог дойти до Cloud.ru до обрыва соединения: прежде чем повторять, проверьте в консоли Cloud.ru, не создан ли ресурс.")
 		}
@@ -737,6 +806,13 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 			clierrors.NoRoleHint(), cause)
 
 	case resp.StatusCode == http.StatusNotFound:
+		if method != http.MethodGet && method != http.MethodHead && writeRetry.RetriedAfterDrop() {
+			resp.Body.Close()
+			return nil, clierrors.New(clierrors.CodeAPIUnreachable,
+				i18n.Tf("delete response was lost and the retry returned 404: %s %s", "ответ на удаление потерян, повтор вернул 404: %s %s", method, path),
+				i18n.T("The first delete request may have already removed the resource. Check it or repeat the delete to confirm it is gone.",
+					"Первый запрос уже мог удалить ресурс. Проверьте его состояние или повторите удаление, чтобы подтвердить отсутствие."))
+		}
 		var evidence error
 		if verifyMissing != nil {
 			if err := verifyMissing(req, resp); err != nil {
@@ -756,6 +832,13 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource not found: %s %s", "ресурс не найден — %s %s", method, path),
 			i18n.T("Verify the resource ID and API endpoint", "Проверьте ID ресурса и адрес API"), cause)
 
+	case resp.StatusCode == http.StatusGone && method == http.MethodGet && verifyMissing != nil:
+		if err := verifyMissing(req, resp); err != nil {
+			return nil, err
+		}
+		return nil, clierrors.Wrap(notFoundCode(path), i18n.Tf("resource is gone (410): %s %s", "ресурс удалён (410): %s %s", method, path),
+			i18n.T("The resource is no longer present.", "Ресурс больше не существует."), &StatusError{Status: http.StatusGone})
+
 	case resp.StatusCode >= 500 && resp.StatusCode < 600 && method == http.MethodGet && resp.Header.Get(httpretry.Replaced) == "":
 		// A read the transport repeated (computeRetry) and still failed.
 		respBody := readErrorBody(resp, activeSecrets...)
@@ -768,18 +851,40 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 		hint := hintStatusPage()
 		switch {
 		case resp.StatusCode == http.StatusRequestTimeout:
+			// 408 Request Timeout has an unknown outcome (intent.OutcomeUnknown):
+			// a write such as CreateVM may have succeeded on the server, so tell
+			// the caller to verify the actual result before retrying rather than
+			// advising a blind retry or framing it as a parameter rejection.
 			if strings.TrimSpace(respBody) == "" {
-				msg = i18n.Tf("API request timed out (HTTP %d)", "Истёк таймаут запроса к API (HTTP %d)", resp.StatusCode)
+				msg = i18n.Tf("API request timed out (HTTP %d) with no details", "Истёк таймаут запроса к API (HTTP %d) без деталей", resp.StatusCode)
 			} else {
 				msg = i18n.Tf("API request timed out (HTTP %d): %s", "Истёк таймаут запроса к API (HTTP %d): %s", resp.StatusCode, respBody)
 			}
 			hint = clierrors.RequestTimeoutHint()
 		case resp.StatusCode < 500:
 			// 400/409/422: this request is refused; waiting will not help.
-			hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
+			if strings.TrimSpace(respBody) == "" {
+				msg = i18n.Tf("API returned status %d with no details", "API вернул статус %d без деталей", resp.StatusCode)
+				hint = i18n.T("Cloud.ru rejected the request without details. Do not repeat the same call unchanged: check the request parameters and resource state.",
+					"Cloud.ru отклонил запрос без деталей. Не повторяйте тот же вызов без изменений: проверьте параметры запроса и состояние ресурсов.")
+			} else {
+				hint = i18n.T("Cloud.ru rejected the request; the message above says why.", "Cloud.ru отклонил запрос; причина — в сообщении выше.")
+			}
+		case method == http.MethodDelete && resp.Header.Get(httpretry.Replaced) == "" &&
+			(resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout):
+			hint = i18n.Tf("The delete request was sent (HTTP %d) and may have already removed the resource. Check its state before retrying.",
+				"Запрос удаления был отправлен (HTTP %d) и мог уже удалить ресурс. Проверьте его состояние перед повтором.", resp.StatusCode)
 		}
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, msg, hint, &StatusError{Status: resp.StatusCode, Body: respBody})
 	}
+}
+
+// IsRejectedSeeMessageHint reports whether hint points the caller to the
+// service's own refusal text above. Callers that hide the service's text
+// replace it so the hint stays consistent with what is visible.
+func IsRejectedSeeMessageHint(hint string) bool {
+	return hint == "Cloud.ru rejected the request; the message above says why." ||
+		hint == "Cloud.ru отклонил запрос; причина — в сообщении выше."
 }
 
 // notFoundCode is the code of a 404 on path: VM_NOT_FOUND for a VM

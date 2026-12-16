@@ -767,9 +767,22 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	// A disk that is not in the project is already deleted (D26): the
 	// preview asked consent for any id.
-	disk, err := eng.Cloud.GetDisk(ctx, diskID)
+	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
+	disk, err := eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, projectID), diskID)
 	if err != nil {
 		return answered(s.deleteFailed("disk_delete", diskID, err)), nil
+	}
+	state := firstNonEmptyStr(strings.TrimSpace(stringArg(disk, "state")), strings.TrimSpace(stringArg(disk, "status")))
+	name := stringArg(disk, "name")
+	label := diskID
+	if name != "" {
+		label = fmt.Sprintf("%s (%s)", quoteCloud(name), diskID)
+	}
+	if statusGone(state) {
+		return answered(s.alreadyDeletedStatus("disk_delete", "", diskID, state)), nil
+	}
+	if deleting := alreadyDeleting(label, state, map[string]any{"id": diskID, "name": name, "status": state}); deleting != nil {
+		return deleting, nil
 	}
 	if vms, err := diskAttachedError(diskID, disk); err != nil {
 		return answered(errAnswer(err, map[string]any{"disk_id": diskID, "attached_vms": vms}), true), nil

@@ -117,7 +117,7 @@ type provisionMarkers map[string]bool
 
 func (seen provisionMarkers) comparableWrite(t *testing.T, tool, write string) string {
 	t.Helper()
-	if (tool != "provision" && tool != "deploy_apply") || !strings.HasPrefix(write, vmCreateWrite) {
+	if (tool != "provision" && tool != "deploy_apply" && tool != "deploy") || !strings.HasPrefix(write, vmCreateWrite) {
 		return sameFIPReceipt(write)
 	}
 	query, body, _ := strings.Cut(strings.TrimPrefix(write, vmCreateWrite), " ")
@@ -537,7 +537,7 @@ func withJSONWorld(t *testing.T) (parityWorld, *jsonFake) {
 		}
 		pc := e.Cloud.(parityCloud)
 		if a, ok := pc.CloudAPI.(*provision.CloudRuAdapter); ok {
-			a.Backoff = time.Millisecond // the retries of a failing cloud (TestParity_ErrorReasonEqualsTool)
+			a.Backoff = time.Microsecond // the retries of a failing cloud (TestParity_ErrorReasonEqualsTool)
 		}
 		e.Cloud = jsonCloud{parityCloud: pc, fake: fake}
 		return e, nil

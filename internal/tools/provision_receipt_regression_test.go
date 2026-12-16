@@ -1249,7 +1249,7 @@ func TestDestroyTwoStepDeletingToOK_RetainedFIPSurvivesDetachment(t *testing.T) 
 				cloud.mu.Lock()
 				cloud.vmsByProject[projA] = nil
 				cloud.mu.Unlock()
-				if detail, settled, _ := r.checkPending(context.Background(), retainedDestroy, eng, ""); settled || !strings.Contains(detail, fipID) {
+				if detail, settled, _, _ := r.checkPending(context.Background(), retainedDestroy, eng, ""); settled || !strings.Contains(detail, fipID) {
 					t.Fatalf("doctor must keep retained-FIP receipt open and name %s: settled=%v detail=%q", fipID, settled, detail)
 				}
 				lines, _ := historyOf(t, root)
@@ -2275,7 +2275,7 @@ func TestDestroy_PrivateStateVMIPWithLiveUserFIPAndPurePrivateControl(t *testing
 				if len(left) != 2 || createCount != 1 || destroyCount != 1 {
 					t.Fatalf("expected exactly 2 receipts (provision %s + retained-FIP destroy %s), got %+v", opened.ID, fipID, left)
 				}
-				if detail, settled, _ := r.checkPending(context.Background(), retainedDestroy, eng, ""); settled || !strings.Contains(detail, fipID) {
+				if detail, settled, _, _ := r.checkPending(context.Background(), retainedDestroy, eng, ""); settled || !strings.Contains(detail, fipID) {
 					t.Fatalf("doctor must keep retained-FIP destroy receipt open and name %s: settled=%v detail=%q", fipID, settled, detail)
 				}
 				lines, _ := historyOf(t, root)
@@ -2478,7 +2478,7 @@ func TestDestroyHeldContinuation_PersistsRetainedFIPBeforeDeleteAndFailsClosed(t
 		cloud.mu.Lock()
 		cloud.vmsByProject[projA] = nil
 		cloud.mu.Unlock()
-		if detail, settled, _ := r.checkPending(context.Background(), *retainedHeld, eng, ""); settled || !strings.Contains(detail, fipID) {
+		if detail, settled, _, _ := r.checkPending(context.Background(), *retainedHeld, eng, ""); settled || !strings.Contains(detail, fipID) {
 			t.Fatalf("doctor must keep Held retained-FIP receipt open and name %s: settled=%v detail=%q", fipID, settled, detail)
 		}
 		lines, _ := historyOf(t, root)
