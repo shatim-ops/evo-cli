@@ -165,13 +165,23 @@ const continuedVMDesc = "next_args: its VM"
 // too. nil when the call names no VM (a call of its own, not a step) or
 // the VM is there under that name.
 func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string]any, name string) error {
-	id := stringArg(args, continuedVMArg)
+	return s.continuedVMID(ctx, tool, stringArg(args, continuedVMArg), name)
+}
+
+func (s *Registry) continuedVMID(ctx context.Context, tool, id, name string) error {
 	if id == "" {
 		return nil
 	}
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return err
+	}
+	return verifyContinuedVM(ctx, eng, tool, id, name)
+}
+
+func verifyContinuedVM(ctx context.Context, eng *engine.Engine, tool, id, name string) error {
+	if id == "" {
+		return nil
 	}
 	vm, err := eng.Cloud.GetVM(ctx, id)
 	var ce *clierrors.CLIError

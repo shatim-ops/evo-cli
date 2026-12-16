@@ -1015,6 +1015,17 @@ func (f FloatingIP) BoundTo(targetID string) bool {
 	return false
 }
 
+// BoundToAny reports whether f explicitly references any non-empty ID in ids
+// as its bound VM ID or interface ID.
+func (f FloatingIP) BoundToAny(ids ...string) bool {
+	for _, id := range ids {
+		if id != "" && f.BoundTo(id) {
+			return true
+		}
+	}
+	return false
+}
+
 // Bound reports an address the answer binds to a VM or its interface.
 func (f FloatingIP) Bound() bool { return !isEmptyRaw(f.VM) || !isEmptyRaw(f.Interface) }
 
@@ -1111,6 +1122,29 @@ func (d *VMDetail) UnmarshalJSON(b []byte) error {
 	d.Interfaces = ifaces
 	d.InterfacesUnknown = false
 	return nil
+}
+
+// PrimaryInterfaceID returns the ID of the VM's primary interface (preferring
+// one in "created" state), falling back to the sole interface ID when only one
+// interface is present and none is marked primary.
+func (d *VMDetail) PrimaryInterfaceID() string {
+	if d == nil {
+		return ""
+	}
+	for _, in := range d.Interfaces {
+		if in.Primary && in.State == "created" && in.ID != "" {
+			return in.ID
+		}
+	}
+	for _, in := range d.Interfaces {
+		if in.Primary && in.ID != "" {
+			return in.ID
+		}
+	}
+	if len(d.Interfaces) == 1 && d.Interfaces[0].ID != "" {
+		return d.Interfaces[0].ID
+	}
+	return ""
 }
 
 // AttachedFloatingIP is the address and ID of the first floating IP bound to

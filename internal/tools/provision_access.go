@@ -46,6 +46,17 @@ func (a provisionAccess) fields(out map[string]any) map[string]any {
 	return out
 }
 
+// fileFields publishes only the relative access_file path (never the raw
+// password), for answers such as confirmation_required where raw credentials
+// must not appear in preview output.
+func (a provisionAccess) fileFields(out map[string]any) map[string]any {
+	if path := config.VMAccessPath(a.fileID); path != "" {
+		out["access_file"] = path
+		out["access_file_note"] = accessFileNote()
+	}
+	return out
+}
+
 func (a provisionAccess) note() string {
 	if a.password != "" {
 		return i18n.T(" The VM password is in this answer only (password): give it to the user now, evo keeps it nowhere.",

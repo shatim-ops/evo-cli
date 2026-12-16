@@ -509,7 +509,7 @@ func TestDeployApplyCLIAndMCP_OccupiedFIP_ConfirmNewNameAndRedrift(t *testing.T)
 	})
 }
 
-// R2-F2: preview_token must be bound to canonical project, plan_id, material
+// Preview tokens must be bound to canonical project, plan_id, material
 // plan parameters (e.g. disk size), and exact FIP choice. Two prepared plans
 // with identical FIP selection and different disk sizes or projects must get
 // distinct tokens, cross-plan/cross-project reuse must fail with exit 3 /
@@ -788,7 +788,7 @@ func TestDeployApplyCLIAndMCP_PreviewTokenScopedByPlanAndProject(t *testing.T) {
 	})
 }
 
-// R2-F3: when persisting the updated FIP preview into the plan file fails,
+// When persisting the updated FIP preview into the plan file fails,
 // deploy_apply must return a localized error without an unusable preview_token
 // or --confirm-preview command, send 0 paid POSTs, preserve the plan, and allow
 // a fresh preview + confirmation once write access is restored.

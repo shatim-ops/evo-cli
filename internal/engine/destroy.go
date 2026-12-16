@@ -1633,6 +1633,21 @@ func nameOfLostRequest(rec *state.DeploymentRecord, lost []state.LostFloatingIP,
 }
 
 // releaseFloatingIP releases only a recorded or verified ID.
+type blockFIPDeleteKey struct{}
+
+// WithBlockFIPDelete marks ctx so releaseFloatingIP still runs all read-only
+// conflict/deleting verification checks (preserving exact status and warnings)
+// but refuses to send DELETE /floating-ips when release was not approved in
+// the preview.
+func WithBlockFIPDelete(ctx context.Context) context.Context {
+	return context.WithValue(ctx, blockFIPDeleteKey{}, true)
+}
+
+func blockFIPDelete(ctx context.Context) bool {
+	v, _ := ctx.Value(blockFIPDeleteKey{}).(bool)
+	return v
+}
+
 func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRecord) error {
 	projectID, fipID := e.projectOf(rec), rec.FloatingIPID
 	if fipID == "" {
@@ -1677,6 +1692,12 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		}
 		if err != nil || fip == nil || fip.ID != fipID || fip.OnNATGateway() || !ownedOrFree || cardConflict {
 			return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
+		}
+		if blockFIPDelete(ctx) {
+			return clerrors.Wrap(clerrors.CodeConfirmationRequired,
+				i18n.T("floating IP release was not approved in the preview (review the updated preview and confirm again)",
+					"освобождение floating IP не было одобрено в превью (проверьте обновлённое превью и подтвердите снова)"),
+				"", errFloatingIPReleaseUnconfirmed)
 		}
 		err = e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)
 		if err == nil || floatingip.NotFound(err) || clerrors.Reason(err) == clerrors.CodeAPIUnreachable {

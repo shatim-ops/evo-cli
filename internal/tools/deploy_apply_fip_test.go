@@ -1637,10 +1637,9 @@ func (c *disappearingReuseSaveFailCloud) GetFloatingIP(ctx context.Context, id s
 	return c.faultCloud.GetFloatingIP(ctx, id)
 }
 
-// R2-F3 (second caller in applyDeployPlan): when a running VM's reusable FIP
-// disappears and persisting the updated preview into the plan file fails,
-// deploy_apply must return an error without preview_token or --confirm-preview,
-// perform 0 CreateFloatingIP calls, and keep the plan.
+// When a running VM's reusable FIP disappears and persisting the updated
+// preview into the plan file fails, deploy_apply must return an error without
+// preview_token or --confirm-preview, perform 0 CreateFloatingIP calls, and keep the plan.
 func TestDeployApply_FIPActionChangedAfterVMRunning_SavePreviewError(t *testing.T) {
 	vmID := faultID(0xe4)
 	goneFIPID := faultID(0xf4)

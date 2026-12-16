@@ -105,6 +105,9 @@ type ApplyOptions struct {
 	SensitiveValues []string
 	// Adopted, when non-nil, skips lookup and creation and finishes this VM directly.
 	Adopted *provision.VM
+	// RequireAdoptVMID, when non-empty, forbids creating a new VM: Apply must
+	// adopt this exact existing VM UUID or refuse without calling CreateVMChecked.
+	RequireAdoptVMID string
 	// AdoptNote overrides the note on an Adopted VM.
 	AdoptNote string
 	// BeforeCreate runs only when Apply decides to create a new VM and before
@@ -124,8 +127,10 @@ type ApplyOptions struct {
 	// marker so a crash during or right after creation can recover the request.
 	OnFIPReserveStart func(vmID, name, attempt string) error
 	// OnFIPReserveRefused runs when POST /floating-ips returned a definite
-	// refusal so the pre-create receipt can be cleared.
-	OnFIPReserveRefused func(vmID, name, attempt string)
+	// refusal so the pre-create receipt can be cleared. Returning an error
+	// stops subsequent cloud mutations (such as SG writes) and surfaces the
+	// persistence failure.
+	OnFIPReserveRefused func(vmID, name, attempt string) error
 	// OnFIPCreated runs as soon as POST /floating-ips (or its lookup) yields a
 	// floating IP ID, BEFORE any subsequent network call (GetVMDetail/GetFloatingIP/SSH/SG).
 	OnFIPCreated func(vmID string, fip *provision.FloatingIP, attempt string) error
@@ -143,6 +148,8 @@ type ApplyOptions struct {
 	// receipts from local state right before reserving a new floating IP.
 	// A non-nil error fails closed without sending POST /floating-ips.
 	FreshLostFIPs func() ([]state.LostFloatingIP, error)
+	// CLISurface formats recovery hints using CLI commands instead of MCP tool names.
+	CLISurface bool
 }
 
 // PlanPasswordFields returns the dynamic access-password metadata fields that
@@ -262,8 +269,37 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	}
 
 	if opts.Adopted != nil {
+		if opts.RequireAdoptVMID != "" && opts.Adopted.ID != opts.RequireAdoptVMID {
+			return nil, continuedVMMissingError(opts.RequireAdoptVMID)
+		}
 		note := firstNonEmpty(opts.AdoptNote, "VM already existed — adopted (idempotent), nothing recreated")
 		return adoptVM(opts.Adopted, note)
+	}
+
+	if opts.RequireAdoptVMID != "" {
+		v, err := cloud.GetVM(ctx, opts.RequireAdoptVMID)
+		var ce *clierrors.CLIError
+		if errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
+			return nil, continuedVMMissingError(opts.RequireAdoptVMID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if v == nil || v.ID != opts.RequireAdoptVMID {
+			return nil, continuedVMMissingError(opts.RequireAdoptVMID)
+		}
+		if plan.VM.Name != "" && v.Name != "" && v.Name != plan.VM.Name {
+			return nil, clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("vm_id %s is VM %q, and the call names %q: the step goes on with the VM it was given, under its name",
+					"vm_id %s — это ВМ %q, а вызов называет %q: шаг продолжает ту ВМ, что ему дана, под её именем",
+					quoteCloud(opts.RequireAdoptVMID), v.Name, plan.VM.Name),
+				i18n.T("Call the step with next_args as the answer gave them.", "Вызовите шаг с next_args, как их дал ответ."))
+		}
+		if !ownVM(plan, v) {
+			return nil, &ForeignVMError{ID: v.ID, Name: v.Name, Status: v.Status}
+		}
+		note := firstNonEmpty(opts.AdoptNote, "VM already existed — adopted (idempotent), nothing recreated")
+		return adoptVM(v, note)
 	}
 
 	// --- Idempotency: adopt an existing VM with the same name ---
@@ -414,6 +450,15 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 
 	show.done(i18n.Tf("Request accepted: VM %s, id %q", "Запрос принят: ВМ %s, id %q", plan.VM.Name, vm.ID))
 	return finishApply(ctx, cloud, plan, vm, start, pollTimeout, opts, until, show, "")
+}
+
+func continuedVMMissingError(id string) error {
+	safeID := quoteCloud(id)
+	return clierrors.New(clierrors.CodeVMNotFound,
+		i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created",
+			"ВМ, которую продолжал вызов (%s), больше нет; новая не создана", safeID),
+		i18n.Tf("A new VM needs a new consent: ask the person; a call of deploy_apply without vm_id and without confirmed shows its preview. The call that was cut may have left a floating IP and the folder's record of that VM: whether to remove them (destroy vm_id=%s from the same folder) — ask the person.",
+			"Новой ВМ нужно новое согласие: спросите человека; вызов deploy_apply без vm_id и без confirmed покажет превью. Оборванный вызов мог оставить floating IP и запись этой ВМ в папке: убирать ли их (destroy vm_id=%s из той же папки) — спросите человека.", safeID))
 }
 
 func collectSensitiveValues(password string, extra []string, meta map[string]string, plan *Plan) []string {
@@ -645,22 +690,30 @@ poll:
 		if code == "" {
 			code = clierrors.CodeStateCorrupted
 		}
+		hint := i18n.T(
+			"Restore write access to local state, check existing floating IPs (list_floating_ips), and retry deploy_apply with the same plan_id.",
+			"Восстановите права записи в локальное состояние, проверьте существующие floating IP (list_floating_ips) и повторите deploy_apply с тем же plan_id.",
+		)
+		if opts.CLISurface {
+			hint = i18n.Tf(
+				"Restore write access to local state, check existing floating IPs ('evo vpc fips'), and run 'evo deploy apply %s' again.",
+				"Восстановите права записи в локальное состояние, проверьте существующие floating IP ('evo vpc fips') и повторите 'evo deploy apply %s'.",
+				plan.PlanID,
+			)
+		}
 		return &ApplyResult{
-				VMID:                vm.ID,
-				Status:              status,
-				FloatingIPID:        fipRes.fipID,
-				PendingFloatingIPID: fipRes.pendingFIPID,
-				FloatingIPExternal:  fipRes.external,
-				FloatingIPConflict:  fipRes.conflict,
-				LostFloatingIP:      lostName,
-				FIPReceipt:          lostFIP,
-				ElapsedSec:          int(clock.Since(start).Seconds()),
-				Note:                joinNotes(note, fipRes.note),
-				FIPNote:             fipRes.localizedErr,
-			}, clierrors.Wrap(code, fipRes.localizedErr,
-				i18n.T("Restore write access to local state and check the floating IP state before retrying deploy_apply with the same plan_id.",
-					"Восстановите права записи в локальное состояние и проверьте состояние floating IP перед повтором deploy_apply с тем же plan_id."),
-				fipRes.persistErr)
+			VMID:                vm.ID,
+			Status:              status,
+			FloatingIPID:        fipRes.fipID,
+			PendingFloatingIPID: fipRes.pendingFIPID,
+			FloatingIPExternal:  fipRes.external,
+			FloatingIPConflict:  fipRes.conflict,
+			LostFloatingIP:      lostName,
+			FIPReceipt:          lostFIP,
+			ElapsedSec:          int(clock.Since(start).Seconds()),
+			Note:                joinNotes(note, fipRes.note),
+			FIPNote:             fipRes.localizedErr,
+		}, clierrors.Wrap(code, fipRes.localizedErr, hint, fipRes.persistErr)
 	}
 	if ctx.Err() != nil {
 		// The steps below would only fail on the cancelled context and
@@ -1687,10 +1740,11 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			}
 			return nil
 		},
-		OnRefused: func(attempt string) {
+		OnRefused: func(attempt string) error {
 			if opts.OnFIPReserveRefused != nil {
-				opts.OnFIPReserveRefused(vmID, name, attempt)
+				return opts.OnFIPReserveRefused(vmID, name, attempt)
 			}
+			return nil
 		},
 		OnCreated: func(created *provision.FloatingIP, attempt string) error {
 			if opts.OnFIPCreated != nil {
@@ -1707,6 +1761,14 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 				quoteCloud(persist.Name), quoteCloud(persist.FIP.ID),
 			)
 			return ensureFIPResult{fipID: persist.FIP.ID, persistErr: e, note: msg, localizedErr: msg}
+		}
+		if persist.Stage == floatingip.PersistAfterRefusal {
+			msg := i18n.Tf(
+				"floating IP %s creation was refused, and its local recovery receipt could not be cleared — restore write access to local state before retrying deploy_apply with the same plan_id",
+				"создание floating IP %s отклонено, но не удалось удалить его локальную квитанцию восстановления — восстановите права записи в локальное состояние перед повтором deploy_apply с тем же plan_id",
+				quoteCloud(persist.Name),
+			)
+			return ensureFIPResult{persistErr: e, note: msg, localizedErr: msg}
 		}
 		msg := i18n.Tf(
 			"could not save floating IP recovery state before creating %s — no floating IP was created; restore write access to local state and retry deploy_apply with the same plan_id",

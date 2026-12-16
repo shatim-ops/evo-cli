@@ -78,6 +78,10 @@ type CreatePreview struct {
 	// or vpc_route.
 	Resource string `json:"resource"`
 	Name     string `json:"name,omitempty"`
+	// AdoptingVMID, when non-empty, marks that this preview continues an
+	// already-existing VM (adopt / resume / late FIP reconfirmation) rather
+	// than creating a new VM and boot disk.
+	AdoptingVMID string `json:"adopting_vm_id,omitempty"`
 	// ProjectFrom is where the project comes from: profile, project, env,
 	// flag (the configuration's origins), argument (the call's own), record
 	// (a deployment's state record), plan (the saved plan of deploy_apply)
@@ -875,6 +879,13 @@ func createSummary(p CreatePreview, zone string) string {
 	}
 	switch p.Resource {
 	case ResourceVM:
+		if p.AdoptingVMID != "" {
+			s := i18n.Tf("continue existing VM %s (%s)", "продолжить существующую ВМ %s (%s)", p.Name, PreviewText(p.AdoptingVMID))
+			if p.VM != nil && p.VM.Flavor.Name != "" {
+				s += " (" + PreviewText(p.VM.Flavor.Name) + ")"
+			}
+			return s + inZone
+		}
 		s := i18n.Tf("create VM %s", "создать ВМ %s", p.Name)
 		if p.VM != nil && p.VM.Flavor.Name != "" {
 			s += " (" + PreviewText(p.VM.Flavor.Name) + ")"
@@ -945,6 +956,20 @@ func createdLine(p CreatePreview) string {
 	var what []string
 	switch p.Resource {
 	case ResourceVM:
+		if p.AdoptingVMID != "" {
+			if p.PublicIP == nil || *p.PublicIP {
+				return i18n.Tf(
+					"Will continue existing VM %s (%s): no new VM or boot disk will be created; completes remaining network and setup steps (floating IP, ports)",
+					"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются; будут выполнены оставшиеся сетевые и настроечные шаги (floating IP, порты)",
+					p.Name, PreviewText(p.AdoptingVMID),
+				)
+			}
+			return i18n.Tf(
+				"Will continue existing VM %s (%s): no new VM or boot disk will be created; completes remaining setup steps",
+				"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются; будут выполнены оставшиеся шаги настройки",
+				p.Name, PreviewText(p.AdoptingVMID),
+			)
+		}
 		// The same resources as its price_classes (createdResources).
 		for _, r := range createdResources(p) {
 			switch r {

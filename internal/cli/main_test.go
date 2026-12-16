@@ -63,11 +63,6 @@ func TestMain(m *testing.M) {
 		c.Ports = []int{0} // no test takes a registered port
 		return c
 	}
-	// CLAUDE.md §5: test worlds do not wait production retry intervals;
-	// matches internal/tools/s3_retry_test.go while leaving production defaults
-	// intact.
-	minio.MaxRetry = 1
-	minio.DefaultRetryUnit = 0
 	httpretry.DefaultBackoff = time.Microsecond
 	if dir, err := os.MkdirTemp("", "evo-cli-run-*"); err == nil {
 		runCLIDir = dir

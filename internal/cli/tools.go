@@ -1133,6 +1133,15 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 	if json.Unmarshal(b, &cp) != nil || cp.Resource == "" {
 		return confirm.Preview{}, false
 	}
+	if cp.AdoptingVMID == "" {
+		if id, _ := resp["vm_id"].(string); id != "" {
+			cp.AdoptingVMID = id
+		} else if ad, _ := resp["adopts"].(map[string]any); ad != nil {
+			if id, _ := ad["vm_id"].(string); id != "" {
+				cp.AdoptingVMID = id
+			}
+		}
+	}
 	p := engine.ShowCreatePreview(name, cp)
 	if name == "deploy" {
 		if upd, ok := resp["update"].(bool); ok {

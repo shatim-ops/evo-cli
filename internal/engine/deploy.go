@@ -2316,7 +2316,16 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 			return AssignedFIP{}, err
 		}
 	}
-	f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
+	var detail *provision.VMDetail
+	if vmID != "" {
+		if d, derr := e.Cloud.GetVMDetail(ctx, vmID); derr == nil && d != nil && (d.ID == "" || d.ID == vmID) {
+			detail = d
+		}
+	}
+	binding := resolveVMBoundFIP(detail, vmID, fips)
+	matchIDs := binding.MatchIDs(vmID)
+	own := floatingip.FreeOrOf(matchIDs...)
+	f, ask := floatingip.PeekSettle(fips, sf, projectID, vmName, vmID, own)
 	actualAskSig := LostFIPAskSig(ask)
 	if actualAskSig != approvedLostAsk {
 		if ask != nil {
@@ -2325,22 +2334,14 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		actual := FIPChoice{}
 		if f != nil {
 			actual = FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+		} else if binding.Attached != nil {
+			actual = FIPChoice{Name: binding.Attached.Name, ID: binding.Attached.ID, Reused: true}
 		} else {
-			if vmID != "" {
-				for _, bound := range fips {
-					if bound != nil && bound.BoundTo(vmID) && !bound.OnNATGateway() && bound.IPAddress != "" {
-						actual = FIPChoice{Name: bound.Name, ID: bound.ID, Reused: true}
-						break
-					}
-				}
+			base := fipBase
+			if base == "" {
+				base = fipName(vmID)
 			}
-			if actual.Name == "" && actual.ID == "" {
-				base := fipBase
-				if base == "" {
-					base = fipName(vmID)
-				}
-				actual = FIPChoice{Name: floatingip.FreeName(sf, fips, projectID, base), Reused: false}
-			}
+			actual = FIPChoice{Name: floatingip.FreeName(sf, fips, projectID, base), Reused: false}
 		}
 		return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 	}
@@ -2354,12 +2355,12 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		}
 		var err error
 		if save != nil {
-			f, err = floatingip.SettleKeepIn(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
+			f, err = floatingip.SettleKeepIn(fips, sf, projectID, vmName, vmID, own)
 			if err == nil && f != nil {
 				_ = save()
 			}
 		} else {
-			f, err = floatingip.SettleIn(fips, sf, projectID, vmName, vmID, floatingip.FreeOrOf(vmID))
+			f, err = floatingip.SettleIn(fips, sf, projectID, vmName, vmID, own)
 		}
 		if err != nil {
 			return AssignedFIP{}, askAddress(err)
@@ -2395,7 +2396,7 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 				ip, id, err := e.confirmHeldFIP(ctx, f, vmID, projectID)
 				return AssignedFIP{IP: ip, ID: id}, err
 			}
-			if f.BoundTo(vmID) {
+			if f.BoundToAny(matchIDs...) {
 				return AssignedFIP{IP: f.IPAddress, ID: f.ID}, nil
 			}
 			ip, id, err := e.attachToPrimary(ctx, f, vmID, projectID)
@@ -2403,23 +2404,43 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		}
 	}
 	if ask == nil && vmID != "" {
-		for _, bound := range fips {
-			if bound != nil && bound.BoundTo(vmID) && !bound.OnNATGateway() && bound.IPAddress != "" {
-				actual := FIPChoice{Name: bound.Name, ID: bound.ID, Reused: true}
-				if hasExpected && actual != expected {
-					return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
-				}
-				if err := runBeforeWrite(nil); err != nil {
-					return AssignedFIP{}, err
-				}
-				if provision.IsEvoFIPOf(bound.Name, vmID, vmName) {
-					return AssignedFIP{IP: bound.IPAddress, ID: bound.ID}, nil
-				}
-				// User-owned floating IP already attached to the VM: use its IP
-				// without promoting its ID to an evo-owned FloatingIPID.
-				return AssignedFIP{IP: bound.IPAddress, External: true}, nil
-			}
+		if binding.Ambiguous {
+			return AssignedFIP{}, binding.AmbiguousErr(vmID)
 		}
+	}
+	if ask == nil && vmID != "" && binding.Attached != nil {
+		att := binding.Attached
+		actual := FIPChoice{Name: att.Name, ID: att.ID, Reused: true}
+		if hasExpected && actual != expected {
+			return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
+		}
+		if err := runBeforeWrite(nil); err != nil {
+			return AssignedFIP{}, err
+		}
+		ip := att.IPAddress
+		if ip == "" {
+			if att.ID == "" {
+				return AssignedFIP{}, clerrors.New(clerrors.CodeAPIError,
+					i18n.Tf("floating IP binding on VM %q is incomplete; no new floating IP was created",
+						"привязка floating IP на ВМ %q неполная; новый floating IP не создан", vmID),
+					i18n.T("Check the VM interfaces and floating IPs before retrying.",
+						"Проверьте интерфейсы ВМ и список floating IP перед повтором."))
+			}
+			resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, att.ID, "", false)
+			if rerr != nil {
+				if provision.IsEvoFIPOf(att.Name, vmID, vmName) {
+					return AssignedFIP{ID: att.ID}, rerr
+				}
+				return AssignedFIP{External: true}, rerr
+			}
+			ip = resolved
+		}
+		if att.ID != "" && provision.IsEvoFIPOf(att.Name, vmID, vmName) {
+			return AssignedFIP{IP: ip, ID: att.ID}, nil
+		}
+		// User-owned floating IP already attached to the VM: use its IP
+		// without promoting its ID to an evo-owned FloatingIPID.
+		return AssignedFIP{IP: ip, External: true}, nil
 	}
 	// After a person's yes the address of the lost create may still come:
 	// the new one bears another name (floatingip.FreeName). When a planned
@@ -2468,13 +2489,19 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 			}
 			return nil
 		},
-		OnRefused: func(attempt string) {
+		OnRefused: func(attempt string) error {
 			if sf != nil {
 				floatingip.Forget(sf, pendingMark)
 			}
 			if save != nil {
-				_ = save()
+				if err := save(); err != nil {
+					if sf != nil {
+						floatingip.Note(sf, pendingMark)
+					}
+					return err
+				}
 			}
+			return nil
 		},
 		OnCreated: func(created *provision.FloatingIP, attempt string) error {
 			if created != nil && created.ID != "" {
@@ -2489,7 +2516,18 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 			return nil
 		},
 	}
-	ip, id, err := assignFloatingIP(ctx, e.Cloud, e.timings(), progress, vmID, name, projectID, azID, hooks)
+	assignCheck := &assignFIPCheck{
+		vmName:         vmName,
+		fips:           fips,
+		recheckFIPList: binding.PrimaryIfaceID == "",
+		expected:       expected,
+		hasExpected:    hasExpected,
+	}
+	assignCtx := context.WithValue(ctx, assignFIPCheckKey{}, assignCheck)
+	ip, id, err := assignFloatingIP(assignCtx, e.Cloud, e.timings(), progress, vmID, name, projectID, azID, hooks)
+	if _, changed := AsFIPChoiceChanged(err); changed {
+		return AssignedFIP{}, err
+	}
 	if persist, ok := floatingip.AsPersist(err); ok {
 		return AssignedFIP{IP: ip, ID: id}, e.persistAddressError(persist, vmID)
 	}
@@ -2501,12 +2539,222 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		}
 		return AssignedFIP{}, LostAddressError(lost, vmID, "")
 	}
+	if assignCheck.external {
+		return AssignedFIP{IP: ip, External: true}, err
+	}
 	if id != "" && save == nil && sf != nil {
 		// Direct in-memory callers without follow-up deployment state persistence
 		// clear the transient receipt once id is returned to the caller.
 		floatingip.ForgetByID(sf, projectID, id)
 	}
 	return AssignedFIP{IP: ip, ID: id}, err
+}
+
+type vmAttachedFIP struct {
+	ID        string
+	Name      string
+	IPAddress string
+	Card      *provision.FloatingIP
+}
+
+type vmFIPBindingResult struct {
+	PrimaryIfaceID string
+	IfaceIDs       []string
+	Attached       *vmAttachedFIP
+	Ambiguous      bool
+	AmbiguousIDs   []string
+	Conflict       bool
+}
+
+func (r vmFIPBindingResult) MatchIDs(vmID string) []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	add(vmID)
+	add(r.PrimaryIfaceID)
+	for _, id := range r.IfaceIDs {
+		add(id)
+	}
+	return ids
+}
+
+func (r vmFIPBindingResult) AmbiguousErr(vmID string) error {
+	detail := strings.Join(r.AmbiguousIDs, ", ")
+	if detail == "" {
+		detail = i18n.T("conflicting or multiple addresses", "конфликтующие или несколько адресов")
+	}
+	return clerrors.New(clerrors.CodeAPIError,
+		i18n.Tf("floating IP binding for VM %q is ambiguous (%s); no new floating IP was created",
+			"привязка floating IP для ВМ %q неоднозначна (%s); новый floating IP не создан", vmID, detail),
+		i18n.T("Check the VM interfaces and floating IPs before retrying.",
+			"Проверьте интерфейсы ВМ и список floating IP перед повтором."))
+}
+
+func fipStateUsableForVM(st string) bool {
+	st = strings.ToLower(strings.TrimSpace(st))
+	return !provision.DeletingState(st) && st != "detaching" && !strings.HasPrefix(st, "error")
+}
+
+// resolveVMBoundFIP unifies already-attached floating IP detection across
+// preview (InspectVMFloatingIPWithBase) and execution (giveFloatingIP /
+// assignFloatingIP) using three signals: VM UUID on FIP cards, primary and
+// VM interface UUIDs on FIP cards, and FloatingIP on VMDetail interfaces.
+// Multiple distinct addresses or conflicting VM/NAT bindings mark Ambiguous.
+func resolveVMBoundFIP(detail *provision.VMDetail, vmID string, fips []*provision.FloatingIP) vmFIPBindingResult {
+	var res vmFIPBindingResult
+	if detail != nil && (detail.ID == "" || vmID == "" || detail.ID == vmID) {
+		res.PrimaryIfaceID = detail.PrimaryInterfaceID()
+		if res.PrimaryIfaceID != "" {
+			res.IfaceIDs = append(res.IfaceIDs, res.PrimaryIfaceID)
+		}
+		for _, in := range detail.Interfaces {
+			if in.ID != "" && !slices.Contains(res.IfaceIDs, in.ID) {
+				res.IfaceIDs = append(res.IfaceIDs, in.ID)
+			}
+		}
+	}
+	matchIDs := res.MatchIDs(vmID)
+
+	byID := make(map[string]*provision.FloatingIP, len(fips))
+	byIP := make(map[string][]*provision.FloatingIP, len(fips))
+	for _, f := range fips {
+		if f == nil {
+			continue
+		}
+		if f.ID != "" {
+			byID[f.ID] = f
+		}
+		if f.IPAddress != "" && !f.OnNATGateway() && fipStateUsableForVM(f.EffectiveState()) {
+			byIP[f.IPAddress] = append(byIP[f.IPAddress], f)
+		}
+	}
+
+	var candidates []vmAttachedFIP
+	addCandidate := func(c vmAttachedFIP) {
+		for i := range candidates {
+			sameID := c.ID != "" && candidates[i].ID != "" && c.ID == candidates[i].ID
+			sameIP := (c.ID == "" || candidates[i].ID == "") && c.IPAddress != "" && candidates[i].IPAddress != "" && c.IPAddress == candidates[i].IPAddress
+			if sameID || sameIP {
+				if candidates[i].ID == "" {
+					candidates[i].ID = c.ID
+				}
+				if candidates[i].Name == "" {
+					candidates[i].Name = c.Name
+				}
+				if candidates[i].IPAddress == "" {
+					candidates[i].IPAddress = c.IPAddress
+				}
+				if candidates[i].Card == nil {
+					candidates[i].Card = c.Card
+				}
+				return
+			}
+		}
+		candidates = append(candidates, c)
+	}
+
+	for _, f := range fips {
+		if f == nil || !fipStateUsableForVM(f.EffectiveState()) {
+			continue
+		}
+		if !f.BoundToAny(matchIDs...) {
+			continue
+		}
+		if f.OnNATGateway() || (f.BoundVMID() != "" && vmID != "" && f.BoundVMID() != vmID) {
+			res.Conflict = true
+			res.Ambiguous = true
+			if label := firstNonEmpty(f.ID, f.IPAddress, f.Name); label != "" {
+				res.AmbiguousIDs = append(res.AmbiguousIDs, label)
+			}
+			continue
+		}
+		addCandidate(vmAttachedFIP{
+			ID:        f.ID,
+			Name:      f.Name,
+			IPAddress: f.IPAddress,
+			Card:      f,
+		})
+	}
+
+	if detail != nil && (detail.ID == "" || vmID == "" || detail.ID == vmID) {
+		for _, in := range detail.Interfaces {
+			if in.FloatingIP == nil || !fipStateUsableForVM(in.FloatingIP.EffectiveState()) {
+				continue
+			}
+			if in.FloatingIP.ID == "" && in.FloatingIP.IPAddress == "" && in.FloatingIP.Name == "" {
+				continue
+			}
+			cand := vmAttachedFIP{
+				ID:        in.FloatingIP.ID,
+				Name:      in.FloatingIP.Name,
+				IPAddress: in.FloatingIP.IPAddress,
+			}
+			if cand.ID != "" {
+				if card := byID[cand.ID]; card != nil {
+					if card.OnNATGateway() || (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) {
+						res.Conflict = true
+						res.Ambiguous = true
+						res.AmbiguousIDs = append(res.AmbiguousIDs, cand.ID)
+						continue
+					}
+					cand.Name = firstNonEmpty(cand.Name, card.Name)
+					cand.IPAddress = firstNonEmpty(cand.IPAddress, card.IPAddress)
+					cand.Card = card
+				}
+			} else if cand.IPAddress != "" {
+				matched := byIP[cand.IPAddress]
+				if len(matched) > 1 {
+					res.Ambiguous = true
+					for _, card := range matched {
+						res.AmbiguousIDs = append(res.AmbiguousIDs, firstNonEmpty(card.ID, card.IPAddress))
+					}
+					continue
+				}
+				if len(matched) == 1 {
+					card := matched[0]
+					if card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID {
+						res.Conflict = true
+						res.Ambiguous = true
+						res.AmbiguousIDs = append(res.AmbiguousIDs, firstNonEmpty(card.ID, card.IPAddress))
+						continue
+					}
+					cand.ID = card.ID
+					cand.Name = firstNonEmpty(cand.Name, card.Name)
+					cand.Card = card
+				}
+			}
+			addCandidate(cand)
+		}
+	}
+
+	if res.Conflict || len(candidates) > 1 {
+		res.Ambiguous = true
+		for _, c := range candidates {
+			if label := firstNonEmpty(c.ID, c.IPAddress, c.Name); label != "" && !slices.Contains(res.AmbiguousIDs, label) {
+				res.AmbiguousIDs = append(res.AmbiguousIDs, label)
+			}
+		}
+		return res
+	}
+	if len(candidates) == 1 {
+		c := candidates[0]
+		res.Attached = &c
+	}
+	return res
+}
+
+type assignFIPCheckKey struct{}
+
+type assignFIPCheck struct {
+	vmName         string
+	fips           []*provision.FloatingIP
+	recheckFIPList bool
+	expected       FIPChoice
+	hasExpected    bool
+	external       bool
 }
 
 // fipProgressEvery is how many polls pass between progress lines.
@@ -2517,6 +2765,7 @@ const fipProgressEvery = 6
 // the FIP exists, even when the wait for it fails, so the caller can record
 // it for destroy. progress (may be nil) receives human-readable status.
 func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, progress func(string), vmID, name, projectID, azID string, optHooks ...floatingip.ReserveHooks) (string, string, error) {
+	check, _ := ctx.Value(assignFIPCheckKey{}).(*assignFIPCheck)
 	start := clock.Now()
 	report := func(format string, args ...any) {
 		if progress != nil {
@@ -2530,6 +2779,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 	// if the interface is still being provisioned.
 	report("%s", i18n.T("Waiting for the VM network interface...", "Ожидание сетевого интерфейса ВМ..."))
 	var ifaceID string
+	var readyDetail *provision.VMDetail
 	for attempt := 0; attempt < ifaceMaxAttempts; attempt++ {
 		if attempt > 0 && attempt%fipProgressEvery == 0 {
 			report(i18n.T("Still waiting for the network interface (%s)", "Всё ещё ждём сетевой интерфейс (%s)"), elapsed())
@@ -2547,6 +2797,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		for _, iface := range vmDetail.Interfaces {
 			if iface.Primary && iface.State == "created" {
 				ifaceID = iface.ID
+				readyDetail = vmDetail
 				break
 			}
 		}
@@ -2559,6 +2810,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			for _, iface := range vmDetail.Interfaces {
 				if iface.Primary {
 					ifaceID = iface.ID
+					readyDetail = vmDetail
 					break
 				}
 			}
@@ -2576,6 +2828,61 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 	if ifaceID == "" {
 		return "", "", fmt.Errorf(i18n.T("no primary interface found on VM %s after %s (or interface not ready)",
 			"у ВМ %s за %s не найден основной интерфейс (или он не готов)"), vmID, elapsed())
+	}
+
+	var fips []*provision.FloatingIP
+	var vmName string
+	var expected FIPChoice
+	var hasExpected bool
+	if check != nil {
+		fips = check.fips
+		vmName = check.vmName
+		expected = check.expected
+		hasExpected = check.hasExpected
+		if check.recheckFIPList && projectID != "" {
+			if freshList, lerr := cloud.ListFloatingIPs(ctx, projectID); lerr == nil {
+				fips = freshList
+			} else {
+				code := clerrors.Reason(lerr)
+				if code == "" || code == clerrors.ReasonGeneral {
+					code = clerrors.CodeAPIError
+				}
+				return "", "", clerrors.Wrap(code,
+					i18n.Tf("could not verify floating IP binding for VM %q (%s); no floating IP was created",
+						"не удалось проверить привязку floating IP для ВМ %q (%s); новый floating IP не создан", vmID, code),
+					i18n.T("Retry once the cloud API is reachable.", "Повторите вызов, когда API облака будет доступен."),
+					lerr)
+			}
+		}
+	}
+	postBinding := resolveVMBoundFIP(readyDetail, vmID, fips)
+	if postBinding.Ambiguous {
+		return "", "", postBinding.AmbiguousErr(vmID)
+	}
+	if postBinding.Attached != nil {
+		att := postBinding.Attached
+		actual := FIPChoice{Name: att.Name, ID: att.ID, Reused: true}
+		if hasExpected && actual != expected {
+			return "", "", &FIPChoiceChangedError{Expected: expected, Actual: actual}
+		}
+		if att.IPAddress == "" {
+			if check != nil && (att.ID == "" || !provision.IsEvoFIPOf(att.Name, vmID, vmName)) {
+				check.external = true
+			}
+			return "", att.ID, clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %q is already attached to VM %q without a confirmed IP address; no new floating IP was created",
+					"floating IP %q уже привязан к ВМ %q без подтверждённого IP-адреса; новый floating IP не создан",
+					firstNonEmpty(att.ID, att.Name), vmID),
+				i18n.T("Check the VM interfaces and floating IPs before retrying.",
+					"Проверьте интерфейсы ВМ и список floating IP перед повтором."))
+		}
+		if att.ID != "" && (vmName == "" || provision.IsEvoFIPOf(att.Name, vmID, vmName)) {
+			return att.IPAddress, att.ID, nil
+		}
+		if check != nil {
+			check.external = true
+		}
+		return att.IPAddress, "", nil
 	}
 
 	// Create floating IP with retry — only after a refusal, which made no
@@ -2805,13 +3112,19 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 			}
 			return nil
 		},
-		OnRefused: func(attempt string) {
+		OnRefused: func(attempt string) error {
 			if sf != nil {
 				floatingip.Forget(sf, pendingMark)
 			}
 			if save != nil {
-				_ = save()
+				if err := save(); err != nil {
+					if sf != nil {
+						floatingip.Note(sf, pendingMark)
+					}
+					return err
+				}
 			}
+			return nil
 		},
 		OnCreated: func(created *provision.FloatingIP, attempt string) error {
 			if created != nil && created.ID != "" {
@@ -2906,6 +3219,15 @@ func (e *Engine) persistAddressError(persist *floatingip.PersistError, vmID stri
 				persist.Name, addr, cause),
 			i18n.T("Restore write access to local state and retry; check the address before creating or releasing another.",
 				"Восстановите права записи в локальное состояние и повторите; проверьте адрес перед созданием или освобождением другого."),
+			persist)
+	}
+	if persist.Stage == floatingip.PersistAfterRefusal {
+		return clerrors.Wrap(clerrors.CodeConfigInvalid,
+			i18n.Tf("floating IP %q creation was refused, and its local recovery receipt could not be cleared (%v)",
+				"создание floating IP %q отклонено, но не удалось удалить его локальную квитанцию восстановления (%v)",
+				persist.Name, cause),
+			i18n.T("Restore write access to local state and retry.",
+				"Восстановите права записи в локальное состояние и повторите."),
 			persist)
 	}
 	return clerrors.Wrap(clerrors.CodeConfigInvalid,

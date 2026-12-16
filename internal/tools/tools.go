@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -285,7 +286,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "deploy_apply",
-			Description: "Creates only the VM from a deploy_plan plan_id (STEP 2): a compose project goes through deploy. Own VM is adopted; another with the same name is refused (existing_id). If floating IP choice changes or preview expires (15m/plan TTL), returns confirmation_required with updated preview and preview_token (+ vm_id if VM already created): get new approval and retry with preview_token. Returns vm_id, public_ip, ssh or access_file; if still creating after ~45s (MCP), repeat with next_args.",
+			Description: "Creates only the VM from a deploy_plan plan_id (STEP 2): a compose project goes through deploy. Own VM is adopted; another with the same name is refused (existing_id). While the plan is valid, if floating IP choice changes or preview expires (15m TTL), returns confirmation_required with updated preview and preview_token (+ vm_id if VM already created): get new approval and retry with preview_token. If the plan expired, run deploy_plan again. Returns vm_id, public_ip, ssh or access_file; if still creating after ~45s (MCP), repeat with next_args.",
 			InputSchema: objSchema(map[string]any{
 				"plan_id":      planIDProp("plan_id from deploy_plan."),
 				"confirmed":    confirmedProp(),
@@ -2940,6 +2941,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	if vm != nil {
 		status := provisionStatus(vm.Status)
+		preview.AdoptingVMID = rec.VMID
 		answer["vm_id"] = rec.VMID
 		answer["adopts"] = map[string]any{"vm_id": rec.VMID, "vm_status": status}
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
@@ -2959,7 +2961,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			if err != nil {
 				return nil, err
 			}
-			if delivery == passwordFile {
+			if delivery == passwordFile || (delivery == personalPassword && !noPublicIP && callerOf(ctx) != nil && runtime.GOOS != "windows") {
 				if err := config.CheckVMAccess(); err != nil {
 					return nil, err
 				}
@@ -3335,6 +3337,29 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		switch delivery {
 		case personalPassword:
 			access.password = password
+			if !noPublicIP && password != "" && callerOf(ctx) != nil {
+				file, ferr := config.CreateVMAccess(password)
+				if ferr == nil {
+					access.fileID = file.ID
+					defer func() {
+						err := file.Finish(removeFile)
+						if err == nil && removeFile {
+							err = forgetProvisionAccess(eng.StateDir, file.ID)
+						}
+						if err != nil {
+							answer = withAccessCleanupWarning(answer)
+						}
+					}()
+					if err := recordProvisionAccess(ctx, eng, projectID, vmName, file.ID); err != nil {
+						if s.projectBound {
+							err = state.UnavailableError(err)
+						}
+						return errResult(err), true
+					}
+				} else if runtime.GOOS != "windows" {
+					return errResult(ferr), true
+				}
+			}
 		case passwordFile:
 			file, err := config.CreateVMAccess(password)
 			if err != nil {
@@ -3382,6 +3407,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		}
 		if existingVMID != "" && out["vm_id"] == nil {
 			out["vm_id"] = existingVMID
+		}
+		if existingVMID != "" {
+			access.fileFields(out)
 		}
 		if p.PreviewChangedWarning != "" {
 			out["warning"] = p.PreviewChangedWarning
@@ -3439,7 +3467,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// pauses when upfront boot FIP reservation did not produce a FloatingIPID
 	// (e.g. refused with HTTP 400). Cleared once the VM finishes or owns a FIP.
 	var plannedFIPState *state.PlannedFloatingIP
-	if !noPublicIP && fipID == "" {
+	if !noPublicIP && fipID == "" && !fipExternal {
 		switch {
 		case adopted == nil:
 			c := plannedFIP.Choice()
@@ -3793,9 +3821,20 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					portsNote = res.Note()
 					engine.ShowOpenedPorts(pp, res, &ports, firstNonEmptyStr(sgName, sgIDs[0]))
 				}
+				savedPersonalFileID := ""
+				if access.password != "" && access.fileID != "" {
+					savedPersonalFileID = access.fileID
+					access.fileID = ""
+				}
 				if serr := saveState(vm.ID, "running", publicIP); serr != nil {
+					if savedPersonalFileID != "" {
+						access.fileID = savedPersonalFileID
+					}
 					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))),
 						leftFields(map[string]any{"vm_ip": publicIP})), true
+				}
+				if savedPersonalFileID != "" {
+					removeFile = true
 				}
 
 				// The VM got the agent's deploy key: the ssh command
@@ -4740,28 +4779,25 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if attemptReleaseConflict && matchedAttempt != nil && matchedAttempt.DestroyReleaseIP != nil {
 		previewReleaseIP = *matchedAttempt.DestroyReleaseIP
 	}
-	lostPreviewKey := destroyTargetLostPreviewKey(statePath, projectID, target.ID, previewReleaseIP)
-	lostPreviewSig := destroyTargetLostPreviewSig(trackedRequests)
-	savedLostSig, _ := sf.DestroyLostApproval(projectID, target.ID, previewReleaseIP)
-	buildPreview := func(pctx context.Context) (map[string]any, error) {
-		var fipDecision engine.DestroyFIPPreviewDecision
+	computePrimaryDecision := func(pctx context.Context) engine.DestroyFIPPreviewDecision {
 		switch {
 		case keptFIP != "":
-			fipDecision = engine.DestroyFIPPreviewDecision{
+			return engine.DestroyFIPPreviewDecision{
 				Action:  engine.DestroyFIPKeep,
 				Address: keptFIP,
 				Reason:  keptWhy,
 			}
 		case !hasFIP:
+			return engine.DestroyFIPPreviewDecision{}
 		case !previewReleaseIP:
-			fipDecision = engine.DestroyFIPPreviewDecision{
+			return engine.DestroyFIPPreviewDecision{
 				Action:      engine.DestroyFIPKeep,
 				ID:          fipRec.FloatingIPID,
 				Address:     fipRec.VMIP,
 				RetainState: fipRec.LegacyFloatingIPPending && identifyErr != nil,
 			}
 		case identifyErr != nil:
-			fipDecision = engine.DestroyFIPPreviewDecision{
+			return engine.DestroyFIPPreviewDecision{
 				Action:      engine.DestroyFIPConflict,
 				ID:          firstNonEmptyStr(fipRec.FloatingIPID, fipRec.PendingFloatingIPID),
 				Address:     fipRec.VMIP,
@@ -4770,8 +4806,52 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				RetainWhy:   i18n.T("floating IP binding could not be verified; the record is kept for retry", "привязку floating IP не удалось подтвердить; запись сохраняется для повтора"),
 			}
 		default:
-			fipDecision = eng.PreviewDestroyFIP(pctx, sf, &fipRec, target, explicitRelease, trackedRequests...)
+			return eng.PreviewDestroyFIP(pctx, sf, &fipRec, target, explicitRelease, trackedRequests...)
 		}
+	}
+
+	lostPreviewKey := destroyTargetLostPreviewKey(statePath, projectID, target.ID, previewReleaseIP, explicitRelease)
+	lostOnlySig := destroyTargetLostPreviewSig(trackedRequests)
+	savedLostSig, _ := sf.DestroyLostApproval(projectID, target.ID, previewReleaseIP)
+
+	confirmedCall := deleteReceiptModeOf(ctx) == deleteReceiptWritable
+	needPrimaryCheck := !confirmedCall
+	var primaryDecision engine.DestroyFIPPreviewDecision
+	primaryDecisionComputed := false
+	if !needPrimaryCheck && lostPreviewKey != "" {
+		if priorSig, st := s.checkPreviewSigWithToken(ctx, lostPreviewKey, ""); st != previewSigAbsent {
+			priorAct, priorID, _ := parseDestroyTargetPreviewSig(priorSig)
+			if st != previewSigValid || priorAct != engine.DestroyFIPRelease || (priorID != "" && fipRec.FloatingIPID != "" && priorID != fipRec.FloatingIPID) {
+				needPrimaryCheck = true
+			} else {
+				primaryDecision = engine.DestroyFIPPreviewDecision{Action: priorAct, ID: firstNonEmptyStr(fipRec.FloatingIPID, priorID)}
+			}
+		} else if savedLostSig != "" {
+			priorAct, priorID, _ := parseDestroyTargetPreviewSig(savedLostSig)
+			if priorAct != engine.DestroyFIPRelease || (priorID != "" && fipRec.FloatingIPID != "" && priorID != fipRec.FloatingIPID) {
+				needPrimaryCheck = true
+			} else {
+				primaryDecision = engine.DestroyFIPPreviewDecision{Action: priorAct, ID: firstNonEmptyStr(fipRec.FloatingIPID, priorID)}
+			}
+		} else if hasFIP && previewReleaseIP && keptFIP == "" && identifyErr == nil {
+			primaryDecision = engine.DestroyFIPPreviewDecision{Action: engine.DestroyFIPRelease, ID: fipRec.FloatingIPID}
+		} else {
+			primaryDecision = computePrimaryDecision(ctx)
+			primaryDecisionComputed = true
+		}
+	}
+	if needPrimaryCheck {
+		primaryDecision = computePrimaryDecision(ctx)
+		primaryDecisionComputed = true
+	}
+
+	lostPreviewSig := destroyTargetPreviewSig(trackedRequests, primaryDecision)
+	buildPreview := func(pctx context.Context) (map[string]any, error) {
+		if !primaryDecisionComputed {
+			primaryDecision = computePrimaryDecision(pctx)
+			primaryDecisionComputed = true
+		}
+		fipDecision := primaryDecision
 		if len(fipDecision.Lost) == 0 && len(trackedRequests) > 0 {
 			scoped := fipRec
 			scoped.VMName = firstNonEmptyStr(fipRec.VMName, target.Name)
@@ -4846,7 +4926,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// must pass vm_id (protecting against rename/recreate swaps).
 			s.pinDestroyPreview(projectID, name, target.ID)
 		}
-		if lostPreviewKey != "" && lostPreviewSig != "" {
+		if lostPreviewKey != "" && lostOnlySig != "" {
 			var blocked []state.LostFloatingIP
 			if len(fipDecision.Lost) == len(trackedRequests) {
 				for i, item := range fipDecision.Lost {
@@ -4855,18 +4935,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					}
 				}
 			}
-			s.rememberDestroyLostBlocked(pctx, lostPreviewKey, lostPreviewSig, blocked)
+			s.rememberDestroyLostBlocked(pctx, lostPreviewKey, lostOnlySig, blocked)
 		}
 		return preview, nil
 	}
 	plan := &Plan{
-		PreviewOf:        buildPreview,
-		PreviewKey:       lostPreviewKey,
-		PreviewSig:       lostPreviewSig,
-		PreviewAnchorSig: savedLostSig,
+		PreviewOf:         buildPreview,
+		PreviewKey:        lostPreviewKey,
+		PreviewSig:        lostPreviewSig,
+		PreviewAnchorSig:  savedLostSig,
+		PreviewSigMatches: destroyTargetPreviewSigMatches,
 		PreviewChangedWarning: i18n.T(
-			"Floating IP create receipts for this VM changed after the previous preview. Review the updated preview and confirm again.",
-			"Квитанции создания floating IP для этой ВМ изменились после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.",
+			"The floating IP cleanup decision or create receipts for this VM changed after the previous preview. Review the updated preview and confirm again.",
+			"Решение по уборке floating IP или квитанции создания для этой ВМ изменились после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.",
 		),
 	}
 	plan.Execute = func(ctx context.Context) (string, bool) {
@@ -4903,8 +4984,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		var preDeleteFIPConflictErr error
 		approvedVMName := firstNonEmptyStr(fipRec.VMName, target.Name)
 		approvedRequests := slices.Clone(trackedRequests)
+		approvedPrimary := primaryDecision
 		approvedLostSig := lostPreviewSig
-		previewBlocked := s.takeDestroyLostBlocked(ctx, lostPreviewKey, lostPreviewSig)
+		previewBlocked := s.takeDestroyLostBlocked(ctx, lostPreviewKey, lostOnlySig)
+		priorSig, hasPriorSig := confirmedPreviewSig(ctx)
+		priorPrimaryAct, priorPrimaryID, _ := parseDestroyTargetPreviewSig(priorSig)
+		primaryReleaseApproved := true
+		if hasPriorSig && (priorPrimaryAct != engine.DestroyFIPRelease || (priorPrimaryID != "" && fipRec.FloatingIPID != "" && priorPrimaryID != fipRec.FloatingIPID)) {
+			primaryReleaseApproved = false
+		}
+		if primaryDecision.Action == engine.DestroyFIPKeep || primaryDecision.Action == engine.DestroyFIPConflict {
+			primaryReleaseApproved = false
+		}
 		deleteVM := func() error {
 			// This binding is available only while the VM still exists. Keep
 			// the state lock from its checkpoint through the initial DELETE.
@@ -4995,7 +5086,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return err
 				}
 			}
-			approvedLostSig = destroyTargetLostPreviewSig(approvedRequests)
+			if preDeleteFIPConflictErr != nil {
+				approvedPrimary.Action = engine.DestroyFIPConflict
+			}
+			approvedLostSig = destroyTargetPreviewSig(approvedRequests, approvedPrimary)
 			if lostPreviewKey != "" && approvedLostSig != "" {
 				if err := checkpointDestroyLostApproval(statePath, projectID, target.ID, releaseIP, approvedLostSig); err != nil {
 					return err
@@ -5052,8 +5146,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				} else if lostPreviewKey != "" && approvedLostSig != "" {
 					s.rememberPreviewSig(ctx, lostPreviewKey, approvedLostSig)
 				}
-				if len(previewBlocked) > 0 && lostPreviewKey != "" && approvedLostSig != "" {
-					s.rememberDestroyLostBlocked(ctx, lostPreviewKey, approvedLostSig, previewBlocked)
+				if len(previewBlocked) > 0 && lostPreviewKey != "" && lostOnlySig != "" {
+					s.rememberDestroyLostBlocked(ctx, lostPreviewKey, lostOnlySig, previewBlocked)
 				}
 				// Cloud.ru refused the delete in the VM's state: the state it
 				// reads in and the way out, as the CLI destroy (QA H1/H4,
@@ -5076,8 +5170,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				} else if lostPreviewKey != "" && approvedLostSig != "" {
 					s.rememberPreviewSig(ctx, lostPreviewKey, approvedLostSig)
 				}
-				if len(previewBlocked) > 0 && lostPreviewKey != "" && approvedLostSig != "" {
-					s.rememberDestroyLostBlocked(ctx, lostPreviewKey, approvedLostSig, previewBlocked)
+				if len(previewBlocked) > 0 && lostPreviewKey != "" && lostOnlySig != "" {
+					s.rememberDestroyLostBlocked(ctx, lostPreviewKey, lostOnlySig, previewBlocked)
 				}
 				return errAnswer(fmt.Errorf(i18n.T("delete VM: %w", "удаление ВМ: %w"), err), fields), true
 			}
@@ -5104,8 +5198,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			if gone, lastStatus := eng.WaitVMGone(waitCtx, target.ID); !gone {
 				if lostPreviewKey != "" && approvedLostSig != "" {
 					s.rememberPreviewSig(ctx, lostPreviewKey, approvedLostSig)
-					if len(previewBlocked) > 0 {
-						s.rememberDestroyLostBlocked(ctx, lostPreviewKey, approvedLostSig, previewBlocked)
+					if len(previewBlocked) > 0 && lostOnlySig != "" {
+						s.rememberDestroyLostBlocked(ctx, lostPreviewKey, lostOnlySig, previewBlocked)
 					}
 				}
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
@@ -5159,7 +5253,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			keepExternal := false
 			var provWhy string
-			if ferr == nil && (fipRec.FloatingIPID != "" || fipRec.FloatingIPConflict) {
+			if ferr == nil && !primaryReleaseApproved && (primaryDecision.Action == engine.DestroyFIPKeep || priorPrimaryAct == engine.DestroyFIPKeep) {
+				keepExternal = true
+				provWhy = firstNonEmptyStr(primaryDecision.Reason, i18n.T("preview kept the floating IP", "превью сохранило floating IP"))
+			}
+			if ferr == nil && !keepExternal && (fipRec.FloatingIPID != "" || fipRec.FloatingIPConflict) {
 				keepExternal, provWhy, ferr = eng.CheckRecordedFIPProvenance(ctx, &fipRec, explicitRelease, trackedRequests...)
 			}
 			if ferr == nil && keepExternal {
@@ -5171,7 +5269,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
 				}
 			} else if ferr == nil {
-				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
+				releaseCtx := ctx
+				if !primaryReleaseApproved {
+					releaseCtx = engine.WithBlockFIPDelete(ctx)
+				}
+				ferr = eng.ReleaseFloatingIP(releaseCtx, &fipRec)
 			}
 			if ferr != nil {
 				fipLeft = true
@@ -5316,7 +5418,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						lockedUnconfirmedIDs = floatingip.ReceiptIDs(diskMarks)
 					}
 				}
-				nextLostSig = destroyTargetLostPreviewSig(diskApproved)
+				nextPrimary := approvedPrimary
+				if rec.FloatingIPConflict || !primaryReleaseApproved {
+					if nextPrimary.Action != engine.DestroyFIPKeep {
+						nextPrimary.Action = engine.DestroyFIPConflict
+					}
+					nextPrimary.ID = firstNonEmptyStr(rec.FloatingIPID, rec.PendingFloatingIPID, nextPrimary.ID)
+				}
+				nextLostSig = destroyTargetPreviewSig(diskApproved, nextPrimary)
 				if nextLostSig != "" {
 					sf.SetDestroyLostApproval(projectID, target.ID, releaseIP, nextLostSig)
 				}

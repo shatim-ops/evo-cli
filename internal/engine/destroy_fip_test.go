@@ -805,7 +805,7 @@ func TestDestroy_RunningRecordFIPReassignedOrNAT_ZeroDelete(t *testing.T) {
 	}
 }
 
-// R2-F1: releaseFloatingIP must refuse DELETE on any unverified GET result
+// releaseFloatingIP must refuse DELETE on any unverified GET result
 // (GET error, nil card, mismatched ID, deleting state, another VM, or NAT
 // gateway) for both running and destroying records on both first and retry
 // attempts, while allowing ServiceNotFound retirement and verified free/own

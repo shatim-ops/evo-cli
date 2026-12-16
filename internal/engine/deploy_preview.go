@@ -598,6 +598,8 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 		return BootFIPPreview{ID: recordedFIPID, Checked: true, Reused: true}
 	}
 	var fips []*provision.FloatingIP
+	var detail *provision.VMDetail
+	var detailErr error
 	checked := false
 	var lookupErr error
 	if projectID != "" && e.Cloud != nil {
@@ -620,19 +622,38 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 				fips = list
 				checked = true
 			}
+			if vmID != "" {
+				d, derr := e.Cloud.GetVMDetail(lctx, vmID)
+				if derr != nil {
+					detailErr = derr
+				} else if d != nil && (d.ID == "" || d.ID == vmID) {
+					detail = d
+				}
+			}
 		}
 		cancel()
 	}
-	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, floatingip.FreeOrOf(vmID)); f != nil {
+	binding := resolveVMBoundFIP(detail, vmID, fips)
+	own := floatingip.FreeOrOf(binding.MatchIDs(vmID)...)
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, own); f != nil {
 		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true}
 	} else if ask != nil {
 		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
 	}
-	if vmID != "" {
-		for _, f := range fips {
-			if f != nil && f.BoundTo(vmID) && !f.OnNATGateway() {
-				return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true}
-			}
+	if binding.Ambiguous {
+		return BootFIPPreview{
+			Name:    floatingip.FreeName(sf, fips, receiptProject, base),
+			Checked: false,
+			Err:     binding.AmbiguousErr(vmID),
+		}
+	}
+	if binding.Attached != nil {
+		return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: checked, Reused: true}
+	}
+	if vmID != "" && detailErr != nil {
+		checked = false
+		if lookupErr == nil {
+			lookupErr = detailErr
 		}
 	}
 	return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Err: lookupErr}

@@ -58,6 +58,7 @@ type Plan struct {
 	PreviewKey            string
 	PreviewSig            string
 	PreviewAnchorSig      string
+	PreviewSigMatches     func(prior, current string) bool
 	PreviewChangedWarning string
 	// PreviewDeferCheck, when true, tells the gate to keep remembering
 	// PreviewSig on unconfirmed previews, but defer comparing priorSig to
@@ -152,8 +153,14 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			switch status {
 			case previewSigValid:
 				priorSig, hasPriorSig = sig, true
-				if !p.PreviewDeferCheck && priorSig != p.PreviewSig {
-					previewChanged = true
+				if !p.PreviewDeferCheck {
+					matches := priorSig == p.PreviewSig
+					if p.PreviewSigMatches != nil {
+						matches = p.PreviewSigMatches(priorSig, p.PreviewSig)
+					}
+					if !matches {
+						previewChanged = true
+					}
 				}
 			case previewSigStale:
 				if !directCLIYes || previewToken != "" {
@@ -601,6 +608,7 @@ func withoutConsent(args map[string]any) map[string]any {
 	out := maps.Clone(args)
 	delete(out, "confirmed")
 	delete(out, "preview_id")
+	delete(out, "preview_token")
 	return out
 }
 
@@ -617,6 +625,7 @@ func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	next := maps.Clone(args)
 	delete(next, "confirmed")
 	delete(next, "preview_id")
+	delete(next, "preview_token")
 	nextStep(answer, tool, next)
 }
 

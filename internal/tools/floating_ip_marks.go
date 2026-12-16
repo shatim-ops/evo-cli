@@ -275,11 +275,11 @@ func sameApprovedReceipt(a, b state.LostFloatingIP) bool {
 	return floatingip.SameReceiptIdentity(a, b)
 }
 
-func destroyTargetLostPreviewKey(statePath, projectID, vmID string, releaseIP bool) string {
+func destroyTargetLostPreviewKey(statePath, projectID, vmID string, releaseIP, explicitRelease bool) string {
 	if statePath == "" || vmID == "" {
 		return ""
 	}
-	return fmt.Sprintf("destroy:%s:%s:%s:%t", statePath, projectscope.Canonical(projectID), vmID, releaseIP)
+	return fmt.Sprintf("destroy:%s:%s:%s:%t:%t", statePath, projectscope.Canonical(projectID), vmID, releaseIP, explicitRelease)
 }
 
 func destroyTargetLostPreviewSig(marks []state.LostFloatingIP) string {
@@ -295,6 +295,38 @@ func destroyTargetLostPreviewSig(marks []state.LostFloatingIP) string {
 			m.RequestedAt.UTC().Format(time.RFC3339Nano), m.Answered, m.Conflict, sa, key)
 	}
 	return "destroy-lost:" + hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func destroyTargetPreviewSig(marks []state.LostFloatingIP, primary engine.DestroyFIPPreviewDecision) string {
+	return fmt.Sprintf("primary=%s|id=%q|%s", primary.Action, primary.ID, destroyTargetLostPreviewSig(marks))
+}
+
+func parseDestroyTargetPreviewSig(sig string) (action engine.DestroyFIPPreviewAction, id, lostPart string) {
+	if rest, ok := strings.CutPrefix(sig, "primary="); ok {
+		if actStr, afterAct, ok := strings.Cut(rest, "|id="); ok {
+			if idQuoted, lp, ok := strings.Cut(afterAct, "|"); ok {
+				if u, err := strconv.Unquote(idQuoted); err == nil {
+					return engine.DestroyFIPPreviewAction(actStr), u, lp
+				}
+			}
+		}
+	}
+	return "", "", sig
+}
+
+func destroyTargetPreviewSigMatches(prior, current string) bool {
+	if prior == current {
+		return true
+	}
+	priorAct, priorID, priorLost := parseDestroyTargetPreviewSig(prior)
+	curAct, curID, curLost := parseDestroyTargetPreviewSig(current)
+	if priorLost != curLost {
+		return false
+	}
+	if curAct == engine.DestroyFIPRelease {
+		return priorAct == engine.DestroyFIPRelease && priorID == curID
+	}
+	return true
 }
 
 // plannedBootFloatingIP previews the boot floating IP step for provision:
@@ -349,15 +381,44 @@ type deployApplyFIPPlan struct {
 	Err            error
 }
 
+func (p deployApplyFIPPlan) vmAction() string {
+	if p.TargetVMID != "" {
+		return "adopt"
+	}
+	return "create"
+}
+
 func (p deployApplyFIPPlan) sig() string {
+	vmAction := p.vmAction()
 	if p.OmitPreviewKey {
-		return fmt.Sprintf("reused|id=%q", p.ID)
+		return fmt.Sprintf("vm=%s|vm_id=%q|reused|id=%q", vmAction, p.TargetVMID, p.ID)
 	}
 	action := "create"
 	if p.Reused {
 		action = "reuse"
 	}
-	return fmt.Sprintf("action=%s|id=%q|fip=%q", action, p.ID, p.Name)
+	return fmt.Sprintf("vm=%s|vm_id=%q|action=%s|id=%q|fip=%q", vmAction, p.TargetVMID, action, p.ID, p.Name)
+}
+
+func sigTargetVMID(sig string) string {
+	const prefix = "|vm_id="
+	_, after, ok := strings.Cut(sig, prefix)
+	if !ok {
+		return ""
+	}
+	quoted, _, _ := strings.Cut(after, "|")
+	id, err := strconv.Unquote(quoted)
+	if err != nil {
+		return ""
+	}
+	return id
+}
+
+func sigIsOmitPreviewKey(sig, id string) bool {
+	if strings.Contains(sig, "|reused|id=") {
+		return true
+	}
+	return sig == fmt.Sprintf("reused|id=%q", id)
 }
 
 func sigFIPName(sig string) string {

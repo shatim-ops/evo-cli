@@ -146,7 +146,7 @@ func TestLogin_NoCreateBeforeTheGrant(t *testing.T) {
 			if !c.grant {
 				// A test bound on the person's choice, not a wall-clock
 				// read: the page is never granted here.
-				wait = 350 * time.Millisecond
+				wait = 2 * time.Second
 			}
 			loginOnWorld(t, w, wait)
 			done := make(chan struct{})
@@ -156,12 +156,14 @@ func TestLogin_NoCreateBeforeTheGrant(t *testing.T) {
 					cl := w.Client()
 					resp, err := cl.Get(authURL)
 					if err != nil {
+						t.Errorf("GET authURL: %v", err)
 						return
 					}
 					resp.Body.Close()
 					cb, _ := url.Parse(resp.Header.Get("Location"))
 					resp, err = cl.Get(cb.String())
 					if err != nil {
+						t.Errorf("GET callback %s: %v", cb.String(), err)
 						return
 					}
 					b, _ := io.ReadAll(resp.Body)
@@ -182,9 +184,12 @@ func TestLogin_NoCreateBeforeTheGrant(t *testing.T) {
 						if tok := p.consent(page); tok != "" {
 							v.Set("consent", tok)
 						}
-						if r, err := cl.PostForm("http://"+cb.Host+p.path, v); err == nil {
-							r.Body.Close()
+						r, err := cl.PostForm("http://"+cb.Host+p.path, v)
+						if err != nil {
+							t.Errorf("POST %s: %v", p.path, err)
+							continue
 						}
+						r.Body.Close()
 					}
 				}()
 				return nil

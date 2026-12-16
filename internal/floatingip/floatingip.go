@@ -80,6 +80,7 @@ type PersistStage int
 const (
 	PersistBeforeCreate PersistStage = iota + 1
 	PersistAfterCreate
+	PersistAfterRefusal
 )
 
 // PersistError reports that persisting a floating IP recovery receipt failed.
@@ -102,6 +103,13 @@ func (e *PersistError) Error() string {
 			e.Name, e.FIP.ID, e.Err,
 		)
 	}
+	if e.Stage == PersistAfterRefusal {
+		return i18n.Tf(
+			"floating IP %q: create was refused, but its local recovery receipt could not be cleared: %v",
+			"floating IP %q: создание отклонено, но не удалось удалить локальную квитанцию восстановления: %v",
+			e.Name, e.Err,
+		)
+	}
 	return i18n.Tf(
 		"floating IP %q: could not save local recovery state before create: %v",
 		"floating IP %q: не удалось сохранить локальное состояние восстановления до создания: %v",
@@ -122,6 +130,9 @@ func AsPersist(err error) (*PersistError, bool) {
 // status that says the request was not carried out
 // (intent.DefiniteRefusal, the one rule of it).
 func Refused(err error) bool {
+	if _, ok := AsPersist(err); ok {
+		return false
+	}
 	return err != nil && (provision.IsQuotaError(err) || intent.DefiniteRefusal(provision.HTTPStatus(err)))
 }
 
@@ -149,7 +160,7 @@ func HasCreateMarker(description string) bool {
 // ID as soon as it is known — before any subsequent network call.
 type ReserveHooks struct {
 	BeforeCreate func(attempt string) error
-	OnRefused    func(attempt string)
+	OnRefused    func(attempt string) error
 	OnCreated    func(fip *provision.FloatingIP, attempt string) error
 }
 
@@ -210,7 +221,14 @@ func Reserve(ctx context.Context, cloud provision.CloudAPI, req provision.Create
 	}
 	if Refused(err) {
 		if hooks.OnRefused != nil {
-			hooks.OnRefused(req.Description)
+			if perr := hooks.OnRefused(req.Description); perr != nil {
+				return nil, &PersistError{
+					Stage:   PersistAfterRefusal,
+					Name:    req.Name,
+					Attempt: req.Description,
+					Err:     perr,
+				}
+			}
 		}
 		return nil, err
 	}

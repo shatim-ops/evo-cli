@@ -404,16 +404,19 @@ func (p *Plan) MaterialDigest() string {
 // (bound to project, plan, material plan digest, and chosen FIP) and re-check
 // cloud occupancy right before POST /vms.
 type FIPPreview struct {
-	PlanID     string    `json:"plan_id"`
-	ProjectID  string    `json:"project_id"`
-	PlanDigest string    `json:"plan_digest,omitempty"`
-	Sig        string    `json:"sig"`
-	Name       string    `json:"name,omitempty"`
-	ID         string    `json:"id,omitempty"`
-	Reused     bool      `json:"reused,omitempty"`
-	Token      string    `json:"token"`
-	Nonce      string    `json:"nonce,omitempty"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	PlanID         string    `json:"plan_id"`
+	ProjectID      string    `json:"project_id"`
+	PlanDigest     string    `json:"plan_digest,omitempty"`
+	Sig            string    `json:"sig"`
+	Name           string    `json:"name,omitempty"`
+	ID             string    `json:"id,omitempty"`
+	TargetVMID     string    `json:"target_vm_id,omitempty"`
+	VMAction       string    `json:"vm_action,omitempty"`
+	Reused         bool      `json:"reused,omitempty"`
+	OmitPreviewKey bool      `json:"omit_preview_key,omitempty"`
+	Token          string    `json:"token"`
+	Nonce          string    `json:"nonce,omitempty"`
+	ExpiresAt      time.Time `json:"expires_at"`
 }
 
 // SaveFIPPreview records the scoped floating IP preview inside the saved plan
