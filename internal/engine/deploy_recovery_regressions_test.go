@@ -3796,3 +3796,87 @@ func TestConfirmFIPAddress_EmptyFIPAddressStrictPrimaryOnly(t *testing.T) {
 		}
 	})
 }
+
+// QA-F5-01: When FloatingIPUnconfirmed=true and the cloud card has an empty
+// IPAddress="" (even if state=in_use and VM matches) or an IPAddress that
+// disagrees with rec.VMIP, unconfirmedFIPDeletable must refuse auto-delete
+// (0 DELETE FIP) and keep the receipt on disk.
+func TestDestroy_UnconfirmedFIP_EmptyOrMismatchedIPBlocksDelete(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000e511"
+		fipID = "00000000-0000-4000-8000-00000000f511"
+	)
+	for _, tc := range []struct {
+		name   string
+		recIP  string
+		cardIP string
+	}{
+		{"in_use_our_vm_empty_ip_and_empty_rec_vmip", "", ""},
+		{"in_use_our_vm_empty_ip_with_rec_vmip", "203.0.113.214", ""},
+		{"in_use_our_vm_mismatched_ip", "203.0.113.214", "203.0.113.215"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deleted atomic.Bool
+			cloud := &mockCloudAPI{
+				getVMFn: func(context.Context, string) (*provision.VM, error) {
+					if deleted.Load() {
+						return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+					}
+					return &provision.VM{ID: vmID, Name: "evo-app", Status: "active"}, nil
+				},
+				deleteVMFn: func(context.Context, string) error {
+					deleted.Store(true)
+					return nil
+				},
+				getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+					return &provision.FloatingIP{
+						ID:        fipID,
+						IPAddress: tc.cardIP,
+						State:     "in_use",
+						VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+					}, nil
+				},
+			}
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+			now := time.Now().Add(-time.Minute)
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "evo-app",
+				VMIP:                  tc.recIP,
+				FloatingIPID:          fipID,
+				FloatingIPUnconfirmed: true,
+				ProjectID:             eng.Config.ProjectID,
+				SSHUser:               "ubuntu",
+				Status:                "provisioned",
+				CreatedAt:             now,
+				UpdatedAt:             now,
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			var res DestroyResult
+			if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &res}); err != nil {
+				t.Fatalf("Destroy returned unexpected error: %v", err)
+			}
+			if res.Status != "partial" || !res.CleanupPending {
+				t.Fatalf("Destroy result = %+v, want partial with CleanupPending=true", res)
+			}
+			cloud.mu.Lock()
+			gotDeletes := len(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if gotDeletes != 0 {
+				t.Fatalf("DeleteFloatingIP calls = %d, want 0", gotDeletes)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sfAfter.FindDeployment(vmID) == nil {
+				t.Fatalf("receipt was removed despite unconfirmed empty/mismatched IP")
+			}
+		})
+	}
+}

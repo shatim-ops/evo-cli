@@ -431,10 +431,11 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 	lines = append(lines, ProvenanceLine(prov))
 	if rec.VMIP != "" || rec.FloatingIPID != "" {
 		if rec.FloatingIPUnconfirmed {
-			res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "keep_unconfirmed",
-				Note: i18n.T("binding unconfirmed — automatic release is blocked; inspect manually", "привязка не подтверждена — автоматическое освобождение заблокировано; проверьте вручную")})
-			lines = append(lines, i18n.Tf("keep floating IP %s for manual review (binding unconfirmed — automatic release is blocked)",
-				"сохранить floating IP %s для ручной проверки (привязка не подтверждена — автоматическое освобождение заблокировано)", fipLabel(rec.VMIP, rec.FloatingIPID)))
+			note := i18n.T(
+				"binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
+				"привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки")
+			res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release_if_confirmed", Note: note})
+			lines = append(lines, i18n.Tf("floating IP %s: %s", "floating IP %s: %s", fipLabel(rec.VMIP, rec.FloatingIPID), note))
 		} else {
 			// The public address of a deployed VM is a floating IP; destroy
 			// releases it after the VM (by floating_ip_id, else by address).

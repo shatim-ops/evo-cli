@@ -3467,3 +3467,309 @@ func TestWaitBootFIP_DownConfirmCountPredicate(t *testing.T) {
 		})
 	}
 }
+
+// F5-01: When the latest confirmed floating IP card omits IPAddress (""),
+// deploy must never silently return a previously seen IP (knownIP/fallbackIP)
+// without confirming the address on the VM's unambiguous primary interface.
+func TestDeploy_EmptyCurIPAddressRequiresPrimaryInterfaceConfirmation(t *testing.T) {
+	const (
+		vmUUID       = "00000000-0000-4000-8000-00000000e501"
+		fipUUID      = "00000000-0000-4000-8000-00000000f501"
+		primaryIface = "00000000-0000-4000-8000-00000000a501"
+		prevIP       = "203.0.113.55"
+		otherIP      = "203.0.113.99"
+	)
+
+	unconfirmedDetail := &provision.VMDetail{
+		ID: vmUUID,
+		Interfaces: []provision.VMInterface{{
+			ID:        primaryIface,
+			IPAddress: "10.0.0.10",
+			Primary:   true,
+			State:     "created",
+		}},
+	}
+	confirmedDetail := func(ip string) *provision.VMDetail {
+		return &provision.VMDetail{
+			ID: vmUUID,
+			Interfaces: []provision.VMInterface{{
+				ID:           primaryIface,
+				IPAddress:    "10.0.0.10",
+				Primary:      true,
+				State:        "created",
+				FloatingIPID: fipUUID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: ip, State: "in_use"},
+			}},
+		}
+	}
+	confirmedCardEmptyIP := func() *provision.FloatingIP {
+		return &provision.FloatingIP{
+			ID:        fipUUID,
+			IPAddress: "",
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+			Interface: json.RawMessage(`{"id":"` + primaryIface + `"}`),
+		}
+	}
+
+	negCases := []struct {
+		name  string
+		setup func() provision.CloudAPI
+	}{
+		{
+			name: "late_reservation_empty_ip_unconfirmed_primary",
+			setup: func() provision.CloudAPI {
+				var createCalls int
+				return &mockCloudAPI{
+					createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+						return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+					},
+					getVMFn: func(context.Context, string) (*provision.VM, error) {
+						return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+					},
+					getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+						return unconfirmedDetail, nil
+					},
+					createFloatingIPFn: func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+						createCalls++
+						if createCalls == 1 {
+							return nil, clerrors.Wrap(clerrors.CodeAPIError, "bad request", "", &provision.StatusError{Status: 400, Body: "bad"})
+						}
+						return &provision.FloatingIP{
+							ID:        fipUUID,
+							Name:      req.Name,
+							IPAddress: prevIP,
+							State:     "attaching",
+							Interface: json.RawMessage(`{"id":"` + primaryIface + `"}`),
+						}, nil
+					},
+					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						return confirmedCardEmptyIP(), nil
+					},
+				}
+			},
+		},
+		{
+			name: "put_success_empty_ip_unconfirmed_primary",
+			setup: func() provision.CloudAPI {
+				return &fipAttachTestCloud{
+					mockCloudAPI: &mockCloudAPI{},
+					vmID:         vmUUID,
+					vmDetail:     unconfirmedDetail,
+					fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: prevIP, State: "available"},
+					putResp:      confirmedCardEmptyIP(),
+					afterPut:     confirmedCardEmptyIP(),
+				}
+			},
+		},
+		{
+			name: "put_404_control_get_empty_ip_unconfirmed_primary",
+			setup: func() provision.CloudAPI {
+				return &fipAttachTestCloud{
+					mockCloudAPI: &mockCloudAPI{},
+					vmID:         vmUUID,
+					vmDetail:     unconfirmedDetail,
+					fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: prevIP, State: "available"},
+					attachErr:    &provision.StatusError{Status: 404, Body: "not found"},
+					afterPut:     confirmedCardEmptyIP(),
+				}
+			},
+		},
+		{
+			name: "put_500_control_get_empty_ip_unconfirmed_primary",
+			setup: func() provision.CloudAPI {
+				return &fipAttachTestCloud{
+					mockCloudAPI: &mockCloudAPI{},
+					vmID:         vmUUID,
+					vmDetail:     unconfirmedDetail,
+					fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: prevIP, State: "available"},
+					attachErr:    &provision.StatusError{Status: 500, Body: "internal error"},
+					afterPut:     confirmedCardEmptyIP(),
+				}
+			},
+		},
+		{
+			name: "control_get_after_attaching_put_empty_ip_unconfirmed_primary",
+			setup: func() provision.CloudAPI {
+				return &fipAttachTestCloud{
+					mockCloudAPI: &mockCloudAPI{},
+					vmID:         vmUUID,
+					vmDetail:     unconfirmedDetail,
+					fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: prevIP, State: "available"},
+					putResp:      &provision.FloatingIP{ID: fipUUID, IPAddress: "", State: "attaching"},
+					afterPut:     confirmedCardEmptyIP(),
+				}
+			},
+		},
+		{
+			name: "control_get_empty_ip_primary_ip_mismatches_expected",
+			setup: func() provision.CloudAPI {
+				return &fipAttachTestCloud{
+					mockCloudAPI: &mockCloudAPI{},
+					vmID:         vmUUID,
+					vmDetail:     confirmedDetail(otherIP),
+					fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: prevIP, State: "available"},
+					putResp:      &provision.FloatingIP{ID: fipUUID, IPAddress: "", State: "attaching"},
+					afterPut:     confirmedCardEmptyIP(),
+				}
+			},
+		},
+	}
+
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := tc.setup()
+			dep, connects, uploads := newCountingMockDeployer()
+			eng, dir := newTestEngine(t, &mockCloudAPI{}, dep)
+			eng.Cloud = cloud
+			opts := newDeployOpts(t, dir)
+
+			err := eng.Deploy(context.Background(), opts)
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || ce.Details["status"] != "partial" {
+				t.Fatalf("Deploy err = %v (reason=%s exit=%d), want API_ERROR exit 5 status=partial", err, clerrors.Reason(err), clerrors.ExitCode(err))
+			}
+			if connects.Load() != 0 || uploads.Load() != 0 {
+				t.Fatalf("SSH must not run on unconfirmed empty IP: connect=%d upload=%d", connects.Load(), uploads.Load())
+			}
+			rec := readActive(t, dir)
+			if rec == nil || rec.VMID != vmUUID || rec.FloatingIPID != fipUUID || rec.VMIP != "" || !rec.FloatingIPUnconfirmed {
+				t.Fatalf("state = %+v, want VMID=%s FloatingIPID=%s VMIP=\"\" FloatingIPUnconfirmed=true", rec, vmUUID, fipUUID)
+			}
+		})
+	}
+
+	t.Run("positive_control_get_empty_ip_confirmed_by_primary_interface", func(t *testing.T) {
+		cloud := &fipAttachTestCloud{
+			mockCloudAPI: &mockCloudAPI{},
+			vmID:         vmUUID,
+			vmDetail:     confirmedDetail(prevIP),
+			fip:          &provision.FloatingIP{ID: fipUUID, IPAddress: prevIP, State: "available"},
+			putResp:      &provision.FloatingIP{ID: fipUUID, IPAddress: "", State: "attaching"},
+			afterPut:     confirmedCardEmptyIP(),
+		}
+		dep, connects, uploads := newCountingMockDeployer()
+		eng, dir := newTestEngine(t, &mockCloudAPI{}, dep)
+		eng.Cloud = cloud
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+			t.Fatalf("Deploy with primary-confirmed IP failed: %v", err)
+		}
+		if connects.Load() == 0 || uploads.Load() == 0 {
+			t.Fatalf("expected SSH deploy on primary-confirmed IP, got connect=%d upload=%d", connects.Load(), uploads.Load())
+		}
+		rec := readActive(t, dir)
+		if rec == nil || rec.VMIP != prevIP || rec.FloatingIPID != fipUUID || rec.FloatingIPUnconfirmed {
+			t.Fatalf("state = %+v, want VMIP=%s FloatingIPID=%s FloatingIPUnconfirmed=false", rec, prevIP, fipUUID)
+		}
+	})
+}
+
+// F5-03: Three consecutive "down" reads with matching VM ID but empty
+// interfaces (or missing VM detail) must be rejected with API_ERROR (exit 5,
+// partial, 0 SSH), whereas an unambiguous confirmed primary interface succeeds.
+func TestWaitBootFIP_DownRequiresConfirmedPrimaryInterface(t *testing.T) {
+	const (
+		vmUUID       = "00000000-0000-4000-8000-00000000e503"
+		fipUUID      = "00000000-0000-4000-8000-00000000f503"
+		primaryIface = "00000000-0000-4000-8000-00000000a503"
+		vmIP         = "203.0.113.53"
+	)
+
+	makeDownFIP := func() *provision.FloatingIP {
+		return &provision.FloatingIP{
+			ID:        fipUUID,
+			IPAddress: vmIP,
+			State:     "down",
+			VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		detail *provision.VMDetail
+	}{
+		{"empty_interfaces", &provision.VMDetail{ID: vmUUID, Interfaces: nil}},
+		{"nil_vm_detail", nil},
+	} {
+		t.Run("negative_"+tc.name, func(t *testing.T) {
+			cloud := &mockCloudAPI{
+				createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+					return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+				},
+				getVMFn: func(context.Context, string) (*provision.VM, error) {
+					return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+				},
+				getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+					return tc.detail, nil
+				},
+				createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					return &provision.FloatingIP{ID: fipUUID, IPAddress: vmIP, State: "available"}, nil
+				},
+				getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+					return makeDownFIP(), nil
+				},
+			}
+			dep, connects, uploads := newCountingMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			opts := newDeployOpts(t, dir)
+
+			err := eng.Deploy(context.Background(), opts)
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || ce.Details["status"] != "partial" {
+				t.Fatalf("Deploy(%s) err = %v (reason=%s exit=%d), want API_ERROR exit 5 status=partial", tc.name, err, clerrors.Reason(err), clerrors.ExitCode(err))
+			}
+			if connects.Load() != 0 || uploads.Load() != 0 {
+				t.Fatalf("Deploy(%s) reached SSH on down without primary interface: connect=%d upload=%d", tc.name, connects.Load(), uploads.Load())
+			}
+			rec := readActive(t, dir)
+			if rec == nil || rec.VMIP != "" || rec.FloatingIPID != fipUUID || !rec.FloatingIPUnconfirmed {
+				t.Fatalf("Deploy(%s) state = %+v, want VMIP=\"\" FloatingIPID=%s FloatingIPUnconfirmed=true", tc.name, rec, fipUUID)
+			}
+		})
+	}
+
+	t.Run("positive_unambiguous_primary_interface", func(t *testing.T) {
+		cloud := &mockCloudAPI{
+			createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+				return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+			},
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return &provision.VMDetail{
+					ID: vmUUID,
+					Interfaces: []provision.VMInterface{{
+						ID:           primaryIface,
+						IPAddress:    "10.0.0.10",
+						Primary:      true,
+						State:        "created",
+						FloatingIPID: fipUUID,
+						FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: "down"},
+					}},
+				}, nil
+			},
+			createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{ID: fipUUID, IPAddress: vmIP, State: "available"}, nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{
+					ID:        fipUUID,
+					IPAddress: vmIP,
+					State:     "down",
+					VM:        json.RawMessage(`{"id":"` + vmUUID + `"}`),
+					Interface: json.RawMessage(`{"id":"` + primaryIface + `"}`),
+				}, nil
+			},
+		}
+		dep, connects, uploads := newCountingMockDeployer()
+		eng, dir := newTestEngine(t, &mockCloudAPI{}, dep)
+		eng.Cloud = cloud
+		if err := eng.Deploy(context.Background(), newDeployOpts(t, dir)); err != nil {
+			t.Fatalf("Deploy(down with confirmed primary interface) failed: %v", err)
+		}
+		if connects.Load() == 0 || uploads.Load() == 0 {
+			t.Fatalf("expected SSH deploy on confirmed primary down, got connect=%d upload=%d", connects.Load(), uploads.Load())
+		}
+	})
+}

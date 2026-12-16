@@ -977,8 +977,9 @@ var errFloatingIPReleaseUnconfirmed = i18n.Err("floating IP release not confirme
 // safe to delete: either explicitly "available" with no bindings AND matching a
 // locally recorded non-deploy_apply IP, or positively bound to rec.VMID (and to
 // primaryIfaceID whenever f carries an interface ID) in a confirmed attached
-// state with consistent owner references. Incomplete cards, detaching/deleting
-// states, mismatched interfaces, and unproven available cards are refused.
+// state with a non-empty IPAddress (matching rec.VMIP when recorded) and
+// consistent owner references. Incomplete cards, detaching/deleting states,
+// mismatched interfaces, and unproven available cards are refused.
 func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecord, primaryIfaceID string) bool {
 	if f == nil || f.OnNATGateway() || rec == nil {
 		return false
@@ -1002,6 +1003,13 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecor
 		return false
 	}
 	if f.BoundInterfaceID() != "" && strings.TrimSpace(primaryIfaceID) == "" {
+		return false
+	}
+	gotIP := strings.TrimSpace(f.IPAddress)
+	if gotIP == "" {
+		return false
+	}
+	if wantIP := strings.TrimSpace(rec.VMIP); wantIP != "" && gotIP != wantIP {
 		return false
 	}
 	return isConfirmedFIPState(st)

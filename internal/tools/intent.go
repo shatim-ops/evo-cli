@@ -1397,9 +1397,13 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 		return answer
 	}
 	var notes []string
+	var noteSnap *pendingAccessSnap
+	if callerOf(ctx) != nil {
+		noteSnap = &pendingAccessSnap{cli: true}
+	}
 	for _, in := range same {
 		if (r.projectBound && in.DifferentMaker(eng.Maker(), makerFingerprint(eng))) || (!r.projectBound && in.Key.Other(eng.Maker())) {
-			note, _ := r.pendingNote(in, eng)
+			note, _ := r.pendingNote(in, eng, noteSnap)
 			notes = append(notes, note)
 			if r.projectBound && own != nil {
 				if own.kept == nil {
@@ -1572,29 +1576,44 @@ func answerReason(answer string) string {
 // PendingNotes are the intents root's earlier runs left, in words: what
 // was sent, where, when, and where to look — no advice to delete: the
 // resource may be the person's now (R-56). The lines are the same in
-// doctor, in the first answer of a tool and in the CLI's stderr.
+// doctor and in the first answer of a tool over MCP.
 func (r *Registry) PendingNotes(root string) []string {
 	notes, _ := r.pendingNotes(root, nil, callResource{})
+	return notes
+}
+
+// PendingNotesCLI returns PendingNotes formatted for the CLI surface, using
+// CLI commands (such as "evo vm list" / "evo vm create") instead of MCP tool
+// identifiers.
+func (r *Registry) PendingNotesCLI(root string) []string {
+	notes, _, _ := r.selectPending(root, nil, callResource{}, nil, nil, false, true)
 	return notes
 }
 
 // PendingNotesReadOnly returns the same notes as PendingNotes without
 // cleaning up abandoned unsent receipts or creating lock files on disk.
 func (r *Registry) PendingNotesReadOnly(root string) []string {
-	notes, _, _ := r.selectPending(root, nil, callResource{}, nil, nil, true)
+	notes, _, _ := r.selectPending(root, nil, callResource{}, nil, nil, true, false)
+	return notes
+}
+
+// PendingNotesReadOnlyCLI returns the same read-only notes formatted for the
+// CLI surface, using CLI commands instead of MCP tool identifiers.
+func (r *Registry) PendingNotesReadOnlyCLI(root string) []string {
+	notes, _, _ := r.selectPending(root, nil, callResource{}, nil, nil, true, true)
 	return notes
 }
 
 // pendingNotes are PendingNotes without the records of the ids own, and
 // whether any was left out.
 func (r *Registry) pendingNotes(root string, own []string, call callResource) (notes []string, leftOut bool) {
-	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil, false)
+	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil, false, false)
 	return notes, leftOut
 }
 
 type pendingRecordID struct{ dir, id string }
 
-func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool, readOnly bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
+func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool, readOnly, cli bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
 	engineFor := func(in intent.Intent) *engine.Engine {
@@ -1656,19 +1675,28 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	fold := max(others-foldPendingAfter, 0)
 	folded := 0
 
+	var noteSnap *pendingAccessSnap
+	if cli {
+		noteSnap = &pendingAccessSnap{cli: true}
+	}
 	for _, in := range named {
 		if folded < fold && !matches(in) {
 			folded++
 			continue
 		}
-		note, _ := r.pendingNote(in, engineFor(in))
+		note, _ := r.pendingNote(in, engineFor(in), noteSnap)
 		notes = append(notes, note)
 	}
 	if folded > 0 {
-		// One text on both surfaces; over HTTP the server has no doctor
-		// (H10), and the default says so («Риск», conclusion 187).
-		notes = append(notes, i18n.Tf("and %d more, started before these: evo doctor (over MCP on stdio — the doctor tool) shows every one",
-			"и ещё %d, начатых раньше этих: evo doctor (по MCP по stdio — инструмент doctor) показывает все", folded))
+		if cli {
+			notes = append(notes, i18n.Tf("and %d more, started before these: evo doctor shows every one",
+				"и ещё %d, начатых раньше этих: evo doctor показывает все", folded))
+		} else {
+			// One text on both surfaces; over HTTP the server has no doctor
+			// (H10), and the default says so («Риск», conclusion 187).
+			notes = append(notes, i18n.Tf("and %d more, started before these: evo doctor (over MCP on stdio — the doctor tool) shows every one",
+				"и ещё %d, начатых раньше этих: evo doctor (по MCP по stdio — инструмент doctor) показывает все", folded))
+		}
 	}
 	if manuallyClosed > 0 {
 		notes = append(notes, manualClosedSummary(manuallyClosed))
@@ -1721,12 +1749,19 @@ func (r *Registry) pendingIntentsReadOnly(root string) []intent.Intent {
 // its strings goes into evo's sentence on one line and in quotes, as a
 // name from the cloud does (quoteCloud; FB180-2, R-67).
 func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pendingAccessSnap) (note string, hasAccess bool) {
+	cli := len(snap) > 0 && snap[0] != nil && snap[0].cli
+	formatTool := func(name string) string {
+		if cli {
+			return cliCommand(name)
+		}
+		return name
+	}
 	var cur *state.Maker
 	if eng != nil {
 		cur = eng.Maker()
 		defer func() {
 			var ah string
-			if len(snap) > 0 && snap[0] != nil {
+			if len(snap) > 0 && snap[0] != nil && snap[0].sf != nil {
 				ah = r.pendingAccessHintFrom(snap[0].sf, in, eng, snap[0].shown)
 			} else {
 				ah = r.pendingAccessHint(in, eng)
@@ -1763,7 +1798,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 	} else {
 		name = quoteCloud(name)
 	}
-	tool := quoteCloud(in.Tool)
+	tool := quoteCloud(formatTool(in.Tool))
 	// A call that has not returned: no outcome to tell yet — the same
 	// rule as the answer that sends nothing beside it (goingOnAnswer;
 	// «Риск», conclusion 401, У2).
@@ -1817,7 +1852,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 		if k.card == nil {
 			if in.Name != "" && in.ProjectID != "" && k.listTool != "" {
 				return head + i18n.Tf(" — check %s for %s (id %s); the same %s with the same arguments settles the record",
-					" — проверьте %s по %s (id %s); тот же %s с теми же аргументами закроет запись", quoteCloud(k.listTool), name, quoteCloud(id), tool), false
+					" — проверьте %s по %s (id %s); тот же %s с теми же аргументами закроет запись", quoteCloud(formatTool(k.listTool)), name, quoteCloud(id), tool), false
 			}
 			// No read by id closes it: doctor says the same and no more.
 			return head + i18n.Tf(" — evo has no read by id that tells a deleted %s from one of another project: check %s where it was — the same %s with the same arguments settles the record",
@@ -1828,7 +1863,7 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 	// The same call is the same arguments (intent.Settle): another call
 	// of the tool on the resource leaves the record.
 	return head + i18n.Tf(" — check %s for %s; the same %s with the same arguments settles it",
-		" — проверьте %s по %s; тот же %s с теми же аргументами закроет запись", quoteCloud(r.listToolOf(in.Tool)), name, tool), false
+		" — проверьте %s по %s; тот же %s с теми же аргументами закроет запись", quoteCloud(formatTool(r.listToolOf(in.Tool))), name, tool), false
 }
 
 // noticeEngine uses the admitted record's project even if the default
@@ -2026,8 +2061,12 @@ func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Inte
 		// globally unique parent ID, a historical receipt without project_id
 		// cannot be attributed to the active project from the list alone.
 		if rule.projectScopedObserve && projectscope.Canonical(in.ProjectID) == "" {
+			readLabel := rule.read
+			if callerOf(ctx) != nil {
+				readLabel = cliCommand(rule.read)
+			}
 			return i18n.Tf("the record does not specify a project: check %s in the original project before closing it",
-				"в записи не указан проект: проверьте %s в исходном проекте перед закрытием", quoteCloud(rule.read)), false, "", "", nil
+				"в записи не указан проект: проверьте %s в исходном проекте перед закрытием", quoteCloud(readLabel)), false, "", "", nil
 		}
 		if active != "" {
 			ctx = withCallProject(ctx, active)
@@ -2038,6 +2077,9 @@ func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Inte
 			return "", false, "", "", nil
 		}
 		list := decls[in.Tool].Created.list
+		if callerOf(ctx) != nil {
+			list = cliCommand(list)
+		}
 		st := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
 		if isDryRun(ctx) {
 			return i18n.Tf("%s lists the resource with ID %s (dry-run: record remains open).",
@@ -2134,6 +2176,12 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 		}
 		return i18n.Tf(" (id %s)", " (id %s)", quoteCloud(id))
 	}
+	listLabel := c.list
+	toolLabel := in.Tool
+	if callerOf(ctx) != nil {
+		listLabel = cliCommand(c.list)
+		toolLabel = cliCommand(in.Tool)
+	}
 	switch {
 	case matches > 1:
 		detail := i18n.Tf("the name %s is ambiguous (%d matches). The record remains open.",
@@ -2143,16 +2191,16 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 		}
 		return detail, false, "", ""
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
-		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", c.list, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed, matchedStatus
+		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", listLabel, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed, matchedStatus
 	case recordedVMID != "":
 		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
 			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, "", ""
 	case isCreate:
-		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, "", ""
+		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", listLabel, quoteCloud(in.Name), quoteCloud(toolLabel)), false, "", ""
 	case matches == 0:
-		return i18n.Tf("%s no longer lists %s: the delete took effect%s", "%s больше не показывает %s: удаление прошло%s", c.list, quoteCloud(targetID), settledRecordSuffix(ctx)), true, "", ""
+		return i18n.Tf("%s no longer lists %s: the delete took effect%s", "%s больше не показывает %s: удаление прошло%s", listLabel, quoteCloud(targetID), settledRecordSuffix(ctx)), true, "", ""
 	}
-	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, "", ""
+	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", listLabel, quoteCloud(targetID), quoteCloud(toolLabel)), false, "", ""
 }
 
 // checkBackupCreateList settles a cut backup_create intent only when
@@ -2338,7 +2386,7 @@ func (r *Registry) notePending(ctx context.Context, answer string, own []string,
 	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		kept = c.kept
 	}
-	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept, isReadOnlyPreview(ctx))
+	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept, isReadOnlyPreview(ctx), callerOf(ctx) != nil)
 	answer, _ = withNotes(answer, notes)
 	n.done = !deferred
 	if r.projectBound && deferred {

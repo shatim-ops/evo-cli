@@ -1170,22 +1170,31 @@ func TestProvisionNoPublicIP_APIErrorAndHonestFIPNote(t *testing.T) {
 						t.Fatalf("fields = %v, want status=partial vm_ip=\"\" floating_ip_id=%s", m, fipID)
 					}
 					msg, _ := m["message"].(string)
+					errText, _ := m["error"].(string)
 					for _, forbidden := range []string{
 						"deleting the VM releases it",
 						"destroy of the VM releases it",
 						"При удалении ВМ evo освобождает этот адрес",
+						"has no public IP",
+						"Подключить публичный IP не удалось",
 					} {
 						if strings.Contains(msg, forbidden) {
-							t.Fatalf("provisionNoPublicIP promised automatic FIP release (%q): %s", forbidden, msg)
+							t.Fatalf("provisionNoPublicIP used misleading wording (%q): %s", forbidden, msg)
 						}
 					}
 					if lang == "ru" {
-						if !strings.Contains(msg, "проверит, можно ли безопасно освободить адрес") || !strings.Contains(msg, "ручной проверки") {
-							t.Fatalf("RU message missing honest FIP check wording: %s", msg)
+						if !strings.Contains(msg, "привязку публичного IP к ней не удалось подтвердить") ||
+							!strings.Contains(msg, "перепроверит принадлежность адреса") ||
+							!strings.Contains(msg, "ручной проверки") ||
+							!strings.Contains(errText, "привязка не подтверждена") {
+							t.Fatalf("RU answer missing honest unconfirmed FIP wording: msg=%q err=%q", msg, errText)
 						}
 					} else {
-						if !strings.Contains(msg, "checks whether the address can be released safely") || !strings.Contains(msg, "manual review") {
-							t.Fatalf("EN message missing honest FIP check wording: %s", msg)
+						if !strings.Contains(msg, "public IP attachment could not be confirmed") ||
+							!strings.Contains(msg, "re-verify ownership in the cloud") ||
+							!strings.Contains(msg, "manual review") ||
+							!strings.Contains(errText, "attachment is unconfirmed") {
+							t.Fatalf("EN answer missing honest unconfirmed FIP wording: msg=%q err=%q", msg, errText)
 						}
 					}
 					if cli {
@@ -1199,7 +1208,7 @@ func TestProvisionNoPublicIP_APIErrorAndHonestFIPNote(t *testing.T) {
 	}
 }
 
-func TestDestroyTargetPreview_UnconfirmedFIPBlocksAutoReleaseWarning(t *testing.T) {
+func TestDestroyTargetPreview_UnconfirmedFIPConditionalReverifyAndConsistentRule(t *testing.T) {
 	const (
 		vmID  = "00000000-0000-4000-8000-00000000aa02"
 		fipID = "00000000-0000-4000-8000-00000000bb02"
@@ -1219,21 +1228,41 @@ func TestDestroyTargetPreview_UnconfirmedFIPBlocksAutoReleaseWarning(t *testing.
 			}
 			prev := destroyTargetPreview(&provision.VM{ID: vmID, Name: "web", Status: "active"}, false, faultProject, true, true, rec, "", "", nil)
 			fipText, _ := prev["floating_ip"].(string)
-			for _, forbidden := range []string{"will be released", "будет освобождён"} {
-				if strings.Contains(fipText, forbidden) {
-					t.Fatalf("unconfirmed FIP preview promised release (%q): %q", forbidden, fipText)
+			ruleText, _ := prev["floating_ip_rule"].(string)
+			for _, forbidden := range []string{
+				"will be released:",
+				"будет освобождён:",
+				"automatic release is blocked",
+				"автоматическое освобождение заблокировано",
+				"evo releases a floating IP it made for this VM",
+				"evo освобождает floating IP, который сам создал для этой ВМ",
+			} {
+				if strings.Contains(fipText, forbidden) || strings.Contains(ruleText, forbidden) {
+					t.Fatalf("unconfirmed FIP preview used contradictory/unconditional wording (%q): floating_ip=%q floating_ip_rule=%q", forbidden, fipText, ruleText)
 				}
 			}
 			if !strings.Contains(fipText, fipID) {
 				t.Fatalf("preview missing FIP ID %s: %q", fipID, fipText)
 			}
 			if lang == "ru" {
-				if !strings.Contains(fipText, "не подтверждена") || !strings.Contains(fipText, "заблокировано") {
-					t.Fatalf("RU preview missing unconfirmed/blocked warning: %q", fipText)
+				if !strings.Contains(fipText, "привязка не подтверждена") ||
+					!strings.Contains(fipText, "перепроверит принадлежность") ||
+					!strings.Contains(fipText, "ручной проверки") {
+					t.Fatalf("RU floating_ip missing honest conditional wording: %q", fipText)
+				}
+				if !strings.Contains(ruleText, "привязка floating IP не подтверждена") ||
+					!strings.Contains(ruleText, "перепроверит принадлежность") {
+					t.Fatalf("RU floating_ip_rule not aligned with unconfirmed FIP: %q", ruleText)
 				}
 			} else {
-				if !strings.Contains(fipText, "unconfirmed") || !strings.Contains(fipText, "blocked") {
-					t.Fatalf("EN preview missing unconfirmed/blocked warning: %q", fipText)
+				if !strings.Contains(fipText, "binding unconfirmed") ||
+					!strings.Contains(fipText, "re-verify ownership") ||
+					!strings.Contains(fipText, "manual review") {
+					t.Fatalf("EN floating_ip missing honest conditional wording: %q", fipText)
+				}
+				if !strings.Contains(ruleText, "binding is unconfirmed") ||
+					!strings.Contains(ruleText, "re-verify ownership") {
+					t.Fatalf("EN floating_ip_rule not aligned with unconfirmed FIP: %q", ruleText)
 				}
 			}
 		})

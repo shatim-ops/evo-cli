@@ -521,9 +521,9 @@ func newRootCmd() *cobra.Command {
 			if cwd, err := stateDir(); err == nil && cmd.CommandPath() != "evo intent close" {
 				var notes []string
 				if flagDryRun {
-					notes = reg.PendingNotesReadOnly(cwd)
+					notes = reg.PendingNotesReadOnlyCLI(cwd)
 				} else {
-					notes = reg.PendingNotes(cwd)
+					notes = reg.PendingNotesCLI(cwd)
 				}
 				printWarnings(output.New(flagJSON, flagNoColor), notes)
 			}

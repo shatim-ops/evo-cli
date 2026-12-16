@@ -511,11 +511,16 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	var checks []DoctorCheck
 	hasAccessFile := false
 	sf, sfErr := state.Read(state.DefaultPath(root))
+	cliCaller := callerOf(ctx) != nil
+	var cliSnap *pendingAccessSnap
+	if cliCaller {
+		cliSnap = &pendingAccessSnap{cli: true}
+	}
 	var accessSnap *pendingAccessSnap
 	shownPaths := map[string]bool{}
 	activePendingPaths := map[string]bool{}
 	if sfErr == nil {
-		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths}
+		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths, cli: cliCaller}
 		if activeProject != "" && defaultEngine != nil {
 			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
 				if a.Path != "" {
@@ -580,7 +585,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			var err error
 			eng, err = s.engineForRecord(in.ProjectID)
 			if err != nil {
-				note, _ := s.pendingNote(in, nil)
+				note, _ := s.pendingNote(in, nil, cliSnap)
 				checks = append(checks, pendingCheck(CheckWarn, note))
 				continue
 			}
@@ -596,7 +601,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			if accessSnap != nil {
 				note, access = s.pendingNote(in, eng, accessSnap)
 			} else {
-				note, _ = s.pendingNote(in, nil)
+				note, _ = s.pendingNote(in, nil, cliSnap)
 			}
 			if access {
 				hasAccessFile = true
@@ -624,7 +629,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				if accessSnap != nil {
 					detail, access = s.pendingNote(in, eng, accessSnap)
 				} else {
-					detail, _ = s.pendingNote(in, nil)
+					detail, _ = s.pendingNote(in, nil, cliSnap)
 				}
 				if access {
 					hasAccessFile = true
@@ -653,7 +658,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		if accessSnap != nil {
 			detail, access = s.pendingNote(in, eng, accessSnap)
 		} else {
-			detail, _ = s.pendingNote(in, nil)
+			detail, _ = s.pendingNote(in, nil, cliSnap)
 		}
 		if access {
 			hasAccessFile = true
@@ -681,7 +686,6 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				hasAccessFile = true
 			}
 		}
-		cliCaller := callerOf(ctx) != nil
 		for _, m := range sf.LostFloatingIPs {
 			if !s.admitRecordProject(m.ProjectID) {
 				continue

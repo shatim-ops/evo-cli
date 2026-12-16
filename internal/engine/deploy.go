@@ -1999,11 +1999,11 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			return "", fipID, fipBoundElsewhereError(fipDisplay(fip), vmID)
 		}
 		if fipConfirmedOnVM(fip, fipID, vmID, ifaceID) {
-			if ip := firstNonEmpty(strings.TrimSpace(fip.IPAddress), knownIP); ip != "" {
+			if ip := strings.TrimSpace(fip.IPAddress); ip != "" {
 				return ip, fipID, nil
 			}
 			if detail, derr := cloud.GetVMDetail(ctx, vmID); derr == nil {
-				if ip, rerr := confirmFIPAddressInDetail(detail, vmID, fipID, "", false); rerr == nil && ip != "" {
+				if ip, rerr := confirmFIPAddressInDetail(detail, vmID, fipID, knownIP, false); rerr == nil && ip != "" {
 					return ip, fipID, nil
 				}
 			}
@@ -2027,6 +2027,8 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			fip = updated
 			if ip := trustedFIPAddress(fip, fipID); ip != "" {
 				knownIP = ip
+			} else if rawIP := strings.TrimSpace(fip.IPAddress); rawIP != "" && knownIP != "" && rawIP != knownIP {
+				knownIP = ""
 			}
 		}
 	}
@@ -2037,11 +2039,11 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 		return "", fipID, fipBoundElsewhereError(fipDisplay(fip), vmID)
 	}
 	if fipConfirmedOnVM(fip, fipID, vmID, ifaceID) {
-		if ip := firstNonEmpty(strings.TrimSpace(fip.IPAddress), knownIP); ip != "" {
+		if ip := strings.TrimSpace(fip.IPAddress); ip != "" {
 			return ip, fipID, nil
 		}
 		if detail, derr := cloud.GetVMDetail(ctx, vmID); derr == nil {
-			if ip, rerr := confirmFIPAddressInDetail(detail, vmID, fipID, "", false); rerr == nil && ip != "" {
+			if ip, rerr := confirmFIPAddressInDetail(detail, vmID, fipID, knownIP, false); rerr == nil && ip != "" {
 				return ip, fipID, nil
 			}
 		}
@@ -2712,6 +2714,7 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 	var observed *provision.FloatingIP
 	var observedDetail *provision.VMDetail
 	var observedOwned bool
+	var observedPrimaryConfirmed bool
 	var lastGetErr, lastDetailErr error
 	downConfirmCount := 0
 	detachingCount := 0
@@ -2727,6 +2730,7 @@ pollLoop:
 			observed = nil
 			observedDetail = nil
 			observedOwned = false
+			observedPrimaryConfirmed = false
 			downConfirmCount = 0
 			detachingCount = 0
 			unownedActiveCount = 0
@@ -2738,6 +2742,7 @@ pollLoop:
 			observed = f
 			observedDetail = nil
 			observedOwned = false
+			observedPrimaryConfirmed = false
 			fip = f
 			if fip.Name == "" {
 				fip.Name = origName
@@ -2787,11 +2792,12 @@ pollLoop:
 								observedOwned = false
 							} else if fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, primaryID) {
 								observedOwned = true
+								observedPrimaryConfirmed = true
 							}
-						} else if f.BoundInterfaceID() == "" && fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, "") {
+						} else if st != "down" && f.BoundInterfaceID() == "" && fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, "") {
 							observedOwned = true
 						}
-					} else if f.BoundInterfaceID() == "" && fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, "") {
+					} else if st != "down" && f.BoundInterfaceID() == "" && fipConfirmedOnVMAllowDown(f, expectedFIPID, vmID, "") {
 						observedOwned = true
 					}
 				}
@@ -2818,7 +2824,7 @@ pollLoop:
 				if detachingCount >= maxDetachingPolls || !hasBudgetForNextPoll(ctx, t.FIPPollInterval) {
 					return "", expectedFIPID, fipNotConfirmedError(observed, vmID)
 				}
-			case lastGetErr == nil && lastDetailErr == nil && observedOwned && st == "down":
+			case lastGetErr == nil && lastDetailErr == nil && observedOwned && observedPrimaryConfirmed && st == "down":
 				downConfirmCount++
 				detachingCount = 0
 				unownedActiveCount = 0
@@ -2841,6 +2847,7 @@ pollLoop:
 			observed = nil
 			observedDetail = nil
 			observedOwned = false
+			observedPrimaryConfirmed = false
 			downConfirmCount = 0
 			detachingCount = 0
 			unownedActiveCount = 0
@@ -2872,7 +2879,7 @@ pollLoop:
 		// bound to this exact VM; accept it only when the latest GET and
 		// ownership check both succeeded without error and enough consecutive
 		// clean "down" observations were collected.
-		if lastGetErr == nil && lastDetailErr == nil && observed.EffectiveState() == "down" && observedOwned && downConfirmedSufficient(ctx, downConfirmCount, t.FIPPollInterval) {
+		if lastGetErr == nil && lastDetailErr == nil && observed.EffectiveState() == "down" && observedOwned && observedPrimaryConfirmed && downConfirmedSufficient(ctx, downConfirmCount, t.FIPPollInterval) {
 			ip := strings.TrimSpace(observed.IPAddress)
 			if ip == "" {
 				resolved, rerr := confirmFIPAddressInDetail(observedDetail, vmID, expectedFIPID, expectedIP, false)
@@ -2954,11 +2961,12 @@ func trustedFIPAddress(f *provision.FloatingIP, expectedID string) string {
 	return strings.TrimSpace(f.IPAddress)
 }
 
-// trustedAttachFallbackIP returns a safe fallback IP for control GET reads
-// after AttachFloatingIP. It never uses an IP from a card without confirmed
-// resource identity (ID + state), and clears the fallback when PUT returns an
-// IP that disagrees with the previously known IP so control GET must confirm it.
-func trustedAttachFallbackIP(known, attached *provision.FloatingIP) string {
+// trustedAttachExpectedIP returns the previously known IP to cross-check
+// against the VM's primary interface when AttachFloatingIP or control GET
+// omits IPAddress. It is never used as a standalone success fallback: it only
+// constrains confirmFIPAddressOnVM, and clears the expectation when PUT
+// returns an IP that disagrees with the previously known IP.
+func trustedAttachExpectedIP(known, attached *provision.FloatingIP) string {
 	if known == nil {
 		return ""
 	}
@@ -3398,7 +3406,7 @@ func fipDisplay(fip *provision.FloatingIP) string {
 // confirmAttachedFIP performs a bounded number of control reads after an
 // incomplete or empty PUT response to verify that the floating IP is actually
 // bound to vmID (or its primary interface ifaceID) with a usable IP address.
-func (e *Engine) confirmAttachedFIP(ctx context.Context, fipID, label, vmID, ifaceID, fallbackIP string) (string, string, error) {
+func (e *Engine) confirmAttachedFIP(ctx context.Context, fipID, label, vmID, ifaceID, expectedIP string) (string, string, error) {
 	const maxConfirmReads = 3
 	var lastErr error
 	lastState := ""
@@ -3421,10 +3429,10 @@ func (e *Engine) confirmAttachedFIP(ctx context.Context, fipID, label, vmID, ifa
 			return "", fipID, fipBoundElsewhereError(label, vmID)
 		}
 		if fipConfirmedOnVM(cur, fipID, vmID, ifaceID) {
-			if ip := firstNonEmpty(strings.TrimSpace(cur.IPAddress), fallbackIP); ip != "" {
+			if ip := strings.TrimSpace(cur.IPAddress); ip != "" {
 				return ip, fipID, nil
 			}
-			if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fipID, "", false); rerr == nil && resolved != "" {
+			if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fipID, expectedIP, false); rerr == nil && resolved != "" {
 				return resolved, fipID, nil
 			}
 		}
@@ -3482,10 +3490,10 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 			// cloud actually bound this address to the target VM.
 			if ctx.Err() == nil {
 				if cur, gerr := e.Cloud.GetFloatingIP(ctx, fip.ID); gerr == nil && cur != nil && fipOwnerRefsConsistentWithVM(cur, vmID) && fipConfirmedOnVM(cur, fip.ID, vmID, iface.ID) {
-					if ip := firstNonEmpty(strings.TrimSpace(cur.IPAddress), trustedFIPAddress(fip, fip.ID)); ip != "" {
+					if ip := strings.TrimSpace(cur.IPAddress); ip != "" {
 						return ip, fip.ID, nil
 					}
-					if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fip.ID, "", false); rerr == nil && resolved != "" {
+					if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fip.ID, trustedFIPAddress(fip, fip.ID), false); rerr == nil && resolved != "" {
 						return resolved, fip.ID, nil
 					}
 				}
@@ -3503,16 +3511,16 @@ func (e *Engine) attachToPrimary(ctx context.Context, fip *provision.FloatingIP,
 		if attached != nil && (!fipOwnerRefsConsistentWithVM(attached, vmID) || fipBoundElsewhere(attached, vmID, iface.ID)) {
 			return "", fip.ID, fipBoundElsewhereError(label, vmID)
 		}
-		fallbackIP := trustedAttachFallbackIP(fip, attached)
+		expectedIP := trustedAttachExpectedIP(fip, attached)
 		if fipConfirmedOnVM(attached, fip.ID, vmID, iface.ID) {
-			if ip := firstNonEmpty(strings.TrimSpace(attached.IPAddress), fallbackIP); ip != "" {
+			if ip := strings.TrimSpace(attached.IPAddress); ip != "" {
 				return ip, fip.ID, nil
 			}
-			if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fip.ID, "", false); rerr == nil && resolved != "" {
+			if resolved, rerr := e.confirmFIPAddressOnVM(ctx, vmID, fip.ID, expectedIP, false); rerr == nil && resolved != "" {
 				return resolved, fip.ID, nil
 			}
 		}
-		return e.confirmAttachedFIP(ctx, fip.ID, label, vmID, iface.ID, fallbackIP)
+		return e.confirmAttachedFIP(ctx, fip.ID, label, vmID, iface.ID, expectedIP)
 	}
 	return "", fip.ID, noPrimaryInterfaceError(vmID, fip.ID)
 }

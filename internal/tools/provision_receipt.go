@@ -81,6 +81,7 @@ func doctorAccessFileNote() string {
 type pendingAccessSnap struct {
 	sf    *state.File
 	shown map[string]bool
+	cli   bool
 }
 
 // Return only receipts for this intent and the principal checking its project.
