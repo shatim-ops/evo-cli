@@ -140,6 +140,7 @@ func TestHistoryOutcome_OneReadingOfAnAnswer(t *testing.T) {
 		{"stack_destroy", `{"status":"destroyed","job_id":"j-1"}`, nil, history.Outcome{Result: history.Deleted, Kind: "stack", ResourceID: "j-1", JobID: "j-1"}},
 		{"stack_destroy", `{"status":"already_destroyed","job_id":"j-1"}`, nil, history.Outcome{Result: history.Deleted, Kind: "stack", ResourceID: "j-1", JobID: "j-1"}},
 		{"stack_destroy", `{"status":"deleting","job_id":"j-1"}`, nil, history.Outcome{Result: history.Unknown, Kind: "stack", ResourceID: "j-1", JobID: "j-1"}},
+		{"stack_destroy", `{"status":"cleanup_pending","job_id":"j-1","cleanup_pending":true}`, nil, history.Outcome{Result: history.Unknown, CleanupPending: true, Kind: "stack", ResourceID: "j-1", JobID: "j-1"}},
 		{"stack_destroy", `{"status":"destroy_failed","job_id":"j-1","reason":"API_ERROR"}`, nil, history.Outcome{Result: history.Unknown, Kind: "stack", ResourceID: "j-1", JobID: "j-1", Reason: "API_ERROR"}},
 		// 300-1: a call of a stack refused whole — a job_id mistyped —
 		// made nothing; 300-2: a job_id in the answer of a tool that is

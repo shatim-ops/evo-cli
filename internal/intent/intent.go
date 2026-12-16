@@ -781,9 +781,11 @@ func Open(dir string, in Intent) (Intent, error) {
 }
 
 func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, error) {
-	if err := config.MkdirPrivate(dir); err != nil {
+	intentsRoot, err := OpenIntentsRoot(dir)
+	if err != nil {
 		return Intent{}, notWritten(dir, err)
 	}
+	defer intentsRoot.Close()
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return Intent{}, notWritten(dir, err)
@@ -799,7 +801,7 @@ func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, erro
 	sort.Strings(in.Args)
 	sort.Strings(in.Parties)
 	if in.PID == os.Getpid() && !in.Ended && !in.Held {
-		f, err := in.lockOwner()
+		f, err := in.lockOwner(intentsRoot)
 		if err != nil {
 			return Intent{}, notWritten(dir, err)
 		}
@@ -810,7 +812,7 @@ func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, erro
 	if err := publish(in); err != nil {
 		if in.OpenedHere() {
 			releaseOwner(in)
-			remove(dir, in.ID, ".lock")
+			_ = removeInRoot(intentsRoot, dir, in.ID, ".lock")
 		}
 		return Intent{}, notWritten(dir, err)
 	}
@@ -823,10 +825,7 @@ func write(in Intent) error {
 	if in.Dir == "" || !validID(in.ID) {
 		return os.ErrInvalid
 	}
-	if err := config.MkdirPrivate(in.Dir); err != nil {
-		return err
-	}
-	intentsRoot, err := OpenExistingIntentsRoot(in.Dir)
+	intentsRoot, err := OpenIntentsRoot(in.Dir)
 	if err != nil {
 		return err
 	}
@@ -1658,18 +1657,4 @@ func removeInRoot(root *os.Root, dir, id, suffix string) error {
 		return nil
 	}
 	return err
-}
-
-// remove accepts only an ID of evo's form. The suffix is supplied by the
-// caller, never read from a receipt.
-func remove(dir, id, suffix string) {
-	if !validID(id) {
-		return
-	}
-	intentsRoot, err := OpenExistingIntentsRoot(dir)
-	if err != nil {
-		return
-	}
-	defer intentsRoot.Close()
-	_ = removeInRoot(intentsRoot, dir, id, suffix)
 }

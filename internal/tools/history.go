@@ -99,11 +99,18 @@ func historyOutcome(name string, args map[string]any, answer string, errFlag ...
 			out.Result, out.ResourceID, out.Reason = history.Error, "", clierrors.CodeConfirmationRequired
 			return out
 		}
+		if boolArg(res, "cleanup_pending", false) {
+			out.CleanupPending = true
+		}
 		switch status {
 		case "running", "done":
 			out.Result = history.Created
 		case "destroyed", "already_destroyed":
-			out.Result = history.Deleted
+			if out.CleanupPending {
+				out.Result = history.Unknown
+			} else {
+				out.Result = history.Deleted
+			}
 		default:
 			out.Result = history.Unknown
 		}

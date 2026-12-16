@@ -340,9 +340,14 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		// Network steps also reserve their own target: another stack or
 		// a direct create can address it while the outer job is running.
+		// Nested destroy isolates its callRecords so it never mutates the
+		// outer stack_destroy intent receipt.
 		depth, _ := ctx.Value(journalDepthKey{}).(int)
 		if depth > 1 {
 			if !networkCreate(t.Name) {
+				if t.Name == "destroy" {
+					ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
+				}
 				return next(ctx, args)
 			}
 			ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})

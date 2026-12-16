@@ -422,7 +422,7 @@ func (vm *stackVMBackend) cloud(t *testing.T, project string) stackLifecycleClou
 			vm.fake.fipBound = false
 			vm.fake.mu.Unlock()
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/floating-ips" || r.URL.Path == "/api/v1/interfaces" || strings.HasSuffix(r.URL.Path, "/rules")):
-			return consentJSON(http.StatusOK, "[]"), nil
+			return consentJSON(http.StatusOK, `{"items":[],"total":0}`), nil
 		}
 		if resp := vm.fake.answer(r); resp != nil {
 			return resp, nil
@@ -691,7 +691,7 @@ func TestStackDestroyConfirmsVMDeleteNotFound(t *testing.T) {
 					case r.Method == http.MethodGet && deletes.Load() == 0:
 						switch r.URL.Path {
 						case "/api/v1/security-groups", "/api/v1/interfaces", "/api/v1/floating-ips":
-							return consentJSON(http.StatusOK, "[]"), nil
+							return consentJSON(http.StatusOK, absent), nil
 						case "/api/v1/vms/" + target:
 							return consentJSON(http.StatusOK, card), nil
 						}

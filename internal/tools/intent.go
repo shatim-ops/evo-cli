@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -883,6 +884,38 @@ func isUnchangedDeploy(answer string) bool {
 	return a.DeployAction == "unchanged" && (a.Status == "ok" || a.Status == "unchanged")
 }
 
+// checkDestroyIntentsDir verifies that the project intents directory contains
+// no symlink or non-regular receipt boundary before running destructive VM or
+// floating IP cleanup.
+func (r *Registry) checkDestroyIntentsDir(ctx context.Context) error {
+	root, ok := r.stateDir()
+	if !ok {
+		return nil
+	}
+	var admit func(string) bool
+	if r.projectBound {
+		admit = r.admitRecordProject
+	}
+	dir := intent.Dir(root)
+	var pe *os.PathError
+	if _, err := intent.ReadRecordsContext(ctx, dir, admit); err != nil && errors.As(err, &pe) && errors.Is(pe.Err, os.ErrInvalid) {
+		if r.projectBound {
+			return clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.T("could not verify operation receipts: unsafe state directory boundary; nothing was deleted",
+					"не удалось проверить квитанции операций: небезопасная граница каталога состояния; ничего не удалено"),
+				i18n.T("Ask the server operator to inspect the intents directory before retrying destroy.",
+					"Попросите оператора проверить каталог квитанций перед повтором destroy."))
+		}
+		return clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.Tf("could not verify operation receipts in %q (%s); nothing was deleted",
+				"не удалось проверить квитанции операций в %q (%s); ничего не удалено", dir, quoteCloud(err.Error())),
+			i18n.T("Inspect the .evo/intents directory and remove any symlinks or invalid receipt files before retrying destroy.",
+				"Проверьте каталог .evo/intents и удалите симлинки или повреждённые файлы квитанций перед повтором destroy."),
+			err)
+	}
+	return nil
+}
+
 // hasRetainedFIPDestroyIntent returns retained floating IP information from
 // earlier incomplete destroy intents for this VM. On read errors it fails
 // closed with Retained=true, Unknown=true.
@@ -1127,7 +1160,7 @@ func targetMatchesCreateID(target string, c created, d deleteTarget, id string) 
 		return false
 	}
 	_, got, _ := strings.Cut(target, "=")
-	return got == id
+	return sameResourceID(got, id)
 }
 
 type createMatchKind int
@@ -1170,7 +1203,7 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 	// exact ID may close it — never another resource with the same name.
 	hasTargetID := hasCreateIDTarget(in.Target, c, d)
 	if in.AcceptedID != "" || hasTargetID {
-		if in.AcceptedID != "" && in.AcceptedID != out.ResourceID {
+		if in.AcceptedID != "" && !sameResourceID(in.AcceptedID, out.ResourceID) {
 			return createMatchNone
 		}
 		if hasTargetID && !targetMatchesCreateID(in.Target, c, d, out.ResourceID) {
@@ -1182,7 +1215,7 @@ func classifyCreateMatch(in intent.Intent, c created, d deleteTarget, out histor
 		return createMatchNone
 	}
 	if journalID != "" {
-		if journalID == out.ResourceID {
+		if sameResourceID(journalID, out.ResourceID) {
 			return createMatchExact
 		}
 		return createMatchNone
@@ -3975,7 +4008,11 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 	for k, v := range listedCheckArgs(in.Tool) {
 		listArgs[k] = v
 	}
-	text, isErr := h(ctx, listArgs)
+	listCtx := ctx
+	if !isCreate {
+		listCtx = provision.WithCompleteList(ctx)
+	}
+	text, isErr := h(listCtx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
 		return "", false, "", ""

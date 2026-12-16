@@ -4891,6 +4891,9 @@ func TestDoctor_HeldDestroyReceipt_IncompleteOrCaseMismatchedVMList(t *testing.T
 		docListCaseTargetLowerListUpper
 		docListCaseTargetMixedListLower
 		docListPage2HTTP400
+		docListBareEmptyArray
+		docListItemsWithoutTotal
+		docListItemsTotalWithError
 		docListValidWithoutVM
 	)
 
@@ -4942,6 +4945,33 @@ func TestDoctor_HeldDestroyReceipt_IncompleteOrCaseMismatchedVMList(t *testing.T
 		{
 			name:         "incomplete_second_page_http_400_keeps_held_receipt",
 			mode:         docListPage2HTTP400,
+			targetVMID:   vmID,
+			wantClosed:   false,
+			wantDeleted:  0,
+			wantLiveCnt:  1,
+			wantDocState: "warn",
+		},
+		{
+			name:         "bare_empty_array_keeps_held_receipt",
+			mode:         docListBareEmptyArray,
+			targetVMID:   vmID,
+			wantClosed:   false,
+			wantDeleted:  0,
+			wantLiveCnt:  1,
+			wantDocState: "warn",
+		},
+		{
+			name:         "items_without_total_keeps_held_receipt",
+			mode:         docListItemsWithoutTotal,
+			targetVMID:   vmID,
+			wantClosed:   false,
+			wantDeleted:  0,
+			wantLiveCnt:  1,
+			wantDocState: "warn",
+		},
+		{
+			name:         "items_total_zero_with_error_keeps_held_receipt",
+			mode:         docListItemsTotalWithError,
 			targetVMID:   vmID,
 			wantClosed:   false,
 			wantDeleted:  0,
@@ -5090,6 +5120,15 @@ func TestDoctor_HeldDestroyReceipt_IncompleteOrCaseMismatchedVMList(t *testing.T
 											}},
 											"total": 2,
 										})
+										return rec.Result(), nil
+									case docListBareEmptyArray:
+										_, _ = io.WriteString(rec, `[]`)
+										return rec.Result(), nil
+									case docListItemsWithoutTotal:
+										_, _ = io.WriteString(rec, `{"items":[]}`)
+										return rec.Result(), nil
+									case docListItemsTotalWithError:
+										_, _ = io.WriteString(rec, `{"items":[],"total":0,"error":"inventory unavailable"}`)
 										return rec.Result(), nil
 									case docListValidWithoutVM:
 										_ = json.NewEncoder(rec).Encode(map[string]any{

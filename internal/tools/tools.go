@@ -3553,6 +3553,9 @@ func destroyAnswer(p confirm.Preview, project string) string {
 // destroyLive is 'evo destroy': the engine shows its steps and asks at its
 // gate, with destroyAnswer as the preview (Caller).
 func (s *Registry) destroyLive(ctx context.Context, c *Caller) (string, bool) {
+	if err := s.checkDestroyIntentsDir(ctx); err != nil {
+		return failed(ctx, err, map[string]any{stateReadErrorField: true}), true
+	}
 	eng, err := s.engineFor(ctx, nil)
 	if err != nil {
 		return failed(ctx, err, nil), true
@@ -3718,6 +3721,23 @@ func logField(log string) map[string]any {
 	return map[string]any{"log": log}
 }
 
+type stackDestroyCleanupKey struct{}
+
+type stackDestroyCleanup struct {
+	prior engine.PriorRetainedFIP
+	final engine.PriorRetainedFIP
+}
+
+func withStackDestroyCleanup(ctx context.Context, prior engine.PriorRetainedFIP) (context.Context, *stackDestroyCleanup) {
+	st := &stackDestroyCleanup{prior: prior}
+	return context.WithValue(ctx, stackDestroyCleanupKey{}, st), st
+}
+
+func stackDestroyCleanupOf(ctx context.Context) *stackDestroyCleanup {
+	st, _ := ctx.Value(stackDestroyCleanupKey{}).(*stackDestroyCleanup)
+	return st
+}
+
 // planDestroyTargeted plans the delete of a specific VM by id or name
 // (D35), optionally releasing its floating IP and removing it from local
 // state. The VM is looked up before the gate: the preview names the
@@ -3726,6 +3746,9 @@ func logField(log string) map[string]any {
 // USAGE with the candidates, both without a question (release audit, R-03,
 // R-04, A-004).
 func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any, vmID, name string) (*Plan, error) {
+	if err := s.checkDestroyIntentsDir(ctx); err != nil {
+		return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
+	}
 	eng, err := s.engineFor(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -3891,7 +3914,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// An earlier delete recorded a retained floating IP for this VM:
 			// keep surfacing it on subsequent previews and retries until
 			// verified released, even after local deployment state is retired.
-			if prior := s.hasRetainedFIPDestroyIntent(ctx, projectID, vmID, name, eng); prior.Retained {
+			if sc := stackDestroyCleanupOf(ctx); sc != nil && sc.prior.Retained {
+				target, alreadyGone = &provision.VM{ID: vmID, Name: name}, true
+			} else if prior := s.hasRetainedFIPDestroyIntent(ctx, projectID, vmID, name, eng); prior.Retained {
 				target, alreadyGone = &provision.VM{ID: vmID, Name: name}, true
 			}
 		}
@@ -3903,46 +3928,50 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// cleanup of the allowed project's own recorded resources (e.g. evo FIP A
 	// and state.json) instead of closing history while leaving FIP A unreleased.
 	boundCleanupPending := false
-	if target == nil && s.projectBound && vmID != "" && idScan.canConfirmAbsence() && s.hasOpenDeleteForTarget(ctx, projectID, vmID, "", eng) {
-		unlockBound, lockErr := state.Lock(statePath)
-		if lockErr != nil {
-			return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
-		}
-		sfBound, sfErr := state.Read(statePath)
-		unlockBound()
-		if sfErr != nil {
-			return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
-		}
-		var rec state.DeploymentRecord
-		recorded := false
-		for _, d := range sfBound.Deployments {
-			if sameResourceID(d.VMID, vmID) {
-				recorded, rec = true, d
-				break
-			}
-		}
-		if stateHasUnresolvedDestroyAddressReceipts(sfBound, projectID, vmID, eng) {
-			boundCleanupPending = true
-		} else if recorded {
-			if projectscope.Canonical(engine.RecordedCleanupProject(sfBound, &rec)) != projectscope.Canonical(projectID) ||
-				eng.CheckDestroyReceipt(sfBound, &rec, projectID) != nil ||
-				eng.VisibleToThisKey(ctx, rec) != nil {
+	if target == nil && s.projectBound && vmID != "" && idScan.canConfirmAbsence() {
+		if sc := stackDestroyCleanupOf(ctx); sc != nil && sc.prior.Retained {
+			target, alreadyGone = &provision.VM{ID: vmID, Name: name}, true
+		} else if s.hasOpenDeleteForTarget(ctx, projectID, vmID, "", eng) {
+			unlockBound, lockErr := state.Lock(statePath)
+			if lockErr != nil {
 				return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
 			}
-			_, gerr := eng.Cloud.GetVM(ctx, vmID)
-			var ce *clierrors.CLIError
-			switch {
-			case stderrors.As(gerr, &ce) && (ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound):
-				target, alreadyGone = &provision.VM{ID: vmID, Name: rec.VMName}, true
-			case gerr != nil:
-				return answered(errAnswer(gerr, map[string]any{stateReadErrorField: true}), true), nil
-			default:
-				return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
-					i18n.Tf("VM %s is not in this project's VM list, but reading it by ID still returned a live VM; nothing was deleted and its local record is kept",
-						"ВМ %s нет в списке ВМ проекта, но чтение по ID всё ещё возвращает активную ВМ; ничего не удалено, локальная запись сохранена", vmID),
-					i18n.T("Wait a moment and repeat destroy once the cloud state converges.",
-						"Подождите немного и повторите destroy, когда состояние облака стабилизируется.")),
-					map[string]any{stateReadErrorField: true}), true), nil
+			sfBound, sfErr := state.Read(statePath)
+			unlockBound()
+			if sfErr != nil {
+				return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
+			}
+			var rec state.DeploymentRecord
+			recorded := false
+			for _, d := range sfBound.Deployments {
+				if sameResourceID(d.VMID, vmID) {
+					recorded, rec = true, d
+					break
+				}
+			}
+			if stateHasUnresolvedDestroyAddressReceipts(sfBound, projectID, vmID, eng) {
+				boundCleanupPending = true
+			} else if recorded {
+				if projectscope.Canonical(engine.RecordedCleanupProject(sfBound, &rec)) != projectscope.Canonical(projectID) ||
+					eng.CheckDestroyReceipt(sfBound, &rec, projectID) != nil ||
+					eng.VisibleToThisKey(ctx, rec) != nil {
+					return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
+				}
+				_, gerr := eng.Cloud.GetVM(ctx, vmID)
+				var ce *clierrors.CLIError
+				switch {
+				case stderrors.As(gerr, &ce) && (ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound):
+					target, alreadyGone = &provision.VM{ID: vmID, Name: rec.VMName}, true
+				case gerr != nil:
+					return answered(errAnswer(gerr, map[string]any{stateReadErrorField: true}), true), nil
+				default:
+					return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("VM %s is not in this project's VM list, but reading it by ID still returned a live VM; nothing was deleted and its local record is kept",
+							"ВМ %s нет в списке ВМ проекта, но чтение по ID всё ещё возвращает активную ВМ; ничего не удалено, локальная запись сохранена", vmID),
+						i18n.T("Wait a moment and repeat destroy once the cloud state converges.",
+							"Подождите немного и повторите destroy, когда состояние облака стабилизируется.")),
+						map[string]any{stateReadErrorField: true}), true), nil
+				}
 			}
 		}
 	}
@@ -4284,6 +4313,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	var priorRetainedFIP engine.PriorRetainedFIP
 	if !onlyRuleReceipts {
 		priorRetainedFIP = s.hasRetainedFIPDestroyIntent(ctx, projectID, target.ID, target.Name, eng)
+		if sc := stackDestroyCleanupOf(ctx); sc != nil && sc.prior.Retained {
+			priorRetainedFIP = priorRetainedFIP.Merge(sc.prior)
+		}
 	}
 	var plannedReleaseIDs, plannedReleaseIPs []string
 	if releaseIP && identifyErr == nil && keptFIP == "" && fipRec.FloatingIPID != "" {
@@ -5040,6 +5072,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 		}
 		setRetainedFIPFields(out, finalRetained)
+		if sc := stackDestroyCleanupOf(ctx); sc != nil {
+			sc.final = finalRetained
+		}
 		if unknownCleared {
 			out[unknownRetainedFIPClearedField] = true
 		}

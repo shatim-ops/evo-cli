@@ -5,13 +5,24 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // stack_destroy answered status=destroyed while the cloud was still
@@ -127,5 +138,305 @@ func TestStackStatus_DestroyedHasNoNextStep(t *testing.T) {
 	tl, _ := newTestServer(t).Lookup("stack_status")
 	if !strings.Contains(tl.Description, "status=deleting") {
 		t.Errorf("the stack_status description does not name the deleting outcome: %s", tl.Description)
+	}
+}
+
+// Regression test for stack_destroy handling nested destroy cleanup_pending:
+//
+//	(a) only evo-owned FIP A -> destroyed;
+//	(b) evo FIP A + user FIP B -> cleanup_pending, 0 DELETE on B, retry after
+//	    restart re-checks without a second DELETE VM and still 0 DELETE on B;
+//	(c) FIP inventory error -> cleanup_pending, after restart and FIP list
+//	    recovery retry finishes teardown as destroyed without a second DELETE VM.
+func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
+	const (
+		projA = "11111111-1111-4111-8111-111111111111"
+		vmID  = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa901"
+		ifA   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb901"
+		ifB   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbb902"
+		fipA  = "cccccccc-cccc-4ccc-8ccc-ccccccccc901"
+		fipB  = "cccccccc-cccc-4ccc-8ccc-ccccccccc902"
+		ipA   = "203.0.113.101"
+		ipB   = "203.0.113.102"
+	)
+
+	newReg := func(t *testing.T, cloud *provisionReceiptCloud, root string, bound bool) *Registry {
+		t.Helper()
+		r := New(func(overrides map[string]any) (*engine.Engine, error) {
+			proj := projA
+			if p, ok := overrides["ProjectID"].(string); ok && p != "" {
+				proj = p
+			}
+			return &engine.Engine{
+				Config: config.Config{
+					ProjectID: proj,
+					Region:    "z",
+					ImageID:   "img-1",
+					Flavor:    "lowcost10-1-1",
+					KeyID:     "key-stack-fip-1111",
+					Secret:    "secret-stack-fip-1111",
+				},
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: root,
+				Timings: engine.Timings{
+					DestroyPollInterval: 5 * time.Millisecond,
+					DestroyPollTimeout:  200 * time.Millisecond,
+					FIPRetryInterval:    5 * time.Millisecond,
+				},
+			}, nil
+		})
+		r.SetStateDir(root)
+		if bound {
+			r.SetProjectPolicy(projectscope.New([]string{projA}))
+		}
+		return r
+	}
+
+	callDestroy := func(t *testing.T, r *Registry, jobID string, confirmed bool) (map[string]any, string, bool) {
+		t.Helper()
+		args := map[string]any{"job_id": jobID}
+		if confirmed {
+			args["confirmed"] = true
+		}
+		text, isErr := r.handlers["stack_destroy"](context.Background(), args)
+		var out map[string]any
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatalf("unmarshal stack_destroy output (%v): %s", err, text)
+		}
+		return out, text, isErr
+	}
+
+	setupJob := func(t *testing.T, root string) *stack.Job {
+		t.Helper()
+		j := stack.Plan(stack.Manifest{Name: "fip-stack", VM: &stack.VMSpec{Name: "web"}})
+		j.ProjectID = projA
+		j.Status = "done"
+		j.Outputs["vm"] = vmID
+		j.Steps[0].Status = "done"
+		j.Steps[0].ResourceID = vmID
+		if err := j.Save(); err != nil {
+			t.Fatal(err)
+		}
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:           vmID,
+			VMID:         vmID,
+			VMName:       "web",
+			ProjectID:    projA,
+			VMIP:         ipA,
+			FloatingIPID: fipA,
+			Status:       "running",
+			CreatedAt:    time.Now(),
+			UpdatedAt:    time.Now(),
+		})
+		if err := state.Write(state.DefaultPath(root), sf); err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+
+	for _, mode := range []struct {
+		name  string
+		bound bool
+	}{
+		{name: "unrestricted", bound: false},
+		{name: "project_bound", bound: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("a_only_own_fip_A_destroys_cleanly", func(t *testing.T) {
+				stackHome(t)
+				root := t.TempDir()
+				cloud := newProvisionReceiptCloud()
+				cloud.vmsByProject[projA] = []*provision.VM{{
+					ID: vmID, Name: "web", Status: "active", FloatingIP: ipA,
+					InterfaceIDs:         []string{ifA},
+					InterfaceFloatingIPs: []provision.IfaceFloatingIP{{ID: fipA, IPAddress: ipA}},
+					AvailabilityZone:     &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+				}}
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+				}
+				cloud.ifacesByProject[projA] = []*provision.Interface{
+					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+				}
+				job := setupJob(t, root)
+				r := newReg(t, cloud, root, mode.bound)
+
+				out1, text1, err1 := callDestroy(t, r, job.ID, true)
+				if err1 || out1["status"] != stack.StatusDestroyed || out1["cleanup_pending"] == true {
+					t.Fatalf("call 1 want destroyed without cleanup_pending, got err=%v text=%s", err1, text1)
+				}
+				saved, err := stack.LoadJob(job.ID)
+				if err != nil || !saved.Destroyed() {
+					t.Fatalf("saved job want Destroyed(), got err=%v job=%+v", err, saved)
+				}
+				cloud.mu.Lock()
+				vmDels := cloud.deleteVMCalls
+				fipDels := slices.Clone(cloud.deletedFIPs)
+				cloud.mu.Unlock()
+				if vmDels != 1 || !slices.Equal(fipDels, []string{fipA}) {
+					t.Fatalf("deletes: vm=%d fips=%v, want vm=1 fips=[%s]", vmDels, fipDels, fipA)
+				}
+
+				// Repeat returns already_destroyed with no extra deletes.
+				out2, text2, err2 := callDestroy(t, r, job.ID, true)
+				if err2 || out2["status"] != "already_destroyed" {
+					t.Fatalf("call 2 want already_destroyed, got err=%v text=%s", err2, text2)
+				}
+			})
+
+			t.Run("b_fip_A_and_user_fip_B_keeps_cleanup_pending_and_preserves_B", func(t *testing.T) {
+				stackHome(t)
+				root := t.TempDir()
+				cloud := newProvisionReceiptCloud()
+				cloud.vmsByProject[projA] = []*provision.VM{{
+					ID: vmID, Name: "web", Status: "active", FloatingIP: ipA,
+					InterfaceIDs: []string{ifA, ifB},
+					InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+						{ID: fipA, IPAddress: ipA},
+						{ID: fipB, IPAddress: ipB},
+					},
+					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+				}}
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+				}
+				cloud.ifacesByProject[projA] = []*provision.Interface{
+					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+					{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+				}
+				job := setupJob(t, root)
+				r1 := newReg(t, cloud, root, mode.bound)
+
+				out1, text1, err1 := callDestroy(t, r1, job.ID, true)
+				if err1 || out1["status"] == stack.StatusDestroyed || out1["status"] == "already_destroyed" || out1["cleanup_pending"] != true {
+					t.Fatalf("call 1 want unfinished cleanup_pending=true, got err=%v text=%s", err1, text1)
+				}
+				if out1["next_tool"] != "stack_destroy" {
+					t.Fatalf("call 1 want next_tool=stack_destroy, got %s", text1)
+				}
+				if deleted, _ := out1["deleted"].([]any); len(deleted) != 0 {
+					t.Fatalf("call 1 must not classify cleanup_pending step as deleted: %s", text1)
+				}
+				saved1, err := stack.LoadJob(job.ID)
+				if err != nil || saved1.Destroyed() || !saved1.CleanupStillPending() || !slices.Equal(saved1.CleanupPending, []string{"vm"}) {
+					t.Fatalf("saved job after call 1 want CleanupStillPending([vm]), got err=%v job=%+v", err, saved1)
+				}
+				cloud.mu.Lock()
+				vmDels1 := cloud.deleteVMCalls
+				fipDels1 := slices.Clone(cloud.deletedFIPs)
+				cloud.mu.Unlock()
+				if vmDels1 != 1 || !slices.Equal(fipDels1, []string{fipA}) {
+					t.Fatalf("call 1 deletes: vm=%d fips=%v, want vm=1 fips=[%s] (0 DELETE on B)", vmDels1, fipDels1, fipA)
+				}
+				if !slices.Equal(saved1.CleanupState["vm"].RetainedFIPIDs, []string{fipB}) {
+					t.Fatalf("expected job.CleanupState[vm] to record user FIP B (%s), got %+v", fipB, saved1.CleanupState)
+				}
+
+				// Simulate restart: VM and FIP A are gone, user FIP B remains detached in project.
+				cloud.mu.Lock()
+				cloud.vmsByProject[projA] = nil
+				cloud.ifacesByProject[projA] = nil
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "available"},
+				}
+				cloud.mu.Unlock()
+
+				r2 := newReg(t, cloud, root, mode.bound)
+				prev2, prevText2, _ := callDestroy(t, r2, job.ID, false)
+				if prev2["status"] != "confirmation_required" {
+					t.Fatalf("retry preview after restart must ask again (not already_destroyed): %s", prevText2)
+				}
+				out2, text2, err2 := callDestroy(t, r2, job.ID, true)
+				if err2 || out2["status"] == stack.StatusDestroyed || out2["status"] == "already_destroyed" || out2["cleanup_pending"] != true {
+					t.Fatalf("call 2 after restart must keep cleanup_pending=true while user FIP B remains, got err=%v text=%s", err2, text2)
+				}
+				cloud.mu.Lock()
+				vmDels2 := cloud.deleteVMCalls
+				fipDels2 := slices.Clone(cloud.deletedFIPs)
+				cloud.mu.Unlock()
+				if vmDels2 != 1 {
+					t.Fatalf("call 2 must not issue a second DELETE VM: got %d", vmDels2)
+				}
+				if slices.Contains(fipDels2, fipB) || !slices.Equal(fipDels2, []string{fipA}) {
+					t.Fatalf("user FIP B must never be auto-deleted: fipDels=%v", fipDels2)
+				}
+			})
+
+			t.Run("c_fip_inventory_error_recovers_on_retry_without_second_delete_vm", func(t *testing.T) {
+				stackHome(t)
+				root := t.TempDir()
+				cloud := newProvisionReceiptCloud()
+				cloud.vmsByProject[projA] = []*provision.VM{{
+					ID: vmID, Name: "web", Status: "active", FloatingIP: ipA,
+					InterfaceIDs:         []string{ifA},
+					InterfaceFloatingIPs: []provision.IfaceFloatingIP{{ID: fipA, IPAddress: ipA}},
+					AvailabilityZone:     &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+				}}
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+				}
+				cloud.ifacesByProject[projA] = []*provision.Interface{
+					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+				}
+				cloud.listFIPsErr = clierrors.New(clierrors.CodeAPIError, "floating IP inventory temporarily unavailable", "")
+				job := setupJob(t, root)
+				r1 := newReg(t, cloud, root, mode.bound)
+
+				out1, text1, err1 := callDestroy(t, r1, job.ID, true)
+				if err1 || out1["status"] == stack.StatusDestroyed || out1["status"] == "already_destroyed" || out1["cleanup_pending"] != true {
+					t.Fatalf("call 1 with FIP inventory error want unfinished cleanup_pending=true, got err=%v text=%s", err1, text1)
+				}
+				if deleted, _ := out1["deleted"].([]any); len(deleted) != 0 {
+					t.Fatalf("call 1 with FIP inventory error must not list step in deleted: %s", text1)
+				}
+				saved1, err := stack.LoadJob(job.ID)
+				if err != nil || saved1.Destroyed() || !saved1.CleanupStillPending() {
+					t.Fatalf("saved job after call 1 want CleanupStillPending(), got err=%v job=%+v", err, saved1)
+				}
+				cloud.mu.Lock()
+				vmDels1 := cloud.deleteVMCalls
+				cloud.mu.Unlock()
+				if vmDels1 != 1 {
+					t.Fatalf("call 1 VM deletes = %d, want 1", vmDels1)
+				}
+
+				// Simulate restart + FIP inventory recovery (VM & FIP A are gone).
+				cloud.mu.Lock()
+				cloud.listFIPsErr = nil
+				cloud.vmsByProject[projA] = nil
+				cloud.ifacesByProject[projA] = nil
+				cloud.fipsByProject[projA] = nil
+				cloud.mu.Unlock()
+
+				r2 := newReg(t, cloud, root, mode.bound)
+				out2, text2, err2 := callDestroy(t, r2, job.ID, true)
+				if err2 || out2["status"] != stack.StatusDestroyed || out2["cleanup_pending"] == true {
+					t.Fatalf("call 2 after FIP inventory recovery want destroyed without cleanup_pending, got err=%v text=%s", err2, text2)
+				}
+				saved2, err := stack.LoadJob(job.ID)
+				if err != nil || !saved2.Destroyed() || saved2.CleanupStillPending() {
+					t.Fatalf("saved job after call 2 want Destroyed(), got err=%v job=%+v", err, saved2)
+				}
+				cloud.mu.Lock()
+				vmDels2 := cloud.deleteVMCalls
+				cloud.mu.Unlock()
+				if vmDels2 != 1 {
+					t.Fatalf("call 2 must not issue a second DELETE VM: got %d", vmDels2)
+				}
+				if left := intent.Pending(intent.Dir(root)); len(left) != 0 {
+					t.Fatalf("expected all intents closed after recovery, got %+v", left)
+				}
+
+				// Third call now returns already_destroyed.
+				out3, text3, err3 := callDestroy(t, r2, job.ID, true)
+				if err3 || out3["status"] != "already_destroyed" {
+					t.Fatalf("call 3 want already_destroyed, got err=%v text=%s", err3, text3)
+				}
+			})
+		})
 	}
 }

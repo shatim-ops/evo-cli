@@ -2841,12 +2841,26 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// deleting: async deletions the cloud accepted but has not finished
 		// (status "deleting" with an operation): Postgres takes ~5 min, so the
 		// answer must not read as if it were gone already (release audit, L-37).
-		var deleted, deleting, failed []string
+		var deleted, deleting, cleanupPending, failed []string
+		nextCleanupState := map[string]stack.StepCleanupState{}
 		confirmedDeleted := map[string]string{}
 		var vmDeletionUnverified bool
 		del := func(label, tool string, dargs map[string]any, ref string) {
 			dargs["confirmed"] = true
-			res, e := s.callTool(ctx, tool, dargs)
+			callCtx := ctx
+			var cleanupCapture *stackDestroyCleanup
+			if tool == "destroy" {
+				var prior engine.PriorRetainedFIP
+				if st, ok := job.CleanupState[label]; ok && (len(st.RetainedFIPIDs) > 0 || st.RetainedFIPUnknown) {
+					prior = engine.PriorRetainedFIP{
+						Retained: true,
+						IDs:      slices.Clone(st.RetainedFIPIDs),
+						Unknown:  st.RetainedFIPUnknown || len(st.RetainedFIPIDs) == 0,
+					}
+				}
+				callCtx, cleanupCapture = withStackDestroyCleanup(ctx, prior)
+			}
+			res, e := s.callTool(callCtx, tool, dargs)
 			status, _ := res["status"].(string)
 			if e != nil {
 				msg := e.Error()
@@ -2869,16 +2883,26 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					failed = append(failed, label+": "+msg)
 					return
 				}
-				status = "already_deleted"
-			}
-			switch status {
-			case "already_deleted":
-				if e != nil && s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
+				if s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
 					vmDeletionUnverified = true
 					failed = append(failed, label+": "+i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
 						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
 					return
 				}
+				status = "already_deleted"
+			}
+			if status != "deleting" && boolArg(res, "cleanup_pending", false) {
+				cleanupPending = append(cleanupPending, label)
+				if cleanupCapture != nil && cleanupCapture.final.Retained {
+					nextCleanupState[label] = stack.StepCleanupState{
+						RetainedFIPIDs:     slices.Clone(cleanupCapture.final.IDs),
+						RetainedFIPUnknown: cleanupCapture.final.Unknown || len(cleanupCapture.final.IDs) == 0,
+					}
+				}
+				return
+			}
+			switch status {
+			case "already_deleted":
 				deleted = append(deleted, label+" (already gone)")
 				confirmedDeleted[label] = ref
 			case "deleting":
@@ -2937,7 +2961,14 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// "destroyed" would hide it from the duplicate warning of stack_plan
 		// and read as gone (axis 3 of CLAUDE.md §6, D96). Calling stack_destroy
 		// again retries; what is gone already counts as deleted.
-		job.Status, job.Deleting = stack.TeardownStatus(deleting), deleting
+		job.Status = stack.TeardownStatus(deleting, cleanupPending)
+		job.Deleting = deleting
+		job.CleanupPending = cleanupPending
+		if len(nextCleanupState) > 0 {
+			job.CleanupState = nextCleanupState
+		} else {
+			job.CleanupState = nil
+		}
 		if len(failed) > 0 {
 			job.Status = "destroy_failed"
 		}
@@ -2956,12 +2987,20 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		if len(unresolved) > 0 {
 			out["unresolved"] = unresolved
 		}
+		if len(cleanupPending) > 0 {
+			out["cleanup_pending"] = true
+			out["cleanup_pending_steps"] = cleanupPending
+		}
 		if len(deleting) > 0 {
 			out["deleting"] = deleting
 			out["note"] = i18n.T("Deletion accepted; the resources in 'deleting' are still being removed by the cloud (minutes; Postgres ~5 min). Check them with pg_list, k8s_list, lb_list and the like before reusing their names.",
 				"Удаление принято; ресурсы из deleting облако ещё удаляет (минуты; Postgres — около 5 мин). Прежде чем занимать их имена, проверьте их через evo pg list, evo k8s list, evo lb list и подобные.")
 			// The same call checks them again and finishes what waits for
 			// them — a VM's floating IP and record (D69).
+			stackDestroyNext(out, id)
+		} else if len(cleanupPending) > 0 {
+			out["note"] = i18n.T("Cleanup is still pending for the resources in 'cleanup_pending_steps' (such as retained or unverified floating IPs). Inspect the cloud and repeat stack_destroy to re-check.",
+				"Уборка не завершена для ресурсов из cleanup_pending_steps (например, остались удержанные или непроверенные floating IP). Проверьте облако и повторите stack_destroy для перепроверки.")
 			stackDestroyNext(out, id)
 		} else if len(unresolved) > 0 {
 			out["note"] = i18n.T("Some steps have an unknown create outcome and were kept unresolved so billable resources that appear later can still be deleted. Check the cloud and repeat stack_destroy.",
@@ -2993,15 +3032,22 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 	// that the CLI's --yes, which calls this preview first, gets to the
 	// confirmed call that re-checks them, as MCP does (cloud-e2e 1.3.1).
 	if job.DeletionsPending() {
-		res := make([]map[string]any, 0, len(job.Deleting))
+		res := make([]map[string]any, 0, len(job.Deleting)+len(job.CleanupPending))
 		for _, st := range job.Steps {
-			if slices.Contains(job.Deleting, st.Key) {
+			switch {
+			case slices.Contains(job.Deleting, st.Key):
 				res = append(res, map[string]any{"step": st.Key, "status": "deleting", "id": job.Outputs[st.Key]})
+			case slices.Contains(job.CleanupPending, st.Key):
+				res = append(res, map[string]any{"step": st.Key, "status": "cleanup_pending", "id": job.Outputs[st.Key]})
 			}
 		}
-		out := map[string]any{"resources": res,
-			"message": i18n.Tf("stack %s is being deleted: the cloud is still deleting %d resource(s) listed in resources; stack_destroy checks them again and deletes what is left.",
-				"стек %s удаляется: облако ещё удаляет ресурсы (%d), перечисленные в resources; stack_destroy проверит их снова и удалит, что осталось.", id, len(res))}
+		msg := i18n.Tf("stack %s is being deleted: the cloud is still deleting %d resource(s) listed in resources; stack_destroy checks them again and deletes what is left.",
+			"стек %s удаляется: облако ещё удаляет ресурсы (%d), перечисленные в resources; stack_destroy проверит их снова и удалит, что осталось.", id, len(res))
+		if job.CleanupStillPending() && len(job.Deleting) == 0 {
+			msg = i18n.Tf("stack %s still has pending cleanup for %d resource(s) listed in resources; stack_destroy re-checks what is left without deleting user-owned resources.",
+				"у стека %s остаётся незавершённая уборка для ресурсов (%d), перечисленных в resources; stack_destroy перепроверит остаток без удаления пользовательских ресурсов.", id, len(res))
+		}
+		out := map[string]any{"resources": res, "message": msg}
 		if s.projectBound {
 			out["project_id"] = job.ProjectID
 		}

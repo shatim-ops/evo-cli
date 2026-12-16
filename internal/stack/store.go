@@ -238,6 +238,14 @@ type VMAccess struct {
 	Owner string `json:"owner"`
 }
 
+// StepCleanupState persists residual cleanup information (such as retained or
+// unverified floating IPs) across stack_destroy restarts so a retry can
+// re-check what remains without issuing a second VM deletion.
+type StepCleanupState struct {
+	RetainedFIPIDs     []string `json:"retained_fip_ids,omitempty"`
+	RetainedFIPUnknown bool     `json:"retained_fip_unknown,omitempty"`
+}
+
 type Job struct {
 	ID       string   `json:"id"`
 	Manifest Manifest `json:"manifest"`
@@ -259,35 +267,54 @@ type Job struct {
 	// accepted but not finished (Postgres, NLB, …): the job is not done
 	// with until a destroy finds them gone.
 	Deleting []string `json:"deleting,omitempty"`
+	// CleanupPending are the steps whose nested destroy finished deleting the
+	// primary resource (such as a VM) but left residual or unverified cleanup
+	// pending (such as a retained floating IP or a failed floating IP list).
+	CleanupPending []string `json:"cleanup_pending,omitempty"`
+	// CleanupState holds per-step continuation state (such as retained floating
+	// IP IDs or unknown FIP inventory) for steps in CleanupPending.
+	CleanupState map[string]StepCleanupState `json:"cleanup_state,omitempty"`
 }
 
 // Teardown states of a job. StatusDeleting: a stack_destroy deleted what
 // it could and the cloud is still deleting the steps in Deleting; the job
-// holds resources until a destroy finds them gone. StatusDestroyed: all of
-// them are gone. Jobs saved by 1.8.0-rc.1 and earlier say destroyed with
-// Deleting not empty: that is StatusDeleting (D96).
+// holds resources until a destroy finds them gone. StatusCleanupPending: the
+// primary resources were deleted, but residual cleanup (such as retained or
+// unverified floating IPs) remains pending. StatusDestroyed: all of them are
+// gone. Jobs saved by 1.8.0-rc.1 and earlier say destroyed with Deleting not
+// empty: that is StatusDeleting (D96).
 const (
-	StatusDeleting  = "deleting"
-	StatusDestroyed = "destroyed"
+	StatusDeleting       = "deleting"
+	StatusCleanupPending = "cleanup_pending"
+	StatusDestroyed      = "destroyed"
 )
 
 // TeardownStatus is the status a stack_destroy leaves: destroyed only when
-// nothing is still being deleted (axis 3 of CLAUDE.md §6).
-func TeardownStatus(deleting []string) string {
+// nothing is still being deleted and no cleanup remains pending (axis 3 of CLAUDE.md §6).
+func TeardownStatus(deleting, cleanupPending []string) string {
 	if len(deleting) > 0 {
 		return StatusDeleting
+	}
+	if len(cleanupPending) > 0 {
+		return StatusCleanupPending
 	}
 	return StatusDestroyed
 }
 
+// CleanupStillPending reports a teardown with pending residual cleanup.
+func (j *Job) CleanupStillPending() bool {
+	return j.Status == StatusCleanupPending || len(j.CleanupPending) > 0
+}
+
 // DeletionsPending reports a teardown the cloud has not finished.
 func (j *Job) DeletionsPending() bool {
-	return j.Status == StatusDeleting || (j.Status == StatusDestroyed && len(j.Deleting) > 0)
+	return j.Status == StatusDeleting || j.Status == StatusCleanupPending ||
+		(j.Status == StatusDestroyed && (len(j.Deleting) > 0 || len(j.CleanupPending) > 0))
 }
 
 // Destroyed reports a teardown that is finished: nothing of the job is left.
 func (j *Job) Destroyed() bool {
-	return j.Status == StatusDestroyed && len(j.Deleting) == 0
+	return j.Status == StatusDestroyed && len(j.Deleting) == 0 && len(j.CleanupPending) == 0
 }
 
 // Planned reports a job stack_plan made and stack_apply has not started.
@@ -307,12 +334,12 @@ func (j *Job) Failed() bool { return j.Status == "error" }
 // are deleted at once, so a job being deleted holds them no more; a failed
 // deletion (destroy_failed) may still hold them.
 func (j *Job) SecretsDeleted() bool {
-	return j.Status == StatusDestroyed || j.Status == StatusDeleting
+	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == StatusCleanupPending
 }
 
 // TornDown reports a job stack_destroy has run on, finished or not.
 func (j *Job) TornDown() bool {
-	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == "destroy_failed"
+	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == StatusCleanupPending || j.Status == "destroy_failed"
 }
 
 // --- Persistence ---
@@ -953,7 +980,11 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 	// (D96; delta audit Fable 1.8.0, FB180-15).
 	status := j.Status
 	if j.DeletionsPending() {
-		status = StatusDeleting
+		if j.CleanupStillPending() && len(j.Deleting) == 0 {
+			status = StatusCleanupPending
+		} else {
+			status = StatusDeleting
+		}
 	}
 	out := map[string]any{
 		"job_id":  j.ID,
@@ -987,8 +1018,14 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 	if j.Error != "" {
 		out["error"] = j.Error
 	}
-	if j.DeletionsPending() {
+	if len(j.Deleting) > 0 || (j.DeletionsPending() && !j.CleanupStillPending()) {
 		out["deleting"] = j.Deleting
+	}
+	if j.CleanupStillPending() {
+		out["cleanup_pending"] = true
+		if len(j.CleanupPending) > 0 {
+			out["cleanup_pending_steps"] = j.CleanupPending
+		}
 	}
 	// What a step met and how many creates it used: a step that stays
 	// pending or ends in error says why (G130-04, D41) in details, as text;
