@@ -1131,6 +1131,42 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return nil
 		})
 	}
+	onFIPConflict := func(vmID, fipID string, owned bool) error {
+		if fipID == "" {
+			return nil
+		}
+		uerr := state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(sf *state.File) error {
+			updatedRec := false
+			if old := sf.FindDeployment(vmID); old != nil {
+				if admits := s.sameRecordProject(plan.ProjectID); admits == nil || admits(old.ProjectID) {
+					if owned {
+						old.FloatingIPID = fipID
+						old.FloatingIPOwned = true
+						old.FloatingIPExternal = false
+						old.PendingFloatingIPID = ""
+					} else if old.FloatingIPID == "" {
+						old.PendingFloatingIPID = fipID
+						old.FloatingIPExternal = true
+					}
+					old.FloatingIPConflict = true
+					old.UpdatedAt = time.Now()
+					updatedRec = true
+				}
+			}
+			if !updatedRec {
+				for i := range sf.LostFloatingIPs {
+					if sf.LostFloatingIPs[i].ID == fipID && projectscope.Canonical(sf.LostFloatingIPs[i].ProjectID) == projectscope.Canonical(plan.ProjectID) {
+						sf.LostFloatingIPs[i].Conflict = true
+					}
+				}
+			}
+			return nil
+		})
+		if uerr != nil && s.projectBound {
+			return state.UnavailableError(uerr)
+		}
+		return uerr
+	}
 	freshLostFIPs := func() ([]state.LostFloatingIP, error) {
 		path := state.DefaultPath(eng.StateDir)
 		unlock, err := state.LockWait(path, stateLockWait)
@@ -1194,6 +1230,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			OnFIPReserveStart:   onFIPReserveStart,
 			OnFIPReserveRefused: onFIPReserveRefused,
 			OnFIPCreated:        onFIPCreated,
+			OnFIPConflict:       onFIPConflict,
 			PollInterval:        eng.Timings.VMPollInterval,
 			RefreshAuth:         refreshAuth,
 			FreshLostFIPs:       freshLostFIPs,
@@ -1253,6 +1290,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			OnFIPReserveStart:   onFIPReserveStart,
 			OnFIPReserveRefused: onFIPReserveRefused,
 			OnFIPCreated:        onFIPCreated,
+			OnFIPConflict:       onFIPConflict,
 			PollInterval:        eng.Timings.VMPollInterval,
 			RefreshAuth:         refreshAuth,
 			FreshLostFIPs:       freshLostFIPs,
@@ -1286,7 +1324,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		var fields map[string]any
 		if res != nil && res.VMID != "" {
 			if !earlySaveFailed && !res.LostCreate {
-				if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, "creating", access.fileID); rerr != nil {
+				recStatus := "creating"
+				if res.Status == "running" && res.FloatingIPConflict {
+					recStatus = "running"
+				}
+				if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, recStatus, access.fileID); rerr != nil {
 					if s.projectBound {
 						rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
 					}
@@ -1294,6 +1336,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				}
 			}
 			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if res.FloatingIPID != "" {
+				fields["floating_ip_id"] = res.FloatingIPID
+			} else if res.PendingFloatingIPID != "" && res.FloatingIPConflict {
+				fields["floating_ip_id"] = res.PendingFloatingIPID
+			}
 			if note := strings.TrimSpace(access.note()); note != "" {
 				fields["note"] = note
 			}

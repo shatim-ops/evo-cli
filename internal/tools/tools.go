@@ -4665,6 +4665,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	}
 	lostPreviewKey := destroyTargetLostPreviewKey(statePath, projectID, target.ID, previewReleaseIP)
 	lostPreviewSig := destroyTargetLostPreviewSig(trackedRequests)
+	savedLostSig, _ := sf.DestroyLostApproval(projectID, target.ID, previewReleaseIP)
 	buildPreview := func(pctx context.Context) (map[string]any, error) {
 		var fipDecision engine.DestroyFIPPreviewDecision
 		switch {
@@ -4782,9 +4783,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		return preview, nil
 	}
 	plan := &Plan{
-		PreviewOf:  buildPreview,
-		PreviewKey: lostPreviewKey,
-		PreviewSig: lostPreviewSig,
+		PreviewOf:        buildPreview,
+		PreviewKey:       lostPreviewKey,
+		PreviewSig:       lostPreviewSig,
+		PreviewAnchorSig: savedLostSig,
 		PreviewChangedWarning: i18n.T(
 			"Floating IP create receipts for this VM changed after the previous preview. Review the updated preview and confirm again.",
 			"Квитанции создания floating IP для этой ВМ изменились после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.",
@@ -4824,6 +4826,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		var preDeleteFIPConflictErr error
 		approvedVMName := firstNonEmptyStr(fipRec.VMName, target.Name)
 		approvedRequests := slices.Clone(trackedRequests)
+		approvedLostSig := lostPreviewSig
 		previewBlocked := s.takeDestroyLostBlocked(ctx, lostPreviewKey, lostPreviewSig)
 		deleteVM := func() error {
 			// This binding is available only while the VM still exists. Keep
@@ -4915,6 +4918,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return err
 				}
 			}
+			approvedLostSig = destroyTargetLostPreviewSig(approvedRequests)
+			if lostPreviewKey != "" && approvedLostSig != "" {
+				if err := checkpointDestroyLostApproval(statePath, projectID, target.ID, releaseIP, approvedLostSig); err != nil {
+					return err
+				}
+			}
 			if alreadyGone || strings.EqualFold(target.Status, "deleting") {
 				// Nothing to delete in the cloud, or the delete of an earlier
 				// call still going: Cloud.ru refuses another DELETE then with
@@ -4961,6 +4970,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				// (D26).
 				alreadyGone = true
 			} else if engine.IsNotDeletableYet(err) {
+				if priorSig, ok := confirmedPreviewSig(ctx); ok && lostPreviewKey != "" {
+					s.rememberPreviewSig(ctx, lostPreviewKey, priorSig)
+				} else if lostPreviewKey != "" && approvedLostSig != "" {
+					s.rememberPreviewSig(ctx, lostPreviewKey, approvedLostSig)
+				}
+				if len(previewBlocked) > 0 && lostPreviewKey != "" && approvedLostSig != "" {
+					s.rememberDestroyLostBlocked(ctx, lostPreviewKey, approvedLostSig, previewBlocked)
+				}
 				// Cloud.ru refused the delete in the VM's state: the state it
 				// reads in and the way out, as the CLI destroy (QA H1/H4,
 				// #558), API_ERROR as docs/exit-codes.md has it (QA-6).
@@ -4979,6 +4996,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			} else {
 				if priorSig, ok := confirmedPreviewSig(ctx); ok && lostPreviewKey != "" {
 					s.rememberPreviewSig(ctx, lostPreviewKey, priorSig)
+				} else if lostPreviewKey != "" && approvedLostSig != "" {
+					s.rememberPreviewSig(ctx, lostPreviewKey, approvedLostSig)
+				}
+				if len(previewBlocked) > 0 && lostPreviewKey != "" && approvedLostSig != "" {
+					s.rememberDestroyLostBlocked(ctx, lostPreviewKey, approvedLostSig, previewBlocked)
 				}
 				return errAnswer(fmt.Errorf(i18n.T("delete VM: %w", "удаление ВМ: %w"), err), fields), true
 			}
@@ -5002,17 +5024,23 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				defer cancel()
 			}
 			if gone, lastStatus := eng.WaitVMGone(waitCtx, target.ID); !gone {
+				if lostPreviewKey != "" && approvedLostSig != "" {
+					s.rememberPreviewSig(ctx, lostPreviewKey, approvedLostSig)
+					if len(previewBlocked) > 0 {
+						s.rememberDestroyLostBlocked(ctx, lostPreviewKey, approvedLostSig, previewBlocked)
+					}
+				}
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
-					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, args), false
+					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, args), false
 				}
 				// The delete was accepted, but the VM is still listed: its
 				// floating IP stays attached and its ports may still serve.
 				// The record stays (destroying, with the FIP) and nothing
 				// else is released until a re-run sees the VM gone; the
 				// answer is partial, not ok (release audit, A-005, L-11).
-				return s.destroyUnconfirmed(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, args), true
+				return s.destroyUnconfirmed(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, args), true
 			}
 		}
 
@@ -5092,12 +5120,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			rel, miss, ids, unapproved, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, approvedRequests)
 			unconfirmedIDs = ids
 			extraUnapproved = unapproved
-			if extraUnapproved && lostPreviewKey != "" && lostPreviewSig != "" {
-				// Re-anchor the prior approved receipt snapshot so a subsequent
-				// confirmed=true call without a fresh preview cannot silently
-				// release the newly arrived or modified receipts.
-				s.rememberPreviewSig(ctx, lostPreviewKey, lostPreviewSig)
-			}
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
 			}
@@ -5130,6 +5152,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		// billed: then it stays "destroying" with the FIP, for the next destroy.
 		var rules sgrules.CloseResult
 		var receiptPending bool
+		var nextLostSig string
+		if extraUnapproved {
+			nextLostSig = approvedLostSig
+		}
 		stateErr := state.Update(statePath, stateLockWait, func(sf *state.File) error {
 			// release_ip=false cannot settle a previous create or its receipt.
 			// Re-read under the lock before retiring the deployment.
@@ -5196,6 +5222,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				rec.VMIP = firstNonEmptyStr(fipRec.VMIP, rec.VMIP)
 				rec.UpdatedAt = time.Now()
 				sf.UpsertDeployment(rec)
+				if !extraUnapproved {
+					nextLostSig = destroyTargetLostPreviewSig(floatingip.Of(sf, projectID, firstNonEmptyStr(fipRec.VMName, target.Name), target.ID))
+				}
+				if nextLostSig != "" {
+					sf.SetDestroyLostApproval(projectID, target.ID, releaseIP, nextLostSig)
+				}
 				return nil
 			}
 			for _, id := range ids {
@@ -5205,8 +5237,17 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				}
 				sgrules.Retire(sf, id)
 			}
+			sf.ClearDestroyLostApproval(projectID, target.ID)
 			return nil
 		})
+		if (fipLeft || extraPending || receiptPending) && nextLostSig == "" {
+			nextLostSig = approvedLostSig
+		}
+		if nextLostSig != "" && lostPreviewKey != "" {
+			// Re-anchor the approved receipt snapshot across partial retries so
+			// newly arrived or modified receipts require a fresh preview.
+			s.rememberPreviewSig(ctx, lostPreviewKey, nextLostSig)
+		}
 
 		out := map[string]any{
 			"status":     "ok",
@@ -5422,6 +5463,7 @@ func checkpointTargetAddress(eng *engine.Engine, path string, expected *state.De
 		// Save the contradicted decision before DELETE can detach the address.
 		// Its digest includes the original project field, including an empty one.
 		current.FloatingIPResolutions = proved.FloatingIPResolutions
+		current.FloatingIPConflict = current.FloatingIPConflict || proved.FloatingIPConflict
 		current.LegacyFloatingIPPending = true
 		current.Status = "destroying"
 		return state.Write(path, sf)
@@ -5757,8 +5799,8 @@ func fipRetainedAnswer(err error, fip *provision.FloatingIP, fileID string) stri
 // An explicit release_ip choice follows the retry: its default
 // release_ip=true would release the address the user kept (Cursor review of
 // PR #89).
-func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
-	recorded, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
+func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, args map[string]any) string {
+	recorded, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig)
 	msg := i18n.Tf("Cloud.ru accepted deletion of VM %q but it is still listed. Its floating IP and port rules have been kept.",
 		"Cloud.ru принял запрос на удаление ВМ %q, но ВМ по-прежнему в списке. Её floating IP и правила портов сохранены.", target.ID)
 	check := s.checkVMHint(ctx, target.ID)
@@ -5787,8 +5829,8 @@ func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID 
 // is being deleted, its floating IP and record stay (markDestroying), and
 // the next step is the same call, which waits for it and then releases the
 // rest.
-func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP bool, args map[string]any) string {
-	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP)
+func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, args map[string]any) string {
+	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig)
 	// The preview predates DELETE. Prefer a state observed since acceptance.
 	if vmStatus == "" && ctx.Err() == nil {
 		readCtx, cancel := callCtx(ctx)
@@ -5830,11 +5872,23 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 	return toJSON(out)
 }
 
+func checkpointDestroyLostApproval(path, projectID, vmID string, releaseIP bool, sig string) error {
+	if path == "" || vmID == "" || sig == "" {
+		return nil
+	}
+	sf, err := state.Read(path)
+	if err != nil {
+		return err
+	}
+	sf.SetDestroyLostApproval(projectID, vmID, releaseIP, sig)
+	return state.Write(path, sf)
+}
+
 // markDestroying marks the record of target destroying, with its floating
 // IP when keepFIP, or records it so when only its floating IP was found:
 // a re-run after the VM is gone releases what it held. recorded: a record
 // holds it now.
-func markDestroying(statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP bool) (recorded bool, _ error) {
+func markDestroying(statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string) (recorded bool, _ error) {
 	now := time.Now()
 	stateErr := state.Update(statePath, stateLockWait, func(sf *state.File) error {
 		marked := false
@@ -5864,6 +5918,9 @@ func markDestroying(statePath, projectID string, target *provision.VM, fipRec *s
 				FloatingIPConflict: fipRec.FloatingIPConflict,
 				VMIP:               fipRec.VMIP, ProjectID: projectID, CreatedBy: fipRec.CreatedBy, CreatedAt: now, UpdatedAt: now,
 				LegacyFloatingIPPending: fipRec.LegacyFloatingIPPending})
+		}
+		if approvedLostSig != "" {
+			sf.SetDestroyLostApproval(projectID, target.ID, releaseIP, approvedLostSig)
 		}
 		recorded = marked || keepFIP
 		return nil

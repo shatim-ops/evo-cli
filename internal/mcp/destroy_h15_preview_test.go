@@ -1699,3 +1699,222 @@ func TestDestroyTargeted_UnapprovedLostFloatingIPAddedDuringDeleteVM(t *testing.
 		})
 	}
 }
+
+type preDeletePrimaryFIPStdioCloud struct {
+	lostFIPDestroyCloud
+	fipID            string
+	preview404       bool
+	preDeleteCard    *provision.FloatingIP
+	postDeleteCard   *provision.FloatingIP
+	getFIPCalls      int
+	vmDeleted        bool
+	onBeforeDeleteVM func()
+}
+
+func (c *preDeletePrimaryFIPStdioCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != c.fipID {
+		return nil, clerrors.Wrap(clerrors.CodeNotFound, "floating IP not found", "", &provision.StatusError{
+			Status: http.StatusNotFound,
+			Body:   `{"code":"floating_ip_not_found","message":"floating IP not found"}`,
+		})
+	}
+	c.getFIPCalls++
+	if c.vmDeleted {
+		cp := *c.postDeleteCard
+		return &cp, nil
+	}
+	if c.preview404 && c.getFIPCalls == 1 {
+		return nil, clerrors.Wrap(clerrors.CodeNotFound, "floating IP not found", "", &provision.StatusError{
+			Status: http.StatusNotFound,
+			Body:   `{"code":"floating_ip_not_found","message":"floating IP not found"}`,
+		})
+	}
+	cp := *c.preDeleteCard
+	return &cp, nil
+}
+
+func (c *preDeletePrimaryFIPStdioCloud) DeleteVMInProject(ctx context.Context, id, project string) error {
+	c.mu.Lock()
+	hook := c.onBeforeDeleteVM
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	err := c.lostFIPDestroyCloud.DeleteVMInProject(ctx, id, project)
+	if err == nil {
+		c.mu.Lock()
+		c.vmDeleted = true
+		cp := *c.postDeleteCard
+		c.fips = []*provision.FloatingIP{&cp}
+		c.mu.Unlock()
+	}
+	return err
+}
+
+func TestDestroyTargeted_PrimaryFIPPreDeleteNATAndForeignAvailable_Stdio(t *testing.T) {
+	const (
+		projectID = "00000000-0000-4000-8000-000000000001"
+		vmID      = "00000000-0000-4000-8000-0000000000e5"
+		otherVMID = "00000000-0000-4000-8000-0000000000e6"
+		fipID     = "00000000-0000-4000-8000-0000000000f5"
+		fipIP     = "203.0.113.196"
+	)
+
+	cases := []struct {
+		name          string
+		preview404    bool
+		wantKeepPrev  bool
+		preDeleteCard *provision.FloatingIP
+	}{
+		{
+			name:         "preview_404_predelete_nat_postdelete_available",
+			preview404:   true,
+			wantKeepPrev: false,
+			preDeleteCard: &provision.FloatingIP{
+				ID:         fipID,
+				Name:       "fip-" + vmID,
+				IPAddress:  fipIP,
+				State:      "in_use",
+				NATGateway: json.RawMessage(`{"id":"nat-gw-1"}`),
+			},
+		},
+		{
+			name:         "preview_nat_predelete_nat_postdelete_available",
+			preview404:   false,
+			wantKeepPrev: true,
+			preDeleteCard: &provision.FloatingIP{
+				ID:         fipID,
+				Name:       "fip-" + vmID,
+				IPAddress:  fipIP,
+				State:      "in_use",
+				NATGateway: json.RawMessage(`{"id":"nat-gw-1"}`),
+			},
+		},
+		{
+			name:         "predelete_available_foreign_vm_postdelete_available",
+			preview404:   false,
+			wantKeepPrev: true,
+			preDeleteCard: &provision.FloatingIP{
+				ID:        fipID,
+				Name:      "fip-" + vmID,
+				IPAddress: fipIP,
+				State:     "available",
+				VM:        json.RawMessage(`{"id":"` + otherVMID + `"}`),
+			},
+		},
+		{
+			name:         "predelete_available_foreign_iface_postdelete_available",
+			preview404:   false,
+			wantKeepPrev: true,
+			preDeleteCard: &provision.FloatingIP{
+				ID:        fipID,
+				Name:      "fip-" + vmID,
+				IPAddress: fipIP,
+				State:     "available",
+				Interface: json.RawMessage(`{"id":"iface-foreign-1","vm_id":"` + otherVMID + `"}`),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			statePath := state.DefaultPath(dir)
+			sf := &state.File{
+				Version: state.CurrentVersion,
+				Deployments: []state.DeploymentRecord{{
+					ID:              vmID,
+					VMID:            vmID,
+					VMName:          "evo-predelete-mcp",
+					VMIP:            fipIP,
+					FloatingIPID:    fipID,
+					FloatingIPOwned: true,
+					ProjectID:       projectID,
+					Status:          "running",
+					CreatedAt:       time.Now().Add(-time.Hour),
+					UpdatedAt:       time.Now(),
+				}},
+			}
+			if err := state.Write(statePath, sf); err != nil {
+				t.Fatal(err)
+			}
+
+			preCopy := *tc.preDeleteCard
+			postCopy := provision.FloatingIP{
+				ID:        fipID,
+				Name:      "fip-" + vmID,
+				IPAddress: fipIP,
+				State:     "available",
+			}
+			cloud := &preDeletePrimaryFIPStdioCloud{
+				lostFIPDestroyCloud: lostFIPDestroyCloud{
+					destroyPreviewCloud: destroyPreviewCloud{
+						vm: &provision.VM{ID: vmID, Name: "evo-predelete-mcp", Status: "active", FloatingIP: fipIP, CreatedAt: time.Now().Add(-time.Hour)},
+					},
+					fips: []*provision.FloatingIP{&preCopy},
+				},
+				fipID:          fipID,
+				preview404:     tc.preview404,
+				preDeleteCard:  &preCopy,
+				postDeleteCard: &postCopy,
+			}
+			var sawConflictBeforeDeleteVM bool
+			var sawFIPIDBeforeDeleteVM string
+			cloud.onBeforeDeleteVM = func() {
+				sfBefore, err := state.Read(statePath)
+				if err != nil {
+					t.Errorf("read state before DELETE VM: %v", err)
+					return
+				}
+				if active := sfBefore.ActiveDeployment(); active != nil {
+					sawConflictBeforeDeleteVM = active.FloatingIPConflict
+					sawFIPIDBeforeDeleteVM = active.FloatingIPID
+				}
+			}
+
+			s := provisionServerAt(dir, cloud)
+			prev, prevErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !prevErr || prev["status"] != "confirmation_required" {
+				t.Fatalf("preview = %v (isErr=%v), want confirmation_required", prev, prevErr)
+			}
+			if tc.wantKeepPrev {
+				fipText, _ := prev["floating_ip"].(string)
+				if !strings.Contains(fipText, "will be kept") || strings.Contains(fipText, "will be released") {
+					t.Fatalf("preview floating_ip = %q, want will be kept without release", fipText)
+				}
+			}
+
+			for run := 1; run <= 2; run++ {
+				execAns, execErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+				if execErr || execAns["status"] != "partial" || execAns["cleanup_pending"] != true {
+					t.Fatalf("run %d: destroy = %v (isErr=%v), want status=partial cleanup_pending=true", run, execAns, execErr)
+				}
+				if got := cloud.fipDeletes(); len(got) != 0 {
+					t.Fatalf("run %d: FIP deletes = %v, want 0", run, got)
+				}
+				if run == 1 {
+					if !sawConflictBeforeDeleteVM || sawFIPIDBeforeDeleteVM != fipID {
+						t.Fatalf("before DELETE VM: FloatingIPConflict=%v FloatingIPID=%q, want true and %q", sawConflictBeforeDeleteVM, sawFIPIDBeforeDeleteVM, fipID)
+					}
+				}
+				sfAfter, err := state.Read(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				active := sfAfter.ActiveDeployment()
+				if active == nil || active.FloatingIPID != fipID || !active.FloatingIPConflict {
+					t.Fatalf("run %d: retained record = %+v, want FloatingIPID=%q FloatingIPConflict=true", run, active, fipID)
+				}
+			}
+		})
+	}
+}

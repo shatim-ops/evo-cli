@@ -422,6 +422,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		}
 		sgrules.Retire(stateFile, id)
 	}
+	if !ipPending && extraErr == nil && len(remaining) == 0 {
+		stateFile.ClearDestroyLostApproval(e.projectOf(active), vmID)
+	}
 	if uncheckedErr != nil {
 		e.Printer.Warning(UncheckedRules(uncheckedErr))
 	}
@@ -1660,7 +1663,12 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			// exact VM.
 			ownedOrFree = unconfirmedFIPDeletable(fip, rec.VMID)
 		}
-		cardConflict, _ := fipCardConflictsWithRecord(fip, rec)
+		var cardConflict bool
+		if rec.Status == "destroying" {
+			cardConflict, _ = fipCardConflictsWithRecord(fip, rec)
+		} else {
+			cardConflict, _ = fipPreDeleteCardConflict(fip, rec)
+		}
 		if cardConflict {
 			rec.FloatingIPConflict = true
 		}
@@ -1712,11 +1720,13 @@ func IsFloatingIPDeleting(err error) bool {
 
 // CheckFIPCardConflictBeforeDelete checks the recorded floating IP cloud card
 // before DELETE VM strictly as a prohibition (or already-absent confirmation):
-// a pre-existing conflict (such as status=in_use/active without confirmed
-// structural VM binding, or an address mismatch) is captured and persisted in
-// state.json before VM deletion can transition the card to available. Callers
-// must persist rec before sending DELETE VM, and releaseFloatingIP always reads
-// a fresh card after DELETE VM before any DELETE FIP attempt.
+// a pre-existing conflict (such as NAT gateway ownership, foreign VM or
+// interface binding even on an available card, status=in_use/active without
+// confirmed structural VM binding, or an address mismatch) is captured and
+// persisted in state.json before VM deletion can transition the card to
+// available. Callers must persist rec before sending DELETE VM, and
+// releaseFloatingIP always reads a fresh card after DELETE VM before any
+// DELETE FIP attempt.
 func (e *Engine) CheckFIPCardConflictBeforeDelete(ctx context.Context, rec *state.DeploymentRecord) (alreadyGone bool, err error) {
 	if rec == nil || rec.FloatingIPID == "" || rec.FloatingIPConflict || e.Cloud == nil {
 		return false, nil
@@ -1725,10 +1735,10 @@ func (e *Engine) CheckFIPCardConflictBeforeDelete(ctx context.Context, rec *stat
 	if floatingip.ServiceNotFound(err) {
 		return true, nil
 	}
-	if err != nil || fip == nil || fip.ID != rec.FloatingIPID || fip.OnNATGateway() {
+	if err != nil || fip == nil || fip.ID != rec.FloatingIPID {
 		return false, nil
 	}
-	if conflict, reason := fipCardConflictsWithRecord(fip, rec); conflict {
+	if conflict, reason := fipPreDeleteCardConflict(fip, rec); conflict {
 		rec.FloatingIPConflict = true
 		return false, clerrors.Wrap(clerrors.CodeAPIError, reason, "", errFloatingIPReleaseUnconfirmed)
 	}
@@ -1941,6 +1951,27 @@ func requireFIPProvenance(rec *state.DeploymentRecord) bool {
 // state (normalized across State and Status, matching preview and execution).
 func fipIsDeleting(f *provision.FloatingIP) bool {
 	return f != nil && DeletingState(f.EffectiveState())
+}
+
+// fipPreDeleteCardConflict reports whether a floating IP cloud card read before
+// DELETE VM (or on an initial release attempt) contradicts automatic release
+// for rec: NAT gateway ownership, foreign or inconsistent VM/interface binding
+// regardless of card state (including available), recorded IP mismatch, or
+// in_use/active without confirmed structural binding to rec.VMID.
+func fipPreDeleteCardConflict(f *provision.FloatingIP, rec *state.DeploymentRecord) (bool, string) {
+	if f == nil || rec == nil {
+		return false, ""
+	}
+	if f.OnNATGateway() {
+		return true, i18n.T("floating IP belongs to a NAT gateway — automatic release is blocked",
+			"floating IP принадлежит NAT-шлюзу — автоматическое освобождение заблокировано")
+	}
+	boundToTarget := rec.VMID != "" && f.BoundTo(rec.VMID) && fipOwnerRefsConsistentWithVM(f, rec.VMID)
+	if f.Bound() && !boundToTarget {
+		return true, i18n.T("floating IP is bound to another resource — automatic release is blocked",
+			"floating IP привязан к другому ресурсу — автоматическое освобождение заблокировано")
+	}
+	return fipCardConflictsWithRecord(f, rec)
 }
 
 // fipCardConflictsWithRecord reports whether a floating IP cloud card

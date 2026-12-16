@@ -57,6 +57,7 @@ type Plan struct {
 	// confirmation_required preview instead of executing on changed names.
 	PreviewKey            string
 	PreviewSig            string
+	PreviewAnchorSig      string
 	PreviewChangedWarning string
 	// PreviewDeferCheck, when true, tells the gate to keep remembering
 	// PreviewSig on unconfirmed previews, but defer comparing priorSig to
@@ -145,6 +146,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
 			sig, status := r.checkPreviewSigWithToken(ctx, p.PreviewKey, previewToken)
+			if status == previewSigAbsent && p.PreviewAnchorSig != "" {
+				sig, status = p.PreviewAnchorSig, previewSigValid
+			}
 			switch status {
 			case previewSigValid:
 				priorSig, hasPriorSig = sig, true

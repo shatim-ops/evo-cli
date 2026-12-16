@@ -229,8 +229,16 @@ type File struct {
 	// evidence references for unresolved Engine.Deploy attempt receipts.
 	DeployAttemptResolutions []FloatingIPResolution `json:"deploy_attempt_resolutions,omitempty"`
 
-	pendingAccess map[string]accessAttempt
-	pendingDeploy map[string]deployAttempt
+	pendingAccess        map[string]accessAttempt
+	pendingDeploy        map[string]deployAttempt
+	destroyLostApprovals map[string]destroyLostApproval
+}
+
+type destroyLostApproval struct {
+	ProjectID string `json:"project_id"`
+	VMID      string `json:"vm_id"`
+	ReleaseIP bool   `json:"release_ip"`
+	Sig       string `json:"sig"`
 }
 
 // LostFloatingIP records a create that may have reached the cloud.

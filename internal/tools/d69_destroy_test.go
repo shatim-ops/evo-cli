@@ -128,3 +128,274 @@ func checkDestroyAnswersDeletingWithTheNextStep(t *testing.T) {
 		t.Errorf("record left: %+v", a)
 	}
 }
+
+func TestD69_DestroyDeletingPreservesApprovedLostFloatingIPs(t *testing.T) {
+	t.Run("unchanged_lost_fips_complete_via_next_args", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cloud, dir, r, vmID := destroyWorld(t)
+			statePath := state.DefaultPath(dir)
+			extraID := faultID(0xc1)
+			extraName := "web-lost-unchanged"
+			attempt := "evo-fip-d69-unchanged"
+
+			cloud.mu.Lock()
+			cloud.fips = append(cloud.fips, faultFIP{
+				ID:          extraID,
+				Name:        extraName,
+				Description: attempt,
+				IP:          "203.0.113.141",
+				State:       "available",
+			})
+			cloud.mu.Unlock()
+			if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+				sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
+					ID:          extraID,
+					Name:        extraName,
+					Attempt:     attempt,
+					ProjectID:   faultProject,
+					VMName:      "web",
+					VMID:        vmID,
+					RequestedAt: time.Now().Add(-time.Minute),
+				})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Preview then confirm -> deleting with next_args.
+			prevText, prevErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+			if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
+				t.Fatalf("preview: isErr=%v text=%s", prevErr, prevText)
+			}
+			delText, delErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+			delAns := decode(t, delText)
+			if delErr || delAns["status"] != "deleting" {
+				t.Fatalf("first destroy: isErr=%v text=%s", delErr, delText)
+			}
+			nextArgs, _ := delAns["next_args"].(map[string]any)
+			if nextArgs["vm_id"] != vmID || nextArgs["confirmed"] != true {
+				t.Fatalf("next_args = %v", nextArgs)
+			}
+
+			// Repeat next_args while still deleting -> still deleting, 0 FIP deletes.
+			repText, repErr := r.handlers["destroy"](context.Background(), nextArgs)
+			if repErr || decode(t, repText)["status"] != "deleting" {
+				t.Fatalf("repeat while deleting: isErr=%v text=%s", repErr, repText)
+			}
+			cloud.mu.Lock()
+			for _, f := range cloud.fips {
+				if f.ID == extraID && f.deleted {
+					cloud.mu.Unlock()
+					t.Fatalf("extra FIP deleted while VM still deleting")
+				}
+			}
+			for i := range cloud.vms {
+				cloud.vms[i].gone = true
+			}
+			cloud.mu.Unlock()
+
+			// VM gone, LostFloatingIPs unchanged -> next_args finishes cleanly without extra preview.
+			doneText, doneErr := r.handlers["destroy"](context.Background(), nextArgs)
+			doneAns := decode(t, doneText)
+			if doneErr || (doneAns["status"] != "ok" && doneAns["status"] != "already_deleted") {
+				t.Fatalf("finish via next_args: isErr=%v text=%s", doneErr, doneText)
+			}
+			cloud.mu.Lock()
+			extraDeleted := false
+			for _, f := range cloud.fips {
+				if f.ID == extraID && f.deleted {
+					extraDeleted = true
+				}
+			}
+			cloud.mu.Unlock()
+			if !extraDeleted {
+				t.Fatalf("approved extra FIP %s was not released on completion", extraID)
+			}
+			sfAfter, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sfAfter.LostFloatingIPs) != 0 || len(sfAfter.ActiveDeployments()) != 0 {
+				t.Fatalf("state after completion = %+v, want empty", sfAfter)
+			}
+		})
+	})
+
+	for _, tc := range []struct {
+		name        string
+		freshReg    bool
+		mutateState func(t *testing.T, statePath, vmID, fipID, fipName, attempt string)
+		initialMark bool
+	}{
+		{
+			name:        "new_receipt_between_deleting_and_next_args_same_registry",
+			freshReg:    false,
+			initialMark: false,
+			mutateState: func(t *testing.T, statePath, vmID, fipID, fipName, attempt string) {
+				t.Helper()
+				if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+					sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
+						ID:          fipID,
+						Name:        fipName,
+						Attempt:     attempt,
+						ProjectID:   faultProject,
+						VMName:      "web",
+						VMID:        vmID,
+						RequestedAt: time.Now().Add(-30 * time.Second),
+					})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:        "new_receipt_between_deleting_and_next_args_restarted_registry",
+			freshReg:    true,
+			initialMark: false,
+			mutateState: func(t *testing.T, statePath, vmID, fipID, fipName, attempt string) {
+				t.Helper()
+				if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+					sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
+						ID:          fipID,
+						Name:        fipName,
+						Attempt:     attempt,
+						ProjectID:   faultProject,
+						VMName:      "web",
+						VMID:        vmID,
+						RequestedAt: time.Now().Add(-30 * time.Second),
+					})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:        "answered_flipped_between_deleting_and_next_args",
+			freshReg:    false,
+			initialMark: true,
+			mutateState: func(t *testing.T, statePath, vmID, fipID, fipName, attempt string) {
+				t.Helper()
+				if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+					for i := range sf.LostFloatingIPs {
+						sf.LostFloatingIPs[i].Answered = true
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cloud, dir, r, vmID := destroyWorld(t)
+				statePath := state.DefaultPath(dir)
+				extraID := faultID(0xc2)
+				extraName := "web-lost-changed"
+				attempt := "evo-fip-d69-changed"
+
+				cloud.mu.Lock()
+				cloud.fips = append(cloud.fips, faultFIP{
+					ID:          extraID,
+					Name:        extraName,
+					Description: attempt,
+					IP:          "203.0.113.142",
+					State:       "available",
+				})
+				cloud.mu.Unlock()
+				if tc.initialMark {
+					if err := state.Update(statePath, time.Second, func(sf *state.File) error {
+						sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
+							ID:          extraID,
+							Name:        extraName,
+							Attempt:     attempt,
+							ProjectID:   faultProject,
+							VMName:      "web",
+							VMID:        vmID,
+							RequestedAt: time.Now().Add(-time.Minute),
+							Answered:    false,
+						})
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// Preview + confirm -> deleting with next_args.
+				prevText, prevErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+				if !prevErr || decode(t, prevText)["status"] != "confirmation_required" {
+					t.Fatalf("preview: isErr=%v text=%s", prevErr, prevText)
+				}
+				delText, delErr := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+				delAns := decode(t, delText)
+				if delErr || delAns["status"] != "deleting" {
+					t.Fatalf("first destroy: isErr=%v text=%s", delErr, delText)
+				}
+				nextArgs, _ := delAns["next_args"].(map[string]any)
+
+				// Mutate LostFloatingIPs between deleting and next_args, and mark VM gone.
+				tc.mutateState(t, statePath, vmID, extraID, extraName, attempt)
+				cloud.mu.Lock()
+				for i := range cloud.vms {
+					cloud.vms[i].gone = true
+				}
+				cloud.mu.Unlock()
+
+				reg := r
+				if tc.freshReg {
+					timings := provisionTimings()
+					timings.DestroyPollInterval = time.Millisecond
+					timings.DestroyPollTimeout = time.Hour
+					reg = budgetComputeRegistry(t, cloud, dir, timings)
+					budgeted(reg)
+				}
+
+				// Calling next_args must require a fresh preview and release 0 unapproved FIPs.
+				staleText, staleErr := reg.handlers["destroy"](context.Background(), nextArgs)
+				staleAns := decode(t, staleText)
+				if !staleErr || staleAns["status"] != "confirmation_required" {
+					t.Fatalf("changed LostFloatingIPs via next_args: isErr=%v text=%s, want confirmation_required", staleErr, staleText)
+				}
+				cloud.mu.Lock()
+				for _, f := range cloud.fips {
+					if f.ID == extraID && f.deleted {
+						cloud.mu.Unlock()
+						t.Fatalf("unapproved extra FIP %s was deleted without fresh preview", extraID)
+					}
+				}
+				cloud.mu.Unlock()
+				sfMid, err := state.Read(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sfMid.LostFloatingIPs) != 1 {
+					t.Fatalf("unapproved receipt should remain on disk, got %+v", sfMid.LostFloatingIPs)
+				}
+
+				// Fresh preview + confirm finishes cleanly and releases the now-approved FIP.
+				prev2Text, prev2Err := reg.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+				if !prev2Err || decode(t, prev2Text)["status"] != "confirmation_required" {
+					t.Fatalf("preview2: isErr=%v text=%s", prev2Err, prev2Text)
+				}
+				doneText, doneErr := reg.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+				doneAns := decode(t, doneText)
+				if doneErr || (doneAns["status"] != "ok" && doneAns["status"] != "already_deleted") {
+					t.Fatalf("finish after fresh preview: isErr=%v text=%s", doneErr, doneText)
+				}
+				cloud.mu.Lock()
+				extraDeleted := false
+				for _, f := range cloud.fips {
+					if f.ID == extraID && f.deleted {
+						extraDeleted = true
+					}
+				}
+				cloud.mu.Unlock()
+				if !extraDeleted {
+					t.Fatalf("approved extra FIP %s was not released after fresh preview+confirm", extraID)
+				}
+			})
+		})
+	}
+}

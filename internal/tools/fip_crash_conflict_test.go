@@ -779,6 +779,41 @@ type nestedNoStateConflictCloud struct {
 	*conflict404Cloud
 	includeNestedNoState bool
 	nestedOnlyAfterFIP   bool
+	onBeforeSGCall       func()
+	onBeforeGetFIP       func()
+	sgCalls              int
+}
+
+func (c *nestedNoStateConflictCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	hook := c.onBeforeGetFIP
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return c.conflict404Cloud.GetFloatingIP(ctx, id)
+}
+
+func (c *nestedNoStateConflictCloud) ListSecurityGroupRules(ctx context.Context, sgID string) ([]*provision.SGRule, error) {
+	c.mu.Lock()
+	c.sgCalls++
+	hook := c.onBeforeSGCall
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return c.conflict404Cloud.ListSecurityGroupRules(ctx, sgID)
+}
+
+func (c *nestedNoStateConflictCloud) AddSecurityGroupRule(ctx context.Context, projectID, sgID string, rule provision.SGRule) (*provision.SGRule, error) {
+	c.mu.Lock()
+	c.sgCalls++
+	hook := c.onBeforeSGCall
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return c.conflict404Cloud.AddSecurityGroupRule(ctx, projectID, sgID, rule)
 }
 
 func (c *nestedNoStateConflictCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
@@ -916,6 +951,9 @@ func TestDeployApply_NestedFIPNoEffectiveState_ConflictSurvives404(t *testing.T)
 // original ID and keep the plan. On call 2, when GET FIP returns 404, total
 // writes must remain strictly 1 POST VM and 1 POST FIP (0 second POST FIPs).
 func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
 	for _, tc := range []struct {
 		name        string
 		fipState    string
@@ -928,106 +966,246 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 		{name: "direct_get_other_iface", fipState: "other_iface", withNested: false, planSuffix: "13", fipIDOffset: 0x23},
 		{name: "direct_get_nat_gateway", fipState: "nat_gw", withNested: false, planSuffix: "14", fipIDOffset: 0x24},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			origFIPID := faultID(tc.fipIDOffset)
-			otherVMID := faultID(0xe0 + tc.fipIDOffset - 0x20)
-			fc := &faultCloud{}
-			base := &conflict404Cloud{
-				faultCloud: fc,
-				fipID:      origFIPID,
-				fipState:   tc.fipState,
-				otherVMID:  otherVMID,
-			}
-			cloud := &nestedNoStateConflictCloud{
-				conflict404Cloud:     base,
-				includeNestedNoState: tc.withNested,
-				nestedOnlyAfterFIP:   true,
-			}
-			r, dir := faultToolsRegistryOver(t, cloud)
-
-			plan := &deployplan.Plan{
-				PlanID:    "plan-aa11bb22cc" + tc.planSuffix,
-				CreatedAt: time.Now().Add(-time.Minute),
-				ExpiresAt: time.Now().Add(time.Hour),
-				ProjectID: faultProject,
-				VM: deployplan.VMSpec{
-					Name:   "qa-vm",
-					Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
-					Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
-					Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
-					Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
-				},
-				Network: deployplan.NetworkSpec{
-					SubnetID:        faultSubnet,
-					SecurityGroupID: faultSG,
-					FloatingIP:      true,
-				},
-				SSH:        deployplan.SSHSpec{Login: "user1"},
-				PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
-				MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
-			}
-			if err := deployplan.Save(dir, plan); err != nil {
-				t.Fatal(err)
-			}
-
-			// Step 1: creates VM and calls POST /floating-ips; immediate verification
-			// read sees full card conflict and must persist FloatingIPConflict=true.
-			text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{
-				"plan_id":   plan.PlanID,
-				"confirmed": true,
-			})
-			if !isErr1 {
-				t.Fatalf("step 1 unexpectedly succeeded: %s", text1)
-			}
-			if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
-				t.Fatalf("step 1 dropped plan: %v", err)
-			}
-			sf1, err := state.Read(state.DefaultPath(dir))
-			if err != nil || len(sf1.Deployments) != 1 || sf1.Deployments[0].FloatingIPID != origFIPID || !sf1.Deployments[0].FloatingIPConflict {
-				t.Fatalf("step 1 state = %+v (%v), want FloatingIPID=%q and FloatingIPConflict=true", sf1, err, origFIPID)
-			}
-
-			// Step 2: GET FIP now returns 404 (and detail no longer lists the FIP).
-			// Retry must send 0 second POST FIPs and preserve origFIPID, conflict, and plan.
-			base.mu.Lock()
-			base.fipState = "gone"
-			cloud.includeNestedNoState = false
-			base.mu.Unlock()
-
-			r2, _ := faultToolsRegistryOverDir(t, cloud, dir)
-			text2, isErr2 := r2.handlers["deploy_apply"](context.Background(), map[string]any{
-				"plan_id":   plan.PlanID,
-				"confirmed": true,
-			})
-			if !isErr2 {
-				t.Fatalf("step 2 unexpectedly succeeded: %s", text2)
-			}
-			var ans2 map[string]any
-			_ = json.Unmarshal([]byte(text2), &ans2)
-			if ans2["reason"] != clierrors.CodeVMProvisionFailed || ans2["floating_ip_id"] != origFIPID {
-				t.Fatalf("step 2 answer = %s, want VM_PROVISION_FAILED with floating_ip_id=%q", text2, origFIPID)
-			}
-			vmCreates := 0
-			for _, call := range fc.callLog() {
-				if call == "CreateVM" {
-					vmCreates++
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			t.Run(tc.name+"/"+lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				origFIPID := faultID(tc.fipIDOffset)
+				otherVMID := faultID(0xe0 + tc.fipIDOffset - 0x20)
+				fc := &faultCloud{}
+				base := &conflict404Cloud{
+					faultCloud: fc,
+					fipID:      origFIPID,
+					fipState:   tc.fipState,
+					otherVMID:  otherVMID,
 				}
-			}
-			if vmCreates != 1 {
-				t.Fatalf("total CreateVM calls = %d, want 1 (calls=%v)", vmCreates, fc.callLog())
-			}
-			if base.fipCreates != 1 {
-				t.Fatalf("total CreateFloatingIP calls = %d (%v), want 1 (0 second POST FIPs)", base.fipCreates, base.createdFIPIDs)
-			}
-			if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
-				t.Fatalf("step 2 dropped plan: %v", err)
-			}
-			sf2, err := state.Read(state.DefaultPath(dir))
-			if err != nil || len(sf2.Deployments) != 1 || sf2.Deployments[0].FloatingIPID != origFIPID || !sf2.Deployments[0].FloatingIPConflict {
-				t.Fatalf("step 2 state = %+v (%v), want original FloatingIPID=%q and FloatingIPConflict=true preserved", sf2, err, origFIPID)
-			}
-		})
+				cloud := &nestedNoStateConflictCloud{
+					conflict404Cloud:     base,
+					includeNestedNoState: tc.withNested,
+					nestedOnlyAfterFIP:   true,
+				}
+				r, dir := faultToolsRegistryOver(t, cloud)
+
+				var sawConflictBeforeSG bool
+				var sawFIPIDBeforeSG string
+				var sgHookRan bool
+				cloud.onBeforeSGCall = func() {
+					if sgHookRan {
+						return
+					}
+					sgHookRan = true
+					sfNow, rerr := state.Read(state.DefaultPath(dir))
+					if rerr != nil {
+						t.Errorf("read state before SG call: %v", rerr)
+						return
+					}
+					if len(sfNow.Deployments) == 1 {
+						sawFIPIDBeforeSG = sfNow.Deployments[0].FloatingIPID
+						sawConflictBeforeSG = sfNow.Deployments[0].FloatingIPConflict
+					}
+				}
+
+				plan := &deployplan.Plan{
+					PlanID:    "plan-aa11bb22cc" + tc.planSuffix,
+					CreatedAt: time.Now().Add(-time.Minute),
+					ExpiresAt: time.Now().Add(time.Hour),
+					ProjectID: faultProject,
+					VM: deployplan.VMSpec{
+						Name:   "qa-vm",
+						Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+						Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+						Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+						Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+					},
+					Network: deployplan.NetworkSpec{
+						SubnetID:        faultSubnet,
+						SecurityGroupID: faultSG,
+						FloatingIP:      true,
+					},
+					Ports:      []int{80},
+					SSH:        deployplan.SSHSpec{Login: "user1"},
+					PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+					MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+				}
+				if err := deployplan.Save(dir, plan); err != nil {
+					t.Fatal(err)
+				}
+
+				// Step 1: creates VM and calls POST /floating-ips; immediate verification
+				// read sees full card conflict and must persist FloatingIPConflict=true
+				// BEFORE the next cloud operation (security groups).
+				text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{
+					"plan_id":   plan.PlanID,
+					"confirmed": true,
+				})
+				if !isErr1 {
+					t.Fatalf("step 1 unexpectedly succeeded: %s", text1)
+				}
+				if !sgHookRan || !sawConflictBeforeSG || sawFIPIDBeforeSG != origFIPID {
+					t.Fatalf("before SG call: sgHookRan=%v FloatingIPConflict=%v FloatingIPID=%q, want true, true, %q", sgHookRan, sawConflictBeforeSG, sawFIPIDBeforeSG, origFIPID)
+				}
+				var ans1 map[string]any
+				if err := json.Unmarshal([]byte(text1), &ans1); err != nil {
+					t.Fatalf("step 1 unmarshal: %v\n%s", err, text1)
+				}
+				errMsg1, _ := ans1["error"].(string)
+				note1, _ := ans1["note"].(string)
+				if lang == i18n.EN {
+					for label, txt := range map[string]string{"error": errMsg1, "note": note1} {
+						if strings.Contains(strings.ToLower(txt), "no new floating ip was created") {
+							t.Fatalf("step 1 EN %s falsely claims no new FIP was created: %q", label, txt)
+						}
+						if !strings.Contains(txt, "was created") || !strings.Contains(txt, "not confirmed") || !strings.Contains(txt, "may incur charges") || !strings.Contains(txt, "ID is saved") {
+							t.Fatalf("step 1 EN %s missing created/billed/saved diagnostic: %q", label, txt)
+						}
+					}
+				} else {
+					for label, txt := range map[string]string{"error": errMsg1, "note": note1} {
+						if strings.Contains(txt, "не создавался") {
+							t.Fatalf("step 1 RU %s falsely claims no new FIP was created: %q", label, txt)
+						}
+						if !strings.Contains(txt, "создан") || !strings.Contains(txt, "не подтверждена") || !strings.Contains(txt, "может оплачиваться") || !strings.Contains(txt, "ID сохранён") {
+							t.Fatalf("step 1 RU %s missing created/billed/saved diagnostic: %q", label, txt)
+						}
+					}
+				}
+				if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+					t.Fatalf("step 1 dropped plan: %v", err)
+				}
+				sf1, err := state.Read(state.DefaultPath(dir))
+				if err != nil || len(sf1.Deployments) != 1 || sf1.Deployments[0].FloatingIPID != origFIPID || !sf1.Deployments[0].FloatingIPConflict {
+					t.Fatalf("step 1 state = %+v (%v), want FloatingIPID=%q and FloatingIPConflict=true", sf1, err, origFIPID)
+				}
+
+				// Step 2: GET FIP now returns 404 (and detail no longer lists the FIP).
+				// Retry must send 0 second POST FIPs, preserve origFIPID/conflict/plan,
+				// and state that no new floating IP was created on retry.
+				base.mu.Lock()
+				base.fipState = "gone"
+				cloud.includeNestedNoState = false
+				base.mu.Unlock()
+
+				r2, _ := faultToolsRegistryOverDir(t, cloud, dir)
+				text2, isErr2 := r2.handlers["deploy_apply"](context.Background(), map[string]any{
+					"plan_id":   plan.PlanID,
+					"confirmed": true,
+				})
+				if !isErr2 {
+					t.Fatalf("step 2 unexpectedly succeeded: %s", text2)
+				}
+				var ans2 map[string]any
+				_ = json.Unmarshal([]byte(text2), &ans2)
+				if ans2["reason"] != clierrors.CodeVMProvisionFailed || ans2["floating_ip_id"] != origFIPID {
+					t.Fatalf("step 2 answer = %s, want VM_PROVISION_FAILED with floating_ip_id=%q", text2, origFIPID)
+				}
+				errMsg2, _ := ans2["error"].(string)
+				note2, _ := ans2["note"].(string)
+				if lang == i18n.EN {
+					if !strings.Contains(errMsg2, "no new floating IP was created") || !strings.Contains(note2, "no new floating IP was created") {
+						t.Fatalf("step 2 EN error/note missing retry no-new-FIP wording: error=%q note=%q", errMsg2, note2)
+					}
+				} else {
+					if !strings.Contains(errMsg2, "новый floating IP не создавался") || !strings.Contains(note2, "новый floating IP не создавался") {
+						t.Fatalf("step 2 RU error/note missing retry no-new-FIP wording: error=%q note=%q", errMsg2, note2)
+					}
+				}
+				vmCreates := 0
+				for _, call := range fc.callLog() {
+					if call == "CreateVM" {
+						vmCreates++
+					}
+				}
+				if vmCreates != 1 {
+					t.Fatalf("total CreateVM calls = %d, want 1 (calls=%v)", vmCreates, fc.callLog())
+				}
+				if base.fipCreates != 1 {
+					t.Fatalf("total CreateFloatingIP calls = %d (%v), want 1 (0 second POST FIPs)", base.fipCreates, base.createdFIPIDs)
+				}
+				if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+					t.Fatalf("step 2 dropped plan: %v", err)
+				}
+				sf2, err := state.Read(state.DefaultPath(dir))
+				if err != nil || len(sf2.Deployments) != 1 || sf2.Deployments[0].FloatingIPID != origFIPID || !sf2.Deployments[0].FloatingIPConflict {
+					t.Fatalf("step 2 state = %+v (%v), want original FloatingIPID=%q and FloatingIPConflict=true preserved", sf2, err, origFIPID)
+				}
+			})
+		}
 	}
+
+	t.Run("conflict_persist_failure_aborts_before_sg_calls", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		origFIPID := faultID(0x25)
+		otherVMID := faultID(0xe5)
+		fc := &faultCloud{}
+		base := &conflict404Cloud{
+			faultCloud: fc,
+			fipID:      origFIPID,
+			fipState:   "other_vm",
+			otherVMID:  otherVMID,
+		}
+		cloud := &nestedNoStateConflictCloud{
+			conflict404Cloud: base,
+		}
+		r, dir := faultToolsRegistryOver(t, cloud)
+		lockPath := filepath.Join(filepath.Dir(state.DefaultPath(dir)), "state.lock")
+		t.Cleanup(func() { _ = os.RemoveAll(lockPath) })
+
+		var blockedOnce bool
+		cloud.onBeforeGetFIP = func() {
+			base.mu.Lock()
+			created := base.fipCreates > 0
+			base.mu.Unlock()
+			if created && !blockedOnce {
+				blockedOnce = true
+				_ = os.Remove(lockPath)
+				_ = os.MkdirAll(lockPath, 0o700)
+			}
+		}
+
+		plan := &deployplan.Plan{
+			PlanID:    "plan-aa11bb22cc15",
+			CreatedAt: time.Now().Add(-time.Minute),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: faultProject,
+			VM: deployplan.VMSpec{
+				Name:   "qa-vm",
+				Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+				Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+				Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+				Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+			},
+			Network: deployplan.NetworkSpec{
+				SubnetID:        faultSubnet,
+				SecurityGroupID: faultSG,
+				FloatingIP:      true,
+			},
+			Ports:      []int{80},
+			SSH:        deployplan.SSHSpec{Login: "user1"},
+			PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+			MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+		}
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+
+		text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{
+			"plan_id":   plan.PlanID,
+			"confirmed": true,
+		})
+		if !isErr {
+			t.Fatalf("deploy_apply succeeded despite OnFIPConflict persistence failure: %s", text)
+		}
+		var ans map[string]any
+		_ = json.Unmarshal([]byte(text), &ans)
+		if ans["floating_ip_id"] != origFIPID {
+			t.Fatalf("error answer missing floating_ip_id=%q: %s", origFIPID, text)
+		}
+		if cloud.sgCalls != 0 {
+			t.Fatalf("SG cloud calls after OnFIPConflict failure = %d, want 0", cloud.sgCalls)
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Fatalf("plan was dropped on OnFIPConflict failure: %v", err)
+		}
+	})
 }
 
 type stateFailOnCreateFIPCloud struct {
