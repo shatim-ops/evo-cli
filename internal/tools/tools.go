@@ -3957,13 +3957,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					eng.VisibleToThisKey(ctx, rec) != nil {
 					return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
 				}
-				_, gerr := eng.Cloud.GetVM(ctx, vmID)
+				vmCard, gerr := eng.Cloud.GetVM(ctx, vmID)
 				var ce *clierrors.CLIError
 				switch {
 				case stderrors.As(gerr, &ce) && (ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound):
 					target, alreadyGone = &provision.VM{ID: vmID, Name: rec.VMName}, true
 				case gerr != nil:
 					return answered(errAnswer(gerr, map[string]any{stateReadErrorField: true}), true), nil
+				case vmCard != nil && !vmCard.MatchesProject(projectID):
+					// Do not disclose that a VM ID exists in another project
+					// under --allow-project, and do not mark the Held receipt
+					// as absence-confirmed.
+					return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
 				default:
 					return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
 						i18n.Tf("VM %s is not in this project's VM list, but reading it by ID still returned a live VM; nothing was deleted and its local record is kept",

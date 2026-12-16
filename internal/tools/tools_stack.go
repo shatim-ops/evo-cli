@@ -2841,8 +2841,24 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// deleting: async deletions the cloud accepted but has not finished
 		// (status "deleting" with an operation): Postgres takes ~5 min, so the
 		// answer must not read as if it were gone already (release audit, L-37).
-		var deleted, deleting, cleanupPending, failed []string
-		nextCleanupState := map[string]stack.StepCleanupState{}
+		var deleted, deleting, failed []string
+		// Preserve previously recorded residual cleanup state across retries:
+		// a step is removed from CleanupPending / CleanupState only after it
+		// succeeds and explicitly confirms cleanup_pending == false, so a
+		// transient failure (e.g. destroy_failed on a VM list outage) never
+		// wipes retained FIP IDs before they can be re-checked.
+		cleanupPending := slices.Clone(job.CleanupPending)
+		nextCleanupState := make(map[string]stack.StepCleanupState, len(job.CleanupState))
+		for k, st := range job.CleanupState {
+			nextCleanupState[k] = stack.StepCleanupState{
+				RetainedFIPIDs:     slices.Clone(st.RetainedFIPIDs),
+				RetainedFIPUnknown: st.RetainedFIPUnknown,
+			}
+		}
+		clearCleanup := func(label string) {
+			cleanupPending = slices.DeleteFunc(cleanupPending, func(k string) bool { return k == label })
+			delete(nextCleanupState, label)
+		}
 		confirmedDeleted := map[string]string{}
 		var vmDeletionUnverified bool
 		del := func(label, tool string, dargs map[string]any, ref string) {
@@ -2851,7 +2867,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			var cleanupCapture *stackDestroyCleanup
 			if tool == "destroy" {
 				var prior engine.PriorRetainedFIP
-				if st, ok := job.CleanupState[label]; ok && (len(st.RetainedFIPIDs) > 0 || st.RetainedFIPUnknown) {
+				if st, ok := nextCleanupState[label]; ok && (len(st.RetainedFIPIDs) > 0 || st.RetainedFIPUnknown) {
 					prior = engine.PriorRetainedFIP{
 						Retained: true,
 						IDs:      slices.Clone(st.RetainedFIPIDs),
@@ -2889,25 +2905,40 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
 					return
 				}
+				if slices.Contains(cleanupPending, label) {
+					return
+				}
+				if _, hasState := nextCleanupState[label]; hasState {
+					cleanupPending = append(cleanupPending, label)
+					return
+				}
 				status = "already_deleted"
 			}
 			if status != "deleting" && boolArg(res, "cleanup_pending", false) {
-				cleanupPending = append(cleanupPending, label)
-				if cleanupCapture != nil && cleanupCapture.final.Retained {
-					nextCleanupState[label] = stack.StepCleanupState{
-						RetainedFIPIDs:     slices.Clone(cleanupCapture.final.IDs),
-						RetainedFIPUnknown: cleanupCapture.final.Unknown || len(cleanupCapture.final.IDs) == 0,
+				if !slices.Contains(cleanupPending, label) {
+					cleanupPending = append(cleanupPending, label)
+				}
+				if cleanupCapture != nil {
+					if cleanupCapture.final.Retained {
+						nextCleanupState[label] = stack.StepCleanupState{
+							RetainedFIPIDs:     slices.Clone(cleanupCapture.final.IDs),
+							RetainedFIPUnknown: cleanupCapture.final.Unknown || len(cleanupCapture.final.IDs) == 0,
+						}
+					} else {
+						delete(nextCleanupState, label)
 					}
 				}
 				return
 			}
 			switch status {
 			case "already_deleted":
+				clearCleanup(label)
 				deleted = append(deleted, label+" (already gone)")
 				confirmedDeleted[label] = ref
 			case "deleting":
 				deleting = append(deleting, label)
 			default:
+				clearCleanup(label)
 				deleted = append(deleted, label)
 				confirmedDeleted[label] = ref
 			}

@@ -49,6 +49,7 @@ type provisionReceiptCloud struct {
 	fipsByProject        map[string][]*provision.FloatingIP
 	ifacesByProject      map[string][]*provision.Interface
 	deletedFIPs          []string
+	listVMsErr           error
 	listFIPsErr          error
 	getFIPErr            error
 	listIfacesErr        error
@@ -153,6 +154,9 @@ func (c *provisionReceiptCloud) ListInterfaces(_ context.Context, projectID stri
 func (c *provisionReceiptCloud) ListVMsInProject(_ context.Context, projectID string) ([]*provision.VM, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.listVMsErr != nil {
+		return nil, c.listVMsErr
+	}
 	var out []*provision.VM
 	for _, vm := range c.vmsByProject[projectID] {
 		if c.hideInList[vm.ID] {
