@@ -4557,3 +4557,437 @@ func TestTargetedDestroy_DeployApplyExternalIPFalseKeepsExternalFIP_CLIAndMCP(t 
 		}
 	}
 }
+
+// Provision FIP confirmation failures (empty IP without unambiguous primary
+// confirmation, including when a secondary interface holds another FIP B, and
+// PUT attach 404 without control-GET confirmation) must all return unified
+// API_ERROR (exit 5), status=partial, preserved vm_id & floating_ip_id, empty
+// vm_ip, and floating_ip_unconfirmed=true across CLI RU, CLI EN, CLI --json,
+// and MCP, with honest FIP hints and no MCP tool-name leaks in CLI.
+func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmUUID         = "00000000-0000-4000-8000-00000000d981"
+		fipA           = "00000000-0000-4000-8000-00000000d98a"
+		fipB           = "00000000-0000-4000-8000-00000000d98b"
+		primaryIface   = "00000000-0000-4000-8000-00000000d983"
+		secondaryIface = "00000000-0000-4000-8000-00000000d984"
+		subnetID       = "00000000-0000-4000-8000-00000000d985"
+		sgID           = "00000000-0000-4000-8000-00000000d986"
+		imageID        = "00000000-0000-4000-8000-00000000d987"
+		wrongIP        = "198.51.100.211"
+	)
+
+	scenarios := []string{"empty_ip_unconfirmed", "put_404_unconfirmed"}
+	surfaces := []struct {
+		name string
+		lang string
+	}{
+		{"cli_ru", i18n.RU},
+		{"cli_en", i18n.EN},
+		{"cli_json", i18n.EN},
+		{"mcp", i18n.EN},
+	}
+
+	for _, scenario := range scenarios {
+		for _, surf := range surfaces {
+			t.Run(scenario+"/"+surf.name, func(t *testing.T) {
+				t.Setenv("EVO_LANG", surf.lang)
+				i18n.SetLang(surf.lang)
+
+				w, _ := withJSONWorld(t)
+				unwrapJSONWorldCloud(t)
+				dir := w.dir
+
+				prevEngine := toolEngine
+				toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+					e, err := prevEngine(opts)
+					if err != nil {
+						return nil, err
+					}
+					e.Config.ImageID = imageID
+					e.Timings = engine.Timings{
+						VMPollInterval:      time.Millisecond,
+						VMPollTimeout:       time.Second,
+						FIPPollInterval:     time.Millisecond,
+						FIPRetryInterval:    time.Millisecond,
+						DestroyPollInterval: time.Millisecond,
+						DestroyPollTimeout:  time.Second,
+					}
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prevEngine })
+
+				var mu sync.Mutex
+				vmCreated := false
+				putCalls := 0
+
+				world := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "compute.api.cloud.ru" {
+						mu.Lock()
+						created := vmCreated
+						mu.Unlock()
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+							if !created {
+								return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							}
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-f402","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+						case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+							mu.Lock()
+							vmCreated = true
+							mu.Unlock()
+							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-f402","state":"running"}]`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+							if scenario == "empty_ip_unconfirmed" {
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-f402","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+
+									`{"id":"`+primaryIface+`","primary":true,"state":"created","floating_ip_id":"`+fipA+`","floating_ip":{"id":"`+fipA+`","ip_address":"","state":"in_use"}},`+
+									`{"id":"`+secondaryIface+`","primary":false,"state":"created","floating_ip_id":"`+fipB+`","floating_ip":{"id":"","ip_address":"`+wrongIP+`","state":"in_use"}}`+
+									`]}`), nil
+							}
+							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-f402","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+
+								`{"id":"`+primaryIface+`","primary":true,"state":"created"}`+
+								`]}`), nil
+						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+							if scenario == "empty_ip_unconfirmed" {
+								return consentJSON(http.StatusCreated, `{"id":"`+fipA+`","ip_address":"","state":"available"}`), nil
+							}
+							return consentJSON(http.StatusCreated, `{"id":"`+fipA+`","ip_address":"203.0.113.212","state":"available"}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+							if scenario == "empty_ip_unconfirmed" {
+								return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+primaryIface+`"}}`), nil
+							}
+							return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"203.0.113.212","state":"available"}`), nil
+						case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipA:
+							mu.Lock()
+							putCalls++
+							mu.Unlock()
+							return consentJSON(http.StatusNotFound, `{"message":"floating IP not found"}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+pvZone+`","name":"ru.AZ-1"}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/flavors":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"f-1","name":"low-1-1","cpu":1,"ram":1024}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+imageID+`","name":"ubuntu-22.04"}],"total":1}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images/"+imageID:
+							return consentJSON(http.StatusOK, `{"id":"`+imageID+`","name":"ubuntu-22.04","image_metadata":[{"name":"name","required":true},{"name":"public_key","required":true}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disk-types":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"dt-1","name":"SSD"}]}`), nil
+						case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/price-calculation"):
+							return consentJSON(http.StatusOK, `{"total":0}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/subnets":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+subnetID+`","name":"subnet_ru.AZ-1","availability_zone":{"id":"`+pvZone+`","name":"ru.AZ-1"},"default_gateway":"10.0.0.1"}],"total":1}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+sgID+`","name":"default","availability_zone":{"id":"`+pvZone+`","name":"ru.AZ-1"}}],"total":1}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups/"+sgID:
+							return consentJSON(http.StatusOK, `{"id":"`+sgID+`","name":"default","rules":[]}`), nil
+						}
+					}
+					return world(r)
+				}
+
+				switch surf.name {
+				case "cli_ru", "cli_en":
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", "vm", "create", "web-f402", "--image", imageID, "--yes")
+					if code != clerrors.ExitAPI {
+						t.Fatalf("%s/%s exit=%d, want %d (API_ERROR); stdout=%q stderr=%q", scenario, surf.name, code, clerrors.ExitAPI, stdout, stderr)
+					}
+					combined := stdout + "\n" + stderr
+					if strings.Contains(combined, "vm_list") {
+						t.Fatalf("%s/%s leaked MCP tool name vm_list: %q", scenario, surf.name, combined)
+					}
+					if strings.Contains(combined, wrongIP) {
+						t.Fatalf("%s/%s borrowed secondary IP %s: %q", scenario, surf.name, wrongIP, combined)
+					}
+				case "cli_json":
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", "vm", "create", "web-f402", "--image", imageID, "--yes", "--json")
+					env, ok := errorEnvelope(stderr)
+					if code != clerrors.ExitAPI || !ok || env.Reason != clerrors.CodeAPIError {
+						t.Fatalf("%s/cli_json exit=%d env=%+v ok=%v stdout=%q stderr=%q", scenario, code, env, ok, stdout, stderr)
+					}
+					if env.Details["status"] != "partial" || env.Details["vm_id"] != vmUUID || env.Details["floating_ip_id"] != fipA || env.Details["vm_ip"] != "" {
+						t.Fatalf("%s/cli_json details=%v, want status=partial vm_id=%s floating_ip_id=%s vm_ip=\"\"", scenario, env.Details, vmUUID, fipA)
+					}
+					if strings.Contains(stderr, "vm_list") {
+						t.Fatalf("%s/cli_json leaked vm_list: %s", scenario, stderr)
+					}
+				case "mcp":
+					srv := parityServers(t).stdio
+					raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-f402", "image": imageID, "confirmed": true})
+					reply, _ := roDecode(t, raw)
+					obj := parseObject(reply.text)
+					if !reply.isErr || obj["reason"] != clerrors.CodeAPIError || obj["status"] != "partial" || obj["vm_id"] != vmUUID || obj["floating_ip_id"] != fipA || obj["vm_ip"] != "" {
+						t.Fatalf("%s/mcp reply isErr=%v obj=%v (raw=%s)", scenario, reply.isErr, obj, reply.text)
+					}
+				}
+
+				if scenario == "put_404_unconfirmed" {
+					mu.Lock()
+					gotPut := putCalls
+					mu.Unlock()
+					if gotPut < 1 {
+						t.Fatalf("%s/%s expected PUT attach attempt, got %d", scenario, surf.name, gotPut)
+					}
+				}
+
+				rawState, err := os.ReadFile(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(rawState), `"floating_ip_unconfirmed": true`) && !strings.Contains(string(rawState), `"floating_ip_unconfirmed":true`) {
+					t.Fatalf("%s/%s state.json missing floating_ip_unconfirmed=true: %s", scenario, surf.name, string(rawState))
+				}
+				sf, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := sf.FindDeployment(vmUUID)
+				if rec == nil || rec.VMID != vmUUID || rec.FloatingIPID != fipA || rec.VMIP != "" || !rec.FloatingIPUnconfirmed {
+					t.Fatalf("%s/%s state record = %+v, want VMID=%s FloatingIPID=%s VMIP=\"\" FloatingIPUnconfirmed=true", scenario, surf.name, rec, vmUUID, fipA)
+				}
+			})
+		}
+	}
+}
+
+// Targeted and untargeted destroy previews after a partial deploy or provision
+// (FloatingIPUnconfirmed=true) must honestly warn in CLI RU, CLI EN, CLI --json,
+// and MCP that FIP binding is unconfirmed and automatic release is blocked,
+// matching actual execution (0 DELETE FIP).
+func TestTargetedDestroyPreview_UnconfirmedFIPHonestPreview_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmUUID       = "00000000-0000-4000-8000-00000000d991"
+		foreignVM    = "00000000-0000-4000-8000-00000000d999"
+		fipID        = "00000000-0000-4000-8000-00000000d99a"
+		primaryIface = "00000000-0000-4000-8000-00000000d993"
+		subnetID     = "00000000-0000-4000-8000-00000000d995"
+		sgID         = "00000000-0000-4000-8000-00000000d996"
+		imageID      = "00000000-0000-4000-8000-00000000d997"
+		vmIP         = "203.0.113.222"
+	)
+
+	for _, origin := range []string{"deploy", "provision"} {
+		for _, surf := range []struct {
+			name string
+			lang string
+		}{
+			{"cli_ru", i18n.RU},
+			{"cli_en", i18n.EN},
+			{"cli_json", i18n.EN},
+			{"mcp", i18n.EN},
+		} {
+			t.Run(origin+"/"+surf.name, func(t *testing.T) {
+				t.Setenv("EVO_LANG", surf.lang)
+				i18n.SetLang(surf.lang)
+
+				w, _ := withJSONWorld(t)
+				unwrapJSONWorldCloud(t)
+				dir := w.dir
+
+				if origin == "deploy" {
+					if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte("services:\n  app:\n    image: nginx:alpine\n    ports:\n      - \"80:80\"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				prevEngine := toolEngine
+				toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+					e, err := prevEngine(opts)
+					if err != nil {
+						return nil, err
+					}
+					e.Config.ImageID = imageID
+					e.Timings = engine.Timings{
+						VMPollInterval:      time.Millisecond,
+						VMPollTimeout:       time.Second,
+						FIPPollInterval:     time.Millisecond,
+						FIPRetryInterval:    time.Millisecond,
+						DestroyPollInterval: time.Millisecond,
+						DestroyPollTimeout:  time.Second,
+					}
+					return e, nil
+				}
+				t.Cleanup(func() { toolEngine = prevEngine })
+
+				var mu sync.Mutex
+				vmCreated := false
+				vmDeleted := false
+				inDestroy := false
+				fipDeleteCalls := 0
+
+				world := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "compute.api.cloud.ru" {
+						mu.Lock()
+						created := vmCreated
+						deleted := vmDeleted
+						destroying := inDestroy
+						mu.Unlock()
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+							if !created || deleted {
+								return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							}
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-prev","state":"running","floating_ip":"`+vmIP+`","public_ip":"`+vmIP+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+						case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
+							mu.Lock()
+							vmCreated = true
+							mu.Unlock()
+							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-prev","state":"running"}]`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+							if deleted {
+								return consentJSON(http.StatusNotFound, `{"message":"not found"}`), nil
+							}
+							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-prev","state":"running","floating_ip":"`+vmIP+`","public_ip":"`+vmIP+`","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+
+								`{"id":"`+primaryIface+`","primary":true,"state":"created","floating_ip_id":"`+fipID+`","floating_ip":{"id":"`+fipID+`","ip_address":"`+vmIP+`","state":"in_use"}}`+
+								`]}`), nil
+						case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+vmUUID:
+							mu.Lock()
+							vmDeleted = true
+							mu.Unlock()
+							return consentJSON(http.StatusNoContent, ""), nil
+						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
+							return consentJSON(http.StatusCreated, `{"id":"`+fipID+`","ip_address":"`+vmIP+`","state":"available"}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+fipID+`","ip_address":"`+vmIP+`","state":"available"}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+							if destroying {
+								return consentJSON(http.StatusOK, `{"id":"`+fipID+`","ip_address":"`+vmIP+`","state":"available"}`), nil
+							}
+							return consentJSON(http.StatusOK, `{"id":"`+fipID+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+foreignVM+`"}}`), nil
+						case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/floating-ips/"):
+							mu.Lock()
+							fipDeleteCalls++
+							mu.Unlock()
+							return consentJSON(http.StatusNoContent, ""), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+pvZone+`","name":"ru.AZ-1"}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/flavors":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"f-1","name":"low-1-1","cpu":1,"ram":1024}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+imageID+`","name":"ubuntu-22.04"}],"total":1}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/images/"+imageID:
+							return consentJSON(http.StatusOK, `{"id":"`+imageID+`","name":"ubuntu-22.04","image_metadata":[{"name":"name","required":true},{"name":"public_key","required":true}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disk-types":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"dt-1","name":"SSD"}]}`), nil
+						case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/price-calculation"):
+							return consentJSON(http.StatusOK, `{"total":0}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/subnets":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+subnetID+`","name":"subnet_ru.AZ-1","availability_zone":{"id":"`+pvZone+`","name":"ru.AZ-1"},"default_gateway":"10.0.0.1"}],"total":1}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+sgID+`","name":"default","availability_zone":{"id":"`+pvZone+`","name":"ru.AZ-1"}}],"total":1}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups/"+sgID:
+							return consentJSON(http.StatusOK, `{"id":"`+sgID+`","name":"default","rules":[]}`), nil
+						}
+					}
+					return world(r)
+				}
+
+				srv := parityServers(t).stdio
+				// 1. Produce partial record with FloatingIPUnconfirmed=true and VMIP="".
+				if origin == "deploy" {
+					newProcess()
+					code, _, _ := runCLI(t, "", "deploy", "--yes", "--json")
+					if code != clerrors.ExitAPI {
+						t.Fatalf("setup deploy exit=%d, want %d", code, clerrors.ExitAPI)
+					}
+				} else {
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", "vm", "create", "web-prev", "--image", imageID, "--yes", "--json")
+					if code != clerrors.ExitAPI {
+						t.Fatalf("setup provision exit=%d, want %d; stdout=%q stderr=%q", code, clerrors.ExitAPI, stdout, stderr)
+					}
+				}
+
+				checkHonestPreview := func(label, text string) {
+					t.Helper()
+					for _, forbidden := range []string{"will be released", "будет освобождён", "release floating IP", "освободить floating IP"} {
+						if strings.Contains(text, forbidden) {
+							t.Fatalf("%s promised automatic FIP release (%q):\n%s", label, forbidden, text)
+						}
+					}
+					if surf.lang == i18n.RU {
+						if !strings.Contains(text, "не подтверждена") || !strings.Contains(text, "заблокировано") {
+							t.Fatalf("%s missing RU unconfirmed/blocked warning:\n%s", label, text)
+						}
+					} else {
+						if !strings.Contains(text, "unconfirmed") || !strings.Contains(text, "blocked") {
+							t.Fatalf("%s missing EN unconfirmed/blocked warning:\n%s", label, text)
+						}
+					}
+				}
+
+				// 2. Targeted preview must be honest about blocked auto-release.
+				switch surf.name {
+				case "cli_ru", "cli_en":
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", "vm", "delete", vmUUID, "--dry-run")
+					if code != 0 {
+						t.Fatalf("%s/%s targeted preview exit=%d stdout=%q stderr=%q", origin, surf.name, code, stdout, stderr)
+					}
+					checkHonestPreview(origin+"/"+surf.name+" targeted", stdout+"\n"+stderr)
+					if origin == "deploy" {
+						newProcess()
+						code2, stdout2, stderr2 := runCLI(t, "", "destroy", "--dry-run")
+						if code2 != 0 {
+							t.Fatalf("%s/%s untargeted preview exit=%d stdout=%q stderr=%q", origin, surf.name, code2, stdout2, stderr2)
+						}
+						checkHonestPreview(origin+"/"+surf.name+" untargeted", stdout2+"\n"+stderr2)
+					}
+				case "cli_json":
+					newProcess()
+					code, stdout, stderr := runCLI(t, "", "vm", "delete", vmUUID, "--dry-run", "--json")
+					if code != 0 {
+						t.Fatalf("%s/cli_json targeted preview exit=%d stdout=%q stderr=%q", origin, code, stdout, stderr)
+					}
+					prev := parseObject(stdout)
+					fipText, _ := prev["floating_ip"].(string)
+					if fipText == "" {
+						if p, _ := prev["preview"].(map[string]any); p != nil {
+							if details, _ := p["details"].(map[string]any); details != nil {
+								fipText, _ = details["floating_ip"].(string)
+							}
+						}
+					}
+					if fipText == "" {
+						t.Fatalf("%s/cli_json targeted preview missing floating_ip field: stdout=%s", origin, stdout)
+					}
+					checkHonestPreview(origin+"/cli_json targeted", fipText)
+				case "mcp":
+					raw := stdioRaw(t, srv, "destroy", map[string]any{"vm_id": vmUUID})
+					reply, _ := roDecode(t, raw)
+					prev := parseObject(reply.text)
+					fipText, _ := prev["floating_ip"].(string)
+					checkHonestPreview(origin+"/mcp targeted", fipText)
+				}
+
+				// 3. Actual execution matches preview: 0 DELETE FIP calls.
+				mu.Lock()
+				inDestroy = true
+				mu.Unlock()
+				if surf.name == "mcp" {
+					_ = stdioRaw(t, srv, "destroy", map[string]any{"vm_id": vmUUID, "confirmed": true})
+				} else {
+					newProcess()
+					_, _, _ = runCLI(t, "", "vm", "delete", vmUUID, "--yes", "--json")
+				}
+				mu.Lock()
+				gotDel := fipDeleteCalls
+				mu.Unlock()
+				if gotDel != 0 {
+					t.Fatalf("%s/%s destroy sent %d DELETE FIP calls, want 0", origin, surf.name, gotDel)
+				}
+			})
+		}
+	}
+}

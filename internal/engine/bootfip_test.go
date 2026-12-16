@@ -3263,3 +3263,207 @@ func TestDeploy_FIPTimingBudgets_DownAndDetaching(t *testing.T) {
 		}
 	})
 }
+
+// WaitBootFIP must apply the exact same consecutive-"down" sufficiency
+// predicate inside the polling loop and in the post-loop final branch: a single
+// "down" read on the 12th (final) iteration must NOT be accepted, while 2 clean
+// reads under tight call budget and 3 stable clean reads succeed (with
+// down->error and down->foreign-owner transitions still rejected).
+func TestWaitBootFIP_DownConfirmCountPredicate(t *testing.T) {
+	const (
+		vmUUID    = "00000000-0000-4000-8000-00000000c201"
+		foreignVM = "00000000-0000-4000-8000-00000000c299"
+		fipUUID   = "00000000-0000-4000-8000-00000000d201"
+		ifaceID   = "00000000-0000-4000-8000-00000000e201"
+		vmIP      = "203.0.113.221"
+	)
+
+	makeDetail := func(state string) *provision.VMDetail {
+		return &provision.VMDetail{
+			ID:    vmUUID,
+			Name:  "evo-app",
+			State: "running",
+			Interfaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				State:        "created",
+				FloatingIPID: fipUUID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipUUID, IPAddress: vmIP, State: state},
+			}},
+		}
+	}
+	makeFIP := func(state, ownerVM string) *provision.FloatingIP {
+		f := &provision.FloatingIP{
+			ID:        fipUUID,
+			Name:      "fip-" + vmUUID,
+			IPAddress: vmIP,
+			State:     state,
+		}
+		if ownerVM != "" {
+			f.VM = json.RawMessage(`{"id":"` + ownerVM + `"}`)
+			if ownerVM == vmUUID {
+				f.Interface = json.RawMessage(`{"id":"` + ifaceID + `"}`)
+			}
+		}
+		return f
+	}
+
+	t.Run("single_down_only_on_12th_iteration_rejected", func(t *testing.T) {
+		var mu sync.Mutex
+		gets := 0
+		cloud := &mockCloudAPI{
+			getVMFn: func(context.Context, string) (*provision.VM, error) {
+				return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "active"}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return makeDetail("down"), nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				mu.Lock()
+				gets++
+				n := gets
+				mu.Unlock()
+				if n < 12 {
+					return makeFIP("attaching", vmUUID), nil
+				}
+				return makeFIP("down", vmUUID), nil
+			},
+		}
+		dep := newMockDeployer()
+		eng, dir := newTestEngine(t, cloud, dep)
+		eng.Timings.FIPPollInterval = time.Millisecond
+
+		// Direct WaitBootFIP must reject with API_ERROR (exit 5).
+		ip, id, err := eng.WaitBootFIP(context.Background(), &provision.FloatingIP{ID: fipUUID, IPAddress: vmIP, State: "attaching"}, vmUUID, eng.Config.ProjectID)
+		if err == nil || clerrors.Reason(err) != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || ip != "" || id != fipUUID {
+			t.Fatalf("WaitBootFIP = (%q, %q, %v) exit=%d, want (\"\", %s, API_ERROR exit 5)", ip, id, err, clerrors.ExitCode(err), fipUUID)
+		}
+		mu.Lock()
+		gotCalls := gets
+		mu.Unlock()
+		if gotCalls != 12 {
+			t.Fatalf("WaitBootFIP GET calls = %d, want 12", gotCalls)
+		}
+
+		// End-to-end fresh Deploy with the exact same sequence (bootFIP created
+		// available, then WaitBootFIP gets 11 "attaching" + 1 "down" on the 12th
+		// iteration) must stop with API_ERROR/partial and 0 SSH.
+		mu.Lock()
+		gets = 0
+		mu.Unlock()
+		cloud.createFloatingIPFn = func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			return &provision.FloatingIP{ID: fipUUID, Name: "fip-" + vmUUID, IPAddress: vmIP, State: "available"}, nil
+		}
+		cloud.createVMFn = func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+			return &provision.VM{ID: vmUUID, Name: "evo-app", Status: "creating"}, nil
+		}
+		derr := eng.Deploy(context.Background(), newDeployOpts(t, dir))
+		var ce *clerrors.CLIError
+		if !stderrors.As(derr, &ce) || ce.Code != clerrors.CodeAPIError || clerrors.ExitCode(derr) != clerrors.ExitAPI || ce.Details["status"] != "partial" {
+			t.Fatalf("Deploy err = %v (exit %d), want API_ERROR (exit 5) + status=partial", derr, clerrors.ExitCode(derr))
+		}
+		if dep.connectCalled || dep.uploadCalled {
+			t.Fatalf("single down on last iteration reached SSH: connect=%v upload=%v", dep.connectCalled, dep.uploadCalled)
+		}
+		rec := readActive(t, dir)
+		if rec == nil || rec.VMIP != "" || rec.FloatingIPID != fipUUID || !rec.FloatingIPUnconfirmed {
+			t.Fatalf("state after Deploy = %+v, want VMIP=\"\" FloatingIPID=%s FloatingIPUnconfirmed=true", rec, fipUUID)
+		}
+	})
+
+	t.Run("two_reads_under_tight_budget_accepted", func(t *testing.T) {
+		var mu sync.Mutex
+		gets := 0
+		cloud := &mockCloudAPI{
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return makeDetail("down"), nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				mu.Lock()
+				gets++
+				mu.Unlock()
+				return makeFIP("down", vmUUID), nil
+			},
+		}
+		eng, _ := newTestEngine(t, cloud, newMockDeployer())
+		eng.Timings.FIPPollInterval = 40 * time.Millisecond
+		// Budget allows 1 sleep (40ms) to collect 2 reads, then lacks budget for a 3rd.
+		ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+		defer cancel()
+
+		ip, id, err := eng.WaitBootFIP(ctx, &provision.FloatingIP{ID: fipUUID, IPAddress: vmIP, State: "down"}, vmUUID, eng.Config.ProjectID)
+		if err != nil || ip != vmIP || id != fipUUID {
+			t.Fatalf("WaitBootFIP(tight budget, 2 down) = (%q, %q, %v), want (%q, %q, nil)", ip, id, err, vmIP, fipUUID)
+		}
+		mu.Lock()
+		gotCalls := gets
+		mu.Unlock()
+		if gotCalls != 2 {
+			t.Fatalf("WaitBootFIP tight-budget GET calls = %d, want 2", gotCalls)
+		}
+	})
+
+	t.Run("three_stable_down_reads_accepted", func(t *testing.T) {
+		var mu sync.Mutex
+		gets := 0
+		cloud := &mockCloudAPI{
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				return makeDetail("down"), nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				mu.Lock()
+				gets++
+				mu.Unlock()
+				return makeFIP("down", vmUUID), nil
+			},
+		}
+		eng, _ := newTestEngine(t, cloud, newMockDeployer())
+		eng.Timings.FIPPollInterval = time.Millisecond
+
+		ip, id, err := eng.WaitBootFIP(context.Background(), &provision.FloatingIP{ID: fipUUID, IPAddress: vmIP, State: "down"}, vmUUID, eng.Config.ProjectID)
+		if err != nil || ip != vmIP || id != fipUUID {
+			t.Fatalf("WaitBootFIP(3 down) = (%q, %q, %v), want (%q, %q, nil)", ip, id, err, vmIP, fipUUID)
+		}
+		mu.Lock()
+		gotCalls := gets
+		mu.Unlock()
+		if gotCalls != confirmedDownPolls {
+			t.Fatalf("WaitBootFIP stable GET calls = %d, want %d", gotCalls, confirmedDownPolls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		second *provision.FloatingIP
+	}{
+		{"down_to_error_rejected", makeFIP("error", vmUUID)},
+		{"down_to_foreign_owner_rejected", makeFIP("in_use", foreignVM)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			gets := 0
+			cloud := &mockCloudAPI{
+				getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+					return makeDetail("down"), nil
+				},
+				getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+					mu.Lock()
+					gets++
+					n := gets
+					mu.Unlock()
+					if n == 1 {
+						return makeFIP("down", vmUUID), nil
+					}
+					return tc.second, nil
+				},
+			}
+			eng, _ := newTestEngine(t, cloud, newMockDeployer())
+			eng.Timings.FIPPollInterval = time.Millisecond
+
+			ip, id, err := eng.WaitBootFIP(context.Background(), &provision.FloatingIP{ID: fipUUID, IPAddress: vmIP, State: "down"}, vmUUID, eng.Config.ProjectID)
+			if err == nil || clerrors.Reason(err) != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || ip != "" || id != fipUUID {
+				t.Fatalf("WaitBootFIP(%s) = (%q, %q, %v) exit=%d, want (\"\", %s, API_ERROR exit 5)", tc.name, ip, id, err, clerrors.ExitCode(err), fipUUID)
+			}
+		})
+	}
+}

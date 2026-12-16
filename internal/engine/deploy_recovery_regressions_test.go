@@ -3573,3 +3573,226 @@ func TestDeployThenDestroy_NumericInterfaceIDRejectedBeforeSSHAndDelete(t *testi
 		t.Fatalf("state after Destroy = %+v, want preserved receipt with FloatingIPUnconfirmed=true FloatingIPID=%s", afterDestroy, fipID)
 	}
 }
+
+// Empty fip.IPAddress resolution must inspect strictly the single explicit
+// primary interface and match ResolvedFloatingIPID(). A secondary interface
+// carrying another floating IP (flat floating_ip_id=B, empty nested
+// floating_ip.id, non-empty IP) must never be borrowed for FIP A; positive
+// confirmation on the primary interface continues to succeed.
+func TestConfirmFIPAddress_EmptyFIPAddressStrictPrimaryOnly(t *testing.T) {
+	const (
+		vmID           = "00000000-0000-4000-8000-00000000a985"
+		fipA           = "00000000-0000-4000-8000-00000000f985"
+		fipB           = "00000000-0000-4000-8000-00000000f986"
+		ifacePrimary   = "00000000-0000-4000-8000-00000000c985"
+		ifaceSecondary = "00000000-0000-4000-8000-00000000c986"
+		goodIP         = "203.0.113.185"
+		wrongIP        = "198.51.100.186"
+	)
+
+	twoIfaceNegativeDetail := func() *provision.VMDetail {
+		return &provision.VMDetail{
+			ID:    vmID,
+			Name:  "evo-app",
+			State: "running",
+			Interfaces: []provision.VMInterface{
+				{
+					ID:           ifacePrimary,
+					IPAddress:    "10.0.0.10",
+					Primary:      true,
+					State:        "created",
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: "", State: "in_use"},
+				},
+				{
+					ID:           ifaceSecondary,
+					IPAddress:    "10.0.0.11",
+					Primary:      false,
+					State:        "created",
+					FloatingIPID: fipB,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: "", IPAddress: wrongIP, State: "in_use"},
+				},
+			},
+		}
+	}
+
+	t.Run("negative_two_interfaces_never_borrows_secondary_ip", func(t *testing.T) {
+		if ip, err := confirmFIPAddressInDetail(twoIfaceNegativeDetail(), vmID, fipA, "", false); err == nil || clerrors.Reason(err) != clerrors.CodeAPIError || ip != "" {
+			t.Fatalf("confirmFIPAddressInDetail = (%q, %v), want empty IP + API_ERROR", ip, err)
+		}
+
+		// Mismatched flat floating_ip_id on primary (with empty nested floating_ip.id) must also fail.
+		mismatchedFlatPrimary := &provision.VMDetail{
+			ID:    vmID,
+			Name:  "evo-app",
+			State: "running",
+			Interfaces: []provision.VMInterface{{
+				ID:           ifacePrimary,
+				IPAddress:    "10.0.0.10",
+				Primary:      true,
+				State:        "created",
+				FloatingIPID: fipB,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: "", IPAddress: wrongIP, State: "in_use"},
+			}},
+		}
+		if ip, err := confirmFIPAddressInDetail(mismatchedFlatPrimary, vmID, fipA, "", false); err == nil || clerrors.Reason(err) != clerrors.CodeAPIError || ip != "" {
+			t.Fatalf("confirmFIPAddressInDetail(mismatched flat primary) = (%q, %v), want empty IP + API_ERROR", ip, err)
+		}
+
+		for _, mode := range []string{"fresh_deploy_waitBootFIP", "recover_existing_vm"} {
+			t.Run(mode, func(t *testing.T) {
+				cloud := &mockCloudAPI{
+					createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+						return &provision.FloatingIP{ID: fipA, Name: "fip-" + vmID, IPAddress: "", State: "available"}, nil
+					},
+					createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+						return &provision.VM{ID: vmID, Name: "evo-app", Status: "creating"}, nil
+					},
+					getVMFn: func(context.Context, string) (*provision.VM, error) {
+						return &provision.VM{ID: vmID, Name: "evo-app", Status: "active"}, nil
+					},
+					getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+						return twoIfaceNegativeDetail(), nil
+					},
+					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						return &provision.FloatingIP{
+							ID:        fipA,
+							IPAddress: "",
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + ifacePrimary + `"}`),
+						}, nil
+					},
+				}
+				dep, connects, uploads := newCountingMockDeployer()
+				eng, dir := newTestEngine(t, cloud, dep)
+				var tcpProbes atomic.Int32
+				eng.SSHDial = func(context.Context, string) error {
+					tcpProbes.Add(1)
+					return nil
+				}
+				opts := newDeployOpts(t, dir)
+				if mode == "recover_existing_vm" {
+					sf := &state.File{Version: state.CurrentVersion}
+					sf.UpsertDeployment(state.DeploymentRecord{
+						ID:                    vmID,
+						VMID:                  vmID,
+						VMName:                "evo-app",
+						VMIP:                  "",
+						FloatingIPID:          fipA,
+						FloatingIPUnconfirmed: true,
+						ProjectID:             eng.Config.ProjectID,
+						Region:                testZoneID,
+						SSHUser:               "ubuntu",
+						Status:                "provisioned",
+						ComposePath:           composePath(opts.ComposeFile),
+						CreatedAt:             time.Now().Add(-time.Minute),
+						UpdatedAt:             time.Now().Add(-time.Minute),
+					})
+					if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				err := eng.Deploy(context.Background(), opts)
+				var ce *clerrors.CLIError
+				if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || ce.Details["status"] != "partial" {
+					t.Fatalf("Deploy err = %v (exit %d), want API_ERROR (exit 5) + status=partial", err, clerrors.ExitCode(err))
+				}
+				if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+					t.Fatalf("SSH activity = (tcp:%d connect:%d upload:%d), want 0/0/0", tcpProbes.Load(), connects.Load(), uploads.Load())
+				}
+				rec := readActive(t, dir)
+				if rec == nil || rec.VMIP != "" || rec.FloatingIPID != fipA || !rec.FloatingIPUnconfirmed {
+					t.Fatalf("state after Deploy = %+v, want VMIP=\"\" FloatingIPID=%s FloatingIPUnconfirmed=true", rec, fipA)
+				}
+			})
+		}
+	})
+
+	t.Run("positive_primary_confirms_expected_fip_address", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			flatID   string
+			nestedID string
+		}{
+			{"nested_id", fipA, fipA},
+			{"flat_id_only", fipA, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				detail := &provision.VMDetail{
+					ID:    vmID,
+					Name:  "evo-app",
+					State: "running",
+					Interfaces: []provision.VMInterface{
+						{
+							ID:           ifaceSecondary,
+							IPAddress:    "10.0.0.11",
+							Primary:      false,
+							State:        "created",
+							FloatingIPID: fipB,
+							FloatingIP:   &provision.IfaceFloatingIP{ID: "", IPAddress: wrongIP, State: "in_use"},
+						},
+						{
+							ID:           ifacePrimary,
+							IPAddress:    "10.0.0.10",
+							Primary:      true,
+							State:        "created",
+							FloatingIPID: tc.flatID,
+							FloatingIP:   &provision.IfaceFloatingIP{ID: tc.nestedID, IPAddress: goodIP, State: "in_use"},
+						},
+					},
+				}
+				cloud := &mockCloudAPI{
+					getVMFn: func(context.Context, string) (*provision.VM, error) {
+						return &provision.VM{ID: vmID, Name: "evo-app", Status: "active"}, nil
+					},
+					getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+						return detail, nil
+					},
+					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						return &provision.FloatingIP{
+							ID:        fipA,
+							IPAddress: "",
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + ifacePrimary + `"}`),
+						}, nil
+					},
+				}
+				dep, connects, uploads := newCountingMockDeployer()
+				eng, dir := newTestEngine(t, cloud, dep)
+				opts := newDeployOpts(t, dir)
+				sf := &state.File{Version: state.CurrentVersion}
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID:                    vmID,
+					VMID:                  vmID,
+					VMName:                "evo-app",
+					VMIP:                  "",
+					FloatingIPID:          fipA,
+					FloatingIPUnconfirmed: true,
+					ProjectID:             eng.Config.ProjectID,
+					Region:                testZoneID,
+					SSHUser:               "ubuntu",
+					Status:                "provisioned",
+					ComposePath:           composePath(opts.ComposeFile),
+					CreatedAt:             time.Now().Add(-time.Minute),
+					UpdatedAt:             time.Now().Add(-time.Minute),
+				})
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+				if err := eng.Deploy(context.Background(), opts); err != nil {
+					t.Fatalf("Deploy err = %v, want nil", err)
+				}
+				if connects.Load() == 0 || uploads.Load() == 0 {
+					t.Fatalf("expected SSH deploy activity, got connect=%d upload=%d", connects.Load(), uploads.Load())
+				}
+				rec := readActive(t, dir)
+				if rec == nil || rec.VMIP != goodIP || rec.FloatingIPID != fipA || rec.FloatingIPUnconfirmed {
+					t.Fatalf("state after positive Deploy = %+v, want VMIP=%s FloatingIPID=%s FloatingIPUnconfirmed=false", rec, goodIP, fipA)
+				}
+			})
+		}
+	})
+}

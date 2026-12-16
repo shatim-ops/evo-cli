@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -1134,5 +1136,138 @@ func TestDeployApply_ExternalIPAndPowerStateOwnershipMatrix(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestProvisionNoPublicIP_APIErrorAndHonestFIPNote(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000aa01"
+		fipID = "00000000-0000-4000-8000-00000000bb01"
+	)
+	errs := []struct {
+		name string
+		err  error
+	}{
+		{"vm_provision_failed_normalized", clierrors.New(clierrors.CodeVMProvisionFailed, "unconfirmed", "")},
+		{"not_found_put404_normalized", clierrors.New(clierrors.CodeNotFound, "PUT 404", "")},
+		{"plain_error_normalized", errors.New("attach failed")},
+	}
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, cli := range []bool{false, true} {
+			for _, tc := range errs {
+				t.Run(lang+"/"+map[bool]string{true: "cli", false: "mcp"}[cli]+"/"+tc.name, func(t *testing.T) {
+					prevLang := i18n.Lang()
+					t.Cleanup(func() { i18n.SetLang(prevLang) })
+					t.Setenv("EVO_LANG", lang)
+					i18n.SetLang(lang)
+
+					raw := provisionNoPublicIP(cli, map[string]any{"vm_id": vmID}, vmID, fipID, tc.err)
+					m := faultJSON(t, raw)
+					if m["reason"] != clierrors.CodeAPIError {
+						t.Fatalf("reason = %v, want %s (%s)", m["reason"], clierrors.CodeAPIError, raw)
+					}
+					if m["status"] != "partial" || m["vm_ip"] != "" || m["floating_ip_id"] != fipID {
+						t.Fatalf("fields = %v, want status=partial vm_ip=\"\" floating_ip_id=%s", m, fipID)
+					}
+					msg, _ := m["message"].(string)
+					for _, forbidden := range []string{
+						"deleting the VM releases it",
+						"destroy of the VM releases it",
+						"При удалении ВМ evo освобождает этот адрес",
+					} {
+						if strings.Contains(msg, forbidden) {
+							t.Fatalf("provisionNoPublicIP promised automatic FIP release (%q): %s", forbidden, msg)
+						}
+					}
+					if lang == "ru" {
+						if !strings.Contains(msg, "проверит, можно ли безопасно освободить адрес") || !strings.Contains(msg, "ручной проверки") {
+							t.Fatalf("RU message missing honest FIP check wording: %s", msg)
+						}
+					} else {
+						if !strings.Contains(msg, "checks whether the address can be released safely") || !strings.Contains(msg, "manual review") {
+							t.Fatalf("EN message missing honest FIP check wording: %s", msg)
+						}
+					}
+					if cli {
+						if strings.Contains(raw, "vm_list") {
+							t.Fatalf("CLI provisionNoPublicIP leaked MCP tool name vm_list: %s", raw)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDestroyTargetPreview_UnconfirmedFIPBlocksAutoReleaseWarning(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000aa02"
+		fipID = "00000000-0000-4000-8000-00000000bb02"
+	)
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			prevLang := i18n.Lang()
+			t.Cleanup(func() { i18n.SetLang(prevLang) })
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+
+			rec := &state.DeploymentRecord{
+				VMID:                  vmID,
+				FloatingIPID:          fipID,
+				VMIP:                  "",
+				FloatingIPUnconfirmed: true,
+			}
+			prev := destroyTargetPreview(&provision.VM{ID: vmID, Name: "web", Status: "active"}, false, faultProject, true, true, rec, "", "", nil)
+			fipText, _ := prev["floating_ip"].(string)
+			for _, forbidden := range []string{"will be released", "будет освобождён"} {
+				if strings.Contains(fipText, forbidden) {
+					t.Fatalf("unconfirmed FIP preview promised release (%q): %q", forbidden, fipText)
+				}
+			}
+			if !strings.Contains(fipText, fipID) {
+				t.Fatalf("preview missing FIP ID %s: %q", fipID, fipText)
+			}
+			if lang == "ru" {
+				if !strings.Contains(fipText, "не подтверждена") || !strings.Contains(fipText, "заблокировано") {
+					t.Fatalf("RU preview missing unconfirmed/blocked warning: %q", fipText)
+				}
+			} else {
+				if !strings.Contains(fipText, "unconfirmed") || !strings.Contains(fipText, "blocked") {
+					t.Fatalf("EN preview missing unconfirmed/blocked warning: %q", fipText)
+				}
+			}
+		})
+	}
+}
+
+func TestCLISurface_RetainedFIPAndDoctorUseEvoVMListNotVMList(t *testing.T) {
+	const fipID = "00000000-0000-4000-8000-00000000bb03"
+	fip := &provision.FloatingIP{ID: fipID, IPAddress: "203.0.113.93"}
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			prevLang := i18n.Lang()
+			t.Cleanup(func() { i18n.SetLang(prevLang) })
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+
+			cliRetained := fipRetainedAnswer(errors.New("500"), fip, "", true)
+			if strings.Contains(cliRetained, "vm_list") || strings.Contains(cliRetained, "list_floating_ips") || strings.Contains(cliRetained, "release_floating_ip") {
+				t.Fatalf("CLI fipRetainedAnswer leaked MCP tool name: %s", cliRetained)
+			}
+			if !strings.Contains(cliRetained, "evo vm list") || !strings.Contains(cliRetained, "evo vpc fips") {
+				t.Fatalf("CLI fipRetainedAnswer missing CLI commands: %s", cliRetained)
+			}
+
+			mcpRetained := fipRetainedAnswer(errors.New("500"), fip, "", false)
+			if !strings.Contains(mcpRetained, "vm_list") || !strings.Contains(mcpRetained, "list_floating_ips") {
+				t.Fatalf("MCP fipRetainedAnswer missing MCP tool names: %s", mcpRetained)
+			}
+
+			cliLeft := fipLeftAnswer(errors.New("400"), fip, errors.New("delete failed"), "", true)
+			if strings.Contains(cliLeft, "release_floating_ip") || !strings.Contains(cliLeft, "evo vpc fip-release") {
+				t.Fatalf("CLI fipLeftAnswer = %s, want evo vpc fip-release and no release_floating_ip", cliLeft)
+			}
+		})
 	}
 }

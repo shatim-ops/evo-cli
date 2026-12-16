@@ -430,10 +430,17 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 	prov := ProvenanceOf(ProvenanceVM, rec.VMID, made, madeErr, sf, nil)
 	lines = append(lines, ProvenanceLine(prov))
 	if rec.VMIP != "" || rec.FloatingIPID != "" {
-		// The public address of a deployed VM is a floating IP; destroy
-		// releases it after the VM (by floating_ip_id, else by address).
-		res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})
-		lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(rec.VMIP, rec.FloatingIPID)))
+		if rec.FloatingIPUnconfirmed {
+			res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "keep_unconfirmed",
+				Note: i18n.T("binding unconfirmed — automatic release is blocked; inspect manually", "привязка не подтверждена — автоматическое освобождение заблокировано; проверьте вручную")})
+			lines = append(lines, i18n.Tf("keep floating IP %s for manual review (binding unconfirmed — automatic release is blocked)",
+				"сохранить floating IP %s для ручной проверки (привязка не подтверждена — автоматическое освобождение заблокировано)", fipLabel(rec.VMIP, rec.FloatingIPID)))
+		} else {
+			// The public address of a deployed VM is a floating IP; destroy
+			// releases it after the VM (by floating_ip_id, else by address).
+			res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})
+			lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(rec.VMIP, rec.FloatingIPID)))
+		}
 	}
 	// The addresses asked for this VM with no answer (floatingip): each
 	// is released if the list shows it by its name, else named.
