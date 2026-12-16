@@ -443,4 +443,148 @@ func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
 			})
 		}
 	}
+
+	// Cross-visibility DNS zone isolation: a same-name zone in the
+	// opposite visibility (private vs public) must never clear a pending
+	// dns_zone_create receipt or allow a second POST — tested in both directions
+	// across CLI and MCP, including when the operation omitted resourceId (mc.ID == "").
+	const otherZoneID = "00000019-3333-4333-8333-000000000099"
+	for _, tc := range []struct {
+		name           string
+		pendingVis     string
+		clearReceiptID bool
+	}{
+		{name: "public_pending_private_same_name_exists", pendingVis: "public", clearReceiptID: false},
+		{name: "public_pending_no_id_private_same_name_exists", pendingVis: "public", clearReceiptID: true},
+		{name: "private_pending_public_same_name_exists", pendingVis: "private", clearReceiptID: false},
+		{name: "private_pending_no_id_public_same_name_exists", pendingVis: "private", clearReceiptID: true},
+	} {
+		for _, surface := range []string{"cli_yes", "mcp_confirmed"} {
+			t.Run("dns_visibility_"+tc.name+"/"+surface, func(t *testing.T) {
+				w, _ := withJSONWorld(t)
+				now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+				prevClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = prevClock })
+
+				var mu sync.Mutex
+				posts := 0
+				inner := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "dns.api.cloud.ru" {
+						rec := httptest.NewRecorder()
+						rec.Header().Set("Content-Type", "application/json")
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/v1/publicZones":
+							if tc.pendingVis == "private" {
+								_, _ = io.WriteString(rec, `{"zones":[{"id":"`+otherZoneID+`","name":"shared.example.com.","domain":"shared.example.com.","state":"ZONE_STATUS_ACTIVE"}]}`)
+							} else {
+								_, _ = io.WriteString(rec, `{"zones":[]}`)
+							}
+							return rec.Result(), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v1/privateZones":
+							if tc.pendingVis == "public" {
+								_, _ = io.WriteString(rec, `{"zones":[{"id":"`+otherZoneID+`","name":"shared.example.com.","domain":"shared.example.com.","state":"ZONE_STATUS_ACTIVE"}]}`)
+							} else {
+								_, _ = io.WriteString(rec, `{"zones":[]}`)
+							}
+							return rec.Result(), nil
+						case r.Method == http.MethodPost && (r.URL.Path == "/v1/publicZones" || r.URL.Path == "/v1/privateZones"):
+							mu.Lock()
+							posts++
+							mu.Unlock()
+							_, _ = io.WriteString(rec, `{"id":"`+opID+`","resourceId":"`+zoneID+`","done":false}`)
+							return rec.Result(), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/"+opID:
+							_, _ = io.WriteString(rec, `{"id":"`+opID+`","resourceId":"`+zoneID+`","done":false}`)
+							return rec.Result(), nil
+						}
+					}
+					return inner(r)
+				}
+
+				callZoneCreate := func() (int, string, string, bool) {
+					newProcess()
+					if surface == "cli_yes" {
+						cliArgs := []string{"--json", "--yes", "dns", "zone-create", "shared.example.com."}
+						if tc.pendingVis == "private" {
+							cliArgs = append(cliArgs, "--type", "private")
+						}
+						code, out, errOut := runCLI(t, "", cliArgs...)
+						return code, out, errOut, code != 0
+					}
+					agent := mcp.New(toolEngine, "fixture")
+					declareStateDir(agent)
+					mcpArgs := map[string]any{"domain": "shared.example.com.", "confirmed": true}
+					if tc.pendingVis == "private" {
+						mcpArgs["type"] = "private"
+					}
+					reply, _ := (roServers{}).stdio(t, agent, "tools/call", map[string]any{
+						"name":      "dns_zone_create",
+						"arguments": mcpArgs,
+					})
+					return 0, reply.text, reply.rpcErr, reply.isErr || reply.rpcErr != ""
+				}
+
+				// Step 1: initial create accepted -> writes made/ receipt.
+				if code, out, errOut, isErr := callZoneCreate(); isErr {
+					t.Fatalf("initial %s create failed (code=%d): %s %s", tc.pendingVis, code, out, errOut)
+				}
+				if got := countMade(w.dir); got != 1 {
+					t.Fatalf("expected 1 made receipt after initial create, got %d", got)
+				}
+				if tc.clearReceiptID {
+					entries, err := os.ReadDir(tools.MadeDir(w.dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, e := range entries {
+						if !strings.HasSuffix(e.Name(), ".json") {
+							continue
+						}
+						p := filepath.Join(tools.MadeDir(w.dir), e.Name())
+						raw, err := os.ReadFile(p)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var m map[string]any
+						if err := json.Unmarshal(raw, &m); err != nil {
+							t.Fatal(err)
+						}
+						delete(m, "id")
+						updated, err := json.Marshal(m)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(p, updated, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+
+				// Step 2: repeat past madeMaxAge while same-name zone exists ONLY in opposite visibility.
+				now = now.Add(2*time.Hour + time.Minute)
+				code, out, errOut, isErr := callZoneCreate()
+				if isErr {
+					t.Fatalf("repeat %s create failed (code=%d): %s %s", tc.pendingVis, code, out, errOut)
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+					t.Fatalf("decode repeat output: %v\n%s", err, out)
+				}
+				if parsed["status"] != "waiting" || parsed["repeat_of"] == nil {
+					t.Fatalf("expected status=waiting with repeat_of, got: %s", out)
+				}
+				mu.Lock()
+				gotPosts := posts
+				mu.Unlock()
+				if gotPosts != 1 {
+					t.Fatalf("POST count = %d, want 1 (opposite-visibility zone must not clear receipt)", gotPosts)
+				}
+				if gotFiles := countMade(w.dir); gotFiles != 1 {
+					t.Fatalf("made receipt count = %d, want 1 (receipt must be preserved)", gotFiles)
+				}
+			})
+		}
+	}
 }

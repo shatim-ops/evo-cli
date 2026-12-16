@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -368,6 +370,43 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 				if slices.Contains(fipDels2, fipB) || !slices.Equal(fipDels2, []string{fipA}) {
 					t.Fatalf("user FIP B must never be auto-deleted: fipDels=%v", fipDels2)
 				}
+
+				// Call 2b: floatingip.Gone read error must keep cleanup_pending and preserve B.
+				cloud.mu.Lock()
+				cloud.getFIPErr = clierrors.New(clierrors.CodeAPIError, "floating IP read failed", "")
+				cloud.mu.Unlock()
+				r2b := newReg(t, cloud, root, mode.bound)
+				out2b, text2b, err2b := callDestroy(t, r2b, job.ID, true)
+				if err2b || out2b["status"] == stack.StatusDestroyed || out2b["cleanup_pending"] != true {
+					t.Fatalf("call 2b with floatingip.Gone read error must keep cleanup_pending=true, got err=%v text=%s", err2b, text2b)
+				}
+				saved2b, err := stack.LoadJob(job.ID)
+				if err != nil || !saved2b.CleanupStillPending() || !slices.Equal(saved2b.CleanupState["vm"].RetainedFIPIDs, []string{fipB}) {
+					t.Fatalf("saved job after call 2b must preserve retained FIP B (%s), got err=%v job=%+v", fipB, err, saved2b)
+				}
+
+				// Call 3: user manually releases B -> stack_destroy confirms B gone via floatingip.Gone
+				// and finishes as destroyed with 0 extra VM or FIP deletes.
+				cloud.mu.Lock()
+				cloud.getFIPErr = nil
+				cloud.fipsByProject[projA] = nil
+				cloud.mu.Unlock()
+				r3 := newReg(t, cloud, root, mode.bound)
+				out3, text3, err3 := callDestroy(t, r3, job.ID, true)
+				if err3 || out3["status"] != stack.StatusDestroyed || out3["cleanup_pending"] == true {
+					t.Fatalf("call 3 after user released B want status=destroyed without cleanup_pending, got err=%v text=%s", err3, text3)
+				}
+				saved3, err := stack.LoadJob(job.ID)
+				if err != nil || !saved3.Destroyed() || saved3.CleanupStillPending() || len(saved3.CleanupState) != 0 {
+					t.Fatalf("saved job after call 3 want Destroyed() with empty CleanupState, got err=%v job=%+v", err, saved3)
+				}
+				cloud.mu.Lock()
+				vmDels3 := cloud.deleteVMCalls
+				fipDels3 := slices.Clone(cloud.deletedFIPs)
+				cloud.mu.Unlock()
+				if vmDels3 != 1 || !slices.Equal(fipDels3, []string{fipA}) {
+					t.Fatalf("call 3 deletes: vm=%d fips=%v, want vm=1 fips=[%s]", vmDels3, fipDels3, fipA)
+				}
 			})
 
 			t.Run("c_fip_inventory_error_recovers_on_retry_without_second_delete_vm", func(t *testing.T) {
@@ -546,6 +585,237 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 				}
 				if len(remainingFIPs3) != 1 || remainingFIPs3[0].ID != fipB {
 					t.Fatalf("user FIP B must remain in project, got %+v", remainingFIPs3)
+				}
+			})
+
+			t.Run("e_lost_delete_vm_response_persists_B_before_delete_and_preserves_on_restart", func(t *testing.T) {
+				stackHome(t)
+				root := t.TempDir()
+				cloud := newProvisionReceiptCloud()
+				cloud.vmsByProject[projA] = []*provision.VM{{
+					ID: vmID, Name: "web", Status: "active", FloatingIP: ipA,
+					InterfaceIDs: []string{ifA, ifB},
+					InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+						{ID: fipA, IPAddress: ipA},
+						{ID: fipB, IPAddress: ipB},
+					},
+					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+				}}
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+				}
+				cloud.ifacesByProject[projA] = []*provision.Interface{
+					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+					{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+				}
+				job := setupJob(t, root)
+
+				// Verify CleanupState on disk already records user FIP B BEFORE DeleteVM finishes,
+				// and simulate a lost transport response after the cloud accepted DELETE VM.
+				var persistedBeforeDelete bool
+				cloud.onDeleteVM = func() {
+					if snap, err := stack.LoadJob(job.ID); err == nil && slices.Equal(snap.CleanupState["vm"].RetainedFIPIDs, []string{fipB}) {
+						persistedBeforeDelete = true
+					}
+				}
+				cloud.deleteVMErr = clierrors.New(clierrors.CodeAPIUnreachable, "transport timeout after DELETE accepted", "")
+
+				r1 := newReg(t, cloud, root, mode.bound)
+				out1, text1, err1 := callDestroy(t, r1, job.ID, true)
+				if !err1 || out1["status"] != "destroy_failed" {
+					t.Fatalf("call 1 on lost DELETE response want destroy_failed, got err=%v text=%s", err1, text1)
+				}
+				if !persistedBeforeDelete {
+					t.Fatalf("expected user FIP B (%s) durably saved in job.CleanupState before DELETE VM went out", fipB)
+				}
+				saved1, err := stack.LoadJob(job.ID)
+				if err != nil || !slices.Equal(saved1.CleanupState["vm"].RetainedFIPIDs, []string{fipB}) || !slices.Equal(saved1.CleanupPending, []string{"vm"}) {
+					t.Fatalf("saved job after lost response must retain B (%s): err=%v job=%+v", fipB, err, saved1)
+				}
+
+				// Restart: VM is already gone in cloud (DELETE was accepted), FIP A and user FIP B are detached.
+				cloud.mu.Lock()
+				cloud.onDeleteVM = nil
+				cloud.deleteVMErr = nil
+				cloud.vmsByProject[projA] = nil
+				cloud.ifacesByProject[projA] = nil
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "available"},
+					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "available"},
+				}
+				cloud.mu.Unlock()
+
+				r2 := newReg(t, cloud, root, mode.bound)
+				out2, text2, err2 := callDestroy(t, r2, job.ID, true)
+				if err2 || out2["status"] == stack.StatusDestroyed || out2["cleanup_pending"] != true {
+					t.Fatalf("call 2 after restart must keep cleanup_pending=true for B, got err=%v text=%s", err2, text2)
+				}
+				saved2, err := stack.LoadJob(job.ID)
+				if err != nil || !saved2.CleanupStillPending() || !slices.Equal(saved2.CleanupState["vm"].RetainedFIPIDs, []string{fipB}) {
+					t.Fatalf("saved job after call 2 must keep B (%s): err=%v job=%+v", fipB, err, saved2)
+				}
+				cloud.mu.Lock()
+				vmDels := cloud.deleteVMCalls
+				fipDels := slices.Clone(cloud.deletedFIPs)
+				cloud.mu.Unlock()
+				if vmDels != 1 {
+					t.Fatalf("must not issue a second DELETE VM after restart: got %d", vmDels)
+				}
+				if slices.Contains(fipDels, fipB) || !slices.Equal(fipDels, []string{fipA}) {
+					t.Fatalf("must release only evo FIP A and never auto-delete B: fipDels=%v", fipDels)
+				}
+			})
+
+			t.Run("f_status_deleting_persists_B_before_delete_and_preserves_on_restart", func(t *testing.T) {
+				stackHome(t)
+				root := t.TempDir()
+				cloud := newProvisionReceiptCloud()
+				cloud.vmsByProject[projA] = []*provision.VM{{
+					ID: vmID, Name: "web", Status: "active", FloatingIP: ipA,
+					InterfaceIDs: []string{ifA, ifB},
+					InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+						{ID: fipA, IPAddress: ipA},
+						{ID: fipB, IPAddress: ipB},
+					},
+					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+				}}
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+				}
+				cloud.ifacesByProject[projA] = []*provision.Interface{
+					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+					{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+				}
+				cloud.keepDeletingOnDelete = true
+				job := setupJob(t, root)
+
+				r1 := New(func(overrides map[string]any) (*engine.Engine, error) {
+					proj := projA
+					if p, ok := overrides["ProjectID"].(string); ok && p != "" {
+						proj = p
+					}
+					return &engine.Engine{
+						Config: config.Config{
+							ProjectID: proj,
+							Region:    "z",
+							ImageID:   "img-1",
+							Flavor:    "lowcost10-1-1",
+							KeyID:     "key-stack-fip-1111",
+							Secret:    "secret-stack-fip-1111",
+						},
+						Auth:     staticToken{},
+						Cloud:    cloud,
+						Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+						StateDir: root,
+						Timings: engine.Timings{
+							DestroyPollInterval: 10 * time.Millisecond,
+							DestroyPollTimeout:  2 * time.Second,
+							FIPRetryInterval:    5 * time.Millisecond,
+						},
+					}, nil
+				})
+				r1.SetStateDir(root)
+				if mode.bound {
+					r1.SetProjectPolicy(projectscope.New([]string{projA}))
+				}
+				r1.SetCallBudget(500 * time.Millisecond)
+				out1, text1, err1 := callDestroy(t, r1, job.ID, true)
+				if err1 || out1["status"] != stack.StatusDeleting {
+					t.Fatalf("call 1 while VM stays deleting want status=deleting, got err=%v text=%s", err1, text1)
+				}
+				saved1, err := stack.LoadJob(job.ID)
+				if err != nil || saved1.Status != stack.StatusDeleting || !slices.Equal(saved1.CleanupState["vm"].RetainedFIPIDs, []string{fipB}) {
+					t.Fatalf("saved job in status=deleting must retain B (%s): err=%v job=%+v", fipB, err, saved1)
+				}
+
+				// Restart: VM has finished deleting in cloud; B remains detached.
+				cloud.mu.Lock()
+				cloud.keepDeletingOnDelete = false
+				cloud.vmsByProject[projA] = nil
+				cloud.ifacesByProject[projA] = nil
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "available"},
+					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "available"},
+				}
+				cloud.mu.Unlock()
+
+				r2 := newReg(t, cloud, root, mode.bound)
+				out2, text2, err2 := callDestroy(t, r2, job.ID, true)
+				if err2 || out2["status"] == stack.StatusDestroyed || out2["cleanup_pending"] != true {
+					t.Fatalf("call 2 after restart from deleting must keep cleanup_pending=true for B, got err=%v text=%s", err2, text2)
+				}
+				saved2, err := stack.LoadJob(job.ID)
+				if err != nil || !saved2.CleanupStillPending() || !slices.Equal(saved2.CleanupState["vm"].RetainedFIPIDs, []string{fipB}) {
+					t.Fatalf("saved job after call 2 must retain B (%s): err=%v job=%+v", fipB, err, saved2)
+				}
+				cloud.mu.Lock()
+				vmDels := cloud.deleteVMCalls
+				fipDels := slices.Clone(cloud.deletedFIPs)
+				cloud.mu.Unlock()
+				if vmDels != 1 {
+					t.Fatalf("must not issue a second DELETE VM after restart: got %d", vmDels)
+				}
+				if slices.Contains(fipDels, fipB) || !slices.Equal(fipDels, []string{fipA}) {
+					t.Fatalf("must release only evo FIP A and never auto-delete B: fipDels=%v", fipDels)
+				}
+			})
+
+			t.Run("g_cleanup_state_save_error_aborts_before_delete_vm", func(t *testing.T) {
+				if os.Geteuid() == 0 {
+					t.Skip("chmod 0500 is writable by root")
+				}
+				home := stackHome(t)
+				root := t.TempDir()
+				cloud := newProvisionReceiptCloud()
+				cloud.vmsByProject[projA] = []*provision.VM{{
+					ID: vmID, Name: "web", Status: "active", FloatingIP: ipA,
+					InterfaceIDs: []string{ifA, ifB},
+					InterfaceFloatingIPs: []provision.IfaceFloatingIP{
+						{ID: fipA, IPAddress: ipA},
+						{ID: fipB, IPAddress: ipB},
+					},
+					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
+				}}
+				cloud.fipsByProject[projA] = []*provision.FloatingIP{
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
+				}
+				cloud.ifacesByProject[projA] = []*provision.Interface{
+					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
+					{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
+				}
+				job := setupJob(t, root)
+				jobsDir := filepath.Join(home, ".evo", "stack-jobs")
+				locked := false
+				// Make jobsDir read-only right after stack.LockJob has succeeded and
+				// ListFloatingIPs runs, so persistStepCleanup (job.Save()) fails
+				// immediately before DeleteVMInProject.
+				cloud.onListFIPs = func() {
+					if locked {
+						return
+					}
+					locked = true
+					if err := os.Chmod(jobsDir, 0o500); err != nil {
+						t.Errorf("chmod jobsDir: %v", err)
+					}
+				}
+				t.Cleanup(func() { _ = os.Chmod(jobsDir, 0o700) })
+
+				r1 := newReg(t, cloud, root, mode.bound)
+				out1, text1, err1 := callDestroy(t, r1, job.ID, true)
+				if !err1 || out1["status"] != "destroy_failed" {
+					t.Fatalf("save failure before DELETE VM want destroy_failed, got err=%v text=%s", err1, text1)
+				}
+				if !locked {
+					t.Fatal("expected onListFIPs hook to trigger before persistStepCleanup")
+				}
+				cloud.mu.Lock()
+				vmDels := cloud.deleteVMCalls
+				cloud.mu.Unlock()
+				if vmDels != 0 {
+					t.Fatalf("CleanupState save failure MUST abort before DELETE VM, got deleteVMCalls=%d", vmDels)
 				}
 			})
 		})

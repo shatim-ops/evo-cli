@@ -259,7 +259,7 @@ func listProvisionVMs(ctx context.Context, r *Registry, project string) ([]provi
 	if !ok || t.Handler == nil {
 		return nil, false
 	}
-	listCtx := ctx
+	listCtx := provision.WithCompleteList(ctx)
 	if project != "" {
 		listCtx = withCallProject(listCtx, project)
 	}
@@ -272,16 +272,30 @@ func listProvisionVMs(ctx context.Context, r *Registry, project string) ([]provi
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
 		return nil, false
 	}
-	items, _ := m["vms"].([]any)
+	raw, present := m["vms"]
+	if !present || raw == nil {
+		return nil, false
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
 	out := make([]provisionListedVM, 0, len(items))
 	for _, it := range items {
-		o, _ := it.(map[string]any)
+		o, ok := it.(map[string]any)
+		if !ok || o == nil {
+			return nil, false
+		}
+		id := strings.TrimSpace(stringArg(o, "id"))
+		if id == "" {
+			return nil, false
+		}
 		status := firstNonEmptyStr(stringArg(o, "status"), stringArg(o, "state"))
 		if statusGone(status) {
 			continue
 		}
 		out = append(out, provisionListedVM{
-			id:     stringArg(o, "id"),
+			id:     id,
 			name:   stringArg(o, "name"),
 			status: status,
 		})
@@ -308,7 +322,7 @@ func provisionRetrySubject(vmName string) string {
 
 func provisionObservedRefusal(ctx context.Context, eng *engine.Engine, vmName, id, status string) string {
 	if vmName != "" {
-		if slices.Contains(folderVMs(planDeploymentView(ctx, eng)), id) {
+		if slices.ContainsFunc(folderVMs(planDeploymentView(ctx, eng)), func(v string) bool { return sameResourceID(v, id) }) {
 			ans, _ := recordedVMResult(vmName, id, status)
 			return ans
 		}
@@ -422,7 +436,7 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 		if in.InFlight() {
 			going = append(going, in)
 			if exactID := receiptExactVMID(in); exactID != "" {
-				claimedIDs[exactID] = true
+				claimedIDs[canonicalResourceIDKey(exactID)] = true
 			} else if in.Name != "" {
 				nameOnlyCount++
 			}
@@ -435,7 +449,7 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 			continue
 		}
 		if exactID := receiptExactVMID(in); exactID != "" {
-			claimedIDs[exactID] = true
+			claimedIDs[canonicalResourceIDKey(exactID)] = true
 			exactEligible = append(exactEligible, in)
 		} else {
 			if in.Name != "" {
@@ -485,7 +499,7 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 		var matched *provisionListedVM
 		if ok {
 			for i := range vms {
-				if vms[i].id == exactID {
+				if sameResourceID(vms[i].id, exactID) {
 					matched = &vms[i]
 					break
 				}
@@ -497,8 +511,9 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 				continue
 			}
 			if !in.Held {
-				intent.Close(in, settledOutcome(in, exactID))
-				forgetPending(ctx)
+				if intent.CloseWithDurableJournal(in, settledOutcome(in, exactID)) == nil {
+					forgetPending(ctx)
+				}
 			}
 			observedID, observedStatus = exactID, matched.status
 			continue
@@ -524,15 +539,21 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 				}
 			}
 		}
-		if len(matches) == 1 && matches[0].id != "" && !claimedIDs[matches[0].id] {
-			claimedIDs[matches[0].id] = true
+		matchKey := ""
+		if len(matches) == 1 {
+			matchKey = canonicalResourceIDKey(matches[0].id)
+		}
+		if len(matches) == 1 && matchKey != "" && !claimedIDs[matchKey] &&
+			!r.resourceClaimedByJournalFound(ctx, intent.Dirs(root), in, matches[0].id, project) {
+			claimedIDs[matchKey] = true
 			if provisionHasCreatingStateFor(sf, project, vmName, matches[0].id, eng) {
 				adoptID = matches[0].id
 				continue
 			}
 			if !in.Held {
-				intent.Close(in, settledOutcome(in, matches[0].id))
-				forgetPending(ctx)
+				if intent.CloseWithDurableJournal(in, settledOutcome(in, matches[0].id)) == nil {
+					forgetPending(ctx)
+				}
 			}
 			observedID, observedStatus = matches[0].id, matches[0].status
 			continue
@@ -638,7 +659,7 @@ func provisionHasCreatingStateFor(sf *state.File, project, vmName, vmID string, 
 		return false
 	}
 	for _, d := range sf.ActiveDeployments() {
-		if d.Source != state.SourceProvision || d.Status != "creating" || d.VMID != vmID {
+		if d.Source != state.SourceProvision || d.Status != "creating" || !sameResourceID(d.VMID, vmID) {
 			continue
 		}
 		if project != "" && d.ProjectID != "" && projectscope.Canonical(d.ProjectID) != project {

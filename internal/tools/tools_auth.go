@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -507,18 +508,18 @@ func (s *Registry) diagnosticError(err error) error {
 	return clierrors.New(reason, msg, hint)
 }
 
-type doctorListScope struct {
+type resourceListScope struct {
 	list    string
 	project string
 	parent  string
 }
 
 type doctorNameGroup struct {
-	scope doctorListScope
+	scope resourceListScope
 	name  string
 }
 
-type doctorFoundClaim struct {
+type journalFoundClaim struct {
 	list           string
 	kind           string
 	project        string
@@ -528,16 +529,17 @@ type doctorFoundClaim struct {
 	keyFingerprint string
 }
 
-type doctorJournalFound struct {
-	byID           map[string][]doctorFoundClaim
+type journalFoundIndex struct {
+	byID           map[string][]journalFoundClaim
 	unverifiedDirs map[string]bool
+	anyUnverified  bool
 }
 
-func (f doctorJournalFound) unverified(dir string) bool {
-	return f.unverifiedDirs[dir]
+func (f journalFoundIndex) unverified(dir string) bool {
+	return f.anyUnverified || f.unverifiedDirs[dir]
 }
 
-func doctorJournalProjectMatches(inProj, activeProj, lineProj string, projectBound bool) bool {
+func journalFoundProjectMatches(inProj, activeProj, lineProj string, projectBound bool) bool {
 	if inProj != "" {
 		if lineProj == inProj {
 			return true
@@ -550,7 +552,7 @@ func doctorJournalProjectMatches(inProj, activeProj, lineProj string, projectBou
 	return lineProj == "" || (activeProj != "" && lineProj == activeProj)
 }
 
-func (f doctorJournalFound) claimed(in intent.Intent, scope doctorListScope, idKey, activeProj string, projectBound bool) bool {
+func (f journalFoundIndex) claimed(in intent.Intent, scope resourceListScope, idKey, activeProj string, projectBound bool) bool {
 	if idKey == "" {
 		return false
 	}
@@ -565,7 +567,7 @@ func (f doctorJournalFound) claimed(in intent.Intent, scope doctorListScope, idK
 		if wantKind != "" && c.kind != "" && c.kind != wantKind {
 			continue
 		}
-		if !doctorJournalProjectMatches(scope.project, activeProj, c.project, projectBound) {
+		if !journalFoundProjectMatches(scope.project, activeProj, c.project, projectBound) {
 			continue
 		}
 		if in.DifferentMaker(c.key, c.keyFingerprint) {
@@ -576,90 +578,115 @@ func (f doctorJournalFound) claimed(in intent.Intent, scope doctorListScope, idK
 	return false
 }
 
-func (s *Registry) doctorHistoryFoundScope(l history.Line) (doctorListScope, bool) {
+func (s *Registry) historyFoundScope(l history.Line) (resourceListScope, bool) {
 	c, isCreate := createdOf(l.Tool)
 	if !isCreate || c.arg != "" || c.id == "" {
-		return doctorListScope{}, false
+		return resourceListScope{}, false
 	}
 	listTool := c.list
 	if listTool == "" && listsCreatedVM(l.Tool) {
 		listTool = s.listToolOf(l.Tool)
 	}
 	if listTool == "" {
-		return doctorListScope{}, false
+		return resourceListScope{}, false
 	}
 	parent := ""
 	if len(c.listArgs) == 1 {
 		parent = canonicalParent(firstNonEmptyStr(l.Parent, l.Target))
 	}
-	return doctorListScope{
+	return resourceListScope{
 		list:    listTool,
 		project: projectscope.Canonical(l.ProjectID),
 		parent:  parent,
 	}, true
 }
 
-func (s *Registry) doctorJournalFoundClaims(dirs []string, badDirs map[string]bool, pending []intent.Intent, vmIDs map[pendingRecordID]string, activeProj string) doctorJournalFound {
-	nameOnlyDirs := map[string]bool{}
-	projects := map[string]bool{}
-	for _, in := range pending {
-		if s.projectBound && in.OpenedHere() {
+func intentJournalScanDirs(dir string) []string {
+	var out []string
+	if dir != "" {
+		out = append(out, dir)
+	}
+	if c := intent.ConfigDir(); c != "" && (dir == "" || filepath.Clean(c) != filepath.Clean(dir)) {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *Registry) loadJournalFoundClaims(ctx context.Context, dirs []string, badDirs map[string]bool, projects map[string]bool, activeProj string) journalFoundIndex {
+	seenDir := map[string]bool{}
+	scanDirs := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d == "" {
 			continue
 		}
-		recordedID, _ := vmIDs[pendingRecordID{in.Dir, in.ID}]
-		scope, exactID, nameOnly := s.doctorCreateListKey(in, recordedID)
-		if exactID != "" || !nameOnly {
-			continue
+		clean := filepath.Clean(d)
+		if !seenDir[clean] {
+			seenDir[clean] = true
+			scanDirs = append(scanDirs, d)
 		}
-		nameOnlyDirs[in.Dir] = true
-		projects[scope.project] = true
 	}
-	if len(nameOnlyDirs) == 0 {
-		return doctorJournalFound{}
+	if len(scanDirs) == 0 {
+		return journalFoundIndex{}
 	}
-	if !s.projectBound && projects[""] && activeProj != "" {
-		projects[activeProj] = true
+	out := journalFoundIndex{
+		byID:           map[string][]journalFoundClaim{},
+		unverifiedDirs: map[string]bool{},
+	}
+	readCtx := ctx
+	if readCtx != nil {
+		if readCtx.Err() != nil {
+			out.anyUnverified = true
+			return out
+		}
+		if left, capped := budgetLeft(readCtx); capped {
+			if left <= 0 {
+				out.anyUnverified = true
+				return out
+			}
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(readCtx, left)
+			defer cancel()
+		}
+	}
+	wantProjects := make(map[string]bool, len(projects)+1)
+	for p, ok := range projects {
+		if ok {
+			wantProjects[projectscope.Canonical(p)] = true
+		}
+	}
+	activeProj = projectscope.Canonical(activeProj)
+	if !s.projectBound && wantProjects[""] && activeProj != "" {
+		wantProjects[activeProj] = true
 	}
 	selectProject := func(p string) bool {
 		cp := projectscope.Canonical(p)
-		if projects[cp] {
+		if wantProjects[cp] {
 			return true
 		}
 		return !s.projectBound && cp == ""
 	}
-	seenDir := map[string]bool{}
-	scanDirs := make([]string, 0, len(dirs)+len(nameOnlyDirs))
-	for _, d := range dirs {
-		if d != "" && !seenDir[d] {
-			seenDir[d] = true
-			scanDirs = append(scanDirs, d)
-		}
-	}
-	for d := range nameOnlyDirs {
-		if d != "" && !seenDir[d] {
-			seenDir[d] = true
-			scanDirs = append(scanDirs, d)
-		}
-	}
-	out := doctorJournalFound{
-		byID:           map[string][]doctorFoundClaim{},
-		unverifiedDirs: map[string]bool{},
-	}
 	for _, dir := range scanDirs {
 		if badDirs[dir] {
-			if nameOnlyDirs[dir] {
-				out.unverifiedDirs[dir] = true
-			}
+			out.anyUnverified = true
+			out.unverifiedDirs[dir] = true
 			continue
 		}
-		j, err := history.ReadSelected(history.DirOf(dir), s.historyCheck, selectProject)
+		var (
+			j   history.Journal
+			err error
+		)
+		if readCtx != nil {
+			j, err = history.ReadSelectedContext(readCtx, history.DirOf(dir), s.historyCheck, selectProject)
+		} else {
+			j, err = history.ReadSelected(history.DirOf(dir), s.historyCheck, selectProject)
+		}
 		if err != nil {
-			if nameOnlyDirs[dir] {
-				out.unverifiedDirs[dir] = true
-			}
+			out.anyUnverified = true
+			out.unverifiedDirs[dir] = true
 			continue
 		}
-		if j.Skipped > 0 && nameOnlyDirs[dir] {
+		if j.Skipped > 0 {
+			out.anyUnverified = true
 			out.unverifiedDirs[dir] = true
 		}
 		for _, line := range j.Lines {
@@ -670,11 +697,11 @@ func (s *Registry) doctorJournalFoundClaims(dirs []string, badDirs map[string]bo
 			if idKey == "" {
 				continue
 			}
-			lineScope, ok := s.doctorHistoryFoundScope(line)
+			lineScope, ok := s.historyFoundScope(line)
 			if !ok {
 				continue
 			}
-			out.byID[idKey] = append(out.byID[idKey], doctorFoundClaim{
+			out.byID[idKey] = append(out.byID[idKey], journalFoundClaim{
 				list:           lineScope.list,
 				kind:           line.Kind,
 				project:        lineScope.project,
@@ -688,23 +715,67 @@ func (s *Registry) doctorJournalFoundClaims(dirs []string, badDirs map[string]bo
 	return out
 }
 
-func (s *Registry) doctorCreateListKey(in intent.Intent, recordedID string) (scope doctorListScope, exactID string, nameOnly bool) {
+func (s *Registry) resourceClaimedByJournalFound(ctx context.Context, dirs []string, in intent.Intent, resourceID, activeProj string) bool {
+	scope, _, _ := s.createListKey(in, "")
+	if scope.list == "" {
+		return false
+	}
+	activeProj = projectscope.Canonical(activeProj)
+	projects := map[string]bool{scope.project: true}
+	if activeProj != "" {
+		projects[activeProj] = true
+	}
+	journalFound := s.loadJournalFoundClaims(ctx, dirs, nil, projects, activeProj)
+	if journalFound.unverified(in.Dir) {
+		return true
+	}
+	idKey := canonicalResourceIDKey(resourceID)
+	return idKey != "" && journalFound.claimed(in, scope, idKey, activeProj, s.projectBound)
+}
+
+func (s *Registry) doctorJournalFoundClaims(ctx context.Context, dirs []string, badDirs map[string]bool, pending []intent.Intent, vmIDs map[pendingRecordID]string, activeProj string) journalFoundIndex {
+	nameOnlyDirs := map[string]bool{}
+	projects := map[string]bool{}
+	for _, in := range pending {
+		if s.projectBound && in.OpenedHere() {
+			continue
+		}
+		recordedID, _ := vmIDs[pendingRecordID{in.Dir, in.ID}]
+		scope, exactID, nameOnly := s.createListKey(in, recordedID)
+		if exactID != "" || !nameOnly {
+			continue
+		}
+		nameOnlyDirs[in.Dir] = true
+		projects[scope.project] = true
+	}
+	if len(nameOnlyDirs) == 0 {
+		return journalFoundIndex{}
+	}
+	scanDirs := make([]string, 0, len(dirs)+len(nameOnlyDirs))
+	scanDirs = append(scanDirs, dirs...)
+	for d := range nameOnlyDirs {
+		scanDirs = append(scanDirs, d)
+	}
+	return s.loadJournalFoundClaims(ctx, scanDirs, badDirs, projects, activeProj)
+}
+
+func (s *Registry) createListKey(in intent.Intent, recordedID string) (scope resourceListScope, exactID string, nameOnly bool) {
 	c, isCreate := createdOf(in.Tool)
 	if !isCreate || c.arg != "" || c.id == "" {
-		return doctorListScope{}, "", false
+		return resourceListScope{}, "", false
 	}
 	listTool := c.list
 	if listTool == "" && listsCreatedVM(in.Tool) {
 		listTool = s.listToolOf(in.Tool)
 	}
 	if listTool == "" {
-		return doctorListScope{}, "", false
+		return resourceListScope{}, "", false
 	}
 	parent := ""
 	if len(c.listArgs) == 1 {
 		parent = canonicalParent(in.Target)
 	}
-	scope = doctorListScope{list: listTool, project: projectscope.Canonical(in.ProjectID), parent: parent}
+	scope = resourceListScope{list: listTool, project: projectscope.Canonical(in.ProjectID), parent: parent}
 	d, _ := deleteOf(c.delete)
 	exactID = firstNonEmptyStr(in.AcceptedID, recordedID)
 	if exactID == "" && hasCreateIDTarget(in.Target, c, d) {
@@ -783,8 +854,8 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	}
 	vmIDs := s.doctorVMIDs(pending)
 	nameGroupCounts := map[doctorNameGroup]int{}
-	claimedIDs := map[doctorListScope]map[string]bool{}
-	claimID := func(scope doctorListScope, id string) {
+	claimedIDs := map[resourceListScope]map[string]bool{}
+	claimID := func(scope resourceListScope, id string) {
 		key := canonicalResourceIDKey(id)
 		if key == "" {
 			return
@@ -799,7 +870,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			continue
 		}
 		recordedID, _ := vmIDs[pendingRecordID{in.Dir, in.ID}]
-		scope, exactID, nameOnly := s.doctorCreateListKey(in, recordedID)
+		scope, exactID, nameOnly := s.createListKey(in, recordedID)
 		if exactID != "" {
 			claimID(scope, exactID)
 		} else if nameOnly {
@@ -810,7 +881,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	if activeProj == "" && defaultEngine != nil {
 		activeProj = projectscope.Canonical(defaultEngine.Config.ProjectID)
 	}
-	journalFound := s.doctorJournalFoundClaims(dirs, badDirs, pending, vmIDs, activeProj)
+	journalFound := s.doctorJournalFoundClaims(ctx, dirs, badDirs, pending, vmIDs, activeProj)
 	noteFor := func(in intent.Intent, eng *engine.Engine) string {
 		var note string
 		var access bool
@@ -863,7 +934,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		found, settled, id, row := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
-			scope, exactID, nameOnly := s.doctorCreateListKey(in, recordedID)
+			scope, exactID, nameOnly := s.createListKey(in, recordedID)
 			if exactID != "" && !sameResourceID(id, exactID) {
 				reason := i18n.Tf("the listed ID %s does not match the recorded ID %s. The record remains open.",
 					"ID %s в списке не совпадает с сохранённым ID %s. Запись остаётся открытой.",
@@ -926,8 +997,10 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			if !s.settleObservedIntent(in, id, row, eng) {
 				detail := noteFor(in, eng)
 				if found != "" {
-					detail += "; " + found
+					detail += "; " + strings.TrimSuffix(found, settledRecordSuffix(ctx))
 				}
+				detail += "; " + i18n.T("could not persist or close the record; it remains open",
+					"не удалось сохранить запись в журнале или закрыть её; запись остаётся открытой")
 				checks = append(checks, pendingCheck(CheckWarn, detail))
 				continue
 			}

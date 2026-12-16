@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -58,7 +59,7 @@ func TestDoctorRequiresUniqueCreateName(t *testing.T) {
 
 // Run the record checks against the supplied list, with one pending intent.
 func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID string) {
-	found, settled, listedID, _, _ = r.checkListedResourceDetail(ctx, in, active, "")
+	found, settled, listedID, _, _, _ = r.checkListedResourceDetail(ctx, in, active, "")
 	return found, settled, listedID
 }
 
@@ -854,6 +855,251 @@ func TestDoctorRepeatedRunsRespectPriorJournalFound(t *testing.T) {
 		left := intent.Pending(dir)
 		if len(left) != 1 || left[0].ID != recNameless.ID {
 			t.Fatalf("pending = %+v, want only ID-less %s open", left, recNameless.ID)
+		}
+	})
+
+	t.Run("multi-dir corrupt config journal fails closed for workspace ID-less receipt", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		t.Setenv(config.EnvConfigDir, cfgDir)
+		root := t.TempDir()
+		dir := intent.Dir(root)
+		cfg := config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"}
+
+		t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return t0 }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		seedEng := &engine.Engine{Config: cfg}
+		recNameless, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: seedEng.Maker(), KeyFingerprint: makerFingerprint(seedEng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Corrupt the config dir's journal while the workspace journal is clean.
+		cfgHistoryDir := history.DirOf(intent.ConfigDir())
+		if err := os.MkdirAll(cfgHistoryDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(history.FileOf(cfgHistoryDir, t0), []byte(`{"project_id":"`+projA+`","bad":`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		reply := `{"disks":[{"id":"` + diskLower + `","name":"alpha","state":"available"}]}`
+		r, eng := newDoctorTestRegistry(t, root, cfg, "disk_list", reply)
+		checks, _ := r.doctorRecords(t.Context(), root, eng, projA)
+		left := intent.Pending(dir)
+		if len(left) != 1 || left[0].ID != recNameless.ID {
+			t.Fatalf("expected workspace ID-less receipt %s to stay open when config journal is corrupt: pending=%+v checks=%+v", recNameless.ID, left, checks)
+		}
+	})
+
+	t.Run("durable Found write failure keeps receipt open until recovery then preserves ID-less separation", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0400 is writable by root")
+		}
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		root := t.TempDir()
+		dir := intent.Dir(root)
+		cfg := config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"}
+
+		t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return t0 }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		seedEng := &engine.Engine{Config: cfg}
+		recExact, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", AcceptedID: diskLower, ProjectID: projA,
+			Key: seedEng.Maker(), KeyFingerprint: makerFingerprint(seedEng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recNameless, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: seedEng.Maker(), KeyFingerprint: makerFingerprint(seedEng),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Create a readable but read-only journal file so ReadSelected succeeds while Append fails.
+		hDir := history.DirOf(dir)
+		if err := os.MkdirAll(hDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hFile := history.FileOf(hDir, t0)
+		if err := os.WriteFile(hFile, nil, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(hFile, 0o600) })
+
+		reply := `{"disks":[{"id":"` + diskLower + `","name":"alpha","state":"available"}]}`
+		r1, eng1 := newDoctorTestRegistry(t, root, cfg, "disk_list", reply)
+		checks1, _ := r1.doctorRecords(t.Context(), root, eng1, projA)
+		left1 := intent.Pending(dir)
+		if len(left1) != 2 {
+			t.Fatalf("both receipts must remain open when appending Found fails: pending=%+v checks=%+v", left1, checks1)
+		}
+
+		// Restore write permission: next doctor closes recExact into Found and keeps recNameless open.
+		if err := os.Chmod(hFile, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r2, eng2 := newDoctorTestRegistry(t, root, cfg, "disk_list", reply)
+		checks2, _ := r2.doctorRecords(t.Context(), root, eng2, projA)
+		left2 := intent.Pending(dir)
+		if len(left2) != 1 || left2[0].ID != recNameless.ID {
+			t.Fatalf("after recovery: expected only ID-less %s open (closed exact %s), got pending=%+v checks=%+v", recNameless.ID, recExact.ID, left2, checks2)
+		}
+	})
+
+	t.Run("prior Found with same IntentID after failed unlink allows retry close while blocking second ID-less receipt", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		root := t.TempDir()
+		dir := intent.Dir(root)
+		cfg := config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"}
+
+		t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return t0 }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		seedEng := &engine.Engine{Config: cfg}
+		recFirst, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: seedEng.Maker(), KeyFingerprint: makerFingerprint(seedEng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate previous doctor run that wrote Found for recFirst.ID before unlink failed.
+		if err := history.Append(history.DirOf(dir), history.Line{
+			Time: t0.Format(time.RFC3339), Tool: "disk_create", Name: "alpha",
+			ProjectID: projA, Kind: "disk", ResourceID: diskUpper, Outcome: history.Found,
+			IntentID: recFirst.ID, Key: seedEng.Maker(), KeyFingerprint: makerFingerprint(seedEng),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		reply := `{"disks":[{"id":"` + diskLower + `","name":"alpha","state":"available"}]}`
+		r1, eng1 := newDoctorTestRegistry(t, root, cfg, "disk_list", reply)
+		checks1, _ := r1.doctorRecords(t.Context(), root, eng1, projA)
+		if left := intent.Pending(dir); len(left) != 0 {
+			t.Fatalf("own IntentID must not block closing %s on retry: pending=%+v checks=%+v", recFirst.ID, left, checks1)
+		}
+
+		// Now open a second ID-less receipt with the same name: it has a different IntentID,
+		// so the journal Found line for recFirst.ID MUST keep it open.
+		recSecond, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: seedEng.Maker(), KeyFingerprint: makerFingerprint(seedEng),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Minute), Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, eng2 := newDoctorTestRegistry(t, root, cfg, "disk_list", reply)
+		checks2, _ := r2.doctorRecords(t.Context(), root, eng2, projA)
+		if left := intent.Pending(dir); len(left) != 1 || left[0].ID != recSecond.ID {
+			t.Fatalf("second ID-less receipt %s must remain open: pending=%+v checks=%+v", recSecond.ID, left, checks2)
+		}
+	})
+
+	t.Run("incomplete disk_list matrix keeps ID-less receipt open in doctor while complete list settles it", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			page1       string
+			page2       string
+			page2Code   int
+			wantSettled bool
+		}{
+			{
+				name:        "missing_total",
+				page1:       `{"items":[{"id":"` + diskLower + `","name":"alpha","state":"available"}]}`,
+				wantSettled: false,
+			},
+			{
+				name:        "null_items",
+				page1:       `{"items":null,"total":0}`,
+				wantSettled: false,
+			},
+			{
+				name:        "corrupt_row",
+				page1:       `{"items":[{"id":"` + diskLower + `","name":"alpha","state":"available"},null],"total":2}`,
+				wantSettled: false,
+			},
+			{
+				name:        "second_same_name_on_unavailable_page",
+				page1:       `{"items":[{"id":"` + diskLower + `","name":"alpha","state":"available"}],"total":2}`,
+				page2:       `{"message":"unavailable"}`,
+				page2Code:   http.StatusServiceUnavailable,
+				wantSettled: false,
+			},
+			{
+				name:        "complete_list_settles",
+				page1:       `{"items":[{"id":"` + diskLower + `","name":"alpha","state":"available"}],"total":1}`,
+				wantSettled: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(config.EnvConfigDir, t.TempDir())
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks" {
+						if r.URL.Query().Get("offset") != "" && tc.page2 != "" {
+							w.WriteHeader(tc.page2Code)
+							_, _ = w.Write([]byte(tc.page2))
+							return
+						}
+						_, _ = w.Write([]byte(tc.page1))
+						return
+					}
+					http.NotFound(w, r)
+				}))
+				defer srv.Close()
+
+				root := t.TempDir()
+				dir := intent.Dir(root)
+				cfg := config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"}
+				adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+				eng := &engine.Engine{
+					Config:   cfg,
+					Auth:     staticToken{},
+					Cloud:    adapter,
+					Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+					StateDir: root,
+				}
+				r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+				r.SetStateDir(root)
+
+				t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+				rec, err := intent.Open(dir, intent.Intent{
+					Tool: "disk_create", Name: "alpha", ProjectID: projA,
+					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+					PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				checks, _ := r.doctorRecords(t.Context(), root, eng, projA)
+				left := intent.Pending(dir)
+				if tc.wantSettled {
+					if len(left) != 0 {
+						t.Fatalf("complete list should settle receipt %s: pending=%+v checks=%+v", rec.ID, left, checks)
+					}
+				} else if len(left) != 1 || left[0].ID != rec.ID {
+					t.Fatalf("incomplete list (%s) must keep receipt %s open: pending=%+v checks=%+v", tc.name, rec.ID, left, checks)
+				}
+			})
 		}
 	})
 }

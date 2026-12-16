@@ -50,7 +50,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, wantID string, dr
 			continue
 		}
 		if wantID != "" {
-			if d.VMID != wantID {
+			if !sameResourceID(d.VMID, wantID) {
 				continue
 			}
 			if name != "" && d.VMName != "" && d.VMName != name {
@@ -90,7 +90,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, wantID string, dr
 		return nil, nil, nil
 	case err != nil:
 		return nil, nil, provisionVMReadError(rec.VMID, err)
-	case vm == nil || vm.ID != rec.VMID:
+	case vm == nil || !sameResourceID(vm.ID, rec.VMID):
 		return nil, nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the recorded ID",
 			"ID в ответе облака не совпадает с сохранённым ID ВМ"), "")
 	}
@@ -197,7 +197,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	// goes by the name, and under another name the call would make a new
 	// VM on the consent of this one (the check of the shared files of
 	// D102, «разработка B»).
-	if tool == "provision" && (vm == nil || vm.ID != id) {
+	if tool == "provision" && (vm == nil || !sameResourceID(vm.ID, id)) {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the requested ID", "ID в ответе облака не совпадает с запрошенным ID ВМ"), "")
 	}
 	if name != "" && vm.Name != "" && vm.Name != name {

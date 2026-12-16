@@ -28,6 +28,22 @@ func Canonical(id string) string {
 	return id
 }
 
+// CanonicalResourceIDKey returns the canonical map key for a resource
+// identifier, folding case only for standard hyphenated UUIDs while preserving
+// case sensitivity for opaque non-UUID IDs, names, and S3 keys.
+func CanonicalResourceIDKey(id string) string {
+	return Canonical(id)
+}
+
+// SameResourceID reports whether a and b refer to the same non-empty resource
+// identifier, comparing standard UUIDs case-insensitively while preserving
+// case sensitivity for non-UUID identifiers.
+func SameResourceID(a, b string) bool {
+	ca := CanonicalResourceIDKey(a)
+	cb := CanonicalResourceIDKey(b)
+	return ca != "" && ca == cb
+}
+
 // Policy holds the immutable set supplied at server creation. Its zero value
 // describes an unrestricted server.
 type Policy struct {

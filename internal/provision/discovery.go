@@ -279,7 +279,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 		}
 		var arr []*T
 		if err := json.Unmarshal(body, &arr); err == nil {
-			if shape == listCompleteEnvelope || arr == nil || offset != 0 {
+			if shape == listCompleteEnvelope || arr == nil || offset != 0 || (complete && paged && len(arr) >= listPageSize) {
 				return nil, invalidListPage(path)
 			}
 			var ids []struct {

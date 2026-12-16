@@ -150,7 +150,11 @@ func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[str
 			return false
 		}
 	}
-	return intent.Close(in, settledOutcome(in, id)) == nil
+	out := settledOutcome(in, id)
+	if out.Result == history.Found {
+		return intent.CloseWithDurableJournal(in, out) == nil
+	}
+	return intent.Close(in, out) == nil
 }
 
 func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active string) (id string, row map[string]any, complete bool) {

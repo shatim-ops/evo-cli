@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -211,7 +214,7 @@ func (c *provisionReceiptCloud) GetVM(_ context.Context, id string) (*provision.
 	var found *provision.VM
 	for _, list := range c.vmsByProject {
 		for _, vm := range list {
-			if vm.ID == id {
+			if sameResourceID(vm.ID, id) {
 				cp := *vm
 				found = &cp
 				break
@@ -2656,6 +2659,250 @@ func TestDestroyHeldContinuation_PersistsRetainedFIPBeforeDeleteAndFailsClosed(t
 		// KeepFloatingIPRetained failed!).
 		if !slices.ContainsFunc(intent.Pending(dir), func(in intent.Intent) bool { return in.ID == opened.ID }) {
 			t.Fatalf("open create receipt %s must remain open after KeepFloatingIPRetained write error", opened.ID)
+		}
+	})
+}
+
+func TestProvisionRetry_UUIDCaseMatrixAndDoctorJournalFoundAndIncompleteList(t *testing.T) {
+	const (
+		projA   = "11111111-1111-4111-8111-111111111111"
+		vmLower = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa81"
+		vmUpper = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAA81"
+	)
+
+	newReg := func(t *testing.T, cloud provision.CloudAPI, root string, cfg config.Config) (*Registry, *engine.Engine) {
+		t.Helper()
+		eng := &engine.Engine{
+			Config:   cfg,
+			Auth:     staticToken{},
+			Cloud:    cloud,
+			Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+			StateDir: root,
+		}
+		r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+		r.SetStateDir(root)
+		return r, eng
+	}
+
+	t.Run("doctor closes exact-ID receipt then provision keeps ID-less receipt open across mixed-case UUID", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		root := t.TempDir()
+		dir := intent.Dir(root)
+		cloud := newProvisionReceiptCloud()
+		cloud.vmsByProject[projA] = []*provision.VM{{
+			ID: vmLower, Name: "app", Status: "active",
+		}}
+		cfg := config.Config{ProjectID: projA, Region: "z", ImageID: "img-1", Flavor: "lowcost10-1-1", KeyID: "k-1", Secret: "s"}
+		r, eng := newReg(t, cloud, root, cfg)
+
+		t0 := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return t0 }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		recExact, err := intent.Open(dir, intent.Intent{
+			Tool: "provision", Name: "app", AcceptedID: vmUpper, ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recNameless, err := intent.Open(dir, intent.Intent{
+			Tool: "provision", Name: "app", ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: doctor closes exact-ID receipt (uppercase UUID) into history.Found,
+		// while keeping the ID-less receipt open.
+		checks, _ := r.doctorRecords(t.Context(), root, eng, projA)
+		leftAfterDoctor := intent.Pending(dir)
+		if len(leftAfterDoctor) != 1 || leftAfterDoctor[0].ID != recNameless.ID {
+			t.Fatalf("after doctor: pending=%+v, want only ID-less %s (closed exact %s); checks=%+v", leftAfterDoctor, recNameless.ID, recExact.ID, checks)
+		}
+
+		// Step 2: fresh Registry runs provision name="app" confirmed=true.
+		// reviewProvisionRetry must see history.Found for vmUpper matching listed vmLower,
+		// keep recNameless open (never attributing VM "app" to recNameless), refuse to
+		// create a duplicate VM, and send 0 CreateVM calls.
+		r2, _ := newReg(t, cloud, root, cfg)
+		text, isErr := r2.handlers["provision"](context.Background(), map[string]any{"name": "app", "confirmed": true})
+		if !isErr {
+			t.Fatalf("provision after doctor must refuse duplicate create, got err=%v text=%s", isErr, text)
+		}
+		if left := intent.Pending(dir); len(left) != 1 || left[0].ID != recNameless.ID {
+			t.Fatalf("ID-less receipt %s must remain open after provision review, got %+v", recNameless.ID, left)
+		}
+		j, err := history.ReadAll(history.DirOf(dir), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range j.Lines {
+			if l.IntentID == recNameless.ID && l.Outcome == history.Found {
+				t.Fatalf("ID-less receipt %s must not be closed into history.Found: %+v", recNameless.ID, l)
+			}
+		}
+		cloud.mu.Lock()
+		creates := cloud.createCount
+		cloud.mu.Unlock()
+		if creates != 0 {
+			t.Fatalf("expected 0 CreateVM calls, got %d", creates)
+		}
+	})
+
+	t.Run("mixed-case UUID exact-ID provision receipt matches listed VM and adopts creating state", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		root := t.TempDir()
+		dir := intent.Dir(root)
+		cloud := newProvisionReceiptCloud()
+		cloud.vmsByProject[projA] = []*provision.VM{{
+			ID: vmLower, Name: "app-adopt", Status: "active",
+		}}
+		cfg := config.Config{ProjectID: projA, Region: "z", ImageID: "img-1", Flavor: "lowcost10-1-1", KeyID: "k-1", Secret: "s"}
+		r, eng := newReg(t, cloud, root, cfg)
+
+		sf := &state.File{Version: 1}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID: vmUpper, VMID: vmUpper, VMName: "app-adopt", ProjectID: projA,
+			Region: "z", Source: state.SourceProvision, Status: "creating",
+			CreatedBy: eng.Maker(), CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		})
+		if err := state.Write(state.DefaultPath(root), sf); err != nil {
+			t.Fatal(err)
+		}
+
+		if !provisionHasCreatingStateFor(sf, projA, "app-adopt", vmLower, eng) {
+			t.Fatal("provisionHasCreatingStateFor must match mixed-case UUID")
+		}
+		rec, vm, err := creatingVM(t.Context(), eng, "app-adopt", vmLower, false)
+		if err != nil || rec == nil || vm == nil || !sameResourceID(vm.ID, vmUpper) {
+			t.Fatalf("creatingVM with mixed-case UUID failed: rec=%+v vm=%+v err=%v", rec, vm, err)
+		}
+		if err := r.continuedVM(t.Context(), "provision", map[string]any{"vm_id": vmUpper}, "app-adopt"); err != nil {
+			t.Fatalf("continuedVM with mixed-case UUID failed: %v", err)
+		}
+		// Non-UUID IDs stay case-sensitive.
+		if provisionHasCreatingStateFor(&state.File{
+			Deployments: []state.DeploymentRecord{{
+				ID: "vm-Case", VMID: "vm-Case", VMName: "app-adopt", ProjectID: projA,
+				Region: "z", Source: state.SourceProvision, Status: "creating",
+			}},
+		}, projA, "app-adopt", "vm-case", nil) {
+			t.Fatal("provisionHasCreatingStateFor must keep non-UUID IDs case-sensitive")
+		}
+
+		// Open exact-ID receipt with uppercase UUID while listed VM has lowercase UUID -> settles and refuses duplicate create.
+		if err := state.Write(state.DefaultPath(root), &state.File{Version: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := intent.Open(dir, intent.Intent{
+			Tool: "provision", Name: "app-adopt", AcceptedID: vmUpper, ProjectID: projA,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			PID: exitedPID(t), StartedAt: time.Now().Add(-time.Minute), Sent: true, Ended: true, Counts: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "app-adopt", "confirmed": true})
+		if !isErr || !strings.Contains(text, vmUpper) {
+			t.Fatalf("expected existing-VM refusal for mixed-case UUID receipt, got err=%v text=%s", isErr, text)
+		}
+		if left := intent.Pending(dir); len(left) != 0 {
+			t.Fatalf("expected exact-ID mixed-case UUID receipt settled, got %+v", left)
+		}
+	})
+
+	t.Run("incomplete vm_list matrix keeps ID-less provision receipt open while complete list settles", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			page1       string
+			page2       string
+			page2Code   int
+			wantSettled bool
+		}{
+			{
+				name:        "missing_total",
+				page1:       `{"items":[{"id":"` + vmLower + `","name":"app-inc","state":"active","project_id":"` + projA + `"}]}`,
+				wantSettled: false,
+			},
+			{
+				name:        "null_items",
+				page1:       `{"items":null,"total":0}`,
+				wantSettled: false,
+			},
+			{
+				name:        "corrupt_row",
+				page1:       `{"items":[{"id":"` + vmLower + `","name":"app-inc","state":"active","project_id":"` + projA + `"},null],"total":2}`,
+				wantSettled: false,
+			},
+			{
+				name:        "second_same_name_on_unavailable_page",
+				page1:       `{"items":[{"id":"` + vmLower + `","name":"app-inc","state":"active","project_id":"` + projA + `"}],"total":2}`,
+				page2:       `{"message":"unavailable"}`,
+				page2Code:   http.StatusServiceUnavailable,
+				wantSettled: false,
+			},
+			{
+				name:        "complete_list_settles",
+				page1:       `{"items":[{"id":"` + vmLower + `","name":"app-inc","state":"active","project_id":"` + projA + `"}],"total":1}`,
+				wantSettled: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(config.EnvConfigDir, t.TempDir())
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" {
+						if r.URL.Query().Get("offset") != "" && tc.page2 != "" {
+							w.WriteHeader(tc.page2Code)
+							_, _ = w.Write([]byte(tc.page2))
+							return
+						}
+						_, _ = w.Write([]byte(tc.page1))
+						return
+					}
+					http.NotFound(w, r)
+				}))
+				defer srv.Close()
+
+				root := t.TempDir()
+				dir := intent.Dir(root)
+				cfg := config.Config{ProjectID: projA, Region: "z", ImageID: "img-1", Flavor: "lowcost10-1-1", KeyID: "k-1", Secret: "s"}
+				adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+				eng := &engine.Engine{
+					Config:   cfg,
+					Auth:     staticToken{},
+					Cloud:    adapter,
+					Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+					StateDir: root,
+				}
+				r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+				r.SetStateDir(root)
+
+				rec, err := intent.Open(dir, intent.Intent{
+					Tool: "provision", Name: "app-inc", ProjectID: projA,
+					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+					PID: exitedPID(t), StartedAt: time.Now().Add(-time.Minute), Sent: true, Ended: true, Counts: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "app-inc", "confirmed": true})
+				left := intent.Pending(dir)
+				if tc.wantSettled {
+					if !isErr || len(left) != 0 {
+						t.Fatalf("complete vm_list should settle receipt %s and refuse duplicate: err=%v pending=%+v text=%s", rec.ID, isErr, left, text)
+					}
+				} else {
+					if !isErr || answerStatus(text) != "confirmation_required" || len(left) != 1 || left[0].ID != rec.ID {
+						t.Fatalf("incomplete vm_list (%s) must keep receipt %s open with confirmation_required: err=%v pending=%+v text=%s", tc.name, rec.ID, isErr, left, text)
+					}
+				}
+			})
 		}
 	})
 }

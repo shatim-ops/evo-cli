@@ -430,3 +430,57 @@ func TestSettleRecords_LegacyTrimmedSelectorPrints(t *testing.T) {
 		}
 	})
 }
+
+func TestSettleByID_CanonicalizesUUIDCasePreservesNonUUIDCase(t *testing.T) {
+	const (
+		vmLower = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0101"
+		vmUpper = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEE0101"
+	)
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	keyA := &state.Maker{ServiceAccountID: "sa-a", KeyID: "k-a"}
+	gone := deadPID(t)
+
+	t.Run("mixed-case UUID AcceptedID and vm_id target settle", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		rec, err := Open(dir, Intent{
+			Tool: "deploy_apply", Target: "vm_id=" + vmUpper, AcceptedID: vmUpper,
+			ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0,
+			Counts: true, Sent: true, Ended: true,
+			Canon: []byte(`{"path":"."}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseOwner(rec)
+		done := Intent{
+			Tool: "deploy_apply", AcceptedID: vmLower, ProjectID: "proj-1", Key: keyA,
+			StartedAt: t0.Add(time.Minute), Canon: []byte(`{"path":"."}`),
+		}
+		settled, _ := SettleRecordsWithIDs(dir, done, history.Outcome{Result: history.Found, ResourceID: vmLower}, nil, true, nil)
+		if len(settled) != 1 || settled[0].ID != rec.ID || len(Pending(dir)) != 0 {
+			t.Fatalf("expected mixed-case UUID receipt settled: settled=%+v pending=%+v", settled, Pending(dir))
+		}
+	})
+
+	t.Run("non-UUID ID remains case-sensitive", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		rec, err := Open(dir, Intent{
+			Tool: "deploy_apply", AcceptedID: "vm-Alpha",
+			ProjectID: "proj-1", Key: keyA, PID: gone, StartedAt: t0,
+			Counts: true, Sent: true, Ended: true,
+			Canon: []byte(`{"path":"."}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseOwner(rec)
+		done := Intent{
+			Tool: "deploy_apply", AcceptedID: "vm-alpha", ProjectID: "proj-1", Key: keyA,
+			StartedAt: t0.Add(time.Minute), Canon: []byte(`{"path":"."}`),
+		}
+		settled, _ := SettleRecordsWithIDs(dir, done, history.Outcome{Result: history.Found, ResourceID: "vm-alpha"}, nil, true, nil)
+		if len(settled) != 0 || len(Pending(dir)) != 1 {
+			t.Fatalf("expected non-UUID case mismatch not to settle: settled=%+v pending=%+v", settled, Pending(dir))
+		}
+	})
+}

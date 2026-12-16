@@ -7,6 +7,7 @@ package intent
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -182,4 +183,76 @@ func TestJournal_AFailedLineLeavesNoIntentHanging(t *testing.T) {
 	if len(warned) != 1 || !strings.Contains(warned[0], "disk_create") {
 		t.Errorf("warnings %q; want one that names the call", warned)
 	}
+}
+
+func TestCloseWithDurableJournal_PreservesReceiptOnAppendOrUnlinkFailure(t *testing.T) {
+	t.Run("append error keeps receipt open until write recovers", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		in, err := Open(dir, Intent{Tool: "disk_create", Name: "durable", ProjectID: "proj-1", StartedAt: time.Now(), Sent: true, Ended: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseOwner(in)
+
+		was := appendLine
+		t.Cleanup(func() { appendLine = was })
+		failAppend := true
+		appendLine = func(hdir string, l history.Line) error {
+			if failAppend {
+				return errors.New("disk full")
+			}
+			return was(hdir, l)
+		}
+
+		if err := CloseWithDurableJournal(in, history.Outcome{Result: history.Found, Kind: "disk", ResourceID: "disk-1"}); err == nil {
+			t.Fatal("CloseWithDurableJournal unexpectedly succeeded when appendLine failed")
+		}
+		if got := Pending(dir); len(got) != 1 || got[0].ID != in.ID {
+			t.Fatalf("receipt must remain open after appendLine failure: %+v", got)
+		}
+		if lines := journalLines(t, dir); len(lines) != 0 {
+			t.Fatalf("expected 0 journal lines after failed append, got %+v", lines)
+		}
+
+		failAppend = false
+		if err := CloseWithDurableJournal(in, history.Outcome{Result: history.Found, Kind: "disk", ResourceID: "disk-1"}); err != nil {
+			t.Fatalf("CloseWithDurableJournal after recovery failed: %v", err)
+		}
+		if got := Pending(dir); len(got) != 0 {
+			t.Fatalf("expected receipt closed after recovery, got %+v", got)
+		}
+		lines := journalLines(t, dir)
+		if len(lines) != 1 || lines[0].Outcome != history.Found || lines[0].IntentID != in.ID || lines[0].ResourceID != "disk-1" {
+			t.Fatalf("unexpected journal lines after recovery: %+v", lines)
+		}
+	})
+
+	t.Run("append succeeds and unlink fails leaves Found line and open receipt", func(t *testing.T) {
+		dir := Dir(t.TempDir())
+		in, err := Open(dir, Intent{Tool: "disk_create", Name: "unlink-fail", ProjectID: "proj-1", StartedAt: time.Now(), Sent: true, Ended: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseOwner(in)
+
+		prevRemove := removeHook
+		t.Cleanup(func() { removeHook = prevRemove })
+		removeHook = func(path string) error {
+			if strings.HasSuffix(path, ".json") {
+				return errors.New("unlink denied")
+			}
+			return os.Remove(path)
+		}
+
+		if err := CloseWithDurableJournal(in, history.Outcome{Result: history.Found, Kind: "disk", ResourceID: "disk-2"}); err == nil {
+			t.Fatal("expected unlink failure from CloseWithDurableJournal")
+		}
+		if got := Pending(dir); len(got) != 1 || got[0].ID != in.ID {
+			t.Fatalf("receipt must remain open when unlink fails: %+v", got)
+		}
+		lines := journalLines(t, dir)
+		if len(lines) != 1 || lines[0].Outcome != history.Found || lines[0].IntentID != in.ID {
+			t.Fatalf("expected Found line persisted before unlink failure, got %+v", lines)
+		}
+	})
 }

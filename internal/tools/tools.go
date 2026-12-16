@@ -3724,12 +3724,14 @@ func logField(log string) map[string]any {
 type stackDestroyCleanupKey struct{}
 
 type stackDestroyCleanup struct {
-	prior engine.PriorRetainedFIP
-	final engine.PriorRetainedFIP
+	prior        engine.PriorRetainedFIP
+	final        engine.PriorRetainedFIP
+	hasFinal     bool
+	persistPrior func(engine.PriorRetainedFIP) error
 }
 
-func withStackDestroyCleanup(ctx context.Context, prior engine.PriorRetainedFIP) (context.Context, *stackDestroyCleanup) {
-	st := &stackDestroyCleanup{prior: prior}
+func withStackDestroyCleanup(ctx context.Context, prior engine.PriorRetainedFIP, persistPrior func(engine.PriorRetainedFIP) error) (context.Context, *stackDestroyCleanup) {
+	st := &stackDestroyCleanup{prior: prior, persistPrior: persistPrior}
 	return context.WithValue(ctx, stackDestroyCleanupKey{}, st), st
 }
 
@@ -4924,16 +4926,29 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		// code as the CLI destroy) and drop the record — unless its FIP is still
 		// billed or floating IP inventory could not be confirmed: then it stays
 		// "destroying" with the FIP, for the next destroy.
+		var confirmedGonePriorIDs []string
+		if !onlyRuleReceipts && releaseIP && priorRetainedFIP.Retained && len(priorRetainedFIP.IDs) > 0 {
+			for _, fipID := range priorRetainedFIP.UnresolvedExcluding(releasedIDs...).IDs {
+				gone, gerr := floatingip.Gone(ctx, eng.Cloud, fipID)
+				if gerr == nil && gone {
+					confirmedGonePriorIDs = append(confirmedGonePriorIDs, fipID)
+				}
+			}
+		}
+		excludedPriorIDs := releasedIDs
+		if len(confirmedGonePriorIDs) > 0 {
+			excludedPriorIDs = append(slices.Clone(releasedIDs), confirmedGonePriorIDs...)
+		}
 		var rules sgrules.CloseResult
 		var receiptPending bool
 		var unknownCleared bool
-		priorLeft := priorRetainedFIP.UnresolvedExcluding(releasedIDs...)
+		priorLeft := priorRetainedFIP.UnresolvedExcluding(excludedPriorIDs...)
 		finalRetained := baseRetained.Merge(priorLeft)
 		computeFinalRetained := func(hasReceiptPending bool) (engine.PriorRetainedFIP, engine.PriorRetainedFIP, bool) {
-			left := priorRetainedFIP.UnresolvedExcluding(releasedIDs...)
+			left := priorRetainedFIP.UnresolvedExcluding(excludedPriorIDs...)
 			canClear := alreadyGone && !onlyRuleReceipts && releaseIP && !fipLeft && !extraPending && !hasReceiptPending && !fipListPending && !keptFIPUnconfirmed && identifyErr == nil && postListChecked &&
 				!baseRetained.Retained &&
-				engine.PriorUnknownClearedByList(target.ID, postListFIPS, postListErr, releasedIDs...)
+				engine.PriorUnknownClearedByList(target.ID, postListFIPS, postListErr, excludedPriorIDs...)
 			left, cleared := left.ClearUnknown(canClear)
 			return left, baseRetained.Merge(left), cleared
 		}
@@ -5018,7 +5033,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		})
 		if stateErr != nil {
 			unknownCleared = false
-			priorLeft = priorRetainedFIP.UnresolvedExcluding(releasedIDs...)
+			priorLeft = priorRetainedFIP.UnresolvedExcluding(excludedPriorIDs...)
 			finalRetained = baseRetained.Merge(priorLeft)
 		}
 		if keptFIPDetail == "" && priorLeft.Retained {
@@ -5058,8 +5073,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if releasedFIPID != "" {
 			out["released_floating_ip_id"] = releasedFIPID
 		}
-		if len(releasedIDs) > 0 {
-			out[releasedFloatingIPIDsField] = releasedIDs
+		if len(excludedPriorIDs) > 0 {
+			out[releasedFloatingIPIDsField] = excludedPriorIDs
 		}
 		if len(warnings) > 0 {
 			out["warning"] = strings.Join(warnings, "; ")
@@ -5079,6 +5094,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		setRetainedFIPFields(out, finalRetained)
 		if sc := stackDestroyCleanupOf(ctx); sc != nil {
 			sc.final = finalRetained
+			sc.hasFinal = true
 		}
 		if unknownCleared {
 			out[unknownRetainedFIPClearedField] = true

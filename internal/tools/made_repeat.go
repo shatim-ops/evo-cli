@@ -47,6 +47,7 @@ type madeCall struct {
 	Name            string         `json:"name,omitempty"`
 	Target          string         `json:"target,omitempty"`
 	ProjectID       string         `json:"project_id,omitempty"`
+	Visibility      string         `json:"visibility,omitempty"`
 	KeyFingerprint  string         `json:"key_fingerprint,omitempty"`
 	Key             *state.Maker   `json:"key,omitempty"`
 	ID              string         `json:"id,omitempty"`
@@ -363,6 +364,21 @@ func madeNotFound(read string) bool {
 	return reason == clierrors.CodeNotFound || reason == clierrors.CodeVMNotFound
 }
 
+type dnsZoneVisibilityKey struct{}
+
+func withDNSZoneVisibility(ctx context.Context, visibility string) context.Context {
+	visibility = strings.ToLower(strings.TrimSpace(visibility))
+	if visibility == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, dnsZoneVisibilityKey{}, visibility)
+}
+
+func dnsZoneVisibilityOf(ctx context.Context) string {
+	v, _ := ctx.Value(dnsZoneVisibilityKey{}).(string)
+	return v
+}
+
 // listedCheckArgs returns extra list arguments needed to scope a create's list
 // check to resources owned by tool (e.g. private images for image_create,
 // matching tools_image.go).
@@ -440,6 +456,9 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 	}
 	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
 		ID: madeReceiptID(rec.Tool, id), Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
+	if rec.Tool == "dns_zone_create" {
+		mc.Visibility = dnsVisibility(args)
+	}
 	if networkCreate(rec.Tool) && mc.KeyFingerprint == "" && eng != nil {
 		mc.KeyFingerprint = makerFingerprint(eng)
 	}
@@ -726,7 +745,7 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 		}
 		mc = receipt.made
 	}
-	if id != "" && (mc.ID == "" || id == mc.ID) {
+	if id != "" && (mc.ID == "" || sameResourceID(id, mc.ID)) {
 		return "", row, false
 	}
 	provedAbsent := complete && id == ""
@@ -1511,7 +1530,22 @@ func listedMadeRepeatAnswer(name, resource string, args map[string]any, mc madeC
 func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, args map[string]any, eng *engine.Engine, mc madeCall, forget func()) (text string, isErr, ok bool) {
 	age := clock.Since(mc.StartedAt)
 	expired := age > madeMaxAge
-	listSaid, listed, listedID, listedStatus := r.checkByListWithStatus(ctx, intent.Intent{Tool: name, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}, mc.ProjectID)
+	listCtx := ctx
+	if name == "dns_zone_create" {
+		wantVis := firstNonEmptyStr(mc.Visibility, dnsVisibility(args))
+		listCtx = withDNSZoneVisibility(listCtx, wantVis)
+	}
+	var acceptedID string
+	if c, isCreate := createdOf(name); isCreate && c.arg == "" && c.id != "" && name != "pg_backup_create" {
+		acceptedID = madeReceiptID(name, mc.ID)
+	}
+	_, listed, listedID, listedStatus, listConfirmedAbsent := r.checkByListWithAbsence(listCtx, intent.Intent{
+		Tool:       name,
+		Name:       mc.Name,
+		Target:     mc.Target,
+		ProjectID:  mc.ProjectID,
+		AcceptedID: acceptedID,
+	}, mc.ProjectID)
 	if listed {
 		if text, isErr, handled := listedMadeRepeatAnswer(name, resource, args, mc, listedID, listedStatus); handled {
 			return text, isErr, true
@@ -1614,12 +1648,12 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 			if expired {
 				expiredUnknown = true
 			}
-		} else if !(isBackupList && readErr) && madeEnded(read, readErr, age, isOp, listSaid != "") {
+		} else if !(isBackupList && readErr) && madeEnded(read, readErr, age, isOp, listConfirmedAbsent) {
 			// The read says the resource is not there, or its operation
 			// failed: nothing goes on, the file goes, and the call is planned
 			// as any other — a new create («Риск», conclusion 268, 1).
-			// listSaid: the list answered (checkByList says "" of a list not
-			// read).
+			// listConfirmedAbsent: the complete, unambiguous list confirmed
+			// the resource is absent.
 			forget()
 			return "", false, false
 		} else {
@@ -2021,7 +2055,7 @@ func forgetDeletedMadeFor(root string, done intent.Intent, args map[string]any, 
 		file := filepath.Join(dir, e.Name())
 		b, err := config.ReadFileNoFollowLimit(file, maxReceiptFileBytes)
 		var mc madeCall
-		if err != nil || json.Unmarshal(b, &mc) != nil || mc.ID != id || networkCreate(mc.Tool) || (owned != nil && !owned(mc.ProjectID)) {
+		if err != nil || json.Unmarshal(b, &mc) != nil || !sameResourceID(mc.ID, id) || networkCreate(mc.Tool) || (owned != nil && !owned(mc.ProjectID)) {
 			continue
 		}
 		if decls[mc.Tool].Created.delete != name {

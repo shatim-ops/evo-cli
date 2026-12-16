@@ -6,6 +6,7 @@ package tools
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -826,4 +827,102 @@ func TestSettleHeld_MixedRetainedFIPMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUUIDCaseCanonicalization_HeldDeleteAndNetworkStop(t *testing.T) {
+	const (
+		uuidLower = "00000019-abcd-4222-8222-00000000091a"
+		uuidUpper = "00000019-ABCD-4222-8222-00000000091A"
+	)
+
+	t.Run("settleHeld matches mixed-case UUID AcceptedID on deploy_apply", func(t *testing.T) {
+		root := t.TempDir()
+		dir := intent.Dir(root)
+		eng := &engine.Engine{Config: config.Config{ProjectID: ownProject, KeyID: "k-1", Secret: "s"}}
+		r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+		r.SetStateDir(root)
+
+		in, err := intent.Open(dir, intent.Intent{
+			Tool: "deploy_apply", AcceptedID: uuidUpper, ProjectID: ownProject,
+			Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+			StartedAt: time.Now().Add(-time.Minute), Sent: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent.Hold(in, history.Outcome{Result: history.Unknown, Kind: "VM", ResourceID: uuidUpper})
+
+		r.settleHeld(context.Background(), "deploy_apply", map[string]any{"confirmed": true},
+			`{"status":"deployed","vm_id":"`+uuidLower+`"}`, false)
+		if left := intent.Pending(dir); len(left) != 0 {
+			t.Fatalf("expected Held deploy_apply receipt with uppercase AcceptedID settled by lowercase vm_id, got %+v", left)
+		}
+	})
+
+	t.Run("forgetMadeByID matches mixed-case UUID and keeps non-UUID case-sensitive", func(t *testing.T) {
+		root := t.TempDir()
+		eng := &engine.Engine{Config: config.Config{ProjectID: ownProject, KeyID: "k-1", Secret: "s"}}
+		r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+		r.SetStateDir(root)
+
+		recUUID := intent.Intent{Tool: "disk_create", Name: "d-uuid", ProjectID: ownProject, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
+		if !r.rememberMade(recUUID, nil, `{"disk_id":"`+uuidUpper+`","next_tool":"disk_list"}`, eng) {
+			t.Fatal("rememberMade uuid failed")
+		}
+		recOpaque := intent.Intent{Tool: "disk_create", Name: "d-opaque", ProjectID: ownProject, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
+		if !r.rememberMade(recOpaque, nil, `{"disk_id":"Disk-Case","next_tool":"disk_list"}`, eng) {
+			t.Fatal("rememberMade opaque failed")
+		}
+
+		doneDel := intent.Intent{Tool: "disk_delete", ProjectID: ownProject, Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng)}
+		forgetDeletedMadeFor(root, doneDel, map[string]any{"disk_id": uuidLower}, `{"status":"deleted"}`, nil, eng)
+		forgetDeletedMadeFor(root, doneDel, map[string]any{"disk_id": "disk-case"}, `{"status":"deleted"}`, nil, eng)
+
+		entries, err := os.ReadDir(MadeDir(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 remaining made receipt (opaque case mismatch kept, mixed-case UUID removed), got %d", len(entries))
+		}
+	})
+
+	t.Run("acceptedNetworkStop matches mixed-case UUID and rejects non-UUID case mismatch", func(t *testing.T) {
+		root := t.TempDir()
+		eng := &engine.Engine{Config: config.Config{ProjectID: ownProject, KeyID: "k-1", Secret: "s"}}
+		r := New(func(map[string]any) (*engine.Engine, error) { return eng, nil })
+		r.SetStateDir(root)
+		setVPCRoutes := func(reply string) {
+			for i := range r.tools {
+				if r.tools[i].Name == "vpc_routes" {
+					r.tools[i].Handler = func(context.Context, map[string]any) (string, bool) {
+						return reply, false
+					}
+				}
+			}
+		}
+		setVPCRoutes(`{"routes":[{"id":"` + uuidLower + `","subnet":"10.20.0.0/24","state":"ROUTE_STATUS_ACTIVE"}]}`)
+
+		mc := madeCall{
+			Tool:      "vpc_route_create",
+			Name:      "10.20.0.0/24",
+			Target:    "vpc_id=00000019-0000-4000-8000-000000000001",
+			ProjectID: ownProject,
+			ID:        uuidUpper,
+			StartedAt: time.Now(),
+		}
+		ans, row, absent := r.acceptedNetworkStop(context.Background(), nil, mc, eng, false, nil)
+		if ans != "" || absent || row == nil || !sameResourceID(stringArg(row, "id"), uuidLower) {
+			t.Fatalf("acceptedNetworkStop mixed-case UUID: want matched row without stop, got ans=%q absent=%v row=%+v", ans, absent, row)
+		}
+
+		// Non-UUID case mismatch must NOT match as the same ID.
+		setVPCRoutes(`{"routes":[{"id":"route-Alpha","subnet":"10.20.0.0/24","state":"ROUTE_STATUS_ACTIVE"}]}`)
+		mcOpaque := mc
+		mcOpaque.ID = "route-alpha"
+		ans2, row2, _ := r.acceptedNetworkStop(context.Background(), nil, mcOpaque, eng, false, nil)
+		if row2 != nil || ans2 == "" {
+			t.Fatalf("acceptedNetworkStop non-UUID case mismatch: must not match row2, got ans=%q row=%+v", ans2, row2)
+		}
+	})
 }

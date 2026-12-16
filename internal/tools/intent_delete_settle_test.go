@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2167,6 +2169,173 @@ func TestSettleCreatedByDelete_AmbiguousDuplicateNamesKeepReceiptsOpen(t *testin
 		left := intent.Pending(dir)
 		if len(left) != 1 || left[0].ID != recNameless.ID {
 			t.Fatalf("pending = %+v, want only ID-less %s open (closed exact %s)", left, recNameless.ID, recExact.ID)
+		}
+	})
+
+	t.Run("doctor closes exact-ID receipt into history.Found then new Registry deletes disk keeping ID-less receipt open", func(t *testing.T) {
+		t.Setenv(config.EnvConfigDir, t.TempDir())
+		diskUpper := strings.ToUpper(diskA)
+		cloud := &namedDeleteCloud{
+			disks: map[string]map[string]any{
+				diskA: {"id": diskA, "name": "alpha", "project_id": projA, "state": "available", "vms": []any{}},
+			},
+		}
+		cfg := config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"}
+		r1, root := targetRegistryWith(t, cloud, cfg)
+		dir := intent.Dir(root)
+		eng1, _ := r1.newEngine(nil)
+		t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+		now := t0
+		oldClock := clock.Now
+		clock.Now = func() time.Time { return now }
+		t.Cleanup(func() { clock.Now = oldClock })
+
+		recExact, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", AcceptedID: diskUpper, ProjectID: projA,
+			Key: eng1.Maker(), KeyFingerprint: makerFingerprint(eng1),
+			PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recNameless, err := intent.Open(dir, intent.Intent{
+			Tool: "disk_create", Name: "alpha", ProjectID: projA,
+			Key: eng1.Maker(), KeyFingerprint: makerFingerprint(eng1),
+			PID: exitedPID(t), StartedAt: t0.Add(time.Second), Sent: true, Ended: true, Counts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Step 1: doctor closes exact-ID receipt into history.Found, leaving ID-less receipt open.
+		now = t0.Add(time.Minute)
+		checks, _ := r1.doctorRecords(t.Context(), root, eng1, projA)
+		leftAfterDoctor := intent.Pending(dir)
+		if len(leftAfterDoctor) != 1 || leftAfterDoctor[0].ID != recNameless.ID {
+			t.Fatalf("after doctor: pending = %+v, want only ID-less %s open (closed exact %s); checks=%+v",
+				leftAfterDoctor, recNameless.ID, recExact.ID, checks)
+		}
+
+		// Step 2: fresh Registry deletes the first disk; ID-less receipt MUST stay open because
+		// history.Found already recorded diskA for recExact.ID.
+		r2 := New(func(map[string]any) (*engine.Engine, error) {
+			return &engine.Engine{
+				Config:   cfg,
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
+				StateDir: root,
+			}, nil
+		})
+		r2.SetStateDir(root)
+
+		now = t0.Add(2 * time.Minute)
+		if text, failed := r2.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskA, "confirmed": true}); failed {
+			t.Fatalf("disk_delete in fresh Registry failed: %s", text)
+		}
+		leftAfterDelete := intent.Pending(dir)
+		if len(leftAfterDelete) != 1 || leftAfterDelete[0].ID != recNameless.ID {
+			t.Fatalf("after delete in fresh Registry: pending = %+v, want ID-less receipt %s to remain open", leftAfterDelete, recNameless.ID)
+		}
+	})
+
+	t.Run("incomplete disk_list matrix keeps ID-less receipt open on delete while complete list closes it", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			listStatus int
+			page1      string
+			page2      string
+			page2Code  int
+			wantClosed bool
+		}{
+			{
+				name:       "missing_total",
+				listStatus: http.StatusOK,
+				page1:      `{"items":[]}`,
+				wantClosed: false,
+			},
+			{
+				name:       "null_items",
+				listStatus: http.StatusOK,
+				page1:      `{"items":null,"total":0}`,
+				wantClosed: false,
+			},
+			{
+				name:       "corrupt_row",
+				listStatus: http.StatusOK,
+				page1:      `{"items":[null],"total":1}`,
+				wantClosed: false,
+			},
+			{
+				name:       "second_same_name_on_unavailable_page",
+				listStatus: http.StatusOK,
+				page1:      `{"items":[{"id":"00000000-0000-4000-8000-0000000000d9","name":"other","state":"available"}],"total":2}`,
+				page2:      `{"message":"unavailable"}`,
+				page2Code:  http.StatusServiceUnavailable,
+				wantClosed: false,
+			},
+			{
+				name:       "complete_empty_list_closes",
+				listStatus: http.StatusOK,
+				page1:      `{"items":[],"total":0}`,
+				wantClosed: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(config.EnvConfigDir, t.TempDir())
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks/"+diskA:
+						_, _ = w.Write([]byte(`{"id":"` + diskA + `","name":"alpha","project_id":"` + projA + `","state":"available","vms":[]}`))
+					case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/disks/"+diskA:
+						w.WriteHeader(http.StatusNoContent)
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/disks":
+						if r.URL.Query().Get("offset") != "" && tc.page2 != "" {
+							w.WriteHeader(tc.page2Code)
+							_, _ = w.Write([]byte(tc.page2))
+							return
+						}
+						w.WriteHeader(tc.listStatus)
+						_, _ = w.Write([]byte(tc.page1))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+				cfg := config.Config{ProjectID: projA, KeyID: "k-1", Secret: "s"}
+				r, root := targetRegistryWith(t, adapter, cfg)
+				dir := intent.Dir(root)
+				eng, _ := r.newEngine(nil)
+				t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+				now := t0
+				oldClock := clock.Now
+				clock.Now = func() time.Time { return now }
+				t.Cleanup(func() { clock.Now = oldClock })
+
+				rec, err := intent.Open(dir, intent.Intent{
+					Tool: "disk_create", Name: "alpha", ProjectID: projA,
+					Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+					PID: exitedPID(t), StartedAt: t0, Sent: true, Ended: true, Counts: true,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				now = t0.Add(time.Minute)
+				if text, failed := r.handlers["disk_delete"](context.Background(), map[string]any{"disk_id": diskA, "confirmed": true}); failed {
+					t.Fatalf("disk_delete failed: %s", text)
+				}
+				left := intent.Pending(dir)
+				if tc.wantClosed {
+					if len(left) != 0 {
+						t.Fatalf("expected receipt %s closed on complete list, got %+v", rec.ID, left)
+					}
+				} else if len(left) != 1 || left[0].ID != rec.ID {
+					t.Fatalf("expected receipt %s to remain open on %s, got %+v", rec.ID, tc.name, left)
+				}
+			})
 		}
 	})
 

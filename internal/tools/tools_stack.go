@@ -2847,13 +2847,23 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// succeeds and explicitly confirms cleanup_pending == false, so a
 		// transient failure (e.g. destroy_failed on a VM list outage) never
 		// wipes retained FIP IDs before they can be re-checked.
-		cleanupPending := slices.Clone(job.CleanupPending)
-		nextCleanupState := make(map[string]stack.StepCleanupState, len(job.CleanupState))
-		for k, st := range job.CleanupState {
-			nextCleanupState[k] = stack.StepCleanupState{
-				RetainedFIPIDs:     slices.Clone(st.RetainedFIPIDs),
-				RetainedFIPUnknown: st.RetainedFIPUnknown,
+		cloneCleanupState := func(src map[string]stack.StepCleanupState) map[string]stack.StepCleanupState {
+			if len(src) == 0 {
+				return nil
 			}
+			dst := make(map[string]stack.StepCleanupState, len(src))
+			for k, st := range src {
+				dst[k] = stack.StepCleanupState{
+					RetainedFIPIDs:     slices.Clone(st.RetainedFIPIDs),
+					RetainedFIPUnknown: st.RetainedFIPUnknown,
+				}
+			}
+			return dst
+		}
+		cleanupPending := slices.Clone(job.CleanupPending)
+		nextCleanupState := cloneCleanupState(job.CleanupState)
+		if nextCleanupState == nil {
+			nextCleanupState = map[string]stack.StepCleanupState{}
 		}
 		clearCleanup := func(label string) {
 			cleanupPending = slices.DeleteFunc(cleanupPending, func(k string) bool { return k == label })
@@ -2874,11 +2884,61 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 						Unknown:  st.RetainedFIPUnknown || len(st.RetainedFIPIDs) == 0,
 					}
 				}
-				callCtx, cleanupCapture = withStackDestroyCleanup(ctx, prior)
+				persistStepCleanup := func(retained engine.PriorRetainedFIP) error {
+					if !retained.Retained {
+						return nil
+					}
+					merged := retained
+					if st, ok := nextCleanupState[label]; ok && (len(st.RetainedFIPIDs) > 0 || st.RetainedFIPUnknown) {
+						merged = engine.PriorRetainedFIP{
+							Retained: true,
+							IDs:      slices.Clone(st.RetainedFIPIDs),
+							Unknown:  st.RetainedFIPUnknown || len(st.RetainedFIPIDs) == 0,
+						}.Merge(retained)
+					}
+					candPending := slices.Clone(cleanupPending)
+					if !slices.Contains(candPending, label) {
+						candPending = append(candPending, label)
+					}
+					candState := cloneCleanupState(nextCleanupState)
+					if candState == nil {
+						candState = map[string]stack.StepCleanupState{}
+					}
+					candState[label] = stack.StepCleanupState{
+						RetainedFIPIDs:     slices.Clone(merged.IDs),
+						RetainedFIPUnknown: merged.Unknown || len(merged.IDs) == 0,
+					}
+					prevPending := job.CleanupPending
+					prevState := job.CleanupState
+					job.CleanupPending = candPending
+					job.CleanupState = candState
+					if err := stackStorageError(job.Save(), s.projectBound); err != nil {
+						job.CleanupPending = prevPending
+						job.CleanupState = prevState
+						return err
+					}
+					cleanupPending = candPending
+					nextCleanupState = candState
+					return nil
+				}
+				callCtx, cleanupCapture = withStackDestroyCleanup(ctx, prior, persistStepCleanup)
+			}
+			captureRetained := func() {
+				if cleanupCapture == nil || !cleanupCapture.hasFinal || !cleanupCapture.final.Retained {
+					return
+				}
+				if !slices.Contains(cleanupPending, label) {
+					cleanupPending = append(cleanupPending, label)
+				}
+				nextCleanupState[label] = stack.StepCleanupState{
+					RetainedFIPIDs:     slices.Clone(cleanupCapture.final.IDs),
+					RetainedFIPUnknown: cleanupCapture.final.Unknown || len(cleanupCapture.final.IDs) == 0,
+				}
 			}
 			res, e := s.callTool(callCtx, tool, dargs)
 			status, _ := res["status"].(string)
 			if e != nil {
+				captureRetained()
 				msg := e.Error()
 				reason, _ := res["reason"].(string)
 				// The code decides; the text only for an answer without one: a
@@ -2914,11 +2974,16 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				}
 				status = "already_deleted"
 			}
-			if status != "deleting" && boolArg(res, "cleanup_pending", false) {
+			if status == "deleting" {
+				captureRetained()
+				deleting = append(deleting, label)
+				return
+			}
+			if boolArg(res, "cleanup_pending", false) {
 				if !slices.Contains(cleanupPending, label) {
 					cleanupPending = append(cleanupPending, label)
 				}
-				if cleanupCapture != nil {
+				if cleanupCapture != nil && cleanupCapture.hasFinal {
 					if cleanupCapture.final.Retained {
 						nextCleanupState[label] = stack.StepCleanupState{
 							RetainedFIPIDs:     slices.Clone(cleanupCapture.final.IDs),
@@ -2935,8 +3000,6 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				clearCleanup(label)
 				deleted = append(deleted, label+" (already gone)")
 				confirmedDeleted[label] = ref
-			case "deleting":
-				deleting = append(deleting, label)
 			default:
 				clearCleanup(label)
 				deleted = append(deleted, label)

@@ -42,6 +42,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -300,13 +301,19 @@ func sameTarget(a, b string, trimSelectors []string) bool {
 	if a == b {
 		return true
 	}
-	if len(trimSelectors) == 0 {
-		return false
-	}
 	argA, valA, okA := strings.Cut(a, "=")
 	argB, valB, okB := strings.Cut(b, "=")
-	return okA && okB && argA == argB && slices.Contains(trimSelectors, argA) &&
-		strings.TrimSpace(valA) == strings.TrimSpace(valB)
+	if !okA || !okB || argA != argB {
+		return false
+	}
+	if len(trimSelectors) > 0 && slices.Contains(trimSelectors, argA) {
+		valA = strings.TrimSpace(valA)
+		valB = strings.TrimSpace(valB)
+		if valA == valB {
+			return true
+		}
+	}
+	return projectscope.IsUUID(valA) && projectscope.IsUUID(valB) && strings.EqualFold(valA, valB)
 }
 
 // KeyFingerprint returns the SHA-256 fingerprint of a raw access key ID for
@@ -1416,10 +1423,10 @@ func SettleRecordsWithIDs(dir string, done Intent, out history.Outcome, sameProj
 			if inID == "" && acceptedID != nil {
 				inID = acceptedID(in)
 			}
-			if inID == "" || inID != done.AcceptedID {
+			if inID == "" || !projectscope.SameResourceID(inID, done.AcceptedID) {
 				continue
 			}
-		} else if in.AcceptedID != "" && done.AcceptedID != "" && in.AcceptedID != done.AcceptedID {
+		} else if in.AcceptedID != "" && done.AcceptedID != "" && !projectscope.SameResourceID(in.AcceptedID, done.AcceptedID) {
 			continue
 		}
 		if in.Print != "" {
@@ -1437,7 +1444,7 @@ func SettleRecordsWithIDs(dir string, done Intent, out history.Outcome, sameProj
 			// settles only an earlier identical call without a distinct target
 			// (allowing the recordAcceptedVM fallback target vm_id=<AcceptedID>).
 			gotTargetID, isVMTarget := strings.CutPrefix(in.Target, "vm_id=")
-			if namelessByID && done.Target == "" && ((in.Name != "" && in.Name != done.Name) || (in.Target != "" && !(isVMTarget && gotTargetID == done.AcceptedID))) {
+			if namelessByID && done.Target == "" && ((in.Name != "" && in.Name != done.Name) || (in.Target != "" && !(isVMTarget && projectscope.SameResourceID(gotTargetID, done.AcceptedID)))) {
 				continue
 			}
 		} else {
@@ -1470,6 +1477,18 @@ func SettleRecordsWithIDs(dir string, done Intent, out history.Outcome, sameProj
 // cannot be verified, and propagates any permanent error removing <id>.json
 // (treating os.ErrNotExist as already removed).
 func Close(in Intent, out history.Outcome) error {
+	return closeIntent(in, out, false)
+}
+
+// CloseWithDurableJournal closes the intent like Close, except that a failure
+// appending the outcome line to the journal aborts before removing <id>.json
+// and returns the error so the receipt stays open until the journal evidence
+// is durably persisted.
+func CloseWithDurableJournal(in Intent, out history.Outcome) error {
+	return closeIntent(in, out, true)
+}
+
+func closeIntent(in Intent, out history.Outcome, requireJournal bool) error {
 	defer releaseOwner(in)
 	if in.Dir == "" || !validID(in.ID) {
 		return nil
@@ -1483,7 +1502,9 @@ func Close(in Intent, out history.Outcome) error {
 	}
 	defer intentsRoot.Close()
 	if openedHereLive(in.Dir, in.ID) {
-		journal(in, out)
+		if err := journalLine(in, out, requireJournal); err != nil {
+			return err
+		}
 		removeErr := removeInRoot(intentsRoot, in.Dir, in.ID, ".json")
 		releaseOwner(in)
 		if removeErr != nil {
@@ -1514,7 +1535,10 @@ func Close(in Intent, out history.Outcome) error {
 		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
 		return nil
 	}
-	journal(in, out)
+	if err := journalLine(in, out, requireJournal); err != nil {
+		_ = lockFile.Close()
+		return err
+	}
 	return removeReceiptFiles(intentsRoot, in.Dir, in.ID, lockFile)
 }
 
@@ -1540,8 +1564,12 @@ func Discard(in Intent) {
 // would: a journal that fails leaves no intent hanging. A record not of
 // evo's form (its id) has no line: it is no record of a call.
 func journal(in Intent, out history.Outcome) {
+	_ = journalLine(in, out, false)
+}
+
+func journalLine(in Intent, out history.Outcome, require bool) error {
 	if !validID(in.ID) || in.Dir == "" {
-		return
+		return nil
 	}
 	surface := in.Surface
 	if surface == "" {
@@ -1556,9 +1584,13 @@ func journal(in Intent, out history.Outcome) {
 		l.KeyFingerprint = in.KeyFingerprint
 	}
 	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
+		if require {
+			return err
+		}
 		config.Warn(i18n.Tf("the journal of changes in %s got no line of %s (%v); the call is as it answered",
 			"в журнал изменений %s не записана строка %s (%v); вызов — как он ответил", history.DirOf(in.Dir), in.Tool, err))
 	}
+	return nil
 }
 
 // appendLine writes a line of the journal; tests see the order of a line
