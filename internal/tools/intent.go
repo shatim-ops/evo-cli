@@ -2338,7 +2338,7 @@ func (r *Registry) notePending(ctx context.Context, answer string, own []string,
 	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		kept = c.kept
 	}
-	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept, isDryRun(ctx))
+	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept, isReadOnlyPreview(ctx))
 	answer, _ = withNotes(answer, notes)
 	n.done = !deferred
 	if r.projectBound && deferred {

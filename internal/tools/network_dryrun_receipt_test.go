@@ -24,10 +24,12 @@ import (
 )
 
 type networkDryRunAPI struct {
-	writes    int
-	polls     int
-	ops       map[string]map[string]any
-	natListed []map[string]any
+	writes      int
+	polls       int
+	ops         map[string]map[string]any
+	dnsListed   []map[string]any
+	routeListed []map[string]any
+	natListed   []map[string]any
 }
 
 func (a *networkDryRunAPI) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -58,14 +60,22 @@ func (a *networkDryRunAPI) RoundTrip(req *http.Request) (*http.Response, error) 
 	case path == "/v1/privateZones":
 		_, _ = io.WriteString(out, `{"zones":[]}`)
 	case path == "/v1/publicRecordsSole":
-		_, _ = io.WriteString(out, `{"records":[]}`)
+		records := a.dnsListed
+		if records == nil {
+			records = []map[string]any{}
+		}
+		_ = json.NewEncoder(out).Encode(map[string]any{"records": records})
 	case strings.HasPrefix(path, "/v1/publicRecordsSole/"):
 		out.WriteHeader(http.StatusNotFound)
 		_, _ = io.WriteString(out, `{"message":"record not found"}`)
 	case path == "/v1/vpcs/"+faultVPC:
 		_ = json.NewEncoder(out).Encode(map[string]any{"id": faultVPC, "projectId": raProject})
 	case strings.HasSuffix(path, "/routes/static"):
-		_, _ = io.WriteString(out, `{"routes":[]}`)
+		routes := a.routeListed
+		if routes == nil {
+			routes = []map[string]any{}
+		}
+		_ = json.NewEncoder(out).Encode(map[string]any{"routes": routes})
 	case path == "/api/v1/nat-gateways":
 		items := a.natListed
 		if items == nil {
@@ -534,6 +544,257 @@ func TestNetworkDryRun_AlreadyDeletedDoesNotMutateMadeOrCreateLock(t *testing.T)
 				t.Fatalf("normal %s failed=%v writes=%d text=%s", tc.deleteTool, failed, api.writes, text)
 			}
 			tc.verifyNorm(t, receiptPath)
+		})
+	}
+}
+
+// Unconfirmed preview calls (MCP without confirmed or with confirmed=false, and
+// CLI --dry-run) for dns_record_create, vpc_route_create, and snat_create must
+// leave the entire intents directory (including made/, observed/, and locks)
+// byte-for-byte unchanged with 0 POSTs, while confirmed calls still settle
+// observed receipts normally.
+func TestNetworkCreate_UnconfirmedPreviewDoesNotMutateCreateReceipts(t *testing.T) {
+	t.Setenv(config.EnvConfigDir, t.TempDir())
+	now := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	restore := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = restore })
+
+	const (
+		createOp = "00000000-0000-4000-8000-0000000000c3"
+		resID    = "00000000-0000-4000-8000-0000000000e3"
+		zoneAZ   = "00000000-0000-4000-8000-0000000000a3"
+	)
+
+	cases := []struct {
+		name         string
+		tool         string
+		args         map[string]any
+		api          func() *networkDryRunAPI
+		seedMade     madeCall
+		seedIntent   intent.Intent
+		verifyNormal func(t *testing.T, root, receiptPath string)
+	}{
+		{
+			name: "dns_record_create",
+			tool: "dns_record_create",
+			args: map[string]any{"zone_id": receiptZone, "type": "public", "name": "www", "record_type": "A", "value": "192.0.2.10"},
+			api: func() *networkDryRunAPI {
+				return &networkDryRunAPI{
+					dnsListed: []map[string]any{
+						{"id": resID, "name": "www.east.example.", "type": "A", "values": []string{"192.0.2.10"}},
+					},
+				}
+			},
+			seedMade: madeCall{
+				Tool:        "dns_record_create",
+				Name:        "www\x00a",
+				Target:      "zone_id=" + receiptZone,
+				ID:          resID,
+				OperationID: createOp,
+				Next:        "dns_operation",
+				NextArgs:    map[string]any{"operation_id": createOp},
+				StartedAt:   now.Add(-time.Minute),
+			},
+			seedIntent: intent.Intent{
+				Tool:      "dns_record_create",
+				Name:      "www\x00a",
+				Target:    "zone_id=" + receiptZone,
+				PID:       99999999,
+				Counts:    true,
+				Sent:      true,
+				Ended:     true,
+				StartedAt: now.Add(-time.Minute),
+				EndedAt:   now.Add(-time.Minute),
+			},
+			verifyNormal: func(t *testing.T, _ string, receiptPath string) {
+				t.Helper()
+				if _, err := os.Stat(receiptPath); !os.IsNotExist(err) {
+					t.Fatalf("confirmed dns_record_create should retire made receipt, stat err=%v", err)
+				}
+			},
+		},
+		{
+			name: "vpc_route_create",
+			tool: "vpc_route_create",
+			args: map[string]any{"vpc_id": faultVPC, "subnet": "192.0.2.0/24", "next_hop_vip_id": resMine},
+			api: func() *networkDryRunAPI {
+				return &networkDryRunAPI{
+					routeListed: []map[string]any{
+						{"id": resID, "subnet": "192.0.2.0/24", "state": "ACTIVE"},
+					},
+				}
+			},
+			seedMade: madeCall{
+				Tool:        "vpc_route_create",
+				Name:        "192.0.2.0/24",
+				Target:      "vpc_id=" + faultVPC,
+				ID:          resID,
+				OperationID: createOp,
+				Next:        "vpc_operation",
+				NextArgs:    map[string]any{"operation_id": createOp},
+				StartedAt:   now.Add(-time.Minute),
+			},
+			seedIntent: intent.Intent{
+				Tool:      "vpc_route_create",
+				Name:      "192.0.2.0/24",
+				Target:    "vpc_id=" + faultVPC,
+				PID:       99999999,
+				Counts:    true,
+				Sent:      true,
+				Ended:     true,
+				StartedAt: now.Add(-time.Minute),
+				EndedAt:   now.Add(-time.Minute),
+			},
+			verifyNormal: func(t *testing.T, _ string, receiptPath string) {
+				t.Helper()
+				if _, err := os.Stat(receiptPath); !os.IsNotExist(err) {
+					t.Fatalf("confirmed vpc_route_create should retire made receipt, stat err=%v", err)
+				}
+			},
+		},
+		{
+			name: "snat_create",
+			tool: "snat_create",
+			args: map[string]any{"name": "nat-preview", "availability_zone_id": zoneAZ},
+			api: func() *networkDryRunAPI {
+				return &networkDryRunAPI{
+					natListed: []map[string]any{{
+						"id":                resID,
+						"name":              "nat-preview",
+						"status":            "created",
+						"nat_type":          provision.NATTypePublicSNAT,
+						"availability_zone": map[string]any{"id": zoneAZ, "name": "ru.AZ-1"},
+					}},
+				}
+			},
+			seedMade: madeCall{
+				Tool:      "snat_create",
+				Name:      "nat-preview",
+				Target:    "availability_zone_id=" + zoneAZ,
+				ID:        resID,
+				Next:      "snat_list",
+				StartedAt: now.Add(-time.Minute),
+			},
+			seedIntent: intent.Intent{
+				Tool:      "snat_create",
+				Name:      "nat-preview",
+				Target:    "availability_zone_id=" + zoneAZ,
+				PID:       99999999,
+				Counts:    true,
+				Sent:      true,
+				Ended:     true,
+				StartedAt: now.Add(-time.Minute),
+				EndedAt:   now.Add(-time.Minute),
+			},
+			verifyNormal: func(t *testing.T, root, receiptPath string) {
+				t.Helper()
+				if _, err := os.Stat(receiptPath); !os.IsNotExist(err) {
+					t.Fatalf("confirmed snat_create should remove made receipt after saving observed/, stat err=%v", err)
+				}
+				obsEntries, err := os.ReadDir(readyGatewayDir(root))
+				if err != nil || len(obsEntries) != 1 {
+					t.Fatalf("confirmed snat_create should persist observed/ receipt: err=%v entries=%v", err, obsEntries)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/active_made_receipt", func(t *testing.T) {
+			api := tc.api()
+			r := waitingRegistry(t, api)
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, _ := r.stateDir()
+			intentsDir := intent.Dir(root)
+			receiptPath := seedMadeReceipt(t, MadeDir(root), eng, tc.seedMade)
+			before := snapshotDirBytes(t, intentsDir)
+
+			// 1. MCP preview without confirmed.
+			out, text, failed := callNamed(t, r, tc.tool, maps.Clone(tc.args))
+			if !failed || out["existing_id"] != resID || api.writes != 0 {
+				t.Fatalf("unconfirmed omitted %s: failed=%v writes=%d text=%s", tc.tool, failed, api.writes, text)
+			}
+			afterOmitted := snapshotDirBytes(t, intentsDir)
+			assertSnapshotUnchanged(t, tc.name+"/mcp-omitted", before, afterOmitted)
+			assertNoNewCreateLocks(t, tc.name+"/mcp-omitted", before, afterOmitted)
+			if _, err := os.Stat(readyGatewayDir(root)); !os.IsNotExist(err) {
+				t.Fatalf("%s/mcp-omitted: observed/ must not be created during preview", tc.name)
+			}
+
+			// 2. MCP preview with confirmed=false.
+			argsFalse := maps.Clone(tc.args)
+			argsFalse["confirmed"] = false
+			out, text, failed = callNamed(t, r, tc.tool, argsFalse)
+			if !failed || out["existing_id"] != resID || api.writes != 0 {
+				t.Fatalf("unconfirmed false %s: failed=%v writes=%d text=%s", tc.tool, failed, api.writes, text)
+			}
+			afterFalse := snapshotDirBytes(t, intentsDir)
+			assertSnapshotUnchanged(t, tc.name+"/mcp-false", before, afterFalse)
+			assertNoNewCreateLocks(t, tc.name+"/mcp-false", before, afterFalse)
+
+			// 3. CLI --dry-run preview.
+			out, text, failed = callNamedDryRun(t, r, tc.tool, maps.Clone(tc.args))
+			if !failed || out["existing_id"] != resID || api.writes != 0 {
+				t.Fatalf("dry-run %s: failed=%v writes=%d text=%s", tc.tool, failed, api.writes, text)
+			}
+			afterDryRun := snapshotDirBytes(t, intentsDir)
+			assertSnapshotUnchanged(t, tc.name+"/dry-run", before, afterDryRun)
+			assertNoNewCreateLocks(t, tc.name+"/dry-run", before, afterDryRun)
+
+			// 4. Control: confirmed=true still performs receipt retirement / observed/ recording.
+			argsConfirmed := maps.Clone(tc.args)
+			argsConfirmed["confirmed"] = true
+			out, text, failed = callNamed(t, r, tc.tool, argsConfirmed)
+			if !failed || out["existing_id"] != resID || api.writes != 0 {
+				t.Fatalf("confirmed %s: failed=%v writes=%d text=%s", tc.tool, failed, api.writes, text)
+			}
+			tc.verifyNormal(t, root, receiptPath)
+		})
+
+		t.Run(tc.name+"/active_sent_intent", func(t *testing.T) {
+			api := tc.api()
+			r := waitingRegistry(t, api)
+			eng, err := r.newEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, _ := r.stateDir()
+			intentsDir := intent.Dir(root)
+			rec := tc.seedIntent
+			rec.ProjectID = eng.Config.ProjectID
+			rec.Key = eng.Maker()
+			rec.KeyFingerprint = makerFingerprint(eng)
+			if _, err := intent.Open(intentsDir, rec); err != nil {
+				t.Fatal(err)
+			}
+			before := snapshotDirBytes(t, intentsDir)
+
+			// Unconfirmed omitted, confirmed=false, and --dry-run all leave intents/ untouched.
+			for _, mode := range []string{"omitted", "false", "dry-run"} {
+				callArgs := maps.Clone(tc.args)
+				var out map[string]any
+				var text string
+				var failed bool
+				switch mode {
+				case "omitted":
+					out, text, failed = callNamed(t, r, tc.tool, callArgs)
+				case "false":
+					callArgs["confirmed"] = false
+					out, text, failed = callNamed(t, r, tc.tool, callArgs)
+				case "dry-run":
+					out, text, failed = callNamedDryRun(t, r, tc.tool, callArgs)
+				}
+				if !failed || out["existing_id"] != resID || api.writes != 0 {
+					t.Fatalf("%s [%s]: failed=%v writes=%d text=%s", tc.tool, mode, failed, api.writes, text)
+				}
+				after := snapshotDirBytes(t, intentsDir)
+				assertSnapshotUnchanged(t, tc.name+"/intent-"+mode, before, after)
+				assertNoNewCreateLocks(t, tc.name+"/intent-"+mode, before, after)
+			}
 		})
 	}
 }

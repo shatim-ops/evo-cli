@@ -7,6 +7,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -724,5 +726,118 @@ func TestCLI_DoctorDryRunPreservesReceiptsAndReadiness(t *testing.T) {
 	readyEntries, err := os.ReadDir(filepath.Join(intentsDir, "observed"))
 	if err != nil || len(readyEntries) != 1 {
 		t.Fatalf("normal doctor should persist SNAT readiness evidence in intents/observed, got %d entries err=%v", len(readyEntries), err)
+	}
+}
+
+// CLI --dry-run for dns record-create, vpc route-create, and snat create with
+// an active receipt in intents/made/ and a live resource in the cloud must leave
+// the entire intents directory byte-for-byte unchanged and send 0 POSTs.
+func TestCLI_NetworkCreateDryRunPreservesActiveCreateReceipts(t *testing.T) {
+	const (
+		opID  = "00000000-0000-4000-8000-0000000000c7"
+		resID = "00000000-0000-4000-8000-0000000000e7"
+	)
+
+	cases := []struct {
+		name     string
+		cliArgs  []string
+		postPath string
+		listPath string
+		emptyRes string
+		liveRes  string
+		postBody string
+	}{
+		{
+			name:     "dns_record_create",
+			cliArgs:  []string{"dns", "record-create", pvImage, "www", "--type", "public", "--record-type", "a", "--value", "192.0.2.10"},
+			postPath: "/v1/publicRecordsSole",
+			listPath: "/v1/publicRecordsSole",
+			emptyRes: `{"records":[]}`,
+			liveRes:  fmt.Sprintf(`{"records":[{"id":%q,"name":"www.east.example.","type":"A","values":["192.0.2.10"]}]}`, resID),
+			postBody: fmt.Sprintf(`{"id":%q}`, opID),
+		},
+		{
+			name:     "vpc_route_create",
+			cliArgs:  []string{"vpc", "route-create", parityVM, "--subnet", "192.0.2.0/24", "--next-hop-vm-id", parityVM, "--next-hop-interface-id", parityNIC},
+			postPath: "/v1/vpcs/" + parityVM + "/routes/static",
+			listPath: "/v1/vpcs/" + parityVM + "/routes/static",
+			emptyRes: `{"routes":[]}`,
+			liveRes:  fmt.Sprintf(`{"routes":[{"id":%q,"subnet":"192.0.2.0/24","state":"ACTIVE"}]}`, resID),
+			postBody: fmt.Sprintf(`{"id":%q}`, opID),
+		},
+		{
+			name:     "snat_create",
+			cliArgs:  []string{"snat", "create", "nat-dry-active", "--availability-zone-id", pvZone},
+			postPath: "/api/v1/nat-gateways",
+			listPath: "/api/v1/nat-gateways",
+			emptyRes: `{"items":[],"total":0}`,
+			liveRes:  fmt.Sprintf(`{"items":[{"id":%q,"name":"nat-dry-active","status":"created","nat_type":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"}}],"total":1}`, resID, provision.NATTypePublicSNAT, pvZone),
+			postBody: fmt.Sprintf(`{"id":%q,"name":"nat-dry-active","status":"CREATING","nat_type":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"}}`, resID, provision.NATTypePublicSNAT, pvZone),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var posts atomic.Int32
+			var live atomic.Bool
+			base := w.rt.extra
+			w.rt.extra = func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodGet && req.URL.Path == "/v1/publicZones" {
+					resp := httptest.NewRecorder()
+					fmt.Fprintf(resp, `{"zones":[{"id":%q,"domain":"east.example.","projectId":%q}]}`, pvImage, eng.Config.ProjectID)
+					return resp.Result(), nil
+				}
+				if req.Method == http.MethodGet && req.URL.Path == tc.listPath {
+					resp := httptest.NewRecorder()
+					if live.Load() {
+						fmt.Fprint(resp, tc.liveRes)
+					} else {
+						fmt.Fprint(resp, tc.emptyRes)
+					}
+					return resp.Result(), nil
+				}
+				if req.Method == http.MethodPost && req.URL.Path == tc.postPath {
+					posts.Add(1)
+					resp := httptest.NewRecorder()
+					fmt.Fprint(resp, tc.postBody)
+					return resp.Result(), nil
+				}
+				return base(req)
+			}
+
+			// Seed an authentic active receipt in intents/made/.
+			newProcess()
+			code, stdout, stderr := runCLI(t, "", append(append([]string{}, tc.cliArgs...), "--yes")...)
+			if code != 0 || posts.Load() != 1 {
+				t.Fatalf("seed create failed: code=%d posts=%d stdout=%q stderr=%q", code, posts.Load(), stdout, stderr)
+			}
+			madeFiles, err := filepath.Glob(filepath.Join(tools.MadeDir(w.dir), "*.json"))
+			if err != nil || len(madeFiles) != 1 {
+				t.Fatalf("expected 1 made receipt, got %v (err=%v)", madeFiles, err)
+			}
+
+			live.Store(true)
+			intentsDir := intent.Dir(w.dir)
+			before := snapshotDirTreeBytes(t, intentsDir)
+
+			for _, flags := range [][]string{{"--dry-run"}, {"--dry-run", "--json"}} {
+				newProcess()
+				code, stdout, stderr = runCLI(t, "", append(append([]string{}, tc.cliArgs...), flags...)...)
+				if code == 0 || posts.Load() != 1 {
+					t.Fatalf("%s %v: expected non-zero already-exists refusal with 0 extra POSTs, code=%d posts=%d stdout=%q stderr=%q",
+						tc.name, flags, code, posts.Load(), stdout, stderr)
+				}
+				after := snapshotDirTreeBytes(t, intentsDir)
+				assertTreeUnchanged(t, tc.name+"/cli-dry-run", before, after)
+				if _, err := os.Stat(filepath.Join(intentsDir, "observed")); !os.IsNotExist(err) {
+					t.Fatalf("%s %v: observed/ must not be created during --dry-run", tc.name, flags)
+				}
+			}
+		})
 	}
 }

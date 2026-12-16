@@ -463,6 +463,7 @@ func canonicalNetworkTarget(target string) string {
 type networkReservation struct {
 	lock                        *os.File
 	readOnly                    bool
+	dryRun                      bool
 	dirs                        []string
 	project, tool, name, target string
 	engine                      *engine.Engine
@@ -471,6 +472,16 @@ type networkReservation struct {
 	retries                     *retryDecisions
 	claimedBinding              [32]byte
 	claimedToken                string
+}
+
+func isSymlinkBoundary(intentsDir string) bool {
+	intentsDir = filepath.Clean(intentsDir)
+	for _, p := range []string{filepath.Dir(intentsDir), intentsDir} {
+		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyNetworkStateBoundary rejects symlinks, reparse points, or non-directory
@@ -522,32 +533,57 @@ func (r *Registry) reserveNetwork(ctx context.Context, tool string, args map[str
 	return &networkReservation{lock: lock, dirs: intent.Dirs(root), project: project, tool: tool, name: name, target: target, engine: eng}, nil
 }
 
-// reserveNetworkReadOnly builds a lock-free reservation for CLI --dry-run so
-// interrupted network creates and visibility windows are still reported without
-// creating lock files or failing when the intent directory is unwritable.
-func (r *Registry) reserveNetworkReadOnly(ctx context.Context, tool string, args map[string]any) (*networkReservation, bool) {
+// reserveNetworkReadOnly builds a lock-free reservation for read-only previews
+// (CLI --dry-run, CLI without --yes, and MCP without confirmed=true) so
+// interrupted network creates, active create receipts, and visibility windows
+// are reported without creating lock files or mutating local receipts on disk.
+func (r *Registry) reserveNetworkReadOnly(ctx context.Context, tool string, args map[string]any, dryRun bool) (*networkReservation, error) {
 	eng, err := r.engineOfProjectCall(ctx, args)
-	if err != nil || eng == nil || decls[tool].Project && eng.Config.ProjectID == "" {
-		return nil, false
+	if err != nil {
+		if dryRun {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if eng == nil || decls[tool].Project && eng.Config.ProjectID == "" {
+		if dryRun {
+			return nil, nil
+		}
+		return nil, clierrors.ProjectRequired()
 	}
 	name, target, err := r.resourceOf(ctx, tool, args)
 	if err != nil {
-		return nil, false
+		if dryRun {
+			return nil, nil
+		}
+		return nil, err
 	}
 	root, ok := r.stateDir()
 	if !ok {
-		return nil, false
+		if dryRun {
+			return nil, nil
+		}
+		return nil, errNoStateDir()
+	}
+	intentsDir := intent.Dir(root)
+	if !dryRun {
+		if err := verifyNetworkStateBoundary(intentsDir); err != nil {
+			return nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
+				i18n.T("Could not lock the state directory for this creation.", "Не удалось заблокировать каталог состояния для создания ресурса."),
+				i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err)
+		}
 	}
 	project := projectscope.Canonical(eng.Config.ProjectID)
 	return &networkReservation{
 		readOnly: true,
+		dryRun:   dryRun,
 		dirs:     intent.Dirs(root),
 		project:  project,
 		tool:     tool,
 		name:     name,
 		target:   target,
 		engine:   eng,
-	}, true
+	}, nil
 }
 
 func networkLockScope(tool, project, target string) string {
@@ -606,7 +642,7 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		})
 		if err != nil {
 			if !errors.Is(err, intent.ErrReceiptRead) {
-				if g.readOnly {
+				if g.dryRun && !isSymlinkBoundary(dir) {
 					continue
 				}
 				return networkReceiptReadError(err)
@@ -749,16 +785,14 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 	if observed != "" {
 		return g.observedAnswer(firstNonEmptyStr(exactID, observed), exactID != "")
 	}
-	if !g.readOnly {
-		answer, receipts, madeUnverified := g.reviewMade(ctx, r, args)
-		if answer != "" {
-			return answer
-		}
-		if madeUnverified {
-			unverified = true
-		}
-		ids = append(ids, receipts...)
+	answer, receipts, madeUnverified := g.reviewMade(ctx, r, args)
+	if answer != "" {
+		return answer
 	}
+	if madeUnverified {
+		unverified = true
+	}
+	ids = append(ids, receipts...)
 	if len(ids) == 0 {
 		if receiptReadErr != nil {
 			return networkReceiptReadError(receiptReadErr)

@@ -1170,7 +1170,14 @@ func scanEntriesCheck(check func() error, journal *os.Root, dir string, entries 
 			continue
 		}
 		file := filepath.Join(dir, e.Name())
-		if !e.Type().IsRegular() || !validID(id) {
+		if !e.Type().IsRegular() {
+			foreign = append(foreign, file)
+			if readErr == nil {
+				readErr = &os.PathError{Op: "open", Path: file, Err: os.ErrInvalid}
+			}
+			continue
+		}
+		if !validID(id) {
 			foreign = append(foreign, file)
 			continue
 		}

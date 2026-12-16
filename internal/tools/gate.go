@@ -272,6 +272,24 @@ func deleteReceiptReadOnlyInPreview(ctx context.Context, settledWithoutPrompt bo
 	}
 }
 
+// createReceiptReadOnly reports whether an unconfirmed preview call must leave
+// local create receipts, locks, and observed/visibility files untouched on disk.
+// CLI --dry-run, CLI without --yes, and MCP without confirmed=true are strictly
+// read-only; CLI --yes and confirmed=true may acquire create locks and settle
+// observed receipts.
+func createReceiptReadOnly(ctx context.Context, t Tool, args map[string]any, confirmed bool) bool {
+	if isDryRun(ctx) {
+		return true
+	}
+	if !confirmed && NeedsConsent(t, args) {
+		if c := callerOf(ctx); c != nil && c.consented() {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
 // intended is the handler of a tool that takes consent, under its intent:
 // a call with confirmed=true that needs consent writes it before the
 // handler runs — whether the handler gates on a planner (gated) or reads
@@ -320,6 +338,12 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			ctx = withConfirmAttempted(ctx)
 		}
 		dryRun := !confirmed && isDryRun(ctx)
+		readOnlyPreview := networkCreate(t.Name) && createReceiptReadOnly(ctx, t, args, confirmed)
+		if readOnlyPreview {
+			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
+				own.readOnlyPreview = true
+			}
+		}
 		var decision string
 		var guarded bool
 		var reservation *networkReservation
@@ -336,9 +360,15 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			}
 		}
 		if networkCreate(t.Name) && r.newEngine != nil {
-			if dryRun {
-				if ro, ok := r.reserveNetworkReadOnly(ctx, t.Name, args); ok {
-					decision = ro.review(ctx, r, args, token, confirmed, next)
+			if readOnlyPreview {
+				ro, err := r.reserveNetworkReadOnly(ctx, t.Name, args, dryRun)
+				if err != nil {
+					return r.networkPreflightError(ctx, t.Name, args, err), true
+				}
+				if ro != nil {
+					reservation = ro
+					defer reservation.release()
+					decision = reservation.review(ctx, r, args, token, confirmed, next)
 					guarded = true
 				}
 			} else {
