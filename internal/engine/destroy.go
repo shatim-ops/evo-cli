@@ -767,6 +767,9 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 	if rec.FloatingIPID != "" || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
 		return nil
 	}
+	if rec.Source == state.SourceDeployApply && rec.VMIP == "" && !rec.LegacyFloatingIPPending && len(lost) == 0 && len(rec.FloatingIPResolutions) == 0 {
+		return nil
+	}
 	fips, err := e.Cloud.ListFloatingIPs(ctx, e.projectOf(rec))
 	if err != nil {
 		return clerrors.Wrap(clerrors.CodeAPIError,

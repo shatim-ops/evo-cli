@@ -474,8 +474,13 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 		if rec.VMIP == "" && rec.VMID != "" {
 			// The floating IP failed or was not confirmed on an earlier run:
 			// verify or attach it before attempting SSH.
-			ferr := e.recoverFloatingIP(ctx, &rec, stateFile, existing.Status == "creating")
-			if needStrictFIP || existing.Status == "creating" || ferr != nil {
+			var acceptedDown bool
+			ferr := e.recoverFloatingIP(context.WithValue(ctx, acceptedDownKey{}, &acceptedDown), &rec, stateFile, existing.Status == "creating")
+			if ferr != nil || rec.VMIP == "" {
+				rec.FloatingIPUnconfirmed = true
+			} else if acceptedDown {
+				rec.FloatingIPUnconfirmed = false
+			} else if needStrictFIP || existing.Status == "creating" {
 				rec.FloatingIPUnconfirmed = true
 			}
 			rec.UpdatedAt = time.Now()
@@ -490,7 +495,8 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			_ = state.Write(statePath, stateFile)
 		} else if rec.VMID != "" && rec.VMIP != "" {
 			if rec.FloatingIPID != "" {
-				ferr := e.verifyExistingVMFloatingIP(ctx, &rec, false)
+				var acceptedDown bool
+				ferr := e.verifyExistingVMFloatingIP(context.WithValue(ctx, acceptedDownKey{}, &acceptedDown), &rec, false)
 				if ferr != nil {
 					var going *InProgress
 					rec.FloatingIPUnconfirmed = true
@@ -505,7 +511,12 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 					stateFile.UpsertDeployment(rec)
 					return e.writeDecided(statePath, stateFile, ferr)
 				}
-				if needStrictFIP {
+				if acceptedDown {
+					rec.FloatingIPUnconfirmed = false
+					rec.UpdatedAt = time.Now()
+					stateFile.UpsertDeployment(rec)
+					_ = state.Write(statePath, stateFile)
+				} else if needStrictFIP {
 					// Keep FloatingIPUnconfirmed set until the first successful SSH
 					// connection persists the host key fingerprint.
 					rec.FloatingIPUnconfirmed = true
@@ -1676,8 +1687,9 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				ctx, cancel := e.bounded(ctx)
 				defer cancel()
 				var publicIP, fipID string
+				var acceptedDown bool
 				if bootFIP != nil {
-					publicIP, fipID, err = e.confirmHeldFIP(ctx, bootFIP, vm.ID, projectID)
+					publicIP, fipID, err = e.confirmHeldFIP(context.WithValue(ctx, acceptedDownKey{}, &acceptedDown), bootFIP, vm.ID, projectID)
 				} else {
 					publicIP, fipID, err = e.assignFloatingIP(ctx, vm.ID, rec.VMName, projectID, region, stateFile)
 				}
@@ -1697,7 +1709,11 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				// Record the FIP even if it is not confirmed: destroy releases it.
 				rec.VMIP = publicIP
 				rec.FloatingIPID = firstNonEmpty(fipID, rec.FloatingIPID)
-				if bootFIP != nil || err != nil {
+				if err != nil || publicIP == "" {
+					rec.FloatingIPUnconfirmed = true
+				} else if acceptedDown {
+					rec.FloatingIPUnconfirmed = false
+				} else if bootFIP != nil {
 					// Stay unconfirmed until the first SSH connection succeeds
 					// and stores the host key fingerprint.
 					rec.FloatingIPUnconfirmed = true
@@ -2265,6 +2281,8 @@ func (e *Engine) releaseBootFIP(fip *provision.FloatingIP, projectID string) err
 
 type strictHeldFIPKey struct{}
 
+type acceptedDownKey struct{}
+
 // confirmHeldFIP positively verifies that a held/boot floating IP is attached
 // to vmID (or its primary interface) before SSH/upload. If it is free, it
 // attaches it to vmID's primary interface. Any read failure, attach failure,
@@ -2771,7 +2789,7 @@ pollLoop:
 				downConfirmCount++
 				detachingCount = 0
 				unownedActiveCount = 0
-				if strict && (downConfirmCount >= confirmedDownPolls || (downConfirmCount >= 2 && !hasBudgetForNextPoll(ctx, t.FIPPollInterval))) {
+				if downConfirmCount >= confirmedDownPolls || (downConfirmCount >= 2 && !hasBudgetForNextPoll(ctx, t.FIPPollInterval)) {
 					break pollLoop
 				}
 			case lastGetErr == nil && lastDetailErr == nil && !observedOwned && (st == "in_use" || st == "active" || st == "down"):
@@ -2816,7 +2834,7 @@ pollLoop:
 		}
 		return "", expectedFIPID, fipNotConfirmedError(fip, vmID)
 	}
-	if strict && observed != nil && !observed.Available() {
+	if observed != nil && !observed.Available() {
 		// An attached port on Cloud.ru can report state "down" while positively
 		// bound to this exact VM; accept it only when the latest GET and
 		// ownership check both succeeded without error.
@@ -2829,20 +2847,25 @@ pollLoop:
 				}
 				ip = resolved
 			}
+			if flag, ok := ctx.Value(acceptedDownKey{}).(*bool); ok && flag != nil {
+				*flag = true
+			}
 			return ip, expectedFIPID, nil
 		}
-		cause := lastDetailErr
-		if cause == nil {
-			cause = lastGetErr
+		if strict {
+			cause := lastDetailErr
+			if cause == nil {
+				cause = lastGetErr
+			}
+			if cause != nil {
+				return "", expectedFIPID, clerrors.Wrap(clerrors.CodeAPIError,
+					i18n.Tf("floating IP %s (state %s) is not confirmed attached to VM %s",
+						"привязка floating IP %s (состояние %s) к ВМ %s не подтверждена",
+						fipDisplay(observed), quoteCloud(observed.EffectiveState()), vmDisplay(vmID)),
+					"", cause)
+			}
+			return "", expectedFIPID, fipNotConfirmedError(observed, vmID)
 		}
-		if cause != nil {
-			return "", expectedFIPID, clerrors.Wrap(clerrors.CodeAPIError,
-				i18n.Tf("floating IP %s (state %s) is not confirmed attached to VM %s",
-					"привязка floating IP %s (состояние %s) к ВМ %s не подтверждена",
-					fipDisplay(observed), quoteCloud(observed.EffectiveState()), vmDisplay(vmID)),
-				"", cause)
-		}
-		return "", expectedFIPID, fipNotConfirmedError(observed, vmID)
 	}
 	// Not attached at creation: bind it to the primary interface.
 	target := *fip
@@ -3293,6 +3316,11 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 		}
 		if vctx.Err() != nil {
 			return e.deployNoPublicIPError(rec.VMID, expectedFIPID, vctx.Err())
+		}
+		if fipState == "down" {
+			if flag, ok := ctx.Value(acceptedDownKey{}).(*bool); ok && flag != nil {
+				*flag = true
+			}
 		}
 		return nil
 	}
@@ -4379,7 +4407,7 @@ func (e *Engine) CreateBootFIP(ctx context.Context, projectID, azID, vmName stri
 
 // WaitBootFIP: see CreateBootFIP.
 func (e *Engine) WaitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (ip, fipID string, err error) {
-	return e.waitBootFIP(ctx, fip, vmID, projectID)
+	return e.confirmHeldFIP(ctx, fip, vmID, projectID)
 }
 
 // ReleaseBootFIP: see CreateBootFIP. The error says the FIP was NOT

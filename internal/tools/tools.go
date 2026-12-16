@@ -2958,12 +2958,20 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	saveState := func(vmID, status, publicIP string, fipUnconfirmed bool) error {
 		return state.Update(statePath, stateLockWait, func(sf *state.File) error {
 			recordProject := projectID
-			if old := sf.FindDeployment(vmID); s.projectBound && old != nil {
-				if !sameCallProject(ctx, old.ProjectID, projectID) {
-					return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+			var prevUnconfirmed bool
+			if old := sf.FindDeployment(vmID); old != nil {
+				if s.projectBound {
+					if !sameCallProject(ctx, old.ProjectID, projectID) {
+						return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+					}
+					recordProject = old.ProjectID
 				}
-				recordProject = old.ProjectID
+				prevUnconfirmed = old.FloatingIPUnconfirmed
 			}
+			// Keep FloatingIPUnconfirmed=true from the moment a FloatingIPID is
+			// recorded through cutShort, timeout, cancellation, and adoption,
+			// clearing it only after positive binding confirmation.
+			unconfirmed := fipID != "" && (fipUnconfirmed || (prevUnconfirmed && publicIP == ""))
 			rec := state.DeploymentRecord{
 				ID:                    vmID,
 				VMID:                  vmID,
@@ -2978,7 +2986,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				SSHKeyFingerprint:     localKeyFingerprint,
 				Status:                status,
 				FloatingIPID:          fipID,
-				FloatingIPUnconfirmed: fipUnconfirmed && fipID != "",
+				FloatingIPUnconfirmed: unconfirmed,
 				SecurityGroupID:       ports.SecurityGroupID,
 				SecurityGroupPorts:    ports.SecurityGroupPorts,
 				OpenedRules:           ports.OpenedRules,
@@ -3052,7 +3060,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			// An empty or unreadable list does not prove the VM was not created,
 			// so never release the boot FIP while the outcome is unknown.
 			if found, _ := provision.FindCreatedVMChecked(ctx, eng.Cloud, projectID, vmName, createStart, req.Description); found != nil && !echoesVMPassword(found.ID, imgMeta, filled) {
-				serr := saveState(found.ID, "creating", "", false)
+				serr := saveState(found.ID, "creating", "", true)
 				pp.Hint(vmLeftNote(found.ID, ""))
 				msg := provisionLostOrInterruptedMsg(cli, found.ID, notInState(found.ID, serr), true)
 				reason := clierrors.CodeAPIError
@@ -3073,7 +3081,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		// record (QA r3 R5). The later saves update it.
 		vm = created
 		recordErr := recordAcceptedVM(ctx, vm.ID)
-		_ = saveState(vm.ID, "creating", "", false)
+		_ = saveState(vm.ID, "creating", "", true)
 		if recordErr != nil {
 			msg := i18n.Tf("VM %s was created, but its ID could not be saved for recovery. Check the VM by ID before retrying.",
 				"ВМ %s создана, но сохранить её ID для восстановления не удалось. Проверьте ВМ по ID перед повторным вызовом.", quoteCloud(vm.ID))
@@ -3133,7 +3141,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	vmStatus := "creating"
 	// cutShort is the answer of a call the budget ended: the VM as it is.
 	cutShort := func() (string, bool) {
-		serr := saveState(vm.ID, "creating", "", false)
+		serr := saveState(vm.ID, "creating", "", true)
 		return toJSON(provisionCreating(args, vm.ID, vmName, vmStatus, access, int(clock.Since(started).Seconds()), notInState(vm.ID, serr), cli)), false
 	}
 
@@ -3147,7 +3155,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return cutShort()
 		case <-deadline:
 			// Billed whatever its state: keep it where destroy finds it.
-			serr := saveState(vm.ID, "creating", "", false)
+			serr := saveState(vm.ID, "creating", "", true)
 			pp.Hint(vmLeftNote(vm.ID, "") + i18n.T("; to wait longer next time: CLOUDRU_TIMEOUT (seconds)", "; ждать дольше: CLOUDRU_TIMEOUT (в секундах)"))
 			saved := ""
 			if serr == nil {
@@ -3186,7 +3194,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if _, lost := floatingip.AsLost(err); lost {
 						// No second address: the VM is recorded, the call
 						// stops with what may be billed (D107).
-						serr := saveState(vm.ID, "provisioned", "", false)
+						serr := saveState(vm.ID, "provisioned", "", true)
 						fields := leftFields(s.addressFields(err, werr))
 						msg := i18n.Tf("VM %s is active and billed. The floating IP create did not return an address. Check the VM and its addresses.%s",
 							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))
@@ -3199,7 +3207,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if fipErr != nil {
 						publicIP = ""
 					}
-					return interrupted(publicIP, fipErr != nil)
+					return interrupted(publicIP, fipErr != nil || publicIP == "")
 				}
 				if readCtx.Err() != nil {
 					// The budget ended the wait for the address: the
@@ -3224,7 +3232,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					portsNote = res.Note()
 					engine.ShowOpenedPorts(pp, res, &ports, firstNonEmptyStr(sgName, sgIDs[0]))
 				}
-				if serr := saveState(vm.ID, "running", publicIP, fipErr != nil); serr != nil {
+				if serr := saveState(vm.ID, "running", publicIP, fipErr != nil || (fipID != "" && publicIP == "")); serr != nil {
 					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))),
 						leftFields(map[string]any{"vm_ip": publicIP})), true
 				}
@@ -3315,7 +3323,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				if bootFIP != nil {
 					ip = bootFIP.IPAddress
 				}
-				serr := saveState(vm.ID, "error", ip, false)
+				serr := saveState(vm.ID, "error", ip, true)
 				pp.Hint(vmLeftNote(vm.ID, vmStatus))
 				fipNote := ""
 				if fipID != "" {
@@ -3331,7 +3339,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():
-			return interrupted("", false)
+			return interrupted("", true)
 		}
 	}
 }
@@ -4089,6 +4097,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		return nil, readErr
 	}
+	allDeployApply := true
 	{
 		var ids []string
 		hasResolution, otherMaker := false, false
@@ -4114,6 +4123,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return nil, err
 				}
 				recordedHere = true
+				allDeployApply = allDeployApply && d.Source == state.SourceDeployApply
 				original = d
 				hasResolution = hasResolution || d.LegacyFloatingIPPending || len(d.FloatingIPResolutions) > 0
 				ids = append(ids, d.ID)
@@ -4210,30 +4220,45 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	rulesPlanned = append(rulesPlanned, labeled...)
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
+	keptNoAutoRelease := false
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
+	deployApplyWithoutFIP := recordedHere && allDeployApply &&
+		fipRec.FloatingIPID == "" && fipRec.VMIP == "" &&
+		!hasPriorIPDecision && !fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// The saved address, including its absence, is part of the receipt ID.
-	if fipRec.VMIP == "" && !hasPriorIPDecision {
+	// Never backfill VMIP from the live VM card when FloatingIPUnconfirmed is
+	// set (it would bypass unconfirmedFIPDeletable on available FIPs) or for a
+	// deploy_apply record created without a floating IP (external_ip=false).
+	if fipRec.VMIP == "" && !hasPriorIPDecision && !fipRec.FloatingIPUnconfirmed {
 		addr := firstNonEmptyStr(target.FloatingIP, target.PublicIP)
-		// An address found only on a VM this directory did not record is
-		// released when evo made it; one the user reserved stays unless
-		// release_ip=true was asked for (release QA, B-lifecycle 5).
-		if addr != "" && !recordedHere && !explicitRelease && releaseIP {
-			evoMade := false
-			fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
-			for _, f := range fips {
-				if f.IPAddress == addr && provision.IsEvoFIPOf(f.Name, target.ID, target.Name) {
-					evoMade = true
+		if deployApplyWithoutFIP {
+			if addr != "" {
+				keptFIP = addr
+				keptWhy = i18n.T("not created by this deployment plan", "не создан этим планом развёртывания")
+				keptNoAutoRelease = true
+			}
+		} else {
+			// An address found only on a VM this directory did not record is
+			// released when evo made it; one the user reserved stays unless
+			// release_ip=true was asked for (release QA, B-lifecycle 5).
+			if addr != "" && !recordedHere && !explicitRelease && releaseIP {
+				evoMade := false
+				fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
+				for _, f := range fips {
+					if f.IPAddress == addr && provision.IsEvoFIPOf(f.Name, target.ID, target.Name) {
+						evoMade = true
+					}
+				}
+				if e != nil {
+					// The error carries what the cloud answered: quoted, one line.
+					keptWhy = i18n.Tf("could not check who made it (%s)", "не удалось проверить, кто его создал (%s)", quoteCloud(e.Error()))
+				}
+				if !evoMade {
+					keptFIP, addr = addr, ""
 				}
 			}
-			if e != nil {
-				// The error carries what the cloud answered: quoted, one line.
-				keptWhy = i18n.Tf("could not check who made it (%s)", "не удалось проверить, кто его создал (%s)", quoteCloud(e.Error()))
-			}
-			if !evoMade {
-				keptFIP, addr = addr, ""
-			}
+			fipRec.VMIP = addr
 		}
-		fipRec.VMIP = addr
 	}
 	missingAddressID := fipRec.FloatingIPID == ""
 	var identifyErr error
@@ -4243,7 +4268,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		!fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// Keeping an IP can still contradict a recorded release. Read the
 	// binding before the VM detaches it, without authorizing an IP DELETE.
-	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts {
+	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts && !deployApplyWithoutFIP {
 		// The preview must not modify the snapshot used for the locked check.
 		fipRec.FloatingIPResolutions = slices.Clone(fipRec.FloatingIPResolutions)
 		identifyErr = eng.RecordLegacyFloatingIP(ctx, &fipRec, target, trackedRequests...)
@@ -4257,7 +4282,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if attemptReleaseConflict && matchedAttempt != nil && matchedAttempt.DestroyReleaseIP != nil {
 		previewReleaseIP = *matchedAttempt.DestroyReleaseIP
 	}
-	preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned)
+	preview := destroyTargetPreview(target, alreadyGone, projectID, previewReleaseIP, hasFIP, &fipRec, keptFIP, keptWhy, rulesPlanned, keptNoAutoRelease)
 	previewMsg := destroyTargetMessage(alreadyGone)
 	// What this delete leaves open to the internet in the VM's groups
 	// (engine.OpenLeft): the groups its records here name, else those of
@@ -4648,6 +4673,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				rec.Status = "destroying"
 				rec.LegacyFloatingIPPending = legacyPending
 				rec.FloatingIPID = firstNonEmptyStr(fipRec.FloatingIPID, rec.FloatingIPID)
+				rec.FloatingIPUnconfirmed = rec.FloatingIPUnconfirmed || fipRec.FloatingIPUnconfirmed
 				rec.VMIP = firstNonEmptyStr(fipRec.VMIP, rec.VMIP)
 				rec.UpdatedAt = time.Now()
 				sf.UpsertDeployment(rec)
@@ -4977,7 +5003,8 @@ func destroyTargetMessage(alreadyGone bool, extra ...string) string {
 // rules evo opened for it (release audit, R-04). The person approving sees
 // which VM goes, not only an instruction.
 func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
-	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, rules []sgrules.Planned) map[string]any {
+	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, rules []sgrules.Planned, noAutoRelease ...bool) map[string]any {
+	keptNoAutoRelease := len(noAutoRelease) > 0 && noAutoRelease[0]
 	tgt := map[string]any{"id": target.ID, "name": target.Name, "zone": vmZone(target), "status": target.Status,
 		"public_ip": firstNonEmptyStr(target.FloatingIP, target.PublicIP, fipRec.VMIP)}
 	if !target.CreatedAt.IsZero() {
@@ -4986,6 +5013,9 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 	msg := destroyTargetMessage(alreadyGone)
 	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
 	switch {
+	case keptFIP != "" && keptNoAutoRelease:
+		fip = i18n.Tf("will be kept: %s — %s",
+			"будет сохранён: %s — %s", engine.PreviewText(keptFIP), keptWhy)
 	case keptFIP != "":
 		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
 			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)

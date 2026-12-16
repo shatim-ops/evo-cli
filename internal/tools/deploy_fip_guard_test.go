@@ -464,10 +464,7 @@ func TestMCPDeploy_ReconciledPendingAttemptPreviewZeroTCP22AndReadOnly(t *testin
 	})
 	r.SetStateDir(dir)
 
-	text, isErr := r.handlers["deploy"](context.Background(), map[string]any{})
-	if !isErr {
-		// confirmation_required sets isErr=true in MCP; check decoded status either way.
-	}
+	text, _ := r.handlers["deploy"](context.Background(), map[string]any{})
 	var ans map[string]any
 	if err := json.Unmarshal([]byte(text), &ans); err != nil {
 		t.Fatalf("deploy preview invalid JSON: %s (%v)", text, err)
@@ -496,29 +493,39 @@ func TestMCPDeploy_ReconciledPendingAttemptPreviewZeroTCP22AndReadOnly(t *testin
 
 type mcpBudgetFIPCloud struct {
 	*faultCloud
-	fipState       string
-	embeddedState  string
-	useCustomEmbed bool
-	fipID          string
-	vmID           string
-	ifaceID        string
-	ip             string
-	createFIPs     atomic.Int32
-	createVMs      atomic.Int32
-	deleteFIPs     atomic.Int32
-	destroyGets    atomic.Int32
-	inDestroy      atomic.Bool
-	vmDeleted      atomic.Bool
+	fipState          string
+	embeddedState     string
+	useCustomEmbed    bool
+	hideVMUntilCreate bool
+	fipID             string
+	vmID              string
+	ifaceID           string
+	ip                string
+	createFIPs        atomic.Int32
+	createVMs         atomic.Int32
+	deleteFIPs        atomic.Int32
+	destroyGets       atomic.Int32
+	inDestroy         atomic.Bool
+	vmDeleted         atomic.Bool
 }
 
 func (c *mcpBudgetFIPCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.createVMs.Add(1)
-	return c.faultCloud.CreateVM(ctx, req)
+	vm, err := c.faultCloud.CreateVM(ctx, req)
+	if err == nil && vm != nil && c.hideVMUntilCreate {
+		c.vmID = vm.ID
+	}
+	return vm, err
 }
 
 func (c *mcpBudgetFIPCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.createFIPs.Add(1)
-	return c.faultCloud.CreateFloatingIP(ctx, req)
+	fip, err := c.faultCloud.CreateFloatingIP(ctx, req)
+	if err == nil && fip != nil && c.hideVMUntilCreate {
+		c.fipID = fip.ID
+		fip.IPAddress = c.ip
+	}
+	return fip, err
 }
 
 func (c *mcpBudgetFIPCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
@@ -537,7 +544,7 @@ func (c *mcpBudgetFIPCloud) DeleteVM(context.Context, string) error {
 }
 
 func (c *mcpBudgetFIPCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
-	if c.vmDeleted.Load() {
+	if c.vmDeleted.Load() || (c.hideVMUntilCreate && c.createVMs.Load() == 0) {
 		return nil, nil
 	}
 	return []*provision.VM{{ID: c.vmID, Name: "evo-app", Status: "active", CreatedAt: time.Now()}}, nil
@@ -587,12 +594,16 @@ func (c *mcpBudgetFIPCloud) GetFloatingIP(_ context.Context, _ string) (*provisi
 
 type countingMCPDeployer struct {
 	faultDeployer
-	connects atomic.Int32
-	uploads  atomic.Int32
+	connects   atomic.Int32
+	uploads    atomic.Int32
+	connectErr error
 }
 
 func (d *countingMCPDeployer) Connect(ctx context.Context, host string, port int, user string, keyPEM []byte, hostKeyFP string) error {
 	d.connects.Add(1)
+	if d.connectErr != nil {
+		return d.connectErr
+	}
 	return d.faultDeployer.Connect(ctx, host, port, user, keyPEM, hostKeyFP)
 }
 
@@ -713,7 +724,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 	})
 
 	t.Run("steady_confirmed_down_reaches_ssh_and_succeeds", func(t *testing.T) {
-		ans, isErr, cloud, dep, _ := runCase(t, "down", ip)
+		ans, isErr, cloud, dep, dir := runCase(t, "down", ip)
 		if isErr {
 			t.Fatalf("steady confirmed down MCP answer failed: %v", ans)
 		}
@@ -723,6 +734,14 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 		if cloud.createVMs.Load() != 0 || cloud.createFIPs.Load() != 0 {
 			t.Fatalf("unexpected creates: createVM=%d createFIP=%d", cloud.createVMs.Load(), cloud.createFIPs.Load())
 		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := sf.FindDeployment(vmID)
+		if rec == nil || rec.FloatingIPUnconfirmed || rec.VMIP != ip || rec.FloatingIPID != fipID {
+			t.Fatalf("state after accepted down deploy = %+v, want FloatingIPUnconfirmed=false VMIP=%s FloatingIPID=%s", rec, ip, fipID)
+		}
 	})
 
 	for _, startVMIP := range []string{"", ip} {
@@ -731,7 +750,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 			label = "populated_vm_ip"
 		}
 		t.Run("steady_confirmed_down_empty_embedded_state/"+label, func(t *testing.T) {
-			_, ans, isErr, cloud, dep, _ := runCaseWithOpts(t, "down", true, "", startVMIP, true)
+			_, ans, isErr, cloud, dep, dir := runCaseWithOpts(t, "down", true, "", startVMIP, true)
 			if isErr {
 				t.Fatalf("steady confirmed down with empty embedded state failed: %v", ans)
 			}
@@ -743,6 +762,197 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 			}
 			if cloud.createVMs.Load() != 0 || cloud.createFIPs.Load() != 0 {
 				t.Fatalf("unexpected creates: createVM=%d createFIP=%d", cloud.createVMs.Load(), cloud.createFIPs.Load())
+			}
+			sf, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := sf.FindDeployment(vmID)
+			if rec == nil || rec.FloatingIPUnconfirmed || rec.VMIP != ip || rec.FloatingIPID != fipID {
+				t.Fatalf("state after accepted down deploy = %+v, want FloatingIPUnconfirmed=false VMIP=%s FloatingIPID=%s", rec, ip, fipID)
+			}
+		})
+
+		t.Run("steady_confirmed_down_clears_unconfirmed_at_ssh_step/"+label, func(t *testing.T) {
+			faultToolsIsolate(t)
+			dir := t.TempDir()
+			compose := writeTestCompose(t)
+			cloud := &mcpBudgetFIPCloud{
+				faultCloud:     &faultCloud{},
+				fipState:       "down",
+				embeddedState:  "",
+				useCustomEmbed: true,
+				fipID:          fipID,
+				vmID:           vmID,
+				ifaceID:        ifaceID,
+				ip:             ip,
+			}
+			dep := &countingMCPDeployer{
+				connectErr: clierrors.New(clierrors.CodeSSHAuthFailed, "auth refused", ""),
+			}
+			timings := faultToolsTimings()
+			timings.FIPPollInterval = scaledPoll
+			timings.FIPSettleTimeout = scaledSettle
+
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				var buf bytes.Buffer
+				return &engine.Engine{
+					Config: config.Config{
+						ProjectID:   faultProject,
+						Region:      faultZone,
+						ImageID:     faultImage,
+						Flavor:      "low-1-1",
+						KeyID:       "k",
+						Secret:      "s",
+						ComposeFile: compose,
+					},
+					Auth:      staticToken{},
+					Cloud:     cloud,
+					Deployer:  dep,
+					Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+					StateDir:  dir,
+					SSHKeyPEM: []byte("fake-key"),
+					SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+					Timings:   timings,
+				}, nil
+			})
+			r.SetStateDir(dir)
+			r.SetCallBudget(scaledBudget)
+
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "evo-app",
+				VMIP:                  startVMIP,
+				FloatingIPID:          fipID,
+				FloatingIPUnconfirmed: true,
+				ProjectID:             faultProject,
+				Region:                faultZone,
+				SSHUser:               "ubuntu",
+				Status:                "provisioned",
+				ComposePath:           compose,
+				ComposeHash:           "old-hash",
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			text, isErr := r.handlers["deploy"](context.Background(), map[string]any{"confirmed": true})
+			if !isErr {
+				t.Fatalf("deploy unexpectedly succeeded despite SSH auth failure: %s", text)
+			}
+			if dep.connects.Load() == 0 {
+				t.Fatalf("deploy with accepted down did not reach SSH step")
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := sfAfter.FindDeployment(vmID)
+			if rec == nil || rec.FloatingIPUnconfirmed || rec.VMIP != ip || rec.FloatingIPID != fipID {
+				t.Fatalf("state after accepted down reached SSH step = %+v, want FloatingIPUnconfirmed=false VMIP=%s FloatingIPID=%s", rec, ip, fipID)
+			}
+		})
+	}
+
+	for _, mode := range []string{"fresh", "adopt_same_vm"} {
+		t.Run("provision_steady_confirmed_down_within_call_budget/"+mode, func(t *testing.T) {
+			faultToolsIsolate(t)
+			dir := t.TempDir()
+			cloud := &mcpBudgetFIPCloud{
+				faultCloud:     &faultCloud{},
+				fipState:       "down",
+				embeddedState:  "",
+				useCustomEmbed: true,
+				fipID:          fipID,
+				vmID:           vmID,
+				ifaceID:        ifaceID,
+				ip:             ip,
+			}
+			cloud.faultCloud.vms = []faultVM{}
+			timings := faultToolsTimings()
+			timings.FIPPollInterval = scaledPoll
+			timings.FIPSettleTimeout = scaledSettle
+
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				var buf bytes.Buffer
+				return &engine.Engine{
+					Config: config.Config{
+						ProjectID: faultProject,
+						Region:    faultZone,
+						ImageID:   faultImage,
+						Flavor:    "low-1-1",
+						KeyID:     "k",
+						Secret:    "s",
+					},
+					Auth:      staticToken{},
+					Cloud:     cloud,
+					Printer:   output.NewWithWriter(&buf, output.ModeText, false),
+					StateDir:  dir,
+					SSHKeyPEM: []byte("fake-key"),
+					SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+					Timings:   timings,
+				}, nil
+			})
+			r.SetStateDir(dir)
+			r.SetCallBudget(scaledBudget)
+
+			args := map[string]any{"name": "evo-app", "confirmed": true}
+			if mode == "adopt_same_vm" {
+				sf := &state.File{Version: state.CurrentVersion}
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID:                    vmID,
+					VMID:                  vmID,
+					VMName:                "evo-app",
+					VMIP:                  "",
+					FloatingIPID:          fipID,
+					FloatingIPUnconfirmed: true,
+					Source:                state.SourceProvision,
+					ProjectID:             faultProject,
+					Region:                faultZone,
+					SSHUser:               "user1",
+					Status:                "creating",
+				})
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+				args["vm_id"] = vmID
+			} else {
+				cloud.hideVMUntilCreate = true
+			}
+
+			text, isErr := r.handlers["provision"](context.Background(), args)
+			if isErr {
+				t.Fatalf("provision with steady confirmed down failed: %s", text)
+			}
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(text), &ans); err != nil {
+				t.Fatalf("provision invalid JSON: %s (%v)", text, err)
+			}
+			if ans["status"] != "ok" {
+				t.Fatalf("provision with steady confirmed down = %v, want status=ok (no infinite creating loop)", ans)
+			}
+			wantVMID := cloud.vmID
+			if ans["vm_id"] != wantVMID || ans["vm_ip"] != ip {
+				t.Fatalf("provision answer = %v, want vm_id=%s vm_ip=%s", ans, wantVMID, ip)
+			}
+			if mode == "adopt_same_vm" {
+				if cloud.createVMs.Load() != 0 || cloud.createFIPs.Load() != 0 {
+					t.Fatalf("adopted provision created extra resources: vms=%d fips=%d", cloud.createVMs.Load(), cloud.createFIPs.Load())
+				}
+			} else {
+				if cloud.createVMs.Load() != 1 || cloud.createFIPs.Load() != 1 {
+					t.Fatalf("fresh provision creates = (vms:%d fips:%d), want (1, 1)", cloud.createVMs.Load(), cloud.createFIPs.Load())
+				}
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := sfAfter.FindDeployment(wantVMID)
+			if rec == nil || rec.FloatingIPUnconfirmed || rec.VMIP != ip || rec.FloatingIPID != cloud.fipID || rec.Status != "running" {
+				t.Fatalf("state after provision with accepted down = %+v, want running FloatingIPUnconfirmed=false VMIP=%s FloatingIPID=%s", rec, ip, cloud.fipID)
 			}
 		})
 	}

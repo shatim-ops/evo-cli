@@ -972,21 +972,64 @@ func (f FloatingIP) BoundVMID() string {
 	return ids[0]
 }
 
+// parseInterfaceID extracts the structured interface identifier from
+// f.Interface and reports whether f.Interface (and any present interface.id)
+// is structurally valid. A genuinely absent, null, or empty interface.id
+// returns ("", true); a present value of an invalid type (for example a number,
+// boolean, object, array, or whitespace-only string) returns ("", false).
+func (f FloatingIP) parseInterfaceID() (string, bool) {
+	if isEmptyRaw(f.Interface) {
+		return "", true
+	}
+	trimmed := bytes.TrimSpace(f.Interface)
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return "", false
+		}
+		id := strings.TrimSpace(s)
+		if id == "" {
+			return "", false
+		}
+		return id, true
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return "", false
+		}
+		if obj.ID != "" && strings.TrimSpace(obj.ID) == "" {
+			return "", false
+		}
+		return strings.TrimSpace(obj.ID), true
+	}
+	return "", false
+}
+
 // BoundInterfaceID returns the structured interface identifier bound to this
 // floating IP from f.Interface (a JSON string or object with an "id" field).
 func (f FloatingIP) BoundInterfaceID() string {
-	id, _ := parseRawID(f.Interface)
+	id, ok := f.parseInterfaceID()
+	if !ok {
+		return ""
+	}
 	return id
 }
 
 // BoundTo reports whether the floating IP is unambiguously bound to id — either
 // as the structured VM ID or as the structured interface ID. Cards carrying
-// conflicting structured VM identifiers never match.
+// conflicting structured VM identifiers or malformed interface IDs never match.
 func (f FloatingIP) BoundTo(id string) bool {
 	if id == "" || f.HasConflictingVMIDs() {
 		return false
 	}
-	return f.BoundVMID() == id || f.BoundInterfaceID() == id
+	ifaceID, ok := f.parseInterfaceID()
+	if !ok {
+		return false
+	}
+	return f.BoundVMID() == id || ifaceID == id
 }
 
 // SameFloatingIPID reports whether two non-empty floating IP identifiers refer
@@ -1005,9 +1048,9 @@ func (f FloatingIP) HasResourceIdentity(expectedID string) bool {
 }
 
 // OwnerRefsConsistentWithVM reports whether every structural owner reference
-// on f (nat_gateway, vm, interface.vm_id, interface.vm, interface.nat_gateway)
-// is consistent with vmID and free of foreign, conflicting, or malformed
-// non-empty owner references.
+// on f (nat_gateway, vm, interface.id, interface.vm_id, interface.vm,
+// interface.nat_gateway) is consistent with vmID and free of foreign,
+// conflicting, or malformed non-empty owner references.
 func (f FloatingIP) OwnerRefsConsistentWithVM(vmID string) bool {
 	if vmID == "" || f.OnNATGateway() {
 		return false
@@ -1019,9 +1062,13 @@ func (f FloatingIP) OwnerRefsConsistentWithVM(vmID string) bool {
 		}
 	}
 	if !isEmptyRaw(f.Interface) {
+		if _, ok := f.parseInterfaceID(); !ok {
+			return false
+		}
 		var str string
 		if json.Unmarshal(f.Interface, &str) != nil {
 			var obj struct {
+				ID         string          `json:"id"`
 				VMID       string          `json:"vm_id"`
 				VM         json.RawMessage `json:"vm"`
 				NATGateway json.RawMessage `json:"nat_gateway"`
@@ -1030,6 +1077,9 @@ func (f FloatingIP) OwnerRefsConsistentWithVM(vmID string) bool {
 				return false
 			}
 			if !isEmptyRaw(obj.NATGateway) {
+				return false
+			}
+			if obj.VMID != "" && strings.TrimSpace(obj.VMID) == "" {
 				return false
 			}
 			if id := strings.TrimSpace(obj.VMID); id != "" && id != vmID {
@@ -1063,7 +1113,11 @@ func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
 			return true
 		}
 	}
-	if gotIface := f.BoundInterfaceID(); gotIface != "" && ifaceID != "" && gotIface != ifaceID {
+	gotIface, ok := f.parseInterfaceID()
+	if !ok {
+		return true
+	}
+	if gotIface != "" && ifaceID != "" && gotIface != ifaceID {
 		return true
 	}
 	return false
@@ -1092,7 +1146,10 @@ func (f FloatingIP) ConfirmedOnVM(expectedFIPID, vmID, ifaceID string) bool {
 	if len(vmIDs) == 1 {
 		gotVM = vmIDs[0]
 	}
-	gotIface := f.BoundInterfaceID()
+	gotIface, ok := f.parseInterfaceID()
+	if !ok {
+		return false
+	}
 	if gotVM != "" && gotVM != vmID {
 		return false
 	}

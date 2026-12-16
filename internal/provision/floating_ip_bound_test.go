@@ -7,6 +7,7 @@ package provision
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -498,6 +499,62 @@ func TestFloatingIP_OwnerRefsConsistentWithVM_AndNestedNATGateway(t *testing.T) 
 			wantElsewhere: false,
 			wantConfirmed: true,
 		},
+		{
+			name: "numeric_interface_id_with_matching_vm_rejected",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":12345}`),
+			},
+			wantNAT:       false,
+			wantConsist:   false,
+			wantElsewhere: true,
+			wantConfirmed: false,
+		},
+		{
+			name: "numeric_interface_id_with_matching_nested_vm_rejected",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":0,"vm_id":"` + targetVM + `"}`),
+			},
+			wantNAT:       false,
+			wantConsist:   false,
+			wantElsewhere: true,
+			wantConfirmed: false,
+		},
+		{
+			name: "absent_interface_id_with_matching_vm_accepted",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"vm_id":"` + targetVM + `"}`),
+			},
+			wantNAT:       false,
+			wantConsist:   true,
+			wantElsewhere: false,
+			wantConfirmed: true,
+		},
+		{
+			name: "null_interface_id_with_matching_vm_accepted",
+			fip: FloatingIP{
+				ID:        fipID,
+				IPAddress: "203.0.113.40",
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + targetVM + `"}`),
+				Interface: json.RawMessage(`{"id":null,"vm_id":"` + targetVM + `"}`),
+			},
+			wantNAT:       false,
+			wantConsist:   true,
+			wantElsewhere: false,
+			wantConfirmed: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -513,6 +570,14 @@ func TestFloatingIP_OwnerRefsConsistentWithVM_AndNestedNATGateway(t *testing.T) 
 			}
 			if got := tc.fip.ConfirmedOnVM(fipID, targetVM, targetIf); got != tc.wantConfirmed {
 				t.Errorf("ConfirmedOnVM() = %v, want %v", got, tc.wantConfirmed)
+			}
+			if strings.HasPrefix(tc.name, "numeric_interface_id_") {
+				if got := tc.fip.BoundInterfaceID(); got != "" {
+					t.Errorf("BoundInterfaceID() = %q, want empty on numeric interface.id", got)
+				}
+				if tc.fip.BoundTo(targetVM) {
+					t.Errorf("BoundTo(targetVM) = true, want false on numeric interface.id")
+				}
 			}
 		})
 	}
