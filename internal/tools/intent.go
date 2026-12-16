@@ -3022,12 +3022,19 @@ const stateReadErrorField = "_state_read_error"
 
 const s3VersionIDField = "_s3_version_id"
 
+// canonicalResourceIDKey returns the canonical map key for a resource
+// identifier, folding UUID case via projectscope.Canonical while preserving
+// case sensitivity for non-UUID identifiers.
+func canonicalResourceIDKey(id string) string {
+	return projectscope.Canonical(id)
+}
+
 // sameResourceID reports whether a and b refer to the same non-empty resource
-// identifier, comparing UUIDs case-insensitively via projectscope.Canonical
+// identifier, comparing UUIDs case-insensitively via canonicalResourceIDKey
 // while keeping non-UUID identifiers case-sensitive.
 func sameResourceID(a, b string) bool {
-	ca := projectscope.Canonical(a)
-	cb := projectscope.Canonical(b)
+	ca := canonicalResourceIDKey(a)
+	cb := canonicalResourceIDKey(b)
 	return ca != "" && ca == cb
 }
 
@@ -3943,7 +3950,7 @@ func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Inte
 		}
 		row, _ = observe(ctx, r, in)
 		id := stringArg(row, "id")
-		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
+		if id == "" || in.AcceptedID != "" && !sameResourceID(id, in.AcceptedID) || recordedVMID != "" && !sameResourceID(id, recordedVMID) {
 			return "", false, "", "", nil
 		}
 		list := decls[in.Tool].Created.list
@@ -3970,7 +3977,7 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 	// name-only matching against a different resource.
 	if isCreate {
 		d, _ := deleteOf(c.delete)
-		if in.AcceptedID != "" && recordedVMID != "" && in.AcceptedID != recordedVMID {
+		if in.AcceptedID != "" && recordedVMID != "" && !sameResourceID(in.AcceptedID, recordedVMID) {
 			return i18n.Tf("recorded IDs %s and %s do not match. The record remains open.",
 				"сохранённые ID %s и %s не совпадают. Запись остаётся открытой.",
 				quoteCloud(in.AcceptedID), quoteCloud(recordedVMID)), false, "", ""
@@ -4058,7 +4065,7 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 			continue
 		}
 		if wantedID != "" {
-			if projectscope.Canonical(id) == projectscope.Canonical(wantedID) {
+			if sameResourceID(id, wantedID) {
 				matches, listed, listedName, matchedStatus = 1, id, name, st
 				break
 			}
@@ -4085,7 +4092,7 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
 		}
 		return detail, false, "", ""
-	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
+	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || sameResourceID(listed, wantedID)):
 		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", c.list, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed, matchedStatus
 	case recordedVMID != "":
 		if c.id == continuedVMArg {

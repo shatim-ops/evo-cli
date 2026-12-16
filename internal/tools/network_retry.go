@@ -172,7 +172,7 @@ func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active 
 	if row != nil && id == "" {
 		return "", nil, false
 	}
-	if in.AcceptedID != "" && id != "" && id != in.AcceptedID {
+	if in.AcceptedID != "" && id != "" && !sameResourceID(id, in.AcceptedID) {
 		return "", nil, false
 	}
 	return id, row, true
