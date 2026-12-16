@@ -329,6 +329,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		// tells the release whether an earlier attempt may have sent its DELETE.
 		receipt := *active
 		receipt.Status = prevStatus
+		if receipt.VMIP == "" && vm != nil && (vm.ID == "" || vm.ID == receipt.VMID) {
+			receipt.VMIP = firstNonEmpty(vm.FloatingIP, vm.PublicIP)
+		}
 		keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(ctx, &receipt, false, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
 		if provErr != nil {
 			fipErr = provErr
@@ -914,6 +917,9 @@ func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *sta
 
 	workRec := *rec
 	workRec.FloatingIPResolutions = slices.Clone(rec.FloatingIPResolutions)
+	if workRec.VMIP == "" && vm != nil && (vm.ID == "" || vm.ID == workRec.VMID) {
+		workRec.VMIP = firstNonEmpty(vm.FloatingIP, vm.PublicIP)
+	}
 	if workRec.FloatingIPID == "" {
 		if workRec.VMID == "" && workRec.VMIP == "" && !workRec.LegacyFloatingIPPending {
 			return DestroyFIPPreviewDecision{}
@@ -987,13 +993,20 @@ func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *sta
 	if workRec.FloatingIPUnconfirmed {
 		ownedOrFree = unconfirmedFIPDeletable(fip, workRec.VMID)
 	}
-	if fip.OnNATGateway() || strings.EqualFold(fip.State, "deleting") || !ownedOrFree {
+	var cardConflict bool
+	var conflictReason string
+	if workRec.FloatingIPOwned || explicitRelease || requireFIPProvenance(&workRec) {
+		cardConflict, conflictReason = fipCardConflictsWithRecord(fip, &workRec)
+	}
+	if fip.OnNATGateway() || strings.EqualFold(fip.State, "deleting") || !ownedOrFree || cardConflict {
 		reason := i18n.T("floating IP state blocks automatic release", "состояние floating IP блокирует автоматическое освобождение")
 		switch {
 		case fip.OnNATGateway():
 			reason = i18n.T("it belongs to a NAT gateway — automatic release is blocked", "он принадлежит NAT-шлюзу — автоматическое освобождение заблокировано")
 		case strings.EqualFold(fip.State, "deleting"):
 			reason = i18n.T("floating IP is currently deleting — release cannot be confirmed yet", "floating IP сейчас удаляется — освобождение пока нельзя подтвердить")
+		case cardConflict:
+			reason = conflictReason
 		case fip.Bound() && !fip.BoundTo(workRec.VMID):
 			reason = i18n.T("attached to another VM — automatic release is blocked", "привязан к другой ВМ — автоматическое освобождение заблокировано")
 		}
@@ -1036,7 +1049,7 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	if explicitRelease || rec.FloatingIPOwned {
 		return false, "", nil
 	}
-	requireProvenance := rec.Source == state.SourceDeployApply || rec.VMName != "" || rec.FloatingIPUnconfirmed || rec.ExplicitForeignFloatingIP()
+	requireProvenance := requireFIPProvenance(rec)
 	card, gerr := e.Cloud.GetFloatingIP(ctx, rec.FloatingIPID)
 	if refusedToken(gerr) && ctx.Err() == nil {
 		e.refreshTokenForRetry(ctx)
@@ -1065,6 +1078,11 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 	}
 	if card.OnNATGateway() {
 		return true, i18n.T("it belongs to a NAT gateway", "он принадлежит NAT-шлюзу"), nil
+	}
+	if requireProvenance {
+		if conflict, reason := fipCardConflictsWithRecord(card, rec); conflict {
+			return false, "", clerrors.Wrap(clerrors.CodeAPIError, reason, "", errFloatingIPReleaseUnconfirmed)
+		}
 	}
 	if rec.ExplicitForeignFloatingIP() {
 		return true, i18n.T("evo ownership is not confirmed", "принадлежность evo не подтверждена"), nil
@@ -1311,7 +1329,11 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			// exact VM.
 			ownedOrFree = unconfirmedFIPDeletable(fip, rec.VMID)
 		}
-		if err != nil || fip == nil || fip.ID != fipID || strings.EqualFold(fip.State, "deleting") || fip.OnNATGateway() || !ownedOrFree {
+		cardConflict := false
+		if rec.FloatingIPOwned || requireFIPProvenance(rec) {
+			cardConflict, _ = fipCardConflictsWithRecord(fip, rec)
+		}
+		if err != nil || fip == nil || fip.ID != fipID || strings.EqualFold(fip.State, "deleting") || fip.OnNATGateway() || !ownedOrFree || cardConflict {
 			return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 		}
 		err = e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)
@@ -1356,6 +1378,33 @@ func (e *Engine) readFloatingIPForCleanup(ctx context.Context, id string) (*prov
 		fip, err = provision.ReadFloatingIPForCleanup(ctx, e.Cloud, id)
 	}
 	return fip, err
+}
+
+func requireFIPProvenance(rec *state.DeploymentRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return rec.Source == state.SourceDeployApply || rec.VMName != "" || rec.FloatingIPUnconfirmed || rec.ExplicitForeignFloatingIP()
+}
+
+// fipCardConflictsWithRecord reports whether a floating IP cloud card
+// contradicts the recorded deployment IP or is reported in_use/active without
+// confirmed structural binding to rec.VMID.
+func fipCardConflictsWithRecord(f *provision.FloatingIP, rec *state.DeploymentRecord) (bool, string) {
+	if f == nil || rec == nil {
+		return false, ""
+	}
+	boundToTarget := rec.VMID != "" && f.BoundTo(rec.VMID) && fipOwnerRefsConsistentWithVM(f, rec.VMID)
+	if rec.VMIP != "" && f.IPAddress != "" && f.IPAddress != rec.VMIP && !boundToTarget {
+		return true, i18n.Tf("floating IP %s has address %s instead of recorded %s without confirmed binding to this VM — automatic release is blocked",
+			"у floating IP %s адрес %s вместо записанного %s без подтверждённой привязки к этой ВМ — автоматическое освобождение заблокировано",
+			strconv.Quote(firstNonEmpty(f.ID, rec.FloatingIPID)), PreviewText(f.IPAddress), PreviewText(rec.VMIP))
+	}
+	if !boundToTarget && (strings.EqualFold(f.State, "in_use") || strings.EqualFold(f.State, "active")) {
+		return true, i18n.T("floating IP is in use without confirmed binding to this VM — automatic release is blocked",
+			"floating IP используется без подтверждённой привязки к этой ВМ — автоматическое освобождение заблокировано")
+	}
+	return false, ""
 }
 
 // unconfirmedFIPDeletable reports whether a floating IP whose binding was never

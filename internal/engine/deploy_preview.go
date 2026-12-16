@@ -402,7 +402,7 @@ func isAuthLookupErr(err error) bool {
 		return false
 	}
 	r := clerrors.Reason(err)
-	return r == clerrors.CodeAuthRequired || r == clerrors.CodeAuthFailed
+	return r == clerrors.CodeAuthRequired || r == clerrors.CodeAuthFailed || r == clerrors.CodeAuthExpired
 }
 
 // checkDeployFIPConsent symmetrically verifies that the current floating IP

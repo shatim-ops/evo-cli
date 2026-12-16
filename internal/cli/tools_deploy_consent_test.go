@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -700,17 +701,18 @@ func TestToolsCallDeploy_ExplicitPreviewTokenWithYes(t *testing.T) {
 
 type cliPendingRecoveryCloud struct {
 	provision.CloudAPI
-	mu           sync.Mutex
-	vm           *provision.VM
-	fips         []*provision.FloatingIP
-	listFIPCalls int
-	onListFIPs   func(call int)
-	vmCreates    int
-	fipCreates   int
-	fipAttaches  int
-	sgRuleAdds   int
-	vmDeletes    int
-	fipDeletes   int
+	mu            sync.Mutex
+	vm            *provision.VM
+	fips          []*provision.FloatingIP
+	listFIPCalls  int
+	onListFIPs    func(call int)
+	onListFIPsErr func(call int) error
+	vmCreates     int
+	fipCreates    int
+	fipAttaches   int
+	sgRuleAdds    int
+	vmDeletes     int
+	fipDeletes    int
 }
 
 func (*cliPendingRecoveryCloud) SetToken(string) {}
@@ -748,9 +750,15 @@ func (c *cliPendingRecoveryCloud) ListFloatingIPs(context.Context, string) ([]*p
 	c.listFIPCalls++
 	call := c.listFIPCalls
 	fn := c.onListFIPs
+	errFn := c.onListFIPsErr
 	c.mu.Unlock()
 	if fn != nil {
 		fn(call)
+	}
+	if errFn != nil {
+		if err := errFn(call); err != nil {
+			return nil, err
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -2123,4 +2131,170 @@ func TestCLIDeploy_ConcurrentLostFIPRemovedDuringList_RefusesAndPreservesDiskSta
 				len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments), len(sf.LostFloatingIPs))
 		}
 	})
+}
+
+// Persistent HTTP 401 (AUTH_EXPIRED) on ListFloatingIPs during the final FIP
+// check in CLI deploy (calls 3 and 4) must preserve exit 2 / AUTH_EXPIRED
+// instead of converting to exit 3 / confirmation_required, with 0 writes,
+// 0 SSH/Upload, unchanged state.json, deploy_attempts=1, deployments=0, and
+// lost_floating_ips[0].answered=false.
+func TestCLIDeploy_ListUnavailableAuthExpired_RefusesWithoutCommit(t *testing.T) {
+	const (
+		vmID        = "00000000-0000-4000-8000-00000000c711"
+		marker      = "evo-vm-cli-auth-expired-list"
+		lostAttempt = "evo-fip-cli-auth-expired-attempt"
+	)
+	baseFIP := "fip-" + vmID
+
+	extractTok := func(t *testing.T, raw string) (string, string) {
+		t.Helper()
+		var env map[string]any
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			t.Fatalf("invalid JSON %q: %v", raw, err)
+		}
+		st, _ := env["status"].(string)
+		if tok, _ := env["preview_token"].(string); tok != "" {
+			return st, tok
+		}
+		if prev, ok := env["preview"].(map[string]any); ok {
+			if details, ok := prev["details"].(map[string]any); ok {
+				if tok, _ := details["preview_token"].(string); tok != "" {
+					return st, tok
+				}
+			}
+		}
+		return st, ""
+	}
+
+	for _, failCall := range []int{3, 4} {
+		t.Run(fmt.Sprintf("list_unavailable_call_%d_AUTH_EXPIRED_refuses_without_commit", failCall), func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			composeFile := filepath.Join(w.dir, "docker-compose.yml")
+			writeFile(t, composeFile, "services:\n  web:\n    image: nginx:alpine\n")
+			absCompose, _ := filepath.Abs(composeFile)
+
+			cloud := &cliPendingRecoveryCloud{
+				vm: &provision.VM{
+					ID:                  vmID,
+					CreationDescription: marker,
+					Status:              "active",
+					CreatedAt:           time.Now().Add(-time.Minute),
+				},
+			}
+			dep := &cliDeployConsentDeployer{}
+			prev := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := prev(o)
+				if err != nil {
+					return nil, err
+				}
+				cloud.CloudAPI = e.Cloud
+				e.Cloud = cloud
+				e.Deployer = dep
+				e.Stages = dep
+				e.SSHKeyLoader = func() ([]byte, string, error) { return []byte("k"), "ssh-ed25519 AAAA", nil }
+				e.SSHDial = func(context.Context, string) error { return nil }
+				e.Config.ComposeFile = composeFile
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = prev })
+
+			e0, err := toolEngine(map[string]any{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cloud.vm.Name = e0.DeployVMName()
+			sfInit := &state.File{Version: state.CurrentVersion}
+			sfInit.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+				ProjectID:         e0.Config.ProjectID,
+				VMName:            cloud.vm.Name,
+				Description:       marker,
+				SSHUser:           "ubuntu",
+				Region:            "ru.AZ-1",
+				VMFlavor:          "lowcost10-1-1",
+				SecurityGroupID:   "sg-rec-1",
+				SecurityGroupName: "default",
+				ComposePath:       absCompose,
+				ComposeHash:       "previous-hash",
+				StartedAt:         time.Now().Add(-2 * time.Minute),
+			}, &state.Maker{ServiceAccountID: "sa-test", KeyID: "key-test"})
+			sfInit.LostFloatingIPs = []state.LostFloatingIP{{
+				Attempt:     lostAttempt,
+				Name:        baseFIP,
+				ProjectID:   e0.Config.ProjectID,
+				VMName:      cloud.vm.Name,
+				VMID:        vmID,
+				RequestedAt: time.Now().Add(-time.Minute),
+				Answered:    false,
+			}}
+			statePath := state.DefaultPath(w.dir)
+			if err := state.Write(statePath, sfInit); err != nil {
+				t.Fatal(err)
+			}
+			beforeBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy", "--json")
+			if code != clerrors.ExitConfirmationRequired {
+				t.Fatalf("preview exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, stdout, stderr)
+			}
+			st1, tok1 := extractTok(t, stdout)
+			if st1 != "confirmation_required" || len(tok1) != 32 {
+				t.Fatalf("preview missing confirmation_required/token: %s", stdout)
+			}
+
+			var failedOnce atomic.Bool
+			cloud.mu.Lock()
+			cloud.onListFIPsErr = func(call int) error {
+				if call == failCall && failedOnce.CompareAndSwap(false, true) {
+					return clerrors.New(clerrors.CodeAuthExpired, "Cloud.ru API rejected the token (401)", "")
+				}
+				return nil
+			}
+			cloud.mu.Unlock()
+
+			code, stdout, stderr = runCLI(t, "", "tools", "call", "deploy", "--arg", "preview_token="+tok1, "--yes", "--json")
+			if !failedOnce.Load() {
+				t.Fatalf("expected AUTH_EXPIRED injection on ListFloatingIPs call %d", failCall)
+			}
+			if code != clerrors.ExitAuth {
+				t.Fatalf("confirm exit = %d, want %d (ExitAuth)\nstdout=%s\nstderr=%s", code, clerrors.ExitAuth, stdout, stderr)
+			}
+			lines := strings.Split(strings.TrimSpace(stderr), "\n")
+			lastLine := strings.TrimSpace(lines[len(lines)-1])
+			var env struct {
+				Error struct {
+					Code   int    `json:"code"`
+					Reason string `json:"reason"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(lastLine), &env); err != nil {
+				t.Fatalf("invalid error JSON %q (stdout=%q stderr=%q): %v", lastLine, stdout, stderr, err)
+			}
+			if env.Error.Code != clerrors.ExitAuth || env.Error.Reason != clerrors.CodeAuthExpired {
+				t.Fatalf("error = %+v, want code=%d reason=%s (raw=%s)", env.Error, clerrors.ExitAuth, clerrors.CodeAuthExpired, lastLine)
+			}
+			if cloud.totalMutations() != 0 || dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
+				t.Fatalf("AUTH_EXPIRED performed writes/SSH: mutations=%d connects=%d uploads=%d",
+					cloud.totalMutations(), dep.connects.Load(), dep.uploads.Load())
+			}
+			afterBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(beforeBytes, afterBytes) {
+				t.Fatalf("AUTH_EXPIRED mutated state.json:\nbefore: %s\nafter:  %s", beforeBytes, afterBytes)
+			}
+			sf, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 || len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].Answered {
+				t.Fatalf("state after AUTH_EXPIRED = (attempts=%d deployments=%d lost=%+v), want (1, 0, answered=false)",
+					len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments), sf.LostFloatingIPs)
+			}
+		})
+	}
 }

@@ -2605,6 +2605,12 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		} else {
 			if u.Deployment.FloatingIPID != "" {
 				snap := eng.InspectHeldFIP(ctx, u.Deployment.FloatingIPID, u.Deployment.VMID, u.Deployment.VMIP)
+				if !snap.Checked {
+					reason := clierrors.Reason(snap.Err)
+					if reason == clierrors.CodeAuthRequired || reason == clierrors.CodeAuthFailed || reason == clierrors.CodeAuthExpired {
+						return nil, failed(ctx, snap.Err, nil), true
+					}
+				}
 				currentSig = snap.Sig()
 			} else {
 				currentSig = engine.UpdateHeldFIPSig(u.Deployment.FloatingIPID, u.Deployment.VMIP)
@@ -2624,10 +2630,11 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 	}
 	if hasChoice && !fipChecked {
 		reason := clierrors.Reason(fipErr)
-		if reason != clierrors.CodeAuthRequired && reason != clierrors.CodeAuthFailed {
+		if reason != clierrors.CodeAuthRequired && reason != clierrors.CodeAuthFailed && reason != clierrors.CodeAuthExpired {
 			ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, deployChoiceSigFIPName(priorSig), currentChoice.Name)
 			return nil, ans, true
 		}
+		return fallbackChoice(), "", false
 	}
 	if currentSig != priorSig || currentAskSig != expectedTarget.LostFIPAsk {
 		ans, _ := s.deployFloatingIPChangedAnswerWithNames(ctx, args, eng, false, deployChoiceSigFIPName(priorSig), currentChoice.Name)

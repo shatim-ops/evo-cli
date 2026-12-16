@@ -1396,14 +1396,42 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			wantExecStatus:    "destroyed",
 			wantStateRetained: false,
 		},
+		{
+			name: "d08_owned_fip_address_mismatch_unconfirmed_binding",
+			rec: state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "web-d08",
+				VMIP:            "127.0.0.2",
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+			},
+			vmFloatingIP: "127.0.0.2",
+			fips: []*provision.FloatingIP{{
+				ID:        fipID,
+				Name:      "fip-" + vmID,
+				IPAddress: "127.0.0.9",
+				State:     "in_use",
+			}},
+			wantFIPAction:      "keep",
+			wantStateAction:    "keep",
+			wantCLIText:        []string{"keep floating IP", "keep the deployment in local state for retry"},
+			forbidCLIText:      []string{"release floating IP", "remove the deployment from local state"},
+			wantTargetedFIP:    "will be kept",
+			forbidTargetedFIP:  "will be released",
+			wantTargetedRetain: true,
+			wantFIPDeletes:     0,
+			wantExecStatus:     "partial",
+			wantStateRetained:  true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup := func(t *testing.T) (parityWorld, *parityDestroyCloud) {
 				t.Helper()
 				w := withParityWorld(t)
-				vmIP := fipIP
-				if tc.rec.VMIP == "" && tc.vmFloatingIP == "" {
-					vmIP = ""
+				vmIP := tc.vmFloatingIP
+				if vmIP == "" && tc.rec.VMIP != "" {
+					vmIP = tc.rec.VMIP
 				}
 				cloud := &parityDestroyCloud{
 					cliDestroyUntrustedCloud: &cliDestroyUntrustedCloud{

@@ -695,7 +695,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 						fmt.Sprintf("адрес floating IP %q для ВМ %q не подтверждён перед SSH", rec.FloatingIPID, rec.VMID), nil)
 				}
 			} else {
-				if stderrors.Is(ferr, ErrDeployTargetChanged) {
+				if stderrors.Is(ferr, ErrDeployTargetChanged) || isAuthLookupErr(ferr) {
 					return ferr
 				}
 				if ferr == nil && ctx.Err() == nil && publicIP != "" {
@@ -739,6 +739,9 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 				}
 				pendingReconcile = nil
 			} else {
+				if isAuthLookupErr(ferr) {
+					return ferr
+				}
 				if ferr == nil && ctx.Err() == nil {
 					if rerr := reloadUpdateState(true); rerr != nil {
 						return rerr
@@ -2112,7 +2115,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 					return rec, ctx.Err()
 				}
 				if err != nil {
-					if isHeldFIPUnconfirmed(err) || bootFIP != nil || publicIP != "" {
+					if isHeldFIPUnconfirmed(err) || isAuthLookupErr(err) || bootFIP != nil || publicIP != "" {
 						return rec, err
 					}
 					e.Printer.Warning(i18n.Tf("floating IP: %v", "floating IP не назначен: %v", err))
@@ -3290,6 +3293,9 @@ func isHeldFIPUnconfirmed(err error) bool {
 }
 
 func heldFIPUnconfirmedErr(fipID, vmID, msgEN, msgRU string, cause error) error {
+	if isAuthLookupErr(cause) {
+		return cause
+	}
 	hint := i18n.T("The deployment record was kept so you can resume 'evo deploy' once the floating IP binding is confirmed (or inspect with 'evo vpc fips').",
 		"Запись развёртывания сохранена: повторите 'evo deploy', когда привязка floating IP подтвердится (или проверьте 'evo vpc fips').")
 	if cause != nil {
@@ -3475,7 +3481,7 @@ func (e *Engine) verifyVMIPReadOnly(ctx context.Context, vmID, ip string) (strin
 // platform did not attach it, it is attached to the primary interface now.
 func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmID, projectID string) (string, string, error) {
 	strict, _ := ctx.Value(strictHeldFIPKey{}).(bool)
-	pin, _ := ctx.Value(heldFIPPinKey{}).(heldFIPPin)
+	pin, hasPin := ctx.Value(heldFIPPinKey{}).(heldFIPPin)
 	pinnedIP := pin.ip
 	wantHeldSig := pin.sig
 	expectedIP := ""
@@ -3492,6 +3498,12 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 	for attempt := 0; attempt < 12; attempt++ {
 		f, err := e.Cloud.GetFloatingIP(ctx, fip.ID)
 		if err != nil {
+			if strict && isAuthLookupErr(err) {
+				if hasPin || clerrors.Reason(err) != clerrors.CodeAuthExpired || attempt > 0 {
+					return fip.IPAddress, fip.ID, err
+				}
+				e.refreshTokenForRetry(ctx)
+			}
 			lastGetErr = err
 			observed = nil
 			observedOwned = false
@@ -3526,6 +3538,12 @@ func (e *Engine) waitBootFIP(ctx context.Context, fip *provision.FloatingIP, vmI
 			}
 			owned, foreign, derr := e.fipOwnedByVM(ctx, f, vmID, strict)
 			if derr != nil {
+				if strict && isAuthLookupErr(derr) {
+					if hasPin || clerrors.Reason(derr) != clerrors.CodeAuthExpired || attempt > 0 {
+						return f.IPAddress, f.ID, derr
+					}
+					e.refreshTokenForRetry(ctx)
+				}
 				lastDetailErr = derr
 			} else {
 				lastDetailErr = nil
@@ -3793,7 +3811,8 @@ func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	if rec.FloatingIPID != "" {
 		// Never a second one next to the recorded FIP, and confirm ownership
 		// before SSH when the address was missing from state.
-		ip, fipID, err := e.confirmHeldFIP(ctx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(rec))
+		heldCtx := context.WithValue(ctx, heldFIPPinKey{}, heldFIPPin{ip: rec.VMIP})
+		ip, fipID, err := e.confirmHeldFIP(heldCtx, &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP}, rec.VMID, e.projectOf(rec))
 		if ip != "" {
 			rec.VMIP = ip
 		}

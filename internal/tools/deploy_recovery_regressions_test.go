@@ -1914,6 +1914,7 @@ type recoveryFIPDriftCloud struct {
 	onListFIPs      func(call int)
 	onListFIPsErr   func(call int) error
 	onGetFIP        func(call int)
+	onGetFIPErr     func(call int) error
 	createdFIPNames []string
 }
 
@@ -1922,9 +1923,15 @@ func (c *recoveryFIPDriftCloud) GetFloatingIP(ctx context.Context, id string) (*
 	c.getFIPCalls++
 	call := c.getFIPCalls
 	fn := c.onGetFIP
+	errFn := c.onGetFIPErr
 	c.hookMu.Unlock()
 	if fn != nil {
 		fn(call)
+	}
+	if errFn != nil {
+		if err := errFn(call); err != nil {
+			return nil, err
+		}
 	}
 	return c.faultCloud.GetFloatingIP(ctx, id)
 }
@@ -2754,6 +2761,105 @@ func TestMCPDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 				len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments), rec, fip009)
 		}
 	})
+
+	// Auth errors (AUTH_REQUIRED, AUTH_FAILED, AUTH_EXPIRED) on the final
+	// confirming GetFloatingIP inside confirmHeldFIP / waitBootFIP — both
+	// one-shot and persistent — must return immediately with the original auth
+	// reason (never masked by polling retries and never converted to
+	// VM_PROVISION_FAILED), BEFORE commitReconciledDeploy, openPorts, and SSH.
+	for _, authCode := range []string{clierrors.CodeAuthRequired, clierrors.CodeAuthFailed, clierrors.CodeAuthExpired} {
+		for _, mode := range []string{"one_shot", "persistent"} {
+			t.Run(fmt.Sprintf("held_fip_final_read_%s_%s_returns_auth_without_commit", authCode, mode), func(t *testing.T) {
+				w := newWorld(t, fip009, "203.0.113.9", false)
+				ctx := WithDeployScope(context.Background(), "stdio")
+
+				// Also record an unanswered lost_floating_ips mark to verify it
+				// remains untouched (answered=false) on auth failure.
+				sfInit, err := state.Read(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sfInit.LostFloatingIPs = []state.LostFloatingIP{{
+					Attempt:     "attempt-held-auth-check",
+					Name:        "fip-unrelated-pending",
+					ProjectID:   faultProject,
+					VMName:      "evo-other",
+					VMID:        "00000000-0000-4000-8000-00000000eeee",
+					RequestedAt: time.Now().Add(-time.Minute),
+					Answered:    false,
+				}}
+				if err := state.Write(state.DefaultPath(w.dir), sfInit); err != nil {
+					t.Fatal(err)
+				}
+				beforeBytes, err := os.ReadFile(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				prevText, prevErr := w.r.handlers["deploy"](ctx, map[string]any{})
+				if !prevErr {
+					t.Fatalf("preview unexpectedly succeeded: %s", prevText)
+				}
+				tok1, _ := decode(t, prevText)["preview_token"].(string)
+				if len(tok1) != 32 {
+					t.Fatalf("preview missing token: %s", prevText)
+				}
+
+				// Call 1: preview InspectHeldFIP;
+				// Call 2: deployFloatingIPChangedSincePreview InspectHeldFIP;
+				// Call 3: Engine.Deploy pre-check InspectHeldFIP;
+				// Call 4: confirmHeldFIP final confirming GetFloatingIP right before commit/openPorts/SSH.
+				var injected atomic.Int32
+				w.cloud.hookMu.Lock()
+				w.cloud.onGetFIPErr = func(call int) error {
+					if mode == "one_shot" && call == 4 {
+						injected.Add(1)
+						return clierrors.New(authCode, "cloud auth failed on held FIP check", "")
+					}
+					if mode == "persistent" && call >= 4 {
+						injected.Add(1)
+						return clierrors.New(authCode, "cloud auth failed on held FIP check", "")
+					}
+					return nil
+				}
+				w.cloud.hookMu.Unlock()
+
+				refusedText, refusedErr := w.r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": tok1})
+				if injected.Load() != 1 {
+					t.Fatalf("injected auth error count = %d, want exactly 1 (no polling retry after auth failure)", injected.Load())
+				}
+				if !refusedErr {
+					t.Fatalf("confirm during %s (%s) unexpectedly succeeded: %s", authCode, mode, refusedText)
+				}
+				refusedObj := decode(t, refusedText)
+				if refusedObj["reason"] != authCode {
+					t.Fatalf("reason = %v, want %s: %s", refusedObj["reason"], authCode, refusedText)
+				}
+				if refusedObj["status"] == "confirmation_required" {
+					t.Fatalf("auth failure was converted to confirmation_required: %s", refusedText)
+				}
+				if w.cloud.mutatingCallCount() != 0 || w.dep.connects.Load() != 0 || w.dep.uploads.Load() != 0 {
+					t.Fatalf("auth failure performed writes/SSH: mutations=%d calls=%v connects=%d uploads=%d",
+						w.cloud.mutatingCallCount(), w.cloud.callLog(), w.dep.connects.Load(), w.dep.uploads.Load())
+				}
+				afterBytes, err := os.ReadFile(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(beforeBytes, afterBytes) {
+					t.Fatalf("auth failure mutated state.json:\nbefore: %s\nafter:  %s", beforeBytes, afterBytes)
+				}
+				sf, err := state.Read(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sf.AllPendingEngineDeployAttempts()) != 1 || len(sf.Deployments) != 0 || len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].Answered {
+					t.Fatalf("state after %s (%s) = (attempts=%d deployments=%d lost=%+v), want (1, 0, answered=false)",
+						authCode, mode, len(sf.AllPendingEngineDeployAttempts()), len(sf.Deployments), sf.LostFloatingIPs)
+				}
+			})
+		}
+	}
 }
 
 // MCP deploy with an unhandled lost_floating_ips receipt (answered=true,
@@ -3075,7 +3181,7 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 			}
 		})
 
-		for _, authCode := range []string{clierrors.CodeAuthRequired, clierrors.CodeAuthFailed} {
+		for _, authCode := range []string{clierrors.CodeAuthRequired, clierrors.CodeAuthFailed, clierrors.CodeAuthExpired} {
 			t.Run(fmt.Sprintf("list_unavailable_call_%d_%s_refuses_without_commit", failCall, authCode), func(t *testing.T) {
 				r, cloud, dep, dir, beforeBytes := setupWorld(t, "false", nil)
 				ctx := WithDeployScope(context.Background(), "stdio")
