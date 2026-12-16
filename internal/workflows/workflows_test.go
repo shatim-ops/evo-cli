@@ -214,19 +214,39 @@ func TestWorkflows_CIOncePerChange(t *testing.T) {
 			t.Errorf("ci: no %s", ev)
 		}
 	}
+	wantGroup := "ci-${{github.event_name}}-${{github.ref}}${{github.event_name=='push'&&format('-{0}',github.sha)||''}}"
 	wantCancel := "${{github.event_name=='pull_request'||(github.event_name=='workflow_dispatch'&&startsWith(github.ref,'refs/heads/')&&github.ref!='refs/heads/main'&&!startsWith(github.ref,'refs/heads/release/'))}}"
-	if !strings.Contains(w.Concurrency.Group, "github.ref") ||
+	if strings.ReplaceAll(w.Concurrency.Group, " ", "") != wantGroup ||
 		strings.ReplaceAll(w.Concurrency.CancelInProgress, " ", "") != wantCancel {
-		t.Errorf("ci: concurrency %+v, want a group per ref that cancels only on pull_request and non-main/non-release branch workflow_dispatch (never tags or release/*)", w.Concurrency)
+		t.Errorf("ci: concurrency %+v, want event-scoped group per ref (with commit sha on push) that cancels only on pull_request and non-main/non-release branch workflow_dispatch", w.Concurrency)
 	}
-	// Verify truth table of the exact cancel-in-progress rule so tags,
-	// main, release/* branches, push, schedule and workflow_call never cancel.
+	// Verify group isolation and case-insensitive GitHub Actions cancel-in-progress
+	// semantics across event/ref pairs (push vs workflow_dispatch, PR vs manual,
+	// tags, main, and release/*).
+	evalGroup := func(event, ref, sha string) string {
+		g := "ci-" + event + "-" + ref
+		if strings.EqualFold(event, "push") {
+			g += "-" + sha
+		}
+		return g
+	}
 	evalCancel := func(event, ref string) bool {
-		return event == "pull_request" ||
-			(event == "workflow_dispatch" &&
-				strings.HasPrefix(ref, "refs/heads/") &&
-				ref != "refs/heads/main" &&
-				!strings.HasPrefix(ref, "refs/heads/release/"))
+		refLow := strings.ToLower(ref)
+		return strings.EqualFold(event, "pull_request") ||
+			(strings.EqualFold(event, "workflow_dispatch") &&
+				strings.HasPrefix(refLow, "refs/heads/") &&
+				refLow != "refs/heads/main" &&
+				!strings.HasPrefix(refLow, "refs/heads/release/"))
+	}
+	const sampleSHA = "219bbad0f5ffda1a1a812d5f0e96b175af37a579"
+	if gPush, gWD := evalGroup("push", "refs/heads/main", sampleSHA), evalGroup("workflow_dispatch", "refs/heads/main-"+sampleSHA, sampleSHA); strings.EqualFold(gPush, gWD) {
+		t.Errorf("ci: push(main, sha) group %q collides with workflow_dispatch(main-sha) group %q", gPush, gWD)
+	}
+	if gWD1, gWD2 := evalGroup("workflow_dispatch", "refs/heads/shatim-ops/feature", sampleSHA), evalGroup("workflow_dispatch", "refs/heads/shatim-ops/feature", "0000000000000000000000000000000000000001"); gWD1 != gWD2 {
+		t.Errorf("ci: repeated workflow_dispatch on the same working branch should share group: %q vs %q", gWD1, gWD2)
+	}
+	if gPR, gWD := evalGroup("pull_request", "refs/pull/2960/merge", sampleSHA), evalGroup("workflow_dispatch", "refs/heads/shatim-ops/feature", sampleSHA); strings.EqualFold(gPR, gWD) {
+		t.Errorf("ci: pull_request group %q collides with workflow_dispatch group %q", gPR, gWD)
 	}
 	for _, tc := range []struct {
 		event string
@@ -237,8 +257,9 @@ func TestWorkflows_CIOncePerChange(t *testing.T) {
 		{"workflow_dispatch", "refs/heads/shatim-ops/feature", true},
 		{"workflow_dispatch", "refs/tags/v1.10.0", false},
 		{"workflow_dispatch", "refs/heads/main", false},
+		{"workflow_dispatch", "refs/heads/MAIN", false},
 		{"workflow_dispatch", "refs/heads/release/1.10-integration", false},
-		{"workflow_dispatch", "refs/heads/release/1.11", false},
+		{"workflow_dispatch", "refs/heads/Release/1.11", false},
 		{"push", "refs/heads/main", false},
 		{"workflow_call", "refs/tags/v1.10.0", false},
 		{"schedule", "refs/heads/main", false},
