@@ -176,6 +176,74 @@ func TestFault_Provision_HappyThenDestroy(t *testing.T) {
 	}
 }
 
+type foreignBootFIPProvisionCloud struct {
+	*faultCloud
+	foreignVM  string
+	deleteFIPs int
+}
+
+func (c *foreignBootFIPProvisionCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	f, err := c.faultCloud.GetFloatingIP(ctx, id)
+	if err != nil || f == nil {
+		return f, err
+	}
+	cp := *f
+	cp.State = "in_use"
+	cp.VM = json.RawMessage(`{"id":"` + c.foreignVM + `"}`)
+	cp.Interface = nil
+	return &cp, nil
+}
+
+func (c *foreignBootFIPProvisionCloud) DeleteFloatingIP(ctx context.Context, id, projectID string) error {
+	c.deleteFIPs++
+	return c.faultCloud.DeleteFloatingIP(ctx, id, projectID)
+}
+
+func TestFault_Provision_ForeignBootFIPMarksUnconfirmedAndBlocksFirstDestroy(t *testing.T) {
+	base := &faultCloud{}
+	cloud := &foreignBootFIPProvisionCloud{
+		faultCloud: base,
+		foreignVM:  "00000000-0000-4000-8000-00000000b999",
+	}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	text, isErr := r.handlers["provision"](context.Background(), map[string]any{"name": "web", "confirmed": true})
+	if !isErr {
+		t.Fatalf("provision succeeded unexpectedly with foreign boot FIP: %s", text)
+	}
+	m := faultJSON(t, text)
+	if m["status"] != "partial" {
+		t.Fatalf("provision answer = %s, want status=partial", text)
+	}
+	id, _ := m["vm_id"].(string)
+	if id == "" {
+		t.Fatalf("provision answer missing vm_id: %s", text)
+	}
+
+	sf, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := sf.FindDeployment(id)
+	if active == nil || active.VMIP != "" || active.FloatingIPID == "" || !active.FloatingIPUnconfirmed {
+		t.Fatalf("state after failed provision FIP check = %+v, want VMIP=\"\", non-empty FloatingIPID, FloatingIPUnconfirmed=true", active)
+	}
+	fipID := active.FloatingIPID
+
+	dtext, _ := r.handlers["destroy"](context.Background(), map[string]any{"confirmed": true, "vm_id": id})
+	if cloud.deleteFIPs != 0 {
+		t.Fatalf("first destroy sent %d DELETE FIP calls, want 0 (answer=%s)", cloud.deleteFIPs, dtext)
+	}
+	sfAfter, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept := sfAfter.FindDeployment(id)
+	if kept == nil || kept.FloatingIPID != fipID || !kept.FloatingIPUnconfirmed {
+		t.Fatalf("state after first destroy = %+v, want preserved receipt with FloatingIPID=%s FloatingIPUnconfirmed=true (answer=%s)", kept, fipID, dtext)
+	}
+}
+
 func TestFault_Provision_LostCreateIsRecorded(t *testing.T) {
 	cloud := &faultCloud{}
 	r, dir := faultToolsRegistry(t, cloud)

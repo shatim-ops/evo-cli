@@ -219,13 +219,29 @@ func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
 				if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != tc.expectStatus || env.Details["vm_id"] != vmUUID {
 					t.Fatalf("CLI envelope=%+v ok=%v, want API_ERROR + status=%s + vm_id=%s", env, ok, tc.expectStatus, vmUUID)
 				}
+				// Confirmed CLI deploy (--yes) must mark FIP unconfirmed and clear VMIP.
 				sf, err := state.Read(state.DefaultPath(dir))
 				if err != nil {
 					t.Fatal(err)
 				}
 				rec := sf.ActiveComposeDeployment()
-				if rec == nil || rec.FloatingIPID != fipA || rec.VMIP != vmIP || rec.Status != "provisioned" {
-					t.Fatalf("CLI altered state: %+v", rec)
+				if rec == nil || rec.FloatingIPID != fipA || rec.VMIP != "" || !rec.FloatingIPUnconfirmed || rec.Status != "provisioned" {
+					t.Fatalf("CLI confirmed failure state = %+v, want FloatingIPID=%s VMIP=\"\" FloatingIPUnconfirmed=true Status=provisioned", rec, fipA)
+				}
+				// Read-only CLI preview (--dry-run) must leave state untouched.
+				resetState()
+				newProcess()
+				dcode, dout, derr := runCLI(t, "", "deploy", "--dry-run", "--json")
+				if dcode != clerrors.ExitAPI || dout != "" {
+					t.Fatalf("CLI dry-run exit=%d want=%d stdout=%q stderr=%q", dcode, clerrors.ExitAPI, dout, derr)
+				}
+				sfDry, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				recDry := sfDry.ActiveComposeDeployment()
+				if recDry == nil || recDry.FloatingIPID != fipA || recDry.VMIP != vmIP || recDry.FloatingIPUnconfirmed || recDry.Status != "provisioned" {
+					t.Fatalf("CLI dry-run altered state: %+v", recDry)
 				}
 			} else if code != 0 {
 				t.Fatalf("CLI consistent card exit=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -255,8 +271,10 @@ func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
 						t.Fatal(err)
 					}
 					rec := sf.ActiveComposeDeployment()
-					if rec == nil || rec.FloatingIPID != fipA || rec.VMIP != vmIP || rec.Status != "provisioned" {
-						t.Fatalf("MCP confirmed=%v altered state: %+v", confirmed, rec)
+					// Preview (confirmed=false) and unpinned confirmed=true without preview_token
+					// both stop in read-only preview and must leave state untouched.
+					if rec == nil || rec.FloatingIPID != fipA || rec.VMIP != vmIP || rec.FloatingIPUnconfirmed || rec.Status != "provisioned" {
+						t.Fatalf("MCP confirmed=%v (read-only preview refusal) altered state: %+v", confirmed, rec)
 					}
 				} else {
 					if !confirmed {
@@ -3044,8 +3062,11 @@ func TestLogsAndVerify_AmbiguousPrimaryInterface_CLIAndMCP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = ln.Close() })
+			tcpAccepted := make(chan struct{}, 1)
+			var acceptWG sync.WaitGroup
+			acceptWG.Add(1)
 			go func() {
+				defer acceptWG.Done()
 				for {
 					conn, aerr := ln.Accept()
 					if aerr != nil {
@@ -3054,9 +3075,17 @@ func TestLogsAndVerify_AmbiguousPrimaryInterface_CLIAndMCP(t *testing.T) {
 					mu.Lock()
 					verifyTCP++
 					mu.Unlock()
+					select {
+					case tcpAccepted <- struct{}{}:
+					default:
+					}
 					_ = conn.Close()
 				}
 			}()
+			t.Cleanup(func() {
+				_ = ln.Close()
+				acceptWG.Wait()
+			})
 			probeAddr := ln.Addr().(*net.TCPAddr)
 			probeHostPort := ln.Addr().String()
 
@@ -3162,6 +3191,15 @@ func TestLogsAndVerify_AmbiguousPrimaryInterface_CLIAndMCP(t *testing.T) {
 			} else if code != 0 {
 				t.Fatalf("CLI verify positive control exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 			}
+
+			if tc.wantOK {
+				select {
+				case <-tcpAccepted:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			_ = ln.Close()
+			acceptWG.Wait()
 
 			mu.Lock()
 			gotTCP22, gotSSH, gotVerifyTCP, gotVerifyHTTP := tcp22, sshConnects, verifyTCP, verifyHTTP
@@ -3835,4 +3873,232 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 			t.Fatalf("negative control vm_id=%v, want %s", got["vm_id"], vmUUID)
 		}
 	})
+}
+
+// End-to-end deploy_apply -> partial -> retry -> destroy across both CLI
+// (--yes --json) and MCP for mismatched interface ID, detaching, and
+// conflicting-then-available FIPs: every surface must perform 0 DELETE FIP
+// calls and keep the unconfirmed FIP receipt for independent resolution.
+func TestDeployApplyThenDestroy_UnconfirmedFIPBlocksDelete_CLIAndMCP(t *testing.T) {
+	prevLang := i18n.Lang()
+	prevLookup := deployplan.FIPLookupInterval
+	prevDial := deployplan.DialSSH
+	prevWait := deployplan.SSHPortWait
+	deployplan.FIPLookupInterval = time.Millisecond
+	deployplan.SSHPortWait = 20 * time.Millisecond
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return nil }
+	t.Cleanup(func() {
+		i18n.SetLang(prevLang)
+		deployplan.FIPLookupInterval = prevLookup
+		deployplan.DialSSH = prevDial
+		deployplan.SSHPortWait = prevWait
+	})
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+
+	const (
+		planID       = "plan-9595959595ab"
+		vmUUID       = "00000000-0000-4000-8000-00000000d961"
+		fipID        = "00000000-0000-4000-8000-00000000d96a"
+		primaryIface = "00000000-0000-4000-8000-00000000d963"
+		otherIface   = "00000000-0000-4000-8000-00000000d964"
+		vmIP         = "203.0.113.196"
+	)
+
+	cases := []struct {
+		name           string
+		embedState     string
+		applyFIPJSON   string
+		destroyFIPJSON string
+	}{
+		{
+			name:           "mismatched_interface_id",
+			embedState:     "in_use",
+			applyFIPJSON:   `{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + otherIface + `"}}`,
+			destroyFIPJSON: `{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + otherIface + `"}}`,
+		},
+		{
+			name:           "detaching",
+			embedState:     "detaching",
+			applyFIPJSON:   `{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"detaching","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + primaryIface + `"}}`,
+			destroyFIPJSON: `{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"detaching","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + primaryIface + `"}}`,
+		},
+		{
+			name:           "available_after_conflict",
+			embedState:     "in_use",
+			applyFIPJSON:   `{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + otherIface + `"}}`,
+			destroyFIPJSON: `{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"available"}`,
+		},
+	}
+
+	for _, surface := range []string{"cli", "mcp"} {
+		for _, tc := range cases {
+			t.Run(surface+"/"+tc.name, func(t *testing.T) {
+				w, _ := withJSONWorld(t)
+				unwrapJSONWorldCloud(t)
+				dir := w.dir
+
+				p := saveTestDeployPlan(t, dir, planID, time.Now().Add(time.Hour))
+				p.Network.FloatingIP = true
+				p.Network.AttachFIPID = fipID
+				p.Continuation = &deployplan.ContinuationBinding{
+					VMID:          vmUUID,
+					FloatingIPID:  fipID,
+					CreatedByPlan: true,
+				}
+				p.CreatedVM = &deployplan.CreatedVMBinding{
+					VMID: vmUUID,
+				}
+				if err := deployplan.Save(dir, p); err != nil {
+					t.Fatal(err)
+				}
+
+				vmCard := `{"id":"` + vmUUID + `","name":"web-qa","state":"running","availability_zone":{"id":"` + pvZone + `"},"interfaces":[` +
+					`{"id":"` + primaryIface + `","primary":true,"state":"created","floating_ip_id":"` + fipID + `","floating_ip":{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"` + tc.embedState + `"}}` +
+					`]}`
+
+				var mu sync.Mutex
+				vmDeleted := false
+				inDestroy := false
+				fipDeleteCalls := 0
+				destroyFIPGets := 0
+
+				world := w.rt.extra
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host == "compute.api.cloud.ru" {
+						mu.Lock()
+						deleted := vmDeleted
+						destroying := inDestroy
+						mu.Unlock()
+						switch {
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+							if deleted {
+								return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							}
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+							if deleted {
+								return consentJSON(http.StatusNotFound, `{"message":"not found"}`), nil
+							}
+							return consentJSON(http.StatusOK, vmCard), nil
+						case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+vmUUID:
+							mu.Lock()
+							vmDeleted = true
+							mu.Unlock()
+							return consentJSON(http.StatusNoContent, ""), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
+							if destroying {
+								mu.Lock()
+								destroyFIPGets++
+								mu.Unlock()
+								return consentJSON(http.StatusOK, tc.destroyFIPJSON), nil
+							}
+							return consentJSON(http.StatusOK, tc.applyFIPJSON), nil
+						case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/floating-ips/"):
+							mu.Lock()
+							fipDeleteCalls++
+							mu.Unlock()
+							return consentJSON(http.StatusNoContent, ""), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/interfaces":
+							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/security-groups":
+							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/availability-zones":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+pvZone+`","name":"ru.AZ-1"}]}`), nil
+						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/flavors":
+							return consentJSON(http.StatusOK, `{"items":[{"id":"f-1","name":"low-1-1"}]}`), nil
+						}
+					}
+					return world(r)
+				}
+
+				srv := parityServers(t).stdio
+				runApply := func(step string) {
+					if surface == "cli" {
+						newProcess()
+						code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--vm-id", vmUUID, "--yes", "--json")
+						if code != clerrors.ExitAPI || stdout != "" {
+							t.Fatalf("%s CLI exit=%d stdout=%q stderr=%q", step, code, stdout, stderr)
+						}
+						env, ok := errorEnvelope(stderr)
+						if !ok || env.Reason != clerrors.CodeAPIError || env.Details["status"] != "partial" {
+							t.Fatalf("%s CLI envelope=%+v ok=%v, want API_ERROR + status=partial\nstderr=%s", step, env, ok, stderr)
+						}
+						return
+					}
+					raw := stdioRaw(t, srv, "deploy_apply", map[string]any{
+						"plan_id":   planID,
+						"vm_id":     vmUUID,
+						"confirmed": true,
+					})
+					reply, _ := roDecode(t, raw)
+					got := parseObject(reply.text)
+					if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
+						t.Fatalf("%s MCP got isErr=%v %s, want API_ERROR + status=partial", step, reply.isErr, reply.text)
+					}
+				}
+
+				// 1. Initial deploy_apply -> partial.
+				runApply("initial")
+				sf1, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec1 := sf1.FindDeployment(vmUUID)
+				if rec1 == nil || !rec1.FloatingIPUnconfirmed || rec1.VMIP != "" || rec1.FloatingIPID != fipID {
+					t.Fatalf("state after initial apply = %+v, want FloatingIPUnconfirmed=true VMIP=\"\" FloatingIPID=%s", rec1, fipID)
+				}
+
+				// 2. Retry deploy_apply -> still partial and unconfirmed.
+				runApply("retry")
+				sf2, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec2 := sf2.FindDeployment(vmUUID)
+				if rec2 == nil || !rec2.FloatingIPUnconfirmed || rec2.VMIP != "" || rec2.FloatingIPID != fipID {
+					t.Fatalf("state after retry apply = %+v, want FloatingIPUnconfirmed=true VMIP=\"\" FloatingIPID=%s", rec2, fipID)
+				}
+
+				// 3. First destroy -> 0 DELETE FIP, control GET >= 1, receipt kept.
+				mu.Lock()
+				inDestroy = true
+				mu.Unlock()
+				if surface == "cli" {
+					newProcess()
+					_, _, _ = runCLI(t, "", "destroy", "--yes", "--json")
+				} else {
+					raw := stdioRaw(t, srv, "destroy", map[string]any{
+						"vm_id":     vmUUID,
+						"confirmed": true,
+					})
+					reply, _ := roDecode(t, raw)
+					got := parseObject(reply.text)
+					if got["cleanup_pending"] != true {
+						t.Fatalf("MCP destroy answer = %s, want cleanup_pending=true", reply.text)
+					}
+				}
+
+				mu.Lock()
+				gotDel, gotGets := fipDeleteCalls, destroyFIPGets
+				mu.Unlock()
+				if gotDel != 0 {
+					t.Fatalf("%s destroy sent %d DELETE FIP calls, want 0", surface, gotDel)
+				}
+				if gotGets < 1 {
+					t.Fatalf("%s destroy expected control GET >= 1, got %d", surface, gotGets)
+				}
+				sf3, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec3 := sf3.FindDeployment(vmUUID)
+				if rec3 == nil || rec3.FloatingIPID != fipID || !rec3.FloatingIPUnconfirmed {
+					t.Fatalf("state after %s destroy = %+v, want preserved receipt with FloatingIPID=%s FloatingIPUnconfirmed=true", surface, rec3, fipID)
+				}
+			})
+		}
+	}
 }

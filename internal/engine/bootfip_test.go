@@ -2057,6 +2057,25 @@ func TestDeploy_VerifyExistingVMFloatingIP_NoExplicitPrimarySemantics(t *testing
 				t.Fatal(err)
 			}
 
+			if !tc.wantOK {
+				// Read-only preview (--dry-run) must refuse without mutating state.
+				dryOpts := newDeployOpts(t, dir)
+				dryOpts.DryRun = true
+				dryOpts.Yes = false
+				dryErr := eng.Deploy(context.Background(), dryOpts)
+				var dryCE *clerrors.CLIError
+				if !stderrors.As(dryErr, &dryCE) || dryCE.Code != clerrors.CodeAPIError || dryCE.Details["status"] != "partial" {
+					t.Fatalf("dry-run err = %v, want API_ERROR + status=partial", dryErr)
+				}
+				if tcpProbes != 0 || dep.connectCalled || fipCreates != 0 {
+					t.Fatalf("dry-run side effects tcpProbes=%d ssh=%v fipCreates=%d, want 0/false/0", tcpProbes, dep.connectCalled, fipCreates)
+				}
+				beforeConfirm := readActive(t, dir)
+				if beforeConfirm == nil || beforeConfirm.FloatingIPID != fipA || beforeConfirm.VMIP != vmIP || beforeConfirm.FloatingIPUnconfirmed || beforeConfirm.Status != "provisioned" {
+					t.Fatalf("dry-run altered state: %+v", beforeConfirm)
+				}
+			}
+
 			err := eng.Deploy(context.Background(), newDeployOpts(t, dir))
 			if tc.wantOK {
 				if err != nil {
@@ -2075,8 +2094,8 @@ func TestDeploy_VerifyExistingVMFloatingIP_NoExplicitPrimarySemantics(t *testing
 				t.Fatalf("side effects tcpProbes=%d ssh=%v fipCreates=%d, want 0/false/0", tcpProbes, dep.connectCalled, fipCreates)
 			}
 			got := readActive(t, dir)
-			if got == nil || got.FloatingIPID != fipA || got.VMIP != vmIP || got.Status != "provisioned" {
-				t.Fatalf("state altered: %+v", got)
+			if got == nil || got.FloatingIPID != fipA || got.VMIP != "" || !got.FloatingIPUnconfirmed || got.Status != "provisioned" {
+				t.Fatalf("confirmed failure state = %+v, want FloatingIPID=%s VMIP=\"\" FloatingIPUnconfirmed=true Status=provisioned", got, fipA)
 			}
 		})
 	}

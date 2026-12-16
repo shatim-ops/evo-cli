@@ -343,7 +343,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
 		now := time.Now()
 		vmIP := res.PublicIP
-		if plan.Network.FloatingIP && !res.FIPConfirmed {
+		if !res.FIPConfirmed {
 			vmIP = ""
 		}
 		rec := state.DeploymentRecord{
@@ -408,10 +408,10 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			}
 			// Keep FloatingIPUnconfirmed set across retries until the recorded
 			// floating IP is actually confirmed for this VM.
-			if old.FloatingIPUnconfirmed && (!plan.Network.FloatingIP || !res.FIPConfirmed) {
+			if old.FloatingIPUnconfirmed && (!res.FIPConfirmed || (rec.FloatingIPID != "" && res.FloatingIPID == "")) {
 				rec.FloatingIPUnconfirmed = true
 			}
-			if rec.VMIP == "" && res.Status != "partial" && !rec.FloatingIPUnconfirmed && !(plan.Network.FloatingIP && !res.FIPConfirmed) {
+			if rec.VMIP == "" && res.Status == "creating" && res.FloatingIPID == "" && !rec.FloatingIPUnconfirmed && !plan.Network.FloatingIP {
 				rec.VMIP = old.VMIP
 			}
 			if rec.SecurityGroupID == "" {
@@ -420,7 +420,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			rec.SecurityGroupPorts = mergeStrings(old.SecurityGroupPorts, rec.SecurityGroupPorts)
 			rec.OpenedRules = mergeRules(old.OpenedRules, rec.OpenedRules)
 		}
-		if plan.Network.FloatingIP && !res.FIPConfirmed && rec.FloatingIPID != "" {
+		if !res.FIPConfirmed && rec.FloatingIPID != "" {
 			rec.FloatingIPUnconfirmed = true
 		}
 		if fileID != "" {

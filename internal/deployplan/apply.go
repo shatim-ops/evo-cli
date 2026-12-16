@@ -239,11 +239,13 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			}
 			return res, err
 		}
-		expectedFIPID := ""
+		var ip, fipID string
 		if plan.Network.FloatingIP {
-			expectedFIPID = firstNonEmpty(plan.RecordedFIPID, plan.Network.AttachFIPID)
+			expectedFIPID := firstNonEmpty(plan.RecordedFIPID, plan.Network.AttachFIPID)
+			ip, fipID = attachedFloatingIP(ctx, cloud, existing.ID, expectedFIPID)
+		} else if plan.RecordedFIPID != "" {
+			fipID = plan.RecordedFIPID
 		}
-		ip, fipID := attachedFloatingIP(ctx, cloud, existing.ID, expectedFIPID)
 		safeStatus := provision.SafeVMStatus(existing.Status)
 		stoppedNote := i18n.Tf("%s; it is %s: start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person", "%s; её состояние — %s: запустите её в консоли Cloud.ru, затем повторите evo deploy apply; удалять ли её вместо этого — спросите человека", note, strconv.Quote(safeStatus))
 		if opts.CLI {
@@ -939,7 +941,13 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, vmID, exp
 	if err != nil || detail == nil {
 		return "", expectedFIPID
 	}
+	if detail.ID != "" && detail.ID != vmID {
+		return "", expectedFIPID
+	}
 	if detail.ConflictingFloatingIPInterface() != nil {
+		return "", expectedFIPID
+	}
+	if detail.PrimaryInterfaceCount() > 1 {
 		return "", expectedFIPID
 	}
 	primary := detail.ExplicitPrimaryInterface()
@@ -956,8 +964,13 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, vmID, exp
 	if expectedFIPID != "" && !provision.SameFloatingIPID(gotID, expectedFIPID) {
 		return "", expectedFIPID
 	}
-	if primary.FloatingIP != nil && primary.FloatingIP.IPAddress != "" {
-		return primary.FloatingIP.IPAddress, firstNonEmpty(expectedFIPID, gotID)
+	if primary.FloatingIP != nil {
+		if st := strings.TrimSpace(primary.FloatingIP.State); st == "detaching" || st == "deleting" || st == "available" || strings.HasPrefix(st, "error") {
+			return "", expectedFIPID
+		}
+		if primary.FloatingIP.IPAddress != "" {
+			return primary.FloatingIP.IPAddress, firstNonEmpty(expectedFIPID, gotID)
+		}
 	}
 	return "", firstNonEmpty(expectedFIPID, gotID)
 }
