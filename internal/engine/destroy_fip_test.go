@@ -396,16 +396,25 @@ func TestDestroy_ReportsPendingAddressReceiptsWhenStateWriteFails(t *testing.T) 
 			if err := state.Write(path, sf); err != nil {
 				t.Fatal(err)
 			}
+			vmDeleted := false
+			stateBlocked := false
+			cloud.deleteVMFn = func(context.Context, string) error {
+				vmDeleted = true
+				return nil
+			}
 			cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
 				if id != addressID {
 					return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 				}
 				// Block only the final state write, after the VM and primary IP are gone.
-				if err := os.Rename(path, path+".saved"); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Mkdir(path, 0700); err != nil {
-					t.Fatal(err)
+				if vmDeleted && !stateBlocked {
+					stateBlocked = true
+					if err := os.Rename(path, path+".saved"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(path, 0700); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if outcome == "read refused" {
 					return nil, clerrors.New(clerrors.CodeAPIError, "address read refused", "")

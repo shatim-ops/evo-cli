@@ -146,8 +146,9 @@ func (*unreadableAddresses) GetFloatingIP(context.Context, string) (*provision.F
 
 type changedReceiptCloud struct {
 	fipNameCloud
-	afterVMDelete func()
-	addressReads  []string
+	afterVMDelete  func()
+	preDeleteReads []string
+	addressReads   []string
 }
 
 func (c *changedReceiptCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
@@ -159,7 +160,11 @@ func (c *changedReceiptCloud) GetVM(ctx context.Context, id string) (*provision.
 }
 
 func (c *changedReceiptCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
-	c.addressReads = append(c.addressReads, id)
+	if c.vmGone {
+		c.addressReads = append(c.addressReads, id)
+	} else {
+		c.preDeleteReads = append(c.preDeleteReads, id)
+	}
 	return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 }
 
@@ -214,8 +219,11 @@ func TestDestroyTargeted_ReceiptErrorsKeepKnownAddressIDs(t *testing.T) {
 					t.Fatalf("receipt after failed write: %+v, %v", saved, err)
 				}
 			}
+			if !slices.Equal(cloud.preDeleteReads, []string{mark.ID}) {
+				t.Errorf("pre-delete address reads = %v, want [%s]", cloud.preDeleteReads, mark.ID)
+			}
 			if !slices.Equal(cloud.addressReads, wantReads) {
-				t.Errorf("address reads = %v, want %v", cloud.addressReads, wantReads)
+				t.Errorf("post-delete address reads = %v, want %v", cloud.addressReads, wantReads)
 			}
 		})
 	}

@@ -829,3 +829,33 @@ func TestRelease_InterfaceOnlyWithoutVM_DeletingAndNonDeleting(t *testing.T) {
 		}
 	}
 }
+
+func TestSameReceiptIdentity_IncludesAnsweredIgnoresConflict(t *testing.T) {
+	base := state.LostFloatingIP{
+		ID:          "fip-1",
+		Name:        "extra-fip",
+		Attempt:     "attempt-1",
+		ProjectID:   "p",
+		VMName:      "web",
+		VMID:        "vm-1",
+		RequestedAt: time.Unix(1700000000, 0).UTC(),
+		Answered:    false,
+		Conflict:    false,
+	}
+	answered := base
+	answered.Answered = true
+	if SameReceiptIdentity(base, answered) {
+		t.Fatal("SameReceiptIdentity returned true when Answered changed from false to true")
+	}
+	conflicted := base
+	conflicted.Conflict = true
+	if !SameReceiptIdentity(base, conflicted) {
+		t.Fatal("SameReceiptIdentity returned false when only monotonic Conflict differed")
+	}
+	if sameMark(base, conflicted) {
+		t.Fatal("sameMark returned true when Conflict differed")
+	}
+	if sameMark(base, answered) {
+		t.Fatal("sameMark returned true when Answered differed")
+	}
+}

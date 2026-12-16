@@ -1163,6 +1163,16 @@ func fipBoundToOther(f *provision.FloatingIP, vmID, ifaceID string) bool {
 	if !f.Bound() {
 		return false
 	}
+	if vmID != "" {
+		if boundVM := f.BoundVMID(); boundVM != "" && boundVM != vmID {
+			return true
+		}
+	}
+	if ifaceID != "" {
+		if boundIface := f.BoundInterfaceID(); boundIface != "" && boundIface != ifaceID {
+			return true
+		}
+	}
 	if vmID != "" && f.BoundTo(vmID) {
 		return false
 	}
@@ -1667,17 +1677,59 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if fipReadyForApply(f, f.ID, vmID, ifaceID) {
 			return ensureFIPResult{ip: f.IPAddress, fipID: f.ID, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}
 		}
+		ownedConflict := func(id string) ensureFIPResult {
+			msg := i18n.Tf(
+				"recorded floating IP %s is attached to another resource; no new floating IP was created — reconcile the original address before retrying",
+				"сохранённый floating IP %s привязан к другому ресурсу; новый floating IP не создавался — сверьте исходный адрес перед повтором",
+				quoteCloud(id),
+			)
+			return ensureFIPResult{fipID: id, conflict: true, note: msg, localizedErr: msg}
+		}
+		if fipBoundToOther(f, vmID, ifaceID) {
+			return ownedConflict(f.ID)
+		}
 		// Some API responses return the created FIP ID before ip_address or
 		// attachment is populated on the create response: confirm via a single
 		// read of the VM detail or FIP card for this exact FIP ID before
 		// keeping the plan for retry.
 		if updatedDetail, derr := getDetail(); derr == nil && updatedDetail != nil {
-			if dip, did, _ := detailAttachedFIP(updatedDetail, f.ID, vmID, getFIP, listFIPs); dip != "" {
+			type cachedCard struct {
+				f   *provision.FloatingIP
+				err error
+			}
+			cardCache := map[string]cachedCard{}
+			cachedGetFIP := func(id string) (*provision.FloatingIP, error) {
+				if c, ok := cardCache[id]; ok {
+					return c.f, c.err
+				}
+				card, gerr := getFIP(id)
+				cardCache[id] = cachedCard{f: card, err: gerr}
+				return card, gerr
+			}
+			var detailList []*provision.FloatingIP
+			var detailListErr error
+			detailListLoaded := false
+			cachedListFIPs := func() ([]*provision.FloatingIP, error) {
+				if !detailListLoaded {
+					detailList, detailListErr = listFIPs()
+					detailListLoaded = true
+				}
+				return detailList, detailListErr
+			}
+			if dip, did, _ := detailAttachedFIP(updatedDetail, f.ID, vmID, cachedGetFIP, cachedListFIPs); dip != "" {
 				return ensureFIPResult{ip: dip, fipID: did, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}
 			}
+			if pid, _, conflicted := detailPendingFIP(updatedDetail, f.ID, vmID, cachedGetFIP, cachedListFIPs); pid != "" && conflicted {
+				return ownedConflict(f.ID)
+			}
 		}
-		if updated, uerr := getFIP(f.ID); uerr == nil && fipReadyForApply(updated, f.ID, vmID, ifaceID) {
-			return ensureFIPResult{ip: updated.IPAddress, fipID: updated.ID, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}
+		if updated, uerr := getFIP(f.ID); uerr == nil && updated != nil && updated.ID == f.ID {
+			if fipReadyForApply(updated, f.ID, vmID, ifaceID) {
+				return ensureFIPResult{ip: updated.IPAddress, fipID: updated.ID, note: i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)")}
+			}
+			if fipBoundToOther(updated, vmID, ifaceID) {
+				return ownedConflict(f.ID)
+			}
 		}
 		msg := fipPendingNote()
 		return ensureFIPResult{fipID: f.ID, note: msg, localizedErr: msg}

@@ -6,6 +6,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -181,22 +183,29 @@ func partitionApprovedMarks(approved, current []state.LostFloatingIP) (eligible,
 }
 
 func sameApprovedReceipt(a, b state.LostFloatingIP) bool {
-	return projectscope.Canonical(a.ProjectID) == projectscope.Canonical(b.ProjectID) &&
-		a.ProjectID == b.ProjectID &&
-		a.Name == b.Name &&
-		a.VMName == b.VMName &&
-		a.VMID == b.VMID &&
-		a.Attempt == b.Attempt &&
-		a.ID == b.ID &&
-		a.RequestedAt.Equal(b.RequestedAt) &&
-		sameReceiptMaker(a.CreatedBy, b.CreatedBy)
+	return floatingip.SameReceiptIdentity(a, b)
 }
 
-func sameReceiptMaker(a, b *state.Maker) bool {
-	if a == nil || b == nil {
-		return a == b
+func destroyTargetLostPreviewKey(statePath, projectID, vmID string, releaseIP bool) string {
+	if statePath == "" || vmID == "" {
+		return ""
 	}
-	return a.ServiceAccountID == b.ServiceAccountID && a.KeyID == b.KeyID
+	return fmt.Sprintf("destroy:%s:%s:%s:%t", statePath, projectscope.Canonical(projectID), vmID, releaseIP)
+}
+
+func destroyTargetLostPreviewSig(marks []state.LostFloatingIP) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "n=%d\n", len(marks))
+	for _, m := range marks {
+		var sa, key string
+		if m.CreatedBy != nil {
+			sa, key = m.CreatedBy.ServiceAccountID, m.CreatedBy.KeyID
+		}
+		fmt.Fprintf(h, "%q|%q|%q|%q|%q|%q|%q|%t|%t|%q|%q\n",
+			m.ProjectID, m.ID, m.Name, m.VMName, m.VMID, m.Attempt,
+			m.RequestedAt.UTC().Format(time.RFC3339Nano), m.Answered, m.Conflict, sa, key)
+	}
+	return "destroy-lost:" + hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // plannedBootFloatingIP previews the boot floating IP step for provision:

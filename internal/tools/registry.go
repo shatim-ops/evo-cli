@@ -123,11 +123,12 @@ type Registry struct {
 	// and scope, bounded by TTL and max entries. previewStale remembers keys
 	// whose entries expired or were evicted so a stale confirmation is not
 	// silently accepted without re-checking the preview.
-	previewMu       sync.Mutex
-	previewSigs     map[string]previewSigEntry
-	previewTokens   map[string]previewTokenEntry
-	previewStale    map[string]struct{}
-	previewStaleAll bool
+	previewMu          sync.Mutex
+	previewSigs        map[string]previewSigEntry
+	previewTokens      map[string]previewTokenEntry
+	previewStale       map[string]struct{}
+	previewStaleAll    bool
+	destroyLostBlocked map[string]destroyLostBlockedEntry
 	// previewTTL overrides defaultPreviewSigTTL when positive (used in tests).
 	previewTTL time.Duration
 	// previewMax overrides defaultPreviewSigMax when positive (used in tests).
@@ -933,6 +934,97 @@ type previewTokenEntry struct {
 	lastUsed       time.Time
 }
 
+type destroyLostBlockedEntry struct {
+	key       string
+	sig       string
+	blocked   []state.LostFloatingIP
+	stateless bool
+	expiresAt time.Time
+	lastUsed  time.Time
+}
+
+func (r *Registry) rememberDestroyLostBlocked(ctx context.Context, key, sig string, blocked []state.LostFloatingIP) {
+	fullKey := scopedPreviewKey(ctx, key)
+	if fullKey == "" || sig == "" {
+		return
+	}
+	scope := clientScope(ctx)
+	stateless := isStatelessScope(scope)
+	now := clock.Now()
+	exp := now.Add(r.previewSigTTL())
+	limit := r.previewSigMax()
+	r.previewMu.Lock()
+	defer r.previewMu.Unlock()
+	if r.destroyLostBlocked == nil {
+		r.destroyLostBlocked = map[string]destroyLostBlockedEntry{}
+	}
+	r.sweepExpiredPreviewSigsLocked(now)
+	if stateless {
+		for k, e := range r.destroyLostBlocked {
+			if e.stateless && e.key == key {
+				delete(r.destroyLostBlocked, k)
+			}
+		}
+	}
+	if len(blocked) == 0 {
+		delete(r.destroyLostBlocked, fullKey)
+		return
+	}
+	if _, exists := r.destroyLostBlocked[fullKey]; !exists && len(r.destroyLostBlocked) >= limit {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, e := range r.destroyLostBlocked {
+			if oldestKey == "" || e.lastUsed.Before(oldestTime) {
+				oldestKey, oldestTime = k, e.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			delete(r.destroyLostBlocked, oldestKey)
+		}
+	}
+	r.destroyLostBlocked[fullKey] = destroyLostBlockedEntry{
+		key:       key,
+		sig:       sig,
+		blocked:   slices.Clone(blocked),
+		stateless: stateless,
+		expiresAt: exp,
+		lastUsed:  now,
+	}
+}
+
+func (r *Registry) takeDestroyLostBlocked(ctx context.Context, key, sig string) []state.LostFloatingIP {
+	if key == "" || sig == "" {
+		return nil
+	}
+	scope := clientScope(ctx)
+	now := clock.Now()
+	r.previewMu.Lock()
+	defer r.previewMu.Unlock()
+	r.sweepExpiredPreviewSigsLocked(now)
+	if isStatelessScope(scope) {
+		var matched []state.LostFloatingIP
+		for k, e := range r.destroyLostBlocked {
+			if e.stateless && e.key == key {
+				if e.sig == sig {
+					matched = slices.Clone(e.blocked)
+				}
+				delete(r.destroyLostBlocked, k)
+			}
+		}
+		return matched
+	}
+	fullKey := scopedPreviewKey(ctx, key)
+	e, ok := r.destroyLostBlocked[fullKey]
+	if !ok {
+		return nil
+	}
+	delete(r.destroyLostBlocked, fullKey)
+	if e.sig != sig {
+		return nil
+	}
+	return slices.Clone(e.blocked)
+}
+
 func previewTokenFor(key, sig string) string {
 	h := sha256.New()
 	h.Write([]byte(key))
@@ -1028,6 +1120,11 @@ func (r *Registry) sweepExpiredPreviewSigsLocked(now time.Time) {
 			delete(r.previewTokens, tok)
 		} else {
 			r.previewTokens[tok] = e
+		}
+	}
+	for k, e := range r.destroyLostBlocked {
+		if !now.Before(e.expiresAt) {
+			delete(r.destroyLostBlocked, k)
 		}
 	}
 }
@@ -1316,6 +1413,11 @@ func (r *Registry) ForgetClientPreviewSigs(scope string) {
 	for k := range r.previewStale {
 		if strings.HasPrefix(k, prefix) {
 			delete(r.previewStale, k)
+		}
+	}
+	for k := range r.destroyLostBlocked {
+		if strings.HasPrefix(k, prefix) {
+			delete(r.destroyLostBlocked, k)
 		}
 	}
 	for tok, e := range r.previewTokens {

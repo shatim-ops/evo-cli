@@ -842,6 +842,7 @@ func TestMCPDestroy_AllowProjectNameConfirmHint(t *testing.T) {
 type lostFIPDestroyCloud struct {
 	destroyPreviewCloud
 	fips         []*provision.FloatingIP
+	listFIPs     []*provision.FloatingIP
 	deletedFIPs  []string
 	onDeleteVM   func(*lostFIPDestroyCloud)
 	onWaitVMGone func()
@@ -873,8 +874,12 @@ func (c *lostFIPDestroyCloud) GetVM(ctx context.Context, id string) (*provision.
 func (c *lostFIPDestroyCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]*provision.FloatingIP, 0, len(c.fips))
-	for _, f := range c.fips {
+	src := c.fips
+	if c.listFIPs != nil {
+		src = c.listFIPs
+	}
+	out := make([]*provision.FloatingIP, 0, len(src))
+	for _, f := range src {
 		if f != nil {
 			cp := *f
 			out = append(out, &cp)
@@ -1177,6 +1182,69 @@ func TestDestroyTargeted_LostFloatingIPsShownInPreviewOverStdio(t *testing.T) {
 				t.Fatalf("state after pre-delete blocked transition = %+v, want preserved receipt and deployment", sfAfter)
 			}
 		})
+
+		t.Run("list_available_get_in_use_unbound_transitions_available_on_delete_vm_"+label, func(t *testing.T) {
+			receipt := state.LostFloatingIP{
+				ID:          recID,
+				Name:        fipName,
+				Attempt:     attempt,
+				ProjectID:   projectID,
+				VMName:      "evo-lost-demo",
+				VMID:        vmID,
+				RequestedAt: time.Now().Add(-time.Minute),
+			}
+			card := &provision.FloatingIP{
+				ID:          fipID,
+				Name:        fipName,
+				Description: attempt,
+				IPAddress:   fipIP,
+				State:       "in_use",
+			}
+			s, cloud, dir := newWorld(t, receipt, card)
+			// ListFloatingIPs reports available while full GET reports in_use without
+			// binding before DELETE VM; after DELETE VM, GET transitions to available.
+			cloud.listFIPs = []*provision.FloatingIP{{
+				ID:          fipID,
+				Name:        fipName,
+				Description: attempt,
+				IPAddress:   fipIP,
+				State:       "available",
+			}}
+			cloud.onDeleteVM = func(c *lostFIPDestroyCloud) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				for _, f := range c.fips {
+					if f != nil && f.ID == fipID {
+						f.State = "available"
+						f.Status = ""
+					}
+				}
+			}
+
+			prev, isErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr || prev["status"] != "confirmation_required" {
+				t.Fatalf("preview = %v (isErr=%v), want confirmation_required", prev, isErr)
+			}
+			fipText, _ := prev["floating_ip"].(string)
+			if strings.Contains(fipText, "will be released") || !strings.Contains(fipText, "will be kept") || !strings.Contains(fipText, fipName) {
+				t.Fatalf("targeted preview floating_ip = %q, want keep of %s and no release", fipText, fipName)
+			}
+
+			execAns, execErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if execErr || execAns["status"] != "partial" || execAns["cleanup_pending"] != true {
+				t.Fatalf("confirmed destroy = %v (isErr=%v), want status=partial cleanup_pending=true", execAns, execErr)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("LIST=available/GET=in_use_unbound FIP must not be deleted after transitioning to available, got %v", got)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sfAfter.LostFloatingIPs) != 1 || !sfAfter.LostFloatingIPs[0].Conflict || sfAfter.ActiveDeployment() == nil {
+				t.Fatalf("state after LIST=available/GET=in_use_unbound = %+v, want preserved conflicted receipt and deployment", sfAfter)
+			}
+		})
 	}
 }
 
@@ -1305,6 +1373,328 @@ func TestDestroyTargeted_UnapprovedLostFloatingIPAddedDuringDeleteVM(t *testing.
 			}
 			if len(sfEnd.LostFloatingIPs) != 0 || sfEnd.ActiveDeployment() != nil {
 				t.Fatalf("state after second call = %+v, want empty", sfEnd)
+			}
+		})
+
+		t.Run("added_between_preview_and_confirm_"+label, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			statePath := state.DefaultPath(dir)
+			sf := &state.File{
+				Version: state.CurrentVersion,
+				Deployments: []state.DeploymentRecord{{
+					ID:        vmID,
+					VMID:      vmID,
+					VMName:    "evo-late-demo",
+					ProjectID: projectID,
+					Status:    "running",
+					CreatedAt: time.Now().Add(-time.Hour),
+					UpdatedAt: time.Now(),
+				}},
+			}
+			if err := state.Write(statePath, sf); err != nil {
+				t.Fatal(err)
+			}
+
+			cloud := &lostFIPDestroyCloud{
+				destroyPreviewCloud: destroyPreviewCloud{
+					vm: &provision.VM{ID: vmID, Name: "evo-late-demo", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				},
+				fips: []*provision.FloatingIP{{
+					ID:          fipID,
+					Name:        fipName,
+					Description: attempt,
+					IPAddress:   fipIP,
+					State:       "available",
+				}},
+			}
+			lateReceipt := state.LostFloatingIP{
+				ID:          recID,
+				Name:        fipName,
+				Attempt:     attempt,
+				ProjectID:   projectID,
+				VMName:      "evo-late-demo",
+				VMID:        vmID,
+				RequestedAt: time.Now().Add(-30 * time.Second),
+			}
+			s := provisionServerAt(dir, cloud)
+
+			// 1. Initial preview sees no LostFloatingIPs.
+			prev1, isErr1 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr1 || prev1["status"] != "confirmation_required" {
+				t.Fatalf("preview1 = %v (isErr=%v), want confirmation_required", prev1, isErr1)
+			}
+
+			// 2. Receipt appears between preview1 and confirmed=true.
+			if err := state.Update(statePath, time.Second, func(cur *state.File) error {
+				cur.LostFloatingIPs = append(cur.LostFloatingIPs, lateReceipt)
+				return nil
+			}); err != nil {
+				t.Fatalf("inject receipt between preview and confirm: %v", err)
+			}
+
+			// 3. Stale confirmation without new preview must return updated confirmation_required with 0 DELETEs.
+			staleAns, staleErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if !staleErr || staleAns["status"] != "confirmation_required" {
+				t.Fatalf("stale confirm = %v (isErr=%v), want confirmation_required", staleAns, staleErr)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("receipt added after preview must not be deleted without fresh preview+confirm, got %v", got)
+			}
+			cloud.mu.Lock()
+			vmDeletes := cloud.deletes
+			cloud.mu.Unlock()
+			if vmDeletes != 0 {
+				t.Fatalf("VM must not be deleted on stale confirm, got %d deletes", vmDeletes)
+			}
+			staleFIPText, _ := staleAns["floating_ip"].(string)
+			if !strings.Contains(staleFIPText, "will be released") || !strings.Contains(staleFIPText, fipName) {
+				t.Fatalf("updated preview floating_ip = %q, want release of %s", staleFIPText, fipName)
+			}
+
+			// 4. Fresh preview + fresh confirmation deletes VM and releases exactly 1 approved FIP.
+			prev2, isErr2 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr2 || prev2["status"] != "confirmation_required" {
+				t.Fatalf("preview2 = %v (isErr=%v), want confirmation_required", prev2, isErr2)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("preview2 sent DELETE FIP: %v", got)
+			}
+			exec2, execErr2 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if execErr2 || exec2["cleanup_pending"] == true {
+				t.Fatalf("confirmed destroy after updated preview = %v (isErr=%v), want clean completion", exec2, execErr2)
+			}
+			if got := cloud.fipDeletes(); len(got) != 1 || got[0] != fipID {
+				t.Fatalf("deleted FIPs = %v, want [%s]", got, fipID)
+			}
+			sfEnd, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sfEnd.LostFloatingIPs) != 0 || sfEnd.ActiveDeployment() != nil {
+				t.Fatalf("state after completion = %+v, want empty", sfEnd)
+			}
+		})
+
+		t.Run("retry_confirmed_without_preview_after_partial_"+label, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			statePath := state.DefaultPath(dir)
+			sf := &state.File{
+				Version: state.CurrentVersion,
+				Deployments: []state.DeploymentRecord{{
+					ID:        vmID,
+					VMID:      vmID,
+					VMName:    "evo-late-demo",
+					ProjectID: projectID,
+					Status:    "running",
+					CreatedAt: time.Now().Add(-time.Hour),
+					UpdatedAt: time.Now(),
+				}},
+			}
+			if err := state.Write(statePath, sf); err != nil {
+				t.Fatal(err)
+			}
+
+			cloud := &lostFIPDestroyCloud{
+				destroyPreviewCloud: destroyPreviewCloud{
+					vm: &provision.VM{ID: vmID, Name: "evo-late-demo", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				},
+				fips: []*provision.FloatingIP{{
+					ID:          fipID,
+					Name:        fipName,
+					Description: attempt,
+					IPAddress:   fipIP,
+					State:       "available",
+				}},
+			}
+			lateReceipt := state.LostFloatingIP{
+				ID:          recID,
+				Name:        fipName,
+				Attempt:     attempt,
+				ProjectID:   projectID,
+				VMName:      "evo-late-demo",
+				VMID:        vmID,
+				RequestedAt: time.Now().Add(-30 * time.Second),
+			}
+			cloud.onWaitVMGone = func() {
+				if err := state.Update(statePath, time.Second, func(cur *state.File) error {
+					cur.LostFloatingIPs = append(cur.LostFloatingIPs, lateReceipt)
+					return nil
+				}); err != nil {
+					t.Errorf("inject late LostFloatingIP receipt: %v", err)
+				}
+			}
+			s := provisionServerAt(dir, cloud)
+
+			// 1. Preview without late receipt, then confirmed destroy hits partial (0 DELETE FIP).
+			prev1, isErr1 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr1 || prev1["status"] != "confirmation_required" {
+				t.Fatalf("preview1 = %v (isErr=%v), want confirmation_required", prev1, isErr1)
+			}
+			exec1, execErr1 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if execErr1 || exec1["status"] != "partial" || exec1["cleanup_pending"] != true {
+				t.Fatalf("exec1 = %v (isErr=%v), want partial cleanup_pending=true", exec1, execErr1)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("exec1 deleted unapproved FIP: %v", got)
+			}
+
+			// 2. Blind retry confirmed=true WITHOUT a new preview must refuse execution (0 DELETE FIP)
+			//    and return confirmation_required showing the new receipt.
+			retryNoPrev, retryErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if !retryErr || retryNoPrev["status"] != "confirmation_required" {
+				t.Fatalf("blind retry without preview = %v (isErr=%v), want confirmation_required", retryNoPrev, retryErr)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("blind retry without preview deleted unapproved FIP: %v", got)
+			}
+			retryFIPText, _ := retryNoPrev["floating_ip"].(string)
+			if !strings.Contains(retryFIPText, "will be released") || !strings.Contains(retryFIPText, fipName) {
+				t.Fatalf("blind retry updated preview floating_ip = %q, want release of %s", retryFIPText, fipName)
+			}
+			sfMid, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sfMid.LostFloatingIPs) != 1 || sfMid.ActiveDeployment() == nil {
+				t.Fatalf("state after blind retry = %+v, want preserved receipt and deployment", sfMid)
+			}
+
+			// 3. New preview + new confirmation releases the approved FIP once.
+			prev2, isErr2 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr2 || prev2["status"] != "confirmation_required" {
+				t.Fatalf("preview2 = %v (isErr=%v), want confirmation_required", prev2, isErr2)
+			}
+			exec2, execErr2 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if execErr2 || exec2["cleanup_pending"] == true {
+				t.Fatalf("exec2 = %v (isErr=%v), want clean completion", exec2, execErr2)
+			}
+			if got := cloud.fipDeletes(); len(got) != 1 || got[0] != fipID {
+				t.Fatalf("deleted FIPs = %v, want [%s]", got, fipID)
+			}
+			sfEnd, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sfEnd.LostFloatingIPs) != 0 || sfEnd.ActiveDeployment() != nil {
+				t.Fatalf("state after completion = %+v, want empty", sfEnd)
+			}
+		})
+
+		t.Run("answered_changed_during_delete_vm_"+label, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+			t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+			t.Setenv(config.EnvConfigDir, filepath.Join(home, "config", "evo"))
+
+			dir := t.TempDir()
+			statePath := state.DefaultPath(dir)
+			initialReceipt := state.LostFloatingIP{
+				ID:          recID,
+				Name:        fipName,
+				Attempt:     attempt,
+				ProjectID:   projectID,
+				VMName:      "evo-late-demo",
+				VMID:        vmID,
+				RequestedAt: time.Now().Add(-30 * time.Second),
+				Answered:    false,
+			}
+			sf := &state.File{
+				Version: state.CurrentVersion,
+				Deployments: []state.DeploymentRecord{{
+					ID:        vmID,
+					VMID:      vmID,
+					VMName:    "evo-late-demo",
+					ProjectID: projectID,
+					Status:    "running",
+					CreatedAt: time.Now().Add(-time.Hour),
+					UpdatedAt: time.Now(),
+				}},
+				LostFloatingIPs: []state.LostFloatingIP{initialReceipt},
+			}
+			if err := state.Write(statePath, sf); err != nil {
+				t.Fatal(err)
+			}
+
+			cloud := &lostFIPDestroyCloud{
+				destroyPreviewCloud: destroyPreviewCloud{
+					vm: &provision.VM{ID: vmID, Name: "evo-late-demo", Status: "active", CreatedAt: time.Now().Add(-time.Hour)},
+				},
+				fips: []*provision.FloatingIP{{
+					ID:          fipID,
+					Name:        fipName,
+					Description: attempt,
+					IPAddress:   fipIP,
+					State:       "available",
+				}},
+			}
+			cloud.onWaitVMGone = func() {
+				if err := state.Update(statePath, time.Second, func(cur *state.File) error {
+					for i := range cur.LostFloatingIPs {
+						cur.LostFloatingIPs[i].Answered = true
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("flip Answered on LostFloatingIP receipt: %v", err)
+				}
+			}
+			s := provisionServerAt(dir, cloud)
+
+			prev1, isErr1 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr1 || prev1["status"] != "confirmation_required" {
+				t.Fatalf("preview1 = %v (isErr=%v), want confirmation_required", prev1, isErr1)
+			}
+
+			exec1, execErr1 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if execErr1 || exec1["status"] != "partial" || exec1["cleanup_pending"] != true {
+				t.Fatalf("exec1 after Answered flip = %v (isErr=%v), want status=partial cleanup_pending=true", exec1, execErr1)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("receipt with modified Answered must not be deleted, got DELETE FIP: %v", got)
+			}
+			sfMid, err := state.Read(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sfMid.LostFloatingIPs) != 1 || !sfMid.LostFloatingIPs[0].Answered || sfMid.ActiveDeployment() == nil {
+				t.Fatalf("state after Answered flip = %+v, want preserved receipt with Answered=true and active deployment", sfMid)
+			}
+
+			// Blind retry confirmed=true without new preview must return confirmation_required (0 DELETE FIP).
+			retryNoPrev, retryErr := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if !retryErr || retryNoPrev["status"] != "confirmation_required" {
+				t.Fatalf("blind retry after Answered flip = %v (isErr=%v), want confirmation_required", retryNoPrev, retryErr)
+			}
+			if got := cloud.fipDeletes(); len(got) != 0 {
+				t.Fatalf("blind retry after Answered flip deleted FIP: %v", got)
+			}
+
+			// Fresh preview + confirmation releases the updated receipt once.
+			prev2, isErr2 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID})
+			if !isErr2 || prev2["status"] != "confirmation_required" {
+				t.Fatalf("preview2 = %v (isErr=%v), want confirmation_required", prev2, isErr2)
+			}
+			exec2, execErr2 := callToolOverTransport(t, s, "stdio", "destroy", map[string]any{"vm_id": vmID, "confirmed": true})
+			if execErr2 || exec2["cleanup_pending"] == true {
+				t.Fatalf("exec2 = %v (isErr=%v), want clean completion", exec2, execErr2)
+			}
+			if got := cloud.fipDeletes(); len(got) != 1 || got[0] != fipID {
+				t.Fatalf("deleted FIPs = %v, want [%s]", got, fipID)
 			}
 		})
 	}

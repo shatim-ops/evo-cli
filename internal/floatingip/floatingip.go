@@ -694,9 +694,22 @@ func ApplyCommitted(f *state.File, before, after []state.LostFloatingIP) []state
 	return committed
 }
 
+// SameReceiptIdentity reports whether two LostFloatingIP receipts match in
+// every persisted field except the monotonic Conflict prohibition flag.
+func SameReceiptIdentity(a, b state.LostFloatingIP) bool {
+	return a.Name == b.Name &&
+		a.ProjectID == b.ProjectID &&
+		a.VMName == b.VMName &&
+		a.VMID == b.VMID &&
+		a.RequestedAt.Equal(b.RequestedAt) &&
+		a.Answered == b.Answered &&
+		a.Attempt == b.Attempt &&
+		a.ID == b.ID &&
+		sameMaker(a.CreatedBy, b.CreatedBy)
+}
+
 func sameMark(a, b state.LostFloatingIP) bool {
-	return a.Name == b.Name && a.ProjectID == b.ProjectID && a.VMName == b.VMName && a.VMID == b.VMID &&
-		a.RequestedAt.Equal(b.RequestedAt) && a.Answered == b.Answered && a.Conflict == b.Conflict && a.Attempt == b.Attempt && a.ID == b.ID && sameMaker(a.CreatedBy, b.CreatedBy)
+	return SameReceiptIdentity(a, b) && a.Conflict == b.Conflict
 }
 
 func sameMaker(a, b *state.Maker) bool {

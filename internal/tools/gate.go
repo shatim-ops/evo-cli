@@ -204,11 +204,14 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			if p.PreviewKey != "" && p.PreviewSig != "" {
 				var tok string
 				if previewChanged {
+					if !supportsPreviewToken(name) {
+						r.forgetPreviewSig(ctx, p.PreviewKey)
+					}
 					tok = r.resetPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
 				} else {
 					tok = r.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
 				}
-				if tok != "" {
+				if tok != "" && supportsPreviewToken(name) {
 					out["preview_token"] = tok
 				}
 			}

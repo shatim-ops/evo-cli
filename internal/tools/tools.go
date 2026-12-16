@@ -4663,6 +4663,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if attemptReleaseConflict && matchedAttempt != nil && matchedAttempt.DestroyReleaseIP != nil {
 		previewReleaseIP = *matchedAttempt.DestroyReleaseIP
 	}
+	lostPreviewKey := destroyTargetLostPreviewKey(statePath, projectID, target.ID, previewReleaseIP)
+	lostPreviewSig := destroyTargetLostPreviewSig(trackedRequests)
 	buildPreview := func(pctx context.Context) (map[string]any, error) {
 		var fipDecision engine.DestroyFIPPreviewDecision
 		switch {
@@ -4766,9 +4768,28 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			// must pass vm_id (protecting against rename/recreate swaps).
 			s.pinDestroyPreview(projectID, name, target.ID)
 		}
+		if lostPreviewKey != "" && lostPreviewSig != "" {
+			var blocked []state.LostFloatingIP
+			if len(fipDecision.Lost) == len(trackedRequests) {
+				for i, item := range fipDecision.Lost {
+					if (item.Action == engine.DestroyFIPConflict && item.ID != "") || item.Action == engine.DestroyFIPKeep {
+						blocked = append(blocked, trackedRequests[i])
+					}
+				}
+			}
+			s.rememberDestroyLostBlocked(pctx, lostPreviewKey, lostPreviewSig, blocked)
+		}
 		return preview, nil
 	}
-	plan := &Plan{PreviewOf: buildPreview}
+	plan := &Plan{
+		PreviewOf:  buildPreview,
+		PreviewKey: lostPreviewKey,
+		PreviewSig: lostPreviewSig,
+		PreviewChangedWarning: i18n.T(
+			"Floating IP create receipts for this VM changed after the previous preview. Review the updated preview and confirm again.",
+			"Квитанции создания floating IP для этой ВМ изменились после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.",
+		),
+	}
 	plan.Execute = func(ctx context.Context) (string, bool) {
 		if vmID == "" && name != "" {
 			pinnedID, pinned := s.pinnedDestroyPreview(projectID, name)
@@ -4800,10 +4821,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			eng.Printer = pp
 		}
 
-		var preDeleteFIPGone bool
 		var preDeleteFIPConflictErr error
 		approvedVMName := firstNonEmptyStr(fipRec.VMName, target.Name)
 		approvedRequests := slices.Clone(trackedRequests)
+		previewBlocked := s.takeDestroyLostBlocked(ctx, lostPreviewKey, lostPreviewSig)
 		deleteVM := func() error {
 			// This binding is available only while the VM still exists. Keep
 			// the state lock from its checkpoint through the initial DELETE.
@@ -4826,7 +4847,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				return err
 			}
 			if !alreadyGone && releaseIP && hasFIP && keptFIP == "" && !onlyRuleReceipts && identifyErr == nil {
-				preDeleteFIPGone, preDeleteFIPConflictErr = eng.CheckFIPCardConflictBeforeDelete(ctx, &fipRec)
+				_, preDeleteFIPConflictErr = eng.CheckFIPCardConflictBeforeDelete(ctx, &fipRec)
 			}
 			if !alreadyGone && releaseIP && !onlyRuleReceipts && len(approvedRequests) > 0 {
 				keepID := fipRec.FloatingIPID
@@ -4834,7 +4855,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					keepID = fipRec.PendingFloatingIPID
 				}
 				if eng.CheckLostFIPsBeforeDelete(ctx, current, projectID, target.ID, keepID, approvedRequests) {
-					approvedRequests = floatingip.Of(current, projectID, approvedVMName, target.ID)
+					updated := floatingip.Of(current, projectID, approvedVMName, target.ID)
+					for i := range approvedRequests {
+						for _, u := range updated {
+							if sameApprovedReceipt(approvedRequests[i], u) && u.Conflict {
+								approvedRequests[i].Conflict = true
+								break
+							}
+						}
+					}
 					if err := state.Write(statePath, current); err != nil {
 						return err
 					}
@@ -4948,7 +4977,20 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				fields["status"], fields["message"] = "not_deletable_yet", refused.Error()
 				return errAnswer(refused, fields), true
 			} else {
+				if priorSig, ok := confirmedPreviewSig(ctx); ok && lostPreviewKey != "" {
+					s.rememberPreviewSig(ctx, lostPreviewKey, priorSig)
+				}
 				return errAnswer(fmt.Errorf(i18n.T("delete VM: %w", "удаление ВМ: %w"), err), fields), true
+			}
+		}
+		if len(previewBlocked) > 0 {
+			for i := range approvedRequests {
+				for _, b := range previewBlocked {
+					if sameApprovedReceipt(approvedRequests[i], b) {
+						approvedRequests[i].Conflict = true
+						break
+					}
+				}
 			}
 		}
 		if !alreadyGone {
@@ -5022,7 +5064,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					msg += i18n.T("; floating IP kept (see floating_ip) — ask the person whether to release it",
 						"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
 				}
-			} else if ferr == nil && !preDeleteFIPGone {
+			} else if ferr == nil {
 				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
 			}
 			if ferr != nil {
@@ -5050,6 +5092,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			rel, miss, ids, unapproved, lerr := releaseTargetAddresses(ctx, eng, scoped, projectID, approvedRequests)
 			unconfirmedIDs = ids
 			extraUnapproved = unapproved
+			if extraUnapproved && lostPreviewKey != "" && lostPreviewSig != "" {
+				// Re-anchor the prior approved receipt snapshot so a subsequent
+				// confirmed=true call without a fresh preview cannot silently
+				// release the newly arrived or modified receipts.
+				s.rememberPreviewSig(ctx, lostPreviewKey, lostPreviewSig)
+			}
 			for _, m := range rel {
 				lostReleased = append(lostReleased, m.Name)
 			}
