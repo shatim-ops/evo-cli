@@ -24,6 +24,7 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -50,8 +51,11 @@ func TestMain(m *testing.M) {
 	openBrowser = func(string) error { return nil }
 	// Port 22 of a VM of a world gets no answer and no connect is made:
 	// what the CI's network gives a documentation address, on every
-	// network (sshDial).
+	// network (sshDial, deployplan.DialSSH).
 	sshDial = func(context.Context, string) error { return context.DeadlineExceeded }
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return context.DeadlineExceeded }
+	deployplan.FIPLookupInterval = time.Millisecond
+	deployplan.SSHPortWait = 10 * time.Millisecond
 	loginConfig = func(say func(string, string), open func(string) error) login.Config {
 		c := login.Default(say, open)
 		c.Issuer = "http://127.0.0.1:1/auth/system"
