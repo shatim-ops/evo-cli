@@ -1466,8 +1466,10 @@ type callRecords struct {
 	read    bool
 
 	// open is the record the call opened (beginIntent), with hasOpen.
-	open    intent.Intent
-	hasOpen bool
+	open            intent.Intent
+	hasOpen         bool
+	resolvedTarget  string
+	readOnlyPreview bool
 
 	// resolved is what the call has resolved of the cloud by a read that
 	// more than one of its layers needs (onceACall).
@@ -1511,12 +1513,22 @@ func onceACall[T any](ctx context.Context, key string, read func() (T, error)) (
 	return v, err
 }
 
+func isReadOnlyPreview(ctx context.Context) bool {
+	if isDryRun(ctx) {
+		return true
+	}
+	c, ok := ctx.Value(callRecordsKey{}).(*callRecords)
+	return ok && c != nil && c.readOnlyPreview
+}
+
 // pendingIn are the records of root as the call of ctx sees them: read
 // once for the call, and again after forgetPending. A call with no holder
 // (a layer called on its own) reads the directory.
 func (r *Registry) pendingIn(ctx context.Context, root string) []intent.Intent {
 	read := readPending
-	if r.projectBound {
+	if isReadOnlyPreview(ctx) {
+		read = func(dir string) []intent.Intent { return intent.PendingForReadOnly(dir, r.admitRecordProject) }
+	} else if r.projectBound {
 		read = func(dir string) []intent.Intent { return intent.PendingFor(dir, r.admitRecordProject) }
 	}
 	c, ok := ctx.Value(callRecordsKey{}).(*callRecords)
@@ -1574,7 +1586,11 @@ func markSent(ctx context.Context, parties func() []string) (marked bool, err er
 	if parties != nil {
 		c.open.Parties = parties()
 	}
+	if c.open.SentAt.IsZero() {
+		c.open.SentAt = clock.Now()
+	}
 	if err := intent.MarkSent(c.open); err != nil {
+		c.open.SentAt = time.Time{}
 		return false, err
 	}
 	c.open.Sent = true

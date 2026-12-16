@@ -344,6 +344,20 @@ func (c treeCmd) flagArgs(t tools.Tool) []param {
 	return out
 }
 
+func cliDescriptionEN(t tools.Tool) string {
+	return strings.ReplaceAll(t.Description, "Requires confirmed=true after the user approves.", "Requires --yes after the user approves.")
+}
+
+func networkRetryHelpEN(tool string) string {
+	switch tool {
+	case "dns_record_create", "vpc_route_create", "snat_create":
+		return "\n\nIf the creation response was lost, an empty list right after the interruption does not prove the resource is absent. " +
+			"While the cloud visibility window is active (or before a full list check completes), a retry stops with exit code 3 without prompting. " +
+			"Once a complete check confirms the resource is absent, answer a separate prompt in a terminal to send another request; a script with --yes stops with exit code 3."
+	}
+	return ""
+}
+
 type treeLeafKey struct {
 	tool string
 	lang string
@@ -375,7 +389,6 @@ func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
 		return cached
 	}
 	treeLeafCacheMu.RUnlock()
-
 	pos := parsePositionals(c.Args)
 	use := []string{c.Verb}
 	minArgs, maxArgs := 0, 0
@@ -398,8 +411,9 @@ func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
 		minArgs++
 	}
 
-	short := summary(t.Description, 100)
-	long := t.Description + billingHelpNoteEN(t.Name) + "\n\nRuns the " + t.Name + " tool (see 'evo tools describe " + t.Name + "')."
+	descEN := cliDescriptionEN(t)
+	short := summary(descEN, 100)
+	long := descEN + billingHelpNoteEN(t.Name) + networkRetryHelpEN(t.Name) + "\n\nRuns the " + t.Name + " tool (see 'evo tools describe " + t.Name + "')."
 	if t.Mutating {
 		long += "\nAsks for confirmation: a prompt on a terminal, --yes to confirm in advance, --dry-run to see the preview only."
 	} else if tools.IsSensitive(t) {

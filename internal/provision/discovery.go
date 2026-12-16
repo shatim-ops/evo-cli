@@ -19,6 +19,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // listPageSize is the documented maximum of limit on compute lists
@@ -196,11 +197,22 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 		if err != nil {
 			return nil, err
 		}
+		trimmedBody := bytes.TrimSpace(body)
+		if len(trimmedBody) > 0 && trimmedBody[0] == '{' {
+			if _, ok := decodeUniqueObject(trimmedBody); !ok {
+				return nil, invalidListPage(path)
+			}
+		}
 		page, itemsRaw, envStatus, _ := decodeListEnvelope[T](body)
 		if envStatus == listEnvelopeAmbiguous {
 			return nil, invalidListPage(path)
 		}
 		if envStatus == listEnvelopeOK && page.Items != nil {
+			if shape == listCompleteEnvelope {
+				if err := pager.RejectPageErrorFields(body, "items", "total", "offset"); err != nil {
+					return nil, pager.Named(path, err)
+				}
+			}
 			// The ids of the page, to drop items already read: a server
 			// that ignores offset answers the first page again and again
 			// (QA-9: 300 items, 100 distinct).
@@ -669,32 +681,410 @@ func ruleGroupMissingReply(resp *http.Response) bool {
 	return false
 }
 
+type expectedProjectKey struct{}
+
+// WithExpectedProject attaches the operation's established project ID to ctx so
+// strict absence checks (such as HTTP 410 Gone) reject replies naming another
+// project.
+func WithExpectedProject(ctx context.Context, projectID string) context.Context {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, expectedProjectKey{}, projectID)
+}
+
+func expectedProjectFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	p, _ := ctx.Value(expectedProjectKey{}).(string)
+	return strings.TrimSpace(p)
+}
+
 // A gateway field or repeated key makes the source or meaning of the
 // error ambiguous. Unmarshal alone would accept the last value.
 func computeRefusal(body []byte) (code json.RawMessage, message string, ok bool) {
+	_, code, message, ok = computeRefusalFields(body)
+	return code, message, ok
+}
+
+func computeRefusalFields(body []byte) (fields map[string]json.RawMessage, code json.RawMessage, message string, ok bool) {
 	object := singleRefusalObject(body)
 	if object == nil {
-		return nil, "", false
+		return nil, nil, "", false
 	}
-	dec := json.NewDecoder(bytes.NewReader(object))
-	_, _ = dec.Token() // singleRefusalObject already validated the object.
+	fields, ok = decodeUniqueObject(object)
+	if !ok {
+		return nil, nil, "", false
+	}
+	if _, hasErrMsg := fields["error_msg"]; hasErrMsg {
+		return nil, nil, "", false
+	}
+	if json.Unmarshal(fields["message"], &message) != nil {
+		return nil, nil, "", false
+	}
+	return fields, fields["code"], strings.ToLower(strings.TrimSpace(message)), true
+}
+
+func decodeUniqueObject(raw []byte) (map[string]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
 	fields := map[string]json.RawMessage{}
+	seenLower := map[string]bool{}
 	for dec.More() {
-		key, _ := dec.Token()
-		name := key.(string)
-		if _, duplicate := fields[name]; duplicate || name == "error_msg" {
-			return nil, "", false
+		key, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		name, ok := key.(string)
+		if !ok {
+			return nil, false
+		}
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if _, duplicate := fields[name]; duplicate || seenLower[lower] {
+			return nil, false
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			return nil, "", false
+			return nil, false
 		}
 		fields[name] = value
+		seenLower[lower] = true
 	}
-	if json.Unmarshal(fields["message"], &message) != nil {
-		return nil, "", false
+	return fields, true
+}
+
+const maxRefusalWalkDepth = 8
+
+func isProjectIDKey(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "project_id", "projectid", "project_uuid", "projectuuid":
+		return true
 	}
-	return fields["code"], strings.ToLower(strings.TrimSpace(message)), true
+	return false
+}
+
+func isProjectObjectIDKey(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "id", "uuid", "project_id", "projectid", "project_uuid", "projectuuid":
+		return true
+	}
+	return false
+}
+
+// extractObjectProjectID inspects top-level project identity fields (including
+// project_id, projectId, projectID, project_uuid, and nested project.* objects)
+// on a raw JSON object. It returns ok=false when any project field is invalid
+// (non-string), contains duplicate keys, or carries conflicting project IDs.
+func extractObjectProjectID(fields map[string]json.RawMessage) (string, bool) {
+	var resolvedRaw, resolvedCanon string
+	record := func(trimmed []byte) bool {
+		var got string
+		if json.Unmarshal(trimmed, &got) != nil {
+			return false
+		}
+		got = strings.TrimSpace(got)
+		if got == "" {
+			return true
+		}
+		canon := projectscope.Canonical(got)
+		if resolvedCanon == "" {
+			resolvedCanon = canon
+			resolvedRaw = got
+			return true
+		}
+		return resolvedCanon == canon
+	}
+	for name, raw := range fields {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		switch {
+		case isProjectIDKey(name):
+			if !record(trimmed) {
+				return "", false
+			}
+		case strings.ToLower(strings.TrimSpace(name)) == "project":
+			if !walkProjectValue(trimmed, 0, record) {
+				return "", false
+			}
+		}
+	}
+	return resolvedRaw, true
+}
+
+func walkProjectValue(trimmed []byte, depth int, visit func([]byte) bool) bool {
+	if depth > maxRefusalWalkDepth {
+		return false
+	}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if trimmed[0] == '{' {
+		sub, ok := decodeUniqueObject(trimmed)
+		if !ok {
+			return false
+		}
+		for k, raw := range sub {
+			vt := bytes.TrimSpace(raw)
+			if len(vt) == 0 || bytes.Equal(vt, []byte("null")) {
+				continue
+			}
+			switch {
+			case isProjectObjectIDKey(k):
+				if !visit(vt) {
+					return false
+				}
+			case strings.ToLower(strings.TrimSpace(k)) == "project":
+				if !walkProjectValue(vt, depth+1, visit) {
+					return false
+				}
+			default:
+				if !walkProjectNested(vt, depth+1, visit) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return visit(trimmed)
+}
+
+func walkProjectNested(trimmed []byte, depth int, visit func([]byte) bool) bool {
+	if depth > maxRefusalWalkDepth {
+		return false
+	}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	switch trimmed[0] {
+	case '{':
+		sub, ok := decodeUniqueObject(trimmed)
+		if !ok {
+			return false
+		}
+		for k, raw := range sub {
+			vt := bytes.TrimSpace(raw)
+			if len(vt) == 0 || bytes.Equal(vt, []byte("null")) {
+				continue
+			}
+			switch {
+			case isProjectIDKey(k):
+				if !visit(vt) {
+					return false
+				}
+			case strings.ToLower(strings.TrimSpace(k)) == "project":
+				if !walkProjectValue(vt, depth+1, visit) {
+					return false
+				}
+			default:
+				if !walkProjectNested(vt, depth+1, visit) {
+					return false
+				}
+			}
+		}
+	case '[':
+		var elems []json.RawMessage
+		if json.Unmarshal(trimmed, &elems) != nil {
+			return false
+		}
+		for _, el := range elems {
+			if !walkProjectNested(bytes.TrimSpace(el), depth+1, visit) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// refusalIdentityMatches verifies that any resource ID or project ID carried in
+// a refusal body agrees with the requested target and established project.
+func refusalIdentityMatches(fields map[string]json.RawMessage, resourceKind, wantID, wantProject string) bool {
+	seenProject := projectscope.Canonical(wantProject)
+	return checkRefusalObject(fields, resourceKind, projectscope.Canonical(wantID), &seenProject, 0)
+}
+
+func checkRefusalObject(fields map[string]json.RawMessage, resourceKind, wantID string, seenProject *string, depth int) bool {
+	if depth > maxRefusalWalkDepth {
+		return false
+	}
+	for name, raw := range fields {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			continue
+		}
+		lower := strings.ToLower(strings.TrimSpace(name))
+		switch {
+		case isProjectIDKey(lower):
+			if !matchRefusalProjectValue(trimmed, seenProject) {
+				return false
+			}
+		case lower == "project":
+			if !checkRefusalProjectValue(trimmed, resourceKind, wantID, seenProject, depth+1) {
+				return false
+			}
+		case lower == "id" || lower == "resource_id" || lower == "resourceid" || lower == "uuid":
+			if !matchRefusalResourceID(trimmed, wantID) {
+				return false
+			}
+		case lower == "disk_id" || lower == "diskid" || lower == "volume_id" || lower == "volumeid":
+			if resourceKind != "disk" {
+				var got string
+				if json.Unmarshal(trimmed, &got) != nil || strings.TrimSpace(got) != "" {
+					return false
+				}
+				continue
+			}
+			if !matchRefusalResourceID(trimmed, wantID) {
+				return false
+			}
+		case lower == "floating_ip_id" || lower == "floatingipid":
+			if resourceKind != "floating_ip" {
+				var got string
+				if json.Unmarshal(trimmed, &got) != nil || strings.TrimSpace(got) != "" {
+					return false
+				}
+				continue
+			}
+			if !matchRefusalResourceID(trimmed, wantID) {
+				return false
+			}
+		default:
+			if !checkRefusalNested(trimmed, resourceKind, wantID, seenProject, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func checkRefusalProjectValue(trimmed []byte, resourceKind, wantID string, seenProject *string, depth int) bool {
+	if depth > maxRefusalWalkDepth {
+		return false
+	}
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if trimmed[0] == '{' {
+		sub, ok := decodeUniqueObject(trimmed)
+		if !ok {
+			return false
+		}
+		for k, raw := range sub {
+			vt := bytes.TrimSpace(raw)
+			if len(vt) == 0 || bytes.Equal(vt, []byte("null")) {
+				continue
+			}
+			lower := strings.ToLower(strings.TrimSpace(k))
+			switch {
+			case isProjectObjectIDKey(lower):
+				if !matchRefusalProjectValue(vt, seenProject) {
+					return false
+				}
+			case lower == "project":
+				if !checkRefusalProjectValue(vt, resourceKind, wantID, seenProject, depth+1) {
+					return false
+				}
+			case lower == "resource_id" || lower == "resourceid":
+				if !matchRefusalResourceID(vt, wantID) {
+					return false
+				}
+			case lower == "disk_id" || lower == "diskid" || lower == "volume_id" || lower == "volumeid":
+				if resourceKind != "disk" {
+					var got string
+					if json.Unmarshal(vt, &got) != nil || strings.TrimSpace(got) != "" {
+						return false
+					}
+					continue
+				}
+				if !matchRefusalResourceID(vt, wantID) {
+					return false
+				}
+			case lower == "floating_ip_id" || lower == "floatingipid":
+				if resourceKind != "floating_ip" {
+					var got string
+					if json.Unmarshal(vt, &got) != nil || strings.TrimSpace(got) != "" {
+						return false
+					}
+					continue
+				}
+				if !matchRefusalResourceID(vt, wantID) {
+					return false
+				}
+			default:
+				if !checkRefusalNested(vt, resourceKind, wantID, seenProject, depth+1) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return matchRefusalProjectValue(trimmed, seenProject)
+}
+
+func checkRefusalNested(trimmed []byte, resourceKind, wantID string, seenProject *string, depth int) bool {
+	if len(trimmed) == 0 {
+		return true
+	}
+	switch trimmed[0] {
+	case '{':
+		sub, ok := decodeUniqueObject(trimmed)
+		if !ok {
+			return false
+		}
+		return checkRefusalObject(sub, resourceKind, wantID, seenProject, depth)
+	case '[':
+		if depth > maxRefusalWalkDepth {
+			return false
+		}
+		var elems []json.RawMessage
+		if json.Unmarshal(trimmed, &elems) != nil {
+			return false
+		}
+		for _, el := range elems {
+			if !checkRefusalNested(bytes.TrimSpace(el), resourceKind, wantID, seenProject, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func matchRefusalResourceID(trimmed []byte, wantID string) bool {
+	var got string
+	if json.Unmarshal(trimmed, &got) != nil {
+		return false
+	}
+	got = projectscope.Canonical(got)
+	if got == "" {
+		return true
+	}
+	return wantID != "" && got == wantID
+}
+
+func matchRefusalProjectValue(trimmed []byte, seenProject *string) bool {
+	var got string
+	if json.Unmarshal(trimmed, &got) != nil {
+		return false
+	}
+	got = projectscope.Canonical(got)
+	if got == "" {
+		return true
+	}
+	if *seenProject == "" {
+		*seenProject = got
+		return true
+	}
+	return got == *seenProject
 }
 
 // Compute wraps some resource errors in a one-element array.

@@ -75,7 +75,7 @@ var (
 // list.
 var refusalKeys = map[string]bool{
 	"status": true, "reason": true, "hint": true, "warning": true, "argument": true, "format": true,
-	"access_denied": true, "http_status": true, apiStatusField: true,
+	"access_denied": true, "http_status": true, apiStatusField: true, apiLocalTimeoutField: true,
 	"access_file": true, "access_file_note": true,
 	"floating_ip_release_unconfirmed": true, "floating_ip_retained": true, "floating_ip_status": true,
 }

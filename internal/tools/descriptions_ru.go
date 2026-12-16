@@ -58,7 +58,8 @@ func argDescriptionsRU(t Tool, ru map[string]string) map[string]string {
 }
 
 const networkRetryHelpRU = "\n\nЕсли ответ на создание потерялся, пустой список сразу после обрыва ещё не доказывает отсутствие ресурса. " +
-	"Для повторной отправки ответьте на отдельный вопрос в терминале. Скрипт с --yes останавливается с кодом 3."
+	"Пока действует окно видимости облака (или не завершилась полная проверка списка), повтор после тайм-аута или обрыва останавливается с кодом 3 без вопроса. " +
+	"После полной проверки для повторной отправки ответьте на отдельный вопрос в терминале; скрипт с --yes останавливается с кодом 3."
 
 // toolsRU are the Russian descriptions of the tools, by tool name, grouped
 // as the commands are (cliSpecs). New sets Tool.ShortRU,
@@ -390,7 +391,9 @@ var toolsRU = map[string]toolRU{
 	},
 	"disk_delete": {
 		Short: "Удалить диск и все данные на нём (безвозвратно)",
-		Long:  "Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'.",
+		Long: "Удалить диск и все данные на нём безвозвратно. Подключённый диск сначала отключите: 'evo disk detach'. " +
+			"Живой диск требует подтверждения (1 DELETE); если диск уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); " +
+			"если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"disk_id": "UUID диска (список: evo disk list)",
 		},
@@ -466,7 +469,9 @@ var toolsRU = map[string]toolRU{
 	"vpc_route_delete": {
 		Short: "Удалить статический маршрут из VPC (асинхронно)",
 		Long: "Удалить статический маршрут из VPC по id маршрута (список: 'evo vpc routes <vpc-id>'). " +
-			"Операция асинхронная: ход — 'evo vpc operation <operation-id>'.",
+			"Операция асинхронная: ход — 'evo vpc operation <operation-id>'. " +
+			"Живой маршрут требует подтверждения (1 DELETE); если маршрут уже удаляется — status=deleting (already_deleting=true, 0 DELETE, без вопроса); " +
+			"если удалён или отсутствует — already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"route_id": "UUID статического маршрута (список: evo vpc routes), обязательный",
 			"vpc_id":   "UUID VPC (обязательный)",
@@ -521,7 +526,9 @@ var toolsRU = map[string]toolRU{
 		Long: "Освободить (удалить) публичный IP: адрес уходит из проекта. Адрес задаётся аргументом <id> " +
 			"или флагом --ip-address. Адрес, занятый ВМ, не освобождается: сначала отвяжите его или удалите ВМ " +
 			"('evo vm delete'). Адрес SNAT-шлюза тоже не освобождается: он удаляется вместе со шлюзом " +
-			"('evo snat delete').",
+			"('evo snat delete'). Живой адрес требует подтверждения (1 DELETE); если адрес уже удаляется — " +
+			"status=deleting (already_deleting=true, 0 DELETE, без вопроса); если удалён или отсутствует — " +
+			"already_deleted (0 DELETE, без вопроса; NOT_FOUND на сервере с --allow-project).",
 		Args: map[string]string{
 			"id":         "UUID floating IP (список: evo vpc fips). Нужен id или ip_address, не оба",
 			"ip_address": "Публичный IP-адрес, например 203.0.113.11 (вместо аргумента <id>)",

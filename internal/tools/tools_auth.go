@@ -510,8 +510,6 @@ func (s *Registry) diagnosticError(err error) error {
 func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine *engine.Engine, activeProject string) ([]DoctorCheck, bool) {
 	var checks []DoctorCheck
 	hasAccessFile := false
-	pending := s.pendingIntents(root)
-	vmIDs := s.doctorVMIDs(pending)
 	sf, sfErr := state.Read(state.DefaultPath(root))
 	var accessSnap *pendingAccessSnap
 	shownPaths := map[string]bool{}
@@ -529,6 +527,48 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	pendingCheck := func(status, detail string) DoctorCheck {
 		return DoctorCheck{Name: "pending operation", Status: status, Detail: detail, Untrusted: []string{"detail"}}
 	}
+	var pending []intent.Intent
+	badDirs := map[string]bool{}
+	dryRun := isDryRun(ctx)
+	for _, dir := range intent.Dirs(root) {
+		var recs []intent.Intent
+		var err error
+		if dryRun {
+			recs, err = intent.PendingForCheckedReadOnly(dir, s.admitRecordProject)
+		} else {
+			recs, err = intent.PendingForChecked(dir, s.admitRecordProject)
+		}
+		if err != nil {
+			if errors.Is(err, intent.ErrCleanupPending) {
+				detail := i18n.T("could not remove an abandoned unsent operation record; check state directory permissions and run doctor again",
+					"не удалось удалить брошенную неотправленную запись операции; проверьте права доступа к каталогу состояния и повторите doctor")
+				if !s.projectBound {
+					detail = i18n.Tf("could not remove an abandoned unsent operation record in %s (%s); check state directory permissions and run doctor again",
+						"не удалось удалить брошенную неотправленную запись операции в %s (%s); проверьте права доступа к каталогу состояния и повторите doctor", quoteCloud(dir), quoteCloud(err.Error()))
+				}
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				pending = append(pending, recs...)
+				continue
+			}
+			if errors.Is(err, intent.ErrReceiptRead) {
+				// Valid receipts were still returned; foreign/unreadable *.json
+				// files are reported separately below in unbound mode.
+				pending = append(pending, recs...)
+				continue
+			}
+			badDirs[dir] = true
+			detail := i18n.T("could not inspect pending operations: state directory boundary check failed",
+				"не удалось проверить незавершённые операции: каталог состояния не прошёл проверку границ")
+			if !s.projectBound {
+				detail = i18n.Tf("could not inspect pending operations in %s: state directory boundary check failed",
+					"не удалось проверить незавершённые операции в %s: каталог состояния не прошёл проверку границ", quoteCloud(dir))
+			}
+			checks = append(checks, pendingCheck(CheckWarn, detail))
+			continue
+		}
+		pending = append(pending, recs...)
+	}
+	vmIDs := s.doctorVMIDs(pending)
 	manuallyClosed := 0
 	for _, in := range pending {
 		eng := defaultEngine
@@ -566,8 +606,35 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				"не удалось проверить ID ВМ по журналу; запись остаётся открытой")))
 			continue
 		}
-		found, settled, id := s.checkPending(ctx, in, eng, recordedID)
+		found, settled, id, row := s.checkPending(ctx, in, eng, recordedID)
 		if settled {
+			if dryRun {
+				if accessSnap != nil {
+					if ah := s.pendingAccessHintFrom(accessSnap.sf, in, eng, accessSnap.shown); ah != "" {
+						found += ah
+						hasAccessFile = true
+					}
+				}
+				checks = append(checks, pendingCheck(CheckWarn, found))
+				continue
+			}
+			if !s.settleObservedIntent(in, id, row, eng) {
+				var detail string
+				var access bool
+				if accessSnap != nil {
+					detail, access = s.pendingNote(in, eng, accessSnap)
+				} else {
+					detail, _ = s.pendingNote(in, nil)
+				}
+				if access {
+					hasAccessFile = true
+				}
+				if found != "" {
+					detail += "; " + found
+				}
+				checks = append(checks, pendingCheck(CheckWarn, detail))
+				continue
+			}
 			if accessSnap != nil {
 				// Settled pending operations are CheckOK (closed). Receipts
 				// already queued for the active project's CheckWarn "VM access"
@@ -578,7 +645,6 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 					hasAccessFile = true
 				}
 			}
-			intent.Close(in, settledOutcome(in, id))
 			checks = append(checks, pendingCheck(CheckOK, found))
 			continue
 		}
@@ -653,6 +719,9 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		return append(checks, DoctorCheck{Name: "local journal", Status: CheckSkip, Detail: i18n.T("Ask the operator to inspect shared journal files on the server.", "Попросите оператора проверить общие файлы журнала на сервере.")}), hasAccessFile
 	}
 	for _, dir := range intent.Dirs(root) {
+		if badDirs[dir] {
+			continue
+		}
 		for _, path := range intent.Foreign(dir) {
 			checks = append(checks, DoctorCheck{Name: "foreign intent record", Status: CheckWarn,
 				Detail: i18n.Tf("%s is not a record evo wrote: evo neither reads nor removes it — check where it came from (a cloned repository may bring it) and delete it yourself",

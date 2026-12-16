@@ -525,7 +525,13 @@ func newRootCmd() *cobra.Command {
 					cwd, _ = stateDir()
 				}
 				if cwd != "" {
-					if notes := reg.PendingNotes(cwd); len(notes) > 0 {
+					var notes []string
+					if flagDryRun {
+						notes = reg.PendingNotesReadOnly(cwd)
+					} else {
+						notes = reg.PendingNotes(cwd)
+					}
+					if len(notes) > 0 {
 						printWarnings(output.New(flagJSON, flagNoColor), notes)
 					}
 				}

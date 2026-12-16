@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -29,6 +31,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -475,17 +478,36 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 
 func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bool {
 	b, err := json.Marshal(mc)
-	if err != nil || os.MkdirAll(dir, 0o700) != nil {
+	if err != nil {
 		return false
 	}
-	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+	dir = filepath.Clean(dir)
+	intentsDir := filepath.Dir(dir)
+	subName := filepath.Base(dir)
+	intentsRoot, err := intent.OpenIntentsRoot(intentsDir)
+	if err != nil {
 		return false
 	}
+	defer intentsRoot.Close()
+	subRoot, err := intent.OpenPrivateSubdir(intentsRoot, dir, subName)
+	if err != nil {
+		return false
+	}
+	defer subRoot.Close()
 	if r.projectBound || networkCreate(mc.Tool) {
-		previous, err := config.ReadFileNoFollowLimit(filepath.Join(dir, key), maxReceiptFileBytes)
+		info, err := subRoot.Lstat(key)
 		if !errors.Is(err, os.ErrNotExist) {
+			if err != nil || !info.Mode().IsRegular() {
+				return false
+			}
+			f, openErr := subRoot.Open(key)
+			if openErr != nil {
+				return false
+			}
+			previous, readErr := io.ReadAll(io.LimitReader(f, maxReceiptFileBytes+1))
+			_ = f.Close()
 			var prior madeCall
-			if err != nil || json.Unmarshal(previous, &prior) != nil || projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(prior.ProjectID) {
+			if readErr != nil || len(previous) > maxReceiptFileBytes || json.Unmarshal(previous, &prior) != nil || projectscope.Canonical(mc.ProjectID) != projectscope.Canonical(prior.ProjectID) {
 				return false
 			}
 			if networkCreate(mc.Tool) {
@@ -497,7 +519,7 @@ func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bo
 			}
 		}
 	}
-	return config.WriteFileAtomic(filepath.Join(dir, key), b, 0o600) == nil
+	return writeFileAtomicInRoot(subRoot, key, b) == nil
 }
 
 func (mc madeCall) sameNetworkMaker(eng *engine.Engine) bool {
@@ -670,37 +692,42 @@ func (r *Registry) savedNetworkOperation(ctx context.Context, group, id string) 
 // acceptance. A proven live resource settles either record. After a failed
 // operation or an expired wait, an empty answer asks the reservation to
 // include the evidence in a new one-use decision.
-func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[string]any, mc madeCall, eng *engine.Engine, ready bool, receipt *networkDeletion) (answer string, listed map[string]any) {
+func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[string]any, mc madeCall, eng *engine.Engine, ready bool, receipt *networkDeletion) (answer string, listed map[string]any, absent bool) {
 	if r.projectBound && (mc.ProjectID == "" || callProject(ctx) != projectscope.Canonical(mc.ProjectID)) {
-		return safeRetryStop(false), nil
+		return safeRetryStop(false), nil, false
 	}
 	if r.projectBound && mc.OperationID != "" {
 		opTool := receiptOperation(mc.Tool)
 		if opTool == "" {
 			if len(mc.OperationMAC) == 0 || !hmac.Equal(mc.OperationMAC, mc.operationMAC(eng)) {
-				return safeRetryStop(false), nil
+				return safeRetryStop(false), nil, false
 			}
 		} else if _, ok := r.verifySignedOperationReceipt(mc, mc.Tool, groupOf(opTool), mc.OperationID, eng); !ok {
-			return safeRetryStop(false), nil
+			return safeRetryStop(false), nil, false
 		}
 	}
 	in := intent.Intent{Tool: mc.Tool, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}
-	projectCtx := withCallProject(ctx, mc.ProjectID)
+	projectCtx := pager.WithStrictEmpty(withCallProject(ctx, mc.ProjectID))
+	readStarted := clock.Now()
 	row, complete := everySendIsAChange[mc.Tool].observe(projectCtx, r, in)
 	id := stringArg(row, "id")
 	if mc.DeleteOperation != "" || mc.DeleteStartedAt != 0 || len(mc.DeleteMAC) != 0 {
 		if receipt == nil {
-			return safeRetryStop(false), nil
+			return safeRetryStop(false), nil, false
 		}
 		if answer, review := r.pendingNetworkDelete(projectCtx, receipt, createArgs, id, complete); !review {
-			return answer, nil
+			return answer, nil, answer == "" && complete && id == ""
 		}
 		mc = receipt.made
 	}
 	if id != "" && (mc.ID == "" || id == mc.ID) {
-		return "", row
+		return "", row, false
 	}
-	age := clock.Since(mc.StartedAt)
+	provedAbsent := complete && id == ""
+	var age time.Duration
+	if !mc.StartedAt.IsZero() {
+		age = readStarted.Sub(mc.StartedAt)
+	}
 	opTool := receiptOperation(mc.Tool)
 	next, args := decls[mc.Tool].Created.list, map[string]any{}
 	switch mc.Tool {
@@ -731,33 +758,33 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 		switch {
 		case bad && madeNotFound(read):
 			if age > madeListGrace {
-				return "", nil
+				return "", nil, provedAbsent
 			}
 		case bad && age <= madeMaxAge:
 			if result == nil {
-				return read, nil
+				return read, nil, false
 			}
 			result["repeat_of"] = ref
 			nextStep(result, next, args)
-			return toJSON(result), nil
+			return toJSON(result), nil, false
 		case !bad && stringArg(result, "id") == opID:
 			_, _, failed := opFailure(result["error"])
 			done, _ := result["done"].(bool)
-			if failed || done && complete && id == "" && age > madeListGrace {
-				return "", nil
+			if failed || done && provedAbsent && age > madeListGrace {
+				return "", nil, provedAbsent
 			}
 			out = result
 		}
 	}
-	if age > madeMaxAge || ready && complete && id == "" && age > madeListGrace {
-		return "", nil
+	if age > madeMaxAge || ready && provedAbsent && age > madeListGrace {
+		return "", nil, provedAbsent
 	}
 	out["status"] = "waiting"
 	out["message"] = i18n.T("The cloud accepted the earlier create (see repeat_of). Read its progress before making any change.",
 		"Облако приняло предыдущий запрос создания (см. repeat_of). Прежде чем продолжить, проверьте его результат.")
 	out["repeat_of"] = ref
 	nextStep(out, next, args)
-	return toJSON(out), nil
+	return toJSON(out), nil, false
 }
 
 // A gateway occupies two independent slots. Use half of the 24 hex digits
@@ -819,15 +846,75 @@ func madeByKey(m, cur *state.Maker) bool {
 	return false
 }
 
+// openExistingMadeSubdir opens an existing subdirectory under intentsDir
+// through nested *os.Root handles without creating missing directories,
+// rejecting symlinks and non-directory entries on dataDir, intents, or subName.
+func openExistingMadeSubdir(intentsDir, subName string) (*os.Root, error) {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	if err != nil {
+		return nil, err
+	}
+	defer intentsRoot.Close()
+	info, err := intentsRoot.Lstat(subName)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(filepath.Clean(intentsDir), subName), Err: os.ErrInvalid}
+	}
+	return intentsRoot.OpenRoot(subName)
+}
+
+// readMadeFileInRoot reads a regular receipt file strictly inside subRoot
+// without following symlinks or exceeding maxReceiptFileBytes.
+func readMadeFileInRoot(subRoot *os.Root, dir, name string) ([]byte, error) {
+	info, err := subRoot.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "open", Path: filepath.Join(dir, name), Err: os.ErrInvalid}
+	}
+	f, err := subRoot.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(openedInfo, info) {
+		return nil, &config.FileReplacedError{Path: filepath.Join(dir, name)}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxReceiptFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxReceiptFileBytes {
+		return nil, config.ErrFileTooLarge
+	}
+	return data, nil
+}
+
 // findMade checks both filename formats. A shared directory can contain a
 // legacy entry for a different project and a newer project-specific entry
 // for the same arguments. Only the newest eligible record can settle a repeat.
 // For the expected filename(s) of this call, an unreadable file, invalid JSON,
 // or a record whose tool/timestamp/project is damaged stops the write rather
-// than falling through as if no receipt existed. Unscoped legacy files at key
-// already bind the tool through the filename hash and may omit the JSON tool
-// field when project-bound mode is off.
-func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string, eng *engine.Engine, entries []os.DirEntry) (mc madeCall, file string, raw []byte, uncertain bool) {
+// than falling through as if no receipt existed. Any non-regular *.json entry
+// (such as a symlink) fails closed immediately with a storage error. Unscoped
+// legacy files at key already bind the tool through the filename hash and may
+// omit the JSON tool field when project-bound mode is off.
+func (r *Registry) findMade(ctx context.Context, subRoot *os.Root, dir, tool, key, project string, eng *engine.Engine, entries []os.DirEntry) (mc madeCall, file string, raw []byte, uncertain bool, readErr error) {
+	for _, entry := range entries {
+		if ctx != nil && ctx.Err() != nil {
+			return madeCall{}, "", nil, true, nil
+		}
+		if strings.HasSuffix(entry.Name(), ".json") && !entry.Type().IsRegular() {
+			return madeCall{}, "", nil, true, &os.PathError{Op: "open", Path: filepath.Join(dir, entry.Name()), Err: os.ErrInvalid}
+		}
+	}
 	names := []string{key}
 	scopedKey := ""
 	if project != "" {
@@ -839,7 +926,7 @@ func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string,
 		// to the stored project through the filename hash.
 		for _, entry := range entries {
 			if ctx != nil && ctx.Err() != nil {
-				return madeCall{}, "", nil, true
+				return madeCall{}, "", nil, true, nil
 			}
 			if entry.Name() != key && madeName.MatchString(entry.Name()) {
 				names = append(names, entry.Name())
@@ -849,17 +936,21 @@ func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string,
 	cur, fingerprint := eng.Maker(), makerFingerprint(eng)
 	for _, name := range names {
 		if ctx != nil && ctx.Err() != nil {
-			return madeCall{}, "", nil, true
+			return madeCall{}, "", nil, true, nil
 		}
 		exact := name == key || (scopedKey != "" && name == scopedKey)
 		path := filepath.Join(dir, name)
-		b, err := config.ReadFileNoFollowLimit(path, maxReceiptFileBytes)
+		b, err := readMadeFileInRoot(subRoot, dir, name)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
+			var replaced *config.FileReplacedError
+			if errors.Is(err, os.ErrInvalid) || errors.As(err, &replaced) {
+				return madeCall{}, "", nil, true, err
+			}
 			if exact {
-				return madeCall{}, "", nil, true
+				return madeCall{}, "", nil, true, nil
 			}
 			if errors.Is(err, config.ErrFileTooLarge) {
 				uncertain = true
@@ -869,7 +960,7 @@ func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string,
 		var candidate madeCall
 		if json.Unmarshal(b, &candidate) != nil {
 			if exact {
-				return madeCall{}, "", nil, true
+				return madeCall{}, "", nil, true, nil
 			}
 			continue
 		}
@@ -880,10 +971,10 @@ func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string,
 				(candidate.ID == "" && candidate.OperationID == "" && candidate.Next == "") ||
 				(tool != "" && candidate.Tool != "" && candidate.Tool != tool) ||
 				((scoped || r.projectBound) && candidate.Tool == "") {
-				return madeCall{}, "", nil, true
+				return madeCall{}, "", nil, true, nil
 			}
 			if scoped && (p == "" || name != projectMadeKey(key, p)) {
-				return madeCall{}, "", nil, true
+				return madeCall{}, "", nil, true, nil
 			}
 		} else {
 			if tool != "" && candidate.Tool != tool {
@@ -913,13 +1004,13 @@ func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string,
 			continue
 		}
 		if file != "" && project == "" && mc.ProjectID != candidate.ProjectID {
-			return madeCall{}, "", nil, true
+			return madeCall{}, "", nil, true, nil
 		}
 		if file == "" || candidate.StartedAt.After(mc.StartedAt) {
 			mc, file, raw = candidate, path, b
 		}
 	}
-	return mc, file, raw, uncertain
+	return mc, file, raw, uncertain, nil
 }
 
 // A gateway confirmed ready by a full-key list read has completed its
@@ -927,9 +1018,14 @@ func (r *Registry) findMade(ctx context.Context, dir, tool, key, project string,
 // must not turn a delayed, previously confirmed call into a new purchase.
 func readyGatewayDir(root string) string { return filepath.Join(intent.Dir(root), "observed") }
 
+func gatewayReady(row map[string]any) bool {
+	st := madeState(row)
+	return madeKind(st) == stateMade || strings.EqualFold(st, "running")
+}
+
 func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engine.Engine) bool {
 	root, ok := r.stateDir()
-	if !ok || madeKind(madeState(row)) != stateMade {
+	if !ok || !gatewayReady(row) {
 		return false
 	}
 	mc.Next = "snat_list"
@@ -937,74 +1033,178 @@ func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engi
 	return r.saveMade(readyGatewayDir(root), networkMadeKey(mc), mc, eng)
 }
 
-func (g *networkReservation) reviewMade(ctx context.Context, r *Registry, args map[string]any) (string, []string) {
-	root, _ := r.stateDir()
-	dirs := []string{MadeDir(root)}
-	if g.tool == "snat_create" {
-		dirs = append(dirs, readyGatewayDir(root))
+// verifyNetworkReceiptSubdirs checks both made/ and observed/ under intentsDir
+// before any early return so a symlinked receipt directory or any non-regular
+// *.json entry fails closed immediately for all network create tools.
+func verifyNetworkReceiptSubdirs(intentsDir string, dryRun bool) error {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	var sources []string
-	proven, byID := targetOfCall(ctx, g.tool)
-	want := madeCall{Tool: g.tool, Name: g.name, Target: g.target, ProjectID: g.project}
-	for _, dir := range dirs {
-		info, err := os.Lstat(dir)
+	if err != nil {
+		if dryRun && !isSymlinkBoundary(intentsDir) {
+			return nil
+		}
+		return err
+	}
+	defer intentsRoot.Close()
+	for _, subName := range []string{"made", "observed"} {
+		if err := verifyNetworkReceiptSubdir(intentsRoot, intentsDir, subName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyNetworkReceiptSubdir(intentsRoot *os.Root, intentsDir, subName string) error {
+	dir := filepath.Join(filepath.Clean(intentsDir), subName)
+	info, err := intentsRoot.Lstat(subName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		if info.Mode().IsRegular() {
+			return nil
+		}
+		return &os.PathError{Op: "open", Path: dir, Err: os.ErrInvalid}
+	}
+	subRoot, err := intentsRoot.OpenRoot(subName)
+	if err != nil {
+		return err
+	}
+	defer subRoot.Close()
+	entries, err := fs.ReadDir(subRoot.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			return &os.PathError{Op: "open", Path: filepath.Join(dir, entry.Name()), Err: os.ErrInvalid}
+		}
+		fi, err := subRoot.Lstat(entry.Name())
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return safeRetryStop(false), nil
+			return err
 		}
-		if !info.IsDir() {
+		if !fi.Mode().IsRegular() {
+			return &os.PathError{Op: "open", Path: filepath.Join(dir, entry.Name()), Err: os.ErrInvalid}
+		}
+	}
+	return nil
+}
+
+func (g *networkReservation) reviewMade(ctx context.Context, r *Registry, args map[string]any) (string, []string, bool) {
+	root, _ := r.stateDir()
+	intentsDir := intent.Dir(root)
+	if err := verifyNetworkReceiptSubdirs(intentsDir, g.dryRun); err != nil {
+		return networkReceiptReadError(err), nil, false
+	}
+	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil, false
+	}
+	if err != nil {
+		if g.dryRun && !isSymlinkBoundary(intentsDir) {
+			return "", nil, false
+		}
+		return networkReceiptReadError(err), nil, false
+	}
+	defer intentsRoot.Close()
+	subNames := []string{"made"}
+	if g.tool == "snat_create" {
+		subNames = append(subNames, "observed")
+	}
+	var sources []string
+	var unverified bool
+	proven, byID := targetOfCall(ctx, g.tool)
+	want := madeCall{Tool: g.tool, Name: g.name, Target: g.target, ProjectID: g.project}
+	for _, subName := range subNames {
+		dir := filepath.Join(intentsDir, subName)
+		info, err := intentsRoot.Lstat(subName)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return networkReceiptReadError(err), nil, false
+		}
+		if info.Mode().Type() != fs.ModeDir {
 			// A regular file cannot hold receipts. An accepted sent intent
 			// supplies the durable evidence when its receipt write failed
-			// this way. An unreadable directory could contain other receipts.
-			if dir == MadeDir(root) && info.Mode().IsRegular() && slices.ContainsFunc(g.sources, func(in intent.Intent) bool {
+			// this way. A symlink or unreadable entry fails closed.
+			if subName == "made" && info.Mode().IsRegular() && slices.ContainsFunc(g.sources, func(in intent.Intent) bool {
 				return in.AcceptedID != "" || in.AcceptedOperation != ""
 			}) {
 				continue
 			}
-			return safeRetryStop(false), nil
+			if info.Mode()&os.ModeSymlink != 0 {
+				return networkReceiptReadError(&os.PathError{Op: "open", Path: dir, Err: os.ErrInvalid}), nil, false
+			}
+			return safeRetryStop(false), nil, false
 		}
-		entries, err := os.ReadDir(dir)
+		subRoot, err := intentsRoot.OpenRoot(subName)
 		if err != nil {
-			return safeRetryStop(false), nil
+			return networkReceiptReadError(err), nil, false
 		}
-		files, ok := findNetworkMade(ctx, dir, entries, want, g.engine, !r.projectBound || byID && proven.matches(g.target))
+		entries, err := fs.ReadDir(subRoot.FS(), ".")
+		if err != nil {
+			_ = subRoot.Close()
+			return networkReceiptReadError(err), nil, false
+		}
+		files, ok, readErr := findNetworkMade(ctx, subRoot, dir, entries, want, g.engine, !r.projectBound || g.tool == "snat_create" || byID && proven.matches(g.target))
+		_ = subRoot.Close()
+		if readErr != nil {
+			return networkReceiptReadError(readErr), nil, false
+		}
 		if !ok {
-			return safeRetryStop(false), nil
+			return safeRetryStop(false), nil, false
 		}
 		for _, file := range files {
 			mc := file.call
 			if !validNetworkMadeStep(mc) {
 				if r.projectBound {
-					return safeRetryStop(false), nil
+					return safeRetryStop(false), nil, false
 				}
 				// A planted step does not run; the caller can still see that an
 				// earlier call is guarded without following the untrusted file.
 				return toJSON(map[string]any{"status": "waiting", "repeat_of": map[string]any{"tool": g.tool},
-					"message": i18n.T("Check the original create before continuing.", "Проверьте исходное создание перед продолжением.")}), nil
+					"message": i18n.T("Check the original create before continuing.", "Проверьте исходное создание перед продолжением.")}), nil, false
 			}
-			ready := dir == readyGatewayDir(root)
+			ready := subName == "observed"
 			d := networkDeletion{intentDir: g.dirs[0], file: file.path, before: file.data, made: mc, eng: g.engine}
-			answer, row := r.acceptedNetworkStop(ctx, args, mc, g.engine, ready, &d)
+			stopCtx := ctx
+			if g.readOnly {
+				stopCtx = context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptReadOnly)
+			}
+			answer, row, absent := r.acceptedNetworkStop(stopCtx, args, mc, g.engine, ready, &d)
 			if answer != "" {
-				return answer, nil
+				return answer, nil, false
 			}
 			if d.before == nil {
 				continue // The deletion was confirmed and its receipt retired.
 			}
 			if id := stringArg(row, "id"); id != "" {
-				if mc.DeleteOperation == "" && !ready && (g.tool != "snat_create" || r.recordGatewayReady(mc, row, g.engine)) {
+				if !g.readOnly && mc.DeleteOperation == "" && !ready && (g.tool != "snat_create" || r.recordGatewayReady(mc, row, g.engine)) {
 					forgetMadeOf(g.dirs[0], file.path)
 				}
-				return g.observedAnswer(id, mc.Name == g.name && mc.Target == g.target), nil
+				return g.observedAnswer(id, mc.Name == g.name && mc.Target == g.target), nil, false
+			}
+			if !absent {
+				unverified = true
 			}
 			g.receipts = append(g.receipts, file.path)
 			sum := sha256.Sum256(d.before)
 			sources = append(sources, file.path+"\x00"+hex.EncodeToString(sum[:]))
 		}
 	}
-	return "", sources
+	return "", sources, unverified
 }
 
 type networkMadeFile struct {
@@ -1041,27 +1241,48 @@ func validNetworkMadeStep(mc madeCall) bool {
 // A change of TTL or next hop still addresses the original resource. A
 // gateway can also conflict by either its name or its availability zone.
 // Receipts without a verified project and key cannot authorize another send.
-func findNetworkMade(ctx context.Context, dir string, entries []os.DirEntry, want madeCall, eng *engine.Engine, includeUnscoped bool) ([]networkMadeFile, bool) {
+// Any non-regular *.json entry (such as a symlink) fails closed immediately
+// without opening its target.
+func findNetworkMade(ctx context.Context, subRoot *os.Root, dir string, entries []os.DirEntry, want madeCall, eng *engine.Engine, includeUnscoped bool) ([]networkMadeFile, bool, error) {
 	var files []networkMadeFile
 	key := networkMadeKey(want)
 	for _, entry := range entries {
 		if ctx != nil && ctx.Err() != nil {
-			return nil, false
-		}
-		if !madeName.MatchString(entry.Name()) {
-			continue
+			return nil, false, nil
 		}
 		fileName := entry.Name()
+		if !strings.HasSuffix(fileName, ".json") {
+			continue
+		}
+		path := filepath.Join(dir, fileName)
+		if !entry.Type().IsRegular() {
+			return nil, false, &os.PathError{Op: "open", Path: path, Err: os.ErrInvalid}
+		}
+		if !madeName.MatchString(fileName) {
+			continue
+		}
 		mayOverlap := fileName == key
 		if want.Tool == "snat_create" {
 			mayOverlap = fileName[:gatewaySlotDigits] == key[:gatewaySlotDigits] || fileName[gatewaySlotDigits:] == key[gatewaySlotDigits:]
 		}
-		path := filepath.Join(dir, fileName)
-		b, err := config.ReadFileNoFollowLimit(path, maxReceiptFileBytes)
-		var candidate madeCall
-		if err != nil || json.Unmarshal(b, &candidate) != nil {
+		b, err := readMadeFileInRoot(subRoot, dir, fileName)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			var replaced *config.FileReplacedError
+			if errors.Is(err, os.ErrInvalid) || errors.Is(err, os.ErrPermission) || errors.As(err, &replaced) {
+				return nil, false, err
+			}
 			if mayOverlap {
-				return nil, false
+				return nil, false, nil
+			}
+			continue
+		}
+		var candidate madeCall
+		if json.Unmarshal(b, &candidate) != nil {
+			if mayOverlap {
+				return nil, false, nil
 			}
 			continue
 		}
@@ -1069,16 +1290,16 @@ func findNetworkMade(ctx context.Context, dir string, entries []os.DirEntry, wan
 		if candidate.Tool != want.Tool || (p == "" && !includeUnscoped) || (p != "" && p != projectscope.Canonical(want.ProjectID)) ||
 			!networkTargetsOverlap(want.Tool, want.Name, want.Target, candidate.Name, candidate.Target) {
 			if mayOverlap {
-				return nil, false
+				return nil, false, nil
 			}
 			continue
 		}
 		if p == "" || entry.Name() != networkMadeKey(candidate) || !candidate.sameNetworkMaker(eng) {
-			return nil, false
+			return nil, false, nil
 		}
 		files = append(files, networkMadeFile{candidate, path, b})
 	}
-	return files, true
+	return files, true, nil
 }
 
 // repeatOfMade answers a call of tool name whose same call before was
@@ -1101,8 +1322,18 @@ func (r *Registry) repeatOfMadeLocked(ctx context.Context, name string, args map
 		return "", false, false
 	}
 	// Distinguish missing made/ (ENOENT: no creates going on yet) from local
-	// storage errors (non-directory, unreadable dir, cancelled context).
-	entries, err := readReceiptDir(ctx, MadeDir(root))
+	// storage errors (symlink, non-directory, unreadable dir, cancelled context).
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			if r.projectBound {
+				return errResult(r.intentWriteError(name, err)), true, true
+			}
+			return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+				i18n.T("Could not read create receipts.", "Не удалось прочитать квитанции создания."),
+				i18n.Tf("Check directory and write access to %s, then retry.", "Проверьте доступ и тип каталога %s и повторите вызов.", MadeDir(root)), err)), true, true
+		}
+	}
+	subRoot, err := openExistingMadeSubdir(intent.Dir(root), "made")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", false, false
@@ -1114,8 +1345,29 @@ func (r *Registry) repeatOfMadeLocked(ctx context.Context, name string, args map
 			i18n.T("Could not read create receipts.", "Не удалось прочитать квитанции создания."),
 			i18n.Tf("Check directory and write access to %s, then retry.", "Проверьте доступ и тип каталога %s и повторите вызов.", MadeDir(root)), err)), true, true
 	}
+	defer subRoot.Close()
+	entries, err := fs.ReadDir(subRoot.FS(), ".")
+	if err != nil {
+		if r.projectBound {
+			return errResult(r.intentWriteError(name, err)), true, true
+		}
+		return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not read create receipts.", "Не удалось прочитать квитанции создания."),
+			i18n.Tf("Check directory and write access to %s, then retry.", "Проверьте доступ и тип каталога %s и повторите вызов.", MadeDir(root)), err)), true, true
+	}
 	if len(entries) == 0 {
 		return "", false, false
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") && !entry.Type().IsRegular() {
+			pathErr := &os.PathError{Op: "open", Path: filepath.Join(MadeDir(root), entry.Name()), Err: os.ErrInvalid}
+			if r.projectBound {
+				return errResult(r.intentWriteError(name, pathErr)), true, true
+			}
+			return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+				i18n.T("Could not read create receipts.", "Не удалось прочитать квитанции создания."),
+				i18n.Tf("Check directory and write access to %s, then retry.", "Проверьте доступ и тип каталога %s и повторите вызов.", MadeDir(root)), pathErr)), true, true
+		}
 	}
 	resource, target, err := r.resourceOf(ctx, name, args)
 	if err != nil || (resource == "" && target == "") {
@@ -1133,7 +1385,15 @@ func (r *Registry) repeatOfMadeLocked(ctx context.Context, name string, args map
 		return "", false, false
 	}
 	key := madeKey(name, r.canonArgs(name, args), resource, target)
-	mc, file, raw, uncertain := r.findMade(ctx, MadeDir(root), name, key, project, eng, entries)
+	mc, file, raw, uncertain, readErr := r.findMade(ctx, subRoot, MadeDir(root), name, key, project, eng, entries)
+	if readErr != nil {
+		if r.projectBound {
+			return errResult(r.intentWriteError(name, readErr)), true, true
+		}
+		return errResult(clierrors.Wrap(clierrors.CodeConfigInvalid,
+			i18n.T("Could not read create receipts.", "Не удалось прочитать квитанции создания."),
+			i18n.Tf("Check directory and write access to %s, then retry.", "Проверьте доступ и тип каталога %s и повторите вызов.", MadeDir(root)), readErr)), true, true
+	}
 	if file == "" {
 		if uncertain {
 			return safeRetryStop(false), true, true
@@ -1734,15 +1994,25 @@ func forgetDeletedMade(root, name string, args map[string]any, answer string, ow
 func forgetMadeOf(journal, file string) {
 	dir := filepath.Dir(file)
 	name := filepath.Base(file)
+	subName := filepath.Base(dir)
 	if (dir != filepath.Join(journal, "made") && dir != filepath.Join(journal, "observed") && dir != filepath.Join(journal, "deleting")) || !madeName.MatchString(name) {
 		return
 	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(journal)
+	if err != nil {
 		return
 	}
-	file = filepath.Join(dir, name)
-	if info, err := os.Lstat(file); err == nil && info.Mode().IsRegular() {
-		_ = os.Remove(file)
+	defer intentsRoot.Close()
+	dirInfo, err := intentsRoot.Lstat(subName)
+	if err != nil || dirInfo.Mode().Type() != os.ModeDir {
+		return
+	}
+	subRoot, err := intentsRoot.OpenRoot(subName)
+	if err != nil {
+		return
+	}
+	defer subRoot.Close()
+	if info, err := subRoot.Lstat(name); err == nil && info.Mode().IsRegular() {
+		_ = config.YieldingToReaders(func() error { return subRoot.Remove(name) })
 	}
 }

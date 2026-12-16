@@ -1351,7 +1351,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		if cardConflict {
 			rec.FloatingIPConflict = true
 		}
-		if err != nil || fip == nil || fip.ID != fipID || strings.EqualFold(fip.State, "deleting") || fip.OnNATGateway() || !ownedOrFree || cardConflict {
+		if err != nil || fip == nil || fip.ID != fipID || DeletingState(fip.EffectiveState()) || fip.OnNATGateway() || !ownedOrFree || cardConflict {
 			return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 		}
 		err = e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)

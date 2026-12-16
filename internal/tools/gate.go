@@ -125,15 +125,15 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if tr != nil {
 			tr.usedGate = true
 		}
-		p, err := plan(ctx, args)
+		t, _ := r.Lookup(name)
+		confirmed, _ := args["confirmed"].(bool)
+		p, err := plan(withDeleteReceiptMode(ctx, t, args, confirmed), args)
 		if err != nil {
 			return errResult(err), true
 		}
 		if p.Execute == nil {
 			return p.answer, p.answerErr
 		}
-		t, _ := r.Lookup(name)
-		confirmed, _ := args["confirmed"].(bool)
 		previewToken, _ := args["preview_token"].(string)
 		var priorSig string
 		var hasPriorSig bool
@@ -226,7 +226,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if tr != nil {
 			tr.executed = true
 		}
-		text, isErr := p.Execute(ctx)
+		text, isErr := p.Execute(withDeleteReceiptMode(ctx, t, args, true))
 		if isErr && context.Cause(ctx) == errDeleteDeadline && callSent(ctx) {
 			text = deleteDeadlineAnswer(name, args, text)
 		}
@@ -245,7 +245,7 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 		// The engine asks at its own gate: the intent is written on the
 		// yes, before the engine writes anything (Caller.ask); a call with
 		// confirmed has it from intended already.
-		var end func(string)
+		var end func(string) string
 		prev := c.consent
 		prevPre := c.preConsent
 		c.preConsent = func() error {
@@ -277,8 +277,11 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 			c.preConsent = prevPre
 		}()
 		text, isErr := live(c)
+		if isErr {
+			text = r.deleteUncertainAnswer(ctx, name, args, text)
+		}
 		if end != nil {
-			end(text)
+			text = end(text)
 		}
 		return text, isErr
 	}
@@ -293,6 +296,73 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 func isDryRun(ctx context.Context) bool {
 	c := callerOf(ctx)
 	return c != nil && c.DryRun
+}
+
+type deleteReceiptModeKey struct{}
+
+type deleteReceiptMode uint8
+
+const (
+	deleteReceiptWritable deleteReceiptMode = iota
+	deleteReceiptReadOnly
+	deleteReceiptSettleOnly
+)
+
+// withDeleteReceiptMode attaches the local delete-receipt mutation policy for
+// a gated tool call. Unconfirmed preview calls (CLI --dry-run, CLI without
+// --yes, and MCP without confirmed=true) are strictly read-only; CLI --yes
+// without --dry-run may settle receipts only when the plan finishes without
+// asking for consent (p.Execute == nil).
+func withDeleteReceiptMode(ctx context.Context, t Tool, args map[string]any, confirmed bool) context.Context {
+	if isDryRun(ctx) {
+		return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptReadOnly)
+	}
+	if !confirmed && NeedsConsent(t, args) {
+		if c := callerOf(ctx); c != nil && c.consented() {
+			return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptSettleOnly)
+		}
+		return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptReadOnly)
+	}
+	return context.WithValue(ctx, deleteReceiptModeKey{}, deleteReceiptWritable)
+}
+
+func deleteReceiptModeOf(ctx context.Context) deleteReceiptMode {
+	if isDryRun(ctx) {
+		return deleteReceiptReadOnly
+	}
+	mode, _ := ctx.Value(deleteReceiptModeKey{}).(deleteReceiptMode)
+	return mode
+}
+
+// deleteReceiptReadOnlyInPreview reports whether a delete planner must leave
+// local delete receipts and generation files untouched on disk.
+func deleteReceiptReadOnlyInPreview(ctx context.Context, settledWithoutPrompt bool) bool {
+	switch deleteReceiptModeOf(ctx) {
+	case deleteReceiptReadOnly:
+		return true
+	case deleteReceiptSettleOnly:
+		return !settledWithoutPrompt
+	default:
+		return false
+	}
+}
+
+// createReceiptReadOnly reports whether an unconfirmed preview call must leave
+// local create receipts, locks, and observed/visibility files untouched on disk.
+// CLI --dry-run, CLI without --yes, and MCP without confirmed=true are strictly
+// read-only; CLI --yes and confirmed=true may acquire create locks and settle
+// observed receipts.
+func createReceiptReadOnly(ctx context.Context, t Tool, args map[string]any, confirmed bool) bool {
+	if isDryRun(ctx) {
+		return true
+	}
+	if !confirmed && NeedsConsent(t, args) {
+		if c := callerOf(ctx); c != nil && c.consented() {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // intended is the handler of a tool that takes consent, under its intent:
@@ -343,6 +413,12 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			ctx = withConfirmAttempted(ctx)
 		}
 		dryRun := !confirmed && isDryRun(ctx)
+		readOnlyPreview := networkCreate(t.Name) && createReceiptReadOnly(ctx, t, args, confirmed)
+		if readOnlyPreview {
+			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
+				own.readOnlyPreview = true
+			}
+		}
 		var decision string
 		var guarded bool
 		var reservation *networkReservation
@@ -358,15 +434,28 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				ctx = resCtx
 			}
 		}
-		if networkCreate(t.Name) && r.newEngine != nil && !dryRun {
-			var err error
-			reservation, err = r.reserveNetwork(ctx, t.Name, args)
-			if err != nil {
-				return r.networkPreflightError(ctx, t.Name, args, err), true
+		if networkCreate(t.Name) && r.newEngine != nil {
+			if readOnlyPreview {
+				ro, err := r.reserveNetworkReadOnly(ctx, t.Name, args, dryRun)
+				if err != nil {
+					return r.networkPreflightError(ctx, t.Name, args, err), true
+				}
+				if ro != nil {
+					reservation = ro
+					defer reservation.release()
+					decision = reservation.review(ctx, r, args, token, confirmed, next)
+					guarded = true
+				}
+			} else {
+				var err error
+				reservation, err = r.reserveNetwork(ctx, t.Name, args)
+				if err != nil {
+					return r.networkPreflightError(ctx, t.Name, args, err), true
+				}
+				defer reservation.release()
+				decision = reservation.review(ctx, r, args, token, confirmed, next)
+				guarded = true
 			}
-			defer reservation.release()
-			decision = reservation.review(ctx, r, args, token, confirmed, next)
-			guarded = true
 		} else if !dryRun {
 			decision, guarded = r.retryByID(ctx, t, args, token, confirmed, next)
 		}
@@ -390,6 +479,9 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 			}
 			if !dryRun {
 				r.settleHeld(ctx, t.Name, args, text)
+				if !isErr {
+					text = r.settleConfirmedDelete(ctx, t.Name, args, text)
+				}
 				if !guarded {
 					text = r.questionNamesTheCut(ctx, t.Name, args, text)
 				}
@@ -445,13 +537,13 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// record would take the place of the first and move the start
 		// the limit of the repeats counts from («Риск», conclusion 177,
 		// У7).
-		var end func(string)
+		var end func(string) string
 		if held, goesOn := r.goesOn(ctx, t.Name, args); goesOn {
 			if madeLock != nil {
 				_ = madeLock.Close()
 				madeLock = nil
 			}
-			end = func(answer string) { cutSendOf(ctx, held, answer) }
+			end = func(answer string) string { cutSendOf(ctx, held, answer); return answer }
 		} else {
 			var err error
 			intentCtx := ctx
@@ -474,7 +566,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		returned := false
 		defer func() {
 			if !returned {
-				end(toJSON(map[string]any{"status": "error", "reason": clierrors.ReasonInterrupted,
+				_ = end(toJSON(map[string]any{"status": "error", "reason": clierrors.ReasonInterrupted,
 					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}))
 			}
 		}()
@@ -485,8 +577,10 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// that never left.
 		if err := httpretry.WriteRefused(ctx); err != nil {
 			text, isErr = errResult(r.intentWriteError(t.Name, err)), true
+		} else if isErr {
+			text = r.deleteUncertainAnswer(ctx, t.Name, args, text)
 		}
-		end(text)
+		text = end(text)
 		// A held record the call names by another argument than its step
 		// (a name, where the record has the id).
 		r.settleHeld(ctx, t.Name, args, text)

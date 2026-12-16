@@ -282,7 +282,7 @@ func TestDiskRecordAmbiguousIdentity(t *testing.T) {
 		t.Fatal(got)
 	}
 	in := intent.Intent{Tool: "disk_delete", Target: "disk_id=" + resMine, ProjectID: ownProject, Key: e.Maker(), KeyFingerprint: "different-fingerprint"}
-	detail, closed, _ := r.checkPending(t.Context(), in, e, "")
+	detail, closed, _, _ := r.checkPending(t.Context(), in, e, "")
 	if closed || !strings.Contains(detail, "not checked") || len(f.log()) != 0 {
 		t.Fatalf("reads=%v closed=%v detail=%q", f.log(), closed, detail)
 	}

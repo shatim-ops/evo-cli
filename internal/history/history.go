@@ -266,8 +266,10 @@ func liveMask(lines []Line, byProject bool) []bool {
 	type receipt struct{ id, project string }
 	last := map[receipt]int{}
 	type mark struct {
-		i       int
-		project string
+		i        int
+		project  string
+		intentID string
+		outcome  string
 	}
 	held := map[string][]mark{} // created or found, not gone yet
 	gone := map[string][]mark{} // deleted, already_deleted, not_found
@@ -304,9 +306,22 @@ func liveMask(lines []Line, byProject bool) []bool {
 		k := key(l)
 		switch l.Outcome {
 		case Created, Found:
-			held[k] = append(held[k], mark{i, l.ProjectID})
+			replaced := false
+			if l.IntentID != "" {
+				for idx := range held[k] {
+					h := held[k][idx]
+					if h.intentID == l.IntentID && h.outcome == l.Outcome && h.project == l.ProjectID {
+						held[k][idx].i = i
+						replaced = true
+						break
+					}
+				}
+			}
+			if !replaced {
+				held[k] = append(held[k], mark{i: i, project: l.ProjectID, intentID: l.IntentID, outcome: l.Outcome})
+			}
 		case Deleted, AlreadyDeleted, NotFound:
-			gone[k] = append(gone[k], mark{i, l.ProjectID})
+			gone[k] = append(gone[k], mark{i: i, project: l.ProjectID})
 			kept := held[k][:0]
 			for _, h := range held[k] {
 				if !sameProject(h.project, l.ProjectID) {

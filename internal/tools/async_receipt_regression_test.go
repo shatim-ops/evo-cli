@@ -1288,7 +1288,7 @@ func TestReceiptRead_SizeLimitAndContextCancel(t *testing.T) {
 		t.Fatalf("ReadFileNoFollowLimit err = %v, want ErrFileTooLarge", err)
 	}
 
-	// 2. Oversized receipt file in deleting/ fails closed in loadStandaloneDeleteLocked.
+	// 2. Oversized receipt file in deleting/ fails closed in loadStandaloneDeleteWithPolicy.
 	r := waitingRegistry(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		rec := httptest.NewRecorder()
 		rec.Header().Set("Content-Type", "application/json")
@@ -1308,8 +1308,8 @@ func TestReceiptRead_SizeLimitAndContextCancel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(networkDeleteDir(root), fileKey), make([]byte, maxReceiptFileBytes+128), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, loadErr := r.loadStandaloneDeleteLocked(context.Background(), root, true, eng, raProject, "vpc_route_create", target, resMine); !errors.Is(loadErr, config.ErrFileTooLarge) {
-		t.Fatalf("loadStandaloneDeleteLocked err = %v, want ErrFileTooLarge", loadErr)
+	if _, _, _, loadErr := r.loadStandaloneDeleteWithPolicy(context.Background(), root, true, eng, raProject, "vpc_route_create", target, resMine, false); !errors.Is(loadErr, config.ErrFileTooLarge) {
+		t.Fatalf("loadStandaloneDeleteWithPolicy err = %v, want ErrFileTooLarge", loadErr)
 	}
 
 	// 3. Cancelled context stops directory scanning immediately.
