@@ -214,10 +214,38 @@ func TestWorkflows_CIOncePerChange(t *testing.T) {
 			t.Errorf("ci: no %s", ev)
 		}
 	}
-	wantCancel := "${{github.event_name=='pull_request'||(github.event_name=='workflow_dispatch'&&github.ref!='refs/heads/main'&&github.ref!='refs/heads/release/1.10-integration')}}"
+	wantCancel := "${{github.event_name=='pull_request'||(github.event_name=='workflow_dispatch'&&startsWith(github.ref,'refs/heads/')&&github.ref!='refs/heads/main'&&!startsWith(github.ref,'refs/heads/release/'))}}"
 	if !strings.Contains(w.Concurrency.Group, "github.ref") ||
 		strings.ReplaceAll(w.Concurrency.CancelInProgress, " ", "") != wantCancel {
-		t.Errorf("ci: concurrency %+v, want a group per ref that cancels on pull_request and non-release workflow_dispatch only", w.Concurrency)
+		t.Errorf("ci: concurrency %+v, want a group per ref that cancels only on pull_request and non-main/non-release branch workflow_dispatch (never tags or release/*)", w.Concurrency)
+	}
+	// Verify truth table of the exact cancel-in-progress rule so tags,
+	// main, release/* branches, push, schedule and workflow_call never cancel.
+	evalCancel := func(event, ref string) bool {
+		return event == "pull_request" ||
+			(event == "workflow_dispatch" &&
+				strings.HasPrefix(ref, "refs/heads/") &&
+				ref != "refs/heads/main" &&
+				!strings.HasPrefix(ref, "refs/heads/release/"))
+	}
+	for _, tc := range []struct {
+		event string
+		ref   string
+		want  bool
+	}{
+		{"pull_request", "refs/pull/2960/merge", true},
+		{"workflow_dispatch", "refs/heads/shatim-ops/feature", true},
+		{"workflow_dispatch", "refs/tags/v1.10.0", false},
+		{"workflow_dispatch", "refs/heads/main", false},
+		{"workflow_dispatch", "refs/heads/release/1.10-integration", false},
+		{"workflow_dispatch", "refs/heads/release/1.11", false},
+		{"push", "refs/heads/main", false},
+		{"workflow_call", "refs/tags/v1.10.0", false},
+		{"schedule", "refs/heads/main", false},
+	} {
+		if got := evalCancel(tc.event, tc.ref); got != tc.want {
+			t.Errorf("ci: cancel-in-progress(%s, %s) = %v, want %v", tc.event, tc.ref, got, tc.want)
+		}
 	}
 	wantTimeout := "-timeout ${{ (matrix.os == 'macos-latest' || matrix.os == 'windows-latest') && '30m' || '20m' }}"
 	var gotestSteps int
