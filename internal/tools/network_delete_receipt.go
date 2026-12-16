@@ -2532,6 +2532,10 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 	state := r.readDeleteOperation(ctx, mc)
 	if state == deleteRefused {
 		previous := mc.withoutDelete()
+		if deleteReceiptModeOf(ctx) == deleteReceiptReadOnly {
+			d.made = previous
+			return "", true
+		}
 		if !d.replaceLocked(&previous) {
 			return safeRetryStop(false), false
 		}
@@ -2550,6 +2554,11 @@ func (r *Registry) pendingNetworkDelete(ctx context.Context, d *networkDeletion,
 			return deleteProgress(mc, listedID, "waiting"), false
 		}
 		if gone {
+			if deleteReceiptModeOf(ctx) == deleteReceiptReadOnly {
+				d.before = nil
+				d.made = madeCall{}
+				return "", false
+			}
 			if !d.replaceLocked(nil) {
 				return safeRetryStop(false), false
 			}

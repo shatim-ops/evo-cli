@@ -5,6 +5,7 @@
 package pager
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -129,6 +130,46 @@ func TestNoNewItemsRussianParameterNames(t *testing.T) {
 			}
 			if strings.Contains(err.Message, "токен страницы") {
 				t.Errorf("message mixes offset with translated token phrase: %q", err.Message)
+			}
+		})
+	}
+}
+
+func TestD119_ObjectPageRejectsUnprovenErrorPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		strict bool
+		wantOK bool
+	}{
+		{"empty protobuf object non-strict", `{}`, false, true},
+		{"empty protobuf object strict", `{}`, true, true},
+		{"cursor only strict", `{"nextPageToken":"p2"}`, true, true},
+		{"empty array with null error strict", `{"records":[],"error":null,"code":0,"message":""}`, true, true},
+		{"http 200 message non-strict", `{"message":"catalog temporarily unavailable"}`, false, false},
+		{"http 200 message strict", `{"message":"catalog temporarily unavailable"}`, true, false},
+		{"http 200 error strict", `{"error":"temporarily unavailable"}`, true, false},
+		{"http 200 code+message strict", `{"code":14,"message":"unavailable"}`, true, false},
+		{"unrelated non-empty object strict", `{"other_field":[]}`, true, false},
+		{"empty array with error object non-strict", `{"records":[],"error":{"code":14,"message":"unavailable"}}`, false, false},
+		{"empty array with error object strict", `{"records":[],"error":{"code":14,"message":"unavailable"}}`, true, false},
+		{"empty array with message strict", `{"records":[],"message":"catalog temporarily unavailable"}`, true, false},
+		{"empty array with non-zero code strict", `{"records":[],"code":14}`, true, false},
+		{"empty array with errors list strict", `{"records":[],"errors":[{"message":"partial"}]}`, true, false},
+		{"non-empty array with error object strict", `{"records":[{"id":"r1"}],"error":{"code":14,"message":"partial"}}`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.strict {
+				ctx = WithStrictEmpty(ctx)
+			}
+			rows, next, err := ObjectPageCtx[map[string]any](ctx, []byte(tc.body), "records", "nextPageToken")
+			if tc.wantOK {
+				if err != nil {
+					t.Fatalf("D119: expected valid empty protobuf page for %s, got err=%v", tc.body, err)
+				}
+			} else if rows != nil || next != "" || clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("D119: unproven page %s must fail with API_ERROR, got rows=%v next=%q err=%v", tc.body, rows, next, err)
 			}
 		})
 	}

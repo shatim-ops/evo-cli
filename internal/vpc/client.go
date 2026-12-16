@@ -248,7 +248,7 @@ func (c *Client) listPages(
 		if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
-		page, next, err := pager.ObjectPage[map[string]any](data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
+		page, next, err := pager.ObjectPageCtx[map[string]any](ctx, data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
 		if err != nil {
 			return "", err
 		}

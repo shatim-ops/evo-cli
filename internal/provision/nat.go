@@ -39,8 +39,8 @@ type CreateNATGatewayRequest struct {
 
 // ListNATGateways lists SNAT gateways in a project.
 func (a *CloudRuAdapter) ListNATGateways(ctx context.Context, projectID string) ([]map[string]any, error) {
-	// Every page, as ListDisks.
-	return listRaw(a, ctx, "/api/v1/nat-gateways", projectID, listComplete)
+	// Require the documented {items, total} envelope and complete pagination.
+	return listRaw(a, ctx, "/api/v1/nat-gateways", projectID, listCompleteEnvelope)
 }
 
 // CreateNATGateway creates a SNAT gateway and returns the raw API object (its

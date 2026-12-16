@@ -208,6 +208,11 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			return nil, invalidListPage(path)
 		}
 		if envStatus == listEnvelopeOK && page.Items != nil {
+			if shape == listCompleteEnvelope {
+				if err := pager.RejectPageErrorFields(body, "items", "total", "offset"); err != nil {
+					return nil, pager.Named(path, err)
+				}
+			}
 			// The ids of the page, to drop items already read: a server
 			// that ignores offset answers the first page again and again
 			// (QA-9: 300 items, 100 distinct).

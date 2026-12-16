@@ -6,10 +6,13 @@ package tools
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -491,6 +495,128 @@ func TestDoctor_BackupCreate_IncompleteEvidenceAndUUIDCase(t *testing.T) {
 			pending := intent.Pending(dir)
 			if len(pending) != tc.wantPending {
 				t.Errorf("pending intents = %d, want %d", len(pending), tc.wantPending)
+			}
+		})
+	}
+}
+
+// secret_create on HTTP 408 must return API_ERROR with neutral unknown-outcome
+// wording, keep the pending intent open, and never leak the secret value (plain
+// or base64) into the tool response, receipt, or local journal files.
+func TestSecretCreate_HTTP408(t *testing.T) {
+	oldLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(oldLang) })
+
+	const secretVal = "top-secret-408-canary-value-9f8e7d"
+	secretB64 := base64.StdEncoding.EncodeToString([]byte(secretVal))
+
+	cases := []struct {
+		name    string
+		lang    string
+		wantSub []string
+		forbid  []string
+	}{
+		{
+			name:    "en",
+			lang:    i18n.EN,
+			wantSub: []string{"408", "outcome is unknown"},
+			forbid:  []string{"refused", "rejected", "отклонил запрос", "Отказ"},
+		},
+		{
+			name:    "ru",
+			lang:    i18n.RU,
+			wantSub: []string{"408", "исход операции неизвестен"},
+			forbid:  []string{"отклонил запрос", "Отказ", "refused", "rejected"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			root := t.TempDir()
+			var posts atomic.Int32
+
+			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/v2/secret":
+					_, _ = rec.WriteString(`{"secrets":[]}`)
+				case req.Method == http.MethodPost && req.URL.Path == "/v2/secret":
+					posts.Add(1)
+					rec.WriteHeader(http.StatusRequestTimeout)
+					_, _ = rec.WriteString(`{"message":"request timeout"}`)
+				default:
+					rec.WriteHeader(http.StatusNotFound)
+				}
+				return rec.Result(), nil
+			})
+			old := httpretry.DefaultBase
+			httpretry.DefaultBase = rt
+			t.Cleanup(func() { httpretry.DefaultBase = old })
+
+			r := New(func(map[string]any) (*engine.Engine, error) {
+				return &engine.Engine{
+					Config:   config.Config{ProjectID: raProject, KeyID: "k", Secret: "s"},
+					Auth:     staticToken{},
+					Printer:  output.NewWithWriter(ioDiscard{}, output.ModeText, false),
+					StateDir: root,
+				}, nil
+			})
+			r.SetStateDir(root)
+
+			m, text, isErr := callNamed(t, r, "secret_create", map[string]any{
+				"path":      "app/db",
+				"value":     secretVal,
+				"confirmed": true,
+			})
+			if !isErr {
+				t.Fatalf("expected error on HTTP 408, got success: %s", text)
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("POST count = %d, want 1", posts.Load())
+			}
+			if m["status"] != "error" || m["reason"] != clierrors.CodeAPIError {
+				t.Fatalf("status=%v reason=%v, want error / %s (text=%s)", m["status"], m["reason"], clierrors.CodeAPIError, text)
+			}
+			full := stringArg(m, "error") + "\n" + stringArg(m, "hint") + "\n" + stringArg(m, "warning")
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(strings.ToLower(full), strings.ToLower(sub)) {
+					t.Errorf("408 response missing %q:\n%s", sub, text)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(full, bad) {
+					t.Errorf("408 response must not contain %q:\n%s", bad, text)
+				}
+			}
+			if strings.Contains(text, secretVal) || strings.Contains(text, secretB64) {
+				t.Fatalf("secret value leaked into response: %s", text)
+			}
+
+			pending := intent.Pending(intent.Dir(root))
+			if len(pending) != 1 || pending[0].Tool != "secret_create" || !pending[0].Sent || !pending[0].Ended {
+				t.Fatalf("pending intents = %+v, want 1 ended sent secret_create intent", pending)
+			}
+
+			// Verify neither raw secret nor base64 payload leaked into any file
+			// in the state directory (intent receipts or history journal).
+			err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					return readErr
+				}
+				content := string(data)
+				if strings.Contains(content, secretVal) || strings.Contains(content, secretB64) {
+					t.Errorf("secret value leaked into local file %s", path)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("walk state dir: %v", err)
 			}
 		})
 	}

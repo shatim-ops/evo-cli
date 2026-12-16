@@ -53,6 +53,11 @@ func TestDoctorRequiresUniqueCreateName(t *testing.T) {
 }
 
 // Run the record checks against the supplied list, with one pending intent.
+func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID string) {
+	found, settled, listedID, _, _ = r.checkListedResourceDetail(ctx, in, active, "")
+	return found, settled, listedID
+}
+
 func doctorCheckWithList(t *testing.T, r *Registry, list, reply string) DoctorCheck {
 	t.Helper()
 	t.Setenv(config.EnvConfigDir, t.TempDir())

@@ -130,6 +130,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own.hasOpen && own.open.ID == rec.ID {
 			rec.Parties = own.open.Parties
 			rec.Target = own.open.Target
+			rec.SentAt = own.open.SentAt
 		}
 		if eng != nil {
 			if pm := pinnedMaker(ctx, eng); pm != nil && pm.ServiceAccountID != "" {
@@ -722,6 +723,10 @@ type changeRule struct {
 	// observe reports the live ID for the full key and whether the list
 	// was complete enough to establish presence or absence.
 	observe func(context.Context, *Registry, intent.Intent) (map[string]any, bool)
+	// projectScopedObserve marks tools whose observed key (name and shared
+	// catalogue zone) is only unique within a project, so a historical receipt
+	// without project_id must not be settled from the active project's list.
+	projectScopedObserve bool
 	// checkList checks a recorded create against its list when the tool
 	// scopes names to a source resource or requires a specific state
 	// (backup_create: resource_id + resource_type + state == "created", #2517).
@@ -795,7 +800,7 @@ func nameArg(args map[string]any) string { return stringArg(args, "name") }
 var everySendIsAChange = map[string]changeRule{
 	"dns_record_create": {read: "dns_records", made: true, notBilled: true, target: dnsRecordTarget, nameSeparator: "\x00", observe: observedDNSRecord},
 	"vpc_route_create":  {read: "vpc_routes", made: true, target: vpcRouteTarget, observe: observedVPCRoute},
-	"snat_create":       {read: "snat_list", made: true, target: snatTarget, observe: observedGateway},
+	"snat_create":       {read: "snat_list", made: true, projectScopedObserve: true, target: snatTarget, observe: observedGateway},
 	// A reboot has no «already»: the VM runs before it and after it
 	// (docs/internal/briefs/ops-wave-1.md §5).
 	"vm_reboot": {read: "vm_get", target: vmTarget("vm_reboot")},
@@ -997,10 +1002,11 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 		// What the cut call made is listed: its outcome is read, the
 		// record closes, and nobody is asked about it.
 		if everySendIsAChange[name].made {
-			if _, listed, id := r.checkByList(ctx, in, in.ProjectID); listed {
-				intent.Close(in, settledOutcome(in, id))
-				forgetPending(ctx)
-				continue
+			if _, listed, id, row := r.checkListedResourceObserved(ctx, in, in.ProjectID, ""); listed {
+				if r.settleObservedIntent(in, id, row, eng) {
+					forgetPending(ctx)
+					continue
+				}
 			}
 		}
 		// The resource tells the outcome (settledBy): made — the record
@@ -1572,16 +1578,23 @@ func (r *Registry) PendingNotes(root string) []string {
 	return notes
 }
 
+// PendingNotesReadOnly returns the same notes as PendingNotes without
+// cleaning up abandoned unsent receipts or creating lock files on disk.
+func (r *Registry) PendingNotesReadOnly(root string) []string {
+	notes, _, _ := r.selectPending(root, nil, callResource{}, nil, nil, true)
+	return notes
+}
+
 // pendingNotes are PendingNotes without the records of the ids own, and
 // whether any was left out.
 func (r *Registry) pendingNotes(root string, own []string, call callResource) (notes []string, leftOut bool) {
-	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil)
+	notes, leftOut, _ = r.selectPending(root, own, call, nil, nil, false)
 	return notes, leftOut
 }
 
 type pendingRecordID struct{ dir, id string }
 
-func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
+func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool, readOnly bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
 	engineFor := func(in intent.Intent) *engine.Engine {
@@ -1598,7 +1611,13 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
-	for _, in := range r.pendingIntents(root) {
+	var records []intent.Intent
+	if readOnly {
+		records = r.pendingIntentsReadOnly(root)
+	} else {
+		records = r.pendingIntents(root)
+	}
+	for _, in := range records {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
 			continue
@@ -1683,6 +1702,16 @@ func (r *Registry) pendingIntents(root string) []intent.Intent {
 	var out []intent.Intent
 	for _, dir := range intent.Dirs(root) {
 		out = append(out, intent.PendingFor(dir, r.admitRecordProject)...)
+	}
+	return out
+}
+
+// pendingIntentsReadOnly reads pending intents without cleaning up abandoned
+// unsent receipts or creating lock files on disk.
+func (r *Registry) pendingIntentsReadOnly(root string) []intent.Intent {
+	var out []intent.Intent
+	for _, dir := range intent.Dirs(root) {
+		out = append(out, intent.PendingForReadOnly(dir, r.admitRecordProject)...)
 	}
 	return out
 }
@@ -1778,8 +1807,8 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 	// Every call of the tool is one more change: the same call again does
 	// not settle the record, it changes the resource a second time.
 	if read := everySendIsAChange[in.Tool].read; read != "" {
-		return head + i18n.Tf(" — %s shows it; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
-			" — его показывает %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool), false
+		return head + i18n.Tf(" — check the result with %s; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
+			" — проверьте результат через %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool), false
 	}
 	// A delete addressed by id is not looked up in the list of the call's
 	// project, which does not tell a deleted resource from one of another
@@ -1834,19 +1863,27 @@ func deleteByID(in intent.Intent) (a idArg, k *ownerKind, id string, ok bool) {
 // its outcome is now known (the record closes): a delete of a resource
 // addressed by id is checked by a read of that id (checkByID), any other
 // by the list of what it names (checkByList).
-func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string) {
+func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engine.Engine, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
 	_, k, id, byID := deleteByID(in)
 	if r.projectBound {
 		// Disk cards verify the key for both diagnostics in readSkipOf.
 		if in.InFlight() || (k != kindDisk && !in.SameMaker(eng.Maker(), makerFingerprint(eng))) {
-			return "", false, ""
+			return "", false, "", nil
 		}
 		ctx = withCallProject(ctx, in.ProjectID)
 	}
 	if byID {
-		return r.checkByID(ctx, in, k, id, eng)
+		found, settled, listedID = r.checkByID(ctx, in, k, id, eng)
+		return found, settled, listedID, nil
 	}
-	return r.checkListedResource(ctx, in, eng.Config.ProjectID, recordedVMID)
+	return r.checkListedResourceObserved(ctx, in, eng.Config.ProjectID, recordedVMID)
+}
+
+func settledRecordSuffix(ctx context.Context) string {
+	if isDryRun(ctx) {
+		return i18n.T("; dry-run: record remains open", "; dry-run: запись оставлена открытой")
+	}
+	return i18n.T("; the record is closed", "; запись закрыта")
 }
 
 // checkByID checks a cut delete of the resource id by reading it by id
@@ -1875,8 +1912,8 @@ func (r *Registry) checkByID(ctx context.Context, in intent.Intent, k *ownerKind
 		return i18n.Tf("%s %s is still there (status %s): the delete did not take effect, or is still going — run doctor again, or the same %s",
 			"%s %s ещё есть (статус %s): удаление не прошло или ещё идёт — повторите doctor или тот же %s", k.what, what, quoteCloud(status), tool), false, ""
 	case isGone:
-		return i18n.Tf("the read of %s %s by id, with the key that sent the delete, answers that it is not there: the delete took effect; the record is closed",
-			"чтение ресурса «%s» %s по id ключом, который отправил удаление, отвечает, что его нет: удаление прошло; запись закрыта", k.what, what), true, ""
+		return i18n.Tf("the read of %s %s by id, with the key that sent the delete, answers that it is not there: the delete took effect%s",
+			"чтение ресурса «%s» %s по id ключом, который отправил удаление, отвечает, что его нет: удаление прошло%s", k.what, what, settledRecordSuffix(ctx)), true, ""
 	}
 	reason, _, _ := errReason(err, nil)
 	return i18n.Tf("could not read %s %s by id (%s): not checked — run doctor again",
@@ -1956,49 +1993,63 @@ func readSkipOf(k *ownerKind, key *state.Maker, fingerprint string, eng *engine.
 	return readSent
 }
 
-// checkByList settles a create by its recorded VM ID or a unique name
-// in the declared list. A delete is settled when its target is absent.
-func (r *Registry) checkByList(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID string) {
-	found, settled, listedID, _ = r.checkListedResourceStatus(ctx, in, active, "")
-	return found, settled, listedID
-}
-
+// checkByListWithStatus settles a create by its recorded VM ID or a unique
+// name in the declared list and returns its status. A delete is settled when
+// its target is absent.
 func (r *Registry) checkByListWithStatus(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID, listedStatus string) {
-	return r.checkListedResourceStatus(ctx, in, active, "")
+	found, settled, listedID, listedStatus, _ = r.checkListedResourceDetail(ctx, in, active, "")
+	return found, settled, listedID, listedStatus
 }
 
-func (r *Registry) checkListedResource(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string) {
-	found, settled, listedID, _ = r.checkListedResourceStatus(ctx, in, active, recordedVMID)
-	return found, settled, listedID
+func (r *Registry) checkListedResourceObserved(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
+	found, settled, listedID, _, row = r.checkListedResourceDetail(ctx, in, active, recordedVMID)
+	return found, settled, listedID, row
 }
 
-func (r *Registry) checkListedResourceStatus(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID, listedStatus string) {
+func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID, listedStatus string, row map[string]any) {
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
-	if in.ProjectID != "" && active != "" && in.ProjectID != active {
-		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", ""
+	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
+		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", "", nil
 	}
-	if checkList := everySendIsAChange[in.Tool].checkList; checkList != nil {
+	rule := everySendIsAChange[in.Tool]
+	if checkList := rule.checkList; checkList != nil {
 		if active != "" {
 			ctx = withCallProject(ctx, active)
 		}
 		found, settled, listedID = checkList(ctx, r, in)
-		return found, settled, listedID, ""
+		return found, settled, listedID, "", nil
 	}
-	if observe := everySendIsAChange[in.Tool].observe; observe != nil {
+	if observe := rule.observe; observe != nil {
+		// When the observed resource key is scoped to a project rather than a
+		// globally unique parent ID, a historical receipt without project_id
+		// cannot be attributed to the active project from the list alone.
+		if rule.projectScopedObserve && projectscope.Canonical(in.ProjectID) == "" {
+			return i18n.Tf("the record does not specify a project: check %s in the original project before closing it",
+				"в записи не указан проект: проверьте %s в исходном проекте перед закрытием", quoteCloud(rule.read)), false, "", "", nil
+		}
 		if active != "" {
 			ctx = withCallProject(ctx, active)
 		}
-		row, _ := observe(ctx, r, in)
+		row, _ = observe(ctx, r, in)
 		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && id != in.AcceptedID || recordedVMID != "" && id != recordedVMID {
-			return "", false, "", ""
+			return "", false, "", "", nil
 		}
 		list := decls[in.Tool].Created.list
 		st := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
-		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, st
+		if isDryRun(ctx) {
+			return i18n.Tf("%s lists the resource with ID %s (dry-run: record remains open).",
+				"%s показывает ресурс с ID %s (dry-run: запись оставлена открытой).", list, quoteCloud(id)), true, id, st, row
+		}
+		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, st, row
 	}
+	found, settled, listedID, listedStatus = r.checkListedResourceFallback(ctx, in, recordedVMID)
+	return found, settled, listedID, listedStatus, nil
+}
+
+func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.Intent, recordedVMID string) (found string, settled bool, listedID, listedStatus string) {
 	c, isCreate := createdOf(in.Tool)
 	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)
@@ -2092,14 +2143,14 @@ func (r *Registry) checkListedResourceStatus(ctx context.Context, in intent.Inte
 		}
 		return detail, false, "", ""
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || listed == wantedID):
-		return i18n.Tf("%s lists %s%s: the create took effect; the record is closed", "%s показывает %s%s: создание прошло; запись закрыта", c.list, quoteCloud(listedName), idPart(listed)), true, listed, matchedStatus
+		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", c.list, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed, matchedStatus
 	case recordedVMID != "":
 		return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
 			"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, "", ""
 	case isCreate:
 		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, "", ""
 	case matches == 0:
-		return i18n.Tf("%s no longer lists %s: the delete took effect; the record is closed", "%s больше не показывает %s: удаление прошло; запись закрыта", c.list, quoteCloud(targetID)), true, "", ""
+		return i18n.Tf("%s no longer lists %s: the delete took effect%s", "%s больше не показывает %s: удаление прошло%s", c.list, quoteCloud(targetID), settledRecordSuffix(ctx)), true, "", ""
 	}
 	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, "", ""
 }
@@ -2159,8 +2210,8 @@ func checkBackupCreateList(ctx context.Context, r *Registry, in intent.Intent) (
 		}
 		idPart := i18n.Tf(" (id %s)", " (id %s)", quoteCloud(listed))
 		if strings.ToLower(strings.TrimSpace(listedState)) == "created" {
-			return i18n.Tf("backup_list lists %s%s: the create took effect; the record is closed",
-				"backup_list показывает %s%s: создание прошло; запись закрыта", quoteCloud(in.Name), idPart), true, listed
+			return i18n.Tf("backup_list lists %s%s: the create took effect%s",
+				"backup_list показывает %s%s: создание прошло%s", quoteCloud(in.Name), idPart, settledRecordSuffix(ctx)), true, listed
 		}
 		st := strings.TrimSpace(listedState)
 		switch strings.ToLower(st) {
@@ -2287,7 +2338,7 @@ func (r *Registry) notePending(ctx context.Context, answer string, own []string,
 	if c, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok {
 		kept = c.kept
 	}
-	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept)
+	notes, deferred, delivered := r.selectPending(root, own, call, n.shown, kept, isReadOnlyPreview(ctx))
 	answer, _ = withNotes(answer, notes)
 	n.done = !deferred
 	if r.projectBound && deferred {
