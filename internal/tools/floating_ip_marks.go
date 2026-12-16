@@ -311,8 +311,12 @@ func plannedBootFloatingIP(ctx context.Context, eng *engine.Engine, projectID, v
 // provision continues an already recorded creating VM (same rule as
 // AssignFloatingIPNamed / giveFloatingIP).
 func plannedAdoptedFloatingIP(ctx context.Context, eng *engine.Engine, projectID, vmID, vmName, recordedFIPID string) engine.BootFIPPreview {
+	return plannedAdoptedFloatingIPWithBase(ctx, eng, projectID, vmID, vmName, recordedFIPID, "")
+}
+
+func plannedAdoptedFloatingIPWithBase(ctx context.Context, eng *engine.Engine, projectID, vmID, vmName, recordedFIPID, fipBase string) engine.BootFIPPreview {
 	sf, receiptProject := receiptSnapshot(ctx, eng, projectID)
-	return eng.InspectVMFloatingIP(ctx, projectID, receiptProject, vmID, vmName, recordedFIPID, sf)
+	return eng.InspectVMFloatingIPWithBase(ctx, projectID, receiptProject, vmID, vmName, recordedFIPID, fipBase, sf)
 }
 
 func receiptSnapshot(ctx context.Context, eng *engine.Engine, projectID string) (*state.File, string) {
@@ -337,6 +341,7 @@ func receiptSnapshot(ctx context.Context, eng *engine.Engine, projectID string) 
 type deployApplyFIPPlan struct {
 	Name           string
 	ID             string
+	TargetVMID     string
 	Reused         bool
 	OmitPreviewKey bool
 	Ask            *floatingip.AskError
@@ -394,7 +399,13 @@ func settleStateForTarget(sf *state.File, projectID, vmName, targetVMID string) 
 // rules as deployplan.ApplyWithOptions and deployplan.ensureFloatingIP.
 // When forExecute is false (preview) and there are no local receipts, local
 // target VMs, or AttachFIPID, no cloud call is made.
-func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, forExecute bool) deployApplyFIPPlan {
+func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, forExecute bool) (res deployApplyFIPPlan) {
+	targetVMID := continuedID
+	defer func() {
+		if res.TargetVMID == "" {
+			res.TargetVMID = targetVMID
+		}
+	}()
 	base := provision.FitName(plan.VM.Name, "-fip")
 	sf, receiptProject := receiptSnapshot(ctx, eng, plan.ProjectID)
 	owned := folderVMs(eng)
@@ -437,7 +448,6 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		eng.Cloud.SetToken(tok.Value)
 	}
 
-	targetVMID := continuedID
 	targetIfaceID := ""
 	if targetVMID == "" && (len(pendingAttempts) > 0 || forExecute || hasLocalCandidate || len(allMarks) > 0) {
 		// Read the project's VM list at most once under the caller-bounded

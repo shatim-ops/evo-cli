@@ -35,6 +35,10 @@ type DeploymentRecord struct {
 	// instead of creating a new floating IP.
 	FloatingIPConflict    bool `json:"floating_ip_conflict,omitempty"`
 	FloatingIPUnconfirmed bool `json:"floating_ip_unconfirmed,omitempty"` // held/boot FIP binding not yet verified on this VM
+	// PlannedFloatingIP records the floating IP selection agreed in preview
+	// before a creating VM was paused (wait=false or call budget) without an
+	// upfront floating IP (for example after an upfront reserve refusal).
+	PlannedFloatingIP *PlannedFloatingIP `json:"planned_floating_ip,omitempty"`
 	// A legacy receipt that was ambiguous stays pending across empty lists.
 	LegacyFloatingIPPending bool `json:"legacy_floating_ip_pending,omitempty"`
 	// Each entry records the human's independent evidence for one exact receipt.
@@ -122,6 +126,15 @@ type DeploymentRecord struct {
 	vmAccessIntent               string
 	vmAccessPlanID               string
 	floatingIPOwnedExplicitFalse bool
+}
+
+// PlannedFloatingIP records the floating IP choice agreed in preview before
+// a creating provision VM was paused without a reserved FloatingIPID.
+type PlannedFloatingIP struct {
+	Name   string `json:"name,omitempty"`
+	ID     string `json:"id,omitempty"`
+	Reused bool   `json:"reused,omitempty"`
+	Base   string `json:"base,omitempty"`
 }
 
 // ExplicitForeignFloatingIP reports that the record explicitly marks its

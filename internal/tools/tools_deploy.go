@@ -631,8 +631,10 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	var deployApplyAsk *floatingip.AskError
 	var previewKey, previewSig string
 	var previewDeferCheck bool
+	resumeVMID := stringArg(args, continuedVMArg)
 	if plan.Network.FloatingIP {
-		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, stringArg(args, continuedVMArg), false)
+		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, resumeVMID, false)
+		resumeVMID = firstNonEmptyStr(fip.TargetVMID, resumeVMID)
 		previewToken := stringArg(args, "preview_token")
 		if c := callerOf(ctx); c != nil {
 			if saved, ok := deployplan.LoadFIPPreview(eng.StateDir, plan.PlanID, plan.ProjectID); ok {
@@ -643,10 +645,11 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 					fip.OmitPreviewKey = saved.Sig == fmt.Sprintf("reused|id=%q", saved.ID)
 					fip.Checked = true
 				}
-				wantTok := previewTokenFor(deployApplyPreviewKey(eng, plan), saved.Sig)
-				if previewToken != "" && previewToken == saved.Token && previewToken == wantTok {
+				previewKey := deployApplyPreviewKey(eng, plan)
+				if previewToken != "" && previewToken == saved.Token && validPreviewToken(saved.Token) &&
+					saved.Nonce != "" && saved.Token == previewTokenFor(previewKey, saved.Sig, saved.Nonce) {
 					applySaved()
-					s.rememberPreviewSig(ctx, deployApplyPreviewKey(eng, plan), saved.Sig)
+					s.rememberPreviewToken(ctx, previewKey, saved.Sig, saved.Token, saved.Nonce, saved.ExpiresAt)
 				} else if previewToken == "" && !c.Yes && !fip.Checked && !fip.OmitPreviewKey && saved.Name != "" {
 					applySaved()
 				}
@@ -668,11 +671,13 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
 	}
 	answer := map[string]any{
-		"message": i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
-			"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name),
+		"message":    deployApplyPreviewMessage(plan, resumeVMID),
 		"plan_id":    plan.PlanID,
 		"expires_at": plan.ExpiresAt,
 		"preview":    preview,
+	}
+	if resumeVMID != "" {
+		answer["vm_id"] = resumeVMID
 	}
 	// The address an earlier apply asked for with no answer, not listed
 	// now: the question, with or without consent (D107).
@@ -761,13 +766,17 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			if code == "" || code == clierrors.ReasonGeneral {
 				code = clierrors.CodeAPIError
 			}
+			fields := map[string]any{"plan_id": plan.PlanID}
+			if vmID := firstNonEmptyStr(fip.TargetVMID, continuedID); vmID != "" {
+				fields["vm_id"] = vmID
+			}
 			return errAnswer(clierrors.Wrap(code,
 				i18n.Tf("could not verify floating IP availability before creating VM %s (%s); nothing was created",
 					"не удалось проверить доступность floating IP до создания ВМ %s (%s); ничего не создано",
 					quoteCloud(plan.VM.Name), code),
 				i18n.Tf("The plan %s was kept: retry deploy_apply with the same plan_id once the cloud API is reachable.",
 					"План %s сохранён: повторите deploy_apply с тем же plan_id, когда API облака будет доступен.", plan.PlanID),
-				fip.Err), map[string]any{"plan_id": plan.PlanID}), true
+				fip.Err), fields), true
 		}
 		expectedSig, hasExpectedSig := confirmedPreviewSig(ctx)
 		// When an MCP caller invokes deploy_apply(confirmed=true) directly on a
@@ -781,6 +790,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			expectedSig, hasExpectedSig = previewSig, true
 		}
 		if hasExpectedSig && expectedSig != fip.sig() {
+			resumeVMID := firstNonEmptyStr(fip.TargetVMID, continuedID)
 			updated := engine.PlanPreview(plan)
 			if !fip.OmitPreviewKey && fip.Name != "" {
 				updated.Add("floating_ip_name", fip.Name)
@@ -793,19 +803,21 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 				updated.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
 			}
 			out := map[string]any{
-				"status": "confirmation_required",
-				"message": i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
-					"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name),
+				"status":     "confirmation_required",
+				"message":    deployApplyPreviewMessage(plan, resumeVMID),
 				"warning":    fipSelectionChangeWarning(sigFIPName(expectedSig), fip.Name),
 				"plan_id":    plan.PlanID,
 				"expires_at": plan.ExpiresAt,
 				"preview":    updated,
 			}
+			if resumeVMID != "" {
+				out["vm_id"] = resumeVMID
+			}
 			previewKey := deployApplyPreviewKey(eng, plan)
 			if tok := s.resetPreviewSig(ctx, previewKey, fip.sig()); tok != "" {
 				if err := s.persistDeployApplyFIPPreview(ctx, eng, plan, fip, tok); err != nil {
 					s.forgetPreviewToken(ctx, previewKey, tok)
-					return s.deployApplyFIPPreviewPersistError(plan, fip, "", err), true
+					return s.deployApplyFIPPreviewPersistError(plan, fip, resumeVMID, err), true
 				}
 				out["preview_token"] = tok
 				if callerOf(ctx) != nil {
@@ -819,6 +831,21 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		populatePlanState(eng, plan, continuedID)
 	}
 	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show, localKey)
+}
+
+func deployApplyPreviewMessage(plan *deployplan.Plan, vmID string) string {
+	if vmID != "" {
+		return i18n.Tf(
+			"deploy_apply finishes existing VM %s (%s) for plan %s: no new VM is created; it completes the remaining network and setup steps (floating IP, SSH, ports). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
+			"deploy_apply завершает существующую ВМ %s (%s) по плану %s: новая ВМ не создаётся; будут выполнены оставшиеся сетевые и настроечные шаги (floating IP, SSH, порты). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.",
+			quoteCloud(vmID), quoteCloud(plan.VM.Name), plan.PlanID,
+		)
+	}
+	return i18n.Tf(
+		"deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
+		"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.",
+		plan.PlanID, plan.VM.Name,
+	)
 }
 
 func deployApplyPreviewKey(eng *engine.Engine, plan *deployplan.Plan) string {
@@ -846,6 +873,7 @@ func (s *Registry) persistDeployApplyFIPPreview(ctx context.Context, eng *engine
 		ID:         fip.ID,
 		Reused:     fip.Reused,
 		Token:      tok,
+		Nonce:      s.previewTokenNonce(deployApplyPreviewKey(eng, plan), tok),
 		ExpiresAt:  exp,
 	})
 }
@@ -1409,9 +1437,8 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				updated.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
 			}
 			out := map[string]any{
-				"status": "confirmation_required",
-				"message": i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
-					"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name),
+				"status":     "confirmation_required",
+				"message":    deployApplyPreviewMessage(plan, res.VMID),
 				"warning":    fipSelectionChangeWarning(plan.FloatingIPName, updatedFIP.Name),
 				"plan_id":    plan.PlanID,
 				"expires_at": plan.ExpiresAt,
@@ -1448,11 +1475,16 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				detail = i18n.T("no public IP address was confirmed on the VM", "публичный IP-адрес ВМ не подтверждён")
 			}
 			fields["note"] = detail
+			hint := i18n.Tf("The plan %s was kept: check existing floating IPs (list_floating_ips) and call deploy_apply again with the same plan_id to finish the network step.",
+				"План %s сохранён: проверьте существующие floating IP (list_floating_ips) и повторите deploy_apply с тем же plan_id, чтобы завершить сетевой шаг.", planID)
+			if callerOf(ctx) != nil {
+				hint = i18n.Tf("The plan %[1]s was kept: check existing floating IPs ('evo vpc fips') and run 'evo deploy apply %[1]s' again to finish the network step.",
+					"План %[1]s сохранён: проверьте существующие floating IP ('evo vpc fips') и повторите 'evo deploy apply %[1]s', чтобы завершить сетевой шаг.", planID)
+			}
 			return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
 				i18n.Tf("VM %s is running, but its public floating IP could not be attached: %s",
 					"ВМ %s запущена, но публичный floating IP не удалось привязать: %s", quoteCloud(res.VMID), detail),
-				i18n.Tf("The plan %s was kept: check existing floating IPs (list_floating_ips) and call deploy_apply again with the same plan_id to finish the network step.",
-					"План %s сохранён: проверьте существующие floating IP ('evo vpc fips') и повторите deploy_apply с тем же plan_id, чтобы завершить сетевой шаг.", planID)),
+				hint),
 				fields), true
 		}
 		deployplan.Delete(eng.StateDir, planID)

@@ -1221,6 +1221,9 @@ func TestDeployApplyCLIAndMCP_PreviewTTLExpired_ReconfirmBeforeWrite(t *testing.
 	if tok2 == "" {
 		t.Fatalf("step 3 missing preview_token:\n%s", errOut)
 	}
+	if tok2 == tok1 {
+		t.Fatalf("step 3 re-issued the expired token %q instead of a unique new token", tok1)
+	}
 	if got, _ := previewParam(t, env3.Error.Details, "floating_ip_name"); got != "ttl-vm-fip-r1" {
 		t.Fatalf("step 3 floating_ip_name = %#v, want ttl-vm-fip-r1", got)
 	}
@@ -1232,6 +1235,17 @@ func TestDeployApplyCLIAndMCP_PreviewTTLExpired_ReconfirmBeforeWrite(t *testing.
 	}
 	if _, ok := deployplan.LoadFIPPreview(world.dir, plan.PlanID, plan.ProjectID); !ok {
 		t.Fatal("step 3 did not persist refreshed FIPPreview")
+	}
+
+	// Step 3b (T+16m, after tok2 is persisted): replaying the old expired tok1 must
+	// still be strictly rejected with exit 3 and 0 VM/FIP writes.
+	newProcess()
+	code, out, errOut = runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--confirm-preview", tok1, "--yes")
+	if code != clerrors.ExitConfirmationRequired {
+		t.Fatalf("step 3b (old tok1 after tok2 refresh) exit = %d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitConfirmationRequired, out, errOut)
+	}
+	if vmPosts.Load() != 0 || fipPosts.Load() != 0 {
+		t.Fatalf("step 3b (old tok1) sent writes: vm=%d fip=%d", vmPosts.Load(), fipPosts.Load())
 	}
 
 	// Step 4 (T+16m): confirming the refreshed token creates 1 VM and 1 FIP with ttl-vm-fip-r1.

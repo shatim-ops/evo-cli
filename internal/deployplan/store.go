@@ -412,6 +412,7 @@ type FIPPreview struct {
 	ID         string    `json:"id,omitempty"`
 	Reused     bool      `json:"reused,omitempty"`
 	Token      string    `json:"token"`
+	Nonce      string    `json:"nonce,omitempty"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 

@@ -19,11 +19,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -1602,12 +1604,13 @@ func TestPreviewSig_StaleAllDoesNotBlockFreshStatelessConfirm(t *testing.T) {
 
 func TestPreviewTokenFor_ScopedByKeyAndSig(t *testing.T) {
 	sig := `action=create|id=""|fip="qa-vm-fip-r1"`
-	tokA := previewTokenFor("deploy_apply|/dir|proj-1|plan-111111111111|digest-a", sig)
-	tokB := previewTokenFor("deploy_apply|/dir|proj-1|plan-222222222222|digest-b", sig)
-	tokProj := previewTokenFor("deploy_apply|/dir|proj-2|plan-111111111111|digest-a", sig)
-	tokDisk := previewTokenFor("deploy_apply|/dir|proj-1|plan-111111111111|digest-50gb", sig)
-	if tokA == tokB || tokA == tokProj || tokA == tokDisk || tokB == tokProj || tokB == tokDisk || tokProj == tokDisk {
-		t.Fatalf("expected distinct tokens for distinct keys, got A=%q B=%q proj=%q disk=%q", tokA, tokB, tokProj, tokDisk)
+	tokA := previewTokenFor("deploy_apply|/dir|proj-1|plan-111111111111|digest-a", sig, "nonce-1")
+	tokB := previewTokenFor("deploy_apply|/dir|proj-1|plan-222222222222|digest-b", sig, "nonce-1")
+	tokProj := previewTokenFor("deploy_apply|/dir|proj-2|plan-111111111111|digest-a", sig, "nonce-1")
+	tokDisk := previewTokenFor("deploy_apply|/dir|proj-1|plan-111111111111|digest-50gb", sig, "nonce-1")
+	tokReissue := previewTokenFor("deploy_apply|/dir|proj-1|plan-111111111111|digest-a", sig, "nonce-2")
+	if tokA == tokB || tokA == tokProj || tokA == tokDisk || tokB == tokProj || tokB == tokDisk || tokProj == tokDisk || tokA == tokReissue {
+		t.Fatalf("expected distinct tokens for distinct keys/nonces, got A=%q B=%q proj=%q disk=%q reissue=%q", tokA, tokB, tokProj, tokDisk, tokReissue)
 	}
 }
 
@@ -1767,7 +1770,17 @@ type lateFIPCollisionCloud struct {
 	collisionName string
 	otherVMID     string
 	afterCreateVM func()
+	onListFIPs    func(call int)
+	listCalls     atomic.Int32
 	injected      atomic.Bool
+}
+
+func (c *lateFIPCollisionCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	n := int(c.listCalls.Add(1))
+	if c.onListFIPs != nil {
+		c.onListFIPs(n)
+	}
+	return c.faultCloud.ListFloatingIPs(ctx, projectID)
 }
 
 func (c *lateFIPCollisionCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
@@ -1866,6 +1879,29 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 	if createdVMID == "" || driftObj["plan_id"] != plan.PlanID || tok2 == "" {
 		t.Fatalf("late collision answer missing vm_id/plan_id/preview_token: %s", driftText)
 	}
+	assertResumePreview := func(label, raw string, obj map[string]any, wantFIP string) string {
+		t.Helper()
+		stGot, _, gotFIP := previewFloatingIPName(t, raw)
+		if stGot != "confirmation_required" || gotFIP != wantFIP {
+			t.Fatalf("%s = (%q, %q), want (confirmation_required, %q): %s", label, stGot, gotFIP, wantFIP, raw)
+		}
+		if obj["vm_id"] != createdVMID {
+			t.Fatalf("%s vm_id = %v, want %q: %s", label, obj["vm_id"], createdVMID, raw)
+		}
+		if obj["plan_id"] != plan.PlanID {
+			t.Fatalf("%s plan_id = %v, want %q: %s", label, obj["plan_id"], plan.PlanID, raw)
+		}
+		msg, _ := obj["message"].(string)
+		if strings.Contains(msg, "it creates VM") || !strings.Contains(msg, createdVMID) || !strings.Contains(msg, "no new VM is created") {
+			t.Fatalf("%s message should describe finishing existing VM %q (not creating a new VM), got %q", label, createdVMID, msg)
+		}
+		tok, _ := obj["preview_token"].(string)
+		if tok == "" {
+			t.Fatalf("%s missing preview_token: %s", label, raw)
+		}
+		return tok
+	}
+	assertResumePreview("first late collision (FIPActionChanged)", driftText, driftObj, "web-fip-r1")
 	createVMCount, createFIPCount := 0, 0
 	for _, call := range base.callLog() {
 		switch call {
@@ -1882,11 +1918,96 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 		t.Fatalf("plan was not preserved after late FIP collision: %v", err)
 	}
 
+	// 2b. Second FIP collision before finishing network step (caught by preview/gate):
+	// occupy "web-fip-r1" so retry with tok2 must re-confirm "web-fip-r2" while keeping
+	// the exact same vm_id, plan_id, resume wording, and 0 extra CreateVM/CreateFloatingIP.
+	base.mu.Lock()
+	base.fips = append(base.fips, faultFIP{
+		ID:    faultID(0xda),
+		Name:  "web-fip-r1",
+		IP:    "203.0.113.200",
+		State: "in_use",
+		VMID:  faultID(0xbc),
+	})
+	base.mu.Unlock()
+	drift2Text, drift2Err := r.handlers["deploy_apply"](ctx, map[string]any{
+		"plan_id":       plan.PlanID,
+		"confirmed":     true,
+		"preview_token": tok2,
+		"vm_id":         createdVMID,
+	})
+	if !drift2Err {
+		t.Fatalf("expected confirmation_required on second FIP collision, got ok: %s", drift2Text)
+	}
+	var drift2Obj map[string]any
+	if err := json.Unmarshal([]byte(drift2Text), &drift2Obj); err != nil {
+		t.Fatal(err)
+	}
+	tok3 := assertResumePreview("second collision (preview/gate)", drift2Text, drift2Obj, "web-fip-r2")
+	createVMCount, createFIPCount = 0, 0
+	for _, call := range base.callLog() {
+		switch call {
+		case "CreateVM":
+			createVMCount++
+		case "CreateFloatingIP":
+			createFIPCount++
+		}
+	}
+	if createVMCount != 1 || createFIPCount != 0 {
+		t.Fatalf("after second collision: CreateVM=%d CreateFloatingIP=%d, want (1, 0) (calls=%v)", createVMCount, createFIPCount, base.callLog())
+	}
+
+	// 2c. Third FIP collision between previewDeployApply and applyWithPlanLock:
+	// occupy "web-fip-r2" on applyWithPlanLock's live ListFloatingIPs check -> must
+	// re-confirm "web-fip-r3" with vm_id, plan_id, resume wording, and 0 extra CreateVM/FIP.
+	listsBeforeStep2c := int(cloud.listCalls.Load())
+	cloud.onListFIPs = func(call int) {
+		// listsBeforeStep2c+1 is previewDeployApply; listsBeforeStep2c+2 is applyWithPlanLock.
+		if call == listsBeforeStep2c+2 {
+			base.mu.Lock()
+			base.fips = append(base.fips, faultFIP{
+				ID:    faultID(0xdb),
+				Name:  "web-fip-r2",
+				IP:    "203.0.113.201",
+				State: "in_use",
+				VMID:  faultID(0xbd),
+			})
+			base.mu.Unlock()
+			cloud.onListFIPs = nil
+		}
+	}
+	drift3Text, drift3Err := r.handlers["deploy_apply"](ctx, map[string]any{
+		"plan_id":       plan.PlanID,
+		"confirmed":     true,
+		"preview_token": tok3,
+		"vm_id":         createdVMID,
+	})
+	if !drift3Err {
+		t.Fatalf("expected confirmation_required on third FIP collision (applyWithPlanLock), got ok: %s", drift3Text)
+	}
+	var drift3Obj map[string]any
+	if err := json.Unmarshal([]byte(drift3Text), &drift3Obj); err != nil {
+		t.Fatal(err)
+	}
+	tok4 := assertResumePreview("third collision (applyWithPlanLock)", drift3Text, drift3Obj, "web-fip-r3")
+	createVMCount, createFIPCount = 0, 0
+	for _, call := range base.callLog() {
+		switch call {
+		case "CreateVM":
+			createVMCount++
+		case "CreateFloatingIP":
+			createFIPCount++
+		}
+	}
+	if createVMCount != 1 || createFIPCount != 0 {
+		t.Fatalf("after third collision: CreateVM=%d CreateFloatingIP=%d, want (1, 0) (calls=%v)", createVMCount, createFIPCount, base.callLog())
+	}
+
 	// 3. Fresh confirmation continues with the same plan and created VM (no 2nd VM).
 	doneText, doneErr := r.handlers["deploy_apply"](ctx, map[string]any{
 		"plan_id":       plan.PlanID,
 		"confirmed":     true,
-		"preview_token": tok2,
+		"preview_token": tok4,
 		"vm_id":         createdVMID,
 	})
 	if doneErr {
@@ -1914,13 +2035,13 @@ func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
 	base.mu.Lock()
 	var createdFIPName string
 	for _, f := range base.fips {
-		if f.Name == "web-fip-r1" {
+		if f.Name == "web-fip-r3" {
 			createdFIPName = f.Name
 		}
 	}
 	base.mu.Unlock()
-	if createdFIPName != "web-fip-r1" {
-		t.Fatalf("expected floating IP web-fip-r1 to be created, got %+v", base.fips)
+	if createdFIPName != "web-fip-r3" {
+		t.Fatalf("expected floating IP web-fip-r3 to be created, got %+v", base.fips)
 	}
 
 	// Late local receipt collision after CreateVM in both unrestricted and
@@ -2377,6 +2498,247 @@ func TestDeployApply_NonReadyFIPStatesKeepPlanAndZeroExtraPosts(t *testing.T) {
 			}
 			if active := sfAfter.ActiveDeployment(); active == nil || active.FloatingIPID != fipID {
 				t.Fatalf("%s: state did not preserve FloatingIPID=%q: %+v", tc.name, fipID, active)
+			}
+		})
+	}
+}
+
+// After the 15-minute preview TTL expires while the selection is unchanged,
+// re-issuing preview_token over MCP produces tok2 != tok1, keeps expired tok1
+// strictly invalid (0 writes), and allows tok2 to succeed.
+func TestDeployApplyMCP_PreviewTTLExpired_UniqueTokenInvalidatesExpiredToken(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	origNow := clock.Now
+	clock.Now = func() time.Time { return now }
+	t.Cleanup(func() { clock.Now = origNow })
+
+	base := &faultCloud{}
+	r, dir := faultToolsRegistryOver(t, base)
+	plan := &deployplan.Plan{
+		PlanID:    "plan-e1e2e3e4e5e6",
+		CreatedAt: now.Add(-time.Minute),
+		ExpiresAt: now.Add(time.Hour),
+		ProjectID: faultProject,
+		VM: deployplan.VMSpec{
+			Name:   "ttl-mcp-vm",
+			Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+			Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+			Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+		},
+		Network: deployplan.NetworkSpec{
+			SubnetID:        faultSubnet,
+			SecurityGroupID: faultSG,
+			FloatingIP:      true,
+		},
+		SSH:        deployplan.SSHSpec{Login: "user1"},
+		PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+		MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+	}
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	countWrites := func() (vms, fips int) {
+		for _, call := range base.callLog() {
+			switch call {
+			case "CreateVM":
+				vms++
+			case "CreateFloatingIP":
+				fips++
+			}
+		}
+		return vms, fips
+	}
+
+	// Step 1 (T=0): initial preview issues tok1 for ttl-mcp-vm-fip.
+	prev1Text, _ := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID})
+	var prev1 map[string]any
+	if err := json.Unmarshal([]byte(prev1Text), &prev1); err != nil {
+		t.Fatal(err)
+	}
+	tok1, _ := prev1["preview_token"].(string)
+	if tok1 == "" {
+		t.Fatalf("initial preview missing preview_token: %s", prev1Text)
+	}
+
+	// Step 2 (T+16m): TTL expired while choice is unchanged -> confirming tok1 fails
+	// with expired warning, issues tok2 != tok1, and performs 0 paid writes.
+	now = now.Add(16 * time.Minute)
+	expText, expErr := r.handlers["deploy_apply"](ctx, map[string]any{
+		"plan_id":       plan.PlanID,
+		"confirmed":     true,
+		"preview_token": tok1,
+	})
+	if !expErr {
+		t.Fatalf("expected expired preview refusal, got ok: %s", expText)
+	}
+	var expObj map[string]any
+	if err := json.Unmarshal([]byte(expText), &expObj); err != nil {
+		t.Fatal(err)
+	}
+	tok2, _ := expObj["preview_token"].(string)
+	if expObj["status"] != "confirmation_required" || tok2 == "" {
+		t.Fatalf("expected confirmation_required with fresh preview_token, got: %s", expText)
+	}
+	if tok2 == tok1 {
+		t.Fatalf("re-issued token after TTL expiry reused expired token %q", tok1)
+	}
+	if vms, fips := countWrites(); vms != 0 || fips != 0 {
+		t.Fatalf("writes on expired tok1 = (vm=%d, fip=%d), want (0, 0)", vms, fips)
+	}
+
+	// Step 3 (T+16m, AFTER tok2 is issued): old tok1 MUST STILL be strictly rejected with 0 writes.
+	staleText, staleErr := r.handlers["deploy_apply"](ctx, map[string]any{
+		"plan_id":       plan.PlanID,
+		"confirmed":     true,
+		"preview_token": tok1,
+	})
+	if !staleErr {
+		t.Fatalf("old expired tok1 unexpectedly succeeded after tok2 issuance: %s", staleText)
+	}
+	if vms, fips := countWrites(); vms != 0 || fips != 0 {
+		t.Fatalf("writes on replayed expired tok1 = (vm=%d, fip=%d), want (0, 0)", vms, fips)
+	}
+
+	// Step 4 (T+16m): confirming fresh tok2 succeeds with 1 VM and 1 FIP.
+	okText, okErr := r.handlers["deploy_apply"](ctx, map[string]any{
+		"plan_id":       plan.PlanID,
+		"confirmed":     true,
+		"preview_token": tok2,
+	})
+	if okErr {
+		t.Fatalf("fresh tok2 failed: %s", okText)
+	}
+	if vms, fips := countWrites(); vms != 1 || fips != 1 {
+		t.Fatalf("writes on fresh tok2 = (vm=%d, fip=%d), want (1, 1)", vms, fips)
+	}
+}
+
+type postReserveConflictCloud struct {
+	*faultCloud
+}
+
+func (c *postReserveConflictCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	f, err := c.faultCloud.CreateFloatingIP(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	// Simulate a created floating IP whose attachment is bound to another VM (unconfirmed conflict).
+	c.mu.Lock()
+	for i := range c.fips {
+		if c.fips[i].ID == f.ID {
+			c.fips[i].State = "in_use"
+			c.fips[i].VMID = faultID(0xf9)
+		}
+	}
+	c.mu.Unlock()
+	cp := *f
+	cp.State = "in_use"
+	cp.VM = json.RawMessage(fmt.Sprintf(`{"id":%q}`, faultID(0xf9)))
+	return &cp, nil
+}
+
+// Post-reserve conflict hint in deploy_apply uses CLI commands on CLI
+// ('evo vpc fips', 'evo deploy apply <plan-id>') and MCP tool names on MCP
+// ('list_floating_ips', 'deploy_apply') for both EN and RU.
+func TestDeployApply_PostReserveConflictHint_CLIAndMCP_RUEN(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		name         string
+		lang         string
+		isCLI        bool
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name:         "cli_en",
+			lang:         i18n.EN,
+			isCLI:        true,
+			wantContains: []string{"evo vpc fips", "evo deploy apply plan-c0c1c2c3c4c5"},
+			wantAbsent:   []string{"list_floating_ips", "deploy_apply"},
+		},
+		{
+			name:         "cli_ru",
+			lang:         i18n.RU,
+			isCLI:        true,
+			wantContains: []string{"evo vpc fips", "evo deploy apply plan-c0c1c2c3c4c5"},
+			wantAbsent:   []string{"list_floating_ips", "deploy_apply"},
+		},
+		{
+			name:         "mcp_en",
+			lang:         i18n.EN,
+			isCLI:        false,
+			wantContains: []string{"list_floating_ips", "deploy_apply"},
+			wantAbsent:   []string{"evo vpc fips", "evo deploy apply"},
+		},
+		{
+			name:         "mcp_ru",
+			lang:         i18n.RU,
+			isCLI:        false,
+			wantContains: []string{"list_floating_ips", "deploy_apply"},
+			wantAbsent:   []string{"evo vpc fips", "evo deploy apply"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			base := &faultCloud{}
+			cloud := &postReserveConflictCloud{faultCloud: base}
+			r, dir := faultToolsRegistryOver(t, cloud)
+
+			plan := &deployplan.Plan{
+				PlanID:    "plan-c0c1c2c3c4c5",
+				CreatedAt: time.Now().Add(-time.Minute),
+				ExpiresAt: time.Now().Add(time.Hour),
+				ProjectID: faultProject,
+				VM: deployplan.VMSpec{
+					Name:   "hint-vm",
+					Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+					Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+					Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+					Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+				},
+				Network: deployplan.NetworkSpec{
+					SubnetID:        faultSubnet,
+					SecurityGroupID: faultSG,
+					FloatingIP:      true,
+				},
+				SSH:        deployplan.SSHSpec{Login: "user1"},
+				PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+				MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+			}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := context.Background()
+			if tc.isCLI {
+				ctx = WithCaller(ctx, &Caller{Yes: true})
+			}
+			ansText, isErr := r.handlers["deploy_apply"](ctx, map[string]any{
+				"plan_id":   plan.PlanID,
+				"confirmed": true,
+			})
+			if !isErr {
+				t.Fatalf("expected post-reserve conflict error, got ok: %s", ansText)
+			}
+			var ans map[string]any
+			if err := json.Unmarshal([]byte(ansText), &ans); err != nil {
+				t.Fatalf("decode answer: %v (%s)", err, ansText)
+			}
+			hint, _ := ans["hint"].(string)
+			for _, want := range tc.wantContains {
+				if !strings.Contains(hint, want) {
+					t.Errorf("hint = %q, want substring %q", hint, want)
+				}
+			}
+			for _, bad := range tc.wantAbsent {
+				if strings.Contains(hint, bad) {
+					t.Errorf("hint = %q, must not contain %q", hint, bad)
+				}
 			}
 		})
 	}

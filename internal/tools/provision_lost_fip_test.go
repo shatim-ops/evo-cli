@@ -1304,3 +1304,251 @@ func TestDeployApply_PreviewAuthFailure_ZeroListFloatingIPCalls(t *testing.T) {
 		t.Fatalf("ListFloatingIPs called %d times after Auth.Token failure, want 0", cloud.listFIPCalls)
 	}
 }
+
+type upfrontFIP400Cloud struct {
+	*faultCloud
+	refuseBootFIP bool
+	listCalls     int
+	onListFIPs    func(call int)
+}
+
+func (c *upfrontFIP400Cloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.mu.Lock()
+	refuse := c.refuseBootFIP
+	c.mu.Unlock()
+	if refuse {
+		return nil, &provision.StatusError{Status: 400, Body: "interface_id required"}
+	}
+	return c.faultCloud.CreateFloatingIP(ctx, req)
+}
+
+func (c *upfrontFIP400Cloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	c.mu.Lock()
+	c.listCalls++
+	n := c.listCalls
+	hook := c.onListFIPs
+	c.mu.Unlock()
+	if hook != nil {
+		hook(n)
+	}
+	return c.faultCloud.ListFloatingIPs(ctx, projectID)
+}
+
+// When provision's upfront boot FIP reservation is refused (HTTP 400) and
+// wait=false returns creating with next_args, resuming verbatim on a fresh
+// Registry must preserve the preview-agreed FIP choice: either create that exact
+// agreed name ("fip-web-boot", not "fip-<vm_id>") or return confirmation_required
+// with vm_id before any POST /floating-ips if the choice changed.
+func TestProvision_UpfrontFIPRefused400_WaitFalse_ContinuePreservesAgreedFIP(t *testing.T) {
+	runUpfront := func(t *testing.T) (*upfrontFIP400Cloud, string, string, map[string]any) {
+		t.Helper()
+		base := &faultCloud{slow: true}
+		cloud := &upfrontFIP400Cloud{faultCloud: base, refuseBootFIP: true}
+		r, dir := faultToolsRegistryOver(t, cloud)
+
+		// 1. Initial preview agrees on "fip-web-boot".
+		prevText, _ := r.handlers["provision"](context.Background(), map[string]any{"name": "web"})
+		st, _, prevFIP := previewFloatingIPName(t, prevText)
+		if st != "confirmation_required" || prevFIP != "fip-web-boot" {
+			t.Fatalf("initial preview = (%q, %q), want (confirmation_required, fip-web-boot): %s", st, prevFIP, prevText)
+		}
+		var prevObj map[string]any
+		if err := json.Unmarshal([]byte(prevText), &prevObj); err != nil {
+			t.Fatal(err)
+		}
+		tok1, _ := prevObj["preview_token"].(string)
+		if tok1 == "" {
+			t.Fatalf("initial preview missing preview_token: %s", prevText)
+		}
+
+		// 2. Confirmed call with wait=false: upfront FIP gets HTTP 400, VM is created,
+		// returns creating with next_args (without preview_token or FloatingIPID).
+		createText, isErr := r.handlers["provision"](context.Background(), map[string]any{
+			"name":          "web",
+			"confirmed":     true,
+			"preview_token": tok1,
+			"wait":          false,
+		})
+		if isErr {
+			t.Fatalf("wait=false provision failed: %s", createText)
+		}
+		var createObj map[string]any
+		if err := json.Unmarshal([]byte(createText), &createObj); err != nil {
+			t.Fatal(err)
+		}
+		if createObj["status"] != "creating" {
+			t.Fatalf("status = %v, want creating: %s", createObj["status"], createText)
+		}
+		vmID, _ := createObj["vm_id"].(string)
+		nextArgs, _ := createObj["next_args"].(map[string]any)
+		if vmID == "" || nextArgs == nil {
+			t.Fatalf("creating response missing vm_id or next_args: %s", createText)
+		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := sf.FindDeployment(vmID)
+		if rec == nil || rec.FloatingIPID != "" || rec.PlannedFloatingIP == nil || rec.PlannedFloatingIP.Name != "fip-web-boot" {
+			t.Fatalf("saved creating record = %+v, want empty FloatingIPID and PlannedFloatingIP=fip-web-boot", rec)
+		}
+
+		// VM becomes active and cloud accepts post-boot FIP creation.
+		base.mu.Lock()
+		cloud.refuseBootFIP = false
+		base.slow = false
+		for i := range base.vms {
+			base.vms[i].Status = "active"
+		}
+		base.mu.Unlock()
+		return cloud, dir, vmID, nextArgs
+	}
+
+	countCalls := func(c *faultCloud) (vmCreates, fipCreates int) {
+		for _, call := range c.callLog() {
+			switch call {
+			case "CreateVM":
+				vmCreates++
+			case "CreateFloatingIP":
+				fipCreates++
+			}
+		}
+		return vmCreates, fipCreates
+	}
+
+	t.Run("unchanged_name_new_registry", func(t *testing.T) {
+		cloud, dir, vmID, nextArgs := runUpfront(t)
+		rFresh, _ := faultToolsRegistryOverDir(t, cloud, dir)
+
+		doneText, isErr := rFresh.handlers["provision"](context.Background(), nextArgs)
+		if isErr {
+			t.Fatalf("verbatim next_args continuation on fresh Registry failed: %s", doneText)
+		}
+		var doneObj map[string]any
+		if err := json.Unmarshal([]byte(doneText), &doneObj); err != nil {
+			t.Fatal(err)
+		}
+		if doneObj["status"] != "ok" || doneObj["vm_id"] != vmID {
+			t.Fatalf("continuation answer = %s, want ok for vm_id=%q", doneText, vmID)
+		}
+		vmCreates, fipCreates := countCalls(cloud.faultCloud)
+		if vmCreates != 1 || fipCreates != 1 {
+			t.Fatalf("calls = (CreateVM=%d, CreateFloatingIP=%d), want (1, 1); log=%v", vmCreates, fipCreates, cloud.callLog())
+		}
+		cloud.mu.Lock()
+		fips := append([]faultFIP(nil), cloud.fips...)
+		cloud.mu.Unlock()
+		if len(fips) != 1 || fips[0].Name != "fip-web-boot" {
+			t.Fatalf("created FIPs = %+v, want single FIP named fip-web-boot (not fip-%s)", fips, vmID)
+		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec := sf.FindDeployment(vmID); rec == nil || rec.PlannedFloatingIP != nil {
+			t.Fatalf("finished record should clear PlannedFloatingIP, got %+v", rec)
+		}
+	})
+
+	t.Run("occupied_before_continue_reconfirms_with_vm_id_new_registry", func(t *testing.T) {
+		cloud, dir, vmID, nextArgs := runUpfront(t)
+		cloud.mu.Lock()
+		cloud.fips = append(cloud.fips, faultFIP{
+			ID:    faultID(0xd1),
+			Name:  "fip-web-boot",
+			IP:    "203.0.113.201",
+			State: "in_use",
+			VMID:  faultID(0xee),
+		})
+		cloud.mu.Unlock()
+
+		rFresh, _ := faultToolsRegistryOverDir(t, cloud, dir)
+		driftText, isErr := rFresh.handlers["provision"](context.Background(), nextArgs)
+		if !isErr {
+			t.Fatalf("expected confirmation_required when agreed FIP became occupied, got ok: %s", driftText)
+		}
+		st, _, nextFIP := previewFloatingIPName(t, driftText)
+		if st != "confirmation_required" || nextFIP != "fip-web-boot1" {
+			t.Fatalf("re-preview = (%q, %q), want (confirmation_required, fip-web-boot1): %s", st, nextFIP, driftText)
+		}
+		var driftObj map[string]any
+		if err := json.Unmarshal([]byte(driftText), &driftObj); err != nil {
+			t.Fatal(err)
+		}
+		tok2, _ := driftObj["preview_token"].(string)
+		adopts, _ := driftObj["adopts"].(map[string]any)
+		if driftObj["vm_id"] != vmID || adopts["vm_id"] != vmID || tok2 == "" {
+			t.Fatalf("re-preview missing vm_id=%q / adopts / preview_token: %s", vmID, driftText)
+		}
+		vmCreates, fipCreates := countCalls(cloud.faultCloud)
+		if vmCreates != 1 || fipCreates != 0 {
+			t.Fatalf("before fresh consent: calls = (CreateVM=%d, CreateFloatingIP=%d), want (1, 0)", vmCreates, fipCreates)
+		}
+
+		// Confirming the updated preview finishes the same VM with "fip-web-boot-r1".
+		confirmArgs := maps.Clone(nextArgs)
+		confirmArgs["preview_token"] = tok2
+		doneText, doneErr := rFresh.handlers["provision"](context.Background(), confirmArgs)
+		if doneErr {
+			t.Fatalf("confirmed continuation failed: %s", doneText)
+		}
+		vmCreates, fipCreates = countCalls(cloud.faultCloud)
+		if vmCreates != 1 || fipCreates != 1 {
+			t.Fatalf("after confirmation: calls = (CreateVM=%d, CreateFloatingIP=%d), want (1, 1)", vmCreates, fipCreates)
+		}
+		cloud.mu.Lock()
+		var createdNames []string
+		for _, f := range cloud.fips {
+			if f.ID != faultID(0xd1) {
+				createdNames = append(createdNames, f.Name)
+			}
+		}
+		cloud.mu.Unlock()
+		if len(createdNames) != 1 || createdNames[0] != "fip-web-boot1" {
+			t.Fatalf("created FIP names = %v, want [fip-web-boot1]", createdNames)
+		}
+	})
+
+	t.Run("late_collision_during_continue_reconfirms_with_vm_id_new_registry", func(t *testing.T) {
+		cloud, dir, vmID, nextArgs := runUpfront(t)
+		cloud.mu.Lock()
+		baseListCalls := cloud.listCalls
+		cloud.onListFIPs = func(call int) {
+			// baseListCalls+1 is planProvision; baseListCalls+2 is AssignFloatingIPNamedWithSave.
+			if call == baseListCalls+2 {
+				cloud.mu.Lock()
+				cloud.fips = append(cloud.fips, faultFIP{
+					ID:    faultID(0xd2),
+					Name:  "fip-web-boot",
+					IP:    "203.0.113.202",
+					State: "in_use",
+					VMID:  faultID(0xef),
+				})
+				cloud.onListFIPs = nil
+				cloud.mu.Unlock()
+			}
+		}
+		cloud.mu.Unlock()
+
+		rFresh, _ := faultToolsRegistryOverDir(t, cloud, dir)
+		driftText, isErr := rFresh.handlers["provision"](context.Background(), nextArgs)
+		if !isErr {
+			t.Fatalf("expected confirmation_required on late TOCTOU collision, got ok: %s", driftText)
+		}
+		st, _, nextFIP := previewFloatingIPName(t, driftText)
+		if st != "confirmation_required" || nextFIP != "fip-web-boot1" {
+			t.Fatalf("late re-preview = (%q, %q), want (confirmation_required, fip-web-boot1): %s", st, nextFIP, driftText)
+		}
+		var driftObj map[string]any
+		if err := json.Unmarshal([]byte(driftText), &driftObj); err != nil {
+			t.Fatal(err)
+		}
+		if driftObj["vm_id"] != vmID || driftObj["preview_token"] == "" || driftObj["preview_token"] == nil {
+			t.Fatalf("late re-preview missing vm_id=%q or preview_token: %s", vmID, driftText)
+		}
+		vmCreates, fipCreates := countCalls(cloud.faultCloud)
+		if vmCreates != 1 || fipCreates != 0 {
+			t.Fatalf("on late TOCTOU collision: calls = (CreateVM=%d, CreateFloatingIP=%d), want (1, 0)", vmCreates, fipCreates)
+		}
+	})
+}

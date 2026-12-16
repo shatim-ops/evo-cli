@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -1440,6 +1442,7 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 				SecurityGroupID: faultSG,
 				FloatingIP:      true,
 			},
+			Ports:      []int{80, 443},
 			SSH:        deployplan.SSHSpec{Login: "user1"},
 			PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
 			MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
@@ -1482,6 +1485,93 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 		if base.fipCreates != 0 {
 			t.Fatalf("deploy_apply FIP POSTs = %d, want 0 when pre-create state write fails", base.fipCreates)
 		}
+		for _, call := range base.callLog() {
+			if call == "ListSecurityGroupRules" || call == "AddSecurityGroupRule" || call == "CreateSecurityGroupRule" {
+				t.Fatalf("deploy_apply reached SG step (%s) after pre-create FIP persist error; calls=%v", call, base.callLog())
+			}
+		}
+		var ans map[string]any
+		if err := json.Unmarshal([]byte(text), &ans); err != nil {
+			t.Fatalf("decode pre-create persist error: %v (%s)", err, text)
+		}
+		if ans["vm_id"] != vm.ID || ans["plan_id"] != plan.PlanID || ans["reason"] == "" || ans["reason"] == nil {
+			t.Fatalf("pre-create persist error missing vm_id/plan_id/reason: %s", text)
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Fatalf("plan not preserved after pre-create FIP persist error: %v", err)
+		}
+
+		// Unblock state.lock and confirm retry can continue cleanly.
+		unblockStateLock(t, dir)
+		r2, _ := faultToolsRegistryOverDir(t, base, dir)
+		text2, _ := r2.handlers["deploy_apply"](context.Background(), map[string]any{
+			"plan_id":   plan.PlanID,
+			"confirmed": true,
+		})
+		if base.fipCreates != 1 {
+			t.Fatalf("deploy_apply FIP POSTs after pre-create recovery = %d, want 1 (%s)", base.fipCreates, text2)
+		}
+	})
+
+	t.Run("deploy_apply_beforecreate_persist_failure_zero_post_zero_sg", func(t *testing.T) {
+		base := &crashBoundaryCloud{faultCloud: &faultCloud{}, stripDescription: true}
+		vm, err := base.faultCloud.CreateVM(context.Background(), provision.CreateVMRequest{
+			Name:      "qa-vm",
+			ProjectID: faultProject,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := &deployplan.Plan{
+			PlanID:    "plan-776655443322",
+			CreatedAt: time.Now().Add(-time.Minute),
+			ExpiresAt: time.Now().Add(time.Hour),
+			ProjectID: faultProject,
+			VM: deployplan.VMSpec{
+				Name:   "qa-vm",
+				Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+				Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+				Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+				Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+			},
+			Network: deployplan.NetworkSpec{
+				SubnetID:        faultSubnet,
+				SecurityGroupID: faultSG,
+				FloatingIP:      true,
+			},
+			Ports:             []int{80, 443},
+			SSH:               deployplan.SSHSpec{Login: "user1"},
+			PublicKey:         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+			MetaStatic:        map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+			ExpectedFIPAction: "create",
+			FloatingIPName:    "qa-vm-fip",
+		}
+		res, applyErr := deployplan.ApplyWithOptions(context.Background(), base, plan, time.Minute, time.Now().Add(time.Minute), nil, deployplan.ApplyOptions{
+			Adopted: vm,
+			FreshLostFIPs: func() ([]state.LostFloatingIP, error) {
+				return nil, nil
+			},
+			OnFIPReserveStart: func(vmID, fipName, attempt string) error {
+				return state.UnavailableError(errors.New("disk full before POST FIP"))
+			},
+		})
+		if applyErr == nil {
+			t.Fatalf("expected error on PersistBeforeCreate, got nil (res=%+v)", res)
+		}
+		if res == nil || res.VMID != vm.ID {
+			t.Fatalf("PersistBeforeCreate result = %+v, want VMID=%q", res, vm.ID)
+		}
+		if base.fipCreates != 0 {
+			t.Fatalf("FIP POSTs = %d, want 0 on PersistBeforeCreate", base.fipCreates)
+		}
+		for _, call := range base.callLog() {
+			if call == "ListSecurityGroupRules" || call == "AddSecurityGroupRule" || call == "CreateSecurityGroupRule" {
+				t.Fatalf("deployplan.ApplyWithOptions reached SG step (%s) after PersistBeforeCreate; calls=%v", call, base.callLog())
+			}
+		}
+		if _, ok := floatingip.AsPersist(applyErr); !ok {
+			t.Fatalf("expected error wrapping floatingip.PersistError, got: %v", applyErr)
+		}
 	})
 
 	t.Run("deploy_apply_oncreated_state_lock_failure_retry_max_one_fip", func(t *testing.T) {
@@ -1506,6 +1596,7 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 				SecurityGroupID: faultSG,
 				FloatingIP:      true,
 			},
+			Ports:      []int{80, 443},
 			SSH:        deployplan.SSHSpec{Login: "user1"},
 			PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
 			MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
@@ -1530,10 +1621,21 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 		if base.fipCreates != 1 {
 			t.Fatalf("deploy_apply FIP POSTs = %d, want 1", base.fipCreates)
 		}
+		for _, call := range base.callLog() {
+			if call == "ListSecurityGroupRules" || call == "AddSecurityGroupRule" || call == "CreateSecurityGroupRule" {
+				t.Fatalf("deploy_apply reached SG step (%s) after OnCreated FIP persist error; calls=%v", call, base.callLog())
+			}
+		}
 		var ans1 map[string]any
 		_ = json.Unmarshal([]byte(text1), &ans1)
 		if ans1["floating_ip_id"] == "" || ans1["floating_ip_id"] == nil {
 			t.Fatalf("deploy_apply error missing created floating_ip_id for recovery: %s", text1)
+		}
+		if ans1["vm_id"] == "" || ans1["vm_id"] == nil || ans1["plan_id"] != plan.PlanID || ans1["reason"] == "" || ans1["reason"] == nil {
+			t.Fatalf("deploy_apply error missing vm_id/plan_id/reason: %s", text1)
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Fatalf("plan not preserved after OnCreated FIP persist error: %v", err)
 		}
 
 		// Restore state writability and retry: must NOT send a second FIP POST.

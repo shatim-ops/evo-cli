@@ -566,7 +566,17 @@ func (e *Engine) InspectBootFIP(ctx context.Context, projectID, receiptProject, 
 // floating IP on the VM, local receipts, and the project's floating IP list
 // using the same rule as giveFloatingIP.
 func (e *Engine) InspectVMFloatingIP(ctx context.Context, projectID, receiptProject, vmID, vmName, recordedFIPID string, sf *state.File) BootFIPPreview {
-	base := fipName(vmID)
+	return e.InspectVMFloatingIPWithBase(ctx, projectID, receiptProject, vmID, vmName, recordedFIPID, "", sf)
+}
+
+// InspectVMFloatingIPWithBase is InspectVMFloatingIP with an optional planned
+// base name (such as the boot FIP base name preserved from an earlier preview
+// whose upfront reserve was refused before wait=false / call budget).
+func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, receiptProject, vmID, vmName, recordedFIPID, fipBase string, sf *state.File) BootFIPPreview {
+	base := fipBase
+	if base == "" {
+		base = fipName(vmID)
+	}
 	if recordedFIPID != "" {
 		if projectID != "" && e.Cloud != nil {
 			lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)

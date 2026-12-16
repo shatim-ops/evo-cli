@@ -2940,6 +2940,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	if vm != nil {
 		status := provisionStatus(vm.Status)
+		answer["vm_id"] = rec.VMID
 		answer["adopts"] = map[string]any{"vm_id": rec.VMID, "vm_status": status}
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
 			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
@@ -2977,11 +2978,27 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	// says whether to reserve another (D107).
 	project := firstNonEmptyStr(stringArg(args, "project_id"), preview.ProjectID, eng.Config.ProjectID)
 	var plannedFIP engine.BootFIPPreview
+	var previewAnchorSig string
 	if !noPublicIP {
 		if vm == nil {
 			plannedFIP = plannedBootFloatingIP(ctx, eng, project, vmName)
 		} else {
-			plannedFIP = plannedAdoptedFloatingIP(ctx, eng, project, rec.VMID, vmName, rec.FloatingIPID)
+			fipBase := ""
+			if rec.PlannedFloatingIP != nil {
+				fipBase = rec.PlannedFloatingIP.Base
+				if fipBase == "" && !rec.PlannedFloatingIP.Reused {
+					fipBase = rec.PlannedFloatingIP.Name
+				}
+			}
+			plannedFIP = plannedAdoptedFloatingIPWithBase(ctx, eng, project, rec.VMID, vmName, rec.FloatingIPID, fipBase)
+			if rec.FloatingIPID == "" && rec.PlannedFloatingIP != nil {
+				savedChoice := engine.FIPChoice{
+					Name:   rec.PlannedFloatingIP.Name,
+					ID:     rec.PlannedFloatingIP.ID,
+					Reused: rec.PlannedFloatingIP.Reused,
+				}
+				previewAnchorSig = fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, savedChoice.Sig(), noPublicIP)
+			}
 		}
 		if plannedFIP.Name != "" {
 			preview.Add("floating_ip_name", plannedFIP.Name)
@@ -3004,9 +3021,10 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	previewSig := fmt.Sprintf("vm=%s|fip=%s|no_ip=%t", vmName, plannedFIP.Sig(), noPublicIP)
 	return &Plan{
-		Preview:    answer,
-		PreviewKey: previewKey,
-		PreviewSig: previewSig,
+		Preview:          answer,
+		PreviewKey:       previewKey,
+		PreviewSig:       previewSig,
+		PreviewAnchorSig: previewAnchorSig,
 		PreviewChangedWarning: i18n.T("The chosen VM or floating IP name changed since the previous preview. Review the updated preview and confirm again.",
 			"Выбранное имя ВМ или floating IP изменилось после предыдущего превью. Проверьте обновлённое превью и подтвердите снова."),
 		Execute: func(ctx context.Context) (string, bool) {
@@ -3350,7 +3368,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		}
 	}
 	_, hasConfirmedPreview := confirmedPreviewSig(ctx)
-	fipChangedAnswer := func() (string, bool) {
+	fipChangedAnswer := func(existingVMID string) (string, bool) {
 		p, perr := s.planProvision(ctx, args)
 		if perr != nil {
 			return errResult(perr), true
@@ -3361,6 +3379,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		out := map[string]any{"status": "confirmation_required"}
 		for k, v := range p.Preview {
 			out[k] = v
+		}
+		if existingVMID != "" && out["vm_id"] == nil {
+			out["vm_id"] = existingVMID
 		}
 		if p.PreviewChangedWarning != "" {
 			out["warning"] = p.PreviewChangedWarning
@@ -3390,7 +3411,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return err
 		})
 		if _, changed := engine.AsFIPChoiceChanged(err); changed {
-			return fipChangedAnswer()
+			return fipChangedAnswer("")
 		}
 		if ask, ok := floatingip.AsAsk(err); ok {
 			return s.addressQuestion(ctx, "provision", eng, ask, nil), false
@@ -3414,6 +3435,42 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		}
 	}
 
+	// Preserve the agreed floating IP choice across wait=false / call-budget
+	// pauses when upfront boot FIP reservation did not produce a FloatingIPID
+	// (e.g. refused with HTTP 400). Cleared once the VM finishes or owns a FIP.
+	var plannedFIPState *state.PlannedFloatingIP
+	if !noPublicIP && fipID == "" {
+		switch {
+		case adopted == nil:
+			c := plannedFIP.Choice()
+			if c.Name != "" || c.ID != "" {
+				plannedFIPState = &state.PlannedFloatingIP{
+					Name:   c.Name,
+					ID:     c.ID,
+					Reused: c.Reused,
+					Base:   provision.DefaultBootFIPName(vmName),
+				}
+			}
+		case hasConfirmedPreview:
+			c := plannedFIP.Choice()
+			base := ""
+			if adoptRec != nil && adoptRec.PlannedFloatingIP != nil {
+				base = adoptRec.PlannedFloatingIP.Base
+			}
+			if c.Name != "" || c.ID != "" {
+				plannedFIPState = &state.PlannedFloatingIP{
+					Name:   c.Name,
+					ID:     c.ID,
+					Reused: c.Reused,
+					Base:   base,
+				}
+			}
+		case adoptRec != nil && adoptRec.PlannedFloatingIP != nil:
+			cp := *adoptRec.PlannedFloatingIP
+			plannedFIPState = &cp
+		}
+	}
+
 	// saveState records the VM in the local state, so status and destroy
 	// see it (and release its FIP). Its error goes into the answer: a VM
 	// missing from the state is billed and destroy cannot find it.
@@ -3428,6 +3485,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
 				}
 				recordProject = old.ProjectID
+			}
+			var savePlannedFIP *state.PlannedFloatingIP
+			if status == "creating" && fipID == "" && !fipExternal && plannedFIPState != nil {
+				cp := *plannedFIPState
+				savePlannedFIP = &cp
 			}
 			rec := state.DeploymentRecord{
 				ID:                 vmID,
@@ -3445,6 +3507,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				FloatingIPID:       fipID,
 				FloatingIPOwned:    fipID != "" && !fipExternal && fipOwned,
 				FloatingIPExternal: fipExternal,
+				PlannedFloatingIP:  savePlannedFIP,
 				SecurityGroupID:    ports.SecurityGroupID,
 				SecurityGroupPorts: ports.SecurityGroupPorts,
 				OpenedRules:        ports.OpenedRules,
@@ -3655,16 +3718,27 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					assignCtx := readCtx
 					if adopted == nil {
 						fipBase = provision.DefaultBootFIPName(vmName)
+					} else if adoptRec != nil && adoptRec.PlannedFloatingIP != nil {
+						fipBase = adoptRec.PlannedFloatingIP.Base
+						if fipBase == "" && !adoptRec.PlannedFloatingIP.Reused {
+							fipBase = adoptRec.PlannedFloatingIP.Name
+						}
 					}
 					if hasConfirmedPreview {
 						assignCtx = engine.WithExpectedFIP(readCtx, plannedFIP.Choice())
+					} else if adoptRec != nil && adoptRec.PlannedFloatingIP != nil {
+						assignCtx = engine.WithExpectedFIP(readCtx, engine.FIPChoice{
+							Name:   adoptRec.PlannedFloatingIP.Name,
+							ID:     adoptRec.PlannedFloatingIP.ID,
+							Reused: adoptRec.PlannedFloatingIP.Reused,
+						})
 					}
 					err, werr := withProvisionAddressMarksFlush(readCtx, statePath, func(sf *state.File, flush func() error) (err error) {
 						assigned, err = eng.AssignFloatingIPNamedWithSave(assignCtx, vm.ID, vmName, fipBase, projectID, region, sf, flush)
 						return err
 					})
 					if _, changed := engine.AsFIPChoiceChanged(err); changed {
-						return fipChangedAnswer()
+						return fipChangedAnswer(vm.ID)
 					}
 					if persist, ok := floatingip.AsPersist(err); ok {
 						if persist.FIP != nil && persist.FIP.ID != "" {
