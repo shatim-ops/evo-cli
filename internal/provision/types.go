@@ -925,6 +925,16 @@ func (f FloatingIP) EffectiveState() string {
 	return strings.TrimSpace(f.Status)
 }
 
+// DeletingState reports whether status is Cloud.ru's own delete under way
+// (DELETING, ERASING).
+func DeletingState(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "DELETING", "ERASING":
+		return true
+	}
+	return false
+}
+
 // boundIDFromRaw extracts the identifier field from a JSON reference that may
 // be encoded either as a bare string ("<id>") or as an object ({"id":"<id>",...},
 // or with fallback field names). Display names and descriptions are ignored so a
@@ -1011,7 +1021,7 @@ func (f FloatingIP) Bound() bool { return !isEmptyRaw(f.VM) || !isEmptyRaw(f.Int
 // Pending reports an address still being created or attached, not bound
 // to anything yet: one a create that named an interface has just made.
 func (f FloatingIP) Pending() bool {
-	st := f.EffectiveState()
+	st := strings.ToLower(f.EffectiveState())
 	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (st == "creating" || st == "attaching")
 }
 
@@ -1029,7 +1039,7 @@ func (f FloatingIP) Available() bool {
 	if f.OnNATGateway() || f.Bound() {
 		return false
 	}
-	switch f.EffectiveState() {
+	switch strings.ToLower(f.EffectiveState()) {
 	case "available", "":
 		return true
 	}
@@ -1137,6 +1147,16 @@ type IfaceFloatingIP struct {
 	Name      string `json:"name,omitempty"`
 	IPAddress string `json:"ip_address"`
 	State     string `json:"state"`
+	Status    string `json:"status,omitempty"`
+}
+
+// EffectiveState returns the trimmed state of the interface floating IP:
+// State when non-blank, otherwise Status.
+func (f IfaceFloatingIP) EffectiveState() string {
+	if s := strings.TrimSpace(f.State); s != "" {
+		return s
+	}
+	return strings.TrimSpace(f.Status)
 }
 
 // paginatedResponse wraps paginated API responses.

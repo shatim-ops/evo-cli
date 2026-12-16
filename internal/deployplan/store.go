@@ -148,6 +148,9 @@ type Plan struct {
 	ExpectedFIPID     string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
 	LostFIPs []state.LostFloatingIP `json:"-"`
+	// AllLostFIPs holds all unresolved floating IP receipts in the folder's
+	// state snapshot for free-name collision checks before reserving a FIP.
+	AllLostFIPs []state.LostFloatingIP `json:"-"`
 
 	// Internal fields needed by Apply (persisted, no secrets).
 	ComposeFile string            `json:"compose_file,omitempty"`

@@ -643,3 +643,49 @@ func TestApplyCommitted_SequentialIDUpdateAndForeignProtection(t *testing.T) {
 	}
 	_ = before
 }
+
+func TestReleasableOrOf_RejectUnboundStatusInUseAndActive(t *testing.T) {
+	bound := json.RawMessage(`{"id":"vm-1"}`)
+	for _, tc := range []struct {
+		name           string
+		fip            provision.FloatingIP
+		wantReleasable bool
+	}{
+		{
+			name:           "status_in_use_empty_state_unbound",
+			fip:            provision.FloatingIP{ID: "fip-1", Status: "in_use"},
+			wantReleasable: false,
+		},
+		{
+			name:           "status_active_empty_state_unbound",
+			fip:            provision.FloatingIP{ID: "fip-2", Status: "active"},
+			wantReleasable: false,
+		},
+		{
+			name:           "status_in_use_padded_uppercase_unbound",
+			fip:            provision.FloatingIP{ID: "fip-3", Status: " IN_USE "},
+			wantReleasable: false,
+		},
+		{
+			name:           "status_in_use_bound_to_target_vm",
+			fip:            provision.FloatingIP{ID: "fip-4", Status: "in_use", VM: bound},
+			wantReleasable: true,
+		},
+		{
+			name:           "status_active_bound_to_target_vm",
+			fip:            provision.FloatingIP{ID: "fip-5", Status: "active", VM: bound},
+			wantReleasable: true,
+		},
+		{
+			name:           "status_available_unbound",
+			fip:            provision.FloatingIP{ID: "fip-6", Status: "available"},
+			wantReleasable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ReleasableOrOf("vm-1")(tc.fip); got != tc.wantReleasable {
+				t.Errorf("ReleasableOrOf(vm-1)(%+v) = %t, want %t", tc.fip, got, tc.wantReleasable)
+			}
+		})
+	}
+}

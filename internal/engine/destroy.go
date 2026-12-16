@@ -338,7 +338,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		receipt := *active
 		receipt.Status = prevStatus
 		if receipt.VMIP == "" {
-			receipt.VMIP = observedVMIP(&receipt, vm)
+			receipt.VMIP = firstNonEmpty(preparedFIP.VMIP, observedVMIP(&receipt, vm))
 		}
 		keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(ctx, &receipt, false, lostFIPs...)
 		if provErr != nil {
@@ -1012,17 +1012,17 @@ func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *sta
 			RetainWhy:   i18n.T("floating IP state could not be verified; the record is kept for retry", "состояние floating IP не удалось проверить; запись сохраняется для повтора"),
 		}
 	}
-	ownedOrFree := floatingip.FreeOrOf(workRec.VMID)(*fip)
+	ownedOrFree := floatingip.ReleasableOrOf(workRec.VMID)(*fip)
 	if workRec.FloatingIPUnconfirmed {
 		ownedOrFree = unconfirmedFIPDeletable(fip, workRec.VMID)
 	}
 	cardConflict, conflictReason := fipCardConflictsWithRecord(fip, &workRec)
-	if fip.OnNATGateway() || strings.EqualFold(fip.State, "deleting") || !ownedOrFree || cardConflict {
+	if fip.OnNATGateway() || fipIsDeleting(fip) || !ownedOrFree || cardConflict {
 		reason := i18n.T("floating IP state blocks automatic release", "состояние floating IP блокирует автоматическое освобождение")
 		switch {
 		case fip.OnNATGateway():
 			reason = i18n.T("it belongs to a NAT gateway — automatic release is blocked", "он принадлежит NAT-шлюзу — автоматическое освобождение заблокировано")
-		case strings.EqualFold(fip.State, "deleting"):
+		case fipIsDeleting(fip):
 			reason = i18n.T("floating IP is currently deleting — release cannot be confirmed yet", "floating IP сейчас удаляется — освобождение пока нельзя подтвердить")
 		case cardConflict:
 			reason = conflictReason
@@ -1339,7 +1339,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
 			return nil
 		}
-		ownedOrFree := fip != nil && floatingip.FreeOrOf(rec.VMID)(*fip)
+		ownedOrFree := fip != nil && floatingip.ReleasableOrOf(rec.VMID)(*fip)
 		if rec.FloatingIPUnconfirmed {
 			// An unconfirmed floating IP requires a complete,
 			// self-consistent cloud card: explicitly "available" with no
@@ -1351,7 +1351,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 		if cardConflict {
 			rec.FloatingIPConflict = true
 		}
-		if err != nil || fip == nil || fip.ID != fipID || DeletingState(fip.EffectiveState()) || fip.OnNATGateway() || !ownedOrFree || cardConflict {
+		if err != nil || fip == nil || fip.ID != fipID || fipIsDeleting(fip) || fip.OnNATGateway() || !ownedOrFree || cardConflict {
 			return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
 		}
 		err = e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)
@@ -1407,7 +1407,18 @@ func (e *Engine) prepareDestroyFIPRecord(ctx context.Context, rec *state.Deploym
 	work.FloatingIPResolutions = slices.Clone(rec.FloatingIPResolutions)
 	err := e.RecordLegacyFloatingIP(ctx, &work, vm, lost...)
 	if work.FloatingIPID != "" && work.VMIP == "" {
-		if addr := observedVMIP(&work, vm); addr != "" {
+		addr := observedVMIP(&work, vm)
+		if addr == "" && vm == nil && work.VMID != "" && e.Cloud != nil {
+			fetched, gerr := e.Cloud.GetVM(ctx, work.VMID)
+			if refusedToken(gerr) && ctx.Err() == nil {
+				e.refreshTokenForRetry(ctx)
+				fetched, gerr = e.Cloud.GetVM(ctx, work.VMID)
+			}
+			if gerr == nil && fetched != nil {
+				addr = observedVMIP(&work, fetched)
+			}
+		}
+		if addr != "" {
 			work.VMIP = addr
 		}
 	}
@@ -1453,6 +1464,12 @@ func requireFIPProvenance(rec *state.DeploymentRecord) bool {
 	return rec.Source == state.SourceDeployApply || rec.VMName != "" || rec.FloatingIPUnconfirmed || rec.ExplicitForeignFloatingIP()
 }
 
+// fipIsDeleting reports whether a floating IP cloud card is in a deleting
+// state (normalized across State and Status, matching preview and execution).
+func fipIsDeleting(f *provision.FloatingIP) bool {
+	return f != nil && DeletingState(f.EffectiveState())
+}
+
 // fipCardConflictsWithRecord reports whether a floating IP cloud card
 // contradicts the recorded deployment IP or is reported in_use/active without
 // confirmed structural binding to rec.VMID.
@@ -1466,7 +1483,8 @@ func fipCardConflictsWithRecord(f *provision.FloatingIP, rec *state.DeploymentRe
 			"у floating IP %s адрес %s вместо записанного %s без подтверждённой привязки к этой ВМ — автоматическое освобождение заблокировано",
 			strconv.Quote(firstNonEmpty(f.ID, rec.FloatingIPID)), PreviewText(f.IPAddress), PreviewText(rec.VMIP))
 	}
-	if !boundToTarget && (strings.EqualFold(f.State, "in_use") || strings.EqualFold(f.State, "active")) {
+	st := strings.ToLower(f.EffectiveState())
+	if !boundToTarget && (st == "in_use" || st == "active") {
 		return true, i18n.T("floating IP is in use without confirmed binding to this VM — automatic release is blocked",
 			"floating IP используется без подтверждённой привязки к этой ВМ — автоматическое освобождение заблокировано")
 	}
@@ -1480,16 +1498,20 @@ func fipCardConflictsWithRecord(f *provision.FloatingIP, rec *state.DeploymentRe
 // no contradictory foreign owner. Incomplete cards (such as only an ID with
 // empty state) are refused.
 func unconfirmedFIPDeletable(f *provision.FloatingIP, vmID string) bool {
-	if f == nil || f.OnNATGateway() || f.State == "" || f.State == "deleting" || strings.HasPrefix(f.State, "error") {
+	if f == nil || f.OnNATGateway() || fipIsDeleting(f) {
 		return false
 	}
-	if f.State == "available" {
+	st := strings.ToLower(f.EffectiveState())
+	if st == "" || strings.HasPrefix(st, "error") {
+		return false
+	}
+	if st == "available" {
 		return !f.Bound()
 	}
 	if vmID == "" || !f.BoundTo(vmID) || !fipOwnerRefsConsistentWithVM(f, vmID) {
 		return false
 	}
-	return f.State == "in_use" || f.State == "active" || f.State == "down" || f.State == "detaching"
+	return st == "in_use" || st == "active" || st == "down" || st == "detaching"
 }
 
 func isEmptyRawMsg(raw json.RawMessage) bool {

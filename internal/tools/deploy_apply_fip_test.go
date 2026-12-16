@@ -1760,3 +1760,275 @@ func TestDeployApply_FIPActionChangedAfterVMRunning_SavePreviewError(t *testing.
 		t.Fatalf("plan was not preserved after SaveFIPPreview failure: %v", err)
 	}
 }
+
+type lateFIPCollisionCloud struct {
+	*faultCloud
+	collisionName string
+	otherVMID     string
+	injected      atomic.Bool
+}
+
+func (c *lateFIPCollisionCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	vm, err := c.faultCloud.CreateVM(ctx, req)
+	if err == nil && c.injected.CompareAndSwap(false, true) {
+		c.mu.Lock()
+		c.fips = append(c.fips, faultFIP{
+			ID:    faultID(0xd9),
+			Name:  c.collisionName,
+			IP:    "203.0.113.199",
+			State: "in_use",
+			VMID:  c.otherVMID,
+		})
+		c.mu.Unlock()
+	}
+	return vm, err
+}
+
+// If the preview-confirmed floating IP name ("web-fip") becomes occupied by
+// another VM after CreateVM, deploy_apply must stop before POST /floating-ips,
+// keep the plan, return confirmation_required with vm_id, plan_id, updated
+// floating_ip_name ("web-fip-r1") and preview_token, and upon fresh consent
+// reuse the created VM (1 CreateVM total) without creating a second VM.
+func TestDeployApply_LateFIPNameCollisionAfterCreateVM(t *testing.T) {
+	base := &faultCloud{}
+	cloud := &lateFIPCollisionCloud{
+		faultCloud:    base,
+		collisionName: "web-fip",
+		otherVMID:     faultID(0xbb),
+	}
+	r, dir := faultToolsRegistryOver(t, cloud)
+
+	plan := &deployplan.Plan{
+		PlanID:    "plan-f3f3f3f3f3f3",
+		CreatedAt: time.Now().Add(-time.Minute),
+		ExpiresAt: time.Now().Add(time.Hour),
+		ProjectID: faultProject,
+		VM: deployplan.VMSpec{
+			Name:   "web",
+			Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+			Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+			Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+		},
+		Network: deployplan.NetworkSpec{
+			SubnetID:        faultSubnet,
+			SecurityGroupID: faultSG,
+			FloatingIP:      true,
+		},
+		SSH:        deployplan.SSHSpec{Login: "user1"},
+		PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+		MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+	}
+	if err := deployplan.Save(dir, plan); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// 1. Initial preview confirms "web-fip".
+	prevText, _ := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID})
+	st, _, fipName := previewFloatingIPName(t, prevText)
+	if st != "confirmation_required" || fipName != "web-fip" {
+		t.Fatalf("initial preview = (%q, %q), want (confirmation_required, web-fip): %s", st, fipName, prevText)
+	}
+	var prevObj map[string]any
+	if err := json.Unmarshal([]byte(prevText), &prevObj); err != nil {
+		t.Fatal(err)
+	}
+	tok1, _ := prevObj["preview_token"].(string)
+
+	// 2. Confirmed apply creates VM; hook occupies "web-fip" for another VM.
+	// Must stop before CreateFloatingIP with confirmation_required, vm_id,
+	// plan_id, updated name "web-fip-r1", and new preview_token.
+	step2Args := map[string]any{"plan_id": plan.PlanID, "confirmed": true}
+	if tok1 != "" {
+		step2Args["preview_token"] = tok1
+	}
+	driftText, driftErr := r.handlers["deploy_apply"](ctx, step2Args)
+	if !driftErr {
+		t.Fatalf("expected confirmation_required error after late collision, got ok: %s", driftText)
+	}
+	st2, _, fipName2 := previewFloatingIPName(t, driftText)
+	if st2 != "confirmation_required" || fipName2 != "web-fip-r1" {
+		t.Fatalf("late collision answer = (%q, %q), want (confirmation_required, web-fip-r1): %s", st2, fipName2, driftText)
+	}
+	var driftObj map[string]any
+	if err := json.Unmarshal([]byte(driftText), &driftObj); err != nil {
+		t.Fatal(err)
+	}
+	createdVMID, _ := driftObj["vm_id"].(string)
+	tok2, _ := driftObj["preview_token"].(string)
+	if createdVMID == "" || driftObj["plan_id"] != plan.PlanID || tok2 == "" {
+		t.Fatalf("late collision answer missing vm_id/plan_id/preview_token: %s", driftText)
+	}
+	createVMCount, createFIPCount := 0, 0
+	for _, call := range base.callLog() {
+		switch call {
+		case "CreateVM":
+			createVMCount++
+		case "CreateFloatingIP":
+			createFIPCount++
+		}
+	}
+	if createVMCount != 1 || createFIPCount != 0 {
+		t.Fatalf("before fresh consent: CreateVM=%d CreateFloatingIP=%d, want (1, 0) (calls=%v)", createVMCount, createFIPCount, base.callLog())
+	}
+	if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+		t.Fatalf("plan was not preserved after late FIP collision: %v", err)
+	}
+
+	// 3. Fresh confirmation continues with the same plan and created VM (no 2nd VM).
+	doneText, doneErr := r.handlers["deploy_apply"](ctx, map[string]any{
+		"plan_id":       plan.PlanID,
+		"confirmed":     true,
+		"preview_token": tok2,
+		"vm_id":         createdVMID,
+	})
+	if doneErr {
+		t.Fatalf("continuation after fresh consent failed: %s", doneText)
+	}
+	var doneObj map[string]any
+	if err := json.Unmarshal([]byte(doneText), &doneObj); err != nil {
+		t.Fatal(err)
+	}
+	if doneObj["vm_id"] != createdVMID {
+		t.Fatalf("continuation vm_id = %v, want %q: %s", doneObj["vm_id"], createdVMID, doneText)
+	}
+	createVMCount, createFIPCount = 0, 0
+	for _, call := range base.callLog() {
+		switch call {
+		case "CreateVM":
+			createVMCount++
+		case "CreateFloatingIP":
+			createFIPCount++
+		}
+	}
+	if createVMCount != 1 || createFIPCount != 1 {
+		t.Fatalf("after continuation: CreateVM=%d CreateFloatingIP=%d, want (1, 1) (calls=%v)", createVMCount, createFIPCount, base.callLog())
+	}
+	base.mu.Lock()
+	var createdFIPName string
+	for _, f := range base.fips {
+		if f.Name == "web-fip-r1" {
+			createdFIPName = f.Name
+		}
+	}
+	base.mu.Unlock()
+	if createdFIPName != "web-fip-r1" {
+		t.Fatalf("expected floating IP web-fip-r1 to be created, got %+v", base.fips)
+	}
+}
+
+type nonReadyDeployApplyCloud struct {
+	*faultCloud
+	fipCard *provision.FloatingIP
+}
+
+func (c *nonReadyDeployApplyCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if c.fipCard != nil && c.fipCard.ID == id {
+		cp := *c.fipCard
+		return &cp, nil
+	}
+	return c.faultCloud.GetFloatingIP(ctx, id)
+}
+
+func (c *nonReadyDeployApplyCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	if c.fipCard != nil {
+		cp := *c.fipCard
+		return []*provision.FloatingIP{&cp}, nil
+	}
+	return c.faultCloud.ListFloatingIPs(ctx, projectID)
+}
+
+func TestDeployApply_NonReadyFIPStatesKeepPlanAndZeroExtraPosts(t *testing.T) {
+	cases := []struct {
+		name   string
+		state  string
+		status string
+	}{
+		{name: "status_deleting", status: "deleting"},
+		{name: "status_attaching", status: "attaching"},
+		{name: "status_error_deleting", status: "error_deleting"},
+		{name: "state_erasing", state: "ERASING"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vmID := faultID(0xf1)
+			fipID := faultID(0xf2)
+			base := &faultCloud{
+				vms: []faultVM{{ID: vmID, Name: "web-nonready", Status: "running", CreatedAt: time.Now()}},
+			}
+			cloud := &nonReadyDeployApplyCloud{
+				faultCloud: base,
+				fipCard: &provision.FloatingIP{
+					ID:        fipID,
+					Name:      "web-nonready-fip",
+					IPAddress: "203.0.113.88",
+					State:     tc.state,
+					Status:    tc.status,
+					VM:        json.RawMessage(fmt.Sprintf(`{"id":%q}`, vmID)),
+				},
+			}
+			r, dir := faultToolsRegistryOver(t, cloud)
+
+			plan := &deployplan.Plan{
+				PlanID:    "plan-f4f4f4f4f4f4",
+				CreatedAt: time.Now().Add(-time.Minute),
+				ExpiresAt: time.Now().Add(time.Hour),
+				ProjectID: faultProject,
+				VM: deployplan.VMSpec{
+					Name:   "web-nonready",
+					Flavor: deployplan.FlavorSpec{ID: faultFlavor, Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+					Image:  deployplan.RefSpec{ID: faultImage, Name: "Ubuntu-24.04"},
+					Zone:   deployplan.RefSpec{ID: faultZone, Name: "ru.AZ-1"},
+					Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+				},
+				Network: deployplan.NetworkSpec{
+					SubnetID:        faultSubnet,
+					SecurityGroupID: faultSG,
+					FloatingIP:      true,
+				},
+				SSH:        deployplan.SSHSpec{Login: "user1"},
+				PublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test",
+				MetaStatic: map[string]string{"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"},
+			}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			sf := &state.File{Version: 1}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID: vmID, VMID: vmID, VMName: "web-nonready", PlanID: plan.PlanID,
+				ProjectID: faultProject, Region: faultZone,
+				FloatingIPID: fipID, FloatingIPOwned: true,
+				Status: "running", Source: state.SourceDeployApply, CreatedAt: time.Now(),
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			ansText, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{
+				"plan_id":   plan.PlanID,
+				"confirmed": true,
+				"vm_id":     vmID,
+			})
+			if !isErr {
+				t.Fatalf("deploy_apply treated non-ready FIP (state=%q status=%q) as ready: %s", tc.state, tc.status, ansText)
+			}
+			if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+				t.Fatalf("plan was deleted despite non-ready FIP: %v", err)
+			}
+			for _, call := range base.callLog() {
+				if call == "CreateFloatingIP" {
+					t.Fatalf("unexpected paid CreateFloatingIP for non-ready FIP: %v", base.callLog())
+				}
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if active := sfAfter.ActiveDeployment(); active == nil || active.FloatingIPID != fipID {
+				t.Fatalf("state did not preserve FloatingIPID=%q: %+v", fipID, active)
+			}
+		})
+	}
+}

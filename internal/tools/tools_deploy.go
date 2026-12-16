@@ -977,6 +977,7 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 	if sf := eng.DeploymentView; sf != nil {
 		plan.Owned = folderVMs(eng)
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
+		plan.AllLostFIPs = slices.Clone(sf.LostFloatingIPs)
 		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
 		if fip.Name != "" {
 			plan.FloatingIPName = fip.Name
@@ -992,6 +993,7 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 	// the new one bears another name.
 	if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil {
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
+		plan.AllLostFIPs = slices.Clone(sf.LostFloatingIPs)
 		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
 		if fip.Name != "" {
 			plan.FloatingIPName = fip.Name
@@ -1129,6 +1131,15 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return nil
 		})
 	}
+	freshLostFIPs := func() []state.LostFloatingIP {
+		if eng.DeploymentView != nil {
+			return slices.Clone(eng.DeploymentView.LostFloatingIPs)
+		}
+		if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil && sf != nil {
+			return slices.Clone(sf.LostFloatingIPs)
+		}
+		return nil
+	}
 	if len(pendingAttempts) > 0 {
 		makerOwner := eng.Maker().VMAccessOwner()
 		var matched *provision.VM
@@ -1170,6 +1181,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			OnFIPCreated:        onFIPCreated,
 			PollInterval:        eng.Timings.VMPollInterval,
 			RefreshAuth:         refreshAuth,
+			FreshLostFIPs:       freshLostFIPs,
 		})
 	} else {
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
@@ -1228,6 +1240,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			OnFIPCreated:        onFIPCreated,
 			PollInterval:        eng.Timings.VMPollInterval,
 			RefreshAuth:         refreshAuth,
+			FreshLostFIPs:       freshLostFIPs,
 		})
 	}
 

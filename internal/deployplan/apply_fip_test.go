@@ -122,3 +122,108 @@ func TestFIPReadyForApply_RejectsDisplayNameMatchWithDifferentVMID(t *testing.T)
 		t.Fatalf("fipReadyForApply returned false for matching vm.id")
 	}
 }
+
+type nonReadyFIPCloud struct {
+	existingCloud
+	card       *provision.FloatingIP
+	createHits int
+}
+
+func (c *nonReadyFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:         "vm-1",
+		Interfaces: []provision.VMInterface{{ID: "iface-1", Primary: true, Type: "regular", State: "created"}},
+	}, nil
+}
+
+func (c *nonReadyFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	if c.card != nil && c.card.ID == id {
+		cp := *c.card
+		return &cp, nil
+	}
+	return nil, clierrors.New(clierrors.CodeNotFound, "not found", "")
+}
+
+func (c *nonReadyFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	if c.card == nil {
+		return nil, nil
+	}
+	cp := *c.card
+	return []*provision.FloatingIP{&cp}, nil
+}
+
+func (c *nonReadyFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.createHits++
+	return &provision.FloatingIP{ID: "fip-unexpected", IPAddress: "203.0.113.200", State: "in_use"}, nil
+}
+
+func TestFIPReadyForApplyAndEnsureFloatingIP_RejectsNonReadyAndDeletingStates(t *testing.T) {
+	cases := []struct {
+		name   string
+		state  string
+		status string
+	}{
+		{name: "status_deleting", status: "deleting"},
+		{name: "status_attaching", status: "attaching"},
+		{name: "status_error_deleting", status: "error_deleting"},
+		{name: "state_erasing", state: "ERASING"},
+		{name: "state_padded_deleting", state: " deleting "},
+		{name: "status_building", status: "building"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			card := &provision.FloatingIP{
+				ID:        "fip-1",
+				Name:      "web-fip",
+				IPAddress: "203.0.113.50",
+				State:     tc.state,
+				Status:    tc.status,
+				VM:        []byte(`{"id":"vm-1"}`),
+				Interface: []byte(`{"id":"iface-1"}`),
+			}
+			if fipReadyForApply(card, "fip-1", "vm-1", "iface-1") {
+				t.Fatalf("fipReadyForApply returned true for state=%q status=%q", tc.state, tc.status)
+			}
+
+			// Recorded FIP ID: must not return ready IP, must keep ID and send 0 CreateFloatingIP.
+			cloud := &nonReadyFIPCloud{card: card}
+			plan := &Plan{
+				ProjectID:        "p-1",
+				VM:               VMSpec{Name: "web"},
+				Network:          NetworkSpec{FloatingIP: true},
+				RecordedFIPID:    "fip-1",
+				RecordedFIPVMID:  "vm-1",
+				RecordedFIPOwned: true,
+			}
+			res := ensureFloatingIP(context.Background(), cloud, plan, "vm-1", new(state.LostFloatingIP), nil)
+			if res.ip != "" {
+				t.Fatalf("ensureFloatingIP returned ready ip=%q for state=%q status=%q, want empty", res.ip, tc.state, tc.status)
+			}
+			if res.fipID != "fip-1" && res.pendingFIPID != "fip-1" {
+				t.Fatalf("ensureFloatingIP dropped FIP ID: %+v", res)
+			}
+			if cloud.createHits != 0 {
+				t.Fatalf("CreateFloatingIP calls = %d, want 0", cloud.createHits)
+			}
+
+			// Unrecorded bound FIP discovered via ListFloatingIPs: also must not return ready IP or issue POST.
+			cloud2 := &nonReadyFIPCloud{card: card}
+			plan2 := &Plan{
+				ProjectID: "p-1",
+				VM:        VMSpec{Name: "web"},
+				Network:   NetworkSpec{FloatingIP: true},
+			}
+			res2 := ensureFloatingIP(context.Background(), cloud2, plan2, "vm-1", new(state.LostFloatingIP), nil)
+			if res2.ip != "" {
+				t.Fatalf("ensureFloatingIP (list path) returned ready ip=%q for state=%q status=%q, want empty", res2.ip, tc.state, tc.status)
+			}
+			if res2.fipID != "fip-1" && res2.pendingFIPID != "fip-1" {
+				t.Fatalf("ensureFloatingIP (list path) dropped FIP ID: %+v", res2)
+			}
+			if cloud2.createHits != 0 {
+				t.Fatalf("CreateFloatingIP calls (list path) = %d, want 0", cloud2.createHits)
+			}
+		})
+	}
+}

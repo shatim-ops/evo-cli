@@ -318,6 +318,28 @@ func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 	}
 }
 
+// ReleasableOrOf takes an address card that is safe to release automatically
+// for the VM (or interface) of ids: bound to one of ids, or unbound and not
+// reported in_use/active via EffectiveState() (State or Status).
+func ReleasableOrOf(ids ...string) func(provision.FloatingIP) bool {
+	own := FreeOrOf(ids...)
+	return func(f provision.FloatingIP) bool {
+		if f.OnNATGateway() {
+			return false
+		}
+		for _, id := range ids {
+			if f.BoundTo(id) {
+				return true
+			}
+		}
+		switch strings.ToLower(f.EffectiveState()) {
+		case "in_use", "active":
+			return false
+		}
+		return own(f)
+	}
+}
+
 // A name may be reused by another attempt, including by another process.
 type requestKey struct {
 	project, name, attempt         string
@@ -789,7 +811,7 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	if err != nil {
 		return err
 	}
-	if f == nil || f.ID != m.ID || f.OnNATGateway() || !FreeOrOf(vmID)(*f) {
+	if f == nil || f.ID != m.ID || f.OnNATGateway() || !ReleasableOrOf(vmID)(*f) {
 		return stderrors.New(i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name))
 	}
 	if m.ID != keep {

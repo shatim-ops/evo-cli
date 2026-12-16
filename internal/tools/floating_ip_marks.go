@@ -326,8 +326,8 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 				if in.FloatingIP == nil || in.FloatingIP.ID == "" {
 					continue
 				}
-				st := in.FloatingIP.State
-				if st == "deleting" || st == "detaching" || strings.HasPrefix(st, "error") {
+				st := strings.ToLower(in.FloatingIP.EffectiveState())
+				if provision.DeletingState(st) || st == "detaching" || strings.HasPrefix(st, "error") {
 					continue
 				}
 				if (recordedFIPID == "" || in.FloatingIP.ID == recordedFIPID) && (plan.Network.AttachFIPID == "" || in.FloatingIP.ID == plan.Network.AttachFIPID) && (pendingFIPID == "" || in.FloatingIP.ID == pendingFIPID) {
@@ -397,8 +397,8 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 			if f == nil || f.ID == "" || f.OnNATGateway() {
 				continue
 			}
-			st := f.State
-			if st == "deleting" || st == "detaching" || strings.HasPrefix(st, "error") {
+			st := strings.ToLower(f.EffectiveState())
+			if provision.DeletingState(st) || st == "detaching" || strings.HasPrefix(st, "error") {
 				continue
 			}
 			if f.BoundTo(targetVMID) || (targetIfaceID != "" && f.BoundTo(targetIfaceID)) {
