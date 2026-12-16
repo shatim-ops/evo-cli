@@ -814,6 +814,9 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	if f == nil || f.ID != m.ID || f.OnNATGateway() || !ReleasableOrOf(vmID)(*f) {
 		return stderrors.New(i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name))
 	}
+	if provision.DeletingState(f.EffectiveState()) {
+		return stderrors.New(i18n.Tf("floating IP %q is still deleting; retry destroy", "floating IP %q ещё удаляется. Повторите destroy", m.Name))
+	}
 	if m.ID != keep {
 		// If the reply is lost, the next destroy checks this receipt's ID first.
 		if err := cloud.DeleteFloatingIP(httpretry.Once(ctx), m.ID, m.ProjectID); err != nil && !NotFound(err) {

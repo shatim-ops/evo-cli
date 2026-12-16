@@ -689,3 +689,53 @@ func TestReleasableOrOf_RejectUnboundStatusInUseAndActive(t *testing.T) {
 		})
 	}
 }
+
+// Release must not send a second DELETE when a verified lost floating IP card
+// is already in a deleting state (deleting, ERASING, or padded " deleting "):
+// it returns an unconfirmed error, keeps the receipt, and sends 0 DELETEs.
+func TestRelease_DeletingStatesZeroDeletes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		state  string
+		status string
+	}{
+		{name: "state_deleting", state: "deleting"},
+		{name: "status_deleting", status: "deleting"},
+		{name: "state_erasing", state: "ERASING"},
+		{name: "state_padded_deleting", state: " deleting "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fipID := "fip-del-" + tc.name
+			cloud := &fakeCloud{
+				fips: []*provision.FloatingIP{{
+					ID:        fipID,
+					Name:      "extra-fip",
+					IPAddress: "203.0.113.55",
+					State:     tc.state,
+					Status:    tc.status,
+				}},
+			}
+			mark := state.LostFloatingIP{
+				ID:        fipID,
+				Name:      "extra-fip",
+				ProjectID: "p",
+				VMID:      "vm-1",
+				VMName:    "web",
+			}
+			sf := &state.File{LostFloatingIPs: []state.LostFloatingIP{mark}}
+			released, missing, err := Release(context.Background(), cloud, sf, "p", "web", "vm-1", "")
+			if err == nil {
+				t.Fatalf("Release succeeded for deleting card (state=%q status=%q), want error", tc.state, tc.status)
+			}
+			if len(released) != 0 || len(missing) != 0 {
+				t.Fatalf("released=%+v missing=%+v, want empty", released, missing)
+			}
+			if len(cloud.deleted) != 0 {
+				t.Fatalf("DeleteFloatingIP calls = %v, want 0", cloud.deleted)
+			}
+			if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].ID != fipID {
+				t.Fatalf("receipt was dropped: %+v", sf.LostFloatingIPs)
+			}
+		})
+	}
+}

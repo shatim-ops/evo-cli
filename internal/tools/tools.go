@@ -4640,7 +4640,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts {
 		// The preview must not modify the snapshot used for the locked check.
 		fipRec.FloatingIPResolutions = slices.Clone(fipRec.FloatingIPResolutions)
-		identifyErr = eng.RecordLegacyFloatingIP(ctx, &fipRec, target, trackedRequests...)
+		if alreadyGone {
+			identifyErr = eng.RecordLegacyFloatingIP(ctx, &fipRec, target, trackedRequests...)
+		} else {
+			preparedFIP, perr := eng.PrepareDestroyFIPRecord(ctx, &fipRec, target, trackedRequests...)
+			identifyErr = perr
+			fipRec.FloatingIPID = preparedFIP.FloatingIPID
+			fipRec.FloatingIPOwned = preparedFIP.FloatingIPOwned
+			fipRec.LegacyFloatingIPPending = preparedFIP.LegacyFloatingIPPending
+			fipRec.FloatingIPResolutions = preparedFIP.FloatingIPResolutions
+			if preparedFIP.VMIP != "" && preparedFIP.VMIP != fipRec.VMIP && fipRec.FloatingIPID != "" && !hasPriorIPDecision && !eng.HasLegacyFloatingIPResolution(&fipRec) {
+				fipRec.VMIP = preparedFIP.VMIP
+			}
+		}
 		if matchedRecords > 1 && (fipRec.LegacyFloatingIPPending || missingAddressID && fipRec.FloatingIPID != "") {
 			return nil, ambiguousCleanupTarget()
 		}
@@ -4772,6 +4784,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			eng.Printer = pp
 		}
 
+		var preDeleteFIPCheck engine.PreDeleteFIPCheck
+		var preDeleteFIPConflictErr error
 		deleteVM := func() error {
 			// This binding is available only while the VM still exists. Keep
 			// the state lock from its checkpoint through the initial DELETE.
@@ -4793,8 +4807,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				}
 				return err
 			}
+			if releaseIP && hasFIP && keptFIP == "" && !onlyRuleReceipts && identifyErr == nil {
+				preDeleteFIPCheck, preDeleteFIPConflictErr = eng.CheckFIPCardConflictBeforeDelete(ctx, &fipRec)
+			}
 			conflictChanged := !slices.Equal(original.FloatingIPResolutions, fipRec.FloatingIPResolutions)
-			if conflictChanged || missingAddressID && fipRec.FloatingIPID != "" {
+			fipConflictChanged := recordedHere && matchedRecords == 1 && fipRec.FloatingIPConflict && !original.FloatingIPConflict
+			vmIPCaptured := recordedHere && matchedRecords == 1 && fipRec.FloatingIPID != "" && fipRec.VMIP != "" && original.VMIP == "" && !eng.HasLegacyFloatingIPResolution(&fipRec)
+			if conflictChanged || (missingAddressID && fipRec.FloatingIPID != "") || fipConflictChanged || vmIPCaptured {
 				if err := checkpointTargetAddress(eng, statePath, sf.FindDeployment(fipRec.ID), fipRec); err != nil {
 					return err
 				}
@@ -4946,6 +4965,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
 		}
 		fipLeft := false
+		fipDeleting := false
 		var warnings []string
 		if !releaseIP && fipRec.LegacyFloatingIPPending && identifyErr != nil {
 			// Keeping an address does not settle a contradicted local decision.
@@ -4956,6 +4976,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		var releasedFIP string
 		if releaseIP && hasFIP {
 			ferr := identifyErr
+			if ferr == nil && preDeleteFIPConflictErr != nil {
+				ferr = preDeleteFIPConflictErr
+			}
 			keepExternal := false
 			var provWhy string
 			if ferr == nil && (fipRec.FloatingIPID != "" || fipRec.FloatingIPConflict) {
@@ -4970,10 +4993,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 						"; floating IP сохранён (см. floating_ip). Спросите человека, освобождать ли его")
 				}
 			} else if ferr == nil {
-				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
+				ferr = eng.ReleaseFloatingIP(ctx, &fipRec, preDeleteFIPCheck)
 			}
 			if ferr != nil {
 				fipLeft = true
+				fipDeleting = engine.IsFloatingIPDeleting(ferr)
 				warnings = append(warnings, i18n.Tf("release of floating IP %q is unconfirmed; if it was NOT released, charges may continue (%v)",
 					"освобождение floating IP %q не подтверждено, начисления могут продолжаться (%v)", firstNonEmptyStr(fipRec.VMIP, fipRec.FloatingIPID), ferr))
 				msg += i18n.T("; WARNING: floating IP release is unconfirmed; if it was NOT released, charges may continue (see warning)",
@@ -5135,7 +5159,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			out["cleanup_pending"] = true
 			out["vm_id"] = target.ID
 		}
-		if fipLeft && fipRec.FloatingIPConflict {
+		if fipLeft && (fipRec.FloatingIPConflict || fipDeleting) {
 			out["status"] = "partial"
 		} else if alreadyGone {
 			out["status"] = "already_deleted"
@@ -5322,6 +5346,15 @@ func checkpointTargetAddress(eng *engine.Engine, path string, expected *state.De
 		return state.Write(path, sf)
 	}
 	now := clock.Now()
+	if current != nil && current.FloatingIPID != "" && current.FloatingIPID == proved.FloatingIPID {
+		current.FloatingIPConflict = current.FloatingIPConflict || proved.FloatingIPConflict
+		if current.VMIP == "" && proved.VMIP != "" && !eng.HasLegacyFloatingIPResolution(current) {
+			current.VMIP = proved.VMIP
+		}
+		current.Status = "destroying"
+		current.UpdatedAt = now
+		return state.Write(path, sf)
+	}
 	if current == nil {
 		// A targeted delete may also release an explicitly selected address
 		// of an unrecorded VM. Do not overwrite another deployment's ID.

@@ -72,6 +72,9 @@ func TestDestroyJSON_OwnAddressConfirmedOnRetry(t *testing.T) {
 
 func TestDestroyJSON_ExtraAddressConfirmedOnRetry(t *testing.T) {
 	testDestroyPaidAddressOnRetry(t, true, "visible", `{"message":"gone"}`)
+	t.Run("retry_while_still_deleting_single_delete", func(t *testing.T) {
+		testDestroyPaidAddressOnRetry(t, true, "still_deleting", `{"message":"gone"}`)
+	})
 }
 
 func TestDestroyJSON_PaidAddressRequiresCompleteReadback(t *testing.T) {
@@ -155,7 +158,7 @@ func testDestroyPaidAddressOnRetry(t *testing.T, extra bool, first, successBody 
 					return missingAddressReadback(r, successBody, "")
 				}
 				switch first {
-				case "visible":
+				case "visible", "still_deleting":
 					return contractRT{200, `{"id":"` + addressID + `","state":"deleting"}`}.RoundTrip(r)
 				case "forbidden":
 					return contractRT{403, `{"message":"forbidden"}`}.RoundTrip(r)
@@ -1823,14 +1826,20 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 			if hasActive2 != tc.wantStateRetained {
 				t.Errorf("MCP targeted destroy retained state = %t, want %t (deployments=%+v)", hasActive2, tc.wantStateRetained, sfAfter2.Deployments)
 			}
+			var mcpExec map[string]any
+			if err := json.Unmarshal([]byte(execTargetText), &mcpExec); err != nil {
+				t.Fatalf("decode MCP targeted destroy JSON: %v\n%s", err, execTargetText)
+			}
+			if tc.wantExecStatus == "partial" {
+				if mcpExec["status"] != "partial" || mcpExec["cleanup_pending"] != true {
+					t.Errorf("MCP targeted destroy = %s, want status=partial cleanup_pending=true", execTargetText)
+				}
+			} else if tc.wantExecStatus == "destroyed" {
+				if mcpExec["status"] != "ok" {
+					t.Errorf("MCP targeted destroy status = %v, want ok (out=%s)", mcpExec["status"], execTargetText)
+				}
+			}
 			if tc.wantFIPConflict {
-				var mcpExec map[string]any
-				if err := json.Unmarshal([]byte(execTargetText), &mcpExec); err != nil {
-					t.Fatalf("decode MCP targeted destroy JSON: %v\n%s", err, execTargetText)
-				}
-				if mcpExec["status"] != "partial" {
-					t.Errorf("MCP targeted destroy status = %v, want partial (out=%s)", mcpExec["status"], execTargetText)
-				}
 				if active2 := sfAfter2.ActiveDeployment(); active2 == nil || !active2.FloatingIPConflict {
 					t.Errorf("MCP targeted destroy active record = %+v, want FloatingIPConflict=true", active2)
 				}
@@ -1841,20 +1850,40 @@ func TestDestroyPreviewParity_AllSurfacesAndExecution(t *testing.T) {
 
 type sequentialDestroyCloud struct {
 	*parityDestroyCloud
+	onDeleteVM  func()
+	listOmitIPs bool
 }
 
 func (c *sequentialDestroyCloud) ListVMsInProject(ctx context.Context, projectID string) ([]*provision.VM, error) {
 	if c.vmDel > 0 {
 		return nil, nil
 	}
-	return c.parityDestroyCloud.ListVMsInProject(ctx, projectID)
+	vms, err := c.parityDestroyCloud.ListVMsInProject(ctx, projectID)
+	if err != nil || !c.listOmitIPs {
+		return vms, err
+	}
+	out := make([]*provision.VM, 0, len(vms))
+	for _, v := range vms {
+		if v == nil {
+			continue
+		}
+		cp := *v
+		cp.FloatingIP = ""
+		cp.PublicIP = ""
+		out = append(out, &cp)
+	}
+	return out, nil
 }
 
 func (c *sequentialDestroyCloud) DeleteVMInProject(ctx context.Context, id, projectID string) error {
 	if c.vmDel > 0 {
 		return clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 	}
-	return c.parityDestroyCloud.DeleteVMInProject(ctx, id, projectID)
+	err := c.parityDestroyCloud.DeleteVMInProject(ctx, id, projectID)
+	if err == nil && c.onDeleteVM != nil {
+		c.onDeleteVM()
+	}
+	return err
 }
 
 // Two sequential destroy runs (CLI and targeted MCP) in the same world when
@@ -2258,6 +2287,79 @@ func TestDestroy_StatusInUseAndActiveEmptyState_TwoRunsZeroDeletes(t *testing.T)
 					}
 				}
 			})
+
+			// If DELETE VM transitions the previously unbound in_use/active FIP
+			// card to available, FloatingIPConflict=true must already have been
+			// persisted before DELETE VM so both runs stay partial with 0 DELETE FIP.
+			t.Run("cli_two_runs_transitions_to_available_on_delete_vm", func(t *testing.T) {
+				w, cloud := setup(t)
+				cloud.onDeleteVM = func() {
+					cloud.fips[0].State = "available"
+					cloud.fips[0].Status = "available"
+				}
+				for run := 1; run <= 2; run++ {
+					code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+					if code != 0 {
+						t.Fatalf("run %d: CLI destroy exit=%d: %s %s", run, code, out, errOut)
+					}
+					var execOut map[string]any
+					if err := json.Unmarshal([]byte(out), &execOut); err != nil {
+						t.Fatalf("run %d: decode CLI destroy JSON: %v\n%s", run, err, out)
+					}
+					if execOut["status"] != "partial" {
+						t.Fatalf("run %d: CLI destroy status = %v, want partial (out=%s)", run, execOut["status"], out)
+					}
+					if cloud.fipDel != 0 {
+						t.Fatalf("run %d: FIP deletes = %d, want 0", run, cloud.fipDel)
+					}
+					sf, err := state.Read(state.DefaultPath(w.dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if active := sf.ActiveDeployment(); active == nil || !active.FloatingIPConflict {
+						t.Fatalf("run %d: active record = %+v, want FloatingIPConflict=true", run, active)
+					}
+				}
+				if cloud.vmDel != 1 || cloud.fipDel != 0 {
+					t.Fatalf("after 2 CLI runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
+				}
+			})
+
+			t.Run("mcp_two_runs_transitions_to_available_on_delete_vm", func(t *testing.T) {
+				w, cloud := setup(t)
+				cloud.onDeleteVM = func() {
+					cloud.fips[0].State = "available"
+					cloud.fips[0].Status = "available"
+				}
+				reg := newRegistry()
+				tool, _ := reg.Lookup("destroy")
+				for run := 1; run <= 2; run++ {
+					raw, isErr := tool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+					if isErr {
+						t.Fatalf("run %d: MCP targeted destroy returned error: %s", run, raw)
+					}
+					var ans map[string]any
+					if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+						t.Fatalf("run %d: decode MCP destroy JSON: %v\n%s", run, err, raw)
+					}
+					if ans["status"] != "partial" || ans["cleanup_pending"] != true {
+						t.Fatalf("run %d: MCP destroy answer = %s, want status=partial cleanup_pending=true", run, raw)
+					}
+					if cloud.fipDel != 0 {
+						t.Fatalf("run %d: FIP deletes = %d, want 0", run, cloud.fipDel)
+					}
+					sf, err := state.Read(state.DefaultPath(w.dir))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if active := sf.ActiveDeployment(); active == nil || !active.FloatingIPConflict {
+						t.Fatalf("run %d: active record = %+v, want FloatingIPConflict=true", run, active)
+					}
+				}
+				if cloud.vmDel != 1 || cloud.fipDel != 0 {
+					t.Fatalf("after 2 MCP runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
+				}
+			})
 		})
 	}
 }
@@ -2441,5 +2543,136 @@ func TestDestroy_ZeroCreatedAtEmptyVMIP_AllPreviewsAndSequentialConflict(t *test
 		if cloud.vmDel != 1 || cloud.fipDel != 0 {
 			t.Fatalf("after 2 MCP runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
 		}
+	})
+
+	// Split mock: ListVMsInProject omits FloatingIP/PublicIP while GetVM
+	// returns live IP 203.0.113.10 conflicting with available FIP 203.0.113.77.
+	// All 4 previews must keep/keep and both CLI and targeted MCP runs must
+	// stay partial with FloatingIPConflict=true and 0 DELETE FIP.
+	t.Run("list_omits_ip_get_vm_has_ip", func(t *testing.T) {
+		setupSplit := func(t *testing.T) (parityWorld, *sequentialDestroyCloud) {
+			t.Helper()
+			w, cloud := setup(t)
+			cloud.listOmitIPs = true
+			return w, cloud
+		}
+
+		t.Run("all_four_previews_keep_keep", func(t *testing.T) {
+			w, cloud := setupSplit(t)
+			beforePreview, err := os.ReadFile(state.DefaultPath(w.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, out, errOut := runCLI(t, "", "destroy", "--dry-run")
+			combined := out + errOut
+			if code != 0 || !strings.Contains(combined, "keep floating IP") || !strings.Contains(combined, "keep the deployment in local state for retry") {
+				t.Fatalf("CLI text preview exit=%d:\n%s", code, combined)
+			}
+			code, out, errOut = runCLI(t, "", "destroy", "--dry-run", "--json")
+			if code != 0 {
+				t.Fatalf("CLI JSON preview exit=%d: %s %s", code, out, errOut)
+			}
+			cliRes := parseCLIJSONResources(t, out)
+			if got := findResource(t, cliRes, "floating_ip"); got.Action != "keep" {
+				t.Errorf("CLI JSON floating_ip = %+v, want keep", got)
+			}
+			if got := findResource(t, cliRes, "state_record"); got.Action != "keep" {
+				t.Errorf("CLI JSON state_record = %+v, want keep", got)
+			}
+			reg := newRegistry()
+			tool, _ := reg.Lookup("destroy")
+			mcpFolderText, _ := tool.Handler(context.Background(), map[string]any{})
+			mcpRes := parseMCPFolderResources(t, mcpFolderText)
+			if got := findResource(t, mcpRes, "floating_ip"); got.Action != "keep" {
+				t.Errorf("MCP folder floating_ip = %+v, want keep", got)
+			}
+			if got := findResource(t, mcpRes, "state_record"); got.Action != "keep" {
+				t.Errorf("MCP folder state_record = %+v, want keep", got)
+			}
+			mcpTargetText, _ := tool.Handler(context.Background(), map[string]any{"vm_id": vmID})
+			var mcpTarget map[string]any
+			if err := json.Unmarshal([]byte(mcpTargetText), &mcpTarget); err != nil {
+				t.Fatalf("decode MCP targeted preview: %v\n%s", err, mcpTargetText)
+			}
+			targetFIP, _ := mcpTarget["floating_ip"].(string)
+			msg, _ := mcpTarget["message"].(string)
+			if !strings.Contains(targetFIP, "will be kept") || !strings.Contains(msg, "kept for retry") {
+				t.Errorf("MCP targeted preview floating_ip=%q message=%q, want will be kept + kept for retry", targetFIP, msg)
+			}
+			afterPreview, err := os.ReadFile(state.DefaultPath(w.dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(beforePreview) != string(afterPreview) {
+				t.Fatalf("previews mutated state.json")
+			}
+			if cloud.vmDel != 0 || cloud.fipDel != 0 {
+				t.Fatalf("previews issued deletes: vmDel=%d fipDel=%d", cloud.vmDel, cloud.fipDel)
+			}
+		})
+
+		t.Run("cli_two_sequential_runs", func(t *testing.T) {
+			w, cloud := setupSplit(t)
+			for run := 1; run <= 2; run++ {
+				code, out, errOut := runCLI(t, "", "destroy", "--yes", "--json")
+				if code != 0 {
+					t.Fatalf("run %d: CLI destroy exit=%d: %s %s", run, code, out, errOut)
+				}
+				var execOut map[string]any
+				if err := json.Unmarshal([]byte(out), &execOut); err != nil {
+					t.Fatalf("run %d: decode CLI destroy JSON: %v\n%s", run, err, out)
+				}
+				if execOut["status"] != "partial" {
+					t.Fatalf("run %d: CLI destroy status = %v, want partial (out=%s)", run, execOut["status"], out)
+				}
+				if cloud.fipDel != 0 {
+					t.Fatalf("run %d: FIP deletes = %d, want 0", run, cloud.fipDel)
+				}
+				sf, err := state.Read(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				active := sf.ActiveDeployment()
+				if active == nil || active.FloatingIPID != fipID || active.VMIP != "203.0.113.10" || !active.FloatingIPConflict {
+					t.Fatalf("run %d: retained record = %+v, want FloatingIPID=%q VMIP=203.0.113.10 FloatingIPConflict=true", run, active, fipID)
+				}
+			}
+			if cloud.vmDel != 1 || cloud.fipDel != 0 {
+				t.Fatalf("after 2 CLI runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
+			}
+		})
+
+		t.Run("mcp_two_sequential_runs", func(t *testing.T) {
+			w, cloud := setupSplit(t)
+			reg := newRegistry()
+			tool, _ := reg.Lookup("destroy")
+			for run := 1; run <= 2; run++ {
+				raw, isErr := tool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+				if isErr {
+					t.Fatalf("run %d: MCP targeted destroy returned error: %s", run, raw)
+				}
+				var ans map[string]any
+				if err := json.Unmarshal([]byte(raw), &ans); err != nil {
+					t.Fatalf("run %d: decode MCP destroy JSON: %v\n%s", run, err, raw)
+				}
+				if ans["status"] != "partial" || ans["cleanup_pending"] != true {
+					t.Fatalf("run %d: MCP destroy answer = %s, want status=partial cleanup_pending=true", run, raw)
+				}
+				if cloud.fipDel != 0 {
+					t.Fatalf("run %d: FIP deletes = %d, want 0", run, cloud.fipDel)
+				}
+				sf, err := state.Read(state.DefaultPath(w.dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				active := sf.ActiveDeployment()
+				if active == nil || active.FloatingIPID != fipID || active.VMIP != "203.0.113.10" || !active.FloatingIPConflict {
+					t.Fatalf("run %d: retained record = %+v, want FloatingIPID=%q VMIP=203.0.113.10 FloatingIPConflict=true", run, active, fipID)
+				}
+			}
+			if cloud.vmDel != 1 || cloud.fipDel != 0 {
+				t.Fatalf("after 2 MCP runs: deletes = (VM:%d, FIP:%d), want (1, 0)", cloud.vmDel, cloud.fipDel)
+			}
+		})
 	})
 }

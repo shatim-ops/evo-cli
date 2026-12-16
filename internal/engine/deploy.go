@@ -4544,8 +4544,8 @@ func (e *Engine) WaitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 // ReleaseFloatingIP releases the FIP with the ID stored in the receipt,
 // retrying while the platform still
 // reports it attached to a just-deleted VM. Nothing to release is nil.
-func (e *Engine) ReleaseFloatingIP(ctx context.Context, rec *state.DeploymentRecord) error {
-	return e.releaseFloatingIP(ctx, rec)
+func (e *Engine) ReleaseFloatingIP(ctx context.Context, rec *state.DeploymentRecord, pre ...PreDeleteFIPCheck) error {
+	return e.releaseFloatingIP(ctx, rec, pre...)
 }
 
 // IsNotDeletableYet reports a 409/422 from deleting a VM that is still

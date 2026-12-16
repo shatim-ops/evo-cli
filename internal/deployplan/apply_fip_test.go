@@ -126,13 +126,19 @@ func TestFIPReadyForApply_RejectsDisplayNameMatchWithDifferentVMID(t *testing.T)
 type nonReadyFIPCloud struct {
 	existingCloud
 	card       *provision.FloatingIP
+	detailFIP  *provision.IfaceFloatingIP
 	createHits int
 }
 
 func (c *nonReadyFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	iface := provision.VMInterface{ID: "iface-1", Primary: true, Type: "regular", State: "created"}
+	if c.detailFIP != nil {
+		cp := *c.detailFIP
+		iface.FloatingIP = &cp
+	}
 	return &provision.VMDetail{
 		ID:         "vm-1",
-		Interfaces: []provision.VMInterface{{ID: "iface-1", Primary: true, Type: "regular", State: "created"}},
+		Interfaces: []provision.VMInterface{iface},
 	}, nil
 }
 
@@ -169,6 +175,10 @@ func TestFIPReadyForApplyAndEnsureFloatingIP_RejectsNonReadyAndDeletingStates(t 
 		{name: "state_erasing", state: "ERASING"},
 		{name: "state_padded_deleting", state: " deleting "},
 		{name: "status_building", status: "building"},
+		{name: "state_deleted", state: "deleted"},
+		{name: "status_deleted", status: "deleted"},
+		{name: "state_erased", state: "ERASED"},
+		{name: "state_failed", state: "FAILED"},
 	}
 
 	for _, tc := range cases {
@@ -223,6 +233,27 @@ func TestFIPReadyForApplyAndEnsureFloatingIP_RejectsNonReadyAndDeletingStates(t 
 			}
 			if cloud2.createHits != 0 {
 				t.Fatalf("CreateFloatingIP calls (list path) = %d, want 0", cloud2.createHits)
+			}
+
+			// Incomplete GetVMDetail (nested interface FIP with ID+IP and empty
+			// state/status) must cross-check the full FIP card and reject
+			// non-ready/deleting/deleted/ERASED/FAILED cards with 0 POSTs.
+			cloud3 := &nonReadyFIPCloud{
+				card: card,
+				detailFIP: &provision.IfaceFloatingIP{
+					ID:        "fip-1",
+					IPAddress: "203.0.113.50",
+				},
+			}
+			res3 := ensureFloatingIP(context.Background(), cloud3, plan, "vm-1", new(state.LostFloatingIP), nil)
+			if res3.ip != "" {
+				t.Fatalf("ensureFloatingIP (incomplete detail) returned ready ip=%q for state=%q status=%q, want empty", res3.ip, tc.state, tc.status)
+			}
+			if res3.fipID != "fip-1" && res3.pendingFIPID != "fip-1" {
+				t.Fatalf("ensureFloatingIP (incomplete detail) dropped FIP ID: %+v", res3)
+			}
+			if cloud3.createHits != 0 {
+				t.Fatalf("CreateFloatingIP calls (incomplete detail) = %d, want 0", cloud3.createHits)
 			}
 		})
 	}

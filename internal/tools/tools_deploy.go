@@ -1131,14 +1131,29 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			return nil
 		})
 	}
-	freshLostFIPs := func() []state.LostFloatingIP {
-		if eng.DeploymentView != nil {
-			return slices.Clone(eng.DeploymentView.LostFloatingIPs)
+	freshLostFIPs := func() ([]state.LostFloatingIP, error) {
+		path := state.DefaultPath(eng.StateDir)
+		unlock, err := state.LockWait(path, stateLockWait)
+		if err != nil {
+			if s.projectBound {
+				return nil, state.UnavailableError(err)
+			}
+			return nil, err
 		}
-		if sf, err := state.Read(state.DefaultPath(eng.StateDir)); err == nil && sf != nil {
-			return slices.Clone(sf.LostFloatingIPs)
+		defer unlock()
+		sf, err := state.Read(path)
+		if err != nil {
+			if s.projectBound {
+				return nil, state.UnavailableError(err)
+			}
+			return nil, err
 		}
-		return nil
+		if project := callProject(ctx); project != "" {
+			sf = addressProjectView(sf, project)
+		} else if admits := s.sameRecordProject(plan.ProjectID); admits != nil {
+			sf = sf.ProjectView(admits)
+		}
+		return slices.Clone(sf.LostFloatingIPs), nil
 	}
 	if len(pendingAttempts) > 0 {
 		makerOwner := eng.Maker().VMAccessOwner()
@@ -1322,6 +1337,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	switch res.Status {
 	case "running":
 		if plan.Network.FloatingIP && res.FIPActionChanged {
+			if s.projectBound {
+				eng = planDeploymentView(ctx, eng)
+			}
 			updatedFIP := resolveDeployApplyFloatingIP(ctx, eng, plan, res.VMID, true)
 			updated := engine.PlanPreview(plan)
 			if !updatedFIP.OmitPreviewKey && updatedFIP.Name != "" {
