@@ -624,6 +624,10 @@ func (g *networkReservation) sent() {
 }
 
 func (g *networkReservation) review(ctx context.Context, r *Registry, args map[string]any, token string, confirmed bool, preview Handler) string {
+	root, _ := r.stateDir()
+	if err := verifyNetworkReceiptSubdirs(intent.Dir(root), g.dryRun); err != nil {
+		return networkReceiptReadError(err)
+	}
 	canon := r.canonArgs(g.tool, args)
 	fingerprint := makerFingerprint(g.engine)
 	proven, byID := targetOfCall(ctx, g.tool)

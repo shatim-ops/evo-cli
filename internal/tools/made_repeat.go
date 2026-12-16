@@ -1033,9 +1033,80 @@ func (r *Registry) recordGatewayReady(mc madeCall, row map[string]any, eng *engi
 	return r.saveMade(readyGatewayDir(root), networkMadeKey(mc), mc, eng)
 }
 
+// verifyNetworkReceiptSubdirs checks both made/ and observed/ under intentsDir
+// before any early return so a symlinked receipt directory or any non-regular
+// *.json entry fails closed immediately for all network create tools.
+func verifyNetworkReceiptSubdirs(intentsDir string, dryRun bool) error {
+	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		if dryRun && !isSymlinkBoundary(intentsDir) {
+			return nil
+		}
+		return err
+	}
+	defer intentsRoot.Close()
+	for _, subName := range []string{"made", "observed"} {
+		if err := verifyNetworkReceiptSubdir(intentsRoot, intentsDir, subName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyNetworkReceiptSubdir(intentsRoot *os.Root, intentsDir, subName string) error {
+	dir := filepath.Join(filepath.Clean(intentsDir), subName)
+	info, err := intentsRoot.Lstat(subName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != fs.ModeDir {
+		if info.Mode().IsRegular() {
+			return nil
+		}
+		return &os.PathError{Op: "open", Path: dir, Err: os.ErrInvalid}
+	}
+	subRoot, err := intentsRoot.OpenRoot(subName)
+	if err != nil {
+		return err
+	}
+	defer subRoot.Close()
+	entries, err := fs.ReadDir(subRoot.FS(), ".")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			return &os.PathError{Op: "open", Path: filepath.Join(dir, entry.Name()), Err: os.ErrInvalid}
+		}
+		fi, err := subRoot.Lstat(entry.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return &os.PathError{Op: "open", Path: filepath.Join(dir, entry.Name()), Err: os.ErrInvalid}
+		}
+	}
+	return nil
+}
+
 func (g *networkReservation) reviewMade(ctx context.Context, r *Registry, args map[string]any) (string, []string, bool) {
 	root, _ := r.stateDir()
 	intentsDir := intent.Dir(root)
+	if err := verifyNetworkReceiptSubdirs(intentsDir, g.dryRun); err != nil {
+		return networkReceiptReadError(err), nil, false
+	}
 	intentsRoot, err := intent.OpenExistingIntentsRoot(intentsDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil, false
