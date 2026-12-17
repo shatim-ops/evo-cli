@@ -81,6 +81,35 @@ func (w *diagWorld) ListSecurityGroupRules(_ context.Context, id string) ([]*pro
 	return w.rules[id], nil
 }
 
+type diagCard struct {
+	*diagWorld
+	id string
+}
+
+func (w diagCard) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: w.id}, nil
+}
+
+func TestVMGet_RejectsWrongCardBeforeInterfaceLookup(t *testing.T) {
+	w := newDiagWorld(t)
+	reg, _ := sgRegistryOver(t, diagCard{w, faultID(0x99)})
+	for _, light := range []bool{false, true} {
+		m, raw, failed := callNamed(t, reg, "vm_get", map[string]any{"vm_id": w.vmID, "light": light})
+		if !failed || m["status"] != "error" || m["reason"] != clierrors.CodeAPIError || len(w.narrowed) != 0 {
+			t.Errorf("light=%v, interface queries=%v, want API_ERROR before lookup, got %s", light, w.narrowed, raw)
+		}
+	}
+}
+
+func TestVMGet_EmptyIDKeepsInterfaceLookupScoped(t *testing.T) {
+	w := newDiagWorld(t)
+	reg, _ := sgRegistryOver(t, diagCard{w, ""})
+	_, raw, failed := callNamed(t, reg, "vm_get", map[string]any{"vm_id": w.vmID})
+	if failed || len(w.narrowed) != 1 || w.narrowed[0] != w.vmID {
+		t.Errorf("interface queries=%v, want only %q, got %s", w.narrowed, w.vmID, raw)
+	}
+}
+
 func diagCall(t *testing.T, w *diagWorld, args map[string]any) (map[string]any, string) {
 	t.Helper()
 	r, _ := sgRegistryOver(t, w)

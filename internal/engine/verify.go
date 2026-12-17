@@ -180,7 +180,10 @@ func (e *Engine) confirmProbeBinding(ctx context.Context, rec *state.DeploymentR
 	var primaryIface *provision.VMInterface
 	resolvedFIPID := expectedFIPID
 
-	detail, derr := e.Cloud.GetVMDetail(cctx, rec.VMID)
+	detail, derr := e.CheckedVMDetail(cctx, rec.VMID)
+	if provision.IsVMIDMismatch(derr) {
+		return derr
+	}
 	if derr != nil || detail == nil {
 		if requireLiveCheck {
 			if derr != nil {
@@ -200,22 +203,13 @@ func (e *Engine) confirmProbeBinding(ctx context.Context, rec *state.DeploymentR
 					"Повторите 'evo verify', когда облако станет доступно (или проверьте 'evo vm get' и 'evo vpc fips')."))
 		}
 	} else {
-		detailID := projectscope.Canonical(detail.ID)
-		wantVMID := projectscope.Canonical(rec.VMID)
-		if requireLiveCheck && detailID == "" {
+		if requireLiveCheck && projectscope.Canonical(detail.ID) == "" {
 			return clerrors.New(clerrors.CodeAPIError,
 				i18n.Tf("incomplete VM %s card response (missing VM ID) while confirming floating IP %s before probing",
 					"неполный ответ карточки ВМ %s (отсутствует ID ВМ) при подтверждении floating IP %s перед пробой",
 					vmDisplay(rec.VMID), quoteCloud(expectedFIPID)),
 				i18n.T("Retry 'evo verify' once the cloud API is reachable (or inspect with 'evo vm get' and 'evo vpc fips').",
 					"Повторите 'evo verify', когда облако станет доступно (или проверьте 'evo vm get' и 'evo vpc fips')."))
-		}
-		if detailID != "" && detailID != wantVMID {
-			return clerrors.New(clerrors.CodeAPIError,
-				i18n.Tf("VM detail response returned ID %s instead of %s",
-					"ответ карточки ВМ вернул ID %s вместо %s",
-					quoteCloud(detail.ID), vmDisplay(rec.VMID)),
-				"")
 		}
 		if requireLiveCheck && (detail.InterfacesUnknown || len(detail.Interfaces) == 0) {
 			return noPrimaryInterfaceError(rec.VMID, expectedFIPID)

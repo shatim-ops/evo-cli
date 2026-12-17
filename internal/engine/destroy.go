@@ -194,17 +194,23 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 	if err != nil {
 		return confirm.Preview{}, false, err
 	}
-	shown := e.withNames(ctx, *active, vm, true)
+	shown := e.withNames(ctx, *active, vm, false)
 	labeled, uncheckedErr := e.labeledRules(ctx, sf, active)
 	_, pendingErr := e.retryRuleScans(ctx, sf, pending)
 	uncheckedErr = stderrors.Join(uncheckedErr, pendingErr)
 	fipPlan := e.reconcileDestroyFloatingIPs(ctx, sf, active, vm, vmGone, shown.VMName, nil, true)
+	if IsDestroyVMReadError(fipPlan.fipErr) {
+		return confirm.Preview{}, false, fipPlan.fipErr
+	}
 	applyDestroyFIPPlanToPreview(&shown, fipPlan)
 	previewRetained := fipPlan.retainedCheck
 	if previewRetained.Err == nil && vmGone && active.VMID != "" && fipPlan.listErr != nil {
 		previewRetained.Err = fipPlan.listErr
 	}
 	fipDecision := e.previewDestroyFIP(ctx, active, vm, false, &fipPlan, floatingip.Of(sf, e.projectOf(active), active.VMName, active.VMID)...)
+	if fipDecision.VMError != nil {
+		return confirm.Preview{}, false, fipDecision.VMError
+	}
 	return destroyPreviewWithRetained(&shown, sf, pending, labeled, uncheckedErr, e.openLeftOf(ctx, sf, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipDecision, previewRetained, fipPlan.priorUnresolved), true, nil
 }
 
@@ -259,7 +265,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	e.Printer.Step(1, 3, i18n.T("Reading deployment info...", "Чтение сведений о развёртывании..."))
 	// The names, not only the UUIDs: with several VMs the person approving
 	// must see which one goes (first real run, v1.0.1).
-	shown := e.withNames(ctx, *active, vm, true)
+	shown := e.withNames(ctx, *active, vm, false)
 	e.Printer.StepDone(destroyTarget(&shown))
 
 	// Without a terminal nobody can answer: confirm.Ask fails with exit code 3
@@ -268,6 +274,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	completedScans, pendingErr := e.retryRuleScans(ctx, stateFile, pending)
 	uncheckedErr := stderrors.Join(activeScanErr, pendingErr)
 	fipPlan := e.reconcileDestroyFloatingIPs(ctx, stateFile, active, vm, vmGone, shown.VMName, opts.HasPriorRetainedFIP, true)
+	if IsDestroyVMReadError(fipPlan.fipErr) {
+		return fipPlan.fipErr
+	}
 	applyDestroyFIPPlanToPreview(&shown, fipPlan)
 	previewRetained := fipPlan.retainedCheck
 	if previewRetained.Err == nil && vmGone && active.VMID != "" && fipPlan.listErr != nil {
@@ -278,6 +287,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	needJSONConfirmPreview := opts.Force && e.Printer.IsJSON() && (opts.Gate != nil || (e.Printer.ErrWriter() != nil && e.Printer.ErrWriter() != io.Discard))
 	if opts.DryRun || !opts.Force || needJSONConfirmPreview {
 		fipDecision = e.previewDestroyFIP(ctx, active, vm, false, &fipPlan, floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)...)
+		if fipDecision.VMError != nil {
+			return fipDecision.VMError
+		}
 		previewedFIP = !opts.Force
 	}
 	proceed, err := e.destroyGate(ctx, opts, destroyPreviewWithRetained(&shown, stateFile, pending, labeled, uncheckedErr, e.openLeftOf(ctx, stateFile, active, pending, labeled), e.projectOf(active), e.projectFrom(active), madeAt(vm), passed, fipDecision, previewRetained, fipPlan.priorUnresolved))
@@ -324,6 +336,9 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	// remaining floating IPs on the VM even when a primary FloatingIPID exists.
 	if !fipPlan.checked {
 		fipPlan = e.reconcileDestroyFloatingIPs(ctx, stateFile, active, vm, vmGone, shown.VMName, opts.HasPriorRetainedFIP, false)
+		if IsDestroyVMReadError(fipPlan.fipErr) {
+			return fipPlan.fipErr
+		}
 	}
 	lostFIPs := floatingip.Of(stateFile, e.projectOf(active), active.VMName, active.VMID)
 	preparedFIP, fipErr := fipPlan.probe, fipPlan.fipErr
@@ -365,6 +380,13 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		opts.Result.RetainedFloatingIPIDs = slices.Clone(beforeDeleteRetained.IDs)
 		opts.Result.RetainedFloatingIPUnknown = beforeDeleteRetained.Unknown
 	}
+	var primaryIfaceID string
+	if active.VMID != "" && active.FloatingIPID != "" && active.NeedsFIPReleaseCheck() {
+		primaryIfaceID, err = e.PrimaryInterfaceIDForCleanup(ctx, active.VMID)
+		if err != nil {
+			return err
+		}
+	}
 	// Persist the labelled IDs with the target while the approval is current.
 	// A retry can reconcile them even if discovery omits a deleting rule.
 	sgrules.TrackLabeled(stateFile, active, labeled)
@@ -387,10 +409,6 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		}
 	}
 
-	var primaryIfaceID string
-	if active.VMID != "" && active.FloatingIPID != "" && active.NeedsFIPReleaseCheck() {
-		primaryIfaceID = e.PrimaryInterfaceIDForCleanup(ctx, active.VMID)
-	}
 	if active.VMID == "" {
 		// No ID to delete by: DELETE /vms/ with an empty ID is not a VM.
 		e.Printer.Warning(i18n.T("No VM ID in state; nothing to delete in the cloud", "В state нет ID ВМ; удалять в облаке нечего"))
@@ -476,7 +494,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 					e.Printer.Warning(i18n.T("Timeout waiting for VM deletion confirmation", "Не дождались подтверждения удаления ВМ"))
 					break pollLoop
 				case <-pollTick:
-					_, getErr := e.Cloud.GetVM(pollCtx, active.VMID)
+					_, getErr := e.CheckedVM(pollCtx, active.VMID)
 					if clerrors.Reason(getErr) == clerrors.CodeVMNotFound {
 						if projectID == "" {
 							confirmed = true
@@ -488,7 +506,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 						}
 						continue
 					}
-					if terminalVMConfirmationError(getErr) {
+					if terminalVMConfirmationError(getErr) || floatingip.InvalidBinding(getErr) {
 						return clerrors.Wrap(clerrors.CodeAPIError,
 							i18n.Tf("Cloud.ru accepted deletion of VM %q, but its state could not be checked: %v",
 								"Cloud.ru принял удаление ВМ %q, но проверить её состояние не удалось: %v", active.VMID, getErr),
@@ -1126,6 +1144,7 @@ type DestroyLostFIPPreview struct {
 // floating IP, any associated lost-create floating IP receipts, and whether
 // the local deployment record will be retained for retry.
 type DestroyFIPPreviewDecision struct {
+	VMError error // A failed VM identity check stops the whole destroy.
 	Action  DestroyFIPPreviewAction
 	ID      string
 	Address string
@@ -1142,7 +1161,7 @@ type DestroyFIPPreviewDecision struct {
 // public IP attached to rec.VMID when local state lacks FloatingIPID and VMIP.
 // Used to report a consistent "keep" preview decision for explicitly foreign
 // addresses across all preview surfaces without authorizing automatic release.
-func (e *Engine) ObservedVMFloatingIP(ctx context.Context, rec *state.DeploymentRecord, vm *provision.VM) (id, addr string) {
+func (e *Engine) ObservedVMFloatingIP(ctx context.Context, rec *state.DeploymentRecord, vm *provision.VM) (id, addr string, err error) {
 	if rec != nil {
 		addr = rec.VMIP
 	}
@@ -1150,23 +1169,25 @@ func (e *Engine) ObservedVMFloatingIP(ctx context.Context, rec *state.Deployment
 		addr = firstNonEmpty(vm.FloatingIP, vm.PublicIP)
 	}
 	if addr != "" || rec == nil || rec.VMID == "" || e.Cloud == nil {
-		return "", addr
+		return "", addr, nil
 	}
 	pctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	if e.Auth != nil {
 		tok, err := e.Auth.Token(pctx)
 		if err != nil {
-			return "", ""
+			return "", "", nil
 		}
 		if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
 			ts.SetToken(tok.Value)
 		}
 	}
 	if vm == nil {
-		if fetched, err := e.Cloud.GetVM(pctx, rec.VMID); err == nil && fetched != nil {
+		if fetched, err := e.CheckedVM(pctx, rec.VMID); clerrors.Reason(err) == clerrors.CodeAPIError {
+			return "", "", err
+		} else if err == nil && fetched != nil {
 			if a := firstNonEmpty(fetched.FloatingIP, fetched.PublicIP); a != "" {
-				return "", a
+				return "", a, nil
 			}
 		}
 	}
@@ -1174,19 +1195,21 @@ func (e *Engine) ObservedVMFloatingIP(ctx context.Context, rec *state.Deployment
 		if fips, err := e.Cloud.ListFloatingIPs(pctx, projectID); err == nil {
 			for _, f := range fips {
 				if f != nil && f.BoundTo(rec.VMID) && !f.OnNATGateway() && f.IPAddress != "" {
-					return f.ID, f.IPAddress
+					return f.ID, f.IPAddress, nil
 				}
 			}
 		}
 	}
-	if detail, err := e.Cloud.GetVMDetail(pctx, rec.VMID); err == nil && detail != nil && (detail.ID == "" || detail.ID == rec.VMID) {
+	if detail, err := e.cleanupVMDetail(pctx, rec.VMID); err != nil {
+		return "", "", err
+	} else if detail != nil {
 		for _, iface := range detail.Interfaces {
 			if iface.FloatingIP != nil && iface.FloatingIP.IPAddress != "" {
-				return iface.FloatingIP.ID, iface.FloatingIP.IPAddress
+				return iface.FloatingIP.ID, iface.FloatingIP.IPAddress, nil
 			}
 		}
 	}
-	return "", ""
+	return "", "", nil
 }
 
 // PreviewDestroyFIP runs the same legacy-binding, provenance, and cloud card
@@ -1198,6 +1221,9 @@ func (e *Engine) PreviewDestroyFIP(ctx context.Context, sf *state.File, rec *sta
 
 func (e *Engine) previewDestroyFIP(ctx context.Context, rec *state.DeploymentRecord, vm *provision.VM, explicitRelease bool, plan *destroyFIPPlan, lost ...state.LostFloatingIP) DestroyFIPPreviewDecision {
 	dec, workRec := e.previewDestroyPrimaryFIP(ctx, rec, vm, explicitRelease, plan, lost...)
+	if dec.VMError != nil {
+		return dec
+	}
 	if len(lost) > 0 {
 		lostRec := workRec
 		if lostRec == nil {
@@ -1479,7 +1505,10 @@ func (e *Engine) previewDestroyPrimaryFIP(ctx context.Context, rec *state.Deploy
 		return DestroyFIPPreviewDecision{}, nil
 	}
 	if rec.ExplicitForeignFloatingIP() && rec.FloatingIPID == "" && !explicitRelease {
-		fipID, addr := e.ObservedVMFloatingIP(ctx, rec, vm)
+		fipID, addr, err := e.ObservedVMFloatingIP(ctx, rec, vm)
+		if err != nil {
+			return DestroyFIPPreviewDecision{VMError: err}, rec
+		}
 		if addr == "" {
 			return DestroyFIPPreviewDecision{}, rec
 		}
@@ -1541,6 +1570,9 @@ func (e *Engine) previewDestroyPrimaryFIP(ctx context.Context, rec *state.Deploy
 	} else {
 		workRec, lerr = e.PrepareDestroyFIPRecord(pctx, rec, vm, lost...)
 	}
+	if IsDestroyVMReadError(lerr) {
+		return DestroyFIPPreviewDecision{VMError: lerr}, &workRec
+	}
 	if lerr != nil {
 		return DestroyFIPPreviewDecision{
 			Action:      DestroyFIPConflict,
@@ -1564,6 +1596,14 @@ func (e *Engine) previewDestroyPrimaryFIP(ctx context.Context, rec *state.Deploy
 		return DestroyFIPPreviewDecision{}, &workRec
 	}
 
+	var primary string
+	if workRec.NeedsFIPReleaseCheck() {
+		id, err := e.PrimaryInterfaceIDForCleanup(pctx, workRec.VMID)
+		if err != nil {
+			return DestroyFIPPreviewDecision{VMError: err}, &workRec
+		}
+		primary = id
+	}
 	keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(pctx, &workRec, explicitRelease, lost...)
 	if provErr != nil {
 		if workRec.FloatingIPConflict {
@@ -1627,7 +1667,7 @@ func (e *Engine) previewDestroyPrimaryFIP(ctx context.Context, rec *state.Deploy
 	}
 	ownedOrFree := floatingip.ReleasableOrOf(workRec.VMID)(*fip)
 	if workRec.NeedsFIPReleaseCheck() {
-		ownedOrFree = unconfirmedFIPDeletable(fip, &workRec, e.PrimaryInterfaceIDForCleanup(pctx, workRec.VMID))
+		ownedOrFree = unconfirmedFIPDeletable(fip, &workRec, primary)
 	}
 	cardConflict, conflictReason := fipCardConflictsWithRecord(fip, &workRec)
 	if fip.OnNATGateway() || fipIsDeleting(fip) || !ownedOrFree || cardConflict {
@@ -2779,7 +2819,10 @@ func (e *Engine) reconcileDestroyFloatingIPs(ctx context.Context, sf *state.File
 	} else if plan.probe.FloatingIPID != "" {
 		plan.fipErr = e.CheckRecordedFIPReceiptConflict(callCtx, &plan.probe, lost...)
 	}
-	e.fillDestroyVMIP(callCtx, &plan.probe, vm)
+	if err := e.fillDestroyVMIP(callCtx, &plan.probe, vm); err != nil {
+		plan.fipErr = err
+		return plan
+	}
 	var releaseIDs, releaseIPs []string
 	if plan.probe.FloatingIPID != "" && plan.fipErr == nil {
 		releaseIDs = []string{plan.probe.FloatingIPID}
@@ -2946,25 +2989,32 @@ func nameOfLostRequest(rec *state.DeploymentRecord, lost []state.LostFloatingIP,
 	return false
 }
 
+// Missing VMs are expected on cleanup retries. An inconsistent response
+// must instead abort cleanup, even when only looking up an address.
+func (e *Engine) cleanupVMDetail(ctx context.Context, vmID string) (*provision.VMDetail, error) {
+	detail, err := e.CheckedVMDetail(ctx, vmID)
+	if err != nil && clerrors.Reason(err) != clerrors.CodeAPIError {
+		return nil, nil
+	}
+	return detail, err
+}
+
 // PrimaryInterfaceIDForCleanup reads the VM's explicit single primary interface
 // ID while the VM still exists so unconfirmed floating IP cleanup can verify
 // interface ownership after VM deletion. Returns "" if unreadable or ambiguous.
-func (e *Engine) PrimaryInterfaceIDForCleanup(ctx context.Context, vmID string) string {
+func (e *Engine) PrimaryInterfaceIDForCleanup(ctx context.Context, vmID string) (string, error) {
 	if e == nil || e.Cloud == nil || strings.TrimSpace(vmID) == "" {
-		return ""
+		return "", nil
 	}
-	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
-	if err != nil || detail == nil || floatingip.ValidateVMDetail(detail, vmID) != nil {
-		return ""
-	}
-	if detail.PrimaryInterfaceCount() != 1 {
-		return ""
+	detail, err := e.cleanupVMDetail(ctx, vmID)
+	if err != nil || detail == nil || detail.PrimaryInterfaceCount() != 1 {
+		return "", err
 	}
 	primary := detail.ExplicitPrimaryInterface()
 	if primary == nil {
-		return ""
+		return "", nil
 	}
-	return strings.TrimSpace(primary.ID)
+	return strings.TrimSpace(primary.ID), nil
 }
 
 type blockFIPDeleteKey struct{}
@@ -3253,18 +3303,34 @@ func (e *Engine) PrepareDestroyFIPRecord(ctx context.Context, rec *state.Deploym
 	work := *rec
 	work.FloatingIPResolutions = slices.Clone(rec.FloatingIPResolutions)
 	err := e.RecordLegacyFloatingIP(ctx, &work, vm, lost...)
-	e.fillDestroyVMIP(ctx, &work, vm)
+	if vmErr := e.fillDestroyVMIP(ctx, &work, vm); vmErr != nil {
+		return work, vmErr
+	}
 	return work, err
 }
 
-func (e *Engine) fillDestroyVMIP(ctx context.Context, work *state.DeploymentRecord, vm *provision.VM) {
+type destroyVMReadError struct{ error }
+
+func (e destroyVMReadError) Unwrap() error { return e.error }
+
+// IsDestroyVMReadError distinguishes a VM read failure, which stops destroy,
+// from an address conflict, which only blocks releasing the address.
+func IsDestroyVMReadError(err error) bool {
+	var target destroyVMReadError
+	return stderrors.As(err, &target)
+}
+
+func (e *Engine) fillDestroyVMIP(ctx context.Context, work *state.DeploymentRecord, vm *provision.VM) error {
 	if work.FloatingIPID != "" && work.VMIP == "" && !work.NeedsFIPReleaseCheck() {
 		addr := observedVMIP(work, vm)
 		if addr == "" && work.VMID != "" && e.Cloud != nil && (vm == nil || (vm.FloatingIP == "" && vm.PublicIP == "")) {
-			fetched, gerr := e.Cloud.GetVM(ctx, work.VMID)
+			fetched, gerr := e.CheckedVM(ctx, work.VMID)
 			if refusedToken(gerr) && ctx.Err() == nil {
 				e.refreshTokenForRetry(ctx)
-				fetched, gerr = e.Cloud.GetVM(ctx, work.VMID)
+				fetched, gerr = e.CheckedVM(ctx, work.VMID)
+			}
+			if clerrors.Reason(gerr) == clerrors.CodeAPIError {
+				return destroyVMReadError{gerr}
 			}
 			if gerr == nil && fetched != nil {
 				addr = observedVMIP(work, fetched)
@@ -3274,17 +3340,18 @@ func (e *Engine) fillDestroyVMIP(ctx context.Context, work *state.DeploymentReco
 			work.VMIP = addr
 		}
 	}
+	return nil
 }
 
 func observedVMIP(rec *state.DeploymentRecord, vm *provision.VM) string {
-	if rec == nil || vm == nil || (vm.ID != "" && rec.VMID != "" && vm.ID != rec.VMID) {
+	if rec == nil || vm == nil || floatingip.ValidateVMID(vm.ID, rec.VMID) != nil {
 		return ""
 	}
 	return firstNonEmpty(vm.FloatingIP, vm.PublicIP)
 }
 
 func observedVMFloatingAddress(rec *state.DeploymentRecord, vm *provision.VM) string {
-	if rec == nil || vm == nil || (vm.ID != "" && rec.VMID != "" && vm.ID != rec.VMID) {
+	if rec == nil || vm == nil || floatingip.ValidateVMID(vm.ID, rec.VMID) != nil {
 		return ""
 	}
 	if vm.FloatingIP != "" {
@@ -3524,7 +3591,9 @@ func (e *Engine) waitAndDeleteVM(ctx context.Context, vmID, projectID string) (e
 	// The state it is read in now, not a guess (#558): the line of the wait
 	// names it, and the refusal falls back to it (refusedVMDelete).
 	lastSeen := ""
-	if vm, gerr := e.Cloud.GetVM(ctx, vmID); gerr == nil && vm != nil {
+	if vm, gerr := e.CheckedVM(ctx, vmID); floatingip.InvalidBinding(gerr) {
+		return gerr
+	} else if gerr == nil && vm != nil {
 		lastSeen = vm.Status
 	}
 	if lastSeen != "" {
@@ -3554,7 +3623,9 @@ func (e *Engine) waitAndDeleteVM(ctx context.Context, vmID, projectID string) (e
 		if time.Since(lastReport) >= time.Minute {
 			lastReport = time.Now()
 			status := i18n.T("unknown (the status request failed)", "неизвестно (запрос состояния не удался)")
-			if vm, gerr := e.Cloud.GetVM(ctx, vmID); gerr == nil && vm != nil {
+			if vm, gerr := e.CheckedVM(ctx, vmID); floatingip.InvalidBinding(gerr) {
+				return gerr
+			} else if gerr == nil && vm != nil {
 				// The cloud's status in quotes; the words above are evo's.
 				status, lastSeen = strconv.Quote(vm.Status), vm.Status
 			}
@@ -3575,7 +3646,9 @@ func (e *Engine) waitAndDeleteVM(ctx context.Context, vmID, projectID string) (e
 func (e *Engine) RefusedVMDelete(ctx context.Context, rec *state.DeploymentRecord, err error, kept, retry, releaseTool string) error {
 	vmID := rec.VMID
 	status := ""
-	if vm, gerr := e.Cloud.GetVM(ctx, vmID); gerr == nil && vm != nil {
+	if vm, gerr := e.CheckedVM(ctx, vmID); floatingip.InvalidBinding(gerr) {
+		return gerr
+	} else if gerr == nil && vm != nil {
 		status = vm.Status
 	} else if se := (*seenStateError)(nil); stderrors.As(err, &se) {
 		status = se.status // the read now failed: the last one of the wait

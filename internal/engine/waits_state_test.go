@@ -65,8 +65,8 @@ func TestWaits_SayTheStateOfTheResource(t *testing.T) {
 			return &provision.VM{ID: id, Status: "deleting"}, nil
 		}}
 		e, buf := newEngine(cloud)
-		if gone, lastStatus := e.waitVMGone(context.Background(), "vm-1"); !gone || lastStatus != "deleting" {
-			t.Fatalf("want VM gone after deleting, got gone=%v last status=%q", gone, lastStatus)
+		if gone, lastStatus, err := e.waitVMGone(t.Context(), "vm-1"); err != nil || !gone || lastStatus != "deleting" {
+			t.Fatalf("want VM gone after deleting, got gone=%v last status=%q error=%v", gone, lastStatus, err)
 		}
 		once(t, buf.String(), `VM vm-1: "deleting"`)
 	})
@@ -142,9 +142,9 @@ func TestWaits_TheStateTheyNameIsCleaned(t *testing.T) {
 			return &provision.VM{ID: id, Status: hostile}, nil
 		}}
 		e, buf := newEngine(cloud)
-		gone, lastStatus := e.waitVMGone(context.Background(), "vm-1")
-		if !gone || lastStatus != hostile {
-			t.Fatalf("waitVMGone = (%v, %q), want (true, %q)", gone, lastStatus, hostile)
+		gone, lastStatus, err := e.waitVMGone(t.Context(), "vm-1")
+		if err != nil || !gone || lastStatus != hostile {
+			t.Fatalf("waitVMGone = (%v, %q, %v), want (true, %q, nil)", gone, lastStatus, err, hostile)
 		}
 		out := buf.String()
 		if !strings.Contains(out, `"stopping\ncustom-untrusted-payload-42"`) {

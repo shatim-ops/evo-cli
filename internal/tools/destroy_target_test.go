@@ -64,11 +64,11 @@ func (c *targetCloud) DeleteVMInProject(context.Context, string, string) error {
 	c.vmGone = true
 	return nil
 }
-func (c *targetCloud) GetVM(context.Context, string) (*provision.VM, error) {
+func (c *targetCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
 	if c.vmGone {
 		return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 	}
-	return &provision.VM{ID: "0000a1a1-0000-4000-8000-000000000001", Status: firstNonEmptyStr(c.vmStatus, "creating")}, nil
+	return &provision.VM{ID: id, Status: firstNonEmptyStr(c.vmStatus, "creating")}, nil
 }
 func (c *targetCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
 	if id == c.releasedFIP {

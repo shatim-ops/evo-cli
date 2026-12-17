@@ -123,7 +123,7 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 		return notChecked(timedOut(err))
 	}
 	e.Cloud.SetToken(tok.Value)
-	vm, err := e.Cloud.GetVM(cctx, rec.VMID)
+	vm, err := e.CheckedVM(cctx, rec.VMID)
 	if err != nil {
 		var ce *clerrors.CLIError
 		if stderrors.As(err, &ce) && ce.Code == clerrors.CodeVMNotFound {

@@ -692,9 +692,9 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 			}
 			checked = lookupErr == nil
 			if vmID != "" {
-				detail, detailErr = e.Cloud.GetVMDetail(lctx, vmID)
-				if err := floatingip.ValidateVMDetail(detail, vmID); err != nil {
-					return BootFIPPreview{Err: err}
+				detail, detailErr = e.CheckedVMDetail(lctx, vmID)
+				if provision.IsVMIDMismatch(detailErr) {
+					return BootFIPPreview{Err: detailErr}
 				}
 			}
 			if recordedFIPID != "" {

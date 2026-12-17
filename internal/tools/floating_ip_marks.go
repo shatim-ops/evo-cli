@@ -717,17 +717,9 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	var detailErr error
 	var binding floatingip.VMBindingResult
 	if targetVMID != "" {
-		if d, derr := eng.Cloud.GetVMDetail(lctx, targetVMID); derr == nil && d != nil {
-			if verr := floatingip.ValidateVMDetail(d, targetVMID); verr != nil {
-				return deployApplyFIPPlan{
-					Name:    floatingip.FreeName(sf, nil, receiptProject, base),
-					Checked: false,
-					Err:     verr,
-				}
-			}
-			detail = d
-		} else if derr != nil {
-			detailErr = derr
+		detail, detailErr = eng.CheckedVMDetail(lctx, targetVMID)
+		if provision.IsVMIDMismatch(detailErr) {
+			return deployApplyFIPPlan{Name: floatingip.FreeName(sf, nil, receiptProject, base), Err: detailErr}
 		}
 		if continuing && clierrors.Reason(detailErr) == clierrors.CodeVMNotFound {
 			return deployApplyFIPPlan{ID: recordedFIPID, OmitPreviewKey: true, Err: detailErr}

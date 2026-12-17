@@ -1730,6 +1730,8 @@ func TestDestroyPreview_ReleaseIPFalseDeduplicatesFloatingIP_CLIAndMCP(t *testin
 				if r.URL.Host == "compute.api.cloud.ru" {
 					p := r.URL.Path
 					switch {
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+						return consentJSON(http.StatusOK, `{"id":"`+vmID+`","name":"dedup-fip-vm","state":"running"}`), nil
 					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
@@ -5916,6 +5918,8 @@ func TestDestroy_PrimaryDeleteHTTP500ReceiptSurvivesSecondPageHTTP400AndDoctorCl
 					curPhase := phase
 					mu.Unlock()
 					switch {
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID && curPhase == phaseInitial:
+						return consentJSON(http.StatusOK, `{"id":"`+vmID+`","name":"http500-vm","state":"running"}`), nil
 					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")

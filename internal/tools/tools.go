@@ -3916,13 +3916,12 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		select {
 		case <-budget:
 			// The state now, not the one of the last tick (axis 2).
-			if updated, err := eng.Cloud.GetVM(endCtx, vm.ID); err == nil && updated != nil {
-				if err := floatingip.ValidateVMID(updated.ID, vm.ID); err != nil {
-					return errAnswer(err, leftFields(map[string]any{})), true
-				}
-				if updated.Status != "" {
-					vmStatus = provisionStatus(updated.Status)
-				}
+			updated, err := eng.CheckedVM(endCtx, vm.ID)
+			if provision.IsVMIDMismatch(err) {
+				return errAnswer(err, leftFields(map[string]any{})), true
+			}
+			if err == nil && updated != nil && updated.Status != "" {
+				vmStatus = provisionStatus(updated.Status)
 			}
 			return cutShort()
 		case <-deadline:
@@ -3938,12 +3937,12 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		case <-wait.C():
 			wait.Show()
 		case <-ticker.C:
-			updated, err := eng.Cloud.GetVM(readCtx, vm.ID)
+			updated, err := eng.CheckedVM(readCtx, vm.ID)
+			if provision.IsVMIDMismatch(err) {
+				return errAnswer(err, leftFields(map[string]any{})), true
+			}
 			if err != nil || updated == nil {
 				continue
-			}
-			if err := floatingip.ValidateVMID(updated.ID, vm.ID); err != nil {
-				return errAnswer(err, leftFields(map[string]any{})), true
 			}
 			if updated.Status == "active" || updated.Status == "running" {
 				vmStatus = provisionStatus(updated.Status)
@@ -4916,6 +4915,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if target == nil && len(byName) == 1 {
 		target = byName[0]
 	}
+	// A complete local receipt can otherwise make the first VM read happen
+	// after DELETE. Check the listed target before offering or using consent.
+	// A 404 alone does not override the project list or prove deletion.
+	if target != nil && !strings.EqualFold(target.Status, "deleting") {
+		if _, err := eng.CheckedVM(ctx, target.ID); err != nil {
+			if reason := clierrors.Reason(err); reason != clierrors.CodeVMNotFound && reason != clierrors.CodeNotFound {
+				return nil, err
+			}
+		}
+	}
 	statePath := state.DefaultPath(eng.StateDir)
 	// A VM another key recorded: its 404 is no proof it is gone, and the
 	// refusal comes before the question (L3, «Риск» 43). A record of
@@ -4923,7 +4932,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	if vmID != "" && (target != nil || !s.projectBound) {
 		if recorded, rec := recordedVM(statePath, vmID); recorded && (rec.ProjectID == "" || rec.ProjectID == projectID) {
 			if err := eng.VisibleToThisKey(ctx, rec); err != nil {
-				if s.projectBound {
+				if s.projectBound && clierrors.Reason(err) != clierrors.CodeAPIError {
 					return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
 				}
 				return nil, err
@@ -4960,7 +4969,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				i18n.T("Switch to the record's project ('evo project use <id>' or CLOUDRU_PROJECT_ID) and call destroy again.", "Переключитесь на проект записи ('evo project use <id>' или CLOUDRU_PROJECT_ID) и повторите destroy."))
 		}
 		if recorded {
-			_, gerr := eng.Cloud.GetVM(ctx, vmID)
+			_, gerr := eng.CheckedVM(ctx, vmID)
 			var ce *clierrors.CLIError
 			switch {
 			case stderrors.As(gerr, &ce) && (ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound):
@@ -5049,11 +5058,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				boundCleanupPending = true
 			} else if recorded {
 				if projectscope.Canonical(engine.RecordedCleanupProject(sfBound, &rec)) != projectscope.Canonical(projectID) ||
-					eng.CheckDestroyReceipt(sfBound, &rec, projectID) != nil ||
-					eng.VisibleToThisKey(ctx, rec) != nil {
+					eng.CheckDestroyReceipt(sfBound, &rec, projectID) != nil {
 					return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
 				}
-				vmCard, gerr := eng.Cloud.GetVM(ctx, vmID)
+				if err := eng.VisibleToThisKey(ctx, rec); err != nil {
+					if clierrors.Reason(err) == clierrors.CodeAPIError {
+						return nil, err
+					}
+					return answered(errAnswer(boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name)), map[string]any{stateReadErrorField: true}), true), nil
+				}
+				vmCard, gerr := eng.CheckedVM(ctx, vmID)
 				var ce *clierrors.CLIError
 				switch {
 				case stderrors.As(gerr, &ce) && (ce.Code == clierrors.CodeVMNotFound || ce.Code == clierrors.CodeNotFound):
@@ -5091,7 +5105,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if err := eng.CheckDeployAttemptOwner(a); err != nil {
 					return nil, err
 				}
-				liveVM, gerr := eng.Cloud.GetVM(ctx, vmID)
+				liveVM, gerr := eng.CheckedVM(ctx, vmID)
 				var ce *clierrors.CLIError
 				switch {
 				case stderrors.As(gerr, &ce) && ce.Code == clierrors.CodeVMNotFound:
@@ -5323,7 +5337,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// An external (user-owned) or explicitly unowned floating IP is kept by
 	// default on destroy unless release_ip=true was explicitly passed.
 	if fipRec.ExplicitForeignFloatingIP() && fipRec.FloatingIPID == "" && !hasPriorIPDecision {
-		_, addr := eng.ObservedVMFloatingIP(ctx, &fipRec, target)
+		_, addr, err := eng.ObservedVMFloatingIP(ctx, &fipRec, target)
+		if err != nil {
+			return nil, err
+		}
 		if explicitRelease {
 			fipRec.FloatingIPExternal = false
 			fipRec.ClearExplicitForeignFloatingIP()
@@ -5469,6 +5486,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			identifyErr = eng.RecordLegacyFloatingIP(ctx, &fipRec, target, trackedRequests...)
 		} else {
 			preparedFIP, perr := eng.PrepareDestroyFIPRecord(ctx, &fipRec, target, trackedRequests...)
+			if engine.IsDestroyVMReadError(perr) {
+				return nil, perr
+			}
 			identifyErr = perr
 			fipRec.FloatingIPID = preparedFIP.FloatingIPID
 			fipRec.FloatingIPOwned = preparedFIP.FloatingIPOwned
@@ -5605,12 +5625,18 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		primaryDecision = computePrimaryDecision(ctx)
 		primaryDecisionComputed = true
 	}
+	if primaryDecision.VMError != nil {
+		return nil, primaryDecision.VMError
+	}
 
 	lostPreviewSig := destroyTargetPreviewSig(trackedRequests, primaryDecision)
 	var plan *Plan
 	buildPreview := func(pctx context.Context) (map[string]any, error) {
 		if !primaryDecisionComputed {
 			primaryDecision = computePrimaryDecision(pctx)
+			if primaryDecision.VMError != nil {
+				return nil, primaryDecision.VMError
+			}
 			primaryDecisionComputed = true
 		}
 		lostPreviewSig = destroyTargetPreviewSig(trackedRequests, primaryDecision)
@@ -5968,7 +5994,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		var primaryIfaceID string
 		if !alreadyGone && releaseIP && hasFIP && fipRec.NeedsFIPReleaseCheck() {
-			primaryIfaceID = eng.PrimaryInterfaceIDForCleanup(ctx, target.ID)
+			var err error
+			primaryIfaceID, err = eng.PrimaryInterfaceIDForCleanup(ctx, target.ID)
+			if err != nil {
+				return errResult(err), true
+			}
 		}
 		if err := deleteVM(); err != nil {
 			if stderrors.Is(err, errDestroyAttemptReleaseConflict) {
@@ -6068,12 +6098,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				waitCtx, cancel = context.WithTimeout(ctx, left)
 				defer cancel()
 			}
-			if gone, lastStatus := eng.WaitVMGoneInProject(waitCtx, projectID, target.ID); !gone {
+			if gone, lastStatus, waitErr := eng.WaitVMGoneInProject(waitCtx, projectID, target.ID); !gone {
 				if lostPreviewKey != "" && approvedLostSig != "" {
 					s.rememberPreviewSig(ctx, lostPreviewKey, approvedLostSig)
 					if len(previewBlocked) > 0 && lostOnlySig != "" {
 						s.rememberDestroyLostBlocked(ctx, lostPreviewKey, lostOnlySig, previewBlocked)
 					}
+				}
+				if waitErr != nil {
+					return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, beforeDeleteRetained, args, waitErr.Error()), true
 				}
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
@@ -7362,7 +7395,7 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 		readCtx, cancel := callCtx(ctx)
 		defer cancel()
 		if readCtx.Err() == nil {
-			if vm, err := eng.Cloud.GetVM(readCtx, target.ID); err == nil && vm != nil {
+			if vm, err := eng.CheckedVM(readCtx, target.ID); err == nil && vm != nil {
 				vmStatus = vm.Status
 			}
 		}

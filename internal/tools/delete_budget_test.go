@@ -71,7 +71,11 @@ func (c *destroyBudgetCloud) DeleteVMInProject(ctx context.Context, _, _ string)
 	return c.deleteErr
 }
 
-func (c *destroyBudgetCloud) GetVM(ctx context.Context, _ string) (*provision.VM, error) {
+func (c *destroyBudgetCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	// The delays and counters below model polling after DELETE.
+	if c.deleteCalls == 0 {
+		return c.targetCloud.GetVM(ctx, id)
+	}
 	c.getCalls++
 	if c.onGet != nil {
 		return c.onGet(ctx)

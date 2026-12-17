@@ -3015,8 +3015,14 @@ func TestPreSSH_FIPInterfaceOwnershipRejectsDetachingAndForeignVMDetail(t *testi
 						if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
 							t.Fatalf("%s err = %v, want API_ERROR + status=partial", op, err)
 						}
-					} else if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
-						t.Fatalf("%s err = %v, want VM_PROVISION_FAILED", op, err)
+					} else {
+						want := clerrors.CodeVMProvisionFailed
+						if tc.detailID != vmID {
+							want = clerrors.CodeAPIError
+						}
+						if clerrors.Reason(err) != want {
+							t.Fatalf("%s err = %v, want %s", op, err, want)
+						}
 					}
 					if connects.Load() != 0 || uploads.Load() != 0 {
 						t.Fatalf("%s SSH activity = (connect:%d, upload:%d), want (0, 0)", op, connects.Load(), uploads.Load())
@@ -4142,6 +4148,16 @@ func TestDestroy_UnconfirmedFIPRequiresOwnershipProvenance(t *testing.T) {
 			t.Fatalf("DeleteFloatingIP calls = %d, want 1 for receipt-confirmed FIP", gotDeletes)
 		}
 	})
+}
+
+func TestDeploy_WrappedVMIdentityErrorRetainsAPICode(t *testing.T) {
+	cause := provision.ValidateVMID("other", "target")
+	for _, code := range []string{clerrors.CodeVMProvisionFailed, clerrors.CodeConfirmationRequired} {
+		err, fatal := AsAmbiguousFIPBinding(clerrors.Wrap(code, "VM lookup", "", cause))
+		if !fatal || err.VMID != "target" || err.Detail != "other" || clerrors.Reason(err) != clerrors.CodeAPIError {
+			t.Errorf("wrapped in %s: fatal=%v, error=%v", code, fatal, err)
+		}
+	}
 }
 
 // A conflicting VM card is a definitive refusal even when the call budget

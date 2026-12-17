@@ -7,7 +7,6 @@ package engine
 import (
 	"context"
 
-	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -58,10 +57,11 @@ func (e *Engine) checkedNames(ctx context.Context, rec state.DeploymentRecord, v
 	}
 	e.Cloud.SetToken(tok.Value)
 	if needVM {
-		if got, err := e.Cloud.GetVM(cctx, rec.VMID); err == nil && got != nil {
-			if err := floatingip.ValidateVMID(got.ID, rec.VMID); err != nil {
-				return rec, err
-			}
+		got, err := e.CheckedVM(cctx, rec.VMID)
+		if provision.IsVMIDMismatch(err) {
+			return rec, err
+		}
+		if err == nil {
 			fromVM(got)
 		}
 	}

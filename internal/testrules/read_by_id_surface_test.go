@@ -493,7 +493,7 @@ func (f readCardTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		body = `{"clusters":[]}`
 	case p == "/v1/privateZones":
 		body = `{"zones":[]}`
-	case p == "/api/v1/vms/"+readCardID:
+	case p == "/api/v1/vms/"+readCloudID, p == "/api/v1/vms/"+readCardID:
 		body = `{"id":"` + readCloudID + `","name":"card-probe-name","state":"running","image":{"name":"card-probe-image","id":"00000000-0000-4000-8000-000000000084"},` +
 			`"interfaces":[{"id":"00000000-0000-4000-8000-000000000085","name":"card-probe-nic","type":"regular","primary":true,"ip_address":"192.0.2.41","floating_ip":{"ip_address":"198.51.100.91"}}],` +
 			`"flavor":{"name":"card-probe-flavor","id":"` + readFlavorID + `","cpu":13,"ram":37}}`
@@ -579,8 +579,8 @@ func readCardArguments(tool tools.Tool) ([]string, map[string]any) {
 		name, _, _ := strings.Cut(spec, "|")
 		value := readCardID
 		switch name {
-		case "disk_id":
-			// A disk card must confirm the requested ID. The other selector
+		case "disk_id", "vm_id":
+			// Both cards must confirm the requested ID. The other selector
 			// still returns this body to exercise rejection of a swapped card.
 			value = readCloudID
 		case "interface_id":
@@ -647,8 +647,8 @@ func TestDiskAndVMCardValuesInRussianCLI(t *testing.T) {
 	}{
 		{[]string{"disk", "get", readCloudID}, []string{readCloudID, "card-probe-name", "259", "in_use", "нет", "да", "card-probe-type", "card-probe-zone", "card-probe-serial", "00000000-0000-4000-8000-000000000083", "card-probe-vm", "running"}},
 		{[]string{"disk", "get", readPartialDiskID}, []string{readPartialDiskID, "data line", "serial", "нет", "shared", "в неожиданном формате"}},
-		{[]string{"vm", "get", readCardID}, []string{readFlavorID, "card-probe-flavor", "card-probe-group", "card-probe-subnet"}},
-		{[]string{"vm", "get", readCardID, "--light"}, []string{readFlavorID, "card-probe-flavor", "not_checked"}},
+		{[]string{"vm", "get", readCloudID}, []string{readFlavorID, "card-probe-flavor", "card-probe-group", "card-probe-subnet"}},
+		{[]string{"vm", "get", readCloudID, "--light"}, []string{readFlavorID, "card-probe-flavor", "not_checked"}},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			got := runReadCardCLIIn(t, "ru", dir, "", tc.args...)
@@ -661,6 +661,17 @@ func TestDiskAndVMCardValuesInRussianCLI(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVMCardRejectsSwappedIdentity(t *testing.T) {
+	tool, ok := tools.New(nil).Lookup("vm_get")
+	if !ok {
+		t.Fatal("vm_get missing from registry")
+	}
+	answer, failed := callReadCardMCP(t, t.TempDir(), tool, map[string]any{"vm_id": readCardID})
+	if !failed || answer["reason"] != "API_ERROR" || strings.Contains(fmt.Sprint(answer), "card-probe-") {
+		t.Fatalf("VM read did not reject another ID: %v", answer)
 	}
 }
 

@@ -821,6 +821,9 @@ poll:
 			}, nil
 		case <-ticker.C:
 			cur, e := cloud.GetVM(ctx, vm.ID)
+			if provision.IsVMIDMismatch(e) {
+				return &ApplyResult{VMID: vm.ID, Status: "creating"}, e
+			}
 			if e != nil {
 				continue
 			}
@@ -2178,6 +2181,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		// reject inconsistent VM or interface data before touching the SG.
 		if !fipReadyForApplyBinding(f, id, vmID, initialBinding) {
 			updated, derr := getDetail()
+			if provision.IsVMIDMismatch(derr) {
+				return ensureFIPResult{fipID: id, fatalErr: derr}
+			}
 			if derr == nil && updated != nil {
 				if verr := floatingip.ValidateVMDetail(updated, vmID); verr != nil {
 					return ensureFIPResult{fipID: id, fatalErr: verr}

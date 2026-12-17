@@ -32,7 +32,7 @@ func TestResourceID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 		cluster := meaningfulString("cluster_id")
 		api := &pgBackupWorld{cluster: cluster, operation: "op-1", resource: cluster,
 			after:    []map[string]any{{"name": meaningfulString("name"), "id": hostileName, "status": "BACKUP_STATUS_STARTED"}},
-			fallback: &oddAPI{status: status, body: body}}
+			fallback: cloudIDClient(status, body).Transport}
 		cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
 		cloud.SetToken("fixture-test-token")
 		cloud.Backoff = 1
@@ -73,7 +73,7 @@ func TestResourceID_MarkedInTheAnswerOfAWrite(t *testing.T) {
 						continue
 					}
 					b, _ := json.Marshal(v)
-					if !strings.Contains(string(b), hostileMarker) {
+					if !strings.Contains(string(b), hostileMarker) && !(f == "vm_id" && isCloudVMID(v, args)) {
 						continue
 					}
 					key := tl.Name + "." + f

@@ -1247,6 +1247,8 @@ func TestDestroyPreview_ReleaseIPFalseShowsFloatingIPFromList_CLIAndMCP(t *testi
 					}
 					p := r.URL.Path
 					switch {
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+						return consentJSON(http.StatusOK, `{"id":"`+vmID+`","state":"running"}`), nil
 					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")

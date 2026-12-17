@@ -52,8 +52,7 @@ func containsCanonicalID(ids []string, target string) bool {
 }
 
 // ValidateVMDetail verifies that a non-nil VMDetail with a non-empty ID
-// canonically matches targetVMID. A mismatch returns a fatal AmbiguousBindingError
-// with CodeAPIError so callers never consume interfaces belonging to another VM.
+// canonically matches targetVMID. A mismatch is fatal to binding decisions.
 func ValidateVMDetail(detail *provision.VMDetail, targetVMID string) error {
 	if detail == nil {
 		return nil
@@ -64,18 +63,10 @@ func ValidateVMDetail(detail *provision.VMDetail, targetVMID string) error {
 // ValidateVMID checks the ID returned by either VM read before using the
 // response for a status check, consent or floating IP assignment.
 func ValidateVMID(id, targetVMID string) error {
-	if id == "" || targetVMID == "" || sameID(id, targetVMID) {
+	if targetVMID == "" {
 		return nil
 	}
-	return &AmbiguousBindingError{
-		VMID:   targetVMID,
-		Detail: id,
-		err: clerrors.New(clerrors.CodeAPIError,
-			i18n.Tf("VM detail response returned ID %q instead of requested %q",
-				"ответ с данными ВМ вернул ID %q вместо запрошенного %q", id, targetVMID),
-			i18n.T("Check the VM interfaces and floating IPs before retrying.",
-				"Проверьте интерфейсы ВМ и список floating IP перед повтором.")),
-	}
+	return provision.ValidateVMID(id, targetVMID)
 }
 
 // AttachInterfaceID returns the validated interface ID to use when attaching
@@ -435,10 +426,16 @@ type AmbiguousBindingError struct {
 func (e *AmbiguousBindingError) Error() string { return e.err.Error() }
 func (e *AmbiguousBindingError) Unwrap() error { return e.err }
 
-// AsAmbiguousBinding unwraps AmbiguousBindingError from err.
+// AsAmbiguousBinding also treats a conflicting VM identity from Compute as
+// fatal, even when the caller wrapped the read error with a different code.
 func AsAmbiguousBinding(err error) (*AmbiguousBindingError, bool) {
-	var target *AmbiguousBindingError
-	return target, stderrors.As(err, &target)
+	if target, ok := stderrors.AsType[*AmbiguousBindingError](err); ok {
+		return target, true
+	}
+	if mismatch, ok := stderrors.AsType[*provision.VMIDMismatchError](err); ok {
+		return &AmbiguousBindingError{VMID: mismatch.Requested, Detail: mismatch.Returned, err: mismatch}, true
+	}
+	return nil, false
 }
 
 // InvalidBinding reports inconsistent cloud data that must stop both

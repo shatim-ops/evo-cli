@@ -21,6 +21,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/secretsent"
 )
 
@@ -142,6 +143,37 @@ func (a *CloudRuAdapter) CreateVM(ctx context.Context, req CreateVMRequest) (*VM
 	return nil, clierrors.New(clierrors.CodeAPIError, i18n.Tf("create VM returned unexpected response: %s", "неожиданный ответ API на создание ВМ: %s", clierrors.SanitizeCloudBodyWithExtra(hideConsole(respBody), activeSecrets...)), i18n.T("Check API documentation", "Сверьтесь с документацией API"))
 }
 
+// VMIDMismatchError distinguishes a conflicting identity from a transient
+// lookup failure, including when a VM read would otherwise be optional.
+type VMIDMismatchError struct {
+	Requested, Returned string
+	err                 *clierrors.CLIError
+}
+
+func (e *VMIDMismatchError) Error() string { return e.err.Error() }
+func (e *VMIDMismatchError) Unwrap() error { return e.err }
+
+// IsVMIDMismatch marks a read that must not be retried or ignored.
+func IsVMIDMismatch(err error) bool {
+	_, ok := errors.AsType[*VMIDMismatchError](err)
+	return ok
+}
+
+// ValidateVMID checks both forms of the Compute VM response. A partial
+// response can omit the ID, but must never identify a different VM.
+func ValidateVMID(id, requested string) error {
+	if id == "" || projectscope.SameResourceID(id, requested) {
+		return nil
+	}
+	return &VMIDMismatchError{
+		Requested: requested, Returned: id,
+		err: clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("VM detail response returned ID %q instead of requested %q",
+				"ответ с данными ВМ вернул ID %q вместо запрошенного %q", id, requested),
+			hintUnexpectedFormat()),
+	}
+}
+
 // GetVM retrieves a virtual machine by ID via GET /api/v1/vms/{id}.
 func (a *CloudRuAdapter) GetVM(ctx context.Context, id string) (*VM, error) {
 	path := fmt.Sprintf("/api/v1/vms/%s", seg(id))
@@ -154,6 +186,9 @@ func (a *CloudRuAdapter) GetVM(ctx context.Context, id string) (*VM, error) {
 	var vm VM
 	if err := json.NewDecoder(resp.Body).Decode(&vm); err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("failed to decode VM response", "не удалось разобрать ответ с данными ВМ"), hintUnexpectedFormat(), err)
+	}
+	if err := ValidateVMID(vm.ID, id); err != nil {
+		return nil, err
 	}
 	return &vm, nil
 }
@@ -338,6 +373,9 @@ func (a *CloudRuAdapter) GetVMDetail(ctx context.Context, id string) (*VMDetail,
 	var vm VMDetail
 	if err := json.NewDecoder(resp.Body).Decode(&vm); err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError, i18n.T("failed to decode VM detail response", "не удалось разобрать подробные данные ВМ"), hintUnexpectedFormat(), err)
+	}
+	if err := ValidateVMID(vm.ID, id); err != nil {
+		return nil, err
 	}
 	return &vm, nil
 }

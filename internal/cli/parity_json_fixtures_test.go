@@ -42,6 +42,9 @@ import (
 // fake answers a create or a delete.
 const jsonOp = `{"id":"` + parityVM + `","resource_id":"` + parityVM + `","resourceId":"` + parityVM + `","done":true}`
 
+// The allocation available for new VMs is distinct from parityRecordedFIP.
+const parityFreeIP = "203.0.113.11"
+
 // jsonFake is the state the answers change: a VM deleted is gone after, a
 // floating IP attached is in use.
 type jsonFake struct {
@@ -298,14 +301,14 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 			}
 			f.mu.Unlock()
 			if req.InterfaceID != "" {
-				return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + req.InterfaceID + `"}}`)
+				return write(`{"id":"` + parityVM + `","ip_address":"` + parityFreeIP + `","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + req.InterfaceID + `"}}`)
 			}
-			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"available"}`)
+			return write(`{"id":"` + parityVM + `","ip_address":"` + parityFreeIP + `","state":"available"}`)
 		case p == "/api/v1/floating-ips/"+parityVM && r.Method == http.MethodPut:
 			f.mu.Lock()
 			f.fipBound = true
 			f.mu.Unlock()
-			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + parityNIC + `"}}`)
+			return write(`{"id":"` + parityVM + `","ip_address":"` + parityFreeIP + `","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + parityNIC + `"}}`)
 		case knownFIP && r.Method == http.MethodDelete:
 			f.mu.Lock()
 			if f.releasedFIPs == nil {
@@ -326,9 +329,9 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 				return write(`{"id":"` + fipID + `","name":"fip-` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
 			}
 			if bound {
-				return write(`{"id":"` + fipID + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
+				return write(`{"id":"` + fipID + `","ip_address":"` + parityFreeIP + `","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
 			}
-			return write(`{"id":"` + fipID + `","ip_address":"203.0.113.10","state":"available"}`)
+			return write(`{"id":"` + fipID + `","ip_address":"` + parityFreeIP + `","state":"available"}`)
 		case strings.HasPrefix(p, "/api/v1/security-groups/") && strings.HasSuffix(p, "/rules") && r.Method == http.MethodPost:
 			return write(`{"id":"` + parityVM + `","direction":"ingress","ip_protocol":"tcp","state":"created"}`)
 		}
@@ -488,7 +491,7 @@ func (c jsonCloud) ListSecurityGroups(ctx context.Context, project string) ([]*p
 }
 
 func (jsonCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
-	return []*provision.FloatingIP{{ID: parityVM, IPAddress: "203.0.113.10", State: "available"}}, nil
+	return []*provision.FloatingIP{{ID: parityVM, IPAddress: parityFreeIP, State: "available"}}, nil
 }
 
 // parityDeployer is the SSH of the VM: every command succeeds, the log is

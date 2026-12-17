@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -123,6 +124,45 @@ func TestGetVM(t *testing.T) {
 	}
 	if got.PublicIP != want.PublicIP {
 		t.Errorf("PublicIP = %q, want %q", got.PublicIP, want.PublicIP)
+	}
+}
+
+func TestGetVMResponseID(t *testing.T) {
+	const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name, requested, body string
+		reject                bool
+	}{
+		{"different", id, `{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}`, true},
+		{"uuid case", id, `{"id":"AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"}`, false},
+		{"opaque case", "vm-a", `{"id":"VM-A"}`, true},
+		{"blank", id, `{"id":" "}`, true},
+		{"empty", id, `{"id":""}`, false},
+		{"omitted", id, `{"state":"running"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/vms/"+tc.requested {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				fmt.Fprint(w, tc.body)
+			})
+			defer srv.Close()
+			check := func(method string, present bool, err error) {
+				t.Helper()
+				if tc.reject {
+					if present || clierrors.Reason(err) != clierrors.CodeAPIError {
+						t.Errorf("%s: present=%v, error=%v, want no VM and API_ERROR", method, present, err)
+					}
+				} else if !present || err != nil {
+					t.Errorf("%s: present=%v, error=%v, want VM", method, present, err)
+				}
+			}
+			vm, err := adapter.GetVM(t.Context(), tc.requested)
+			check("GetVM", vm != nil, err)
+			detail, err := adapter.GetVMDetail(t.Context(), tc.requested)
+			check("GetVMDetail", detail != nil, err)
+		})
 	}
 }
 

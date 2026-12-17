@@ -2026,14 +2026,19 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			// its floating_ip_id so 'evo destroy' finishes the job (QA H2).
 			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			gone, _ := e.waitVMGone(rctx, vm.ID)
+			gone, _, waitErr := e.waitVMGone(rctx, vm.ID)
 			releaseRec := rec
 			if bootFIP != nil {
 				// This call itself just reserved bootFIP: release it directly
 				// if the user chose to abort and delete the freshly created VM.
 				releaseRec.FloatingIPUnconfirmed = false
 			}
-			ferr := e.releaseFloatingIP(rctx, &releaseRec)
+			ferr := waitErr
+			if waitErr == nil {
+				ferr = e.releaseFloatingIP(rctx, &releaseRec)
+			} else {
+				err = waitErr
+			}
 			if !gone && ferr == nil {
 				// Deletion accepted but not confirmed: keep the record, or
 				// a VM stuck in deleting would be billed without a trace.
@@ -2076,7 +2081,10 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 		case <-wait.C():
 			wait.Show()
 		case <-pollTick:
-			updated, err := e.Cloud.GetVM(ctx, vm.ID)
+			updated, err := e.CheckedVM(ctx, vm.ID)
+			if provision.IsVMIDMismatch(err) {
+				return rec, err
+			}
 			keyRefused := vmPollRefusals.keyRefused(err)
 			if err != nil {
 				// An expired or refused key does not get better by waiting
@@ -2094,9 +2102,6 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				}
 				e.Printer.Warning(i18n.Tf("poll error: %v", "ошибка опроса: %v", err))
 				continue
-			}
-			if err := floatingip.ValidateVMID(updated.ID, vm.ID); err != nil {
-				return rec, err
 			}
 			vmState = updated.Status
 			if updated.Status != "active" && updated.Status != "running" {
@@ -2384,10 +2389,11 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	}
 	var detail *provision.VMDetail
 	if vmID != "" {
-		if d, derr := e.Cloud.GetVMDetail(ctx, vmID); derr == nil {
-			if err := floatingip.ValidateVMDetail(d, vmID); err != nil {
-				return AssignedFIP{}, err
-			}
+		d, derr := e.CheckedVMDetail(ctx, vmID)
+		if provision.IsVMIDMismatch(derr) {
+			return AssignedFIP{}, derr
+		}
+		if derr == nil {
 			detail = d
 		}
 	}
@@ -2709,6 +2715,9 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 			report(i18n.T("Still waiting for the network interface (%s)", "Всё ещё ждём сетевой интерфейс (%s)"), elapsed())
 		}
 		vmDetail, err := cloud.GetVMDetail(ctx, vmID)
+		if provision.IsVMIDMismatch(err) {
+			return "", "", err
+		}
 		if err != nil || vmDetail == nil {
 			select {
 			case <-ctx.Done():
@@ -2880,6 +2889,9 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 				var primary *provision.VMInterface
 				detailOK := true
 				d, derr := cloud.GetVMDetail(ctx, vmID)
+				if provision.IsVMIDMismatch(derr) {
+					return "", fipID, derr
+				}
 				if derr != nil {
 					if ctx.Err() != nil {
 						return knownIP, fipID, ctx.Err()
@@ -3705,7 +3717,7 @@ func (e *heldFIPUnconfirmedError) Error() string { return e.err.Error() }
 func (e *heldFIPUnconfirmedError) Unwrap() error { return e.err }
 
 func heldFIPUnconfirmedErr(fipID, vmID, msgEN, msgRU string, cause error) error {
-	if isAuthLookupErr(cause) {
+	if isAuthLookupErr(cause) || provision.IsVMIDMismatch(cause) {
 		return cause
 	}
 	hint := i18n.T("The deployment record was kept so you can resume 'evo deploy' once the floating IP binding is confirmed (or inspect with 'evo vpc fips').",
@@ -4274,7 +4286,10 @@ pollLoop:
 				// can establish a foreign attachment. A reference back to an
 				// interface of this VM instead contradicts that owner.
 				if !f.OnNATGateway() && f.BoundVMID() != "" && f.BoundInterfaceID() != "" && isActiveFIPState(f.EffectiveState()) {
-					detail, derr := e.Cloud.GetVMDetail(ctx, vmID)
+					detail, derr := e.CheckedVMDetail(ctx, vmID)
+					if provision.IsVMIDMismatch(derr) {
+						return "", expectedFIPID, derr
+					}
 					if derr == nil && detail != nil {
 						binding, berr := resolveVMBoundFIP(ctx, e.Cloud, detail, vmID, nil, f)
 						if berr != nil {
@@ -4296,7 +4311,10 @@ pollLoop:
 			var primary *provision.VMInterface
 			var primaryID string
 			if f.Bound() || st == "in_use" || st == "active" || st == "down" {
-				detail, derr := e.Cloud.GetVMDetail(ctx, vmID)
+				detail, derr := e.CheckedVMDetail(ctx, vmID)
+				if provision.IsVMIDMismatch(derr) {
+					return "", expectedFIPID, derr
+				}
 				if derr != nil {
 					if ctx.Err() != nil {
 						return "", expectedFIPID, ctx.Err()
@@ -4315,9 +4333,6 @@ pollLoop:
 					lastDetailErr = nil
 					observedDetail = detail
 					if detail != nil {
-						if err := floatingip.ValidateVMDetail(detail, vmID); err != nil {
-							return "", expectedFIPID, err
-						}
 						if ierr := checkVMInterfacesFIP(detail, vmID, expectedFIPID, false); ierr != nil {
 							return "", expectedFIPID, ierr
 						}
@@ -4635,7 +4650,10 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 		}
 	}
 	if expectedFIPID == "" {
-		detail, err := e.Cloud.GetVMDetail(vctx, rec.VMID)
+		detail, err := e.CheckedVMDetail(vctx, rec.VMID)
+		if provision.IsVMIDMismatch(err) {
+			return err
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -4647,9 +4665,6 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 				return e.deployNoPublicIPError(rec.VMID, "", err)
 			}
 			return nil
-		}
-		if err := floatingip.ValidateVMDetail(detail, rec.VMID); err != nil {
-			return e.deployNoPublicIPError(rec.VMID, "", err)
 		}
 		if wantIP == "" {
 			if detail == nil {
@@ -5061,7 +5076,10 @@ func (e *Engine) confirmAttachedFIP(ctx context.Context, fipID, label, vmID, ifa
 			return "", true, fipNotConfirmedError(cur, vmID)
 		}
 		if fipConfirmedOnVMAllowDown(cur, fipID, vmID, ifaceID) {
-			detail, derr := e.Cloud.GetVMDetail(ctx, vmID)
+			detail, derr := e.CheckedVMDetail(ctx, vmID)
+			if provision.IsVMIDMismatch(derr) {
+				return "", true, derr
+			}
 			if derr != nil {
 				if ctx.Err() != nil {
 					return "", true, ctx.Err()
@@ -5073,9 +5091,6 @@ func (e *Engine) confirmAttachedFIP(ctx context.Context, fipID, label, vmID, ifa
 			var primary *provision.VMInterface
 			detailOK := true
 			if detail != nil {
-				if err := floatingip.ValidateVMDetail(detail, vmID); err != nil {
-					return "", true, err
-				}
 				if ierr := checkVMInterfacesFIP(detail, vmID, fipID, false); ierr != nil {
 					return "", true, ierr
 				}
@@ -5555,7 +5570,10 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 		case <-timeout:
 			return e.deployVMTimeoutError(rec.VMID, t.VMPollTimeout)
 		case <-tick:
-			vm, err := e.Cloud.GetVM(ctx, rec.VMID)
+			vm, err := e.CheckedVM(ctx, rec.VMID)
+			if provision.IsVMIDMismatch(err) {
+				return err
+			}
 			// One refused token is the sleep's; two, the key's (refusals).
 			if refused.keyRefused(err) {
 				return clerrors.Wrap(clerrors.Reason(err),
@@ -5570,9 +5588,6 @@ func (e *Engine) awaitCreated(ctx context.Context, rec *state.DeploymentRecord, 
 				}
 				e.Printer.Warning(i18n.Tf("poll error: %v", "ошибка опроса: %v", err))
 				continue
-			}
-			if err := floatingip.ValidateVMID(vm.ID, rec.VMID); err != nil {
-				return err
 			}
 			vmState = vm.Status
 			switch {
@@ -6476,22 +6491,25 @@ type verifyVMGoneProjectKey struct{}
 // waitVMGone polls until the VM is not found, ctx ends or DestroyPollTimeout
 // passes. When ctx carries a project ID from WaitVMGoneInProject, a 404 from
 // GetVM is accepted only after the complete project VM list also omits vmID.
-// It returns the last nonempty status observed during the wait.
-func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string) {
+// A conflicting VM identity stops the wait and any further cleanup.
+func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string, err error) {
 	verifyProject, _ := ctx.Value(verifyVMGoneProjectKey{}).(string)
 	t := e.timings()
 	deadline := time.Now().Add(t.DestroyPollTimeout)
 	for ctx.Err() == nil && time.Now().Before(deadline) {
-		vm, err := e.Cloud.GetVM(ctx, vmID)
+		vm, err := e.CheckedVM(ctx, vmID)
+		if provision.IsVMIDMismatch(err) {
+			return false, lastStatus, err
+		}
 		if err != nil {
 			var ce *clerrors.CLIError
 			if stderrors.As(err, &ce) && ce.Code == clerrors.CodeVMNotFound {
 				if verifyProject == "" {
-					return true, lastStatus
+					return true, lastStatus, nil
 				}
 				listed, confirmedAbsent := e.ListedVMInProject(ctx, verifyProject, vmID)
 				if confirmedAbsent {
-					return true, lastStatus
+					return true, lastStatus, nil
 				}
 				if listed != nil && listed.Status != "" && listed.Status != lastStatus {
 					lastStatus = listed.Status
@@ -6506,18 +6524,18 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 		}
 		select {
 		case <-ctx.Done():
-			return false, lastStatus
+			return false, lastStatus, nil
 		case <-time.After(t.DestroyPollInterval):
 		}
 	}
-	return false, lastStatus
+	return false, lastStatus, nil
 }
 
 // WaitVMGoneInProject polls until GetVM confirms the VM is not found and, when
 // projectID is non-empty, the complete project VM list also confirms the VM is
 // absent. When the project list still reports the VM or cannot be verified
 // completely while GetVM returns 404, deletion remains unconfirmed.
-func (e *Engine) WaitVMGoneInProject(ctx context.Context, projectID, vmID string) (gone bool, lastStatus string) {
+func (e *Engine) WaitVMGoneInProject(ctx context.Context, projectID, vmID string) (gone bool, lastStatus string, err error) {
 	if projectID != "" {
 		ctx = context.WithValue(ctx, verifyVMGoneProjectKey{}, projectID)
 	}

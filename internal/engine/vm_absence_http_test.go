@@ -139,9 +139,9 @@ func TestListedVMInProject_AndWaitVMGone_RealHTTPMatrix(t *testing.T) {
 					listed != nil, confirmedAbsent, tc.wantListed, tc.wantConfirmedGone)
 			}
 
-			gone, _ := eng.WaitVMGoneInProject(ctx, projID, vmID)
-			if gone != tc.wantConfirmedGone {
-				t.Fatalf("WaitVMGoneInProject = %v, want %v", gone, tc.wantConfirmedGone)
+			gone, _, err := eng.WaitVMGoneInProject(ctx, projID, vmID)
+			if err != nil || gone != tc.wantConfirmedGone {
+				t.Fatalf("WaitVMGoneInProject = %v, %v, want %v, nil", gone, err, tc.wantConfirmedGone)
 			}
 		})
 	}
