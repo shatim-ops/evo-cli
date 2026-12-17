@@ -349,7 +349,7 @@ func TestMadeRepeat_CollectionListHTTP404PreservesReceiptAndBlocksSecondPost(t *
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: raProject, KeyID: "k-1", Secret: "s"})
+			r, root := targetRegistryWith(t, &namedDeleteCloud{}, config.Config{ProjectID: raProject, KeyID: "k-1", Secret: "s"})
 			eng, _ := r.newEngine(nil)
 			rec := intent.Intent{
 				Tool:           tc.tool,
@@ -1351,7 +1351,7 @@ func TestMadeRepeat_LegacyKeyCompatibilityAndDiskUUIDArgs(t *testing.T) {
 
 		for _, mode := range []string{"empty_list", "list_404"} {
 			t.Run(mode, func(t *testing.T) {
-				r2, root2 := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: raProject, KeyID: "k-1", Secret: "s"})
+				r2, root2 := targetRegistryWith(t, &namedDeleteCloud{}, config.Config{ProjectID: raProject, KeyID: "k-1", Secret: "s"})
 				eng2, _ := r2.newEngine(nil)
 				rec := intent.Intent{
 					Tool: "disk_create", Name: "demo", ProjectID: raProject,

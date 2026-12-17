@@ -135,9 +135,8 @@ func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
 	return name == oldName || oldName == ""
 }
 
-// settleObservedIntent persists durable gateway readiness evidence before
-// closing an observed intent. Used by both direct retry reconciliation and
-// doctor diagnostics so a closed SNAT intent never loses paid-retry protection.
+// settleObservedIntent publishes retry evidence before closing a recovered
+// create. A failed publication must leave the original intent open.
 func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[string]any, eng *engine.Engine) bool {
 	if in.Tool == "snat_create" {
 		project := projectscope.Canonical(in.ProjectID)
@@ -164,9 +163,34 @@ func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[str
 	}
 	out := settledOutcome(in, id)
 	if out.Result == history.Found {
+		if card := decls[in.Tool].RepeatCard; card != nil && (in.MadeFingerprint != "" || in.Print != "" && in.KeyFingerprint != "") {
+			root, ok := r.stateDir()
+			mc := madeFromIntent(in, id)
+			if !ok || mc.ID == "" || !r.admitRecordProject(in.ProjectID) || eng == nil || !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+				return false
+			}
+			mc.Next, mc.NextArgs = card.listTool, listByIDArgs(mc.ID)
+			if in.MadeFingerprint == "" {
+				// An older intent has only a salted print. Keep it as an
+				// unversioned receipt for conservative matching by scope.
+				mc.ArgsVersion = 0
+				key := madeFingerprintKey(in.Print)
+				if key == "" || !r.saveMade(MadeDir(root), key, mc, eng) {
+					return false
+				}
+			} else if !r.publishMade(MadeDir(root), mc, eng, false) {
+				return false
+			}
+		}
 		return intent.CloseWithDurableJournal(in, out) == nil
 	}
-	return intent.Close(in, out) == nil
+	if intent.Close(in, out) != nil {
+		return false
+	}
+	if out.Result == history.Deleted {
+		r.forgetObservedDelete(in, eng)
+	}
+	return true
 }
 
 func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active string) (id string, row map[string]any, complete bool) {

@@ -198,7 +198,10 @@ func TestDoctor_ClosesAnIntentTheListAnswers(t *testing.T) {
 	begin(intent.Intent{Tool: "disk_create", Name: "not-yet"})
 	begin(intent.Intent{Tool: "disk_delete", Target: "disk_id=d-gone"})
 	begin(intent.Intent{Tool: "disk_delete", Target: "disk_id=d-still"})
-	cloud.disks = []map[string]any{{"id": "d-made", "name": "made"}, {"id": "d-still", "name": "still"}}
+	cloud.disks = []map[string]any{
+		{"id": "d-made", "name": "made", "status": "available"},
+		{"id": "d-still", "name": "still", "status": "available"},
+	}
 
 	text, _ := r.handlers["doctor"](context.Background(), map[string]any{})
 	left := map[string]bool{}

@@ -141,7 +141,16 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 	}
 	return s.deletePlan("vpc_delete", "vpc_delete deletes VPC %s (async). Its subnets/resources must be removed first.",
 		"vpc_delete удаляет VPC %s (асинхронно). Сначала нужно удалить его подсети и ресурсы.",
-		id, func() (map[string]any, error) { return cli.GetVPC(ctx, id) },
+		id, func() (map[string]any, error) {
+			row, err := cli.GetVPC(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if err := stackDeleteCheckOf(ctx).verifyVPC(row, id); err != nil {
+				return nil, err
+			}
+			return row, nil
+		},
 		func(ctx context.Context) (string, bool) {
 			op, err := cli.DeleteVPC(ctx, id)
 			if err != nil {

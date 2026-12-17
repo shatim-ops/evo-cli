@@ -95,6 +95,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 	if in.Name, in.Target, err = r.resourceOf(ctx, name, args); err != nil {
 		return nil, err
 	}
+	if decls[name].RepeatCard != nil {
+		in.MadeFingerprint = madeFingerprint(name, in.Canon, in.Name, in.Target)
+	}
 	in.ProjectID = firstNonEmptyStr(callProject(ctx), projectOfCall(eng, in, args))
 	if planID := stringArg(args, "plan_id"); planID != "" {
 		if plan, lErr := deployplan.Load(root, planID); lErr == nil && plan != nil {
@@ -213,10 +216,16 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				return answer
 			}
 		}
-		if decls[name].DurableTeardown && isErr {
+		if decls[name].DurableTeardown {
 			writes, counted := httpretry.Writes(ctx)
 			noMutation := counted && writes == 0 && !rec.Sent && !callSent(ctx)
-			if noMutation {
+			// A confirmed call can observe the terminal job before doing
+			// any work. The handler already settled prior receipts for it.
+			if noMutation && !isErr && out.Result == history.Deleted && answerStatus(answer) == "already_destroyed" {
+				intent.Discard(rec)
+				return answer
+			}
+			if noMutation && isErr {
 				if r.hasOpenDeleteReceipt(ctx, dir, rec, eng) {
 					intent.Discard(rec)
 					return answer
@@ -425,7 +434,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if !answerRulesOnlyDestroy(answer) {
 			r.settleCreatedByDelete(ctx, dir, rec, args, out, eng)
 		}
-		return enrichSettledDelete(name, answer, settled)
+		return r.enrichSettledDelete(name, answer, settled, eng)
 	}, nil
 }
 
@@ -1512,6 +1521,15 @@ func intentRowStatusStrict(item map[string]any) (string, bool) {
 	return firstNonEmptyStr(statusStr, stateStr), true
 }
 
+// requiredRowStatus rejects both a missing lifecycle and any malformed alias.
+func requiredRowStatus(item map[string]any) (string, bool) {
+	st, ok := intentRowStatusStrict(item)
+	if state, status := stringArg(item, "state"), stringArg(item, "status"); state != "" && status != "" && statusGone(state) != statusGone(status) {
+		return "", false
+	}
+	return st, ok && st != ""
+}
+
 func intentRowID(item map[string]any) (string, bool) {
 	if item == nil {
 		return "", false
@@ -2015,13 +2033,13 @@ func (r *Registry) settleConfirmedDelete(ctx context.Context, name string, args 
 		return answer
 	}
 	forgetPending(ctx)
-	return enrichSettledDelete(name, answer, settled)
+	return r.enrichSettledDelete(name, answer, settled, eng)
 }
 
 // enrichSettledDelete carries facts from a settled earlier sent DELETE receipt
 // into a confirmed repeat's already_deleted or deleting answer, so the caller
 // sees that a prior DELETE was sent rather than a generic wrong-ID caveat.
-func enrichSettledDelete(tool, answer string, settled []intent.Intent) string {
+func (r *Registry) enrichSettledDelete(tool, answer string, settled []intent.Intent, eng *engine.Engine) string {
 	t, ok := deleteOf(tool)
 	if !ok || len(settled) == 0 {
 		return answer
@@ -2062,6 +2080,7 @@ func enrichSettledDelete(tool, answer string, settled []intent.Intent) string {
 	m["previous_delete"] = prev
 	cloudText(m, "previous_delete")
 	if st == "already_deleted" {
+		r.forgetObservedDelete(last, eng)
 		what := i18n.T(t.what, t.whRU)
 		if stringArg(m, "resource_status") != "" {
 			m["note"] = i18n.Tf(
@@ -2319,16 +2338,9 @@ func sameIntentTarget(tool, a, b string) bool {
 		strings.TrimSpace(valA) == strings.TrimSpace(valB)
 }
 
-// canonArgs is the canonical form of the arguments that make a call of
-// tool name what it is, for the print of its record (intent.Intent.Print):
-// its arguments as JSON with sorted keys, without the consent and the wait
-// (waitArgs) and without the arguments that hold a secret
-// (CLISpec.SecretFiles) — a secret does not enter the print at all, so two
-// calls that differ only in it are one call, as they were before the
-// print («Риск», conclusion 177, У4).
 func isToolIDArg(d Decl, arg string) bool {
 	switch arg {
-	case "project_id", "zone", "availability_zone", "availability_zone_id",
+	case "id", "project_id", "zone", "availability_zone", "availability_zone_id",
 		"disk_type", "disk_type_id", "flavor", "flavor_id",
 		"security_group", "security_group_id", "subnet", "subnet_id",
 		"vpc", "vpc_id", "image", "image_id", "cluster", "cluster_id":
@@ -2346,55 +2358,43 @@ func isToolIDArg(d Decl, arg string) bool {
 	return slices.ContainsFunc(d.RefArgs, func(a nameRef) bool { return a.arg == arg })
 }
 
+// canonArgs fingerprints the call without consent, wait settings or secrets.
+// Only the fingerprint's copy of each identifier changes spelling.
 func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) []byte {
+	sig := r.printArgs(name, args, true, extra...)
+	delete(sig, "confirmed")
+	delete(sig, "preview_id")
+	return marshalArgs(sig)
+}
+
+func (r *Registry) canonArgsRawUUIDs(name string, args map[string]any, extra ...string) []byte {
+	return marshalArgs(withoutConsent(r.printArgs(name, args, false, extra...)))
+}
+
+func (r *Registry) printArgs(name string, args map[string]any, foldUUID bool, extra ...string) map[string]any {
 	t, _ := r.Lookup(name)
 	sig := make(map[string]any, len(args)+len(extra)/2)
-	for k, v := range args {
-		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
-			switch tv := v.(type) {
-			case string:
-				sv := normalizeDeleteSelector(name, k, tv)
-				if isToolIDArg(t.Decl, k) && projectscope.IsUUID(sv) {
-					sv = projectscope.CanonicalResourceIDKey(sv)
-				}
-				v = sv
-			case []string:
-				if isToolIDArg(t.Decl, k) {
-					cp := make([]string, len(tv))
-					for i, item := range tv {
-						if projectscope.IsUUID(item) {
-							item = projectscope.CanonicalResourceIDKey(item)
-						}
-						cp[i] = item
-					}
-					v = cp
-				}
-			case []any:
-				if isToolIDArg(t.Decl, k) {
-					cp := make([]any, len(tv))
-					for i, item := range tv {
-						if s, ok := item.(string); ok && projectscope.IsUUID(s) {
-							item = projectscope.CanonicalResourceIDKey(s)
-						}
-						cp[i] = item
-					}
-					v = cp
-				}
-			}
-			sig[k] = v
+	add := func(k string, v any) {
+		if waitArgs[k] || t.CLI.SecretFiles[k] {
+			return
 		}
+		if sv, ok := v.(string); ok {
+			v = normalizeDeleteSelector(name, k, sv)
+		}
+		sig[k] = t.printValue(k, v, foldUUID)
+	}
+	for k, v := range args {
+		add(k, v)
 	}
 	for i := 0; i+1 < len(extra); i += 2 {
-		extraKey, extraVal := extra[i], extra[i+1]
-		if extraKey == "" || extraVal == "" {
-			continue
+		if extra[i] != "" && extra[i+1] != "" {
+			add(extra[i], extra[i+1])
 		}
-		sv := normalizeDeleteSelector(name, extraKey, extraVal)
-		if isToolIDArg(t.Decl, extraKey) && projectscope.IsUUID(sv) {
-			sv = projectscope.CanonicalResourceIDKey(sv)
-		}
-		sig[extraKey] = sv
 	}
+	return sig
+}
+
+func marshalArgs(sig map[string]any) []byte {
 	canon, err := json.Marshal(sig)
 	if err != nil {
 		return []byte{}
@@ -2402,30 +2402,43 @@ func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) 
 	return canon
 }
 
-func (r *Registry) canonArgsRawUUIDs(name string, args map[string]any, extra ...string) []byte {
-	t, _ := r.Lookup(name)
-	clean := withoutConsent(args)
-	sig := make(map[string]any, len(clean)+len(extra)/2)
-	for k, v := range clean {
-		if !waitArgs[k] && !t.CLI.SecretFiles[k] {
-			if sv, ok := v.(string); ok {
-				v = normalizeDeleteSelector(name, k, sv)
+// Arrays keep the enclosing argument's semantics and order. Object members
+// have their own identifier declarations (e.g. targets[].id and interface_id).
+func (t *Tool) printValue(key string, value any, foldUUID bool) any {
+	switch v := value.(type) {
+	case string:
+		if foldUUID && projectscope.IsUUID(v) && isToolIDArg(t.Decl, key) {
+			return projectscope.CanonicalResourceIDKey(v)
+		}
+	case []string:
+		if foldUUID && isToolIDArg(t.Decl, key) {
+			out := slices.Clone(v)
+			for i, s := range out {
+				if projectscope.IsUUID(s) {
+					out[i] = projectscope.CanonicalResourceIDKey(s)
+				}
 			}
-			sig[k] = v
+			return out
 		}
-	}
-	for i := 0; i+1 < len(extra); i += 2 {
-		extraKey, extraVal := extra[i], extra[i+1]
-		if extraKey == "" || extraVal == "" {
-			continue
+	case []any:
+		out := slices.Clone(v)
+		for i, elem := range v {
+			out[i] = t.printValue(key, elem, foldUUID)
 		}
-		sig[extraKey] = normalizeDeleteSelector(name, extraKey, extraVal)
+		return out
+	case map[string]any:
+		if v == nil {
+			return nil
+		}
+		out := make(map[string]any, len(v))
+		for k, elem := range v {
+			if !t.CLI.SecretFiles[k] {
+				out[k] = t.printValue(k, elem, foldUUID)
+			}
+		}
+		return out
 	}
-	canon, err := json.Marshal(sig)
-	if err != nil {
-		return []byte{}
-	}
-	return canon
+	return value
 }
 
 // changeRule is what a tool every send of which is a change declares to
@@ -4572,7 +4585,9 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 			st   string
 			stOK bool
 		)
-		if isCreate && wantedID == "" {
+		if isCreate && c.requireStatus {
+			st, stOK = requiredRowStatus(o)
+		} else if isCreate && wantedID == "" {
 			st, stOK = intentRowStatusStrict(o)
 		} else {
 			st, stOK = intentRowStatus(o)

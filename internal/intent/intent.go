@@ -165,6 +165,9 @@ type Intent struct {
 	// value. "" in a record of evo before the print: such a record is
 	// told by its name and target.
 	Print string `json:"print,omitempty"`
+	// MadeFingerprint lets a later observer publish the same create receipt
+	// without storing the original arguments or reconstructing them from a list.
+	MadeFingerprint string `json:"made_fingerprint,omitempty"`
 	// Ended tells a call that returned with the record kept: its outcome
 	// is not known, and it is no longer in flight. A record without it
 	// whose process lives is a call that has not returned (InFlight).

@@ -109,8 +109,10 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 			"id": d["id"], "name": d["name"], "size_gb": d["size"],
 			"bootable": d["bootable"],
 		}
-		if st, ok := d["state"]; ok {
-			row["state"] = st
+		for _, key := range []string{"state", "status"} {
+			if st, ok := d[key]; ok {
+				row[key] = st
+			}
 		}
 		if dt, ok := d["disk_type"].(map[string]any); ok {
 			row["disk_type"] = dt["name"]
@@ -941,7 +943,7 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 			res["next"] = i18n.Tf("Disk %s is %s: the platform has not made it available yet. disk_list ids=[%s] shows its state.",
 				"Диск %s — %s: платформа ещё не сделала его доступным. Состояние показывает disk_list ids=[%s].", quoteCloud(id), word, id)
 		}
-		nextStep(res, "disk_list", map[string]any{"ids": []any{id}})
+		nextStep(res, "disk_list", listByIDArgs(id))
 	}
 	if cancelled {
 		return errAnswer(fmt.Errorf("%s: %w", i18n.Tf("disk %s: the wait was cancelled, the platform goes on making it",

@@ -210,10 +210,20 @@ func (s *Registry) planSnatDelete(ctx context.Context, args map[string]any) (*Pl
 			if err != nil {
 				return nil, err
 			}
+			var match map[string]any
+			check := stackDeleteCheckOf(ctx)
 			for _, gw := range gws {
-				if gid, _ := gw["id"].(string); gid == id {
-					return gw, nil
+				gid := stringArg(gw, "id")
+				if gid != id && (check == nil || !sameResourceID(gid, id)) {
+					continue
 				}
+				if err := check.verifyGateway(gw, match != nil); err != nil {
+					return nil, err
+				}
+				match = gw
+			}
+			if match != nil {
+				return match, nil
 			}
 			return nil, clierrors.New(clierrors.CodeNotFound, i18n.Tf("SNAT gateway %s not found in the project", "SNAT-шлюз %s в проекте не найден", id), i18n.T("snat_list lists the project's gateways.", "Шлюзы проекта — в выводе snat_list."))
 		},
@@ -312,9 +322,25 @@ func snatMatches(row map[string]any, name, zoneID string) bool {
 // (availability_zone_id) or nested (availability_zone.id); one reading for
 // snat_list and gatewayInZone.
 func gatewayZoneID(g map[string]any) string {
-	id := stringArg(g, "availability_zone_id")
-	if id == "" {
-		id, _ = nested(g, "availability_zone", "id").(string)
+	id, present := g["availability_zone_id"]
+	if !present {
+		id = nested(g, "availability_zone", "id")
 	}
-	return projectscope.Canonical(id)
+	raw, _ := id.(string)
+	if _, ok := projectscope.ValidStrictResourceID(raw); !ok {
+		return ""
+	}
+	return projectscope.Canonical(raw)
+}
+
+// Check both parts of the scope before treating a gateway as unrelated.
+func checkedGatewayZone(row map[string]any) (string, error) {
+	zone := gatewayZoneID(row)
+	if zone == "" {
+		return "", pager.Incomplete(i18n.T("snat_list returned a gateway without a valid availability_zone_id", "snat_list вернул шлюз без корректного availability_zone_id"))
+	}
+	if stringArg(row, "nat_type") != provision.NATTypePublicSNAT {
+		return "", pager.Incomplete(i18n.T("snat_list returned a gateway without a valid nat_type", "snat_list вернул шлюз без корректного nat_type"))
+	}
+	return zone, nil
 }

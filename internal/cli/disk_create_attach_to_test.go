@@ -144,6 +144,8 @@ func TestDiskCreate_EmptyAttachToRefusedAndOmittedAllowed(t *testing.T) {
 		t.Fatalf("CLI omitted attach_to: want created, got %s", stdout)
 	}
 
+	// Each positive control starts with no receipt for the other creation.
+	t.Chdir(t.TempDir())
 	ans := callStdioTool(t, "disk_create", map[string]any{
 		"name":      "qa",
 		"size_gb":   float64(5),

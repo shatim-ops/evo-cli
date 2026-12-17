@@ -104,10 +104,23 @@ func TestStack_DestroyOldOKOutput(t *testing.T) {
 	// Unknown/ambiguous SNAT lookup outcomes (malformed neighbor row, incomplete
 	// list, duplicate gateway name, or API error) must NEVER turn into
 	// "already gone" or "destroyed": the job stays destroy_failed with 0 DELETEs.
+	namesake := func(zone, kind string) func() (string, bool) {
+		return func() (string, bool) {
+			return toJSON(map[string]any{"nat_gateways": []map[string]any{{
+				"id": "00000019-7777-4777-8777-000000000001", "name": "evo-n", "status": "ACTIVE",
+				"availability_zone_id": zone, "nat_type": kind,
+			}}}), false
+		}
+	}
 	for _, tc := range []struct {
 		name     string
 		snatResp func() (string, bool)
 	}{
+		{"nil_zone_uuid", namesake("00000000-0000-0000-0000-000000000000", provision.NATTypePublicSNAT)},
+		{"bad_zone", namesake("bad id", provision.NATTypePublicSNAT)},
+		{"padded_zone", namesake(zoneAZ1+" ", provision.NATTypePublicSNAT)},
+		{"padded_type", namesake(zoneAZ1, provision.NATTypePublicSNAT+" ")},
+		{"unknown_type_in_other_zone", namesake("00000019-7777-4777-8777-000000000002", "unknown")},
 		{
 			name: "malformed_neighbor_row",
 			snatResp: func() (string, bool) {
@@ -212,7 +225,8 @@ func TestStack_DestroyOldOKOutput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if reloaded.Destroyed() {
+			if reloaded.Destroyed() || reloaded.Status != "destroy_failed" || !reloaded.Steps[0].UnknownOutcome ||
+				reloaded.Steps[0].ResourceID != "" || reloaded.Outputs["snat"] != "ok" || out["unresolved"] == nil {
 				t.Fatalf("job %s was wrongly marked destroyed on %s", j.ID, tc.name)
 			}
 		})
@@ -272,5 +286,36 @@ func TestStack_DestroyCallsDeleteByItsTarget(t *testing.T) {
 				t.Errorf("step %s: %s called with %q besides its target %q", st.Key, c.delete, k, dt.arg)
 			}
 		}
+	}
+}
+
+func TestStack_VPCCandidateNeedsCardBeforeAdoption(t *testing.T) {
+	const ownVPCID = "00000019-b700-4700-8700-0000000000ab"
+	for _, phase := range []string{"pending", "waiting"} {
+		t.Run(phase, func(t *testing.T) {
+			stackHome(t)
+			r := newTestServer(t)
+			job := planJob(t, `{"name":"edge","vpc":{"name":"net"}}`)
+			st := job.Steps[0]
+			st.Status = phase
+			if phase == "waiting" {
+				st.OpID = "op-1"
+				r.handlers["vpc_operation"] = fakeOK(map[string]any{"done": true})
+			} else {
+				st.UnknownOutcome = true
+			}
+			row := map[string]any{"id": ownVPCID, "name": "net", "state": "ACTIVE"}
+			r.handlers["vpc_list"] = fakeOK(map[string]any{"vpcs": []any{row}})
+			r.handlers["vpc_get"] = fakeOK(map[string]any{"id": ownVPCID, "name": "net", "state": "???"})
+			r.advance(context.Background(), job)
+			if st.ResourceID != "" || job.Outputs[st.Key] != "" || st.Status == "done" || !st.UnknownOutcome || st.AmbiguousOutcome {
+				t.Fatalf("adopted without confirmation: %+v", st)
+			}
+			r.handlers["vpc_get"] = fakeOK(row)
+			r.advance(context.Background(), job)
+			if st.Status != "done" || job.Outputs[st.Key] != ownVPCID || st.ResourceID != ownVPCID || st.UnknownOutcome {
+				t.Fatalf("missing confirmed VPC: %+v", st)
+			}
+		})
 	}
 }

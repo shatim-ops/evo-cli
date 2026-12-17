@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -683,10 +684,90 @@ func TestStackDestroy_SNATInterruptedApplyBeforeJobSave_CLIAndMCP(t *testing.T) 
 	}
 }
 
+func destroyStackOver(t *testing.T, surface, jobID string) (map[string]any, string, bool) {
+	t.Helper()
+	newProcess()
+	if surface == "cli" {
+		code, out, errOut := runCLI(t, "", "--json", "--yes", "stack", "destroy", jobID)
+		if code != 0 {
+			e, ok := errorEnvelope(errOut)
+			if !ok {
+				t.Fatalf("expected JSON error: %s%s", out, errOut)
+			}
+			return e.Details, out + errOut, true
+		}
+		return parseObject(out), out + errOut, false
+	}
+	agent := mcp.New(toolEngine, "fixture")
+	declareStateDir(agent)
+	return callStdioMCPTool(t, agent, "stack_destroy", map[string]any{"job_id": jobID, "confirmed": true})
+}
+
+func TestStackDestroy_AlreadyDestroyedKeepsSingleDeletion_CLIAndMCP(t *testing.T) {
+	for _, surface := range []string{"cli", "mcp"} {
+		t.Run(surface, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := &stack.Job{
+				ID: "stk-0123457702", ProjectID: eng.Config.ProjectID, Status: "done",
+				Outputs: map[string]string{"s3:0": "k.txt"},
+				Steps: []*stack.Step{{
+					Key: "s3:0", Tool: "s3_put", Args: map[string]any{"bucket": "bucket-web", "key": "k.txt"}, Status: "done",
+				}},
+			}
+			if err := job.Save(); err != nil {
+				t.Fatal(err)
+			}
+			dir := intent.Dir(w.dir)
+			var firstID string
+			for i, want := range []string{"destroyed", "already_destroyed", "already_destroyed"} {
+				m, raw, failed := destroyStackOver(t, surface, job.ID)
+				if failed || m["status"] != want {
+					t.Fatalf("call %d: want %s, got %s", i+1, want, raw)
+				}
+				j, err := history.ReadAll(history.DirOf(dir), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if j.Skipped != 0 || len(j.Lines) != 1 {
+					t.Fatalf("call %d: expected one journal line, got %+v", i+1, j)
+				}
+				line := j.Lines[0]
+				if i == 0 {
+					firstID = line.IntentID
+				}
+				if line.Tool != "stack_destroy" || line.Outcome != history.Deleted || line.JobID != job.ID || firstID == "" || line.IntentID != firstID {
+					t.Fatalf("call %d: expected the original deletion, got %+v", i+1, line)
+				}
+				if left := intent.Pending(dir); len(left) != 0 {
+					t.Fatalf("call %d: unexpected pending receipts: %+v", i+1, left)
+				}
+			}
+			if got := w.rt.takeWrites(); len(got) != 1 || got[0] != "DELETE s3.cloud.ru/bucket-web/k.txt" {
+				t.Fatalf("want one S3 DELETE, got %v", got)
+			}
+		})
+	}
+}
+
 // CLI and MCP parity: two repeats of snat_create after GET /api/v1/nat-gateways
 // returns HTTP 404 must keep status=waiting, resource_status_error=NOT_FOUND,
 // original next_args.ids, repeat_of, and 0 extra POSTs.
 func TestSNATMadeRepeat_HTTP404PreservesStatusErrorAndNextArgs_CLIAndMCP(t *testing.T) {
+	checkGatewayRepeat(t, "creating", "creating")
+}
+
+func TestSNATMadeRepeat_CreatedGatewayKeepsID_CLIAndMCP(t *testing.T) {
+	t.Run("created_by_post", func(t *testing.T) { checkGatewayRepeat(t, "created", "created") })
+	t.Run("created_after_poll", func(t *testing.T) { checkGatewayRepeat(t, "creating", "created") })
+	t.Run("recovered_after_eof", func(t *testing.T) { checkGatewayRepeat(t, "", "creating") })
+}
+
+func checkGatewayRepeat(t *testing.T, postState, listState string) {
+	t.Helper()
 	const (
 		gwID   = "00000019-b500-4500-8500-000000000011"
 		zoneID = pvZone
@@ -727,14 +808,17 @@ func TestSNATMadeRepeat_HTTP404PreservesStatusErrorAndNextArgs_CLIAndMCP(t *test
 							return rec.Result(), nil
 						}
 						if posts.Load() > 0 {
-							fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"gw-404","nat_type":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"},"state":"creating"}],"total":1}`, gwID, provision.NATTypePublicSNAT, zoneID)
+							fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"gw-404","nat_type":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"},"state":%q}],"total":1}`, gwID, provision.NATTypePublicSNAT, zoneID, listState)
 							return rec.Result(), nil
 						}
 						_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 						return rec.Result(), nil
 					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/nat-gateways":
 						posts.Add(1)
-						fmt.Fprintf(rec, `{"id":%q,"name":"gw-404","nat_type":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"},"state":"creating"}`, gwID, provision.NATTypePublicSNAT, zoneID)
+						if postState == "" {
+							return nil, io.ErrUnexpectedEOF
+						}
+						fmt.Fprintf(rec, `{"id":%q,"name":"gw-404","nat_type":%q,"availability_zone":{"id":%q,"name":"ru.AZ-1"},"state":%q}`, gwID, provision.NATTypePublicSNAT, zoneID, postState)
 						return rec.Result(), nil
 					}
 				}
@@ -771,13 +855,14 @@ func TestSNATMadeRepeat_HTTP404PreservesStatusErrorAndNextArgs_CLIAndMCP(t *test
 			}
 
 			m1 := invoke()
-			if m1["status"] != "creating" {
+			if m1["status"] != listState {
 				t.Fatalf("call 1 unexpected: %+v", m1)
 			}
 			return404.Store(true)
 			for attempt := 2; attempt <= 3; attempt++ {
 				m := invoke()
-				if m["status"] != "waiting" || m["repeat_of"] == nil {
+				ref, _ := m["repeat_of"].(map[string]any)
+				if m["status"] != "waiting" || ref["id"] != gwID {
 					t.Fatalf("repeat %d want waiting+repeat_of, got %+v", attempt, m)
 				}
 				if m["resource_status_error"] != "NOT_FOUND" {
@@ -790,6 +875,10 @@ func TestSNATMadeRepeat_HTTP404PreservesStatusErrorAndNextArgs_CLIAndMCP(t *test
 				ids, _ := nextArgs["ids"].([]any)
 				if len(ids) != 1 || ids[0] != gwID {
 					t.Fatalf("repeat %d lost original next_args.ids (want [%s]): %+v", attempt, gwID, m["next_args"])
+				}
+				marked, _ := m["_untrusted"].([]any)
+				if !slices.Contains(marked, any("next_args")) {
+					t.Fatalf("repeat %d: next_args must be marked as cloud data: %+v", attempt, m)
 				}
 			}
 			if posts.Load() != 1 {

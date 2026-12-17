@@ -44,6 +44,8 @@ import (
 // when the call answers, as every record does. One file per call (madeKey).
 type madeCall struct {
 	Tool            string         `json:"tool"`
+	ArgsVersion     int            `json:"args_version,omitempty"`
+	ArgsFingerprint string         `json:"args_fingerprint,omitempty"`
 	Name            string         `json:"name,omitempty"`
 	Target          string         `json:"target,omitempty"`
 	ProjectID       string         `json:"project_id,omitempty"`
@@ -174,24 +176,46 @@ func MadeDir(root string) string { return filepath.Join(intent.Dir(root), "made"
 // madeName is the form of a name madeKey makes.
 var madeName = regexp.MustCompile(`^[0-9a-f]{24}\.json$`)
 
+// Unversioned receipts kept only the raw argument hash in their filename.
+const madeArgsVersion = 1
+
 // madeKey is the file of the call of tool with the canonical arguments
 // canon (canonArgs) on the resource name, target: the same call, the same
 // file; its project and key are in it. Values are hashed, not written in
 // the name.
 func madeKey(tool string, canon []byte, name, target string) string {
+	return madeFingerprintKey(madeFingerprint(tool, canon, name, target))
+}
+
+func madeFingerprint(tool string, canon []byte, name, target string) string {
 	if cp := canonicalParent(target); cp != "" {
 		target = cp
 	}
-	return madeKeyRaw(tool, canon, name, target)
+	return madeFingerprintRaw(tool, canon, name, target)
 }
 
 func madeKeyRaw(tool string, canon []byte, name, target string) string {
+	return madeFingerprintKey(madeFingerprintRaw(tool, canon, name, target))
+}
+
+func madeFingerprintRaw(tool string, canon []byte, name, target string) string {
 	h := sha256.New()
 	for _, part := range [][]byte{[]byte(tool), canon, []byte(name), []byte(target)} {
 		h.Write(part)
 		h.Write([]byte{0})
 	}
-	return hex.EncodeToString(h.Sum(nil)[:12]) + ".json"
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Keep the original file layout. A persisted fingerprint is untrusted.
+func madeFingerprintKey(fingerprint string) string {
+	if len(fingerprint) != 2*sha256.Size {
+		return ""
+	}
+	if _, err := hex.DecodeString(fingerprint); err != nil {
+		return ""
+	}
+	return strings.ToLower(fingerprint[:24]) + ".json"
 }
 
 // legacyMadeKeys returns distinct pre-canonicalization made/ keys (preserving
@@ -385,6 +409,9 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 		c, _ := createdOf(tool)
 		return id, c.list, nil, true
 	}
+	if card := decls[tool].RepeatCard; next == "" && card != nil && stringArg(m, "status") == "created" {
+		return id, card.listTool, listByIDArgs(id), true
+	}
 	if next == "" {
 		// An answer that says the resource is on its way and names no
 		// step: the declared list of the resource is the read, when it
@@ -573,8 +600,8 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 			}
 		}
 	}
-	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Visibility: rec.Visibility, LinkedVPCID: projectscope.CanonicalResourceIDKey(rec.LinkedVPCID), Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
-		ID: madeReceiptID(rec.Tool, id), Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
+	mc := madeFromIntent(rec, id)
+	mc.Next, mc.NextArgs = next, nextArgs
 	if rec.Tool == "dns_zone_create" {
 		mc.Visibility = firstNonEmptyStr(mc.Visibility, dnsVisibility(args))
 		if mc.Visibility == "private" {
@@ -624,11 +651,32 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 			madeTarget = parentRef("vpc_id", mc.LinkedVPCID)
 		}
 	}
-	key := madeKey(rec.Tool, canon, rec.Name, madeTarget)
-	if networkCreate(rec.Tool) {
+	mc.ArgsFingerprint = madeFingerprint(rec.Tool, canon, rec.Name, madeTarget)
+	return r.publishMade(dir, mc, eng, rec.ProjectID != "" && projectOfCall(eng, rec, args) == "")
+}
+
+func listByIDArgs(id string) map[string]any {
+	return map[string]any{"ids": []any{id}}
+}
+
+func madeFromIntent(rec intent.Intent, id string) madeCall {
+	return madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID,
+		Visibility: rec.Visibility, LinkedVPCID: projectscope.CanonicalResourceIDKey(rec.LinkedVPCID),
+		Key: rec.Key, KeyFingerprint: rec.KeyFingerprint, ID: madeReceiptID(rec.Tool, id),
+		StartedAt: clock.Now(), ArgsVersion: madeArgsVersion, ArgsFingerprint: rec.MadeFingerprint}
+}
+
+func (r *Registry) publishMade(dir string, mc madeCall, eng *engine.Engine, scoped bool) bool {
+	key := madeFingerprintKey(mc.ArgsFingerprint)
+	if key == "" {
+		return false
+	}
+	if networkCreate(mc.Tool) {
 		key = networkMadeKey(mc)
-	} else if r.projectBound || (rec.ProjectID != "" && projectOfCall(eng, rec, args) == "") {
-		key = projectMadeKey(key, rec.ProjectID)
+	} else if r.projectBound || scoped {
+		key = projectMadeKey(key, mc.ProjectID)
+	} else if decls[mc.Tool].RepeatCard != nil && mc.ProjectID != "" && mc.KeyFingerprint != "" {
+		key = ownerMadeKey(key, mc.ProjectID, mc.KeyFingerprint)
 	}
 	return r.saveMade(dir, key, mc, eng)
 }
@@ -888,17 +936,20 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	}
 	opTool := receiptOperation(mc.Tool)
 	next, args := decls[mc.Tool].Created.list, map[string]any{}
+	out := map[string]any{}
 	switch mc.Tool {
 	case "dns_record_create":
 		args["zone_id"] = strings.TrimPrefix(mc.Target, "zone_id=")
 	case "vpc_route_create":
 		args["vpc_id"] = strings.TrimPrefix(mc.Target, "vpc_id=")
 	case "snat_create":
-		if mc.Next == next && len(mc.NextArgs) > 0 {
-			args = withoutConsent(mc.NextArgs)
+		// A gateway already created at POST or during polling has no
+		// saved next_args. Use the same read as a recovered create.
+		next, args, _ = lostCreateNextStep(mc.Tool, mc.ID, mc.Name, "", decls[mc.Tool].Created)
+		if len(args) > 0 {
+			cloudText(out, "next_args")
 		}
 	}
-	out := map[string]any{}
 	ref := map[string]any{"tool": mc.Tool, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
 	if id := madeReceiptID(mc.Tool, mc.ID); id != "" {
 		ref["id"] = id
@@ -974,6 +1025,12 @@ func networkMadeKey(mc madeCall) string {
 // the same arguments under another project.
 func projectMadeKey(key, project string) string {
 	return madeKey(key, []byte(projectscope.Canonical(project)), "", "")
+}
+
+// Standalone profiles can share a state directory. A completed create in
+// another profile must not replace the only record of a billable resource.
+func ownerMadeKey(key, project, fingerprint string) string {
+	return madeKey(key, []byte(projectscope.Canonical(project)), fingerprint, "")
 }
 
 // madeStepReads tells that step, a read, is one the repeat of create runs
@@ -1083,11 +1140,13 @@ func (r *Registry) findMade(ctx context.Context, subRoot *os.Root, dir, tool, ke
 			return madeCall{}, "", nil, true, &os.PathError{Op: "open", Path: filepath.Join(dir, entry.Name()), Err: os.ErrInvalid}
 		}
 	}
+	cur, fingerprint := eng.Maker(), makerFingerprint(eng)
 	names := []string{key}
-	scopedKey := ""
 	if project != "" {
-		scopedKey = projectMadeKey(key, project)
-		names = append(names, scopedKey)
+		names = append(names, projectMadeKey(key, project))
+		if decls[tool].RepeatCard != nil && fingerprint != "" {
+			names = append(names, ownerMadeKey(key, project, fingerprint))
+		}
 	} else if !r.projectBound {
 		// A resource addressed solely by ID has no caller project in an
 		// unrestricted session. Its scoped file still binds the arguments
@@ -1101,12 +1160,11 @@ func (r *Registry) findMade(ctx context.Context, subRoot *os.Root, dir, tool, ke
 			}
 		}
 	}
-	cur, fingerprint := eng.Maker(), makerFingerprint(eng)
 	for _, name := range names {
 		if ctx != nil && ctx.Err() != nil {
 			return madeCall{}, "", nil, true, nil
 		}
-		exact := name == key || (scopedKey != "" && name == scopedKey)
+		exact := name == key || project != ""
 		path := filepath.Join(dir, name)
 		b, err := readMadeFileInRoot(subRoot, dir, name)
 		if err != nil {
@@ -1141,7 +1199,7 @@ func (r *Registry) findMade(ctx context.Context, subRoot *os.Root, dir, tool, ke
 				((scoped || r.projectBound) && candidate.Tool == "") {
 				return madeCall{}, "", nil, true, nil
 			}
-			if scoped && (p == "" || name != projectMadeKey(key, p)) {
+			if scoped && (p == "" || name != projectMadeKey(key, p) && name != ownerMadeKey(key, p, candidate.KeyFingerprint)) {
 				return madeCall{}, "", nil, true, nil
 			}
 		} else {
@@ -1157,8 +1215,8 @@ func (r *Registry) findMade(ctx context.Context, subRoot *os.Root, dir, tool, ke
 				continue
 			}
 		}
+		identity := intent.Intent{Key: candidate.Key, KeyFingerprint: candidate.KeyFingerprint}
 		if scoped || r.projectBound {
-			identity := intent.Intent{Key: candidate.Key, KeyFingerprint: candidate.KeyFingerprint}
 			if !identity.SameMaker(cur, fingerprint) {
 				// A restricted caller cannot settle another principal's create.
 				// Sending again would leave the first record in place and the
@@ -1168,8 +1226,11 @@ func (r *Registry) findMade(ctx context.Context, subRoot *os.Root, dir, tool, ke
 				}
 				continue
 			}
-		} else if !madeByKey(candidate.Key, cur) {
+		} else if !madeByKey(candidate.Key, cur) || identity.DifferentMaker(cur, fingerprint) {
 			continue
+		}
+		if candidate.ArgsVersion != 0 && (candidate.ArgsVersion != madeArgsVersion || madeFingerprintKey(candidate.ArgsFingerprint) != key) {
+			return madeCall{}, "", nil, true, nil
 		}
 		if file != "" && project == "" && mc.ProjectID != candidate.ProjectID {
 			return madeCall{}, "", nil, true, nil
@@ -1179,6 +1240,59 @@ func (r *Registry) findMade(ctx context.Context, subRoot *os.Root, dir, tool, ke
 		}
 	}
 	return mc, file, raw, uncertain, nil
+}
+
+// A raw hash cannot prove which UUID letters were capitalized. When none of
+// the known spellings matched, an older receipt in this scope can only stop
+// a duplicate. It cannot authorize a read or be retired by this call.
+func legacyMadeConflict(ctx context.Context, subRoot *os.Root, dir string, entries []os.DirEntry, want intent.Intent, eng *engine.Engine) (madeCall, error) {
+	cur, fingerprint := eng.Maker(), makerFingerprint(eng)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return madeCall{}, err
+		}
+		if !madeName.MatchString(entry.Name()) {
+			continue
+		}
+		b, err := readMadeFileInRoot(subRoot, dir, entry.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return madeCall{}, err
+		}
+		var mc madeCall
+		if json.Unmarshal(b, &mc) != nil || mc.ArgsVersion != 0 ||
+			mc.Tool != want.Tool || mc.Name != want.Name || !sameOptionalIntentTarget(mc.Target, want.Target) {
+			continue
+		}
+		project := want.ProjectID
+		if project == "" && mc.ProjectID != "" {
+			project = eng.Config.ProjectID
+		}
+		owner := intent.Intent{Key: mc.Key, KeyFingerprint: mc.KeyFingerprint}
+		if projectscope.Canonical(mc.ProjectID) == projectscope.Canonical(project) && owner.SameMaker(cur, fingerprint) {
+			return mc, nil
+		}
+	}
+	return madeCall{}, nil
+}
+
+func legacyMadeStop(mc madeCall) string {
+	ref := map[string]any{"tool": mc.Tool, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
+	if id := madeReceiptID(mc.Tool, mc.ID); id != "" {
+		ref["id"] = id
+	} else if op, ok := validCloudUUID(firstNonEmptyStr(mc.OperationID, stringArg(mc.NextArgs, "operation_id"))); ok {
+		ref["operation_id"] = op
+	}
+	out := map[string]any{
+		"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired,
+		"repeat_of": ref,
+		"message": i18n.T("An older create receipt exists for this resource. Its arguments cannot be verified. Check the earlier operation before creating again. No second create was sent.",
+			"Для этого ресурса есть старая квитанция создания. Сверить аргументы не удалось. Проверьте исход предыдущей операции. Повторное создание не отправлено."),
+	}
+	cloudText(out, "repeat_of")
+	return toJSON(out)
 }
 
 // A gateway confirmed ready by a full-key list read has completed its
@@ -1599,6 +1713,13 @@ func (r *Registry) repeatOfMadeLocked(ctx context.Context, name string, args map
 			}
 		}
 	}
+	if file == "" && !uncertain && readErr == nil {
+		want := intent.Intent{Tool: name, Name: resource, Target: target, ProjectID: project}
+		mc, readErr = legacyMadeConflict(ctx, subRoot, MadeDir(root), entries, want, eng)
+		if mc.Tool != "" {
+			return legacyMadeStop(mc), true, true
+		}
+	}
 	if readErr != nil {
 		if r.projectBound {
 			return errResult(r.intentWriteError(name, readErr)), true, true
@@ -1732,6 +1853,13 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if c, isCreate := createdOf(name); isCreate && c.arg == "" && c.id != "" && name != "pg_backup_create" {
 		acceptedID = madeReceiptID(name, mc.ID)
 	}
+	// A lagging list alone cannot retire a completed create. Use the same
+	// owner and project checks as recovery of a delete by ID.
+	card := decls[name].RepeatCard
+	var cardGone bool
+	if card != nil && acceptedID != "" {
+		_, cardGone, _, _ = r.readByID(ctx, card, acceptedID, mc.Key, mc.KeyFingerprint, eng)
+	}
 	_, listed, listedID, listedStatus, listConfirmedAbsent, nameMatchedUnusable := r.checkByListWithAbsence(listCtx, intent.Intent{
 		Tool:        name,
 		Name:        mc.Name,
@@ -1741,6 +1869,13 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		LinkedVPCID: wantVPC,
 		AcceptedID:  acceptedID,
 	}, mc.ProjectID)
+	if card != nil {
+		listConfirmedAbsent = listConfirmedAbsent && cardGone
+		if listed && mc.Next == card.listTool {
+			text, isErr := nameTakenResult(card.what, mc.Name, listedID, listedStatus, card.listTool)
+			return text, isErr, true
+		}
+	}
 	if listed {
 		if text, isErr, handled := listedMadeRepeatAnswer(name, resource, args, mc, listedID, listedStatus); handled {
 			return text, isErr, true
@@ -2268,6 +2403,23 @@ func forgetDeletedMadeFor(root string, done intent.Intent, args map[string]any, 
 	if d.arg == "" || id == "" || answerStatus(answer) != "deleted" {
 		return
 	}
+	forgetDeletedMadeID(root, done, id, owned, eng)
+}
+
+// A sent delete closed by a card read retires the same receipt as a
+// synchronous delete. Neither a list miss nor a bare already_deleted can.
+func (r *Registry) forgetObservedDelete(in intent.Intent, eng *engine.Engine) {
+	_, kind, id, byID := deleteByID(in)
+	if !in.Sent || !byID || kind != kindDisk || eng == nil || readSkipOf(kind, in.Key, in.KeyFingerprint, eng) != readSent {
+		return
+	}
+	if root, ok := r.stateDir(); ok {
+		forgetDeletedMadeID(root, in, id, r.sameRecordProject(in.ProjectID), eng)
+	}
+}
+
+func forgetDeletedMadeID(root string, done intent.Intent, id string, owned func(string) bool, eng *engine.Engine) {
+	name := done.Tool
 	dir := MadeDir(root)
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return

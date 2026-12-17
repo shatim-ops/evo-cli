@@ -35,6 +35,8 @@ type created struct {
 	// takes too.
 	list, field string
 	listArgs    []string
+	// Recovery requires positive lifecycle evidence even if the whole list omits it.
+	requireStatus bool
 	// read is the tool that reads what the create makes — by its id, or
 	// the list of the resource that holds it (the rules of a group) —
 	// when its answer names that read as its next step: beside the list
