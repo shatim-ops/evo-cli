@@ -12,6 +12,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -56,7 +57,7 @@ func (s *Registry) localEngine(ctx context.Context, overrides map[string]any) (*
 		return nil, err
 	}
 	if eng == nil {
-		return nil, fmt.Errorf("engine unavailable")
+		return nil, fmt.Errorf("%s", i18n.T("engine unavailable", "движок недоступен"))
 	}
 	return eng, nil
 }
@@ -75,7 +76,8 @@ type admittedPlanKey struct{}
 
 // loadCallPlan establishes the project before argument resolution and intent
 // handling. A project that cannot supply an engine cannot describe a plan.
-func (s *Registry) loadCallPlan(tool, planID, explicitProject string) (*deployplan.Plan, error) {
+func (s *Registry) loadCallPlan(tool, planID, explicitProject string, cliFlag ...bool) (*deployplan.Plan, error) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	dir, declared := s.stateDir()
 	if !declared {
 		return nil, errNoStateDir()
@@ -84,9 +86,9 @@ func (s *Registry) loadCallPlan(tool, planID, explicitProject string) (*deploypl
 	admit := func(project string) bool {
 		return (explicitProject == "" || projectscope.Canonical(project) == explicitProject) && s.admitStoredProject(project)
 	}
-	plan, err := deployplan.LoadFor(dir, planID, admit)
+	plan, err := deployplan.LoadFor(dir, planID, admit, cli)
 	if err != nil && tool == "deploy_apply" && deployplan.Gone(dir, planID) {
-		if applied := s.appliedPlan(dir, planID, admit, nil); applied != nil {
+		if applied := s.appliedPlan(dir, planID, admit, nil, cli); applied != nil {
 			return nil, applied
 		}
 	}
@@ -100,7 +102,7 @@ func (s *Registry) savedPlan(ctx context.Context, dir, planID string) (*deploypl
 		}
 		return nil, clierrors.ProjectRequired()
 	}
-	return deployplan.Load(dir, planID)
+	return deployplan.Load(dir, planID, callerOf(ctx) != nil)
 }
 
 // handleDeployPlan resolves a plan (read-only) and returns it with a cost
@@ -242,12 +244,23 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 	// size anew.
 	plan.SourceParams = sourceParams
 
-	apply := i18n.T("On explicit approval, call deploy_apply with this plan_id.",
-		"После явного согласия примените план: evo deploy apply с plan_id этого плана.")
-	if plan.ComposeRequired {
-		// deploy_apply makes the VM and nothing on it (G13-7).
-		apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
-			" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
+	var apply string
+	if c := callerOf(ctx); c != nil && !c.JSON {
+		apply = i18n.T("On explicit approval, run evo deploy apply <plan_id>.",
+			"После явного согласия примените план: evo deploy apply <plan_id>.")
+		if plan.ComposeRequired {
+			// deploy_apply makes the VM and nothing on it (G13-7).
+			apply += i18n.T(" evo deploy apply creates the VM without the application: to deploy the compose project, run evo deploy instead.",
+				" evo deploy apply создаёт ВМ без приложения: чтобы развернуть проект compose, используйте evo deploy.")
+		}
+	} else {
+		apply = i18n.T("On explicit approval, call deploy_apply with this plan_id.",
+			"После явного согласия вызовите deploy_apply с этим plan_id.")
+		if plan.ComposeRequired {
+			// deploy_apply makes the VM and nothing on it (G13-7).
+			apply += i18n.T(" deploy_apply creates the VM without the application: to deploy the compose project, call deploy instead.",
+				" deploy_apply создаёт ВМ без приложения: чтобы развернуть проект compose, вызовите deploy.")
+		}
 	}
 	// Compact, user-facing view (omit internal fields like meta_fields/public_key).
 	view := map[string]any{
@@ -281,11 +294,20 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			"Покажите пользователю план и его месячную стоимость; создать ВМ можно только на сервере без --read-only.")
 		return toJSON(view), false
 	}
+	plan.PreviewPinned = true
 	if err := deployplan.Save(eng.StateDir, plan); err != nil {
 		if s.projectBound {
 			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not save the deployment plan.", "Не удалось сохранить план развёртывания."), i18n.T("Ask the server operator to check the plan storage and retry.", "Попросите оператора сервера проверить хранилище планов и повторите вызов."))
 		}
 		return errResult(err), true
+	}
+	if digest, derr := deployplan.ExecutionDigest(plan); derr == nil && digest != "" {
+		if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, digest); serr != nil {
+			if s.projectBound {
+				serr = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not save the deployment plan.", "Не удалось сохранить план развёртывания."), i18n.T("Ask the server operator to check the plan storage and retry.", "Попросите оператора сервера проверить хранилище планов и повторите вызов."))
+			}
+			return errResult(serr), true
+		}
 	}
 	view["plan_id"] = plan.PlanID
 	view["expires_at"] = plan.ExpiresAt
@@ -340,10 +362,17 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 	}
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
 		now := time.Now()
+		vmIP := res.PublicIP
+		expectedVMIP := ""
+		if !res.FIPConfirmed {
+			vmIP = ""
+			expectedVMIP = strings.TrimSpace(plan.RecordedVMIP)
+		}
 		rec := state.DeploymentRecord{
 			ID:           res.VMID,
 			VMID:         res.VMID,
-			VMIP:         res.PublicIP,
+			VMIP:         vmIP,
+			ExpectedVMIP: expectedVMIP,
 			VMName:       plan.VM.Name,
 			FloatingIPID: res.FloatingIPID,
 			CreatedBy:    maker,
@@ -394,18 +423,35 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			// A retry that could not read the VM's interface returns no
 			// floating IP: the one recorded before stays, else destroy
 			// could not find it and it stayed billed (release QA,
-			// B-lifecycle 2).
-			if rec.FloatingIPID == "" {
+			// B-lifecycle 2). Any unconfirmed result (partial, stopped,
+			// timeout, creating, etc.) also never replaces an already-
+			// recorded floating IP ID with a different unconfirmed ID.
+			if rec.FloatingIPID == "" || (old.FloatingIPID != "" && !res.FIPConfirmed) {
 				rec.FloatingIPID = old.FloatingIPID
 			}
-			if rec.VMIP == "" {
+			// Keep FloatingIPUnconfirmed set across retries until the recorded
+			// floating IP is actually confirmed for this VM.
+			if old.FloatingIPUnconfirmed && (!res.FIPConfirmed || (rec.FloatingIPID != "" && res.FloatingIPID == "")) {
+				rec.FloatingIPUnconfirmed = true
+			}
+			if rec.VMIP == "" && res.Status == "creating" && res.FloatingIPID == "" && !rec.FloatingIPUnconfirmed && !plan.Network.FloatingIP {
 				rec.VMIP = old.VMIP
+			}
+			if !res.FIPConfirmed {
+				if prevExpected := old.ExpectedPublicIP(); prevExpected != "" {
+					rec.ExpectedVMIP = prevExpected
+				}
+			} else {
+				rec.ExpectedVMIP = ""
 			}
 			if rec.SecurityGroupID == "" {
 				rec.SecurityGroupID = old.SecurityGroupID
 			}
 			rec.SecurityGroupPorts = mergeStrings(old.SecurityGroupPorts, rec.SecurityGroupPorts)
 			rec.OpenedRules = mergeRules(old.OpenedRules, rec.OpenedRules)
+		}
+		if !res.FIPConfirmed && rec.FloatingIPID != "" {
+			rec.FloatingIPUnconfirmed = true
 		}
 		if fileID != "" {
 			sameRuleOwner, knownRuleOwner := oldRuleOwner.MatchRuleOwner(rec.CreatedBy)
@@ -425,7 +471,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		case res.LostFloatingIP != "":
 			floatingip.Note(sf, state.LostFloatingIP{Name: res.LostFloatingIP, Attempt: res.FIPReceipt.Attempt, ProjectID: plan.ProjectID, VMName: plan.VM.Name,
 				VMID: res.VMID, RequestedAt: clock.Now(), CreatedBy: maker})
-		case res.FIPReceipt.ID != "" && res.FIPReceipt.ID == res.FloatingIPID:
+		case res.FIPReceipt.ID != "" && provision.SameFloatingIPID(res.FIPReceipt.ID, res.FloatingIPID):
 			receipts := sf
 			if admits != nil {
 				receipts = sf.ProjectView(admits)
@@ -544,12 +590,13 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 		}
 		return s.previewDeployApply(ctx, args, planDeploymentView(ctx, eng), plan)
 	}
-	plan, err := deployplan.Load(eng.StateDir, planID)
+	cli := callerOf(ctx) != nil
+	plan, err := deployplan.Load(eng.StateDir, planID, cli)
 	if err != nil {
 		// Only a plan that is gone: one that is there and expired or
 		// corrupt keeps Load's own words («Риск», conclusion 131, К1).
 		if deployplan.Gone(eng.StateDir, planID) {
-			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng); applied != nil {
+			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng, cli); applied != nil {
 				return nil, applied
 			}
 		}
@@ -558,10 +605,85 @@ func (s *Registry) planDeployApply(ctx context.Context, args map[string]any) (*P
 	return s.previewDeployApply(ctx, args, eng, plan)
 }
 
+// checkDeployApplyState verifies that the local state.json is readable and
+// valid before deploy_apply authenticates to IAM or queries Compute.
+// A missing state.json is valid (first deploy or cleared state after plan
+// creation) and returns an empty state file without error.
+func checkDeployApplyState(stateDir string, projectBound bool) (*state.File, error) {
+	path := state.DefaultPath(stateDir)
+	sf, err := state.Read(path)
+	if err == nil {
+		return sf, nil
+	}
+	if st, lerr := os.Lstat(path); lerr == nil && st.IsDir() {
+		if projectBound {
+			return nil, state.UnavailableError(clierrors.Wrap(clierrors.CodeStateCorrupted, err.Error(), "", err))
+		}
+		var ce *clierrors.CLIError
+		if stderrors.As(err, &ce) {
+			return nil, clierrors.Wrap(clierrors.CodeStateCorrupted, ce.Message, ce.Hint, err)
+		}
+		return nil, clierrors.Wrap(clierrors.CodeStateCorrupted, err.Error(), "", err)
+	}
+	if projectBound {
+		return nil, state.UnavailableError(err)
+	}
+	return nil, err
+}
+
 func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan) (*Plan, error) {
 	// A step that goes on with a VM that is gone makes no new one (D102).
-	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name); err != nil {
-		return nil, err
+	argVM := stringArg(args, continuedVMArg)
+	cli := callerOf(ctx) != nil
+	if argVM != "" && !isUUID(argVM) {
+		return answered(s.deployApplyErr(continuedVMInvalidIDError(argVM, cli), argVM), true), nil
+	}
+	if _, err := checkDeployApplyState(eng.StateDir, s.projectBound); err != nil {
+		earlyVMID := firstNonEmptyStr(argVM, planContinuationVMID(plan))
+		return answered(s.deployApplyErr(err, earlyVMID), true), nil
+	}
+	rec := planRecordedDeployment(eng, plan)
+	confirmedVMID, confirmedDesc, hasConfirmedVM := plan.ConfirmedCreatedVM()
+	if !hasConfirmedVM && rec != nil && isUUID(rec.VMID) {
+		confirmedVMID = rec.VMID
+		hasConfirmedVM = true
+	}
+	if argVM != "" && hasConfirmedVM && argVM != confirmedVMID {
+		return answered(s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, confirmedVMID, argVM, cli), confirmedVMID), true), nil
+	}
+	allowRenamed := argVM != "" && rec != nil && rec.VMID == argVM
+	if err := s.continuedVM(ctx, "deploy_apply", args, plan.VM.Name, allowRenamed); err != nil {
+		// For an already-confirmed VM created by this plan, a transient API
+		// failure reading the VM card here (e.g. HTTP 500 on GET /vms/{id})
+		// must not short-circuit into a bare status="error" without plan_id or
+		// recorded floating_ip_id: defer to ApplyWithOptions so ensureFloatingIP
+		// reports the canonical partial result (status=partial, plan_id, vm_id,
+		// floating_ip_id, primaryUnconfirmedHint) while cancellations, 404s,
+		// auth refusals, and name mismatches still fail immediately.
+		reason := clierrors.Reason(err)
+		deferCardReadErr := hasConfirmedVM && argVM == confirmedVMID &&
+			ctx.Err() == nil &&
+			!stderrors.Is(err, context.Canceled) &&
+			!stderrors.Is(err, context.DeadlineExceeded) &&
+			(reason == clierrors.CodeAPIError || reason == clierrors.CodeAPIUnreachable)
+		if !deferCardReadErr {
+			return answered(s.deployApplyErr(err, argVM), true), nil
+		}
+	}
+	continuedVMID := argVM
+	if continuedVMID == "" && hasConfirmedVM {
+		continuedVMID = confirmedVMID
+	}
+	if continuedVMID == "" && plan.Continuation != nil && isUUID(plan.Continuation.VMID) {
+		continuedVMID = plan.Continuation.VMID
+	}
+	createdByPlan := hasConfirmedVM && confirmedVMID == continuedVMID
+	createdDesc := ""
+	if createdByPlan {
+		createdDesc = confirmedDesc
+	}
+	if createdDesc == "" && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
+		createdDesc = plan.Continuation.Description
 	}
 	mode := vmAccessModeForConfig(ctx, eng.Config)
 	// The keys deploy_apply appends are the ones the plan showed (R-68):
@@ -590,78 +712,633 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	if !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey {
 		approvedKeys, approvedFile = loadUserKeys(eng.StateDir)
 		if userKeysHash(approvedKeys) != plan.UserKeysHash {
-			return nil, errUserKeysChangedSincePlan(plan.PlanID)
+			return nil, errUserKeysChangedSincePlan(plan.PlanID, cli)
 		}
 	}
-	preview := engine.PlanPreview(plan)
-	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
-	if len(approvedKeys) > 0 {
-		preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+	planDigest, derr := deployplan.ExecutionDigest(plan)
+	if derr != nil {
+		return nil, derr
 	}
-	answer := map[string]any{
-		"message": i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
-			"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name),
-		"plan_id":    plan.PlanID,
-		"expires_at": plan.ExpiresAt,
-		"preview":    preview,
+	var answer map[string]any
+	var target previewTarget
+	preserveNoCreateFIP := false
+	if continuedVMID != "" {
+		recordedFIPID := strings.TrimSpace(firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID))
+		if rec != nil && rec.VMID == continuedVMID {
+			if id := strings.TrimSpace(rec.FloatingIPID); id != "" {
+				recordedFIPID = id
+			}
+		} else if rec == nil && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
+			if id := strings.TrimSpace(plan.Continuation.FloatingIPID); id != "" && recordedFIPID == "" {
+				recordedFIPID = id
+			}
+		}
+		var creates []string
+		answer, creates = buildDeployApplyContinuationPreview(plan, continuedVMID, recordedFIPID, approvedKeys, cli, false)
+		allowCreateFIP := len(creates) > 0
+		if (callerYes(ctx) || rec == nil) && plan.Continuation != nil && plan.Continuation.VMID == continuedVMID &&
+			plan.Continuation.AllowCreateFIP != nil && !*plan.Continuation.AllowCreateFIP {
+			// A prior preview approved continuation with creates: [] (no new FIP).
+			// Do not let CLI --yes or a re-preview after local state was cleared
+			// silently upgrade the binding to allow creating a paid floating IP;
+			// let step 2 verify under LockApply and stop with confirmation_required
+			// if a new FIP would be reserved.
+			preserveNoCreateFIP = true
+			allowCreateFIP = false
+			if recordedFIPID == "" {
+				recordedFIPID = plan.Continuation.FloatingIPID
+			}
+		}
+		target = previewTarget{
+			VMID:           continuedVMID,
+			FloatingIPID:   recordedFIPID,
+			AllowCreateFIP: allowCreateFIPPtr(allowCreateFIP),
+			PlanDigest:     planDigest,
+			RequireDiskPin: !callerYes(ctx) && !s.readOnly,
+		}
+	} else {
+		preview := engine.PlanPreview(plan)
+		preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
+		if len(approvedKeys) > 0 {
+			preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+		}
+		previewMsg := i18n.Tf("deploy_apply executes plan %s: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost deploy_plan quoted for it.",
+			"deploy_apply выполнит план %s: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал deploy_plan.", plan.PlanID, plan.VM.Name)
+		answer = map[string]any{
+			"message":    previewMsg,
+			"plan_id":    plan.PlanID,
+			"expires_at": plan.ExpiresAt,
+			"preview":    preview,
+		}
+		target = previewTarget{
+			PlanDigest:     planDigest,
+			RequireDiskPin: !callerYes(ctx) && !s.readOnly,
+		}
+	}
+	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+	persistPreview := func(shown previewTarget) (string, bool) {
+		if shown.VMID == "" {
+			if !callerYes(ctx) && !s.readOnly && shown.PlanDigest != "" {
+				if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, shown.PlanDigest); serr != nil {
+					return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), ""), true
+				}
+				if !plan.PreviewPinned {
+					unlock, lerr := deployplan.LockApply(eng.StateDir, plan, cli)
+					if lerr != nil {
+						if s.projectBound {
+							lerr = clierrors.New(clierrors.CodeConfigInvalid,
+								i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."),
+								i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
+						}
+						return s.deployApplyErr(lerr, ""), true
+					}
+					defer unlock()
+					current, rerr := s.reloadPlanLocked(eng, plan.PlanID, cli)
+					if rerr != nil {
+						return s.deployApplyErr(rerr, ""), true
+					}
+					if !planExecutionParamsEqual(current, plan) {
+						return s.deployApplyErr(planChangedAfterPreviewError(cli), ""), true
+					}
+					if !current.PreviewPinned {
+						cp := *current
+						cp.PreviewPinned = true
+						if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+							return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), ""), true
+						}
+					}
+				}
+			}
+			return "", false
+		}
+		if hasConfirmedVM && shown.VMID != confirmedVMID {
+			return s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, confirmedVMID, shown.VMID, cli), confirmedVMID), true
+		}
+		if s.readOnly {
+			return "", false
+		}
+		unlock, lerr := deployplan.LockApply(eng.StateDir, plan, cli)
+		if lerr != nil {
+			if s.projectBound {
+				lerr = clierrors.New(clierrors.CodeConfigInvalid,
+					i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."),
+					i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
+			}
+			return s.deployApplyErr(lerr, shown.VMID), true
+		}
+		defer unlock()
+		current, rerr := s.reloadPlanLocked(eng, plan.PlanID, cli)
+		if rerr != nil {
+			return s.deployApplyErr(rerr, shown.VMID), true
+		}
+		if !planExecutionParamsEqual(current, plan) {
+			return s.deployApplyErr(planChangedAfterPreviewError(cli), shown.VMID), true
+		}
+		if curConfirmedID, _, curHasConfirmed := current.ConfirmedCreatedVM(); curHasConfirmed && shown.VMID != curConfirmedID {
+			return s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, curConfirmedID, shown.VMID, cli), curConfirmedID), true
+		}
+		markPinned := false
+		if !callerYes(ctx) && shown.PlanDigest != "" {
+			if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, shown.PlanDigest); serr != nil {
+				return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+			}
+			markPinned = !current.PreviewPinned
+		}
+		if preserveNoCreateFIP {
+			if markPinned {
+				cp := *current
+				cp.PreviewPinned = true
+				if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+					return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+				}
+			}
+			return "", false
+		}
+		previewExpectedIP := ""
+		if rec != nil && rec.VMID == continuedVMID {
+			previewExpectedIP = rec.ExpectedPublicIP()
+		} else if plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
+			previewExpectedIP = strings.TrimSpace(plan.Continuation.ExpectedVMIP)
+		}
+		if _, serr := s.persistPlanContinuationLocked(eng.StateDir, current, &deployplan.ContinuationBinding{
+			VMID:           shown.VMID,
+			FloatingIPID:   shown.FloatingIPID,
+			ExpectedVMIP:   previewExpectedIP,
+			AllowCreateFIP: shown.AllowCreateFIP,
+			CreatedByPlan:  createdByPlan,
+			Description:    createdDesc,
+		}, true); serr != nil {
+			return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+		}
+		if markPinned && !current.PreviewPinned {
+			cp := *current
+			cp.PreviewPinned = true
+			if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+				return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+			}
+		}
+		return "", false
 	}
 	// The address an earlier apply asked for with no answer, not listed
 	// now: the question, with or without consent (D107; «Риск»,
 	// conclusion 180, У2).
 	if plan.Network.FloatingIP {
 		if ask := addressAsked(ctx, eng, plan.ProjectID, plan.VM.Name); ask != nil {
+			if errText, errFlag := persistPreview(target); errText != "" {
+				return answered(errText, errFlag), nil
+			}
+			if target.hasBinding() {
+				s.recordPreviewTarget(previewSession, previewKey, target)
+			} else {
+				s.clearPreviewTarget(previewKey)
+			}
+			if cli && continuedVMID == "" {
+				answer["message"] = i18n.Tf("evo deploy apply %s executes this plan: it creates VM %s (billable). preview has the VM, its SSH keys and the monthly cost evo deploy plan quoted for it.",
+					"evo deploy apply %s выполнит этот план: создаст ВМ %s (платно). В preview — ВМ, её ключи SSH и цена в месяц, которую назвал evo deploy plan.", plan.PlanID, plan.VM.Name)
+			}
 			return answered(s.addressQuestion(ctx, "deploy_apply", eng, ask, answer), false), nil
 		}
 	}
+	plannedContinuedVMID := continuedVMID
 	return &Plan{
-		Preview: answer,
+		Preview:              answer,
+		PreviewTargetSession: previewSession,
+		PreviewTargetKey:     previewKey,
+		PreviewTarget:        target,
+		OnPreviewShown:       persistPreview,
 		Execute: func(ctx context.Context) (string, bool) {
-			return s.applyWithPlanLock(ctx, args, eng, plan, approvedKeys, approvedFile)
+			return s.applyWithPlanLock(ctx, args, eng, plan, plannedContinuedVMID, approvedKeys, approvedFile)
 		},
 	}, nil
+}
+
+func allowCreateFIPPtr(v bool) *bool { return &v }
+
+func callerYes(ctx context.Context) bool {
+	c := callerOf(ctx)
+	return c != nil && c.Yes && !c.DryRun
+}
+
+func continuationEqual(a, b *deployplan.ContinuationBinding) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.VMID != b.VMID || a.FloatingIPID != b.FloatingIPID || a.ExpectedVMIP != b.ExpectedVMIP || a.CreatedByPlan != b.CreatedByPlan || a.Description != b.Description {
+		return false
+	}
+	if (a.AllowCreateFIP == nil) != (b.AllowCreateFIP == nil) {
+		return false
+	}
+	return a.AllowCreateFIP == nil || *a.AllowCreateFIP == *b.AllowCreateFIP
+}
+
+func planChangedAfterPreviewError(cli bool) error {
+	changedHint := i18n.T("Run deploy_plan again and review the new plan.", "Выполните deploy_plan заново и проверьте новый план.")
+	if cli {
+		changedHint = i18n.T("Run evo deploy plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
+	}
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."),
+		changedHint)
+}
+
+// planExecutionParamsEqual reports whether two loaded plans agree on all
+// immutable execution parameters (everything except continuation/created-VM
+// provenance and runtime-only fields).
+func planExecutionParamsEqual(a, b *deployplan.Plan) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac := *a
+	bc := *b
+	ac.CreatedVM, bc.CreatedVM = nil, nil
+	ac.Continuation, bc.Continuation = nil, nil
+	ac.PreviewPinned, bc.PreviewPinned = false, false
+	ac.Owned, bc.Owned = nil, nil
+	ac.FloatingIPName, bc.FloatingIPName = "", ""
+	ac.LostFIPs, bc.LostFIPs = nil, nil
+	ac.RecordedFIPID, bc.RecordedFIPID = "", ""
+	ac.RecordedVMIP, bc.RecordedVMIP = "", ""
+	ac.DisallowCreateFIP, bc.DisallowCreateFIP = false, false
+	return reflect.DeepEqual(ac, bc)
+}
+
+func createdVMEqual(a, b *deployplan.CreatedVMBinding) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.VMID == b.VMID && a.Description == b.Description
+}
+
+func planConfirmedVMConflictError(planID, confirmedVMID, requestedVMID string, cli bool) error {
+	msg := i18n.Tf("plan %q is already bound to VM %s created by this plan and cannot be switched to another VM %s; nothing was created",
+		"план %q уже привязан к созданной им ВМ %s и не может быть переключён на другую ВМ %s; ничего не создано",
+		planID, quoteCloud(confirmedVMID), quoteCloud(requestedVMID))
+	if cli {
+		return clierrors.New(clierrors.CodeUsage, msg,
+			i18n.Tf("Continue the original VM with evo deploy apply %[1]s --vm-id %[2]s (or without --vm-id), or inspect it with evo vm get %[2]s.",
+				"Продолжите исходную ВМ командой evo deploy apply %[1]s --vm-id %[2]s (или без --vm-id) либо проверьте её командой evo vm get %[2]s.",
+				planID, confirmedVMID))
+	}
+	return clierrors.New(clierrors.CodeUsage, msg,
+		i18n.Tf("Continue the original VM with deploy_apply (plan_id %[1]q, vm_id %[2]s) or without vm_id, or inspect it with vm_get (vm_id %[2]s).",
+			"Продолжите исходную ВМ через deploy_apply (plan_id %[1]q, vm_id %[2]s) или без vm_id либо проверьте её через vm_get (vm_id %[2]s).",
+			planID, confirmedVMID))
+}
+
+func (s *Registry) reloadPlanLocked(eng *engine.Engine, planID string, cli bool) (*deployplan.Plan, error) {
+	if s.projectBound {
+		admit := s.sameRecordProject(eng.Config.ProjectID)
+		current, err := deployplan.LoadFor(eng.StateDir, planID, admit, cli)
+		if err != nil {
+			if deployplan.Gone(eng.StateDir, planID) {
+				if applied := s.appliedPlan(eng.StateDir, planID, admit, eng, cli); applied != nil {
+					return nil, applied
+				}
+			}
+			return nil, err
+		}
+		return current, nil
+	}
+	current, err := deployplan.Load(eng.StateDir, planID, cli)
+	if err != nil {
+		if deployplan.Gone(eng.StateDir, planID) {
+			if applied := s.appliedPlan(eng.StateDir, planID, nil, eng, cli); applied != nil {
+				return nil, applied
+			}
+		}
+		return nil, err
+	}
+	return current, nil
+}
+
+// persistPlanContinuationLocked writes continuation and immutable creation
+// provenance to the plan file while the caller holds deployplan.LockApply.
+// Callers must pass the latest plan reloaded from disk under the lock.
+// If writing to disk fails, plan is left untouched in memory and the save error
+// is returned.
+func (s *Registry) persistPlanContinuationLocked(stateDir string, plan *deployplan.Plan, b *deployplan.ContinuationBinding, fromPreview bool) (bool, error) {
+	if s.readOnly || plan == nil || stateDir == "" || b == nil || strings.TrimSpace(b.VMID) == "" {
+		return false, nil
+	}
+	cb := *b
+	if b.AllowCreateFIP != nil {
+		v := *b.AllowCreateFIP
+		cb.AllowCreateFIP = &v
+	}
+	nextCreated := plan.CreatedVM
+	if confirmedID, confirmedDesc, ok := plan.ConfirmedCreatedVM(); ok {
+		if cb.VMID != confirmedID {
+			// Confirmed creation provenance is immutable and never replaced by
+			// another VM UUID.
+			return false, nil
+		}
+		cb.CreatedByPlan = true
+		if cb.Description == "" {
+			cb.Description = confirmedDesc
+		}
+		nextCreated = &deployplan.CreatedVMBinding{
+			VMID:        confirmedID,
+			Description: cb.Description,
+		}
+	} else if cb.CreatedByPlan && isUUID(cb.VMID) {
+		nextCreated = &deployplan.CreatedVMBinding{
+			VMID:        cb.VMID,
+			Description: cb.Description,
+		}
+	}
+	if plan.Continuation != nil && plan.Continuation.VMID == cb.VMID {
+		if cb.ExpectedVMIP == "" {
+			cb.ExpectedVMIP = plan.Continuation.ExpectedVMIP
+		}
+		if cb.Description == "" {
+			cb.Description = plan.Continuation.Description
+			if nextCreated != nil && nextCreated.VMID == cb.VMID && nextCreated.Description == "" {
+				nextCreated.Description = cb.Description
+			}
+		}
+		if fromPreview {
+			if cb.FloatingIPID == "" {
+				cb.FloatingIPID = plan.Continuation.FloatingIPID
+			}
+			if plan.Continuation.AllowCreateFIP != nil && !*plan.Continuation.AllowCreateFIP {
+				v := false
+				cb.AllowCreateFIP = &v
+			}
+		}
+	}
+	if continuationEqual(plan.Continuation, &cb) && createdVMEqual(plan.CreatedVM, nextCreated) {
+		return true, nil
+	}
+	cp := *plan
+	cp.Continuation = &cb
+	cp.CreatedVM = nextCreated
+	if err := deployplan.Save(stateDir, &cp); err != nil {
+		return false, err
+	}
+	plan.Continuation = &cb
+	plan.CreatedVM = nextCreated
+	return true, nil
+}
+
+func (s *Registry) planSaveError(planID string, err error) error {
+	if s.projectBound {
+		return clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("Could not save the deployment plan.", "Не удалось сохранить план развёртывания."),
+			i18n.T("Ask the server operator to check the plan storage and retry.", "Попросите оператора сервера проверить хранилище планов и повторите вызов."))
+	}
+	return clierrors.Wrap(clierrors.CodeStateCorrupted,
+		i18n.Tf("could not save deployment plan %q: %v", "не удалось сохранить план развёртывания %q: %v", planID, err),
+		i18n.T("Check write permissions and integrity of .evo/plans and retry.", "Проверьте права записи и целостность каталога .evo/plans и повторите вызов."),
+		err)
+}
+
+func planContinuationVMID(plan *deployplan.Plan) string {
+	return plan.ContinuationVMID()
+}
+
+func (s *Registry) deployApplyErr(err error, vmID string) string {
+	reason := clierrors.Reason(err)
+	if isUUID(vmID) && (!s.projectBound || (reason != clierrors.CodeNotFound && reason != clierrors.CodeConfigInvalid && reason != clierrors.CodeStateCorrupted)) {
+		return errAnswer(err, map[string]any{"vm_id": vmID})
+	}
+	return errResult(err)
+}
+
+func deployApplyForeignVMResult(name, id, status, continuedID string) (string, bool) {
+	fields := map[string]any{"existing_id": id}
+	if vmID := firstNonEmptyStr(continuedID, id); isUUID(vmID) {
+		fields["vm_id"] = vmID
+	}
+	return errAnswer(clierrors.New(clierrors.CodeUsage,
+		i18n.Tf("a VM named %q already exists (%s), and this folder's evo did not create it (its state does not record it); nothing was created",
+			"ВМ с именем %q уже есть (%s), и её создал не evo этой папки (в её state её нет); ничего не создано", name, provision.VMIDStatus(id, status)),
+		i18n.T("Pick another name (name). Whether to delete that VM, ask the person: it may be someone else's.",
+			"Выберите другое имя (name). Удалять ли ту ВМ, спросите человека: она может быть чужой.")),
+		fields), true
+}
+
+func buildDeployApplyContinuationPreview(plan *deployplan.Plan, continuedVMID, recordedFIPID string, approvedKeys []string, cli, fipMissingReconfirm bool) (map[string]any, []string) {
+	fipMonthly := pricing.FloatingIPMonthlyRub()
+	creates := []string{}
+	actions := []string{
+		i18n.Tf("adopt existing VM %s (no new VM is created)", "подхватить существующую ВМ %s (новая ВМ не создаётся)", quoteCloud(continuedVMID)),
+	}
+	if plan.Network.FloatingIP {
+		if recordedFIPID != "" {
+			actions = append(actions, i18n.Tf("confirm attachment of floating IP %s without reserving a second address",
+				"подтвердить привязку floating IP %s без резервирования второго адреса", quoteCloud(recordedFIPID)))
+		} else {
+			creates = append(creates, "floating_ip")
+			actions = append(actions, i18n.Tf("verify or attach a floating IP if not yet attached (billed at about %.2f ₽/month if a new address is reserved)",
+				"проверить или привязать floating IP, если ещё не привязан (около %.2f ₽/мес при резервировании нового адреса)", fipMonthly))
+		}
+		actions = append(actions, i18n.T("wait for SSH port 22 after the floating IP is confirmed",
+			"дождаться SSH на порту 22 после подтверждения floating IP"))
+	}
+	if len(plan.Ports) > 0 {
+		portStrs := make([]string, len(plan.Ports))
+		for i, p := range plan.Ports {
+			portStrs[i] = strconv.Itoa(p)
+		}
+		actions = append(actions, i18n.Tf("open planned security group ports (%s)",
+			"открыть запланированные порты в группе безопасности (%s)", strings.Join(portStrs, ", ")))
+	}
+	if len(approvedKeys) > 0 {
+		actions = append(actions, i18n.T("install approved user SSH keys", "установить одобренные ключи SSH пользователя"))
+	}
+
+	var previewMsg string
+	if cli {
+		cmdLabel := "evo deploy apply " + plan.PlanID
+		if isUUID(continuedVMID) {
+			cmdLabel += " --vm-id " + continuedVMID
+		}
+		switch {
+		case fipMissingReconfirm:
+			previewMsg = i18n.Tf("The previously recorded floating IP is no longer present for VM %s: %s would reserve a new floating IP (about %.2f ₽/month). Fresh confirmation is required; no floating IP was reserved.",
+				"Ранее записанный floating IP больше не найден для ВМ %s: %s может зарезервировать новый floating IP (около %.2f ₽/мес). Требуется новое подтверждение; floating IP не резервировался.",
+				quoteCloud(continuedVMID), cmdLabel, fipMonthly)
+		case len(creates) > 0:
+			previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
+				"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
+				cmdLabel, quoteCloud(continuedVMID), fipMonthly)
+		default:
+			previewMsg = i18n.Tf("%s continues existing VM %s (no new VM is created; only the remaining steps of the plan are completed).",
+				"%s продолжит настройку существующей ВМ %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
+				cmdLabel, quoteCloud(continuedVMID))
+		}
+	} else {
+		switch {
+		case fipMissingReconfirm:
+			previewMsg = i18n.Tf("The previously recorded floating IP is no longer present for VM %s from plan %s: deploy_apply would reserve a new floating IP (about %.2f ₽/month). Fresh confirmation is required; no floating IP was reserved.",
+				"Ранее записанный floating IP больше не найден для ВМ %s по плану %s: deploy_apply может зарезервировать новый floating IP (около %.2f ₽/мес). Требуется новое подтверждение; floating IP не резервировался.",
+				quoteCloud(continuedVMID), plan.PlanID, fipMonthly)
+		case len(creates) > 0:
+			previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; a floating IP may be reserved if the VM has none, about %.2f ₽/month).",
+				"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; при отсутствии адреса может быть зарезервирован floating IP, около %.2f ₽/мес).",
+				quoteCloud(continuedVMID), plan.PlanID, fipMonthly)
+		default:
+			previewMsg = i18n.Tf("deploy_apply continues existing VM %s from plan %s (no new VM is created; only the remaining steps of the plan are completed).",
+				"deploy_apply продолжит настройку существующей ВМ %s по плану %s (новая ВМ не создаётся; выполняются только оставшиеся шаги плана).",
+				quoteCloud(continuedVMID), plan.PlanID)
+		}
+	}
+	answer := map[string]any{
+		"message":              previewMsg,
+		"continue_existing_vm": true,
+		"vm_id":                continuedVMID,
+		"project_id":           plan.ProjectID,
+		"plan_id":              plan.PlanID,
+		"expires_at":           plan.ExpiresAt,
+		"actions":              actions,
+		"creates":              creates,
+	}
+	if recordedFIPID != "" {
+		answer["floating_ip_id"] = recordedFIPID
+	}
+	if len(creates) > 0 {
+		answer["floating_ip_monthly_rub"] = fipMonthly
+	}
+	if len(approvedKeys) > 0 {
+		answer["user_ssh_public_keys"] = userKeyNames(approvedKeys)
+	}
+	return answer, creates
+}
+
+func deployApplyPreviewKey(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan) (session, key string) {
+	session = consentSession(ctx)
+	planID := ""
+	if plan != nil {
+		planID = plan.PlanID
+	}
+	stateDir := ""
+	if eng != nil {
+		stateDir = filepath.Clean(eng.StateDir)
+	}
+	return session, session + "\x00deploy_apply\x00" + stateDir + "\x00" + planID
+}
+
+func (s *Registry) planChangedUpdatedPreview(eng *engine.Engine, plan *deployplan.Plan, continuedVMID string, approvedKeys []string, cli bool) string {
+	warning := i18n.T(
+		"The saved deployment plan changed since the previous preview (parameters such as disk size, project, VM name, or network no longer match). No VM or floating IP was created. Review this updated preview and request a fresh preview before confirming.",
+		"Сохранённый план развёртывания изменился после предыдущего превью (параметры вроде размера диска, проекта, имени ВМ или сети больше не совпадают). ВМ и floating IP не создавались. Проверьте обновлённое превью и запросите новое превью перед подтверждением.",
+	)
+	var updated map[string]any
+	if continuedVMID != "" {
+		recordedFIPID := strings.TrimSpace(firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID))
+		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == continuedVMID && strings.TrimSpace(rec.FloatingIPID) != "" {
+			recordedFIPID = strings.TrimSpace(rec.FloatingIPID)
+		} else if plan.Continuation != nil && plan.Continuation.VMID == continuedVMID && strings.TrimSpace(plan.Continuation.FloatingIPID) != "" && recordedFIPID == "" {
+			recordedFIPID = strings.TrimSpace(plan.Continuation.FloatingIPID)
+		}
+		updated, _ = buildDeployApplyContinuationPreview(plan, continuedVMID, recordedFIPID, approvedKeys, cli, false)
+	} else {
+		preview := engine.PlanPreview(plan)
+		preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
+		if len(approvedKeys) > 0 {
+			preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+		}
+		updated = map[string]any{
+			"message":    warning,
+			"plan_id":    plan.PlanID,
+			"expires_at": plan.ExpiresAt,
+			"preview":    preview,
+		}
+	}
+	updated["status"] = "confirmation_required"
+	updated["reason"] = clierrors.CodeConfirmationRequired
+	updated["plan_changed_since_preview"] = true
+	updated["warning"] = warning
+	if continuedVMID != "" {
+		updated["message"] = warning
+	}
+	return toJSON(updated)
 }
 
 // applyWithPlanLock creates the VM of plan, with consent; approvedKeys are
 // the user's keys the plan showed and planDeployApply checked.
 func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, eng *engine.Engine, plan *deployplan.Plan,
-	approvedKeys []string, approvedFile string) (string, bool) {
+	plannedContinuedVMID string, approvedKeys []string, approvedFile string) (string, bool) {
 	planID := plan.PlanID
-	if !s.projectBound {
-		if err := authorize(ctx, eng); err != nil {
-			return errResult(err), true
-		}
-	}
-	unlock, err := deployplan.LockApply(eng.StateDir, plan)
+	earlyVMID := firstNonEmptyStr(stringArg(args, continuedVMArg), plannedContinuedVMID, planContinuationVMID(plan))
+	cli := callerOf(ctx) != nil
+	unlock, err := deployplan.LockApply(eng.StateDir, plan, cli)
 	if err != nil {
 		if s.projectBound {
 			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."), i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
 		}
-		return errResult(err), true
+		return s.deployApplyErr(err, earlyVMID), true
 	}
 	defer unlock()
 	if s.projectBound {
-		current, err := deployplan.LoadFor(eng.StateDir, planID, s.sameRecordProject(eng.Config.ProjectID))
+		current, err := deployplan.LoadFor(eng.StateDir, planID, s.sameRecordProject(eng.Config.ProjectID), cli)
 		if err != nil {
-			return errResult(err), true
+			return s.deployApplyErr(err, earlyVMID), true
+		}
+		if reqVM := stringArg(args, continuedVMArg); reqVM != "" {
+			if confirmedVMID, _, hasConfirmed := current.ConfirmedCreatedVM(); hasConfirmed && reqVM != confirmedVMID {
+				return s.deployApplyErr(planConfirmedVMConflictError(planID, confirmedVMID, reqVM, cli), confirmedVMID), true
+			}
 		}
 		if !reflect.DeepEqual(current, plan) {
-			return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), i18n.T("Run deploy_plan again and review the new plan.", "Вызовите deploy_plan заново и проверьте новый план."))), true
+			return s.deployApplyErr(planChangedAfterPreviewError(cli), earlyVMID), true
 		}
 		plan = current
+		if _, err := checkDeployApplyState(eng.StateDir, true); err != nil {
+			return s.deployApplyErr(err, earlyVMID), true
+		}
 		eng = planDeploymentView(ctx, eng)
-		if err := authorize(ctx, eng); err != nil {
-			return errResult(err), true
+	} else {
+		current, rerr := s.reloadPlanLocked(eng, planID, cli)
+		if rerr != nil {
+			return s.deployApplyErr(rerr, earlyVMID), true
+		}
+		if reqVM := stringArg(args, continuedVMArg); reqVM != "" {
+			if confirmedVMID, _, hasConfirmed := current.ConfirmedCreatedVM(); hasConfirmed && reqVM != confirmedVMID {
+				return s.deployApplyErr(planConfirmedVMConflictError(planID, confirmedVMID, reqVM, cli), confirmedVMID), true
+			}
+		}
+		if !planExecutionParamsEqual(current, plan) {
+			return s.deployApplyErr(planChangedAfterPreviewError(cli), earlyVMID), true
+		}
+		plan = current
+		if _, err := checkDeployApplyState(eng.StateDir, false); err != nil {
+			return s.deployApplyErr(err, earlyVMID), true
 		}
 	}
-	// Re-verify the actual plan and access delivery under the apply lock.
+	curDigest, derr := deployplan.ExecutionDigest(plan)
+	if derr != nil {
+		return s.deployApplyErr(derr, earlyVMID), true
+	}
+	memTarget, hasMemTarget := previewTargetFrom(ctx)
+	diskDigest, diskStatus := loadPersistedPlanPreview(eng.StateDir, planID)
+	needDiskPin := plan.PreviewPinned || (hasMemTarget && memTarget.RequireDiskPin)
+	if (hasMemTarget && memTarget.PlanDigest != "" && memTarget.PlanDigest != curDigest) ||
+		diskStatus == deployPinDiskCorrupt ||
+		(diskStatus == deployPinDiskFound && diskDigest != curDigest) ||
+		(needDiskPin && diskStatus != deployPinDiskFound) {
+		return s.planChangedUpdatedPreview(eng, plan, earlyVMID, approvedKeys, cli), true
+	}
+	// Re-verify the actual plan and access delivery under the apply lock
+	// before requesting an IAM token or querying Compute.
 	delivery, _, localKey, err := deployPlanDelivery(ctx, eng, plan)
 	if err != nil {
-		return errResult(err), true
+		return s.deployApplyErr(err, earlyVMID), true
 	}
 	if delivery == passwordFile {
 		if err := config.CheckVMAccess(); err != nil {
-			return errResult(err), true
+			return s.deployApplyErr(err, earlyVMID), true
 		}
+	}
+	if err := authorize(ctx, eng); err != nil {
+		return s.deployApplyErr(err, earlyVMID), true
 	}
 	// The person at the CLI, and an MCP client that asked, see the stages
 	// as they go, in the words of deploy (Caller.Progress, WithProgress).
@@ -677,11 +1354,73 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		until = time.Now().Add(left)
 	}
 	populatePlanState(eng, plan)
-	return s.applyDeployPlan(ctx, eng, plan, approvedKeys, approvedFile, until, show, localKey)
+	continuedID := stringArg(args, continuedVMArg)
+	if confirmedVMID, _, hasConfirmed := plan.ConfirmedCreatedVM(); hasConfirmed && continuedID != "" && continuedID != confirmedVMID {
+		return s.deployApplyErr(planConfirmedVMConflictError(planID, confirmedVMID, continuedID, cli), confirmedVMID), true
+	}
+	if continuedID == "" {
+		continuedID = firstNonEmptyStr(memTarget.VMID, plannedContinuedVMID, planContinuationVMID(plan))
+	}
+	disallowCreateFIP := false
+	if plan.Network.FloatingIP && continuedID != "" {
+		if hasMemTarget && memTarget.VMID == continuedID && memTarget.AllowCreateFIP != nil {
+			disallowCreateFIP = !*memTarget.AllowCreateFIP
+		} else if plan.Continuation != nil && plan.Continuation.VMID == continuedID && plan.Continuation.AllowCreateFIP != nil {
+			disallowCreateFIP = !*plan.Continuation.AllowCreateFIP
+		}
+	}
+	return s.applyDeployPlan(ctx, eng, plan, continuedID, disallowCreateFIP, approvedKeys, approvedFile, until, show, localKey)
+}
+
+// planRecordedDeployment returns the active local deployment record created by
+// this plan, if any, so retries bind to the original VM UUID and recorded FIP ID
+// even if the VM was renamed in the cloud between runs.
+func planRecordedDeployment(eng *engine.Engine, plan *deployplan.Plan) *state.DeploymentRecord {
+	if eng == nil || plan == nil || plan.PlanID == "" {
+		return nil
+	}
+	sf := eng.DeploymentView
+	if sf == nil {
+		var err error
+		sf, err = state.Read(state.DefaultPath(eng.StateDir))
+		if err != nil || sf == nil {
+			return nil
+		}
+	}
+	wantProject := projectscope.Canonical(plan.ProjectID)
+	maker := eng.Maker()
+	for i := len(sf.Deployments) - 1; i >= 0; i-- {
+		d := &sf.Deployments[i]
+		if d.Status == "destroyed" || d.Source != state.SourceDeployApply || d.PlanID != plan.PlanID || d.VMID == "" {
+			continue
+		}
+		if wantProject != "" && d.ProjectID != "" && projectscope.Canonical(d.ProjectID) != wantProject {
+			continue
+		}
+		if d.CreatedBy != nil && maker != nil && d.CreatedBy.Other(maker) {
+			continue
+		}
+		cp := *d
+		return &cp
+	}
+	return nil
 }
 
 // populatePlanState binds adoption and floating IP recovery to the same snapshot.
 func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
+	if rec := planRecordedDeployment(eng, plan); rec != nil {
+		if rec.FloatingIPID != "" {
+			plan.RecordedFIPID = rec.FloatingIPID
+		}
+		if ip := rec.ExpectedPublicIP(); ip != "" {
+			plan.RecordedVMIP = ip
+		}
+	}
+	if plan.RecordedVMIP == "" && plan.Continuation != nil {
+		if ip := strings.TrimSpace(plan.Continuation.ExpectedVMIP); ip != "" {
+			plan.RecordedVMIP = ip
+		}
+	}
 	if sf := eng.DeploymentView; sf != nil {
 		plan.Owned = folderVMs(eng)
 		plan.LostFIPs = floatingip.Of(sf, plan.ProjectID, plan.VM.Name, "")
@@ -698,13 +1437,74 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 	}
 }
 
-func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
+func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, continuedID string, disallowCreateFIP bool, approvedKeys []string, approvedFile string, until time.Time, show *deployplan.Progress, localKey bool) (answer string, failed bool) {
 	planID := plan.PlanID
+	cli := callerOf(ctx) != nil
+	allowRenamed := false
+	if rec := planRecordedDeployment(eng, plan); rec != nil && isUUID(rec.VMID) {
+		if continuedID == "" {
+			continuedID = rec.VMID
+		}
+		if continuedID == rec.VMID {
+			allowRenamed = true
+			if plan.RecordedFIPID == "" && rec.FloatingIPID != "" {
+				plan.RecordedFIPID = rec.FloatingIPID
+			}
+			if plan.RecordedVMIP == "" {
+				if ip := rec.ExpectedPublicIP(); ip != "" {
+					plan.RecordedVMIP = ip
+				}
+			}
+		} else {
+			// Do not borrow a recorded FIP or VMIP from a different VM record.
+			plan.RecordedFIPID = ""
+			plan.RecordedVMIP = ""
+		}
+	} else if continuedID != "" && plan.Continuation != nil && plan.Continuation.VMID == continuedID {
+		if plan.RecordedFIPID == "" {
+			if id := strings.TrimSpace(plan.Continuation.FloatingIPID); id != "" {
+				plan.RecordedFIPID = id
+			}
+		}
+		if plan.RecordedVMIP == "" {
+			if ip := strings.TrimSpace(plan.Continuation.ExpectedVMIP); ip != "" {
+				plan.RecordedVMIP = ip
+			}
+		}
+	}
 	var access provisionAccess
 	var accessFile *config.VMAccess
 	removeFile := true
 	var recordedAttempt string
+	var createdDesc string
 	earlySaveFailed := false
+
+	persistUnfinishedContinuation := func(vmID, fipID string) error {
+		if !isUUID(vmID) {
+			return nil
+		}
+		nextBinding := &deployplan.ContinuationBinding{
+			VMID:          vmID,
+			FloatingIPID:  strings.TrimSpace(fipID),
+			ExpectedVMIP:  strings.TrimSpace(plan.RecordedVMIP),
+			CreatedByPlan: true,
+			Description:   firstNonEmptyStr(createdDesc, recordedAttempt),
+		}
+		if plan.Continuation != nil && plan.Continuation.VMID == vmID {
+			if nextBinding.FloatingIPID == "" {
+				nextBinding.FloatingIPID = plan.Continuation.FloatingIPID
+			}
+			if nextBinding.ExpectedVMIP == "" {
+				nextBinding.ExpectedVMIP = plan.Continuation.ExpectedVMIP
+			}
+			nextBinding.AllowCreateFIP = plan.Continuation.AllowCreateFIP
+			if nextBinding.Description == "" {
+				nextBinding.Description = plan.Continuation.Description
+			}
+		}
+		_, err := s.persistPlanContinuationLocked(eng.StateDir, plan, nextBinding, false)
+		return err
+	}
 
 	defer func() {
 		if accessFile == nil {
@@ -722,23 +1522,26 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	onAccepted := func(vmID string) error {
 		recErr := recordAcceptedVM(ctx, vmID)
 		stateErr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, &deployplan.ApplyResult{VMID: vmID, Status: "creating"}, "creating", access.fileID)
+		planErr := persistUnfinishedContinuation(vmID, "")
 		if stateErr == nil && recordedAttempt != "" {
 			forgetDeployAttempt(eng.StateDir, recordedAttempt)
 			recordedAttempt = ""
 		}
-		if recErr != nil || stateErr != nil {
+		if recErr != nil || stateErr != nil || planErr != nil {
 			earlySaveFailed = true
 			if s.projectBound {
 				return clierrors.New(clierrors.CodeConfigInvalid,
 					i18n.T("The VM was created and is billed, but its deployment record could not be saved.", "ВМ создана и оплачивается. Не удалось сохранить запись о развёртывании."),
-					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите deploy_apply с тем же plan_id."))
+					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите evo deploy apply с тем же plan_id."))
 			}
 			cause := stateErr
 			if cause == nil {
 				cause = recErr
 			}
-			return fmt.Errorf(i18n.T("VM %s was created, but its recovery state could not be saved (%w); it is billed — call deploy_apply again with the same plan_id once the state is writable, whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person",
-				"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите deploy_apply с тем же plan_id, когда каталог состояния станет доступен на запись; удалять ли её (destroy vm_id %s или в консоли Cloud.ru) — спросите человека"), quoteCloud(vmID), cause, quoteCloud(vmID))
+			if cause == nil {
+				cause = s.planSaveError(planID, planErr)
+			}
+			return deployApplyEarlySaveErr(vmID, cause, cli)
 		}
 		return nil
 	}
@@ -772,25 +1575,45 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					break
 				}
 			}
+			unkHint := i18n.T("Check the VM list before retrying deploy_apply with this plan_id. No new VM was requested.", "Проверьте список ВМ через evo vm list перед повторным evo deploy apply с этим plan_id. Новый запрос создания не отправлялся.")
+			if cli {
+				unkHint = i18n.T("Check the VM list with evo vm list before retrying evo deploy apply with this plan_id. No new VM was requested.", "Проверьте список ВМ через evo vm list перед повторным evo deploy apply с этим plan_id. Новый запрос создания не отправлялся.")
+			}
 			unk := clierrors.New(clierrors.CodeAPIError,
 				i18n.T("the previous VM creation attempt for this plan still has an unknown outcome", "результат предыдущей попытки создания ВМ по этому плану всё ещё неизвестен"),
-				i18n.T("Check the VM list before retrying deploy_apply with this plan_id. No new VM was requested.", "Проверьте список ВМ перед повторным deploy_apply с этим plan_id. Новый запрос создания не отправлялся."))
-			return errAnswer(unk, access.fields(map[string]any{"plan_id": planID})), true
+				unkHint)
+			unkFields := map[string]any{"plan_id": planID}
+			if isUUID(continuedID) {
+				unkFields["vm_id"] = continuedID
+			}
+			return errAnswer(unk, access.fields(unkFields)), true
+		}
+		if continuedID != "" && matched.ID != continuedID {
+			return s.deployApplyErr(continuedVMGoneError("deploy_apply", continuedID, cli), continuedID), true
 		}
 		if matchedAttempt.ID != "" && matchedAttempt.Owner != "" && matchedAttempt.Owner == makerOwner {
 			access.fileID = matchedAttempt.ID
 		}
 		recordedAttempt = matchedAttempt.Description
+		createdDesc = matchedAttempt.Description
 		if accErr := onAccepted(matched.ID); accErr != nil {
 			return errAnswer(accErr, access.fields(map[string]any{"vm_id": matched.ID, "plan_id": planID})), true
 		}
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
-			Adopted:      matched,
-			AdoptNote:    "VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated",
-			PollInterval: eng.Timings.VMPollInterval,
+			Adopted:                 matched,
+			AdoptNote:               i18n.T("VM of the earlier apply attempt was found — finishing it (idempotent), nothing recreated", "Найдена ВМ от предыдущей попытки применения — завершаем её настройку без повторного создания"),
+			ContinuedVMID:           continuedID,
+			AllowRenamedContinuedVM: allowRenamed,
+			DisallowCreateFIP:       disallowCreateFIP,
+			PollInterval:            eng.Timings.VMPollInterval,
+			CLI:                     cli,
 		})
 	} else {
 		res, err = deployplan.ApplyWithOptions(ctx, eng.Cloud, plan, eng.VMPollTimeout(), until, show, deployplan.ApplyOptions{
+			ContinuedVMID:           continuedID,
+			AllowRenamedContinuedVM: allowRenamed,
+			DisallowCreateFIP:       disallowCreateFIP,
+			CLI:                     cli,
 			BeforeCreate: func() (string, string, error) {
 				delivery, filled, _, derr := deployPlanDelivery(ctx, eng, plan)
 				if derr != nil {
@@ -801,6 +1624,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					password = deployplan.GeneratePassword(16)
 				}
 				reqDesc := "evo-vm-" + crand.Text()
+				createdDesc = reqDesc
 				switch delivery {
 				case personalPassword:
 					access.password = password
@@ -839,6 +1663,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				removeFile = true
 				forgetDeployAttempt(eng.StateDir, recordedAttempt)
 				recordedAttempt = ""
+				createdDesc = ""
 			},
 			OnAccepted:   onAccepted,
 			PollInterval: eng.Timings.VMPollInterval,
@@ -847,7 +1672,60 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 
 	var foreign *deployplan.ForeignVMError
 	if stderrors.As(err, &foreign) {
-		return foreignVMResult(foreign.Name, foreign.ID, foreign.Status)
+		return deployApplyForeignVMResult(foreign.Name, foreign.ID, foreign.Status, continuedID)
+	}
+	var gone *deployplan.ContinuedVMGoneError
+	if stderrors.As(err, &gone) {
+		return s.deployApplyErr(continuedVMGoneError("deploy_apply", gone.ID, cli), firstNonEmptyStr(gone.ID, continuedID)), true
+	}
+	var mismatch *deployplan.ContinuedVMNameMismatchError
+	if stderrors.As(err, &mismatch) {
+		return s.deployApplyErr(continuedVMNameMismatchError("deploy_apply", mismatch.ID, mismatch.ActualName, mismatch.WantName, cli), firstNonEmptyStr(mismatch.ID, continuedID)), true
+	}
+	var fipApproval *deployplan.FloatingIPApprovalRequiredError
+	if stderrors.As(err, &fipApproval) {
+		targetVM := firstNonEmptyStr(fipApproval.VMID, continuedID)
+		updated, _ := buildDeployApplyContinuationPreview(plan, targetVM, "", approvedKeys, cli, true)
+		updated["status"] = "confirmation_required"
+		updated["reason"] = clierrors.CodeConfirmationRequired
+		updatedDigest, _ := deployplan.ExecutionDigest(plan)
+		updatedTarget := previewTarget{
+			VMID:           targetVM,
+			AllowCreateFIP: allowCreateFIPPtr(true),
+			PlanDigest:     updatedDigest,
+			RequireDiskPin: !s.readOnly,
+		}
+		nextCont := &deployplan.ContinuationBinding{
+			VMID:           targetVM,
+			AllowCreateFIP: allowCreateFIPPtr(true),
+		}
+		if plan.Continuation != nil && plan.Continuation.VMID == targetVM {
+			nextCont.CreatedByPlan = plan.Continuation.CreatedByPlan
+			nextCont.Description = plan.Continuation.Description
+			nextCont.ExpectedVMIP = plan.Continuation.ExpectedVMIP
+		}
+		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == targetVM {
+			nextCont.CreatedByPlan = true
+		}
+		if !s.readOnly && updatedDigest != "" {
+			if serr := savePersistedPlanPreview(eng.StateDir, planID, updatedDigest); serr != nil {
+				return s.deployApplyErr(s.planSaveError(planID, serr), targetVM), true
+			}
+		}
+		if _, serr := s.persistPlanContinuationLocked(eng.StateDir, plan, nextCont, false); serr != nil {
+			return s.deployApplyErr(s.planSaveError(planID, serr), targetVM), true
+		}
+		if !s.readOnly && !plan.PreviewPinned {
+			cp := *plan
+			cp.PreviewPinned = true
+			if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+				return s.deployApplyErr(s.planSaveError(planID, serr), targetVM), true
+			}
+			plan.PreviewPinned = true
+		}
+		previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+		s.recordPreviewTarget(previewSession, previewKey, updatedTarget)
+		return toJSON(updated), true
 	}
 
 	// On adopt (no new password generated), recover the proven access_file link
@@ -871,22 +1749,46 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		// destroy see it; the plan stays for a retry, which adopts the VM.
 		var fields map[string]any
 		if res != nil && res.VMID != "" {
+			saveStatus := "creating"
+			if res.Status == "partial" {
+				saveStatus = "provisioned"
+			}
 			if !earlySaveFailed && !res.LostCreate {
-				if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, "creating", access.fileID); rerr != nil {
+				if rerr := recordDeploymentFor(s.sameRecordProject(plan.ProjectID), eng.StateDir, eng.Maker(), plan, res, saveStatus, access.fileID); rerr != nil {
 					if s.projectBound {
 						rerr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
 					}
 					err = fmt.Errorf(i18n.T("%w (VM %s is not in the state either: %v)", "%w (ВМ %s тоже нет в state: %v)"), err, quoteCloud(res.VMID), rerr)
 				}
 			}
+			if perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID); perr != nil && !earlySaveFailed {
+				if s.projectBound {
+					perr = stderrors.New(i18n.T("ask the server operator to restore write access and retry with the same plan_id", "попросите оператора восстановить права записи и повторите вызов с тем же plan_id"))
+				}
+				err = fmt.Errorf(i18n.T("%w (plan continuation could not be saved: %v)", "%w (не удалось сохранить продолжение плана: %v)"), err, perr)
+			}
 			fields = access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if res.Status == "partial" {
+				fields["status"] = "partial"
+			}
+			if res.FloatingIPID != "" {
+				fields["floating_ip_id"] = res.FloatingIPID
+			}
 			if note := strings.TrimSpace(access.note()); note != "" {
 				fields["note"] = note
 			}
-		} else if (access.fileID != "" || access.password != "") && !removeFile {
-			fields = access.fields(map[string]any{"plan_id": planID})
-			if note := strings.TrimSpace(access.note()); note != "" {
-				fields["note"] = note
+		} else {
+			if (access.fileID != "" || access.password != "") && !removeFile {
+				fields = access.fields(map[string]any{"plan_id": planID})
+				if note := strings.TrimSpace(access.note()); note != "" {
+					fields["note"] = note
+				}
+			}
+			if isUUID(continuedID) && (!s.projectBound || (clierrors.Reason(err) != clierrors.CodeNotFound && clierrors.Reason(err) != clierrors.CodeConfigInvalid)) {
+				if fields == nil {
+					fields = map[string]any{}
+				}
+				fields["vm_id"] = continuedID
 			}
 		}
 		return errAnswer(err, fields), true
@@ -903,53 +1805,91 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			}
 			if s.projectBound {
 				return errAnswer(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The VM was created and is billed, but its deployment record could not be saved.", "ВМ создана и оплачивается. Не удалось сохранить запись о развёртывании."),
-					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите deploy_apply с тем же plan_id.")),
+					i18n.T("Ask the server operator to restore write access and retry deploy_apply with the same plan_id.", "Попросите оператора сервера восстановить права записи и повторите evo deploy apply с тем же plan_id.")),
 					fields), true
 			}
-			return errAnswer(fmt.Errorf("VM %s was created, but the state file could not be saved (%w); "+
-				"it is running and billed — call deploy_apply again with the same plan_id once the state is writable, "+
-				"whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person", quoteCloud(res.VMID), err, quoteCloud(res.VMID)), fields), true
+			return errAnswer(deployApplyStateSaveErr(res.VMID, err, cli), fields), true
 		}
 	}
-	// The plan stays until the VM runs: a timeout or a VM still creating
-	// is finished by the same plan_id (the VM is adopted, its IP and ports
-	// set then); answering such a VM as a success and dropping the plan made
-	// that retry impossible (release QA, B-lifecycle 3). A VM in error does
-	// not get better: its plan goes after state is saved, while the access file
-	// and its binding remain as long as the failed VM exists in the cloud.
+	// The plan stays until the VM runs AND any requested floating IP outcome
+	// is resolved: a timeout, a VM still creating, or an unresolved/failed
+	// floating IP is finished by repeating the same plan_id (the VM is adopted,
+	// its IP and ports set then); deleting the plan before FIP resolution broke
+	// the retry recommended in the note. A VM in error does not get better: its
+	// plan goes after state is saved, while the access file and its binding
+	// remain as long as the failed VM exists in the cloud.
+	expectedFIP := firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID)
+	fipMatches := expectedFIP == "" || provision.SameFloatingIPID(res.FloatingIPID, expectedFIP)
+	fipResolved := (!plan.Network.FloatingIP && res.FIPConfirmed) || (res.FIPConfirmed && strings.TrimSpace(res.PublicIP) != "" && res.LostFloatingIP == "" && fipMatches)
 	switch res.Status {
 	case "running":
-		deployplan.Delete(eng.StateDir, planID)
+		if fipResolved {
+			deployplan.Delete(eng.StateDir, planID)
+			_ = deletePersistedPlanPreview(eng.StateDir, planID)
+			_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+			s.clearPreviewTarget(previewKey)
+		} else if perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID); perr != nil {
+			fields := access.fields(map[string]any{"vm_id": res.VMID, "plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
+			}
+			return errAnswer(s.planSaveError(planID, perr), fields), true
+		}
 	case "creating":
+		if perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID); perr != nil {
+			fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID})
+			if note := strings.TrimSpace(access.note()); note != "" {
+				fields["note"] = note
+			}
+			return errAnswer(s.planSaveError(planID, perr), fields), true
+		}
 		// Cut by the call's budget or wait=false: not an error, the state
 		// so far and the plan to repeat, which finishes the VM (D69).
 		out := access.fields(map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
 			"elapsed_sec": res.ElapsedSec,
-			"next": i18n.Tf("The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
-				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.", planID, quoteCloud(res.VMID))})
+			"next":        deployApplyCreatingNext(planID, res.VMID, cli)})
 		// The consent goes on for this VM and no other (continuedVM, D102).
-		nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
+		if isUUID(res.VMID) {
+			nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
+		}
 		out["next"] = out["next"].(string) + access.note()
 		return toJSON(out), false
 	case "error":
 		deployplan.Delete(eng.StateDir, planID)
+		_ = deletePersistedPlanPreview(eng.StateDir, planID)
+		_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
+		s.clearPreviewTarget(previewKey)
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s is in an error state — %s", "ВМ %s в состоянии ошибки — %s", quoteCloud(res.VMID), res.Note),
-			i18n.Tf("Whether to delete it (destroy vm_id %s) — ask the person; then run deploy_plan again (in another zone if it repeats).", "Удалять ли её (destroy vm_id %s) — спросите человека; затем снова выполните deploy_plan (при повторе — в другой зоне).", quoteCloud(res.VMID))),
+			i18n.Tf("VM %s is in an error state — %s", "ВМ %s в состоянии ошибки — %s", safeVMID(res.VMID), res.Note),
+			deployApplyErrorHint(res.VMID, cli)),
 			access.fields(map[string]any{"vm_id": res.VMID})), true
 	case "timeout":
+		perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
 		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
-		hint := fmt.Sprintf("Call deploy_apply again with the same plan_id %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; whether to delete it instead (destroy vm_id %s) — ask the person.", planID, quoteCloud(res.VMID))
+		hint := deployApplyTimeoutHint(planID, res.VMID, cli)
 		hint += access.note()
-		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", quoteCloud(res.VMID), res.Note), hint), fields), true
+		msg := i18n.Tf("VM %s is not running yet: %s", "ВМ %s ещё не запущена: %s", safeVMID(res.VMID), res.Note)
+		if perr != nil {
+			if s.projectBound {
+				return errAnswer(s.planSaveError(planID, perr), fields), true
+			}
+			return errAnswer(clierrors.Wrap(clierrors.CodeStateCorrupted, msg, hint, perr), fields), true
+		}
+		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed, msg, hint), fields), true
 	default:
+		perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID)
+		fields := access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})
+		msg := i18n.Tf("VM %s is %s: %s", "ВМ %s в состоянии %s: %s", safeVMID(res.VMID), quoteCloud(res.Status), res.Note)
+		hint := deployApplyStoppedHint(planID, res.VMID, cli)
+		if perr != nil {
+			if s.projectBound {
+				return errAnswer(s.planSaveError(planID, perr), fields), true
+			}
+			return errAnswer(clierrors.Wrap(clierrors.CodeStateCorrupted, msg, hint, perr), fields), true
+		}
 		// An adopted VM that is stopped (or stopping, shut off, …) does not
 		// start by itself: retrying the plan would answer the same.
-		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,
-			fmt.Sprintf("VM %s is %s: %s", quoteCloud(res.VMID), quoteCloud(res.Status), res.Note),
-			fmt.Sprintf("Ask the user to start it in the Cloud.ru console, then call deploy_apply again with the same plan_id %s; whether to delete it instead (destroy vm_id %s) — ask the person. Retrying before it runs answers the same.", planID, quoteCloud(res.VMID))),
-			access.fields(map[string]any{"vm_id": res.VMID, "vm_status": res.Status, "plan_id": planID})), true
+		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed, msg, hint), fields), true
 	}
 
 	// If we injected the agent's own deploy key (EnsureSSHKey above), hand back an ssh command that
@@ -1005,6 +1945,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	out := map[string]any{}
 	if b, merr := json.Marshal(res); merr == nil {
 		_ = json.Unmarshal(b, &out)
+	}
+	if !fipResolved {
+		out["plan_id"] = planID
 	}
 	access.fields(out)
 	return toJSON(out), false
@@ -1789,7 +2732,7 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 		}
 	}
 	if len(toClose) == 0 {
-		ref := fmt.Sprintf("%s/%s from %s", strings.Join(closedAlready, ","), proto, cidr)
+		ref := i18n.Tf("%s/%s from %s", "%s/%s из %s", strings.Join(closedAlready, ","), proto, cidr)
 		out, isErr := s.deleteFailedAs("close_ports", "ports", ref, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no rule %s in security group %q", "правила %s в группе безопасности %q нет", ref, target.Name), ""))
 		if !isErr {
@@ -2027,15 +2970,17 @@ func (s *Registry) planReleaseFloatingIP(ctx context.Context, args map[string]an
 	// Both refusals come before the consent: the call cannot go through
 	// whatever the person answers (A6, D31).
 	if onNAT {
-		msg := fmt.Sprintf("floating IP %s (%s) belongs to a SNAT gateway and is released with it (snat_delete) — whether to delete the gateway, ask the person; not released", quoteCloud(fipIP), quoteCloud(fipID))
+		msg := i18n.Tf("floating IP %s (%s) belongs to a SNAT gateway and is released with it (snat_delete) — whether to delete the gateway, ask the person; not released",
+			"плавающий IP %s (%s) принадлежит SNAT-шлюзу и освобождается вместе с ним (evo snat delete <id>) — удалять ли шлюз, спросите человека; адрес не освобождён", quoteCloud(fipIP), quoteCloud(fipID))
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg,
-			i18n.T("It goes with its SNAT gateway: whether to delete the gateway (snat_delete) — ask the person.", "Он освободится вместе с SNAT-шлюзом: удалять ли шлюз (snat_delete) — спросите человека.")),
+			i18n.T("It goes with its SNAT gateway: whether to delete the gateway (snat_delete) — ask the person.", "Он освободится вместе с SNAT-шлюзом: удалять ли шлюз (evo snat delete <id>) — спросите человека.")),
 			map[string]any{"status": "refused", "message": msg, "id": fipID, "ip_address": fipIP}), true), nil
 	}
 
 	// Safety: never release an IP that is attached to a VM.
 	if strings.EqualFold(state, "in_use") {
-		msg := fmt.Sprintf("floating IP %s (%s) is in use by a VM — detach it from the VM first; not released", fipIP, quoteCloud(fipID))
+		msg := i18n.Tf("floating IP %s (%s) is in use by a VM — detach it from the VM first; not released",
+			"плавающий IP %s (%s) используется ВМ — сначала отвяжите его от ВМ; адрес не освобождён", fipIP, quoteCloud(fipID))
 		return answered(errAnswer(clierrors.New(clierrors.CodeUsage, msg,
 			i18n.T("Detach it from the VM, then release it.", "Отвяжите его от ВМ, затем освободите.")),
 			map[string]any{"status": "refused", "message": msg, "id": fipID, "ip_address": fipIP}), true), nil
@@ -2128,7 +3073,8 @@ func planNetworkView(plan *deployplan.Plan) map[string]any {
 // status is a VM that was not finished. The error is of the kind of a plan
 // that is not there — NOT_FOUND, the same exit code — with the words of
 // what happened. nil when no record of the folder names the plan.
-func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool, callerEng *engine.Engine) error {
+func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool, callerEng *engine.Engine, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	sf, err := state.Read(state.DefaultPath(stateDir))
 	if err != nil {
 		return nil
@@ -2174,7 +3120,7 @@ func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool
 			return withAccess(clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q has been applied already: it made VM %s; there is nothing to apply",
 					"план %q уже применён: он создал ВМ %s; применять нечего", planID, vm),
-				i18n.T("status and vm_get show the VM.", "ВМ показывают status и vm_get.")))
+				appliedPlanRunningHint(d.VMID, cli)))
 		case "destroyed":
 			return clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q has been applied already: it made VM %s, which has been destroyed since; there is nothing to apply",
@@ -2184,14 +3130,234 @@ func (s *Registry) appliedPlan(stateDir, planID string, admits func(string) bool
 			return withAccess(clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("plan %q is gone: the VM it made, %s, is in an error state and the plan went with it",
 					"плана %q больше нет: ВМ, которую он создал, %s, в состоянии ошибки, и план снят вместе с ней", planID, vm),
-				i18n.Tf("The VM may still be there and billed. Whether to delete it (destroy vm_id %s) — ask the person; a new VM is a new deploy_plan.",
-					"ВМ, возможно, осталась и оплачивается. Удалять ли её (destroy vm_id %s) — спросите человека; новая ВМ — новый deploy_plan.", quoteCloud(d.VMID))))
+				appliedPlanErrorHint(d.VMID, cli)))
 		}
 		return withAccess(clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("plan %q is gone, and the VM it made, %s, was not finished (the record says %s)",
 				"плана %q больше нет, а ВМ, которую он создал, %s, не доведена (в записи — %s)", planID, vm, quoteCloud(d.Status)),
-			i18n.Tf("status and vm_get show the VM. It may still be there and billed: whether to delete it (destroy vm_id %s) — ask the person.",
-				"ВМ показывают status и vm_get. Она, возможно, ещё есть и оплачивается: удалять ли её (destroy vm_id %s) — спросите человека.", quoteCloud(d.VMID))))
+			appliedPlanUnfinishedHint(d.VMID, cli)))
 	}
 	return nil
+}
+
+func deployApplyEarlySaveErr(vmID string, cause error, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return fmt.Errorf(i18n.T(
+				"VM %s was created, but its recovery state could not be saved (%w); it is billed — re-run evo deploy apply with the same plan_id once the state is writable; check it with evo vm get %[3]s; whether to delete it instead (evo vm delete %[3]s or in the Cloud.ru console) — ask the person",
+				"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
+				quoteCloud(vmID), cause, vmID)
+		}
+		return fmt.Errorf(i18n.T(
+			"VM %s was created, but its recovery state could not be saved (%w); it is billed — call deploy_apply again with the same plan_id once the state is writable, whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person",
+			"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
+			quoteCloud(vmID), cause, vmID)
+	}
+	if cli {
+		return fmt.Errorf(i18n.T(
+			"VM %s was created, but its recovery state could not be saved (%w); it is billed — re-run evo deploy apply with the same plan_id once the state is writable, or find it with evo vm list; whether to delete it instead (in the Cloud.ru console) — ask the person",
+			"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись, или найдите её через evo vm list; удалять ли её (в консоли Cloud.ru) — спросите человека"),
+			quoteCloud(vmID), cause)
+	}
+	return fmt.Errorf(i18n.T(
+		"VM %s was created, but its recovery state could not be saved (%w); it is billed — call deploy_apply again with the same plan_id once the state is writable, or find it with vm_list (evo vm list); whether to delete it instead (destroy, or the Cloud.ru console) — ask the person",
+		"ВМ %s создана, но не удалось сохранить её состояние для восстановления (%w); она оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись, или найдите её через evo vm list; удалять ли её (в консоли Cloud.ru) — спросите человека"),
+		quoteCloud(vmID), cause)
+}
+
+func deployApplyStateSaveErr(vmID string, cause error, cliFlag ...bool) error {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return fmt.Errorf(i18n.T(
+				"VM %s was created, but the state file could not be saved (%w); it is running and billed — re-run evo deploy apply with the same plan_id once the state is writable; check it with evo vm get %[3]s; whether to delete it instead (evo vm delete %[3]s or in the Cloud.ru console) — ask the person",
+				"ВМ %s создана, но не удалось сохранить файл состояния (%w); она работает и оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
+				vmID, cause, vmID)
+		}
+		return fmt.Errorf(i18n.T(
+			"VM %s was created, but the state file could not be saved (%w); it is running and billed — call deploy_apply again with the same plan_id once the state is writable, whether to delete it instead (destroy vm_id %s, or the Cloud.ru console) — ask the person",
+			"ВМ %s создана, но не удалось сохранить файл состояния (%w); она работает и оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись; проверить: evo vm get %[3]s; удалять ли её (evo vm delete %[3]s или в консоли Cloud.ru) — спросите человека"),
+			vmID, cause, vmID)
+	}
+	if cli {
+		return fmt.Errorf(i18n.T(
+			"VM %s was created, but the state file could not be saved (%w); it is running and billed — re-run evo deploy apply with the same plan_id once the state is writable, or find it with evo vm list; whether to delete it instead (in the Cloud.ru console) — ask the person",
+			"ВМ %s создана, но не удалось сохранить файл состояния (%w); она работает и оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись, или найдите её через evo vm list; удалять ли её (в консоли Cloud.ru) — спросите человека"),
+			quoteCloud(vmID), cause)
+	}
+	return fmt.Errorf(i18n.T(
+		"VM %s was created, but the state file could not be saved (%w); it is running and billed — call deploy_apply again with the same plan_id once the state is writable, or find it with vm_list (evo vm list); whether to delete it instead (destroy, or the Cloud.ru console) — ask the person",
+		"ВМ %s создана, но не удалось сохранить файл состояния (%w); она работает и оплачивается — повторите evo deploy apply с тем же plan_id, когда каталог состояния станет доступен на запись, или найдите её через evo vm list; удалять ли её (в консоли Cloud.ru) — спросите человека"),
+		quoteCloud(vmID), cause)
+}
+
+func deployApplyCreatingNext(planID, vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"The VM is still being created. Re-run evo deploy apply %s with --vm-id %[2]s: it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. Check its state with evo vm get %[2]s.",
+				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.",
+				planID, vmID)
+		}
+		return i18n.Tf(
+			"The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
+			"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.",
+			planID, vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with evo vm list and ask the person before creating or deleting a VM.",
+			"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+			quoteCloud(vmID))
+	}
+	return i18n.Tf(
+		"The VM %s is still being created, but its ID is not a valid UUID, so automatic continuation with carried consent is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
+		"ВМ %s ещё создаётся, но её ID не имеет формата UUID, поэтому продолжение с перенесённым согласием недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+		quoteCloud(vmID))
+}
+
+func deployApplyErrorHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"Check it with evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person; then run evo deploy plan again (in another zone if it repeats).",
+				"Проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; затем снова выполните evo deploy plan (при повторе — в другой зоне).",
+				vmID)
+		}
+		return i18n.Tf(
+			"Whether to delete it (destroy vm_id %s) — ask the person; then run deploy_plan again (in another zone if it repeats).",
+			"Проверьте её командой evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; затем снова выполните evo deploy plan (при повторе — в другой зоне).",
+			vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"Find VM %s with evo vm list; whether to delete it — ask the person; then run evo deploy plan again (in another zone if it repeats).",
+			"Найдите ВМ %s через evo vm list; удалять ли её — спросите человека; затем снова выполните evo deploy plan (при повторе — в другой зоне).",
+			quoteCloud(vmID))
+	}
+	return i18n.Tf(
+		"Find VM %s with vm_list (or evo vm list); whether to delete it (destroy) — ask the person; then run deploy_plan again (in another zone if it repeats).",
+		"Найдите ВМ %s через evo vm list; удалять ли её — спросите человека; затем снова выполните evo deploy plan (при повторе — в другой зоне).",
+		quoteCloud(vmID))
+}
+
+func deployApplyTimeoutHint(planID, vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"Re-run evo deploy apply %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; check it with evo vm get %[2]s; whether to delete it instead (evo vm delete %[2]s) — ask the person.",
+				"Повторите evo deploy apply %s через несколько минут: команда подхватит ВМ и завершит настройку (IP, SSH, порты); пока она оплачивается; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека.",
+				planID, vmID)
+		}
+		return i18n.Tf(
+			"Call deploy_apply again with the same plan_id %s in a few minutes: it adopts the VM and finishes it (IP, SSH, ports); it is billed meanwhile; whether to delete it instead (destroy vm_id %s) — ask the person.",
+			"Повторите evo deploy apply %s через несколько минут: команда подхватит ВМ и завершит настройку (IP, SSH, порты); пока она оплачивается; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека.",
+			planID, vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"VM %s is billed, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with evo vm list and ask the person before creating or deleting a VM.",
+			"ВМ %s оплачивается, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+			quoteCloud(vmID))
+	}
+	return i18n.Tf(
+		"VM %s is billed, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person before creating or deleting a VM.",
+		"ВМ %s оплачивается, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека перед созданием или удалением ВМ.",
+		quoteCloud(vmID))
+}
+
+func deployApplyStoppedHint(planID, vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"Ask the user to start it in the Cloud.ru console, then re-run evo deploy apply %s; check it with evo vm get %[2]s; whether to delete it instead (evo vm delete %[2]s) — ask the person. Retrying before it runs answers the same.",
+				"Попросите человека запустить ВМ в консоли Cloud.ru, затем повторите evo deploy apply %s; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека. Повтор до запуска вернёт тот же ответ.",
+				planID, vmID)
+		}
+		return i18n.Tf(
+			"Ask the user to start it in the Cloud.ru console, then call deploy_apply again with the same plan_id %s; whether to delete it instead (destroy vm_id %s) — ask the person. Retrying before it runs answers the same.",
+			"Попросите человека запустить ВМ в консоли Cloud.ru, затем повторите evo deploy apply %s; проверить: evo vm get %[2]s; удалять ли её (evo vm delete %[2]s) — спросите человека. Повтор до запуска вернёт тот же ответ.",
+			planID, vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"VM %s is stopped, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with evo vm list and ask the person whether to start or delete it in the Cloud.ru console.",
+			"ВМ %s остановлена, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, запускать ли её или удалять в консоли Cloud.ru.",
+			quoteCloud(vmID))
+	}
+	return i18n.Tf(
+		"VM %s is stopped, but its ID is not a valid UUID, so automatic continuation is unavailable. Check the VM list in this project with vm_list (or evo vm list) and ask the person whether to start or delete it in the Cloud.ru console.",
+		"ВМ %s остановлена, но её ID не имеет формата UUID, поэтому автоматическое продолжение недоступно. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, запускать ли её или удалять в консоли Cloud.ru.",
+		quoteCloud(vmID))
+}
+
+func appliedPlanRunningHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf("evo status and evo vm get %s show the VM.", "ВМ показывают evo status и evo vm get %s.", vmID)
+		}
+		return i18n.T("status and vm_get show the VM.", fmt.Sprintf("ВМ показывают evo status и evo vm get %s.", vmID))
+	}
+	if cli {
+		return i18n.T("evo status and evo vm list show the VM.", "ВМ показывают evo status и evo vm list.")
+	}
+	return i18n.T("status and vm_get show the VM.", "ВМ показывают evo status и evo vm list.")
+}
+
+func appliedPlanErrorHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"The VM may still be there and billed. Check it with evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person; a new VM is a new evo deploy plan.",
+				"ВМ, возможно, осталась и оплачивается. Проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; новая ВМ — новый evo deploy plan.",
+				vmID)
+		}
+		return i18n.Tf(
+			"The VM may still be there and billed. Whether to delete it (destroy vm_id %s) — ask the person; a new VM is a new deploy_plan.",
+			"ВМ, возможно, осталась и оплачивается. Проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека; новая ВМ — новый evo deploy plan.",
+			vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"The VM %s may still be there and billed. Find it with evo vm list; whether to delete it — ask the person; a new VM is a new evo deploy plan.",
+			"ВМ %s, возможно, осталась и оплачивается. Найти: evo vm list; удалять ли её — спросите человека; новая ВМ — новый evo deploy plan.",
+			quoteCloud(vmID))
+	}
+	return i18n.Tf(
+		"The VM %s may still be there and billed. Find it with vm_list (or evo vm list); whether to delete it (destroy) — ask the person; a new VM is a new deploy_plan.",
+		"ВМ %s, возможно, осталась и оплачивается. Найти: evo vm list; удалять ли её — спросите человека; новая ВМ — новый evo deploy plan.",
+		quoteCloud(vmID))
+}
+
+func appliedPlanUnfinishedHint(vmID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"evo status and evo vm get %[1]s show the VM. It may still be there and billed: whether to delete it (evo vm delete %[1]s) — ask the person.",
+				"ВМ показывают evo status и evo vm get %[1]s. Она, возможно, ещё есть и оплачивается: удалять ли её (evo vm delete %[1]s) — спросите человека.",
+				vmID)
+		}
+		return i18n.Tf(
+			"status and vm_get show the VM. It may still be there and billed: whether to delete it (destroy vm_id %s) — ask the person.",
+			"ВМ показывают evo status и evo vm get %[1]s. Она, возможно, ещё есть и оплачивается: удалять ли её (evo vm delete %[1]s) — спросите человека.",
+			vmID)
+	}
+	if cli {
+		return i18n.Tf(
+			"evo status and evo vm list show VM %s. It may still be there and billed: whether to delete it — ask the person.",
+			"ВМ %s показывают evo status и evo vm list. Она, возможно, ещё есть и оплачивается: удалять ли её — спросите человека.",
+			quoteCloud(vmID))
+	}
+	return i18n.Tf(
+		"status and vm_list (or evo vm list) show VM %s. It may still be there and billed: whether to delete it (destroy) — ask the person.",
+		"ВМ %s показывают evo status и evo vm list. Она, возможно, ещё есть и оплачивается: удалять ли её — спросите человека.",
+		quoteCloud(vmID))
 }

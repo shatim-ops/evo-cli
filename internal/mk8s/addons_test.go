@@ -378,3 +378,203 @@ func TestListAddons_ClientTimeoutAndInFlightCancelLocalized(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateClusterAddon_FailedOperationSanitizedAndTypedAPIError verifies the
+// contract for failed CreateClusterAddon operations: the error keeps the
+// uncoded legacy ReasonGeneral/ExitGeneral classification while fully hiding
+// secret tokens, Bearer credentials, and raw JSON payloads in both EN and RU.
+func TestCreateClusterAddon_FailedOperationSanitizedAndTypedAPIError(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	const secretToken = "mk8s-secret-token-canary-9876543210"
+	const bearerCanary = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secret-sig-canary"
+
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantOpID string
+		wantEN   string
+		wantRU   string
+		redacted bool
+	}{
+		{
+			name:     "with_operation_id_sanitized_message",
+			body:     `{"id":"op-9","done":true,"error":{"code":9,"message":"quota exceeded"}}`,
+			wantOpID: "op-9",
+			wantEN:   `mk8s operation "op-9" failed: quota exceeded`,
+			wantRU:   `операция mk8s "op-9" завершилась ошибкой: quota exceeded`,
+		},
+		{
+			name:     "with_operation_id_secret_redacted",
+			body:     `{"id":"op-9","done":true,"error":{"code":9,"message":"install rejected for Bearer ` + bearerCanary + ` and ` + secretToken + `"}}`,
+			wantOpID: "op-9",
+			wantEN:   `mk8s operation "op-9" failed: [response body redacted]`,
+			wantRU:   `операция mk8s "op-9" завершилась ошибкой: [тело ответа скрыто]`,
+			redacted: true,
+		},
+		{
+			name:     "without_operation_id_secret_redacted",
+			body:     `{"error":{"code":9,"message":"upstream refused token ` + secretToken + `"}}`,
+			wantEN:   "unexpected answer of POST /v3/clusterAddons: no operation or addon id: [response body redacted]",
+			wantRU:   "неожиданный ответ POST /v3/clusterAddons: нет ID операции или дополнения: [тело ответа скрыто]",
+			redacted: true,
+		},
+	} {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			t.Run(tc.name+"/"+lang, func(t *testing.T) {
+				i18n.SetLang(lang)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer srv.Close()
+
+				cli := New(secretToken, fakeProject, srv.URL)
+				res, err := cli.CreateClusterAddon(context.Background(), CreateClusterAddonReq{
+					ClusterID: fakeCluster, Name: "cert-manager", AppVersion: "v1.14.0",
+				})
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if got := clierrors.Reason(err); got != clierrors.ReasonGeneral {
+					t.Errorf("reason = %q, want %q (uncoded legacy contract, err=%v)", got, clierrors.ReasonGeneral, err)
+				}
+				if got := clierrors.ExitCode(err); got != clierrors.ExitGeneral {
+					t.Errorf("exit code = %d, want %d (err=%v)", got, clierrors.ExitGeneral, err)
+				}
+				if tc.wantOpID != "" && (res == nil || res.OperationID != tc.wantOpID) {
+					t.Errorf("res = %+v, want OperationID=%q", res, tc.wantOpID)
+				}
+				want := tc.wantEN
+				if lang == i18n.RU {
+					want = tc.wantRU
+				}
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %q, want substring %q", err.Error(), want)
+				}
+				for _, leak := range []string{secretToken, bearerCanary, `{"code":9`} {
+					if strings.Contains(err.Error(), leak) {
+						t.Errorf("err leaked raw/secret payload %q: %q", leak, err.Error())
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMK8sErrors_MaskPasswordSecretsAndStripControlChars(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		authToken   = "mk8s-active-bearer-998877"
+		bearerLeak  = "mk8s-bearer-canary-112233"
+		passLeak    = "mk8s-pass-secret-445566"
+		secretLeak  = "mk8s-secret-val-778899"
+		tokenLeak   = "mk8s-raw-val-334455"
+		apiKeyLeak  = "mk8s-apikey-val-667788"
+		keyDataLeak = "LS0tLS1CRUdJTi1QUklWQVRFDUtFWS1DQU5BUlk5OTg4"
+		certLeak    = "LS0tLS1CRUdJTi1DRVJUSUZJQ0FURS1DQU5BUlk3NzY2"
+		caLeak      = "LS0tLS1CRUdJTi1DQS1DQU5BUlk1NTQ0"
+		privKeyLeak = "mk8s-privkey-canary-123123"
+		accKeyLeak  = "mk8s-acckey-canary-456456"
+		secKeyLeak  = "mk8s-seckey-canary-789789"
+	)
+
+	payloads := []struct {
+		name         string
+		body         string
+		leaks        []string
+		wantExact    []string
+		allowOmitted bool
+	}{
+		{
+			name:         "bearer_password_secret_apikey",
+			body:         `{"message":"bad request \u001b[31mred\u001b[0m \u0007\r\nBearer ` + bearerLeak + ` password=` + passLeak + ` secret=` + secretLeak + ` api_key=` + apiKeyLeak + `"}`,
+			leaks:        []string{authToken, bearerLeak, passLeak, secretLeak, apiKeyLeak},
+			wantExact:    []string{"Bearer [REDACTED]", "password=[REDACTED]", "secret=[REDACTED]", "api_key=[REDACTED]"},
+			allowOmitted: false,
+		},
+		{
+			name:         "token_assignment",
+			body:         `{"message":"bad request \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + ` password=` + passLeak + `"}`,
+			leaks:        []string{authToken, tokenLeak, passLeak},
+			wantExact:    []string{"token=[REDACTED]", "password=[REDACTED]"},
+			allowOmitted: true, // sibling tests register 3-byte "tok" in the process secret registry
+		},
+		{
+			name:         "message_authorization_bearer",
+			body:         `{"message":"Authorization: Bearer ` + bearerLeak + `"}`,
+			leaks:        []string{authToken, bearerLeak},
+			wantExact:    []string{"Authorization: Bearer [REDACTED]"},
+			allowOmitted: false,
+		},
+		{
+			name:         "kubeconfig_fields_in_message",
+			body:         `{"message":"invalid kubeconfig client-key-data: ` + keyDataLeak + ` client-certificate-data: ` + certLeak + ` certificate-authority-data: ` + caLeak + ` private_key: ` + privKeyLeak + ` access_key: ` + accKeyLeak + ` secret_key: ` + secKeyLeak + `"}`,
+			leaks:        []string{authToken, keyDataLeak, certLeak, caLeak, privKeyLeak, accKeyLeak, secKeyLeak},
+			wantExact:    []string{"client-key-data: [REDACTED]", "client-certificate-data: [REDACTED]", "certificate-authority-data: [REDACTED]", "private_key: [REDACTED]", "access_key: [REDACTED]", "secret_key: [REDACTED]"},
+			allowOmitted: false,
+		},
+		{
+			name:         "json_detail_and_token_without_message",
+			body:         `{"detail":"cluster spec rejected","token":"` + tokenLeak + `","client-key-data":"` + keyDataLeak + `"}`,
+			leaks:        []string{authToken, tokenLeak, keyDataLeak},
+			wantExact:    []string{"cluster spec rejected"},
+			allowOmitted: true,
+		},
+		{
+			name:         "invalid_json_with_secret",
+			body:         `{"detail":"malformed","token":"` + tokenLeak + `", "client-key-data": "` + keyDataLeak + `"`,
+			leaks:        []string{authToken, tokenLeak, keyDataLeak},
+			wantExact:    []string{`"[REDACTED]"`},
+			allowOmitted: true,
+		},
+	}
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		for _, op := range []string{"list", "get"} {
+			for _, tc := range payloads {
+				t.Run(op+"/"+lang+"/"+tc.name, func(t *testing.T) {
+					i18n.SetLang(lang)
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, tc.body)
+					}))
+					defer srv.Close()
+
+					cli := New(authToken, fakeProject, srv.URL)
+					var err error
+					if op == "list" {
+						_, err = cli.ListClusters(context.Background())
+					} else {
+						_, err = cli.GetCluster(context.Background(), fakeCluster)
+					}
+					if err == nil {
+						t.Fatalf("expected error from %s, got nil", op)
+					}
+					text := err.Error()
+					for _, leak := range tc.leaks {
+						if strings.Contains(text, leak) {
+							t.Errorf("%s/%s leaked secret %q in %q", op, lang, leak, text)
+						}
+					}
+					for _, ctrl := range []string{"\x1b", "\x07", "\r", "\n"} {
+						if strings.Contains(text, ctrl) {
+							t.Errorf("%s/%s retained control char %q in %q", op, lang, ctrl, text)
+						}
+					}
+					if tc.allowOmitted && (strings.Contains(text, "[response body redacted]") || strings.Contains(text, "[тело ответа скрыто]")) {
+						return
+					}
+					for _, want := range tc.wantExact {
+						if !strings.Contains(text, want) {
+							t.Errorf("%s/%s missing masked marker %q in %q", op, lang, want, text)
+						}
+					}
+				})
+			}
+		}
+	}
+}

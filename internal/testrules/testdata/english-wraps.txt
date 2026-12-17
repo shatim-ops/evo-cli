@@ -32,7 +32,6 @@ internal/config	create %s: %w
 internal/config	create %s: %w
 internal/config	current user: %w
 internal/config	flag %s: %w
-internal/config	invalid integer: %w
 internal/config	lock %s: %w
 internal/config	lock %s: %w
 internal/config	read %s: %w

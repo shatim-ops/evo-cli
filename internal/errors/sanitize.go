@@ -127,14 +127,29 @@ var secretJSONKeySet = map[string]bool{
 	"bearertoken":                          true,
 	"secret_key":                           true,
 	"secretkey":                            true,
+	"secret-key":                           true,
+	"access_key":                           true,
+	"accesskey":                            true,
+	"access-key":                           true,
 	"api_secret":                           true,
 	"apisecret":                            true,
 	"api_key":                              true,
 	"apikey":                               true,
 	"private_key":                          true,
 	"privatekey":                           true,
+	"private-key":                          true,
 	"x-api-key":                            true,
 	"x_api_key":                            true,
+	"api-key":                              true,
+	"client-key-data":                      true,
+	"client_key_data":                      true,
+	"clientkeydata":                        true,
+	"client-certificate-data":              true,
+	"client_certificate_data":              true,
+	"clientcertificatedata":                true,
+	"certificate-authority-data":           true,
+	"certificate_authority_data":           true,
+	"certificateauthoritydata":             true,
 	"password":                             true,
 	"passwd":                               true,
 	"pwd":                                  true,
@@ -158,6 +173,10 @@ func OmittedBodyIncomplete() string { return i18n.T(bodyOmittedIncompEN, bodyOmi
 func bodyRedacted() string         { return i18n.T(bodyRedactedEN, bodyRedactedRU) }
 func bodyOmittedAmbiguous() string { return i18n.T(bodyOmittedAmbigEN, bodyOmittedAmbigRU) }
 func bodyOmittedOther() string     { return i18n.T(bodyOmittedGenEN, bodyOmittedGenRU) }
+
+// RedactedBody returns the localized fail-closed placeholder used when an error
+// response body cannot be safely displayed without risking credential leakage.
+func RedactedBody() string { return bodyRedacted() }
 
 // IsBodyRedacted reports whether s is the fail-closed body-redacted
 // placeholder produced when a short active secret appears in a response body.
@@ -244,11 +263,16 @@ func addBoundedFIFO(list *[]string, set map[string]struct{}, val string, limit i
 
 const secretPairKeys = `CLOUDRU_SECRET|CLOUDRU_KEY_SECRET|CLOUDRU_API_KEY|CLOUDRU_ACCESS_TOKEN|CLOUDRU_S3_SECRET_KEY|EVOLUTION_SERVICE_ACCOUNT_KEY_SECRET|MCP_BEARER_TOKEN|` +
 	`client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|bearer_token|bearerToken|` +
-	`secret_key|secretKey|api_secret|apiSecret|api_key|apiKey|private_key|privateKey|x-api-key|x_api_key`
+	`secret_key|secretKey|secret-key|access_key|accessKey|access-key|api_secret|apiSecret|api_key|apiKey|api-key|private_key|privateKey|private-key|x-api-key|x_api_key|` +
+	`client-key-data|client_key_data|clientKeyData|client-certificate-data|client_certificate_data|clientCertificateData|certificate-authority-data|certificate_authority_data|certificateAuthorityData`
 
-const secretJSONKeys = secretPairKeys + `|password|passwd|pwd|passphrase|secret|token|auth_token|authToken|session_token|sessionToken`
+// secretAssignKeys are generic credential parameter names matched on explicit
+// "=" assignments (password=..., secret=..., token=...) and non-prose ":"
+// assignments (password: <val>, token: <val>, secret: <val>) so ordinary
+// English prose (e.g. "invalid Bearer token: expired") remains untouched.
+const secretAssignKeys = `password|passwd|pwd|passphrase|secret|token|auth_token|authToken|session_token|sessionToken`
 
-const genericSecretAssignKeys = `secret|token|password|passwd|pwd|passphrase|auth_token|authToken|session_token|sessionToken`
+const secretJSONKeys = secretPairKeys + `|` + secretAssignKeys
 
 var (
 	// JSON "authorization": "..." (plain and escaped).
@@ -258,23 +282,25 @@ var (
 	// HTTP header Authorization: ... (single-pass across SigV4, scheme+token, bare value).
 	// Raw variant handles JSON-escaped sequences (e.g. \" and \/) without stopping early,
 	// while stopping at an unescaped JSON closing quote.
-	authHeaderRawRe     = regexp.MustCompile(`(?i)\b((?:Proxy-)?Authorization[ \t]*:[ \t]*)(?:(AWS4-HMAC-SHA256)[ \t]+(?:\[REDACTED\]|(?:\\.|[^\r\n"'}\]])+)|(Bearer|Basic|Token|Digest)[ \t]+(\[REDACTED\]|(?:\\.|[^\s"',;}\])<>\\])+)|(\[REDACTED\]|(?:\\.|[^\s"',;}\])<>\\])+))`)
-	authHeaderDecodedRe = regexp.MustCompile(`(?i)\b((?:Proxy-)?Authorization[ \t]*:[ \t]*)(?:(AWS4-HMAC-SHA256)[ \t]+(?:\[REDACTED\]|[^\r\n"'}\]]+)|(Bearer|Basic|Token|Digest)[ \t]+(\[REDACTED\]|[^\s',;}\])<>]+)|(\[REDACTED\]|[^\s',;}\])<>]+))`)
+	authHeaderRawRe     = regexp.MustCompile(`(?i)\b((?:Proxy-)?Authorization[ \t]*:[ \t]*)(?:(AWS4-HMAC-SHA256)[ \t]+(?:\[REDACTED\]|(?:\\.|[^\r\n"'}\]])+)|(Bearer|Basic|Token|Digest)[ \t]+(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;}\])<>\\])+)|(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;}\])<>\\])+))`)
+	authHeaderDecodedRe = regexp.MustCompile(`(?i)\b((?:Proxy-)?Authorization[ \t]*:[ \t]*)(?:(AWS4-HMAC-SHA256)[ \t]+(?:\[REDACTED\]|[^\r\n"'}\]]+)|(Bearer|Basic|Token|Digest)[ \t]+(\[REDACTED\]|[^\s\x00-\x1f\x7f',;}\])<>]+)|(\[REDACTED\]|[^\s\x00-\x1f\x7f',;}\])<>]+))`)
 
 	// Standalone Bearer <token> outside an Authorization header.
-	bearerTokenRawRe     = regexp.MustCompile(`(?i)\bBearer[ \t]+(\[REDACTED\]|(?:\\.|[^\s"',;}\])<>\\])+)`)
-	bearerTokenDecodedRe = regexp.MustCompile(`(?i)\bBearer[ \t]+(\[REDACTED\]|[^\s',;}\])<>]+)`)
+	bearerTokenRawRe     = regexp.MustCompile(`(?i)\bBearer[ \t]+(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;}\])<>\\])+)`)
+	bearerTokenDecodedRe = regexp.MustCompile(`(?i)\bBearer[ \t]+(\[REDACTED\]|[^\s\x00-\x1f\x7f',;}\])<>]+)`)
 
 	// JWT-like tokens (3-segment eyJ... or truncated 2-segment eyJ....eyJ...).
 	jwtLikeRe = regexp.MustCompile(`\beyJ[A-Za-z0-9_+/=-]{4,}\.(?:eyJ[A-Za-z0-9_+/=-]{4,}(?:\.[A-Za-z0-9_+/=-]*)?|[A-Za-z0-9_+/=-]{4,}\.[A-Za-z0-9_+/=-]+)`)
 
 	// Known secret key-value pairs in JSON and text.
-	secretJSONRe                 = regexp.MustCompile(`(?i)("(?:` + secretJSONKeys + `)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
-	secretJSONEscapedRe          = regexp.MustCompile(`(?i)(\\"(?:` + secretJSONKeys + `)\\"\s*:\s*\\")([^\\"]*)(\\")`)
-	secretPairRawRe              = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s"',;&}\])<>\\])+))`)
-	secretPairDecodedRe          = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s',;&}\])<>]+))`)
-	genericSecretAssignRawRe     = regexp.MustCompile(`(?i)\b(` + genericSecretAssignKeys + `)([ \t]*=[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s"',;&}\])<>\\])+))`)
-	genericSecretAssignDecodedRe = regexp.MustCompile(`(?i)\b(` + genericSecretAssignKeys + `)([ \t]*=[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s',;&}\])<>]+))`)
+	secretJSONRe          = regexp.MustCompile(`(?i)("(?:` + secretJSONKeys + `)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
+	secretJSONEscapedRe   = regexp.MustCompile(`(?i)(\\"(?:` + secretJSONKeys + `)\\"\s*:\s*\\")([^\\"]*)(\\")`)
+	secretPairRawRe       = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;&}\])<>\\])+))`)
+	secretPairDecodedRe   = regexp.MustCompile(`(?i)\b(` + secretPairKeys + `)([ \t]*=[ \t]*|[ \t]*:[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s\x00-\x1f\x7f',;&}\])<>]+))`)
+	secretAssignRawRe     = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*=[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;&}\])<>\\])+))`)
+	secretAssignDecodedRe = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*=[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s\x00-\x1f\x7f',;&}\])<>]+))`)
+	secretColonRawRe      = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*:[ \t]*)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|(\[REDACTED\]|(?:\\.|[^\s\x00-\x1f\x7f"',;&}\])<>\\])+))`)
+	secretColonDecodedRe  = regexp.MustCompile(`(?i)\b(` + secretAssignKeys + `)([ \t]*:[ \t]*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s\x00-\x1f\x7f',;&}\])<>]+))`)
 
 	// Fallback scanner for truncated JSON validation payloads with detail[].input.
 	detailArrayStartRe = regexp.MustCompile(`(?i)"detail"\s*:\s*\[`)
@@ -306,6 +332,37 @@ var bearerProseWords = map[string]bool{
 	"not":            true,
 }
 
+// secretColonProseWords are ordinary prose words that follow "token:",
+// "password:", or "secret:" in error descriptions ("invalid Bearer token:
+// expired") and are not reflected credential values.
+var secretColonProseWords = map[string]bool{
+	"expired":      true,
+	"invalid":      true,
+	"missing":      true,
+	"required":     true,
+	"denied":       true,
+	"empty":        true,
+	"failed":       true,
+	"mismatch":     true,
+	"rejected":     true,
+	"revoked":      true,
+	"unknown":      true,
+	"unsupported":  true,
+	"not":          true,
+	"is":           true,
+	"was":          true,
+	"must":         true,
+	"cannot":       true,
+	"none":         true,
+	"null":         true,
+	"true":         true,
+	"false":        true,
+	"ok":           true,
+	"error":        true,
+	"unauthorized": true,
+	"forbidden":    true,
+}
+
 type jsonParseStatus int
 
 const (
@@ -329,12 +386,17 @@ func SanitizeCloudBodyWithExtra(body string, extraSecrets ...string) string {
 	return sanitizeCloudBody(body, extraSecrets)
 }
 
-// EchoesActiveSecret reports whether val contains, is a substring/prefix of,
-// or carries a leading prefix of any active secret (pinned, ephemeral,
-// environment, or caller-supplied), or matches credential patterns (such as
-// JWTs or Bearer tokens). Ordinary non-secret request IDs (such as random
-// UUIDs) return false so they remain visible for support diagnostics.
-func EchoesActiveSecret(val string, extraSecrets ...string) bool {
+// ContainsActiveSecret reports whether val contains an active secret (pinned,
+// ephemeral, environment, or caller-supplied) or its body-level prefix anchor.
+// Unlike EchoesActiveSecret, it does not trigger on generic credential patterns
+// (such as unrelated Bearer/password placeholders) or short header-only prefix
+// probes, so callers can apply full fail-closed body redaction only when an
+// active secret is reflected in a response payload.
+func ContainsActiveSecret(val string, extraSecrets ...string) bool {
+	return containsActiveSecret(val, false, extraSecrets)
+}
+
+func containsActiveSecret(val string, headerMode bool, extraSecrets []string) bool {
 	if val == "" {
 		return false
 	}
@@ -344,13 +406,15 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		if containsAnyShortSecret(val, shortSecrets) {
 			return true
 		}
-		lowVal := strings.ToLower(val)
-		for _, sec := range shortSecrets {
-			if strings.EqualFold(val, sec) {
-				return true
-			}
-			if !isUUID && len(sec) >= 2 && strings.Contains(lowVal, strings.ToLower(sec)) {
-				return true
+		if headerMode {
+			lowVal := strings.ToLower(val)
+			for _, sec := range shortSecrets {
+				if strings.EqualFold(val, sec) {
+					return true
+				}
+				if !isUUID && len(sec) >= 2 && strings.Contains(lowVal, strings.ToLower(sec)) {
+					return true
+				}
 			}
 		}
 	}
@@ -359,7 +423,7 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		lowSec := strings.ToLower(sec)
 		secIsUUID := headerUUIDRe.MatchString(lowSec)
 		prefixAnchor := secretPrefixAnchorLen(len(lowSec))
-		if !isUUID && !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
+		if headerMode && !isUUID && !secIsUUID && (prefixAnchor == 0 || prefixAnchor > minHeaderSecretPrefix) {
 			prefixAnchor = minHeaderSecretPrefix
 		}
 		for _, v := range views {
@@ -370,10 +434,10 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 			if strings.Contains(lowView, lowSec) {
 				return true
 			}
-			if allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
+			if headerMode && allowPrefix && len(lowView) >= minExactSecretLen && strings.Contains(lowSec, lowView) {
 				return true
 			}
-			if allowPrefix && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
+			if headerMode && allowPrefix && prefixAnchor > 0 && len(lowSec) >= prefixAnchor && strings.Contains(lowView, lowSec[:prefixAnchor]) {
 				return true
 			}
 		}
@@ -388,6 +452,21 @@ func EchoesActiveSecret(val string, extraSecrets ...string) bool {
 		if checkSecret(sec, false) {
 			return true
 		}
+	}
+	return false
+}
+
+// EchoesActiveSecret reports whether val contains, is a substring/prefix of,
+// or carries a leading prefix of any active secret (pinned, ephemeral,
+// environment, or caller-supplied), or matches credential patterns (such as
+// JWTs or Bearer tokens). Ordinary non-secret request IDs (such as random
+// UUIDs) return false so they remain visible for support diagnostics.
+func EchoesActiveSecret(val string, extraSecrets ...string) bool {
+	if val == "" {
+		return false
+	}
+	if containsActiveSecret(val, true, extraSecrets) {
+		return true
 	}
 	return SanitizeCloudBodyWithExtra(val, extraSecrets...) != val
 }
@@ -1188,44 +1267,52 @@ func maskSecretPairs(s string, decodedJSON bool) string {
 	s = redactJSON(secretJSONEscapedRe, s)
 
 	pairRe := secretPairRawRe
-	assignRe := genericSecretAssignRawRe
+	assignRe := secretAssignRawRe
+	colonRe := secretColonRawRe
 	if decodedJSON {
 		pairRe = secretPairDecodedRe
-		assignRe = genericSecretAssignDecodedRe
+		assignRe = secretAssignDecodedRe
+		colonRe = secretColonDecodedRe
 	}
 
-	redactPair := func(in string, loc []int) string {
-		key := in[loc[2]:loc[3]]
-		sep := in[loc[4]:loc[5]]
-		switch {
-		case loc[6] >= 0:
-			val := in[loc[6]:loc[7]]
-			if val == "" || val == redactedPlaceholder {
+	redactPairs := func(in string, re *regexp.Regexp, skipProse bool) string {
+		return replaceSubmatchIndexes(in, re, func(in string, loc []int) string {
+			key := in[loc[2]:loc[3]]
+			sep := in[loc[4]:loc[5]]
+			switch {
+			case loc[6] >= 0:
+				val := in[loc[6]:loc[7]]
+				if val == "" || val == redactedPlaceholder {
+					return in[loc[0]:loc[1]]
+				}
+				return key + sep + `"` + redactedPlaceholder + `"`
+			case loc[8] >= 0:
+				val := in[loc[8]:loc[9]]
+				if val == "" || val == redactedPlaceholder {
+					return in[loc[0]:loc[1]]
+				}
+				return key + sep + `'` + redactedPlaceholder + `'`
+			case loc[10] >= 0:
+				val := in[loc[10]:loc[11]]
+				if val == "" || val == redactedPlaceholder {
+					return in[loc[0]:loc[1]]
+				}
+				if skipProse && secretColonProseWords[strings.TrimRight(strings.ToLower(val), ":.,;!?")] {
+					return in[loc[0]:loc[1]]
+				}
+				suffix := ""
+				if decodedJSON && loc[0] > 0 && in[loc[0]-1] == '"' && strings.HasSuffix(val, `"`) {
+					suffix = `"`
+				}
+				return key + sep + redactedPlaceholder + suffix
+			default:
 				return in[loc[0]:loc[1]]
 			}
-			return key + sep + `"` + redactedPlaceholder + `"`
-		case loc[8] >= 0:
-			val := in[loc[8]:loc[9]]
-			if val == "" || val == redactedPlaceholder {
-				return in[loc[0]:loc[1]]
-			}
-			return key + sep + `'` + redactedPlaceholder + `'`
-		case loc[10] >= 0:
-			val := in[loc[10]:loc[11]]
-			if val == "" || val == redactedPlaceholder {
-				return in[loc[0]:loc[1]]
-			}
-			suffix := ""
-			if decodedJSON && loc[0] > 0 && in[loc[0]-1] == '"' && strings.HasSuffix(val, `"`) {
-				suffix = `"`
-			}
-			return key + sep + redactedPlaceholder + suffix
-		default:
-			return in[loc[0]:loc[1]]
-		}
+		})
 	}
-	s = replaceSubmatchIndexes(s, pairRe, redactPair)
-	s = replaceSubmatchIndexes(s, assignRe, redactPair)
+	s = redactPairs(s, pairRe, false)
+	s = redactPairs(s, assignRe, false)
+	s = redactPairs(s, colonRe, true)
 	return s
 }
 
@@ -1268,15 +1355,17 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 	authRe := authHeaderRawRe
 	bearerRe := bearerTokenRawRe
 	pairRe := secretPairRawRe
-	assignRe := genericSecretAssignRawRe
+	assignRe := secretAssignRawRe
+	colonRe := secretColonRawRe
 	if decodedJSON {
 		authRe = authHeaderDecodedRe
 		bearerRe = bearerTokenDecodedRe
 		pairRe = secretPairDecodedRe
-		assignRe = genericSecretAssignDecodedRe
+		assignRe = secretAssignDecodedRe
+		colonRe = secretColonDecodedRe
 	}
 
-	scan := func(text string, aRe, bRe, pRe, gRe *regexp.Regexp) {
+	scan := func(text string, aRe, bRe, pRe, asRe, cRe *regexp.Regexp) {
 		if *overflow {
 			return
 		}
@@ -1342,7 +1431,7 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 				}
 			}
 		}
-		for _, m := range gRe.FindAllStringSubmatch(text, -1) {
+		for _, m := range asRe.FindAllStringSubmatch(text, -1) {
 			if *overflow {
 				return
 			}
@@ -1354,20 +1443,35 @@ func extractTextSecretsInto(s string, decodedJSON bool, seen map[string]struct{}
 				}
 			}
 		}
+		for _, m := range cRe.FindAllStringSubmatch(text, -1) {
+			if *overflow {
+				return
+			}
+			if len(m) == 6 {
+				for _, idx := range []int{3, 4} {
+					if m[idx] != "" {
+						add(m[idx])
+					}
+				}
+				if m[5] != "" && !secretColonProseWords[strings.TrimRight(strings.ToLower(m[5]), ":.,;!?")] {
+					add(m[5])
+				}
+			}
+		}
 	}
 
-	scan(s, authRe, bearerRe, pairRe, assignRe)
+	scan(s, authRe, bearerRe, pairRe, assignRe, colonRe)
 
 	// Also scan HTML/XML-decoded and JSON-unescaped views so secrets extracted
 	// from raw XML (&quot;) or raw JSON (\/, \", \uXXXX) are normalized to raw form.
 	if !*overflow && strings.IndexByte(s, '&') >= 0 {
 		if unesc := html.UnescapeString(s); unesc != s {
-			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, genericSecretAssignDecodedRe)
+			scan(unesc, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, secretAssignDecodedRe, secretColonDecodedRe)
 		}
 	}
 	if !*overflow && strings.IndexByte(s, '\\') >= 0 {
 		if v := decodeJSONEscapeView(s); v.decoded != s {
-			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, genericSecretAssignDecodedRe)
+			scan(v.decoded, authHeaderDecodedRe, bearerTokenDecodedRe, secretPairDecodedRe, secretAssignDecodedRe, secretColonDecodedRe)
 		}
 	}
 }

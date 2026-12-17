@@ -167,7 +167,7 @@ func TestAccessFileHint_TellsAgentNotToReadContents(t *testing.T) {
 
 			// 4. provisionNoPublicIP with access_file separates pure static
 			// instruction into access_file_note (outside cloud-interpolated message).
-			rawPartial := provisionNoPublicIP(map[string]any{"access_file": fakePath}, "vm-1", "fip-1", errors.New("attach failed"))
+			rawPartial := provisionNoPublicIP(false, map[string]any{"access_file": fakePath}, "vm-1", "fip-1", errors.New("attach failed"))
 			var partialObj map[string]any
 			if err := json.Unmarshal([]byte(rawPartial), &partialObj); err != nil {
 				t.Fatal(err)
@@ -399,6 +399,8 @@ func (c *deployAccessStatusCloud) GetVMDetail(_ context.Context, id string) (*pr
 		Interfaces: []provision.VMInterface{{
 			ID:        "iface-1",
 			IPAddress: "10.0.0.10",
+			Primary:   true,
+			State:     "created",
 		}},
 	}, nil
 }
@@ -408,7 +410,23 @@ func (c *deployAccessStatusCloud) CreateFloatingIP(context.Context, provision.Cr
 }
 
 func (c *deployAccessStatusCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "fip-deploy-1", IPAddress: "203.0.113.55", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        "fip-deploy-1",
+		IPAddress: "203.0.113.55",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"` + c.vmID() + `"}`),
+		Interface: json.RawMessage(`{"id":"iface-1"}`),
+	}, nil
+}
+
+func (c *deployAccessStatusCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        "fip-deploy-1",
+		IPAddress: "203.0.113.55",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"` + c.vmID() + `"}`),
+		Interface: json.RawMessage(`{"id":"iface-1"}`),
+	}, nil
 }
 
 func assertTrustedAccessFileNote(t *testing.T, label, text string, m map[string]any, wantGive, wantNoRead string) {

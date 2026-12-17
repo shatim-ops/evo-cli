@@ -114,7 +114,7 @@ func TestQAB_Redeploy_PrivateVMAsksBeforeFIP(t *testing.T) {
 // network, and warns before the question when port 22 of the VM does not
 // answer from here; a dry run probes, and changes nothing.
 func TestRedeploy_PreviewProbesPort22(t *testing.T) {
-	cloud := &mockCloudAPI{}
+	cloud := &mockCloudAPI{lastFIPID: "fip-1", lastFIPIP: "203.0.113.8", fipVM: map[string]string{"fip-1": "vm-1"}}
 	e, dir, out := qaBEngine(t, cloud)
 	var dialed []string
 	e.SSHDial = func(_ context.Context, addr string) error {

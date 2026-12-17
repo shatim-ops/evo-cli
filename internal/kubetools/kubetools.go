@@ -54,7 +54,7 @@ func Available(name string) bool {
 // given kubeconfig, optionally feeding stdin. Returns combined stdout+stderr.
 func run(ctx context.Context, kubeconfig, stdin string, timeout time.Duration, name string, args ...string) (string, error) {
 	if !Available(name) {
-		return "", fmt.Errorf("%s not found on the host (install it in ~/.local/bin)", name)
+		return "", fmt.Errorf(i18n.T("%s not found on the host (install it in ~/.local/bin)", "%s не найден на хосте (установите в ~/.local/bin)"), name)
 	}
 	f, err := os.CreateTemp("", "kubecfg-*.yaml")
 	if err != nil {

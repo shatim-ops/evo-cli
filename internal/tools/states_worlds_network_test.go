@@ -253,7 +253,7 @@ func networkStateWorld(toolName, state string) *stateWorldRT {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/v1/vpcs"):
 			return 200, `{"vpcs":[{"id":"` + contractID + `","name":"main","default":true}]}`
 		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/api/v1/floating-ips/"):
-			return 200, fipJSON
+			return 200, `{"id":"` + stateFIPID + `","name":"fip-web","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + stateVMID + `"},"interface":{"id":"` + stateIfaceID + `"}}`
 		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/api/v1/floating-ips/"):
 			return 200, fipJSON
 		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/routes/static/"):

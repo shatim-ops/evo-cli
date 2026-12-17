@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // sshProbeTimeout bounds the probe of port 22 before the question: a share
@@ -41,6 +42,11 @@ func (e *Engine) ReachSSH(ctx context.Context, ip string) (probed bool, err erro
 	if ip == "" || e.SSHDial == nil {
 		return false, nil
 	}
+	validIP, ok := provision.ConfirmedIPAddress(ip)
+	if !ok {
+		return false, nil
+	}
+	ip = validIP
 	if err, ok := e.sshReached[ip]; ok {
 		return true, err
 	}

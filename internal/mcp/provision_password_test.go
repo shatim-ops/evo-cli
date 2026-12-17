@@ -72,6 +72,9 @@ func (*provisionCloud) ListSecurityGroupRules(context.Context, string) ([]*provi
 func (*provisionCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return nil, nil
 }
+func (*provisionCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: id}, nil
+}
 func (c *provisionCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.mu.Lock()
 	c.fipCreates++
@@ -82,7 +85,12 @@ func (*provisionCloud) ListFloatingIPs(context.Context, string) ([]*provision.Fl
 	return nil, nil
 }
 func (*provisionCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        "00000000-0000-4000-8000-0000000000d1",
+		IPAddress: "203.0.113.21",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-0000000000e1"}`),
+	}, nil
 }
 func (c *provisionCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.mu.Lock()

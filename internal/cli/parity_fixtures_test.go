@@ -448,7 +448,57 @@ func recordDeployment(t *testing.T, w parityWorld) (map[string]any, func()) {
 	if err := state.Write(path, f); err != nil {
 		t.Fatal(err)
 	}
+	prevExtra := w.rt.extra
+	recordedActive := func() bool {
+		sf, err := state.Read(path)
+		if err != nil || sf == nil {
+			return false
+		}
+		rec := sf.ActiveComposeDeployment()
+		return rec != nil && rec.VMID == parityVM && rec.FloatingIPID == parityRecordedFIP && rec.Status != "destroying"
+	}
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && recordedActive() {
+			switch r.URL.Path {
+			case "/api/v1/vms/" + parityVM:
+				if prevExtra != nil {
+					resp, err := prevExtra(r)
+					if err != nil || resp == nil || resp.StatusCode != http.StatusOK {
+						return resp, err
+					}
+					body, rerr := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if rerr != nil {
+						return nil, rerr
+					}
+					text := string(body)
+					if !strings.Contains(text, `"floating_ip"`) {
+						text = strings.Replace(text,
+							`"primary":true,"state":"created"}]`,
+							`"primary":true,"state":"created","floating_ip_id":"`+parityRecordedFIP+`","floating_ip":{"id":"`+parityRecordedFIP+`","ip_address":"203.0.113.10","state":"in_use"}}]`,
+							1)
+					}
+					resp.Body = io.NopCloser(strings.NewReader(text))
+					resp.ContentLength = int64(len(text))
+					return resp, nil
+				}
+				return consentJSON(http.StatusOK, `{"id":"`+parityVM+`","name":"web","state":"running","flavor":{"id":"`+pvFlavor+`","name":"gen-2-4"},"interfaces":[{"id":"`+parityNIC+
+					`","name":"eth0","type":"regular","ip_address":"192.0.2.5","primary":true,"state":"created","floating_ip_id":"`+parityRecordedFIP+
+					`","floating_ip":{"id":"`+parityRecordedFIP+`","ip_address":"203.0.113.10","state":"in_use"}}]}`), nil
+			case "/api/v1/floating-ips/" + parityRecordedFIP:
+				if prevExtra != nil {
+					return prevExtra(r)
+				}
+				return consentJSON(http.StatusOK, `{"id":"`+parityRecordedFIP+`","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"`+parityVM+`"},"interface":{"id":"`+parityNIC+`"}}`), nil
+			}
+		}
+		if prevExtra != nil {
+			return prevExtra(r)
+		}
+		return nil, nil
+	}
 	return nil, func() {
+		w.rt.extra = prevExtra
 		_ = os.Remove(path)
 		_ = os.Remove(compose)
 	}

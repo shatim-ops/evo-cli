@@ -29,12 +29,28 @@ type cliDeployConsentCloud struct {
 	provision.CloudAPI
 	vm      *provision.VM
 	fip     *provision.FloatingIP
+	vms     map[string]*provision.VM
+	fips    map[string]*provision.FloatingIP
 	onGetVM func(id string)
 }
 
-func (c *cliDeployConsentCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+func (c *cliDeployConsentCloud) lookupVM(id string) *provision.VM {
 	if c.vm != nil && c.vm.ID == id {
-		cp := *c.vm
+		return c.vm
+	}
+	return c.vms[id]
+}
+
+func (c *cliDeployConsentCloud) lookupFIP(id string) *provision.FloatingIP {
+	if c.fip != nil && c.fip.ID == id {
+		return c.fip
+	}
+	return c.fips[id]
+}
+
+func (c *cliDeployConsentCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if v := c.lookupVM(id); v != nil {
+		cp := *v
 		if c.onGetVM != nil {
 			c.onGetVM(id)
 		}
@@ -43,9 +59,29 @@ func (c *cliDeployConsentCloud) GetVM(_ context.Context, id string) (*provision.
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
 }
 
+func (c *cliDeployConsentCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	if v := c.lookupVM(id); v != nil {
+		iface := provision.VMInterface{ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created"}
+		for _, f := range []*provision.FloatingIP{c.fip, c.fips["fip-cli-a"], c.fips["fip-cli-b"]} {
+			if f != nil && f.BoundTo(id) {
+				iface.FloatingIPID = f.ID
+				iface.FloatingIP = &provision.IfaceFloatingIP{ID: f.ID, IPAddress: f.IPAddress, State: f.State}
+				break
+			}
+		}
+		return &provision.VMDetail{
+			ID:         v.ID,
+			Name:       v.Name,
+			State:      v.Status,
+			Interfaces: []provision.VMInterface{iface},
+		}, nil
+	}
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+}
+
 func (c *cliDeployConsentCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
-	if c.fip != nil && c.fip.ID == id {
-		cp := *c.fip
+	if f := c.lookupFIP(id); f != nil {
+		cp := *f
 		return &cp, nil
 	}
 	return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
@@ -112,6 +148,12 @@ func TestToolsCallDeployYes_IsolatedFromMCPPreviewAndDetectsUUIDSwap(t *testing.
 		cloud := &cliDeployConsentCloud{
 			vm:  &provision.VM{ID: "vm-cli-a", Name: "evo-app", Status: "active", PublicIP: "203.0.113.10"},
 			fip: &provision.FloatingIP{ID: "fip-cli-a", IPAddress: "203.0.113.10", State: "in_use", VM: json.RawMessage(`{"id":"vm-cli-a"}`)},
+			vms: map[string]*provision.VM{
+				"vm-cli-a": {ID: "vm-cli-a", Name: "evo-app", Status: "active", PublicIP: "203.0.113.10"},
+			},
+			fips: map[string]*provision.FloatingIP{
+				"fip-cli-a": {ID: "fip-cli-a", IPAddress: "203.0.113.10", State: "in_use", VM: json.RawMessage(`{"id":"vm-cli-a"}`)},
+			},
 		}
 		dep := &cliDeployConsentDeployer{}
 		prev := toolEngine
@@ -231,6 +273,8 @@ func TestToolsCallDeployYes_IsolatedFromMCPPreviewAndDetectsUUIDSwap(t *testing.
 			if id == "vm-cli-a" && swapped.CompareAndSwap(false, true) {
 				cloud.vm = &provision.VM{ID: "vm-cli-b", Name: "evo-app", Status: "active", PublicIP: "203.0.113.11"}
 				cloud.fip = &provision.FloatingIP{ID: "fip-cli-b", IPAddress: "203.0.113.11", State: "in_use", VM: json.RawMessage(`{"id":"vm-cli-b"}`)}
+				cloud.vms["vm-cli-b"] = cloud.vm
+				cloud.fips["fip-cli-b"] = cloud.fip
 				sfB := &state.File{
 					Version: state.CurrentVersion,
 					Deployments: []state.DeploymentRecord{{
@@ -412,7 +456,13 @@ func (c *cliCreateDeployCloud) CreateFloatingIP(context.Context, provision.Creat
 	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "available"}, nil
 }
 func (*cliCreateDeployCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{ID: "00000000-0000-4000-8000-0000000000d1", IPAddress: "203.0.113.21", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        "00000000-0000-4000-8000-0000000000d1",
+		IPAddress: "203.0.113.21",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-0000000000e1"}`),
+		Interface: json.RawMessage(`{"id":"iface-1"}`),
+	}, nil
 }
 func (c *cliCreateDeployCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.mu.Lock()

@@ -298,7 +298,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		at, err := eng.Cloud.AttachDisk(ctx, diskID, vmID, pid)
 		if err != nil {
 			err = fmt.Errorf(i18n.T("attach: %w", "привязка: %w"), err)
-			return partial(fmt.Errorf("%w (%s)", err, i18n.Tf("last disk state read before attachment: %s",
+			return partial(fmt.Errorf(i18n.T("%w (%s)", "%w (%s)"), err, i18n.Tf("last disk state read before attachment: %s",
 				"последнее прочитанное состояние диска до привязки: %s", quoteCloud(state))))
 		}
 		res["attach"] = at
@@ -403,7 +403,7 @@ type diskAtLimit struct {
 }
 
 func (e *diskAtLimit) Error() string {
-	return fmt.Sprintf("the disk is %s at the time limit of the call", quoteCloud(e.state))
+	return i18n.Tf("the disk is %s at the time limit of the call", "диск в состоянии %s на момент истечения лимита вызова", quoteCloud(e.state))
 }
 
 // diskAtLimitAnswer is the answer of tool whose wait for disk diskID the
@@ -934,7 +934,7 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 		nextStep(res, "disk_list", map[string]any{"ids": []any{id}})
 	}
 	if cancelled {
-		return errAnswer(fmt.Errorf("%s: %w", i18n.Tf("disk %s: the wait was cancelled, the platform goes on making it",
+		return errAnswer(fmt.Errorf(i18n.T("%s: %w", "%s: %w"), i18n.Tf("disk %s: the wait was cancelled, the platform goes on making it",
 			"диск %s: ожидание прервано, платформа продолжает создание", quoteCloud(id)), context.Canceled), res), true
 	}
 	return toJSON(res), false

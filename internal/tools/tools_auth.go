@@ -511,11 +511,16 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 	var checks []DoctorCheck
 	hasAccessFile := false
 	sf, sfErr := state.Read(state.DefaultPath(root))
+	cliCaller := callerOf(ctx) != nil
+	var cliSnap *pendingAccessSnap
+	if cliCaller {
+		cliSnap = &pendingAccessSnap{cli: true}
+	}
 	var accessSnap *pendingAccessSnap
 	shownPaths := map[string]bool{}
 	activePendingPaths := map[string]bool{}
 	if sfErr == nil {
-		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths}
+		accessSnap = &pendingAccessSnap{sf: sf, shown: shownPaths, cli: cliCaller}
 		if activeProject != "" && defaultEngine != nil {
 			for _, a := range sf.PendingVMAccess(activeProject, defaultEngine.Maker(), "") {
 				if a.Path != "" {
@@ -580,7 +585,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			var err error
 			eng, err = s.engineForRecord(in.ProjectID)
 			if err != nil {
-				note, _ := s.pendingNote(in, nil)
+				note, _ := s.pendingNote(in, nil, cliSnap)
 				checks = append(checks, pendingCheck(CheckWarn, note))
 				continue
 			}
@@ -596,7 +601,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			if accessSnap != nil {
 				note, access = s.pendingNote(in, eng, accessSnap)
 			} else {
-				note, _ = s.pendingNote(in, nil)
+				note, _ = s.pendingNote(in, nil, cliSnap)
 			}
 			if access {
 				hasAccessFile = true
@@ -624,7 +629,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 				if accessSnap != nil {
 					detail, access = s.pendingNote(in, eng, accessSnap)
 				} else {
-					detail, _ = s.pendingNote(in, nil)
+					detail, _ = s.pendingNote(in, nil, cliSnap)
 				}
 				if access {
 					hasAccessFile = true
@@ -653,7 +658,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		if accessSnap != nil {
 			detail, access = s.pendingNote(in, eng, accessSnap)
 		} else {
-			detail, _ = s.pendingNote(in, nil)
+			detail, _ = s.pendingNote(in, nil, cliSnap)
 		}
 		if access {
 			hasAccessFile = true
@@ -685,10 +690,15 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 			if !s.admitRecordProject(m.ProjectID) {
 				continue
 			}
-			checks = append(checks, DoctorCheck{Name: "lost floating IP", Status: CheckWarn,
-				Detail: i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",
-					"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
-					m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))})
+			lostDetail := i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check list_floating_ips for the name; the next deploy of the VM takes it if it is listed; whether to release it (release_floating_ip) — ask the person",
+				"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий deploy этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
+				m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))
+			if cliCaller {
+				lostDetail = i18n.Tf("floating IP %s for VM %s, requested %s, got no answer from the cloud and may be billed: check 'evo vpc fips' for the name; the next 'evo deploy' of the VM takes it if it is listed; whether to release it ('evo vpc fip-release') — ask the person",
+					"floating IP %s для ВМ %s, запрошенный %s, не получил ответа облака и может тарифицироваться: проверьте 'evo vpc fips' по имени; следующий 'evo deploy' этой ВМ возьмёт его, если он в списке; освобождать ли его ('evo vpc fip-release') — спросите человека",
+					m.Name, firstNonEmptyStr(m.VMID, m.VMName), m.RequestedAt.Local().Format("02.01.2006 15:04"))
+			}
+			checks = append(checks, DoctorCheck{Name: "lost floating IP", Status: CheckWarn, Detail: lostDetail})
 		}
 		for _, a := range sf.AllPendingEngineDeployAttempts() {
 			if !s.admitRecordProject(a.ProjectID) {
@@ -704,13 +714,19 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 					"; удерживаемый floating IP %s (id %s) может тарифицироваться",
 					firstNonEmptyStr(a.FloatingIP, quoteCloud(a.FloatingIPID)), quoteCloud(a.FloatingIPID))
 			}
+			attemptDetail := i18n.Tf("deploy attempt %s for VM %s%s has an unknown outcome%s: check vm_list and list_floating_ips; if the VM exists, run deploy to adopt it; if the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'",
+				"исход попытки deploy %s для ВМ %s%s неизвестен%s: проверьте 'evo vm list' и 'evo vpc fips'; если ВМ существует, повторите 'evo deploy', чтобы принять её; если ВМ не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'",
+				a.Description, quoteCloud(a.VMName), when, fipPart)
+			if cliCaller {
+				attemptDetail = i18n.Tf("deploy attempt %s for VM %s%s has an unknown outcome%s: check 'evo vm list' and 'evo vpc fips'; if the VM exists, run 'evo deploy' to adopt it; if the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'",
+					"исход попытки deploy %s для ВМ %s%s неизвестен%s: проверьте 'evo vm list' и 'evo vpc fips'; если ВМ существует, повторите 'evo deploy', чтобы принять её; если ВМ не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'",
+					a.Description, quoteCloud(a.VMName), when, fipPart)
+			}
 			checks = append(checks, DoctorCheck{
 				Name:      "pending deploy attempt",
 				Status:    CheckWarn,
 				Untrusted: []string{"detail"},
-				Detail: i18n.Tf("deploy attempt %s for VM %s%s has an unknown outcome%s: check vm_list and list_floating_ips; if the VM exists, run deploy to adopt it; if the VM was never created, inspect with 'evo cleanup receipts' and close the receipt explicitly with 'evo cleanup resolve'",
-					"исход попытки deploy %s для ВМ %s%s неизвестен%s: проверьте 'evo vm list' и 'evo vpc fips'; если ВМ существует, повторите 'evo deploy', чтобы принять её; если ВМ не создалась, просмотрите квитанцию ('evo cleanup receipts') и закройте её явно через 'evo cleanup resolve'",
-					a.Description, quoteCloud(a.VMName), when, fipPart),
+				Detail:    attemptDetail,
 			})
 		}
 	}

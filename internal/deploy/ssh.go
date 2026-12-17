@@ -27,7 +27,7 @@ const (
 )
 
 // ErrHandshakeTimeout means TCP connected but the SSH handshake exceeded the attempt deadline.
-var ErrHandshakeTimeout = errors.New("SSH handshake timed out")
+var ErrHandshakeTimeout = i18n.Err("SSH handshake timed out", "истекло время согласования SSH-соединения")
 
 // SSHDeployer implements Deployer using real SSH connections.
 type SSHDeployer struct {

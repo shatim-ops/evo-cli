@@ -8,6 +8,7 @@ import (
 	"context"
 	stderrors "errors"
 	"strconv"
+	"strings"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -140,4 +141,37 @@ func (e *Engine) DeployVMStopped(ctx context.Context, rec *state.DeploymentRecor
 	// A VM on its way up is deploy's own wait for SSH, as it was.
 	_, err := e.vmStopped(ctx, rec, clerrors.CodeSSHTimeout)
 	return err
+}
+
+// verifyVMPrimaryInterface checks that when the cloud VM card reports network
+// interfaces, exactly one interface is explicitly marked primary=true with a
+// non-empty ID. If the VM card cannot be read, credentials are unavailable, or
+// no interfaces are returned, it returns nil so commands proceed as before.
+func (e *Engine) verifyVMPrimaryInterface(ctx context.Context, rec *state.DeploymentRecord, needAuth bool) error {
+	if rec == nil || rec.VMID == "" || e.Cloud == nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	if needAuth {
+		if e.Auth == nil {
+			return nil
+		}
+		tok, err := e.Auth.Token(cctx)
+		if err != nil {
+			return nil
+		}
+		e.Cloud.SetToken(tok.Value)
+	}
+	detail, err := e.Cloud.GetVMDetail(cctx, rec.VMID)
+	if err != nil || detail == nil || len(detail.Interfaces) == 0 {
+		return nil
+	}
+	if detail.PrimaryInterfaceCount() > 1 {
+		return noPrimaryInterfaceError(rec.VMID, rec.FloatingIPID)
+	}
+	if primary := detail.ExplicitPrimaryInterface(); primary == nil || strings.TrimSpace(primary.ID) == "" {
+		return noPrimaryInterfaceError(rec.VMID, rec.FloatingIPID)
+	}
+	return nil
 }

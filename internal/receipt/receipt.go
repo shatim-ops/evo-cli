@@ -10,7 +10,6 @@ package receipt
 
 import (
 	"encoding/json"
-	stderrors "errors"
 	"math"
 	"strings"
 
@@ -21,7 +20,7 @@ import (
 // ErrUnusable marks a 2xx whose body is no receipt: an empty or cut body,
 // not an object, or an object without the field that names what was made
 // (Астра, the full audit of 14.11, findings 06 and 07).
-var ErrUnusable = stderrors.New("no receipt")
+var ErrUnusable = i18n.Err("no receipt", "квитанция отсутствует")
 
 // Field is what a receipt must carry to name what was made: the dotted
 // path of the field and the JSON type its specification gives it.

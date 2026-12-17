@@ -1726,8 +1726,9 @@ func TestDeploy_DeployApplyRunningWithoutFingerprintVerifiesFIPBeforeSSH(t *test
 				}
 				return
 			}
-			if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
-				t.Fatalf("Deploy err = %v, want VM_PROVISION_FAILED", err)
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+				t.Fatalf("Deploy err = %v, want API_ERROR + status=partial", err)
 			}
 			if connects.Load() != 0 || uploads.Load() != 0 {
 				t.Fatalf("unconfirmed deploy_apply FIP connected/uploaded: connects=%d uploads=%d", connects.Load(), uploads.Load())
@@ -1864,8 +1865,9 @@ func TestDeploy_WaitBootFIPDownThenGETErrorsFailsClosed(t *testing.T) {
 	}
 
 	err := eng.Deploy(context.Background(), opts)
-	if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
-		t.Fatalf("Deploy err = %v, want VM_PROVISION_FAILED after subsequent GET errors", err)
+	var ce *clerrors.CLIError
+	if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+		t.Fatalf("Deploy err = %v, want API_ERROR + status=partial after subsequent GET errors", err)
 	}
 	if connects.Load() != 0 || uploads.Load() != 0 {
 		t.Fatalf("stale down card allowed SSH/upload: connects=%d uploads=%d", connects.Load(), uploads.Load())
@@ -2237,6 +2239,18 @@ func TestDestroy_FirstDeleteOfUnconfirmedFIPVerifiesOwnershipBeforeDelete(t *tes
 			wantDeletes: 1,
 			wantKept:    false,
 		},
+		{
+			name:        "detaching_zero_fip_deletes_and_keeps_receipt",
+			fipCard:     &provision.FloatingIP{ID: fipID, IPAddress: "203.0.113.214", State: "detaching", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			wantDeletes: 0,
+			wantKept:    true,
+		},
+		{
+			name:        "matching_vm_mismatched_interface_id_zero_fip_deletes_and_keeps_receipt",
+			fipCard:     &provision.FloatingIP{ID: fipID, IPAddress: "203.0.113.214", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-other"}`)},
+			wantDeletes: 0,
+			wantKept:    true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var deleted atomic.Bool
@@ -2410,11 +2424,13 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 
 	for _, status := range []string{"running", "ssh_timeout"} {
 		for _, tc := range []struct {
-			name        string
-			vmDetailErr error
-			vmIfaces    []provision.VMInterface
-			fipCard     *provision.FloatingIP
-			wantOK      bool
+			name         string
+			vmDetailErr  error
+			vmIfaces     []provision.VMInterface
+			fipCard      *provision.FloatingIP
+			fipSeq       []*provision.FloatingIP
+			wantOK       bool
+			wantMinReads int
 		}{
 			{
 				name:     "unproven_ip_missing_from_vm_interfaces_blocks_ssh",
@@ -2429,6 +2445,30 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 				}},
 				fipCard: &provision.FloatingIP{ID: fipID, IPAddress: ip, State: "in_use", VM: json.RawMessage(`{"id":"vm-foreign"}`)},
 				wantOK:  false,
+			},
+			{
+				name: "ownerless_fip_card_in_get_fip_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "in_use"},
+				}},
+				fipCard: &provision.FloatingIP{ID: fipID, IPAddress: ip, State: "in_use"},
+				wantOK:  false,
+			},
+			{
+				name: "matching_vm_different_interface_id_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "in_use"},
+				}},
+				fipCard: &provision.FloatingIP{
+					ID:        fipID,
+					IPAddress: ip,
+					State:     "in_use",
+					VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+					Interface: json.RawMessage(`{"id":"iface-other"}`),
+				},
+				wantOK: false,
 			},
 			{
 				name:        "vm_detail_read_error_blocks_ssh",
@@ -2453,6 +2493,48 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 				wantOK:  false,
 			},
 			{
+				name: "single_down_then_error_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "down"},
+				}},
+				fipSeq: []*provision.FloatingIP{
+					{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+					{ID: fipID, IPAddress: ip, State: "error", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+				},
+				wantOK: false,
+			},
+			{
+				name: "single_down_then_foreign_owner_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "down"},
+				}},
+				fipSeq: []*provision.FloatingIP{
+					{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+					{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"vm-foreign"}`), Interface: json.RawMessage(`{"id":"iface-foreign"}`)},
+				},
+				wantOK: false,
+			},
+			{
+				name: "embedded_down_without_fip_id_blocks_ssh",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{IPAddress: ip, State: "down"},
+				}},
+				wantOK: false,
+			},
+			{
+				name: "sustained_confirmed_down_with_unambiguous_primary_succeeds",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "down"},
+				}},
+				fipCard:      &provision.FloatingIP{ID: fipID, IPAddress: ip, State: "down", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"iface-1"}`)},
+				wantOK:       true,
+				wantMinReads: confirmedDownPolls,
+			},
+			{
 				name: "confirmed_on_vm_interface_with_fip_id_succeeds",
 				vmIfaces: []provision.VMInterface{{
 					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
@@ -2469,8 +2551,16 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 				}},
 				wantOK: true,
 			},
+			{
+				name: "confirmed_direct_ip_interface_succeeds",
+				vmIfaces: []provision.VMInterface{{
+					ID: "iface-direct", Type: "direct_ip", IPAddress: ip, Primary: true, State: "created",
+				}},
+				wantOK: true,
+			},
 		} {
 			t.Run(status+"/"+tc.name, func(t *testing.T) {
+				var fipReads atomic.Int32
 				cloud := &mockCloudAPI{
 					getVMFn: func(context.Context, string) (*provision.VM, error) {
 						return &provision.VM{ID: vmID, Name: "evo-app", Status: "active", PublicIP: ip}, nil
@@ -2482,6 +2572,14 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 						return &provision.VMDetail{ID: vmID, Name: "evo-app", State: "running", Interfaces: tc.vmIfaces}, nil
 					},
 					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						idx := int(fipReads.Add(1)) - 1
+						if len(tc.fipSeq) > 0 {
+							if idx >= len(tc.fipSeq) {
+								idx = len(tc.fipSeq) - 1
+							}
+							cp := *tc.fipSeq[idx]
+							return &cp, nil
+						}
 						if tc.fipCard == nil {
 							return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
 						}
@@ -2491,6 +2589,11 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 				}
 				dep, connects, uploads := newCountingMockDeployer()
 				eng, dir := newTestEngine(t, cloud, dep)
+				var tcpProbes atomic.Int32
+				eng.SSHDial = func(context.Context, string) error {
+					tcpProbes.Add(1)
+					return nil
+				}
 				opts := newDeployOpts(t, dir)
 				now := time.Now().Add(-time.Minute)
 				sf := &state.File{Version: state.CurrentVersion}
@@ -2511,20 +2614,58 @@ func TestDeploy_LegacyRecordWithoutFIPIDOrFingerprintVerifiesVMIPBeforeSSH(t *te
 					t.Fatal(err)
 				}
 
+				// Preview (--dry-run) must verify ownership before ReachSSH (0 TCP 22 on unconfirmed).
+				dryOpts := opts
+				dryOpts.DryRun = true
+				dryOpts.Yes = false
+				dryErr := eng.Deploy(context.Background(), dryOpts)
+				if tc.wantOK {
+					if dryErr != nil {
+						t.Fatalf("dry-run Deploy err = %v, want nil", dryErr)
+					}
+					if tc.wantMinReads > 0 && int(fipReads.Load()) < tc.wantMinReads {
+						t.Fatalf("dry-run GetFloatingIP calls = %d, want >= %d", fipReads.Load(), tc.wantMinReads)
+					}
+					if tcpProbes.Load() != 1 {
+						t.Fatalf("dry-run confirmed record tcpProbes = %d, want 1", tcpProbes.Load())
+					}
+					tcpProbes.Store(0)
+				} else {
+					var dryCE *clerrors.CLIError
+					if !stderrors.As(dryErr, &dryCE) || dryCE.Code != clerrors.CodeAPIError || dryCE.Details["status"] != "partial" {
+						t.Fatalf("dry-run Deploy err = %v, want API_ERROR + status=partial", dryErr)
+					}
+					if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+						t.Fatalf("dry-run unproven legacy VMIP caused TCP/SSH: tcpProbes=%d connects=%d uploads=%d", tcpProbes.Load(), connects.Load(), uploads.Load())
+					}
+				}
+
+				// Reset read sequence for confirmed deploy run.
+				fipReads.Store(0)
+
+				// Confirmed deploy must also have 0 TCP 22 on failure and clear rec.VMIP with FloatingIPUnconfirmed=true.
 				err := eng.Deploy(context.Background(), opts)
 				if tc.wantOK {
 					if err != nil {
 						t.Fatalf("Deploy err = %v, want nil", err)
 					}
+					if tc.wantMinReads > 0 && int(fipReads.Load()) < tc.wantMinReads {
+						t.Fatalf("confirmed Deploy GetFloatingIP calls = %d, want >= %d", fipReads.Load(), tc.wantMinReads)
+					}
 					if connects.Load() == 0 || uploads.Load() == 0 {
 						t.Fatalf("confirmed legacy record did not deploy: connects=%d uploads=%d", connects.Load(), uploads.Load())
 					}
 				} else {
-					if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
-						t.Fatalf("Deploy err = %v, want VM_PROVISION_FAILED", err)
+					var ce *clerrors.CLIError
+					if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+						t.Fatalf("Deploy err = %v, want API_ERROR + status=partial", err)
 					}
-					if connects.Load() != 0 || uploads.Load() != 0 {
-						t.Fatalf("unproven legacy VMIP caused SSH/upload: connects=%d uploads=%d", connects.Load(), uploads.Load())
+					if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+						t.Fatalf("unproven legacy VMIP caused TCP/SSH/upload: tcpProbes=%d connects=%d uploads=%d", tcpProbes.Load(), connects.Load(), uploads.Load())
+					}
+					rec := readActive(t, dir)
+					if rec == nil || !rec.FloatingIPUnconfirmed || rec.VMIP != "" {
+						t.Fatalf("state after failed legacy Deploy = %+v, want FloatingIPUnconfirmed=true and VMIP=\"\"", rec)
 					}
 				}
 			})
@@ -2616,8 +2757,9 @@ func TestDeploy_HeldFIPWithEmptyIPAddressRequiresIndependentConfirmation(t *test
 					t.Fatalf("confirmed empty-IP FIP did not deploy: connects=%d uploads=%d", connects.Load(), uploads.Load())
 				}
 			} else {
-				if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
-					t.Fatalf("Deploy err = %v, want VM_PROVISION_FAILED", err)
+				var ce *clerrors.CLIError
+				if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+					t.Fatalf("Deploy err = %v, want API_ERROR + status=partial", err)
 				}
 				if connects.Load() != 0 || uploads.Load() != 0 {
 					t.Fatalf("unconfirmed empty-IP FIP caused SSH/upload: connects=%d uploads=%d", connects.Load(), uploads.Load())
@@ -2713,8 +2855,9 @@ func TestDeploy_RetryAfterPreSSHFIPFailureOnLegacyRunningRecordUploadsCompose(t 
 
 			// First Deploy: FIP verification fails before SSH.
 			err = eng.Deploy(context.Background(), opts)
-			if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
-				t.Fatalf("first Deploy err = %v, want VM_PROVISION_FAILED", err)
+			var ce *clerrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+				t.Fatalf("first Deploy err = %v, want API_ERROR + status=partial", err)
 			}
 			if connects.Load() != 0 || uploads.Load() != 0 {
 				t.Fatalf("first Deploy touched SSH/upload on FIP failure: connects=%d uploads=%d", connects.Load(), uploads.Load())
@@ -2865,7 +3008,12 @@ func TestPreSSH_FIPInterfaceOwnershipRejectsDetachingAndForeignVMDetail(t *testi
 				}
 
 				if !tc.wantOK {
-					if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
+					if op == "deploy" {
+						var ce *clerrors.CLIError
+						if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+							t.Fatalf("%s err = %v, want API_ERROR + status=partial", op, err)
+						}
+					} else if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
 						t.Fatalf("%s err = %v, want VM_PROVISION_FAILED", op, err)
 					}
 					if connects.Load() != 0 || uploads.Load() != 0 {
@@ -3047,8 +3195,9 @@ func TestDeployThenDestroy_AttachConflictingOwnerRefsBlocksSSHAndFIPDelete(t *te
 				}
 
 				if !tc.wantOK {
-					if deployErr == nil || clerrors.Reason(deployErr) != clerrors.CodeVMProvisionFailed {
-						t.Fatalf("Deploy err = %v, want VM_PROVISION_FAILED", deployErr)
+					var ce *clerrors.CLIError
+					if !stderrors.As(deployErr, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+						t.Fatalf("Deploy err = %v, want API_ERROR + status=partial", deployErr)
 					}
 					if connects.Load() != 0 || uploads.Load() != 0 {
 						t.Fatalf("Deploy SSH activity = (connect:%d, upload:%d), want (0, 0)", connects.Load(), uploads.Load())
@@ -3112,5 +3261,693 @@ func TestDeployThenDestroy_AttachConflictingOwnerRefsBlocksSSHAndFIPDelete(t *te
 				}
 			})
 		}
+	}
+
+	// Existing provisioned record with populated VMIP and FloatingIPUnconfirmed=false:
+	// read-only preview must not mutate state, while a confirmed deploy failure on
+	// conflicting owner refs or detaching must clear VMIP, keep FloatingIPID, set
+	// FloatingIPUnconfirmed=true, and force subsequent destroy to run control GET
+	// with 0 DELETE FIP and cleanup_pending=true.
+	for _, tc := range []struct {
+		name      string
+		fipState  string
+		ifaceJSON string
+	}{
+		{
+			name:      "conflicting_owner_refs",
+			fipState:  "in_use",
+			ifaceJSON: `{"id":"` + ifaceID + `","vm_id":"` + vmID + `","vm":{"id":"vm-foreign-owner"}}`,
+		},
+		{
+			name:      "detaching",
+			fipState:  "detaching",
+			ifaceJSON: `{"id":"` + ifaceID + `","vm_id":"` + vmID + `","vm":{"id":"` + vmID + `"}}`,
+		},
+	} {
+		t.Run("existing_provisioned_trusted/"+tc.name, func(t *testing.T) {
+			card := provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: ip,
+				State:     tc.fipState,
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(tc.ifaceJSON),
+			}
+			var vmDeleted atomic.Bool
+			var destroyGets atomic.Int32
+			var inDestroy atomic.Bool
+			cloud := &mockCloudAPI{
+				getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+					if vmDeleted.Load() {
+						return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+					}
+					return &provision.VM{ID: id, Name: "evo-app", Status: "active", PublicIP: ip, CreatedAt: time.Now()}, nil
+				},
+				deleteVMFn: func(context.Context, string) error {
+					vmDeleted.Store(true)
+					return nil
+				},
+				getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+					return &provision.VMDetail{
+						ID: id, Name: "evo-app", State: "active",
+						Interfaces: []provision.VMInterface{{
+							ID:           ifaceID,
+							Primary:      true,
+							State:        "created",
+							FloatingIPID: fipID,
+							FloatingIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: tc.fipState},
+						}},
+					}, nil
+				},
+				getFloatingIPFn: func(_ context.Context, _ string) (*provision.FloatingIP, error) {
+					if inDestroy.Load() {
+						destroyGets.Add(1)
+					}
+					cp := card
+					return &cp, nil
+				},
+			}
+			dep, connects, uploads := newCountingMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			opts := newDeployOpts(t, dir)
+			now := time.Now().Add(-time.Minute)
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "evo-app",
+				VMIP:                  ip,
+				FloatingIPID:          fipID,
+				FloatingIPUnconfirmed: false,
+				ProjectID:             eng.Config.ProjectID,
+				Region:                eng.Config.Region,
+				SSHUser:               "ubuntu",
+				SecurityGroupID:       "sg-1",
+				ComposePath:           composePath(opts.ComposeFile),
+				ComposeHash:           "old-hash",
+				Status:                "provisioned",
+				CreatedAt:             now,
+				UpdatedAt:             now,
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Read-only preview (--dry-run) must not touch state.
+			dryOpts := opts
+			dryOpts.DryRun = true
+			dryOpts.Yes = false
+			dryErr := eng.Deploy(context.Background(), dryOpts)
+			var dryCE *clerrors.CLIError
+			if !stderrors.As(dryErr, &dryCE) || dryCE.Code != clerrors.CodeAPIError || dryCE.Details["status"] != "partial" {
+				t.Fatalf("dry-run Deploy err = %v, want API_ERROR + status=partial", dryErr)
+			}
+			beforeConfirm := readActive(t, dir)
+			if beforeConfirm == nil || beforeConfirm.VMIP != ip || beforeConfirm.FloatingIPUnconfirmed || beforeConfirm.FloatingIPID != fipID {
+				t.Fatalf("dry-run altered state: %+v", beforeConfirm)
+			}
+
+			// 2. Confirmed deploy must persist VMIP="" and FloatingIPUnconfirmed=true before returning error.
+			deployErr := eng.Deploy(context.Background(), opts)
+			var ce *clerrors.CLIError
+			if !stderrors.As(deployErr, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+				t.Fatalf("confirmed Deploy err = %v, want API_ERROR + status=partial", deployErr)
+			}
+			if connects.Load() != 0 || uploads.Load() != 0 {
+				t.Fatalf("Deploy SSH activity = (connect:%d, upload:%d), want (0, 0)", connects.Load(), uploads.Load())
+			}
+			afterDeploy := readActive(t, dir)
+			if afterDeploy == nil || afterDeploy.VMIP != "" || afterDeploy.FloatingIPID != fipID || !afterDeploy.FloatingIPUnconfirmed {
+				t.Fatalf("state after confirmed Deploy failure = %+v, want VMIP=\"\", FloatingIPID=%s, FloatingIPUnconfirmed=true", afterDeploy, fipID)
+			}
+
+			// 3. Subsequent destroy must do control GET, 0 DELETE FIP, and report cleanup_pending=true.
+			inDestroy.Store(true)
+			var dres DestroyResult
+			if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &dres}); err != nil {
+				t.Fatalf("Destroy returned unexpected error: %v", err)
+			}
+			if dres.Status != "partial" || !dres.CleanupPending {
+				t.Fatalf("Destroy result = %+v, want Status=partial and CleanupPending=true", dres)
+			}
+			if destroyGets.Load() < 1 {
+				t.Fatalf("Destroy expected control GET >= 1, got %d", destroyGets.Load())
+			}
+			cloud.mu.Lock()
+			gotDeletes := len(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if gotDeletes != 0 {
+				t.Fatalf("Destroy DeleteFloatingIP calls = %d, want 0", gotDeletes)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sfAfter.FindDeployment(vmID) == nil {
+				t.Fatalf("expected receipt preserved on disk after partial Destroy, got %+v", sfAfter.Deployments)
+			}
+		})
+	}
+}
+
+// Preview (--dry-run and non-interactive confirmation_required) for a reconciled
+// PendingEngineDeployAttempt with a populated IP must perform 0 TCP 22 probes,
+// 0 SSH connects, 0 creates/deletes, and leave state.json and its pending
+// receipt byte-identical.
+func TestDeploy_ReconciledPendingAttemptPreviewSkipsTCP22AndMutatesNothing(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000a303"
+		fipID = "00000000-0000-4000-8000-00000000f303"
+		ip    = "203.0.113.233"
+	)
+
+	for _, dryRun := range []bool{true, false} {
+		mode := "confirmation_required"
+		if dryRun {
+			mode = "dry_run"
+		}
+		t.Run(mode, func(t *testing.T) {
+			var fipCreates, fipDeletes, vmDeletes atomic.Int32
+			var vmName string
+			cloud := &mockCloudAPI{
+				listVMsInProjectFn: func(context.Context, string) ([]*provision.VM, error) {
+					return []*provision.VM{{
+						ID:                  vmID,
+						Name:                vmName,
+						CreationDescription: "attempt-fip-guard",
+						Status:              "running",
+						PublicIP:            ip,
+						CreatedAt:           time.Now(),
+					}}, nil
+				},
+				getVMFn: func(context.Context, string) (*provision.VM, error) {
+					return &provision.VM{ID: vmID, Name: vmName, Status: "running", PublicIP: ip}, nil
+				},
+				createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+					fipCreates.Add(1)
+					return nil, stderrors.New("unexpected createFloatingIP")
+				},
+				deleteFloatingIPFn: func(context.Context, string, string) error {
+					fipDeletes.Add(1)
+					return stderrors.New("unexpected deleteFloatingIP")
+				},
+				deleteVMFn: func(context.Context, string) error {
+					vmDeletes.Add(1)
+					return stderrors.New("unexpected deleteVM")
+				},
+			}
+			dep, connects, uploads := newCountingMockDeployer()
+			eng, dir := newTestEngine(t, cloud, dep)
+			vmName = eng.deployVMName()
+			var tcpProbes atomic.Int32
+			eng.SSHDial = func(context.Context, string) error {
+				tcpProbes.Add(1)
+				return nil
+			}
+			opts := newDeployOpts(t, dir)
+			opts.DryRun = dryRun
+			opts.Yes = false
+			opts.NonInteractive = true
+
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
+				Description:  "attempt-fip-guard",
+				ProjectID:    eng.Config.ProjectID,
+				VMName:       vmName,
+				FloatingIPID: fipID,
+				FloatingIP:   ip,
+				Region:       testZoneID,
+				SSHUser:      "ubuntu",
+				ComposePath:  composePath(opts.ComposeFile),
+				ComposeHash:  "old-hash",
+				StartedAt:    time.Now().Add(-time.Minute),
+			}, eng.Maker())
+			statePath := state.DefaultPath(dir)
+			if err := state.Write(statePath, sf); err != nil {
+				t.Fatal(err)
+			}
+			beforeBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = eng.Deploy(context.Background(), opts)
+			if dryRun {
+				if err != nil {
+					t.Fatalf("dry-run Deploy err = %v, want nil", err)
+				}
+			} else if clerrors.Reason(err) != clerrors.CodeConfirmationRequired {
+				t.Fatalf("preview Deploy err = %v, want CONFIRMATION_REQUIRED", err)
+			}
+			if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+				t.Fatalf("preview dialed/connected: tcpProbes=%d connects=%d uploads=%d, want 0/0/0",
+					tcpProbes.Load(), connects.Load(), uploads.Load())
+			}
+			if cloud.createCalled || vmDeletes.Load() != 0 || fipCreates.Load() != 0 || fipDeletes.Load() != 0 {
+				t.Fatalf("preview mutated cloud: createVM=%v deleteVM=%d fipCreates=%d fipDeletes=%d",
+					cloud.createCalled, vmDeletes.Load(), fipCreates.Load(), fipDeletes.Load())
+			}
+			afterBytes, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(afterBytes) != string(beforeBytes) {
+				t.Fatalf("state.json changed on preview:\nbefore=%s\nafter=%s", beforeBytes, afterBytes)
+			}
+		})
+	}
+}
+
+// Numeric interface.id on a floating IP card (even with matching vm.id) must be
+// rejected by OwnerRefsConsistentWithVM, ConfirmedOnVM, and unconfirmedFIPDeletable:
+// legacy Deploy stops with API_ERROR/partial and 0 TCP/SSH/Upload, and first
+// Destroy runs a control GET with 0 DELETE FIP while keeping the receipt.
+func TestDeployThenDestroy_NumericInterfaceIDRejectedBeforeSSHAndDelete(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-00000000a981"
+		fipID   = "00000000-0000-4000-8000-00000000f981"
+		ifaceID = "00000000-0000-4000-8000-00000000c981"
+		ip      = "203.0.113.198"
+	)
+
+	var vmDeleted atomic.Bool
+	var inDestroy atomic.Bool
+	var destroyGets atomic.Int32
+	var fipDeletes atomic.Int32
+	cloud := &mockCloudAPI{
+		getVMFn: func(context.Context, string) (*provision.VM, error) {
+			if vmDeleted.Load() {
+				return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+			}
+			return &provision.VM{ID: vmID, Name: "evo-app", Status: "running", PublicIP: ip}, nil
+		},
+		getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+			if vmDeleted.Load() {
+				return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+			}
+			return &provision.VMDetail{
+				ID:    vmID,
+				Name:  "evo-app",
+				State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID:         ifaceID,
+					IPAddress:  "10.0.0.18",
+					Primary:    true,
+					State:      "created",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "in_use"},
+				}},
+			}, nil
+		},
+		getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+			if inDestroy.Load() {
+				destroyGets.Add(1)
+			}
+			return &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: ip,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":12345}`),
+			}, nil
+		},
+		deleteVMFn: func(context.Context, string) error {
+			vmDeleted.Store(true)
+			return nil
+		},
+		deleteFloatingIPFn: func(context.Context, string, string) error {
+			fipDeletes.Add(1)
+			return nil
+		},
+	}
+
+	dep, connects, uploads := newCountingMockDeployer()
+	eng, dir := newTestEngine(t, cloud, dep)
+	var tcpProbes atomic.Int32
+	eng.SSHDial = func(context.Context, string) error {
+		tcpProbes.Add(1)
+		return nil
+	}
+	opts := newDeployOpts(t, dir)
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:                    vmID,
+		VMID:                  vmID,
+		VMName:                "evo-app",
+		VMIP:                  ip,
+		FloatingIPID:          fipID,
+		FloatingIPUnconfirmed: false,
+		ProjectID:             eng.Config.ProjectID,
+		Region:                testZoneID,
+		SSHUser:               "ubuntu",
+		Status:                "provisioned",
+		ComposePath:           composePath(opts.ComposeFile),
+		CreatedAt:             time.Now().Add(-time.Minute),
+		UpdatedAt:             time.Now().Add(-time.Minute),
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	err := eng.Deploy(context.Background(), opts)
+	var ce *clerrors.CLIError
+	if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || ce.Details["status"] != "partial" {
+		t.Fatalf("Deploy err = %v, want API_ERROR + status=partial", err)
+	}
+	if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+		t.Fatalf("numeric interface.id allowed SSH activity: tcp=%d connects=%d uploads=%d, want 0/0/0",
+			tcpProbes.Load(), connects.Load(), uploads.Load())
+	}
+	afterDeploy := readActive(t, dir)
+	if afterDeploy == nil || !afterDeploy.FloatingIPUnconfirmed || afterDeploy.VMIP != "" || afterDeploy.FloatingIPID != fipID {
+		t.Fatalf("state after Deploy = %+v, want FloatingIPUnconfirmed=true VMIP=\"\" FloatingIPID=%s", afterDeploy, fipID)
+	}
+
+	inDestroy.Store(true)
+	var res DestroyResult
+	_ = eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &res})
+	if destroyGets.Load() < 1 {
+		t.Fatalf("Destroy control GETs = %d, want >= 1", destroyGets.Load())
+	}
+	if fipDeletes.Load() != 0 {
+		t.Fatalf("Destroy sent %d DELETE FIP calls on numeric interface.id, want 0", fipDeletes.Load())
+	}
+	afterDestroy := readActive(t, dir)
+	if afterDestroy == nil || !afterDestroy.FloatingIPUnconfirmed || afterDestroy.FloatingIPID != fipID {
+		t.Fatalf("state after Destroy = %+v, want preserved receipt with FloatingIPUnconfirmed=true FloatingIPID=%s", afterDestroy, fipID)
+	}
+}
+
+// Empty fip.IPAddress resolution must inspect strictly the single explicit
+// primary interface and match ResolvedFloatingIPID(). A secondary interface
+// carrying another floating IP (flat floating_ip_id=B, empty nested
+// floating_ip.id, non-empty IP) must never be borrowed for FIP A; positive
+// confirmation on the primary interface continues to succeed.
+func TestConfirmFIPAddress_EmptyFIPAddressStrictPrimaryOnly(t *testing.T) {
+	const (
+		vmID           = "00000000-0000-4000-8000-00000000a985"
+		fipA           = "00000000-0000-4000-8000-00000000f985"
+		fipB           = "00000000-0000-4000-8000-00000000f986"
+		ifacePrimary   = "00000000-0000-4000-8000-00000000c985"
+		ifaceSecondary = "00000000-0000-4000-8000-00000000c986"
+		goodIP         = "203.0.113.185"
+		wrongIP        = "198.51.100.186"
+	)
+
+	twoIfaceNegativeDetail := func() *provision.VMDetail {
+		return &provision.VMDetail{
+			ID:    vmID,
+			Name:  "evo-app",
+			State: "running",
+			Interfaces: []provision.VMInterface{
+				{
+					ID:           ifacePrimary,
+					IPAddress:    "10.0.0.10",
+					Primary:      true,
+					State:        "created",
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipA, IPAddress: "", State: "in_use"},
+				},
+				{
+					ID:           ifaceSecondary,
+					IPAddress:    "10.0.0.11",
+					Primary:      false,
+					State:        "created",
+					FloatingIPID: fipB,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: "", IPAddress: wrongIP, State: "in_use"},
+				},
+			},
+		}
+	}
+
+	t.Run("negative_two_interfaces_never_borrows_secondary_ip", func(t *testing.T) {
+		if ip, err := confirmFIPAddressInDetail(twoIfaceNegativeDetail(), vmID, fipA, "", false); err == nil || clerrors.Reason(err) != clerrors.CodeAPIError || ip != "" {
+			t.Fatalf("confirmFIPAddressInDetail = (%q, %v), want empty IP + API_ERROR", ip, err)
+		}
+
+		// Mismatched flat floating_ip_id on primary (with empty nested floating_ip.id) must also fail.
+		mismatchedFlatPrimary := &provision.VMDetail{
+			ID:    vmID,
+			Name:  "evo-app",
+			State: "running",
+			Interfaces: []provision.VMInterface{{
+				ID:           ifacePrimary,
+				IPAddress:    "10.0.0.10",
+				Primary:      true,
+				State:        "created",
+				FloatingIPID: fipB,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: "", IPAddress: wrongIP, State: "in_use"},
+			}},
+		}
+		if ip, err := confirmFIPAddressInDetail(mismatchedFlatPrimary, vmID, fipA, "", false); err == nil || clerrors.Reason(err) != clerrors.CodeAPIError || ip != "" {
+			t.Fatalf("confirmFIPAddressInDetail(mismatched flat primary) = (%q, %v), want empty IP + API_ERROR", ip, err)
+		}
+
+		for _, mode := range []string{"fresh_deploy_waitBootFIP", "recover_existing_vm"} {
+			t.Run(mode, func(t *testing.T) {
+				cloud := &mockCloudAPI{
+					createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+						return &provision.FloatingIP{ID: fipA, Name: "fip-" + vmID, IPAddress: "", State: "available"}, nil
+					},
+					createVMFn: func(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
+						return &provision.VM{ID: vmID, Name: "evo-app", Status: "creating"}, nil
+					},
+					getVMFn: func(context.Context, string) (*provision.VM, error) {
+						return &provision.VM{ID: vmID, Name: "evo-app", Status: "active"}, nil
+					},
+					getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+						return twoIfaceNegativeDetail(), nil
+					},
+					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						return &provision.FloatingIP{
+							ID:        fipA,
+							IPAddress: "",
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + ifacePrimary + `"}`),
+						}, nil
+					},
+				}
+				dep, connects, uploads := newCountingMockDeployer()
+				eng, dir := newTestEngine(t, cloud, dep)
+				var tcpProbes atomic.Int32
+				eng.SSHDial = func(context.Context, string) error {
+					tcpProbes.Add(1)
+					return nil
+				}
+				opts := newDeployOpts(t, dir)
+				if mode == "recover_existing_vm" {
+					sf := &state.File{Version: state.CurrentVersion}
+					sf.UpsertDeployment(state.DeploymentRecord{
+						ID:                    vmID,
+						VMID:                  vmID,
+						VMName:                "evo-app",
+						VMIP:                  "",
+						FloatingIPID:          fipA,
+						FloatingIPUnconfirmed: true,
+						ProjectID:             eng.Config.ProjectID,
+						Region:                testZoneID,
+						SSHUser:               "ubuntu",
+						Status:                "provisioned",
+						ComposePath:           composePath(opts.ComposeFile),
+						CreatedAt:             time.Now().Add(-time.Minute),
+						UpdatedAt:             time.Now().Add(-time.Minute),
+					})
+					if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				err := eng.Deploy(context.Background(), opts)
+				var ce *clerrors.CLIError
+				if !stderrors.As(err, &ce) || ce.Code != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || ce.Details["status"] != "partial" {
+					t.Fatalf("Deploy err = %v (exit %d), want API_ERROR (exit 5) + status=partial", err, clerrors.ExitCode(err))
+				}
+				if tcpProbes.Load() != 0 || connects.Load() != 0 || uploads.Load() != 0 {
+					t.Fatalf("SSH activity = (tcp:%d connect:%d upload:%d), want 0/0/0", tcpProbes.Load(), connects.Load(), uploads.Load())
+				}
+				rec := readActive(t, dir)
+				if rec == nil || rec.VMIP != "" || rec.FloatingIPID != fipA || !rec.FloatingIPUnconfirmed {
+					t.Fatalf("state after Deploy = %+v, want VMIP=\"\" FloatingIPID=%s FloatingIPUnconfirmed=true", rec, fipA)
+				}
+			})
+		}
+	})
+
+	t.Run("positive_primary_confirms_expected_fip_address", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			flatID   string
+			nestedID string
+		}{
+			{"nested_id", fipA, fipA},
+			{"flat_id_only", fipA, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				detail := &provision.VMDetail{
+					ID:    vmID,
+					Name:  "evo-app",
+					State: "running",
+					Interfaces: []provision.VMInterface{
+						{
+							ID:           ifaceSecondary,
+							IPAddress:    "10.0.0.11",
+							Primary:      false,
+							State:        "created",
+							FloatingIPID: fipB,
+							FloatingIP:   &provision.IfaceFloatingIP{ID: "", IPAddress: wrongIP, State: "in_use"},
+						},
+						{
+							ID:           ifacePrimary,
+							IPAddress:    "10.0.0.10",
+							Primary:      true,
+							State:        "created",
+							FloatingIPID: tc.flatID,
+							FloatingIP:   &provision.IfaceFloatingIP{ID: tc.nestedID, IPAddress: goodIP, State: "in_use"},
+						},
+					},
+				}
+				cloud := &mockCloudAPI{
+					getVMFn: func(context.Context, string) (*provision.VM, error) {
+						return &provision.VM{ID: vmID, Name: "evo-app", Status: "active"}, nil
+					},
+					getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+						return detail, nil
+					},
+					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						return &provision.FloatingIP{
+							ID:        fipA,
+							IPAddress: "",
+							State:     "in_use",
+							VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+							Interface: json.RawMessage(`{"id":"` + ifacePrimary + `"}`),
+						}, nil
+					},
+				}
+				dep, connects, uploads := newCountingMockDeployer()
+				eng, dir := newTestEngine(t, cloud, dep)
+				opts := newDeployOpts(t, dir)
+				sf := &state.File{Version: state.CurrentVersion}
+				sf.UpsertDeployment(state.DeploymentRecord{
+					ID:                    vmID,
+					VMID:                  vmID,
+					VMName:                "evo-app",
+					VMIP:                  "",
+					FloatingIPID:          fipA,
+					FloatingIPUnconfirmed: true,
+					ProjectID:             eng.Config.ProjectID,
+					Region:                testZoneID,
+					SSHUser:               "ubuntu",
+					Status:                "provisioned",
+					ComposePath:           composePath(opts.ComposeFile),
+					CreatedAt:             time.Now().Add(-time.Minute),
+					UpdatedAt:             time.Now().Add(-time.Minute),
+				})
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+				if err := eng.Deploy(context.Background(), opts); err != nil {
+					t.Fatalf("Deploy err = %v, want nil", err)
+				}
+				if connects.Load() == 0 || uploads.Load() == 0 {
+					t.Fatalf("expected SSH deploy activity, got connect=%d upload=%d", connects.Load(), uploads.Load())
+				}
+				rec := readActive(t, dir)
+				if rec == nil || rec.VMIP != goodIP || rec.FloatingIPID != fipA || rec.FloatingIPUnconfirmed {
+					t.Fatalf("state after positive Deploy = %+v, want VMIP=%s FloatingIPID=%s FloatingIPUnconfirmed=false", rec, goodIP, fipA)
+				}
+			})
+		}
+	})
+}
+
+// When FloatingIPUnconfirmed=true and the cloud card has an empty
+// IPAddress="" (even if state=in_use and VM matches) or an IPAddress that
+// disagrees with rec.VMIP, unconfirmedFIPDeletable must refuse auto-delete
+// (0 DELETE FIP) and keep the receipt on disk.
+func TestDestroy_UnconfirmedFIP_EmptyOrMismatchedIPBlocksDelete(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000e511"
+		fipID = "00000000-0000-4000-8000-00000000f511"
+	)
+	for _, tc := range []struct {
+		name          string
+		recIP         string
+		recExpectedIP string
+		cardIP        string
+		cardState     string
+		cardBoundToVM bool
+	}{
+		{"in_use_our_vm_empty_ip_and_empty_rec_vmip", "", "", "", "in_use", true},
+		{"in_use_our_vm_empty_ip_with_rec_vmip", "203.0.113.214", "", "", "in_use", true},
+		{"in_use_our_vm_mismatched_ip", "203.0.113.214", "", "203.0.113.215", "in_use", true},
+		{"in_use_our_vm_mismatched_expected_vmip", "", "203.0.113.214", "203.0.113.215", "in_use", true},
+		{"available_mismatched_expected_vmip", "", "203.0.113.214", "203.0.113.215", "available", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deleted atomic.Bool
+			cloud := &mockCloudAPI{
+				getVMFn: func(context.Context, string) (*provision.VM, error) {
+					if deleted.Load() {
+						return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+					}
+					return &provision.VM{ID: vmID, Name: "evo-app", Status: "active"}, nil
+				},
+				deleteVMFn: func(context.Context, string) error {
+					deleted.Store(true)
+					return nil
+				},
+				getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+					f := &provision.FloatingIP{
+						ID:        fipID,
+						IPAddress: tc.cardIP,
+						State:     tc.cardState,
+					}
+					if tc.cardBoundToVM {
+						f.VM = json.RawMessage(`{"id":"` + vmID + `"}`)
+					}
+					return f, nil
+				},
+			}
+			eng, dir := newTestEngine(t, cloud, newMockDeployer())
+			now := time.Now().Add(-time.Minute)
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "evo-app",
+				VMIP:                  tc.recIP,
+				ExpectedVMIP:          tc.recExpectedIP,
+				FloatingIPID:          fipID,
+				FloatingIPUnconfirmed: true,
+				ProjectID:             eng.Config.ProjectID,
+				SSHUser:               "ubuntu",
+				Status:                "provisioned",
+				CreatedAt:             now,
+				UpdatedAt:             now,
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			var res DestroyResult
+			if err := eng.Destroy(context.Background(), DestroyOptions{Force: true, Result: &res}); err != nil {
+				t.Fatalf("Destroy returned unexpected error: %v", err)
+			}
+			if res.Status != "partial" || !res.CleanupPending {
+				t.Fatalf("Destroy result = %+v, want partial with CleanupPending=true", res)
+			}
+			cloud.mu.Lock()
+			gotDeletes := len(cloud.deletedFIPs)
+			cloud.mu.Unlock()
+			if gotDeletes != 0 {
+				t.Fatalf("DeleteFloatingIP calls = %d, want 0", gotDeletes)
+			}
+			sfAfter, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sfAfter.FindDeployment(vmID) == nil {
+				t.Fatalf("receipt was removed despite unconfirmed empty/mismatched IP")
+			}
+		})
 	}
 }

@@ -163,7 +163,15 @@ func (f *deployAccessTransport) RoundTrip(req *http.Request) (*http.Response, er
 		if st == "" {
 			st = "active"
 		}
-		result = map[string]any{"id": deployRealVM, "name": "web", "state": st, "description": f.lastDesc}
+		result = map[string]any{
+			"id":          deployRealVM,
+			"name":        "web",
+			"state":       st,
+			"description": f.lastDesc,
+			"interfaces": []map[string]any{
+				{"id": "00000000-0000-4000-8000-000000000102", "primary": true, "type": "regular"},
+			},
+		}
 	default:
 		if req.Method != http.MethodGet && req.Method != http.MethodHead {
 			return nil, fmt.Errorf("unexpected write to %s", req.URL.Path)

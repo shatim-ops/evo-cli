@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // Constants of the contract B-1, section 1, from the login table of evo
@@ -386,7 +387,7 @@ func (w *World) Browser(authURL string) ([]int, error) {
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusFound {
-		return nil, fmt.Errorf("authorize: %d", resp.StatusCode)
+		return nil, fmt.Errorf(i18n.T("authorize: %d", "авторизация: HTTP %d"), resp.StatusCode)
 	}
 	cb := resp.Header.Get("Location")
 	var targets []string
