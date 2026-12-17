@@ -189,7 +189,7 @@ func TestDeployApply_ContinuationPreviewParity_ProjectAndUserKeys(t *testing.T) 
 			}
 
 			// Start creation with wait=false so the plan binds to the existing VM.
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			step1Raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, "wait": false})
 			step1Reply, _ := roDecode(t, step1Raw)
 			if step1Reply.isErr || parseObject(step1Reply.text)["status"] != "creating" {

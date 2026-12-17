@@ -430,7 +430,7 @@ func TestDeployDryRunKeepsV11Keys(t *testing.T) {
 			t.Errorf("%s: %v in v1.1, %v now", k, v11[k], now[k])
 		}
 	}
-	mcp := stdioDetails(t, parityServers(t).stdio, "deploy", map[string]any{})
+	mcp := stdioDetails(t, newParityServer(), "deploy", map[string]any{})
 	stripValidatedDeployPreviewToken(t, mcp)
 	if !reflect.DeepEqual(now, mcp) {
 		t.Errorf("details ≠ MCP deploy: %s", valueDiff(now, mcp))
