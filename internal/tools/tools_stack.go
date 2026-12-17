@@ -2168,6 +2168,10 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		out["next"] = i18n.T("Show the user the steps and the cost; creating the stack (stack_apply) needs a server without --read-only.",
 			"Покажите пользователю шаги и стоимость; создать стек (stack_apply) может только сервер без --read-only.")
 	}
+	accessWarning := stackVMAccessWarning(ctx, job)
+	if accessWarning != "" && !s.readOnly {
+		out["next"] = accessWarning
+	}
 	// message, the field of 1.2, says the same until 2.0 (--json is kept
 	// within a major, RELEASING).
 	out["message"] = out["next"]
@@ -2183,6 +2187,9 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		out["warning"] = i18n.Tf("%d earlier job(s) for stack %q still hold resources — applying THIS plan will create DUPLICATES. Whether to destroy them first (stack_destroy) — ask the person.",
 			"прежних заданий стека %[2]q с ресурсами: %[1]d — выполнение ЭТОГО плана создаст ДУБЛИ. Удалять ли их сначала (evo stack destroy) — спросите человека.", len(orphans), m.Name)
 		out["existing_jobs"] = orphans
+	}
+	if accessWarning != "" {
+		out["warning"] = strings.TrimSpace(accessWarning + " " + stringArg(out, "warning"))
 	}
 	return toJSON(out), false
 }
@@ -2541,6 +2548,22 @@ func (s *Registry) normalizeManifest(ctx context.Context, m *stack.Manifest) ([]
 	return notes, flavor, nil
 }
 
+// The stack manifest cannot supply the owner's login credentials. HTTP
+// cannot deliver a server-local key or password to the VM owner, even
+// with secret export enabled. Reconciliation and an accepted VM need
+// no new login method.
+func stackVMAccessWarning(ctx context.Context, job *stack.Job) string {
+	if vmAccessModeOf(ctx) == VMAccessHTTP {
+		for _, st := range job.Steps {
+			if st.Tool == "provision" && st.Status == "pending" && !stepMade(st) && !st.UnknownOutcome && !st.AmbiguousOutcome {
+				return i18n.T("This stack needs a new VM. The manifest cannot supply the owner's login method over HTTP. Review the cost and apply or resume the job locally after approval.",
+					"Стеку нужна новая ВМ. Манифест не позволяет передать способ входа владельца через HTTP. Проверьте стоимость и после согласования запустите или продолжите задание локально.")
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Plan, error) {
 	id := stringArg(args, "job_id")
 	if id == "" {
@@ -2560,6 +2583,10 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 	if err := s.checkStackJobVMKeys(ctx, job); err != nil {
 		return nil, err
 	}
+	accessWarning := stackVMAccessWarning(ctx, job)
+	if confirmed, _ := args["confirmed"].(bool); confirmed && accessWarning != "" {
+		return nil, clierrors.New(clierrors.CodeConfigInvalid, accessWarning, "")
+	}
 	// The preview is built for the question only: its price reads what a
 	// consented call does not need.
 	previewOf := func(ctx context.Context) (map[string]any, error) {
@@ -2570,6 +2597,9 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		will := map[string]any{"will_create": create}
 		keys := []string{"will_create"}
 		var warnings []string
+		if accessWarning != "" {
+			warnings = append(warnings, accessWarning)
+		}
 		if len(finish) > 0 {
 			will["will_finish"] = finish
 			keys = append(keys, "will_finish")
@@ -2628,6 +2658,9 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		}
 		if err := s.checkStackJobVMKeys(ctx, job); err != nil {
 			return errResult(err), true
+		}
+		if warning := stackVMAccessWarning(ctx, job); warning != "" {
+			return errResult(clierrors.New(clierrors.CodeConfigInvalid, warning, "")), true
 		}
 		// Done before this call: the call creates nothing, and its answer
 		// says so, as the question does — a call sent with confirmed at
@@ -2955,13 +2988,17 @@ const jobLockWait = time.Minute
 // stack_status is a read-only poll, and advancing a planned job would create
 // every billable step without the user's approval (QA 15.10.2026, C1).
 func (s *Registry) crankJob(ctx context.Context, id string) (*stack.Job, error) {
-	unlock, err := s.lockJob(id)
-	if err != nil {
-		return nil, err
+	dryRun := isDryRun(ctx)
+	if !dryRun {
+		unlock, err := s.lockJob(id)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 	}
-	defer unlock()
 	var job *stack.Job
-	if s.projectBound {
+	var err error
+	if s.projectBound || dryRun {
 		job, err = s.loadJob(id)
 	} else {
 		job, err = stack.LoadJob(id)
@@ -2975,11 +3012,14 @@ func (s *Registry) crankJob(ctx context.Context, id string) (*stack.Job, error) 
 		}
 		ctx = withCallProject(ctx, job.ProjectID)
 	}
-	if job.Running() && !s.readOnly {
+	if job.Running() && !s.readOnly && !dryRun {
 		if !s.projectBound {
 			if err := s.checkJobProject(job); err != nil {
 				return nil, err
 			}
+		}
+		if stackVMAccessWarning(ctx, job) != "" {
+			return job, nil
 		}
 		// The operations of a job of the server's project (checkJobProject)
 		// were started by evo's own create calls there, maybe before this
@@ -3048,6 +3088,12 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 			return errResult(err), true
 		}
 		maps.Copy(shown, job.Passwords())
+		if isDryRun(ctx) {
+			out := compact(job)
+			out["note"] = i18n.T("Snapshot only (--dry-run). This call did not advance or save the job.",
+				"Только просмотр (--dry-run). Этот вызов не продвинул и не сохранил задание.")
+			return toJSON(out), false
+		}
 		if job.Planned() {
 			out := compact(job)
 			out["note"] = i18n.T("Not started: call stack_apply with this job_id after the user approved the plan. stack_status only reports progress.",
@@ -3063,6 +3109,11 @@ func (s *Registry) handleStackStatus(ctx context.Context, args map[string]any) (
 				"The cloud goes on with the steps already started; a server without --read-only advances the job when it polls it.",
 				"Не продвинуто: этот сервер работает с --read-only и не исполняет согласий, включая данное stack_apply. "+
 					"Начатые шаги облако продолжает; сервер без --read-only продвинет задание при опросе.")
+			return toJSON(out), false
+		}
+		if warning := stackVMAccessWarning(ctx, job); warning != "" {
+			out := compact(job)
+			out["warning"] = warning
 			return toJSON(out), false
 		}
 		rem := time.Until(deadline)
