@@ -33,6 +33,8 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 )
 
@@ -1901,4 +1903,60 @@ func TestStackPlanAndApply_DSA_CLIAndMCPParity(t *testing.T) {
 			t.Errorf("positive control made cloud writes: %v", writes)
 		}
 	})
+}
+
+type localKeyCloud struct{ provision.CloudAPI }
+
+func (c localKeyCloud) GetImage(ctx context.Context, id string) (*provision.ImageDetail, error) {
+	image, err := c.CloudAPI.GetImage(ctx, id)
+	if err == nil {
+		image.Public = true
+	}
+	return image, err
+}
+
+func TestProvision_LocalDSAKeyRefusedBeforeWrites(t *testing.T) {
+	for _, surface := range []string{"cli", "stdio", "allow_project"} {
+		t.Run(surface, func(t *testing.T) {
+			w, fake := withJSONWorld(t)
+			if _, _, err := loadOrGenerateSSHKey(w.dir); err != nil {
+				t.Fatal(err)
+			}
+			pub := images.SSHKeyAlgoDSA + " " + real1024DSAPubBlobB64 + " local-fixture-comment\n"
+			if err := os.WriteFile(filepath.Join(config.DataDir(w.dir), "id_ed25519.pub"), []byte(pub), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var response string
+			if surface == "cli" {
+				code, out, errOut := runCLI(t, "", "vm", "create", "local-key", "--yes", "--json")
+				response = out + errOut
+				if code != clerrors.ExitAuth {
+					t.Errorf("exit %d, want %d", code, clerrors.ExitAuth)
+				}
+			} else {
+				s := mcp.New(func(opts map[string]any) (*engine.Engine, error) {
+					e, err := toolEngine(opts)
+					if err == nil {
+						e.Cloud = localKeyCloud{e.Cloud}
+					}
+					return e, err
+				}, "test")
+				declareStateDir(s)
+				if surface == "allow_project" {
+					s.SetProjectPolicy(projectscope.New([]string{pvProject}))
+				}
+				answer, raw, failed := callStdioMCPTool(t, s, "provision", map[string]any{"name": "local-key", "confirmed": true})
+				response = raw
+				if !failed || answer["reason"] != clerrors.CodeConfigInvalid {
+					t.Errorf("MCP error %t, reason %v", failed, answer["reason"])
+				}
+			}
+			if !strings.Contains(response, clerrors.CodeConfigInvalid) || !strings.Contains(response, "ssh-dss") || strings.Contains(response, "local-fixture-comment") {
+				t.Error("expected a safe SSH key diagnostic")
+			}
+			if writes := fake.takeWrites(); len(writes) != 0 {
+				t.Errorf("cloud writes %d, want zero", len(writes))
+			}
+		})
+	}
 }
