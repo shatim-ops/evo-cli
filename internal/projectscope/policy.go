@@ -52,6 +52,12 @@ func SameResourceID(a, b string) bool {
 	return ca != "" && ca == cb
 }
 
+// SameExactID compares non-empty identifiers literally except for the case
+// of valid UUIDs. Padding in a card or stored receipt is significant.
+func SameExactID(a, b string) bool {
+	return a != "" && (a == b || IsNonZeroUUID(a) && IsNonZeroUUID(b) && strings.EqualFold(a, b))
+}
+
 // ValidResourceID trims leading/trailing ASCII spaces and rejects empty/blank
 // values, embedded whitespace, slashes, control characters (including newlines,
 // tabs, and Unicode line/paragraph separators), the all-zero nil UUID, and
