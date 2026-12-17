@@ -4934,11 +4934,19 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 	}
 	statePath := state.DefaultPath(eng.StateDir)
+	matchesProject := func(recorded string) bool {
+		// A stack delegates cleanup against its saved project binding. A
+		// different spelling still requires a separate absence check there.
+		if stackDestroyCleanupOf(ctx) != nil {
+			return recorded == projectID
+		}
+		return projectscope.SameExactID(recorded, projectID)
+	}
 	// A VM another key recorded: its 404 is no proof it is gone, and the
-	// refusal comes before the question (L3, «Риск» 43). A record of
-	// another project is the project rule's below: it names the project.
+	// refusal comes before the question. A record of another project is
+	// checked below, where the refusal names the project.
 	if vmID != "" && (target != nil || !s.projectBound) {
-		if recorded, rec := recordedVM(statePath, vmID); recorded && (rec.ProjectID == "" || projectscope.SameExactID(rec.ProjectID, projectID)) {
+		if recorded, rec := recordedVM(statePath, vmID); recorded && (rec.ProjectID == "" || matchesProject(rec.ProjectID)) {
 			if err := eng.VisibleToThisKey(ctx, rec); err != nil {
 				if s.projectBound && clierrors.Reason(err) != clierrors.CodeAPIError {
 					return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
@@ -4970,7 +4978,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		recProject := rec.ProjectID
 		// A record of another project: GET /vms/{id} carries no project, so
 		// its 404 does not prove the VM is gone (ревью Fable на #81).
-		if recorded && recProject != "" && !projectscope.SameExactID(recProject, projectID) {
+		if recorded && recProject != "" && !matchesProject(recProject) {
 			return nil, clierrors.New(clierrors.CodeConfigInvalid,
 				i18n.Tf("VM %s is recorded for another project than the active one; nothing was deleted and its record is kept", "ВМ %s записана для другого проекта, не для активного; ничего не удалено, запись сохранена", vmID),
 				i18n.T("Switch to the record's project ('evo project use <id>' or CLOUDRU_PROJECT_ID) and call destroy again.", "Переключитесь на проект записи ('evo project use <id>' или CLOUDRU_PROJECT_ID) и повторите destroy."))
@@ -4984,7 +4992,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if err != nil {
 					return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 				}
-				if !projectscope.SameExactID(engine.RecordedCleanupProject(sf, &rec), projectID) {
+				if !matchesProject(engine.RecordedCleanupProject(sf, &rec)) {
 					return nil, clierrors.New(clierrors.CodeConfigInvalid,
 						i18n.T("The VM is not visible and its project cannot be verified from the saved record.", "ВМ не видна, и по сохранённой записи нельзя проверить её проект."),
 						i18n.T("Ask the person to check the original project and profile. The cleanup receipt is kept.", "Попросите пользователя сверить исходные проект и профиль. Квитанция уборки сохранена."))
@@ -5202,7 +5210,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		hasResolution, otherMaker := false, false
 		for _, d := range sf.Deployments {
 			if sameResourceID(d.VMID, target.ID) {
-				if d.ProjectID != "" && !projectscope.SameExactID(d.ProjectID, projectID) {
+				if d.ProjectID != "" && !matchesProject(d.ProjectID) {
 					if s.projectBound {
 						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
 					}
