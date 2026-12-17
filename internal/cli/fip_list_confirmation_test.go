@@ -48,10 +48,22 @@ func TestDeployUpdateFloatingIPList(t *testing.T) {
 			cleanReads int32
 		}{
 			{"cli", 0}, {"cli_recheck", 1}, {"cli_before_create", 2},
-			{"cli_token", 1}, {"stdio", 1},
+			{"cli_token", 1}, {"stdio", 1}, {"stdio_attached", 1},
 		} {
 			t.Run(tc.surface+"/"+cause, func(t *testing.T) {
 				rt := stubDeployUpdateList(t, cause, tc.cleanReads)
+				if tc.surface == "stdio_attached" {
+					// The VM card alone cannot replace a failed list lookup.
+					rt.vmDetailResp = func(int32) (int, any) {
+						return http.StatusOK, map[string]any{
+							"id": parityVM, "name": "web", "state": "active",
+							"interfaces": []any{map[string]any{
+								"id": rt.primaryIface, "primary": true, "type": "regular", "state": "created",
+								"floating_ip": map[string]any{"id": parityRecordedFIP, "name": "external", "ip_address": "203.0.113.12", "state": "in_use"},
+							}},
+						}
+					}
+				}
 				checkUpdate := func(p map[string]any) {
 					t.Helper()
 					creates, _ := p["creates"].([]any)
@@ -59,7 +71,7 @@ func TestDeployUpdateFloatingIPList(t *testing.T) {
 						t.Fatalf("expected a deploy update creating only a floating IP, got update=%v creates=%v", p["update"], creates)
 					}
 				}
-				if tc.surface == "stdio" {
+				if tc.surface == "stdio" || tc.surface == "stdio_attached" {
 					srv := mcp.New(toolEngine, "test")
 					declareStateDir(srv)
 					prev, _, failed := callStdioMCPTool(t, srv, "deploy", map[string]any{})
