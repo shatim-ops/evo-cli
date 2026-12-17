@@ -462,6 +462,11 @@ func isAuthLookupErr(err error) bool {
 	return r == clerrors.CodeAuthRequired || r == clerrors.CodeAuthFailed || r == clerrors.CodeAuthExpired
 }
 
+// A failed list cannot establish that the choice changed after consent.
+func failedFIPLookup(err error) bool {
+	return provision.IsIncompleteList(err) || isAuthLookupErr(err) || clerrors.Reason(err) == clerrors.CodeAPIError
+}
+
 // checkDeployFIPConsent symmetrically verifies that the current floating IP
 // choice and unresolved-receipt prompt (LostFIPAsk) match the consent captured
 // at preview time, refusing unchecked lists when a prior choice was pinned.
@@ -469,7 +474,7 @@ func checkDeployFIPConsent(ctx context.Context, fip BootFIPPreview, approvedLost
 	if err, fatal := AsAmbiguousFIPBinding(fip.Err); fatal {
 		return err
 	}
-	if !fip.Checked && isAuthLookupErr(fip.Err) {
+	if !fip.Checked && failedFIPLookup(fip.Err) {
 		return fip.Err
 	}
 	actualAskSig := LostFIPAskSig(fip.Ask)

@@ -343,11 +343,25 @@ func checkD135WindowsPublicVMScope(body string) error {
 }
 
 // TestDocs_D135_WindowsPublicVMScopeConsistent checks that user-facing docs
-// (README, release notes, changelog fragment) agree with D135 and RELEASING.md
+// (README, guide, release notes, changelog fragment) agree with D135 and RELEASING.md
 // that the Windows personal-CLI CONFIG_INVALID refusal applies specifically to
 // public VMs created with a generated password and no SSH key.
 func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 	root := filepath.Join("..", "..")
+	t.Run("docs/guide.md", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join(root, "docs", "guide.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The guide states the requirement and its consequence in consecutive sentences.
+		body := strings.Join(strings.Fields(string(b)), " ")
+		const scope = "На Windows для публичной ВМ с генерируемым паролем нужен публичный SSH-ключ. " +
+			"Без него evo возвращает `CONFIG_INVALID` (код выхода 2) до создания ресурсов. " +
+			"Для приватной ВМ на Windows разовый показ пароля сохраняется."
+		if !strings.Contains(body, scope) || d135WindowsOverbroad.MatchString(body) {
+			t.Fatal("the guide must distinguish the public VM SSH key requirement from private VM password delivery on Windows")
+		}
+	})
 	paths := []string{
 		"README.md",
 		"docs/release-notes/v1.10.0.md",

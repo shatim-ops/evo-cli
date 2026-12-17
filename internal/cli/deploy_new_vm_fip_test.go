@@ -34,15 +34,15 @@ func TestDeployNewVMFloatingIPList(t *testing.T) {
 	}
 }
 
-func checkDeployNewVMFloatingIPList(t *testing.T, surface string, clean bool, cause string, row int) {
-	w := withParityWorld(t)
-	writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n    ports: ['8080:80']\n")
-	name := provision.DefaultBootFIPName("evo-" + filepathBase(w.dir))
+// The first cleanReads requests return an empty list. The real Compute
+// adapter handles the response, including retries, on the fake transport.
+func stubFloatingIPList(t *testing.T, w parityWorld, name, cause string, row int, cleanReads int32) *httpBindingRoundTripper {
+	t.Helper()
 	available := map[string]any{"id": parityRecordedFIP, "name": name, "ip_address": "203.0.113.12", "state": "available"}
 	inUse := map[string]any{"id": parityRecordedFIP, "name": name, "ip_address": "203.0.113.12", "state": "in_use", "vm": map[string]any{"id": parityVM}}
 	rt := &httpBindingRoundTripper{}
 	rt.fipListResp = func(n int32) (int, any) {
-		if clean && n == 1 {
+		if n <= cleanReads {
 			return http.StatusOK, map[string]any{"items": []any{}, "total": 0}
 		}
 		switch cause {
@@ -70,7 +70,24 @@ func checkDeployNewVMFloatingIPList(t *testing.T, surface string, clean bool, ca
 		}
 		return e, err
 	}
-	t.Cleanup(func() { toolEngine = base })
+	t.Cleanup(func() {
+		toolEngine = base
+		if writes := w.rt.takeWrites(); len(writes) != 0 {
+			t.Errorf("unexpected cloud writes: %v", writes)
+		}
+	})
+	return rt
+}
+
+func checkDeployNewVMFloatingIPList(t *testing.T, surface string, clean bool, cause string, row int) {
+	w := withParityWorld(t)
+	writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n    ports: ['8080:80']\n")
+	name := provision.DefaultBootFIPName("evo-" + filepathBase(w.dir))
+	var cleanReads int32
+	if clean {
+		cleanReads = 1
+	}
+	rt := stubFloatingIPList(t, w, name, cause, row, cleanReads)
 
 	checkName := func(preview any, want string, checked bool) {
 		t.Helper()
@@ -127,8 +144,5 @@ func checkDeployNewVMFloatingIPList(t *testing.T, surface string, clean bool, ca
 	}
 	if reads := rt.fipListCalls.Load(); reads < 2 {
 		t.Errorf("expected preview and confirmation to read the list, got %d calls", reads)
-	}
-	if writes := w.rt.takeWrites(); len(writes) != 0 {
-		t.Errorf("unexpected cloud writes: %v", writes)
 	}
 }

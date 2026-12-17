@@ -161,7 +161,13 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		t, _ := r.Lookup(name)
 		confirmed, _ := args["confirmed"].(bool)
-		p, err := plan(withDeleteReceiptMode(ctx, t, args, confirmed), args)
+		// Nested calls can bypass intended, and a retry can request a fresh
+		// preview without the outer call's consent. Plan this invocation only.
+		planCtx := withDeleteReceiptMode(ctx, t, args, confirmed)
+		if confirmed != confirmAttempted(ctx) {
+			planCtx = context.WithValue(planCtx, confirmAttemptedKey{}, confirmed)
+		}
+		p, err := plan(planCtx, args)
 		if err != nil {
 			return errResult(err), true
 		}

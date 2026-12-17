@@ -2186,6 +2186,8 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		}
 		return requireToken || (c != nil && !c.DryRun && !c.Yes)
 	}
+	c := liveCaller(ctx)
+	confirmingToken := c != nil && c.Yes && !c.DryRun && stringArg(args, "preview_token") != ""
 	eng.SetMCP(callerOf(ctx) == nil)
 	will := withProject(previewArgs(args, "compose_file", "flavor", "region", "image_id", "disk_size", "force"),
 		firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx)))
@@ -2256,6 +2258,9 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		var lostFIPAsk string
 		if slices.Contains(u.Creates, "floating_ip") {
 			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, rec.VMID, rec.VMName, rec.FloatingIPID)
+			if confirmingToken && clierrors.Reason(fip.Err) == clierrors.CodeAPIError {
+				return "", nil, nil, fip.Err
+			}
 			if err, fatal := engine.AsAmbiguousFIPBinding(fip.Err); fatal {
 				return "", nil, nil, err
 			}
@@ -2379,7 +2384,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 	var shownChoice *engine.FIPChoice
 	var fipSig string
 	if p != nil {
-		if c := liveCaller(ctx); c != nil && c.Yes && !c.DryRun && stringArg(args, "preview_token") != "" && clierrors.Reason(p.BootFIP.Err) == clierrors.CodeAPIError {
+		if confirmingToken && clierrors.Reason(p.BootFIP.Err) == clierrors.CodeAPIError {
 			return "", nil, nil, p.BootFIP.Err
 		}
 		answer["port_rules"] = p.PortRules
@@ -2721,15 +2726,15 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		}
 	} else {
 		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
-		if clierrors.Reason(fip.Err) == clierrors.CodeAPIError {
-			return nil, failed(ctx, fip.Err, nil), true
-		}
 		currentAskSig = engine.LostFIPAskSig(fip.Ask)
 		currentChoice = fip.Choice()
 		currentSig = "create|" + fip.Sig()
 		fipChecked = fip.Checked
 		fipErr = fip.Err
 		hasChoice = true
+	}
+	if hasChoice && clierrors.Reason(fipErr) == clierrors.CodeAPIError {
+		return nil, failed(ctx, fipErr, nil), true
 	}
 	if err, fatal := engine.AsAmbiguousFIPBinding(fipErr); fatal {
 		return nil, failed(ctx, err, nil), true
@@ -3143,7 +3148,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 				previewAnchorSig = fmt.Sprintf("vm=%s|action=adopt|adopt=%q|fip=%s|no_ip=%t", vmName, rec.VMID, savedChoice.Sig(), noPublicIP)
 			}
 		}
-		if floatingip.InvalidBinding(plannedFIP.Err) {
+		if floatingip.InvalidBinding(plannedFIP.Err) || (confirmAttempted(ctx) && clierrors.Reason(plannedFIP.Err) == clierrors.CodeAPIError) {
 			return nil, plannedFIP.Err
 		}
 		preview.SetFloatingIPAction(plannedFIP.PreviewAction())
