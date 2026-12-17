@@ -2109,6 +2109,9 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 			t.CLI = t.Decl.CLI
 			ru := t.Decl.RU
 			t.ShortRU, t.DescriptionRU = ru.Short, ru.Long
+			if t.UntrustedOutput {
+				t.DescriptionRU += " " + untrustedOutputNoteRU
+			}
 			t.ArgDescriptionsRU = argDescriptionsRU(*t, ru.Args)
 			spec := listSpecs[t.Name]
 			spec.declare(t)

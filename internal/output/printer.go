@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"unicode"
@@ -266,6 +267,9 @@ func sanitizeLines(s string) string {
 	return strings.Join(lines, "\n")
 }
 
+// CSI has parameter bytes, intermediate bytes and a final command byte.
+var ansiCSI = regexp.MustCompile(`(?:\x1b\[|\x{9b})[0-?]*[ -/]*[@-~]`)
+
 // sanitizeCell makes a table cell safe for a terminal. Cells carry names
 // and descriptions from the cloud: an escape sequence could repaint or
 // clear the screen, a tab or a line break would break the columns.
@@ -274,6 +278,9 @@ func sanitizeLines(s string) string {
 // changes what the text reads as: the same class the preview escapes
 // (#1882; Astra, #1950). Invalid UTF-8 becomes U+FFFD.
 func sanitizeCell(s string) string {
+	if strings.ContainsAny(s, "\x1b\u009b") {
+		s = ansiCSI.ReplaceAllString(s, "")
+	}
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r == '\t' || r == '\n' || r == '\r' || unicode.In(r, unicode.Zl, unicode.Zp):

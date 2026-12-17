@@ -1630,7 +1630,7 @@ func k8sUpgradeRefuseVersionNotAvailable(spec k8sUpgradeTarget, snap k8sUpgradeS
 	return errAnswer(clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("%s %s cannot be upgraded to %s: available versions are %s; nothing was sent",
 			"%s %s нельзя обновить до %s: доступные версии — %s; ничего не отправлено",
-			i18n.T(spec.whatEN, spec.whatRU), quoteCloud(snap.id), quoteCloud(version), strings.Join(quoted, ", ")),
+			i18n.T(spec.whatEN, spec.whatRUAcc), quoteCloud(snap.id), quoteCloud(version), strings.Join(quoted, ", ")),
 		k8sUpgradeReadHint(spec)), fields), true
 }
 

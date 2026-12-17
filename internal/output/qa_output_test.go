@@ -23,7 +23,10 @@ func TestTable_SanitizesCells(t *testing.T) {
 		{"vm-2", "ok \xff\xfe имя"},
 	})
 	got := buf.String()
-	for _, bad := range []string{"\x1b", "\r", "\x07", "\t", "\xff", "\u009b"} {
+	if clean := SanitizeCell("до\x1b[38;5;160mимя\x1b[0m\u009b?25l после [31m"); clean != "доимя после [31m" {
+		t.Errorf("CSI: %q", clean)
+	}
+	for _, bad := range []string{"[31m", "[2J", "\x1b", "\r", "\x07", "\t", "\xff", "\u009b"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("table output contains %q:\n%q", bad, got)
 		}
