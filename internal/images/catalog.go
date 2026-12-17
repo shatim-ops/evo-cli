@@ -384,6 +384,9 @@ func (c Catalog) Search(ctx context.Context, query string, f Filter) (*SearchRes
 		return nil, err
 	}
 	res := &SearchResult{Warning: fr.warning}
+	if f.Type == provision.ImageTypePrivate && c.ProjectID == "" {
+		res.Warning = i18n.T("Private images were not queried because no project is configured.", "проект не задан, список частных образов не запрашивался.")
+	}
 	for _, img := range fr.images {
 		if !matches(img, query, f) {
 			continue

@@ -93,6 +93,13 @@ func renderImageList(p *output.Printer, w io.Writer, text string) error {
 		}
 	}
 	if len(a.Images) == 0 {
+		if a.Warning != "" {
+			if hidden != "" {
+				fmt.Fprintln(w, i18n.T("No images shown", "Нет образов для показа")+hidden+".")
+			}
+			explain()
+			return nil
+		}
 		fmt.Fprintln(w, i18n.T("No images found", "Образы не найдены")+hidden+".")
 		explain()
 		fmt.Fprintln(w, i18n.T("The search is a substring of the name or the display name: evo image list <part of the name>.",
