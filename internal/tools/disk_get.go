@@ -33,20 +33,39 @@ func (s *Registry) handleDiskGet(ctx context.Context, args map[string]any) (stri
 	if err != nil {
 		return errResult(err), true
 	}
-	if !diskCardMatches(raw, id, expectedProject) {
-		if s.projectBound {
-			return errResult(notInProject(kindDisk, id)), true
-		}
-		return errResult(clierrors.New(clierrors.CodeAPIError, i18n.T("The disk card did not identify the requested disk.", "В карточке диска нет запрошенного ID."), "")), true
+	if err := validateDiskCard(raw, id, expectedProject, true); err != nil {
+		return errResult(err), true
 	}
 	return toJSON(projectDiskCard(raw, id)), false
 }
 
 func diskCardMatches(card map[string]any, id, expectedProject string) bool {
-	if stringArg(card, "id") != id || id == "" {
+	return validateDiskCard(card, id, expectedProject, true) == nil
+}
+
+// Older mutation endpoints can omit id. A reported ID must always agree,
+// and a read used as proof of identity must include it.
+func validateDiskCard(card map[string]any, id, expectedProject string, requireID bool) error {
+	if !diskProjectMatches(card, expectedProject) {
+		return notInProject(kindDisk, id)
+	}
+	if !requireID && (card["id"] == nil || card["id"] == "") {
+		return nil
+	}
+	if !projectscope.SameExactID(stringArg(card, "id"), id) {
+		return clierrors.New(clierrors.CodeAPIError, i18n.T("The disk card did not identify the requested disk.", "В карточке диска нет запрошенного ID."), "")
+	}
+	return nil
+}
+
+func diskProjectMatches(card map[string]any, expectedProject string) bool {
+	if expectedProject == "" {
+		return true
+	}
+	if value := card["project_id"]; value != nil && value != "" && !projectscope.SameExactID(stringArg(card, "project_id"), expectedProject) {
 		return false
 	}
-	if expectedProject == "" || card["project"] == nil {
+	if card["project"] == nil {
 		return true
 	}
 	project, ok := card["project"].(map[string]any)
@@ -57,7 +76,7 @@ func diskCardMatches(card map[string]any, id, expectedProject string) bool {
 		return true
 	}
 	pid, ok := project["id"].(string)
-	return ok && (pid == "" || projectscope.Canonical(pid) == projectscope.Canonical(expectedProject))
+	return ok && (pid == "" || projectscope.SameExactID(pid, expectedProject))
 }
 
 // fieldNotReported explains an unknown fact without including the cloud value.
@@ -134,4 +153,16 @@ func diskVMObjects(value any) ([]map[string]any, bool) {
 		vms = append(vms, vm)
 	}
 	return vms, true
+}
+
+// checkedDisk validates each read, including the one after a transient state.
+func checkedDisk(ctx context.Context, cloud provision.CloudAPI, id string) (map[string]any, error) {
+	card, err := cloud.GetDisk(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateDiskCard(card, id, callProject(ctx), false); err != nil {
+		return nil, err
+	}
+	return card, nil
 }

@@ -252,6 +252,18 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			}
 			return lostCreate(ctx, "disk_create", list, i18n.T("disk", "диск"), name, nil, "disk_list", fmt.Errorf(i18n.T("create disk: %w", "создание диска: %w"), err))
 		}
+		if cleanID, valid := validCloudUUID(diskID); !valid || cleanID != diskID {
+			// A successful POST may have created a billable disk. Never use
+			// an unusable identifier for a follow-up mutation.
+			fields := map[string]any{"status": "partial"}
+			if _, ok := validCloudID(diskID); ok {
+				fields["disk_id"] = diskID
+			}
+			nextStep(fields, "disk_list", map[string]any{"name": name})
+			return errAnswer(clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("Compute returned an invalid disk ID %s. The disk may have been created.", "Compute вернул некорректный ID диска %s. Диск мог быть создан.", quoteCloud(diskID)),
+				i18n.T("Check the disk list before trying again.", "Перед повтором проверьте список дисков.")), fields), true
+		}
 		res := map[string]any{"status": "created", "disk": disk}
 		if attachTo == "" || vmID == "" {
 			return diskCreated(ctx, eng, res, disk, pid)
@@ -313,6 +325,9 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		// The disk as it is after the attach, not as the create answered it
 		// (creating; C2, Ц-14).
 		if d, err := eng.Cloud.GetDisk(ctx, diskID); err == nil {
+			if err := validateDiskCard(d, diskID, callProject(ctx), false); err != nil {
+				return diskRecheckFailed(res, diskID, err)
+			}
 			res["disk"] = d
 		} else {
 			// Not the create's "creating" without a word (axis 2).
@@ -469,7 +484,7 @@ const diskSettleTimeout = 30 * time.Second
 // settle is refused before the question with its state and what to do,
 // not by the platform after consent. It returns the disk as last read.
 func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[string]any, error) {
-	d, err := eng.Cloud.GetDisk(ctx, diskID)
+	d, err := checkedDisk(ctx, eng.Cloud, diskID)
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +502,7 @@ func settledDisk(ctx context.Context, eng *engine.Engine, diskID string) (map[st
 			i18n.Tf("disk %s is in state %s: it cannot be changed until the state settles", "диск %s в состоянии %s: менять его можно, когда состояние устоится", diskID, quoteCloud(firstNonEmptyStr(last, "unknown"))),
 			i18n.T("Repeat the call when disk_list shows the disk available or in_use.", "Повторите вызов, когда disk_list покажет диск в available или in_use."))
 	}
-	return eng.Cloud.GetDisk(ctx, diskID)
+	return checkedDisk(ctx, eng.Cloud, diskID)
 }
 
 // planDiskAttach plans the attach of an existing disk to a VM (gate.go):
@@ -773,7 +788,7 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	// A disk that is not in the project is already deleted (D26): the
 	// preview asked consent for any id.
 	projectID := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id"), eng.Config.ProjectID)
-	disk, err := eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, projectID), diskID)
+	disk, err := checkedDisk(provision.WithExpectedProject(ctx, projectID), eng.Cloud, diskID)
 	if err != nil {
 		return answered(s.deleteFailed("disk_delete", diskID, err)), nil
 	}
@@ -908,7 +923,13 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 			// The disk as it is now, when the read names it available;
 			// else the create's answer, with its id (axis 3) and the
 			// state the wait saw.
-			if d, e := eng.Cloud.GetDisk(ctx, id); e == nil && d["id"] == id && strings.EqualFold(diskState(d), "available") {
+			d, e := eng.Cloud.GetDisk(ctx, id)
+			if e == nil {
+				if err := validateDiskCard(d, id, callProject(ctx), false); err != nil {
+					return diskRecheckFailed(res, id, err)
+				}
+			}
+			if e == nil && stringArg(d, "id") != "" && strings.EqualFold(diskState(d), "available") {
 				res["disk"] = d
 			} else {
 				was := maps.Clone(disk)
@@ -960,4 +981,12 @@ func diskState(d map[string]any) string {
 	}
 	st, _ := d["status"].(string)
 	return st
+}
+
+func diskRecheckFailed(res map[string]any, id string, err error) (string, bool) {
+	delete(res, "disk")
+	res["status"] = "partial"
+	res["disk_id"] = id
+	nextStep(res, "disk_list", listByIDArgs(id))
+	return errAnswer(err, res), true
 }
