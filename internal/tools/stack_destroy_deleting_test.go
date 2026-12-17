@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -763,10 +762,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 			})
 
 			t.Run("g_cleanup_state_save_error_aborts_before_delete_vm", func(t *testing.T) {
-				if os.Geteuid() == 0 {
-					t.Skip("chmod 0500 is writable by root")
-				}
-				home := stackHome(t)
+				stackHome(t)
 				root := t.TempDir()
 				cloud := newProvisionReceiptCloud()
 				cloud.vmsByProject[projA] = []*provision.VM{{
@@ -787,29 +783,27 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
 				}
 				job := setupJob(t, root)
-				jobsDir := filepath.Join(home, ".evo", "stack-jobs")
-				locked := false
-				// Make jobsDir read-only right after stack.LockJob has succeeded and
-				// ListFloatingIPs runs, so persistStepCleanup (job.Save()) fails
-				// immediately before DeleteVMInProject.
-				cloud.onListFIPs = func() {
-					if locked {
-						return
+				// Let LockJob succeed, then fail the durable cleanup checkpoint
+				// before DeleteVMInProject, independently of filesystem permissions.
+				var listed, syncFailed atomic.Bool
+				cloud.onListFIPs = func() { listed.Store(true) }
+				syncFile := stack.DurableSyncFile
+				stack.DurableSyncFile = func(f *os.File) error {
+					if listed.Load() {
+						syncFailed.Store(true)
+						return os.ErrPermission
 					}
-					locked = true
-					if err := os.Chmod(jobsDir, 0o500); err != nil {
-						t.Errorf("chmod jobsDir: %v", err)
-					}
+					return syncFile(f)
 				}
-				t.Cleanup(func() { _ = os.Chmod(jobsDir, 0o700) })
+				t.Cleanup(func() { stack.DurableSyncFile = syncFile })
 
 				r1 := newReg(t, cloud, root, mode.bound)
 				out1, text1, err1 := callDestroy(t, r1, job.ID, true)
 				if !err1 || out1["status"] != "destroy_failed" {
 					t.Fatalf("save failure before DELETE VM want destroy_failed, got err=%v text=%s", err1, text1)
 				}
-				if !locked {
-					t.Fatal("expected onListFIPs hook to trigger before persistStepCleanup")
+				if !listed.Load() || !syncFailed.Load() {
+					t.Fatal("expected a failed checkpoint after listing floating IPs")
 				}
 				cloud.mu.Lock()
 				vmDels := cloud.deleteVMCalls

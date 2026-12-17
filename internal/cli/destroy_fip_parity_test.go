@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
@@ -8643,7 +8644,7 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 
 	for _, fs := range fipSets {
 		for _, kd := range kinds {
-			t.Run(fs.name+"/"+kd.name, func(t *testing.T) {
+			check := func(t *testing.T) {
 				caseVMID := kd.caseVMID
 				w, _ := withJSONWorld(t)
 				prevEngine := toolEngine
@@ -8971,6 +8972,11 @@ func TestDestroy_MCPAllowProject_HeldPreservedWithUnresolvedAddressReceipts_Only
 				if gotVM != 1 || gotA != 0 || gotB != 0 {
 					t.Fatalf("step 2 DELETE counts: vm=%d (want 1) fipA=%d (want 0) fipB=%d (want 0)", gotVM, gotA, gotB)
 				}
+			}
+			t.Run(fs.name+"/"+kd.name, func(t *testing.T) {
+				// Only the simulated wait for deletion should consume the call
+				// budget, independent of how long local receipt writes take.
+				synctest.Test(t, check)
 			})
 		}
 	}
