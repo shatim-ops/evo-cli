@@ -1362,7 +1362,7 @@ func parseRawID(raw json.RawMessage) (string, bool) {
 // conflicting owners must not authorize cleanup via an interface match.
 func (f FloatingIP) BoundVM() (string, RefState) {
 	refs := f.OwnerRefs()
-	if refs.Conflicting || refs.HasUnidentifiedVM {
+	if refs.Conflicting || refs.HasUnidentifiedVM || (refs.NATGateway && len(refs.VMIDs) != 0) {
 		return "", RefUnknown
 	}
 	id, state := ParseRawID(f.VM)

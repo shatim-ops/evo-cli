@@ -582,3 +582,30 @@ func TestFloatingIP_OwnerRefsConsistentWithVM_AndNestedNATGateway(t *testing.T) 
 		})
 	}
 }
+
+func TestFloatingIP_BoundVMOwnerAgreement(t *testing.T) {
+	for _, tc := range []struct {
+		name, vm, iface, nat, id string
+		state                    RefState
+	}{
+		{"empty", "", "", "", "", RefEmpty},
+		{"vm_without_interface", `{"id":"vm"}`, "", "", "vm", RefID},
+		{"vm_with_null_interface", `"vm"`, "null", "", "vm", RefID},
+		{"nested_vm", "", `{"id":"nic","vm_id":"vm"}`, "", "vm", RefID},
+		{"nat_only", "", "", `{"id":"gw"}`, "", RefEmpty},
+		{"nested_nat_only", "", `{"id":"nic","nat_gateway":"gw"}`, "", "", RefEmpty},
+		{"vm_and_nat", `"vm"`, "", `{"id":"gw"}`, "", RefUnknown},
+		{"nested_vm_and_nat", "", `{"id":"nic","vm_id":"vm","nat_gateway":"gw"}`, "", "", RefUnknown},
+		{"incomplete_vm", `{"name":"vm"}`, "", "", "", RefUnknown},
+		{"incomplete_nested_vm", `"vm"`, `{"id":"nic","vm":{"name":"vm"}}`, "", "", RefUnknown},
+		{"incomplete_nat", `"vm"`, "", `{"name":"gw"}`, "", RefUnknown},
+		{"conflicting_vm", `"vm"`, `{"id":"nic","vm_id":"other"}`, "", "", RefUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := FloatingIP{VM: json.RawMessage(tc.vm), Interface: json.RawMessage(tc.iface), NATGateway: json.RawMessage(tc.nat)}
+			if id, state := f.BoundVM(); id != tc.id || state != tc.state {
+				t.Fatalf("BoundVM = %q, %v, want %q, %v", id, state, tc.id, tc.state)
+			}
+		})
+	}
+}
