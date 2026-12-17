@@ -529,7 +529,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "k8s_add_nodepool",
-			Description: "Add a worker node pool to a Managed Kubernetes cluster (pods need workers; a fresh cluster has none). Async. A 503 'no healthy upstream' of the node-pool backend is transient: retry.",
+			Description: "Add a Kubernetes worker node pool. Async.",
 			InputSchema: objSchema(map[string]any{
 				"cluster_id":        uuidProp("Cluster UUID."),
 				"name":              strProp("Pool name, 4-60 (default nodepool-1)."),
