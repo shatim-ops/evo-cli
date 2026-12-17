@@ -14,7 +14,7 @@ import (
 func TestStackHTTPRechecksVMAccessAfterReload(t *testing.T) {
 	stackHome(t)
 	reg := newTestServer(t)
-	ctx := WithVMAccessMode(t.Context(), VMAccessHTTP)
+	ctx := WithVMAccessMode(withConfirmAttempted(t.Context()), VMAccessHTTP)
 	j := planJob(t, `{"name":"app","postgres":{"name":"db"}}`)
 	args := map[string]any{"job_id": j.ID, "confirmed": true}
 	p, err := reg.planStackApply(ctx, args)

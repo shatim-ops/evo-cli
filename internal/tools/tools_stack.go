@@ -909,9 +909,11 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 	id := strings.TrimSpace(stringArg(match, "id"))
 	// During teardown the delete planner checks the card immediately
 	// before DELETE. During apply/status verify it before adopting the ID.
-	if id != "" && c.requireStatus && !checkingName && st.ResourceID == "" && stackDeleteCheckOf(ctx) == nil {
+	verifyInterrupted := st.Interrupted && st.UnknownOutcome && (st.ReadyKind == "status" || st.PollTool == "lb_operation")
+	if id != "" && (c.requireStatus || verifyInterrupted) && !checkingName && st.ResourceID == "" && stackDeleteCheckOf(ctx) == nil {
 		candidate := *st
 		candidate.ResourceID = id
+		candidate.PollTool = stepOperation(st)
 		card, found, _, _, _, _ := s.stepRead(ctx, &candidate)
 		if !found {
 			return "", pager.Incomplete(unconfirmedStatusDetail())
@@ -1388,6 +1390,65 @@ func opStepReady(tool, status string) bool {
 	}
 }
 
+// A status step normally follows the resource itself. If the service
+// returned only an operation ID, use the operation declared by its create.
+func stepOperation(st *stack.Step) string {
+	if st.ReadyKind == "status" {
+		return decls[st.Tool].Created.op
+	}
+	return st.PollTool
+}
+
+// pollStepOperation reports a successful completion. A live operation is
+// positive progress, even after a long wait. An unreadable operation uses
+// the same count and elapsed-time limits as an unreadable resource.
+func (s *Registry) pollStepOperation(ctx context.Context, job *stack.Job, st *stack.Step) bool {
+	tool := stepOperation(st)
+	op, err := s.callTool(ctx, tool, map[string]any{"operation_id": st.OpID})
+	if ctx.Err() != nil {
+		return false
+	}
+	done, known := op["done"].(bool)
+	opID := stringArg(op, "id")
+	if err != nil || !known || opID != "" && !sameResourceID(opID, st.OpID) {
+		reason := clierrors.CodeAPIError
+		if err != nil {
+			reason = firstNonEmptyStr(stringArg(op, "reason"), reason)
+		}
+		stepMissing(job, st, i18n.Tf("%s could not confirm the operation (%s)", "%s не подтвердил операцию (%s)", tool, reason), tool, reason)
+		return false
+	}
+	if !done {
+		foundAgain(st)
+		st.Detail = i18n.T("operation in progress", "операция выполняется")
+		return false
+	}
+	if msg, _, failed := opFailure(op["error"]); failed || !isOpOKError(op["error"]) {
+		detail := i18n.T("operation failed", "операция завершилась ошибкой")
+		if message, _ := msg.(string); message != "" {
+			detail += ": " + quoteCloud(message)
+		}
+		failStep(job, st, clierrors.CodeAPIError, st.Key+": "+detail)
+		return false
+	}
+	if st.ResourceID == "" && (st.ReadyKind == "status" || tool == "lb_operation") {
+		if id, ok := validCloudID(firstStr(op, "resource_id", "resourceId")); ok {
+			st.ResourceID = id
+		}
+	}
+	return true
+}
+
+// Kubernetes also returns the fully qualified object status. Other
+// prefixes, including negative statuses such as NOT_READY, are not ready.
+func clusterStepReady(st *stack.Step, status string) bool {
+	status = strings.ToUpper(strings.TrimSpace(status))
+	if st.Tool == "k8s_create" {
+		status = strings.TrimPrefix(status, "OBJECT_STATUS_")
+	}
+	return st.ReadyValue != "" && status == st.ReadyValue
+}
+
 // finalizeStep transitions a step to its resolved state given a resource id that
 // was either just created or ADOPTED during reconcile (create response failed but
 // the resource exists). ReadyKind decides whether it's done or still needs a wait.
@@ -1475,101 +1536,94 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 							continue
 						}
 					}
-					op, err := s.callTool(ctx, st.PollTool, map[string]any{"operation_id": st.OpID})
-					if err != nil {
-						// Transient poll failure — don't kill the job; retry next crank.
-						st.Detail = "poll: " + err.Error()
-						continue
-					}
-					if done, _ := op["done"].(bool); done {
-						// A completed operation can still carry an error (create
-						// failed server-side). Treat that as terminal, don't proceed.
-						if oe, ok := op["error"].(map[string]any); ok && oe != nil {
-							msg, _ := oe["message"].(string)
-							failStep(job, st, clierrors.CodeAPIError, fmt.Sprintf("%s: operation failed: %v", st.Key, msg))
+					if !s.pollStepOperation(ctx, job, st) {
+						if st.Status == "error" {
 							return
 						}
-						// The name finds what the operation made when the
-						// create's answer named nothing; a step that holds its
-						// id keeps it — another of the name is not the step's
-						// («Риск», 222, У2).
+						continue
+					}
+					// Only look up the name when neither the create nor
+					// the operation identified the resource.
+					if st.ResourceID == "" {
+						st.ResourceID = s.findStepID(ctx, st)
 						if st.ResourceID == "" {
-							st.ResourceID = s.findStepID(ctx, st)
-							if st.ResourceID == "" && decls[st.Tool].Created.requireStatus {
-								st.UnknownOutcome = true
-								if stepMissing(job, st, unconfirmedStatusDetail(), st.PollTool, clierrors.CodeAPIError) {
-									return
-								}
-								continue
-							}
-						} else if _, found, _, reason, check, _ := s.stepRead(ctx, st); check != "" && !found {
-							// The operation is done and the step's resource
-							// is not read: not found, or the read fails. Not
-							// done with an output that is not checked; the
-							// misses end the step, with the read's reason,
-							// as a resource not found does («Риск», 239, У1).
-							if stepMissing(job, st, "the operation is done, "+check+" answers "+reason, check, reason) {
+							st.UnknownOutcome = true
+							if stepMissing(job, st, i18n.T("the operation is done but the resource ID is not confirmed", "операция завершена, но ID ресурса не подтверждён"), st.PollTool, clierrors.CodeAPIError) {
 								return
 							}
 							continue
 						}
-						foundAgain(st)
-						if st.ResourceID != "" {
-							st.UnknownOutcome = false
+					} else if _, found, _, reason, check, _ := s.stepRead(ctx, st); check != "" && !found {
+						// A completed operation cannot publish an ID that
+						// its own resource read could not verify.
+						if stepMissing(job, st, "the operation is done, "+check+" answers "+reason, check, reason) {
+							return
 						}
-						id := st.ResourceID
-						job.Outputs[st.Key] = id
-						if st.Key == "lb" && id != "" {
-							if lb, e := s.callTool(ctx, "lb_get", map[string]any{"id": id}); e == nil {
-								if ext, ok := lb["external_address"].(map[string]any); ok {
-									if ip, _ := ext["ipv4"].(string); ip != "" {
-										job.Outputs["lb_external_ip"] = ip
-									}
+						continue
+					}
+					foundAgain(st)
+					st.UnknownOutcome = false
+					id := st.ResourceID
+					job.Outputs[st.Key] = id
+					if st.Key == "lb" {
+						if lb, e := s.callTool(ctx, "lb_get", map[string]any{"id": id}); e == nil {
+							if ext, ok := lb["external_address"].(map[string]any); ok {
+								if ip, _ := ext["ipv4"].(string); ip != "" {
+									job.Outputs["lb_external_ip"] = ip
 								}
 							}
 						}
-						st.Status = "done"
-						progress = true
 					}
+					st.Status = "done"
+					progress = true
 				} else if st.ReadyKind == "status" {
+					if st.ResourceID == "" && st.OpID != "" && !s.pollStepOperation(ctx, job, st) {
+						if st.Status == "error" {
+							return
+						}
+						continue
+					}
 					if st.ResourceID == "" {
 						st.ResourceID = s.findStepID(ctx, st)
-					}
-					if st.ResourceID != "" {
-						cl, err := s.callTool(ctx, st.StatusTool, map[string]any{st.StatusArg: st.ResourceID})
-						if err != nil {
-							// Not found by the step's id, or the read fails:
-							// a miss, once it holds — the step ends with the
-							// read's reason, not running forever («Риск», 230,
-							// 239).
-							reason, _ := cl["reason"].(string)
-							if reason == "" {
-								reason = clierrors.CodeAPIError
-							}
-							check := fmt.Sprintf("%s %s=%s", st.StatusTool, st.StatusArg, quoteCloud(st.ResourceID))
-							if stepMissing(job, st, st.StatusTool+" answers "+reason, check, reason) {
+						if st.ResourceID == "" {
+							st.UnknownOutcome = true
+							if stepMissing(job, st, i18n.T("cluster ID not confirmed", "ID кластера не подтверждён"), decls[st.Tool].Created.list, clierrors.CodeAPIError) {
 								return
 							}
+							continue
 						}
-						if err == nil {
-							foundAgain(st)
-							status, _ := cl[st.StatusField].(string)
-							if status == "" {
-								status, _ = cl["status"].(string)
-							}
-							switch {
-							case status != "" && strings.Contains(status, st.ReadyValue):
-								job.Outputs[st.Key] = st.ResourceID
-								st.Status = "done"
-								progress = true
-							case isTerminalFail(status):
-								// FAILED/ERROR/ERASED — never reaches READY; fail the
-								// job instead of polling forever.
-								failStep(job, st, clierrors.CodeAPIError, fmt.Sprintf("%s: cluster reached terminal status %s", st.Key, quoteCloud(status)))
-								return
-							default:
-								st.Detail = "status=" + quoteCloud(status)
-							}
+					}
+					st.UnknownOutcome = false
+					cl, err := s.callTool(ctx, st.StatusTool, map[string]any{st.StatusArg: st.ResourceID})
+					if err != nil {
+						// A persistent miss ends the step with the read's reason.
+						reason, _ := cl["reason"].(string)
+						if reason == "" {
+							reason = clierrors.CodeAPIError
+						}
+						check := fmt.Sprintf("%s %s=%s", st.StatusTool, st.StatusArg, quoteCloud(st.ResourceID))
+						if stepMissing(job, st, st.StatusTool+" answers "+reason, check, reason) {
+							return
+						}
+					}
+					if err == nil {
+						foundAgain(st)
+						status, _ := cl[st.StatusField].(string)
+						if status == "" {
+							status, _ = cl["status"].(string)
+						}
+						switch {
+						case clusterStepReady(st, status):
+							job.Outputs[st.Key] = st.ResourceID
+							st.Status = "done"
+							progress = true
+						case isTerminalFail(status) || isDeletingOrGoneStatus(status):
+							// FAILED/ERROR/ERASED — never reaches READY; fail the
+							// job instead of polling forever.
+							failStep(job, st, clierrors.CodeAPIError, fmt.Sprintf("%s: cluster reached terminal status %s", st.Key, quoteCloud(status)))
+							return
+						default:
+							st.Detail = "status=" + quoteCloud(status)
 						}
 					}
 				}
@@ -1702,10 +1756,10 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 				tracker := &stepExecTracker{}
 				stepCtx := context.WithValue(ctx, stepExecKey{}, tracker)
 				stepCtx = httpretry.CountWrites(stepCtx, func() (bool, error) {
-					st.WriteSent = true
 					if err := httpretry.NoteWrite(ctx); err != nil {
 						return false, err
 					}
+					st.WriteSent = true
 					return true, nil
 				})
 				source := stackAccessSource{job: job, step: st, restricted: s.projectBound}
@@ -1726,6 +1780,9 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						delete(job.VMAccess, st.Key)
 					}
 					if source.unknown && st.VMRequest != "" {
+						if writes > 0 {
+							st.UnknownOutcome = true
+						}
 						st.Detail = i18n.T("VM creation not yet confirmed", "создание ВМ ещё не подтверждено")
 						return
 					}
@@ -1753,11 +1810,33 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 					failStep(job, st, clierrors.CodeUsage, i18n.T("A gateway already exists. Check snat_list before changing it.", "Шлюз уже существует. Проверьте snat_list перед изменением."))
 					return
 				}
-				if err != nil && ctx.Err() != nil {
-					// Cancelled mid-create: not a failed attempt. Keep the id
-					// the tool reported (provision names the VM it made).
-					st.Interrupted = !noVM && !preWriteFail
+				if done, _ := res["done"].(bool); err != nil && done && st.PollTool == "lb_operation" {
+					st.OpID = stringArg(res, "operation_id")
 					st.ResourceID = createdID(st.Tool, res)
+					failStep(job, st, clierrors.CodeAPIError, st.Key+": "+err.Error())
+					return
+				}
+				if err != nil && ctx.Err() != nil {
+					// Preserve an accepted identity even if the caller cancelled
+					// before the nested tool could finish. Otherwise only an
+					// unsent or definitively refused request can be tried again.
+					if id, ok := validCloudID(createdID(st.Tool, res)); ok {
+						st.ResourceID = id
+					}
+					if id, ok := validCloudID(firstStr(res, "operation_id")); ok {
+						st.OpID = id
+					}
+					switch {
+					case st.ReadyKind != "" && (st.OpID != "" || st.ResourceID != ""):
+						st.Status = "waiting"
+					case st.ResourceID != "":
+						st.Interrupted = true
+					case writes > 0 && !noVM && !createRefused(res, err) && apiStatus(err) != http.StatusTooManyRequests:
+						st.Interrupted, st.UnknownOutcome = true, true
+						st.AmbiguousOutcome = tracker.ambiguous
+					case !hadPossibleCreate:
+						st.StartedAt = time.Time{}
+					}
 					st.Detail = "interrupted: " + err.Error()
 					return
 				}
@@ -2584,7 +2663,7 @@ func (s *Registry) planStackApply(ctx context.Context, args map[string]any) (*Pl
 		return nil, err
 	}
 	accessWarning := stackVMAccessWarning(ctx, job)
-	if confirmed, _ := args["confirmed"].(bool); confirmed && accessWarning != "" {
+	if confirmAttempted(ctx) && accessWarning != "" {
 		return nil, clierrors.New(clierrors.CodeConfigInvalid, accessWarning, "")
 	}
 	// The preview is built for the question only: its price reads what a
@@ -3027,8 +3106,8 @@ func (s *Registry) crankJob(ctx context.Context, id string) (*stack.Job, error) 
 		// (kindOperation). A job without a project proves nothing.
 		if s.projectBound {
 			for _, st := range job.Steps {
-				if st.OpID != "" && st.PollTool != "" {
-					s.ops.remember(groupOf(st.PollTool), st.OpID)
+				if tool := stepOperation(st); st.OpID != "" && tool != "" {
+					s.ops.remember(groupOf(tool), st.OpID)
 				}
 			}
 		}
@@ -3339,6 +3418,13 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				hasStepIntent, stepBlocked := s.hasOpenSentStepIntent(ctx, job, st)
 				pendingApplyStep := (hasOpenApply || applyBlocked) && st.Status == "pending"
 				if !st.MayHaveCreated() && !hasStepIntent && !stepBlocked && !pendingApplyStep {
+					continue
+				}
+				// A cancelled create with no identity may still take effect.
+				// A matching name alone must never authorize its deletion.
+				if st.Interrupted && st.UnknownOutcome && st.VMRequest == "" && !networkCreate(st.Tool) {
+					unresolved = append(unresolved, st.Key)
+					unresolvedAmbiguous[st.Key] = st.AmbiguousOutcome
 					continue
 				}
 				lookup := &stackDeleteCheck{}
