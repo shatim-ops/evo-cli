@@ -168,7 +168,6 @@ var readsBeforeWrite = map[string]directWrite{
 	"internal/cli/tools.go\tbuildToolArgs":              {1, "--args-file the person names: input, parsed as JSON arguments, not a file of evo written back"},
 	"internal/cli/trees.go\treadArgFile":                {1, "a file argument the person names: input of the command, not a file of evo written back"},
 	"internal/cli/trees.go\tsecretRef.readRaw":          {1, "a secret file the person names (--password-file and the like): input, not a file of evo written back"},
-	"internal/config/profile.go\treadYAML":              {1, "settings and credentials in the configuration directory of the home, not of a project: parsed into the profile structure, a target that is not one is an error"},
 	"internal/state/state.go\tRead":                     {1, "checkPlace refuses a symlink and a non-regular file by Lstat before the read; parsed as JSON of the state, else STATE_CORRUPTED"},
 	"internal/cli/main.go\treadKeyFile":                 {1, "the SSH key: Lstat «a regular file», then os.SameFile of the file opened — OpenNoFollow's check, with the error of the key"},
 	"internal/config/profile.go\tMigrateLegacyDir":      {1, "the legacy directory in the home directory: Lstat refuses a non-regular file; copied to another file of the new directory"},
