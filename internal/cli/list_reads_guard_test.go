@@ -541,7 +541,7 @@ func TestVPC_FipAttachMissingInterfaces_CLIAndMCP(t *testing.T) {
 			switch {
 			case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipID:
 				puts.Add(1)
-				_, _ = io.WriteString(rec, `{"id":"`+fipID+`","name":"qa-fip","ip_address":"203.0.113.10","state":"in_use"}`)
+				_, _ = io.WriteString(rec, `{"id":"`+fipID+`","name":"qa-fip","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"`+vmID+`"},"interface":{"id":"`+nicID+`"}}`)
 			case r.Method != http.MethodGet:
 				puts.Add(1)
 				http.Error(rec, `{"message":"unexpected write"}`, http.StatusMethodNotAllowed)

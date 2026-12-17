@@ -176,6 +176,12 @@ type Plan struct {
 	// a prior apply attempt or continuation preview (no secrets).
 	Continuation *ContinuationBinding `json:"continuation,omitempty"`
 
+	// PreviewPinned records that a durable per-plan preview digest file was
+	// written for this plan by deploy_plan or a deploy_apply preview. When true,
+	// confirmed execution requires that persisted digest file to be present and
+	// match the current plan's ExecutionDigest.
+	PreviewPinned bool `json:"preview_pinned,omitempty"`
+
 	// Internal fields needed by Apply (persisted, no secrets).
 	ComposeFile string            `json:"compose_file,omitempty"`
 	MetaFields  []string          `json:"meta_fields,omitempty"` // image_metadata password fields generated at apply (older plans: also name/hostname/public_key)
@@ -579,6 +585,7 @@ func ExecutionDigest(p *Plan) (string, error) {
 	}
 	cp.CreatedVM = nil
 	cp.Continuation = nil
+	cp.PreviewPinned = false
 	cp.Owned = nil
 	cp.FloatingIPName = ""
 	cp.LostFIPs = nil

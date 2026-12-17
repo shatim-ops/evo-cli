@@ -339,63 +339,71 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 			"will_attach": willAttach,
 		},
 		Execute: func(ctx context.Context) (string, bool) {
+			verifyCard := func(card *provision.FloatingIP) error {
+				if card == nil {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: attachment to VM %s could not be confirmed",
+							"привязка floating IP %s: не удалось подтвердить привязку к ВМ %s",
+							quoteCloud(fipID), quoteCloud(vmID)),
+						"")
+				}
+				if strings.TrimSpace(card.ID) != "" && !provision.SameFloatingIPID(card.ID, fipID) {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: cloud returned unexpected floating IP %s",
+							"привязка floating IP %s: облако вернуло неожиданный floating IP %s",
+							quoteCloud(fipID), quoteCloud(card.ID)),
+						"")
+				}
+				if card.OnNATGateway() || !card.OwnerRefsConsistentWithVM(vmID) || card.BoundElsewhere(vmID, ifaceID) {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: floating IP is bound to another resource, not VM %s",
+							"привязка floating IP %s: floating IP привязан к другому ресурсу, а не к ВМ %s",
+							quoteCloud(fipID), quoteCloud(vmID)),
+						"")
+				}
+				if !card.ConfirmedOnVM(fipID, vmID, ifaceID) {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: attachment to VM %s was not confirmed (state %s)",
+							"привязка floating IP %s: привязка к ВМ %s не подтверждена (состояние %s)",
+							quoteCloud(fipID), quoteCloud(vmID), quoteCloud(card.EffectiveState())),
+						"")
+				}
+				return nil
+			}
 			res, err := eng.Cloud.AttachFloatingIP(ctx, fipID, pid, ifaceID, name)
 			if err != nil {
 				return errResult(fmt.Errorf(i18n.T("attach floating ip: %w", "привязка floating IP: %w"), err)), true
 			}
-			if res == nil || strings.TrimSpace(res.ID) == "" {
+			needControlRead := res == nil || strings.TrimSpace(res.ID) == ""
+			if !needControlRead {
+				if !provision.SameFloatingIPID(res.ID, fipID) ||
+					res.OnNATGateway() || !res.OwnerRefsConsistentWithVM(vmID) || res.BoundElsewhere(vmID, ifaceID) {
+					return errResult(verifyCard(res)), true
+				}
+				if !res.ConfirmedOnVM(fipID, vmID, ifaceID) {
+					st := res.EffectiveState()
+					// Incomplete PUT 200 body (empty state or active/in_use without
+					// owner references): confirm via control GET through ConfirmedOnVM.
+					if st == "" || (!res.Bound() && (st == "active" || st == "in_use")) {
+						needControlRead = true
+					} else {
+						return errResult(verifyCard(res)), true
+					}
+				}
+			}
+			if needControlRead {
 				cur, gerr := eng.Cloud.GetFloatingIP(ctx, fipID)
 				if gerr != nil {
 					return errResult(clierrors.Wrap(clierrors.CodeAPIError,
-						i18n.Tf("attach floating IP %s: empty PUT response and control read failed: %v",
-							"привязка floating IP %s: пустой ответ PUT и сбой контрольного чтения: %v",
+						i18n.Tf("attach floating IP %s: attachment could not be confirmed by control read: %v",
+							"привязка floating IP %s: не удалось подтвердить привязку контрольным чтением: %v",
 							quoteCloud(fipID), gerr),
 						"", gerr)), true
 				}
-				if cur == nil {
-					return errResult(clierrors.New(clierrors.CodeAPIError,
-						i18n.Tf("attach floating IP %s: attachment to VM %s could not be confirmed after empty PUT response",
-							"привязка floating IP %s: не удалось подтвердить привязку к ВМ %s после пустого ответа PUT",
-							quoteCloud(fipID), quoteCloud(vmID)),
-						"")), true
-				}
-				if strings.TrimSpace(cur.ID) != "" && !provision.SameFloatingIPID(cur.ID, fipID) {
-					return errResult(clierrors.New(clierrors.CodeAPIError,
-						i18n.Tf("attach floating IP %s: cloud returned unexpected floating IP %s",
-							"привязка floating IP %s: облако вернуло неожиданный floating IP %s",
-							quoteCloud(fipID), quoteCloud(cur.ID)),
-						"")), true
-				}
-				if cur.OnNATGateway() || !cur.OwnerRefsConsistentWithVM(vmID) || cur.BoundElsewhere(vmID, ifaceID) {
-					return errResult(clierrors.New(clierrors.CodeAPIError,
-						i18n.Tf("attach floating IP %s: floating IP is bound to another resource, not VM %s",
-							"привязка floating IP %s: floating IP привязан к другому ресурсу, а не к ВМ %s",
-							quoteCloud(fipID), quoteCloud(vmID)),
-						"")), true
-				}
-				if !cur.ConfirmedOnVM(fipID, vmID, ifaceID) {
-					return errResult(clierrors.New(clierrors.CodeAPIError,
-						i18n.Tf("attach floating IP %s: attachment to VM %s was not confirmed (state %s)",
-							"привязка floating IP %s: привязка к ВМ %s не подтверждена (состояние %s)",
-							quoteCloud(fipID), quoteCloud(vmID), quoteCloud(cur.EffectiveState())),
-						"")), true
+				if verr := verifyCard(cur); verr != nil {
+					return errResult(verr), true
 				}
 				res = cur
-			} else {
-				if !provision.SameFloatingIPID(res.ID, fipID) {
-					return errResult(clierrors.New(clierrors.CodeAPIError,
-						i18n.Tf("attach floating IP %s: cloud returned unexpected floating IP %s",
-							"привязка floating IP %s: облако вернуло неожиданный floating IP %s",
-							quoteCloud(fipID), quoteCloud(res.ID)),
-						"")), true
-				}
-				if res.OnNATGateway() || !res.OwnerRefsConsistentWithVM(vmID) || res.BoundElsewhere(vmID, ifaceID) {
-					return errResult(clierrors.New(clierrors.CodeAPIError,
-						i18n.Tf("attach floating IP %s: floating IP is bound to another resource, not VM %s",
-							"привязка floating IP %s: floating IP привязан к другому ресурсу, а не к ВМ %s",
-							quoteCloud(fipID), quoteCloud(vmID)),
-						"")), true
-				}
 			}
 			out := map[string]any{"status": "attached", "floating_ip": res, "vm_id": vmID, "interface_id": ifaceID}
 			// The interface's name, read with the VM (Линия CLI).

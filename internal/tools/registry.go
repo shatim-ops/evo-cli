@@ -166,7 +166,6 @@ type Registry struct {
 var (
 	registryInstanceSeq atomic.Uint64
 	deployPinDiskMu     sync.Mutex
-	planPreviewDiskMu   sync.Mutex
 )
 
 const deployPreviewTokenTTL = 30 * time.Minute
@@ -662,95 +661,99 @@ func cliDeployTokenFile(token string) string {
 }
 
 type persistedPlanPreview struct {
+	PlanID string    `json:"plan_id"`
 	Digest string    `json:"digest"`
 	At     time.Time `json:"at"`
 }
 
-func planPreviewDiskLocation(stateDir string) (dir, name string, corrupt bool) {
-	dir, baseName, corrupt := deployPinDiskLocation(stateDir)
-	if corrupt || dir == "" || baseName == "" {
-		return dir, baseName, corrupt
+func isValidPlanPreviewID(planID string) bool {
+	const prefix = "plan-"
+	if !strings.HasPrefix(planID, prefix) || len(planID) != len(prefix)+12 {
+		return false
 	}
-	return dir, "plan-" + baseName, false
-}
-
-func readPersistedPlanPreviewsLocked(path string) (map[string]persistedPlanPreview, bool) {
-	data, err := config.ReadFileNoFollow(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return map[string]persistedPlanPreview{}, false
-		}
-		return nil, true
-	}
-	var m map[string]persistedPlanPreview
-	if json.Unmarshal(data, &m) != nil || m == nil {
-		return nil, true
-	}
-	return m, false
-}
-
-func writePersistedPlanPreviewsLocked(path string, m map[string]persistedPlanPreview) error {
-	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
-	for k, v := range m {
-		if !v.At.IsZero() && v.At.Before(cutoff) {
-			delete(m, k)
+	for i := len(prefix); i < len(planID); i++ {
+		c := planID[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
 		}
 	}
-	data, err := json.Marshal(m)
-	if err != nil {
-		return err
+	return true
+}
+
+func planPreviewFileLocation(stateDir, planID string) (dir, name string, corrupt bool) {
+	if stateDir == "" || planID == "" {
+		return "", "", false
 	}
-	return config.WriteFileAtomic(path, data, 0o600)
+	if !isValidPlanPreviewID(planID) {
+		return "", "", true
+	}
+	dataDir := config.DataDir(stateDir)
+	if info, err := os.Lstat(dataDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", "", true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", true
+	}
+	dir = filepath.Join(dataDir, "plan-previews")
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", "", true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", true
+	}
+	return dir, planID + ".json", false
 }
 
 func savePersistedPlanPreview(stateDir, planID, digest string) error {
 	if stateDir == "" || planID == "" || digest == "" {
 		return nil
 	}
-	dir, name, corrupt := planPreviewDiskLocation(stateDir)
+	dir, name, corrupt := planPreviewFileLocation(stateDir, planID)
 	if corrupt {
-		return errors.New(i18n.T("plan preview cache location is invalid", "некорректное расположение кэша превью плана"))
+		return errors.New(i18n.T("plan preview storage location is invalid", "некорректное расположение хранилища превью плана"))
 	}
 	if dir == "" || name == "" {
 		return nil
 	}
-	path := filepath.Join(dir, name)
-	planPreviewDiskMu.Lock()
-	defer planPreviewDiskMu.Unlock()
-	m, readCorrupt := readPersistedPlanPreviewsLocked(path)
-	if readCorrupt {
-		m = map[string]persistedPlanPreview{}
+	if err := config.MkdirPrivate(dir); err != nil {
+		return err
 	}
-	m[planID] = persistedPlanPreview{
+	data, err := json.Marshal(persistedPlanPreview{
+		PlanID: planID,
 		Digest: digest,
 		At:     time.Now().UTC(),
+	})
+	if err != nil {
+		return err
 	}
-	return writePersistedPlanPreviewsLocked(path, m)
+	return config.WriteFileAtomic(filepath.Join(dir, name), data, 0o600, config.WithDurableSync())
 }
 
 func loadPersistedPlanPreview(stateDir, planID string) (string, deployPinDiskStatus) {
 	if stateDir == "" || planID == "" {
 		return "", deployPinDiskMissing
 	}
-	dir, name, corrupt := planPreviewDiskLocation(stateDir)
+	dir, name, corrupt := planPreviewFileLocation(stateDir, planID)
 	if corrupt {
 		return "", deployPinDiskCorrupt
 	}
 	if dir == "" || name == "" {
 		return "", deployPinDiskMissing
 	}
-	path := filepath.Join(dir, name)
-	planPreviewDiskMu.Lock()
-	defer planPreviewDiskMu.Unlock()
-	m, readCorrupt := readPersistedPlanPreviewsLocked(path)
-	if readCorrupt {
+	data, err := config.ReadFileNoFollow(filepath.Join(dir, name))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", deployPinDiskMissing
+		}
 		return "", deployPinDiskCorrupt
 	}
-	entry, ok := m[planID]
-	if !ok {
-		return "", deployPinDiskMissing
+	var entry persistedPlanPreview
+	if json.Unmarshal(data, &entry) != nil || entry.Digest == "" {
+		return "", deployPinDiskCorrupt
 	}
-	if entry.Digest == "" {
+	if entry.PlanID != "" && entry.PlanID != planID {
 		return "", deployPinDiskCorrupt
 	}
 	return entry.Digest, deployPinDiskFound
@@ -760,42 +763,25 @@ func deletePersistedPlanPreview(stateDir, planID string) error {
 	if stateDir == "" || planID == "" {
 		return nil
 	}
-	dir, name, corrupt := planPreviewDiskLocation(stateDir)
+	dir, name, corrupt := planPreviewFileLocation(stateDir, planID)
 	if corrupt {
-		return errors.New(i18n.T("plan preview cache location is invalid", "некорректное расположение кэша превью плана"))
+		return errors.New(i18n.T("plan preview storage location is invalid", "некорректное расположение хранилища превью плана"))
 	}
 	if dir == "" || name == "" {
 		return nil
 	}
-	path := filepath.Join(dir, name)
-	planPreviewDiskMu.Lock()
-	defer planPreviewDiskMu.Unlock()
-	removeFile := func() error {
-		root, err := os.OpenRoot(dir)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
-			}
-			return err
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		defer root.Close()
-		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
+		return err
 	}
-	m, readCorrupt := readPersistedPlanPreviewsLocked(path)
-	if readCorrupt {
-		return removeFile()
+	defer root.Close()
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	if _, ok := m[planID]; !ok {
-		return nil
-	}
-	delete(m, planID)
-	if len(m) == 0 {
-		return removeFile()
-	}
-	return writePersistedPlanPreviewsLocked(path, m)
+	return nil
 }
 
 func saveCLIDeployToken(stateDir, token string, entry persistedCLIDeployToken) error {

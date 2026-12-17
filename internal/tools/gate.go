@@ -659,6 +659,7 @@ type previewTarget struct {
 	FloatingIPID   string
 	AllowCreateFIP *bool
 	PlanDigest     string
+	RequireDiskPin bool
 }
 
 func (t previewTarget) hasBinding() bool {

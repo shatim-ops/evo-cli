@@ -313,9 +313,9 @@ func TestProvision_CLIAndMCP_ErrorRecoveryParity(t *testing.T) {
 	}
 }
 
-// Regression test for LOW finding: CLI `evo vm create` without `--yes` must
-// name the CLI command ("evo vm create") in the refusal instead of the MCP
-// tool name ("provision"), while keeping preview.action == "provision" in JSON.
+// CLI `evo vm create` without `--yes` must name the CLI command
+// ("evo vm create") in the refusal instead of the MCP tool name ("provision"),
+// while keeping preview.action == "provision" in JSON.
 func TestProvision_CLIWithoutYes_UsesCLICommandName(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -345,8 +345,8 @@ func TestProvision_CLIWithoutYes_UsesCLICommandName(t *testing.T) {
 	}
 }
 
-// Regression test for HIGH #2: `evo deploy` and MCP `deploy` when the created
-// VM enters `error_creating` must:
+// `evo deploy` and MCP `deploy` when the created VM enters `error_creating`
+// must:
 //  1. Always quote non-UUID vm.id (including shell payloads and newlines) so
 //     neither human output nor decoded JSON `message` contains bare IDs or raw
 //     newlines.
@@ -3399,10 +3399,12 @@ func TestSavedPlanDuplicateGuard_PreviewOnlyAndExpiredDoNotBlockDeploy(t *testin
 	})
 }
 
-// Regression: standalone fip_attach (CLI and MCP) must perform a control GET
-// when PUT returns HTTP 204 (empty body), preserving the requested FIP ID on
-// confirmation and failing explicitly with API_ERROR on contradictory GETs.
-func TestFIPAttach_EmptyPUT204_ControlReadCLIAndMCP(t *testing.T) {
+// Standalone fip_attach (CLI and MCP) must enforce the same ConfirmedOnVM
+// contract on both non-empty PUT 200 and empty PUT 204 (via control GET):
+// only active/in_use cards with matching FIP ID and confirmed VM/interface
+// ownership return status=attached; incomplete PUT 200 bodies perform a
+// control GET, and all unconfirmed/contradictory states return API_ERROR.
+func TestFIPAttach_PUT200AndPUT204_ConfirmedOnVMCLIAndMCP(t *testing.T) {
 	const (
 		vmUUID    = "00000000-0000-4000-8000-00000000f801"
 		otherVM   = "00000000-0000-4000-8000-00000000f899"
@@ -3413,170 +3415,196 @@ func TestFIPAttach_EmptyPUT204_ControlReadCLIAndMCP(t *testing.T) {
 
 	cases := []struct {
 		name           string
-		postPutGetBody string
+		cardBody       string
+		controlGetBody string // optional override for post-PUT control GET
 		wantErr        bool
+		wantControlGet bool // for PUT 200: whether an incomplete body must trigger a control GET
 	}{
 		{
-			name:           "confirmed_get_in_use",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			name:     "confirmed_in_use",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  false,
+		},
+		{
+			name:     "confirmed_active",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"active","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  false,
+		},
+		{
+			name:           "incomplete_put200_no_owner_confirmed_by_get",
+			cardBody:       `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use"}`,
+			controlGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
 			wantErr:        false,
+			wantControlGet: true,
 		},
 		{
-			name:           "confirmed_get_active",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"active","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
-			wantErr:        false,
-		},
-		{
-			name:           "unconfirmed_get_creating",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"creating","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			name:           "no_confirmed_owner",
+			cardBody:       `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use"}`,
 			wantErr:        true,
+			wantControlGet: true,
 		},
 		{
-			name:           "unconfirmed_get_attaching",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"attaching","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
-			wantErr:        true,
+			name:     "unconfirmed_creating",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"creating","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  true,
 		},
 		{
-			name:           "unconfirmed_get_single_down",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"down","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
-			wantErr:        true,
+			name:     "unconfirmed_attaching",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"attaching","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  true,
 		},
 		{
-			name:           "contradictory_get_error",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"error","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
-			wantErr:        true,
+			name:     "unconfirmed_down",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"down","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  true,
 		},
 		{
-			name:           "contradictory_get_unknown",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"unknown","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
-			wantErr:        true,
+			name:     "contradictory_error",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"error","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  true,
 		},
 		{
-			name:           "contradictory_get_empty_state",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
-			wantErr:        true,
+			name:     "contradictory_unknown",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"unknown","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  true,
 		},
 		{
-			name:           "contradictory_get_deleted",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"deleted","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			name:           "contradictory_empty_state",
+			cardBody:       `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
 			wantErr:        true,
+			wantControlGet: true,
 		},
 		{
-			name:           "contradictory_get_omits_id",
-			postPutGetBody: `{"name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
-			wantErr:        true,
+			name:     "contradictory_deleted",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"deleted","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:  true,
 		},
 		{
-			name:           "contradictory_get_still_available",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"available"}`,
+			name:           "contradictory_omits_id",
+			cardBody:       `{"name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
 			wantErr:        true,
+			wantControlGet: true,
 		},
 		{
-			name:           "contradictory_get_bound_to_other_vm",
-			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + otherVM + `"}}`,
-			wantErr:        true,
+			name:     "contradictory_still_available",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"available"}`,
+			wantErr:  true,
 		},
 		{
-			name:           "contradictory_get_mismatched_id",
-			postPutGetBody: `{"id":"` + otherFIP + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"}}`,
-			wantErr:        true,
+			name:     "contradictory_bound_to_other_vm",
+			cardBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + otherVM + `"}}`,
+			wantErr:  true,
+		},
+		{
+			name:     "contradictory_mismatched_id",
+			cardBody: `{"id":"` + otherFIP + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"}}`,
+			wantErr:  true,
 		},
 	}
 
-	for _, tc := range cases {
-		for _, surface := range []string{"cli", "mcp"} {
-			t.Run(tc.name+"/"+surface, func(t *testing.T) {
-				var mu sync.Mutex
-				putDone := false
-				postPutGets := 0
-
-				w, _ := withJSONWorld(t)
-				unwrapJSONWorldCloud(t)
-				world := w.rt.extra
-				w.rt.extra = func(r *http.Request) (*http.Response, error) {
-					if r.URL.Host == "compute.api.cloud.ru" {
-						switch {
-						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
-							return consentJSON(http.StatusOK, `{"items":[{"id":"`+fipUUID+`","name":"fip-web","ip_address":"203.0.113.88","state":"available"}]}`), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
-							mu.Lock()
-							afterPut := putDone
-							if afterPut {
-								postPutGets++
-							}
-							mu.Unlock()
-							if !afterPut {
-								return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","name":"fip-web","ip_address":"203.0.113.88","state":"available"}`), nil
-							}
-							return consentJSON(http.StatusOK, tc.postPutGetBody), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
-							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-attach","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
-						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
-							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-attach","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceUUID+`","name":"eth0","primary":true,"state":"created"}]}`), nil
-						case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
-							mu.Lock()
-							putDone = true
-							mu.Unlock()
-							return &http.Response{
-								StatusCode: http.StatusNoContent,
-								Header:     http.Header{"Content-Type": []string{"application/json"}},
-								Body:       io.NopCloser(strings.NewReader("")),
-							}, nil
-						}
+	for _, putMode := range []string{"put200", "put204"} {
+		for _, tc := range cases {
+			for _, surface := range []string{"cli", "mcp"} {
+				t.Run(putMode+"/"+tc.name+"/"+surface, func(t *testing.T) {
+					var mu sync.Mutex
+					putDone := false
+					postPutGets := 0
+					getBody := tc.cardBody
+					if tc.controlGetBody != "" {
+						getBody = tc.controlGetBody
 					}
-					return world(r)
-				}
 
-				if surface == "cli" {
-					t.Setenv("EVO_LANG", i18n.EN)
-					i18n.SetLang(i18n.EN)
-					newProcess()
-					code, stdout, stderr := runCLI(t, "", "vpc", "fip-attach", fipUUID, "--vm", vmUUID, "--yes", "--json")
-					if tc.wantErr {
-						if code != clerrors.ExitAPI || stdout != "" {
-							t.Fatalf("CLI fip-attach want API_ERROR (exit %d), got exit=%d stdout=%q stderr=%q", clerrors.ExitAPI, code, stdout, stderr)
+					w, _ := withJSONWorld(t)
+					unwrapJSONWorldCloud(t)
+					world := w.rt.extra
+					w.rt.extra = func(r *http.Request) (*http.Response, error) {
+						if r.URL.Host == "compute.api.cloud.ru" {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
+								return consentJSON(http.StatusOK, `{"items":[{"id":"`+fipUUID+`","name":"fip-web","ip_address":"203.0.113.88","state":"available"}]}`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+								mu.Lock()
+								afterPut := putDone
+								if afterPut {
+									postPutGets++
+								}
+								mu.Unlock()
+								if !afterPut {
+									return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","name":"fip-web","ip_address":"203.0.113.88","state":"available"}`), nil
+								}
+								return consentJSON(http.StatusOK, getBody), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
+								return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-attach","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-attach","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceUUID+`","name":"eth0","primary":true,"state":"created"}]}`), nil
+							case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+								mu.Lock()
+								putDone = true
+								mu.Unlock()
+								if putMode == "put200" {
+									return consentJSON(http.StatusOK, tc.cardBody), nil
+								}
+								return &http.Response{
+									StatusCode: http.StatusNoContent,
+									Header:     http.Header{"Content-Type": []string{"application/json"}},
+									Body:       io.NopCloser(strings.NewReader("")),
+								}, nil
+							}
 						}
-						env, ok := errorEnvelope(stderr)
-						if !ok || env.Reason != clerrors.CodeAPIError {
-							t.Fatalf("CLI envelope = %+v (ok=%v), want API_ERROR", env, ok)
+						return world(r)
+					}
+
+					if surface == "cli" {
+						t.Setenv("EVO_LANG", i18n.EN)
+						i18n.SetLang(i18n.EN)
+						newProcess()
+						code, stdout, stderr := runCLI(t, "", "vpc", "fip-attach", fipUUID, "--vm", vmUUID, "--yes", "--json")
+						if tc.wantErr {
+							if code != clerrors.ExitAPI || stdout != "" {
+								t.Fatalf("CLI fip-attach want API_ERROR (exit %d), got exit=%d stdout=%q stderr=%q", clerrors.ExitAPI, code, stdout, stderr)
+							}
+							env, ok := errorEnvelope(stderr)
+							if !ok || env.Reason != clerrors.CodeAPIError {
+								t.Fatalf("CLI envelope = %+v (ok=%v), want API_ERROR", env, ok)
+							}
+						} else {
+							if code != 0 {
+								t.Fatalf("CLI fip-attach failed: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+							}
+							got := parseObject(stdout)
+							fipObj, _ := got["floating_ip"].(map[string]any)
+							if got["status"] != "attached" || fipObj == nil || fipObj["id"] != fipUUID {
+								t.Fatalf("CLI fip-attach JSON = %s, want status=attached floating_ip.id=%s", stdout, fipUUID)
+							}
 						}
 					} else {
-						if code != 0 {
-							t.Fatalf("CLI fip-attach failed: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
-						}
-						got := parseObject(stdout)
-						fipObj, _ := got["floating_ip"].(map[string]any)
-						if got["status"] != "attached" || fipObj == nil || fipObj["id"] != fipUUID {
-							t.Fatalf("CLI fip-attach JSON = %s, want status=attached floating_ip.id=%s", stdout, fipUUID)
-						}
-					}
-				} else {
-					srv := parityServers(t).stdio
-					raw := stdioRaw(t, srv, "fip_attach", map[string]any{"fip": fipUUID, "vm": vmUUID, "confirmed": true})
-					reply, _ := roDecode(t, raw)
-					got := parseObject(reply.text)
-					if tc.wantErr {
-						if !reply.isErr || got["reason"] != clerrors.CodeAPIError {
-							t.Fatalf("MCP fip_attach want API_ERROR, got isErr=%v %s", reply.isErr, reply.text)
-						}
-					} else {
-						if reply.isErr {
-							t.Fatalf("MCP fip_attach failed: %s", reply.text)
-						}
-						fipObj, _ := got["floating_ip"].(map[string]any)
-						if got["status"] != "attached" || fipObj == nil || fipObj["id"] != fipUUID {
-							t.Fatalf("MCP fip_attach = %s, want status=attached floating_ip.id=%s", reply.text, fipUUID)
+						srv := parityServers(t).stdio
+						raw := stdioRaw(t, srv, "fip_attach", map[string]any{"fip": fipUUID, "vm": vmUUID, "confirmed": true})
+						reply, _ := roDecode(t, raw)
+						got := parseObject(reply.text)
+						if tc.wantErr {
+							if !reply.isErr || got["reason"] != clerrors.CodeAPIError {
+								t.Fatalf("MCP fip_attach want API_ERROR, got isErr=%v %s", reply.isErr, reply.text)
+							}
+						} else {
+							if reply.isErr {
+								t.Fatalf("MCP fip_attach failed: %s", reply.text)
+							}
+							fipObj, _ := got["floating_ip"].(map[string]any)
+							if got["status"] != "attached" || fipObj == nil || fipObj["id"] != fipUUID {
+								t.Fatalf("MCP fip_attach = %s, want status=attached floating_ip.id=%s", reply.text, fipUUID)
+							}
 						}
 					}
-				}
 
-				mu.Lock()
-				gets := postPutGets
-				mu.Unlock()
-				if gets < 1 {
-					t.Fatalf("%s/%s: expected at least 1 control GET after HTTP 204 PUT, got %d", tc.name, surface, gets)
-				}
-			})
+					mu.Lock()
+					gets := postPutGets
+					mu.Unlock()
+					if (putMode == "put204" || tc.wantControlGet) && gets < 1 {
+						t.Fatalf("%s/%s/%s: expected at least 1 control GET, got %d", putMode, tc.name, surface, gets)
+					}
+				})
+			}
 		}
 	}
 }

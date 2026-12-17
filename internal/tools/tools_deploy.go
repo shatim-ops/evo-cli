@@ -294,6 +294,7 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 			"Покажите пользователю план и его месячную стоимость; создать ВМ можно только на сервере без --read-only.")
 		return toJSON(view), false
 	}
+	plan.PreviewPinned = true
 	if err := deployplan.Save(eng.StateDir, plan); err != nil {
 		if s.projectBound {
 			err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not save the deployment plan.", "Не удалось сохранить план развёртывания."), i18n.T("Ask the server operator to check the plan storage and retry.", "Попросите оператора сервера проверить хранилище планов и повторите вызов."))
@@ -753,6 +754,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			FloatingIPID:   recordedFIPID,
 			AllowCreateFIP: allowCreateFIPPtr(allowCreateFIP),
 			PlanDigest:     planDigest,
+			RequireDiskPin: !callerYes(ctx) && !s.readOnly,
 		}
 	} else {
 		preview := engine.PlanPreview(plan)
@@ -769,7 +771,8 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			"preview":    preview,
 		}
 		target = previewTarget{
-			PlanDigest: planDigest,
+			PlanDigest:     planDigest,
+			RequireDiskPin: !callerYes(ctx) && !s.readOnly,
 		}
 	}
 	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
@@ -778,6 +781,32 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			if !callerYes(ctx) && !s.readOnly && shown.PlanDigest != "" {
 				if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, shown.PlanDigest); serr != nil {
 					return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), ""), true
+				}
+				if !plan.PreviewPinned {
+					unlock, lerr := deployplan.LockApply(eng.StateDir, plan, cli)
+					if lerr != nil {
+						if s.projectBound {
+							lerr = clierrors.New(clierrors.CodeConfigInvalid,
+								i18n.T("Could not lock the deployment plan.", "Не удалось заблокировать план развёртывания."),
+								i18n.T("Wait for any running deploy_apply to finish. If this persists, ask the server operator to check the plan storage.", "Дождитесь завершения активного deploy_apply. Если ошибка повторится, попросите оператора проверить хранилище планов."))
+						}
+						return s.deployApplyErr(lerr, ""), true
+					}
+					defer unlock()
+					current, rerr := s.reloadPlanLocked(eng, plan.PlanID, cli)
+					if rerr != nil {
+						return s.deployApplyErr(rerr, ""), true
+					}
+					if !planExecutionParamsEqual(current, plan) {
+						return s.deployApplyErr(planChangedAfterPreviewError(cli), ""), true
+					}
+					if !current.PreviewPinned {
+						cp := *current
+						cp.PreviewPinned = true
+						if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+							return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), ""), true
+						}
+					}
 				}
 			}
 			return "", false
@@ -808,12 +837,21 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		if curConfirmedID, _, curHasConfirmed := current.ConfirmedCreatedVM(); curHasConfirmed && shown.VMID != curConfirmedID {
 			return s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, curConfirmedID, shown.VMID, cli), curConfirmedID), true
 		}
+		markPinned := false
 		if !callerYes(ctx) && shown.PlanDigest != "" {
 			if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, shown.PlanDigest); serr != nil {
 				return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
 			}
+			markPinned = !current.PreviewPinned
 		}
 		if preserveNoCreateFIP {
+			if markPinned {
+				cp := *current
+				cp.PreviewPinned = true
+				if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+					return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+				}
+			}
 			return "", false
 		}
 		previewExpectedIP := ""
@@ -831,6 +869,13 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			Description:    createdDesc,
 		}, true); serr != nil {
 			return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+		}
+		if markPinned && !current.PreviewPinned {
+			cp := *current
+			cp.PreviewPinned = true
+			if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+				return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+			}
 		}
 		return "", false
 	}
@@ -911,6 +956,7 @@ func planExecutionParamsEqual(a, b *deployplan.Plan) bool {
 	bc := *b
 	ac.CreatedVM, bc.CreatedVM = nil, nil
 	ac.Continuation, bc.Continuation = nil, nil
+	ac.PreviewPinned, bc.PreviewPinned = false, false
 	ac.Owned, bc.Owned = nil, nil
 	ac.FloatingIPName, bc.FloatingIPName = "", ""
 	ac.LostFIPs, bc.LostFIPs = nil, nil
@@ -1273,9 +1319,11 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 	}
 	memTarget, hasMemTarget := previewTargetFrom(ctx)
 	diskDigest, diskStatus := loadPersistedPlanPreview(eng.StateDir, planID)
+	needDiskPin := plan.PreviewPinned || (hasMemTarget && memTarget.RequireDiskPin)
 	if (hasMemTarget && memTarget.PlanDigest != "" && memTarget.PlanDigest != curDigest) ||
 		diskStatus == deployPinDiskCorrupt ||
-		(diskStatus == deployPinDiskFound && diskDigest != curDigest) {
+		(diskStatus == deployPinDiskFound && diskDigest != curDigest) ||
+		(needDiskPin && diskStatus != deployPinDiskFound) {
 		return s.planChangedUpdatedPreview(eng, plan, earlyVMID, approvedKeys, cli), true
 	}
 	// Re-verify the actual plan and access delivery under the apply lock
@@ -1645,6 +1693,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			VMID:           targetVM,
 			AllowCreateFIP: allowCreateFIPPtr(true),
 			PlanDigest:     updatedDigest,
+			RequireDiskPin: !s.readOnly,
 		}
 		nextCont := &deployplan.ContinuationBinding{
 			VMID:           targetVM,
@@ -1658,8 +1707,21 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == targetVM {
 			nextCont.CreatedByPlan = true
 		}
+		if !s.readOnly && updatedDigest != "" {
+			if serr := savePersistedPlanPreview(eng.StateDir, planID, updatedDigest); serr != nil {
+				return s.deployApplyErr(s.planSaveError(planID, serr), targetVM), true
+			}
+		}
 		if _, serr := s.persistPlanContinuationLocked(eng.StateDir, plan, nextCont, false); serr != nil {
 			return s.deployApplyErr(s.planSaveError(planID, serr), targetVM), true
+		}
+		if !s.readOnly && !plan.PreviewPinned {
+			cp := *plan
+			cp.PreviewPinned = true
+			if serr := deployplan.Save(eng.StateDir, &cp); serr != nil {
+				return s.deployApplyErr(s.planSaveError(planID, serr), targetVM), true
+			}
+			plan.PreviewPinned = true
 		}
 		previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 		s.recordPreviewTarget(previewSession, previewKey, updatedTarget)

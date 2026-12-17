@@ -122,29 +122,61 @@ func (e *Engine) Verify(ctx context.Context) error {
 }
 
 // verifyVMForProbe performs a read-only check of the VM's primary interface
-// and floating IP binding before Verify dials targetIP. Any mismatch between
-// the recorded public IP/floating IP and the live cloud card fails closed with
-// API_ERROR before Probe runs (0 network connections, 0 state writes).
+// and floating IP binding before Verify dials targetIP. When the record carries
+// a cloud floating IP binding (FloatingIPID) or a live floating IP is observed
+// on the primary interface, Verify requires a positive live confirmation and
+// fails closed with API_ERROR on token errors, HTTP 5xx/404, timeouts,
+// unconfirmed cards, or IP/owner mismatches before Probe runs (0 network
+// connections, 0 state writes).
 func (e *Engine) verifyVMForProbe(ctx context.Context, rec *state.DeploymentRecord) error {
 	if rec == nil || rec.VMID == "" || e.Cloud == nil {
 		return nil
 	}
+	expectedFIPID := strings.TrimSpace(rec.FloatingIPID)
+	requireLiveCheck := expectedFIPID != ""
 	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	if e.Auth != nil {
 		tok, err := e.Auth.Token(cctx)
 		if err != nil {
+			if requireLiveCheck {
+				return clerrors.Wrap(clerrors.CodeAPIError,
+					i18n.Tf("could not authenticate to verify floating IP %s for VM %s before probing: %v",
+						"не удалось получить токен для проверки floating IP %s ВМ %s перед пробой: %v",
+						quoteCloud(expectedFIPID), vmDisplay(rec.VMID), err),
+					i18n.T("Check cloud credentials and retry 'evo verify'.",
+						"Проверьте учётные данные облака и повторите 'evo verify'."),
+					err)
+			}
 			return nil
 		}
 		e.Cloud.SetToken(tok.Value)
 	}
-	expectedFIPID := strings.TrimSpace(rec.FloatingIPID)
 	wantIP := rec.ExpectedPublicIP()
 	primaryID := ""
+	var primaryIface *provision.VMInterface
 	resolvedFIPID := expectedFIPID
 
 	detail, derr := e.Cloud.GetVMDetail(cctx, rec.VMID)
-	if derr == nil && detail != nil {
+	if derr != nil || detail == nil {
+		if requireLiveCheck {
+			if derr != nil {
+				return clerrors.Wrap(clerrors.CodeAPIError,
+					i18n.Tf("could not read VM %s card to confirm floating IP %s before probing: %v",
+						"не удалось прочитать карточку ВМ %s для подтверждения floating IP %s перед пробой: %v",
+						vmDisplay(rec.VMID), quoteCloud(expectedFIPID), derr),
+					i18n.T("Retry 'evo verify' once the cloud API is reachable (or inspect with 'evo vm get' and 'evo vpc fips').",
+						"Повторите 'evo verify', когда облако станет доступно (или проверьте 'evo vm get' и 'evo vpc fips')."),
+					derr)
+			}
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("empty VM %s card response while confirming floating IP %s before probing",
+					"пустой ответ карточки ВМ %s при подтверждении floating IP %s перед пробой",
+					vmDisplay(rec.VMID), quoteCloud(expectedFIPID)),
+				i18n.T("Retry 'evo verify' once the cloud API is reachable (or inspect with 'evo vm get' and 'evo vpc fips').",
+					"Повторите 'evo verify', когда облако станет доступно (или проверьте 'evo vm get' и 'evo vpc fips')."))
+		}
+	} else {
 		if detail.ID != "" && detail.ID != rec.VMID {
 			return clerrors.New(clerrors.CodeAPIError,
 				i18n.Tf("VM detail response returned ID %s instead of %s",
@@ -160,6 +192,7 @@ func (e *Engine) verifyVMForProbe(ctx context.Context, rec *state.DeploymentReco
 			if primary == nil || strings.TrimSpace(primary.ID) == "" {
 				return noPrimaryInterfaceError(rec.VMID, expectedFIPID)
 			}
+			primaryIface = primary
 			primaryID = strings.TrimSpace(primary.ID)
 			if ierr := checkVMInterfacesFIP(detail, rec.VMID, expectedFIPID, true); ierr != nil {
 				return ierr
@@ -205,48 +238,79 @@ func (e *Engine) verifyVMForProbe(ctx context.Context, rec *state.DeploymentReco
 
 	if resolvedFIPID != "" {
 		fip, ferr := e.Cloud.GetFloatingIP(cctx, resolvedFIPID)
-		if ferr == nil && fip != nil {
-			if fipIDMismatch(fip, resolvedFIPID) {
-				return fipIDMismatchError(fip.ID, resolvedFIPID, rec.VMID)
-			}
-			if !fipOwnerRefsConsistentWithVM(fip, rec.VMID) || fipBoundElsewhere(fip, rec.VMID, primaryID) {
-				return fipBoundElsewhereError(fipDisplay(fip), rec.VMID)
-			}
-			if fip.Available() && !fip.Bound() {
+		if ferr != nil || fip == nil {
+			if ferr != nil && clerrors.Reason(ferr) == clerrors.CodeNotFound {
 				return clerrors.New(clerrors.CodeAPIError,
-					i18n.Tf("floating IP %s is no longer attached to VM %s",
-						"floating IP %s больше не привязан к ВМ %s",
-						fipDisplay(fip), vmDisplay(rec.VMID)),
+					i18n.Tf("floating IP %s for VM %s was not found in the cloud",
+						"floating IP %s для ВМ %s не найден в облаке",
+						quoteCloud(resolvedFIPID), vmDisplay(rec.VMID)),
 					"")
 			}
-			if !isConfirmedFIPState(fip.EffectiveState()) {
-				return clerrors.New(clerrors.CodeAPIError,
-					i18n.Tf("floating IP %s attachment to VM %s was not confirmed (state %s)",
-						"привязка floating IP %s к ВМ %s не подтверждена (состояние %s)",
-						fipDisplay(fip), vmDisplay(rec.VMID), quoteCloud(fip.EffectiveState())),
-					"")
+			if ferr != nil {
+				return clerrors.Wrap(clerrors.CodeAPIError,
+					i18n.Tf("could not verify floating IP %s for VM %s before probing: %v",
+						"не удалось проверить floating IP %s для ВМ %s перед пробой: %v",
+						quoteCloud(resolvedFIPID), vmDisplay(rec.VMID), ferr),
+					i18n.T("Retry 'evo verify' once the cloud API is reachable (or inspect with 'evo vpc fips').",
+						"Повторите 'evo verify', когда облако станет доступно (или проверьте 'evo vpc fips')."),
+					ferr)
 			}
-			if gotIP := strings.TrimSpace(fip.IPAddress); gotIP != "" {
-				if _, ok := provision.ConfirmedIPAddress(gotIP); !ok {
-					return clerrors.New(clerrors.CodeAPIError,
-						i18n.Tf("floating IP %[1]s reports invalid public IP %[2]s for VM %[3]s",
-							"floating IP %[1]s сообщает некорректный публичный IP %[2]s для ВМ %[3]s",
-							quoteCloud(resolvedFIPID), quoteCloud(gotIP), vmDisplay(rec.VMID)),
-						"")
-				}
-				if wantIP != "" && gotIP != wantIP {
-					return clerrors.New(clerrors.CodeAPIError,
-						i18n.Tf("floating IP %[1]s reports public IP %[2]s instead of recorded %[3]s for VM %[4]s",
-							"floating IP %[1]s сообщает публичный IP %[2]s вместо записанного %[3]s для ВМ %[4]s",
-							quoteCloud(resolvedFIPID), quoteCloud(gotIP), quoteCloud(wantIP), vmDisplay(rec.VMID)),
-						"")
-				}
-			}
-		} else if ferr != nil && clerrors.Reason(ferr) == clerrors.CodeNotFound {
 			return clerrors.New(clerrors.CodeAPIError,
-				i18n.Tf("floating IP %s for VM %s was not found in the cloud",
-					"floating IP %s для ВМ %s не найден в облаке",
+				i18n.Tf("empty floating IP %s response for VM %s before probing",
+					"пустой ответ floating IP %s для ВМ %s перед пробой",
 					quoteCloud(resolvedFIPID), vmDisplay(rec.VMID)),
+				"")
+		}
+		if fipIDMismatch(fip, resolvedFIPID) {
+			return fipIDMismatchError(fip.ID, resolvedFIPID, rec.VMID)
+		}
+		if !fipOwnerRefsConsistentWithVM(fip, rec.VMID) || fipBoundElsewhere(fip, rec.VMID, primaryID) {
+			return fipBoundElsewhereError(fipDisplay(fip), rec.VMID)
+		}
+		if fip.Available() && !fip.Bound() {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s is no longer attached to VM %s",
+					"floating IP %s больше не привязан к ВМ %s",
+					fipDisplay(fip), vmDisplay(rec.VMID)),
+				"")
+		}
+		if !isConfirmedFIPState(fip.EffectiveState()) {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s attachment to VM %s was not confirmed (state %s)",
+					"привязка floating IP %s к ВМ %s не подтверждена (состояние %s)",
+					fipDisplay(fip), vmDisplay(rec.VMID), quoteCloud(fip.EffectiveState())),
+				"")
+		}
+		if !fip.ConfirmedOnVM(resolvedFIPID, rec.VMID, primaryID) {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s attachment to VM %s could not be confirmed",
+					"привязка floating IP %s к ВМ %s не подтверждена",
+					fipDisplay(fip), vmDisplay(rec.VMID)),
+				"")
+		}
+		gotIP := strings.TrimSpace(fip.IPAddress)
+		if gotIP == "" && primaryIface != nil && primaryIface.FloatingIP != nil {
+			gotIP = strings.TrimSpace(primaryIface.FloatingIP.IPAddress)
+		}
+		if gotIP == "" {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %s for VM %s reports no public IP; refusing to probe ports",
+					"floating IP %s для ВМ %s не сообщает публичный IP; проверка портов остановлена",
+					quoteCloud(resolvedFIPID), vmDisplay(rec.VMID)),
+				"")
+		}
+		if _, ok := provision.ConfirmedIPAddress(gotIP); !ok {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %[1]s reports invalid public IP %[2]s for VM %[3]s",
+					"floating IP %[1]s сообщает некорректный публичный IP %[2]s для ВМ %[3]s",
+					quoteCloud(resolvedFIPID), quoteCloud(gotIP), vmDisplay(rec.VMID)),
+				"")
+		}
+		if wantIP != "" && gotIP != wantIP {
+			return clerrors.New(clerrors.CodeAPIError,
+				i18n.Tf("floating IP %[1]s reports public IP %[2]s instead of recorded %[3]s for VM %[4]s",
+					"floating IP %[1]s сообщает публичный IP %[2]s вместо записанного %[3]s для ВМ %[4]s",
+					quoteCloud(resolvedFIPID), quoteCloud(gotIP), quoteCloud(wantIP), vmDisplay(rec.VMID)),
 				"")
 		}
 	}
