@@ -200,6 +200,7 @@ func (c *foreignBootFIPProvisionCloud) DeleteFloatingIP(ctx context.Context, id,
 }
 
 type budgetExhaustedBootFIPProvisionCloud struct {
+	readDeadlines []time.Time
 	*faultCloud
 	inDestroy   bool
 	destroyGets int
@@ -231,6 +232,8 @@ func (c *budgetExhaustedBootFIPProvisionCloud) GetFloatingIP(ctx context.Context
 		cp.Interface = nil
 		return &cp, nil
 	}
+	deadline, _ := ctx.Deadline()
+	c.readDeadlines = append(c.readDeadlines, deadline)
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
@@ -317,7 +320,18 @@ func TestFault_Provision_ForeignBootFIPMarksUnconfirmedAndBlocksFirstDestroy(t *
 		if nextArgs == nil {
 			nextArgs = map[string]any{"name": "web", "vm_id": vmID, "confirmed": true}
 		}
-		text2, isErr2 := br.handlers["provision"](context.Background(), nextArgs)
+		initialReads := len(bCloud.readDeadlines)
+		ctx := br.withCallStart(t.Context())
+		until := ctx.Value(callUntilKey{}).(time.Time)
+		text2, isErr2 := br.handlers["provision"](ctx, nextArgs)
+		if initialReads == 0 || len(bCloud.readDeadlines) <= initialReads {
+			t.Fatalf("no floating IP check: %d initial, %d total", initialReads, len(bCloud.readDeadlines))
+		}
+		for _, d := range bCloud.readDeadlines[initialReads:] {
+			if d.IsZero() || d.After(until) {
+				t.Errorf("repeated floating IP read deadline %v, call ends %v", d, until)
+			}
+		}
 		if isErr2 {
 			t.Fatalf("repeat budgeted provision failed: %s", text2)
 		}

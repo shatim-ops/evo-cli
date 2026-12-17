@@ -11,6 +11,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -335,6 +336,16 @@ func (s HeldFIPSnapshot) MatchesSig(want string) bool {
 	return UpdateHeldFIPSig(s.ID, s.IPAddress) == want
 }
 
+// FIP previews share the call's remaining time, including those repeated
+// under the deployment lock. The preview also has its own read limit.
+func (e *Engine) fipPreviewContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	until := time.Now().Add(PreviewLookupTimeout)
+	if !e.until.IsZero() && e.until.Before(until) {
+		until = e.until
+	}
+	return context.WithDeadline(ctx, until)
+}
+
 // InspectHeldFIP performs a read-only check of a deployment's held floating IP
 // card (ID, actual IP address, and attachment to vmID) without mutating cloud
 // or local state.
@@ -345,7 +356,7 @@ func (e *Engine) InspectHeldFIP(ctx context.Context, fipID, vmID, fallbackIP str
 	if e.Cloud == nil {
 		return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed"}
 	}
-	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	lctx, cancel := e.fipPreviewContext(ctx)
 	defer cancel()
 	if e.Auth != nil {
 		tok, err := e.Auth.Token(lctx)
@@ -355,6 +366,9 @@ func (e *Engine) InspectHeldFIP(ctx context.Context, fipID, vmID, fallbackIP str
 		if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
 			ts.SetToken(tok.Value)
 		}
+	}
+	if err := lctx.Err(); err != nil {
+		return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed", Err: err}
 	}
 	f, err := e.Cloud.GetFloatingIP(lctx, fipID)
 	if err != nil || f == nil {
@@ -612,7 +626,7 @@ func (e *Engine) InspectBootFIP(ctx context.Context, projectID, receiptProject, 
 	checked := false
 	var lookupErr error
 	if projectID != "" && e.Cloud != nil {
-		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+		lctx, cancel := e.fipPreviewContext(ctx)
 		authed := e.Auth == nil
 		if e.Auth != nil {
 			tok, err := e.Auth.Token(lctx)
@@ -668,7 +682,7 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 	var detail *provision.VMDetail
 	var recorded *provision.FloatingIP
 	var detailErr, lookupErr error
-	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	lctx, cancel := e.fipPreviewContext(ctx)
 	defer cancel()
 	checked := false
 	if projectID != "" && e.Cloud != nil {
@@ -691,6 +705,9 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 				return BootFIPPreview{Name: floatingip.FreeName(sf, nil, receiptProject, base), Err: lookupErr}
 			}
 			checked = lookupErr == nil
+			if err := lctx.Err(); err != nil {
+				return BootFIPPreview{ID: recordedFIPID, Err: err}
+			}
 			if vmID != "" {
 				detail, detailErr = e.CheckedVMDetail(lctx, vmID)
 				if provision.IsVMIDMismatch(detailErr) {
@@ -698,6 +715,9 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 				}
 			}
 			if recordedFIPID != "" {
+				if err := lctx.Err(); err != nil {
+					return BootFIPPreview{ID: recordedFIPID, Err: err}
+				}
 				f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID)
 				if err != nil {
 					return BootFIPPreview{ID: recordedFIPID, Err: err}

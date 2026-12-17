@@ -2279,7 +2279,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 			}
 		} else {
 			if rec.FloatingIPID != "" {
-				snap := eng.InspectHeldFIP(ctx, rec.FloatingIPID, rec.VMID, rec.VMIP)
+				snap := inspectHeldFIP(ctx, eng, &rec)
 				if err, fatal := engine.AsAmbiguousFIPBinding(snap.Err); fatal {
 					return "", nil, nil, err
 				}
@@ -2701,7 +2701,7 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 			hasChoice = true
 		} else {
 			if u.Deployment.FloatingIPID != "" {
-				snap := eng.InspectHeldFIP(ctx, u.Deployment.FloatingIPID, u.Deployment.VMID, u.Deployment.VMIP)
+				snap := inspectHeldFIP(ctx, eng, &u.Deployment)
 				fipErr = snap.Err
 				if want := u.Deployment.ExpectedPublicIP(); want != "" && snap.Checked && snap.ID == u.Deployment.FloatingIPID && snap.IPAddress != "" && snap.IPAddress != want && expectedTarget.Attempt == "" {
 					// The engine must verify the recorded address under lock and

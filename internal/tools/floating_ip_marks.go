@@ -335,6 +335,12 @@ func destroyTargetPreviewSigMatches(prior, current string) bool {
 	return true
 }
 
+func inspectHeldFIP(ctx context.Context, eng *engine.Engine, rec *state.DeploymentRecord) engine.HeldFIPSnapshot {
+	readCtx, cancel := callEndCtx(ctx)
+	defer cancel()
+	return eng.InspectHeldFIP(readCtx, rec.FloatingIPID, rec.VMID, rec.VMIP)
+}
+
 // plannedBootFloatingIP previews the boot floating IP step for provision:
 // it returns the floating IP name that CreateBootFIP will reuse or reserve
 // (matching Settle, leftBootFIP, or FreeName), whether the cloud list was
@@ -342,7 +348,9 @@ func destroyTargetPreviewSigMatches(prior, current string) bool {
 // are not mutated.
 func plannedBootFloatingIP(ctx context.Context, eng *engine.Engine, projectID, vmName string) engine.BootFIPPreview {
 	sf, receiptProject := receiptSnapshot(ctx, eng, projectID)
-	return eng.InspectBootFIP(ctx, projectID, receiptProject, vmName, sf)
+	readCtx, cancel := callEndCtx(ctx)
+	defer cancel()
+	return eng.InspectBootFIP(readCtx, projectID, receiptProject, vmName, sf)
 }
 
 // plannedAdoptedFloatingIP previews the post-boot floating IP step when
@@ -354,7 +362,9 @@ func plannedAdoptedFloatingIP(ctx context.Context, eng *engine.Engine, projectID
 
 func plannedAdoptedFloatingIPWithBase(ctx context.Context, eng *engine.Engine, projectID, vmID, vmName, recordedFIPID, fipBase string) engine.BootFIPPreview {
 	sf, receiptProject := receiptSnapshot(ctx, eng, projectID)
-	return eng.InspectVMFloatingIPWithBase(ctx, projectID, receiptProject, vmID, vmName, recordedFIPID, fipBase, sf)
+	readCtx, cancel := callEndCtx(ctx)
+	defer cancel()
+	return eng.InspectVMFloatingIPWithBase(readCtx, projectID, receiptProject, vmID, vmName, recordedFIPID, fipBase, sf)
 }
 
 func receiptSnapshot(ctx context.Context, eng *engine.Engine, projectID string) (*state.File, string) {
