@@ -778,12 +778,15 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 	if vm.Status == "running" || vm.Status == "active" {
 		status = "running"
 	}
-	deadline := time.After(pollTimeout)
-	// The budget of the call (D69), when it ends before pollTimeout.
-	var budget <-chan time.Time
-	if !until.IsZero() {
-		budget = time.After(time.Until(until))
+	// One absolute deadline orders the VM timeout and the call budget even
+	// when both have elapsed by the time the VM has been recorded.
+	readUntil := time.Now().Add(pollTimeout)
+	callEndsFirst := !until.IsZero() && !until.After(readUntil)
+	if callEndsFirst {
+		readUntil = until
 	}
+	readCtx, cancelRead := context.WithDeadline(ctx, readUntil)
+	defer cancelRead()
 	if interval <= 0 {
 		interval = pollInterval
 	}
@@ -797,19 +800,17 @@ func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *
 	}
 poll:
 	for status != "running" {
-		select {
-		case <-shown:
-			show.Wait.Show()
-		case <-ctx.Done():
-			// The VM exists: say which, or nobody will find it.
+		if ctx.Err() != nil {
 			return interrupted(ensureFIPResult{})
-		case <-budget:
-			// The VM is still being made: its filtered state so far.
-			return &ApplyResult{
-				VMID: vm.ID, Status: "creating", VMStatus: vmStatus,
-				ElapsedSec: int(clock.Since(start).Seconds()),
-			}, nil
-		case <-deadline:
+		}
+		if readCtx.Err() != nil || time.Until(readUntil) <= 0 {
+			if callEndsFirst {
+				// The VM is still being made: its filtered state so far.
+				return &ApplyResult{
+					VMID: vm.ID, Status: "creating", VMStatus: vmStatus,
+					ElapsedSec: int(clock.Since(start).Seconds()),
+				}, nil
+			}
 			timeoutNote := i18n.Tf("VM did not reach running within %s; check status later with the status tool", "ВМ не перешла в состояние running за %s; проверьте состояние позже командой evo status", pollTimeout)
 			if cli {
 				timeoutNote = i18n.Tf("VM did not reach running within %s; check status later with evo status", "ВМ не перешла в состояние running за %s; проверьте состояние позже командой evo status", pollTimeout)
@@ -819,8 +820,18 @@ poll:
 				ElapsedSec: int(clock.Since(start).Seconds()),
 				Note:       timeoutNote,
 			}, nil
+		}
+		select {
+		case <-shown:
+			show.Wait.Show()
+		case <-readCtx.Done():
+			continue
 		case <-ticker.C:
-			cur, e := cloud.GetVM(ctx, vm.ID)
+			// A tick and the deadline can become ready together.
+			if readCtx.Err() != nil || !time.Now().Before(readUntil) {
+				continue
+			}
+			cur, e := cloud.GetVM(readCtx, vm.ID)
 			if provision.IsVMIDMismatch(e) {
 				return &ApplyResult{VMID: vm.ID, Status: "creating"}, e
 			}

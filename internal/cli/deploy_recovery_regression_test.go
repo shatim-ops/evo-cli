@@ -2400,6 +2400,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 						var mu sync.Mutex
 						vmExists := false
 						vmState := "running"
+						seedReads := 0
 						inVMDetail := false
 						tcp22, sshConnects, fipCreates, sgRuleLists, sgRuleCreates, detailCalls := 0, 0, 0, 0, 0, 0
 						var createdForIfaces []string
@@ -2488,6 +2489,9 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 									mu.Lock()
 									st := vmState
+									if st == "creating" {
+										seedReads++
+									}
 									failDetail := pc.detailErr && inVMDetail
 									if st == "running" && !pc.detailErr && !pc.nilDetail {
 										detailCalls++
@@ -2551,7 +2555,11 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 							}
 							mu.Lock()
 							vmState = "running"
+							reads := seedReads
 							mu.Unlock()
+							if reads != 0 {
+								t.Fatalf("wait=false read the creating VM %d times", reads)
+							}
 						}
 
 						switch caller {

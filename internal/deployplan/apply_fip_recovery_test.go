@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -1427,6 +1428,58 @@ func TestApply_RejectsDetailIDMismatchNestedDetachingAndInterfaceNAT(t *testing.
 			if dials != 0 {
 				t.Fatalf("DialSSH called %d times, want 0", dials)
 			}
+		})
+	}
+}
+
+type applyReadCloud struct {
+	adoptCreatingCloud
+	read func(context.Context, string) (*provision.VM, error)
+}
+
+func (c *applyReadCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	c.polls++
+	return c.read(ctx, id)
+}
+
+func TestApply_VMReadDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		call, poll, user time.Duration
+		status           string
+	}{
+		{"call", 2 * time.Second, 3 * time.Second, 4 * time.Second, "creating"},
+		{"poll", 3 * time.Second, 2 * time.Second, 4 * time.Second, "timeout"},
+		{"caller", 4 * time.Second, 3 * time.Second, 2 * time.Second, "interrupted"},
+		{"ready_at_deadline", 2 * time.Second, 3 * time.Second, 4 * time.Second, "running"},
+		{"both_expired", -time.Second, -time.Second, 4 * time.Second, "creating"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.user)
+				defer cancel()
+				c := &applyReadCloud{read: func(ctx context.Context, id string) (*provision.VM, error) {
+					if d, ok := ctx.Deadline(); !ok || !d.Equal(start.Add(min(tc.call, tc.poll, tc.user))) {
+						t.Errorf("GET deadline = %v", d)
+					}
+					<-ctx.Done()
+					if tc.status == "running" {
+						return &provision.VM{ID: id, Status: "running"}, nil
+					}
+					return nil, ctx.Err()
+				}}
+				vm := &provision.VM{ID: "vm-old", Status: "creating"}
+				p := &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}}
+				res, err := finishApply(ctx, c, p, vm, start, tc.poll, ApplyOptions{PollInterval: time.Second}, start.Add(tc.call), nil, "")
+				wantReads := 1
+				if tc.call < 0 {
+					wantReads = 0
+				}
+				if c.polls != wantReads || res == nil || res.Status != tc.status || res.VMID != vm.ID || !errors.Is(err, ctx.Err()) {
+					t.Fatalf("VM reads %d, result %+v, err %v, want %d reads and %s", c.polls, res, err, wantReads, tc.status)
+				}
+			})
 		})
 	}
 }
