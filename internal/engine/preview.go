@@ -210,6 +210,8 @@ func publicIPLine(public bool, action string) string {
 		return previewLabel("public IP", "внешний IP") + i18n.T("existing floating IP already attached to the VM (no new floating IP will be created)", "используется уже привязанный к ВМ floating IP (новый floating IP не создаётся)")
 	case "reuse":
 		return previewLabel("public IP", "внешний IP") + i18n.T("existing floating IP will be reused and attached (no new floating IP will be created)", "будет использован и привязан существующий floating IP (новый floating IP не создаётся)")
+	case "foreign":
+		return previewLabel("public IP", "внешний IP") + i18n.T("recorded floating IP is attached to another resource (no new floating IP will be created; check attachment)", "сохранённый floating IP привязан к другому ресурсу (новый floating IP не создаётся; проверьте привязку)")
 	default:
 		return previewLabel("public IP", "внешний IP") + i18n.T("a floating IP will be created and attached", "будет создан и привязан floating IP")
 	}
@@ -283,6 +285,22 @@ func redeployCreates(rec *state.DeploymentRecord) []string {
 	return []string{}
 }
 
+func redeployFloatingIPActionLine(action string) string {
+	switch action {
+	case "attached":
+		return i18n.T("existing floating IP is already attached to the VM (no new floating IP will be created)",
+			"к ВМ уже привязан существующий floating IP (новый floating IP не создаётся)")
+	case "reuse":
+		return i18n.T("the VM has no public IP: an existing floating IP will be reused and attached (no new floating IP will be created)",
+			"у ВМ нет внешнего IP: будет использован и привязан существующий floating IP (новый floating IP не создаётся)")
+	case "foreign":
+		return i18n.T("recorded floating IP is attached to another resource (no new floating IP will be created; check attachment)",
+			"сохранённый floating IP привязан к другому ресурсу (новый floating IP не создаётся; проверьте привязку)")
+	default:
+		return ""
+	}
+}
+
 // redeployPreview describes an update of an already running VM;
 // composeChanged: the compose file is not the deployed one — else the
 // update is --force, or (force false) the retry of a deploy that did not
@@ -353,7 +371,24 @@ func RedeployFloatingIPLine(name string) string {
 }
 
 func addRedeployFloatingIPPreview(preview *confirm.Preview, fip BootFIPPreview) {
-	if preview == nil || fip.Name == "" {
+	if preview == nil {
+		return
+	}
+	action := fip.PreviewAction()
+	if replacement := redeployFloatingIPActionLine(action); replacement != "" {
+		createPrefix := i18n.T("the VM has no public IP: a floating IP is created", "у ВМ нет внешнего IP: будет создан и привязан floating IP")
+		for i, line := range preview.Lines {
+			if strings.HasPrefix(line, createPrefix) {
+				preview.Lines[i] = replacement
+				break
+			}
+		}
+		if details, ok := preview.Details.(map[string]any); ok {
+			details["creates"] = []string{}
+			details["floating_ip_action"] = action
+		}
+	}
+	if fip.Name == "" {
 		return
 	}
 	preview.Lines = append(preview.Lines, RedeployFloatingIPLine(fip.Name))

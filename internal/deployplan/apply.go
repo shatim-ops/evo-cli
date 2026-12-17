@@ -56,6 +56,10 @@ type ApplyResult struct {
 	// was not confirmed, so destroy keeps it by default unless release_ip=true
 	// is explicitly requested.
 	FloatingIPExternal bool `json:"-"`
+	// ExternalFloatingIPID carries the observed floating IP UUID when
+	// FloatingIPExternal is true so state persistence can preserve an explicit
+	// floating_ip_owned=false marker only when the attached FIP UUID matches.
+	ExternalFloatingIPID string `json:"-"`
 	// FloatingIPConflict reports that the recorded floating IP was observed
 	// bound to another VM or NAT gateway (or remained in that conflict state
 	// after a subsequent 404): no new floating IP was created.
@@ -236,17 +240,17 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			}, nil
 		}
 		// Adopt only the plan's own VM: one with the same name in another
-		// zone is someone else's (QA r3 R8).
+		// zone is someone else's.
 		if z := existing.ZoneID(); z != "" && plan.VM.Zone.ID != "" && z != plan.VM.Zone.ID {
 			return nil, fmt.Errorf(i18n.T("a VM named %q already exists in another availability zone (%q); nothing was created — choose another name in deploy_plan",
 				"ВМ с именем %q уже есть в другой зоне доступности (%q); ничего не создано — выберите другое имя в deploy_plan"), plan.VM.Name, z)
 		}
 		// The adopted VM goes the way of a new one: waited for while it is
 		// still being made, then its floating IP, SSH and the plan's ports.
-		// Answering at once left a VM still creating without an IP and
-		// open ports (release QA, B-lifecycle 3). A stopped VM does not
-		// start by itself: it is reported as it is, with the address it
-		// already has — a new floating IP on it would only be billed.
+		// Answering at once would leave a VM still creating without an IP and
+		// open ports. A stopped VM does not start by itself: it is reported
+		// as it is, with the address it already has — a new floating IP on it
+		// would only be billed.
 		switch existing.Status {
 		case "", "running", "active", "creating", "building", "starting", "pending":
 			show.step(i18n.Tf("Adopting VM %s: it already exists…", "Беру ВМ %s: она уже есть…", plan.VM.Name))
@@ -256,24 +260,28 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			}
 			return res, err
 		}
-		ip, fipID, fipExternal := attachedFloatingIP(ctx, cloud, plan, existing.ID, opts.RefreshAuth)
+		ip, fipID, obsFIPID, fipExternal := attachedFloatingIP(ctx, cloud, plan, existing.ID, opts.RefreshAuth)
 		safeStatus := provision.SafeVMStatus(existing.Status)
 		return &ApplyResult{
-			VMID:               existing.ID,
-			Status:             safeStatus,
-			PublicIP:           ip,
-			FloatingIPID:       fipID,
-			FloatingIPExternal: fipExternal,
-			SSH:                sshString(plan.SSH.Login, ip),
-			ElapsedSec:         int(clock.Since(start).Seconds()),
-			Adopted:            true,
-			Note:               note + "; it is " + strconv.Quote(safeStatus) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
+			VMID:                 existing.ID,
+			Status:               safeStatus,
+			PublicIP:             ip,
+			FloatingIPID:         fipID,
+			FloatingIPExternal:   fipExternal,
+			ExternalFloatingIPID: obsFIPID,
+			SSH:                  sshString(plan.SSH.Login, ip),
+			ElapsedSec:           int(clock.Since(start).Seconds()),
+			Adopted:              true,
+			Note:                 note + "; it is " + strconv.Quote(safeStatus) + ": start it in the Cloud.ru console, then call deploy_apply again; whether to delete it instead (destroy) — ask the person",
 		}, nil
 	}
 
 	if opts.Adopted != nil {
 		if opts.RequireAdoptVMID != "" && opts.Adopted.ID != opts.RequireAdoptVMID {
-			return nil, continuedVMMissingError(opts.RequireAdoptVMID)
+			return nil, ContinuedVMMissingError(opts.RequireAdoptVMID)
+		}
+		if opts.RequireCreate && opts.RequireAdoptVMID == "" {
+			return nil, &UnexpectedExistingVMError{VM: opts.Adopted}
 		}
 		note := firstNonEmpty(opts.AdoptNote, "VM already existed — adopted (idempotent), nothing recreated")
 		return adoptVM(opts.Adopted, note)
@@ -283,13 +291,13 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		v, err := cloud.GetVM(ctx, opts.RequireAdoptVMID)
 		var ce *clierrors.CLIError
 		if errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
-			return nil, continuedVMMissingError(opts.RequireAdoptVMID)
+			return nil, ContinuedVMMissingError(opts.RequireAdoptVMID)
 		}
 		if err != nil {
 			return nil, err
 		}
 		if v == nil || v.ID != opts.RequireAdoptVMID {
-			return nil, continuedVMMissingError(opts.RequireAdoptVMID)
+			return nil, ContinuedVMMissingError(opts.RequireAdoptVMID)
 		}
 		if plan.VM.Name != "" && v.Name != "" && v.Name != plan.VM.Name {
 			return nil, clierrors.New(clierrors.CodeUsage,
@@ -416,7 +424,7 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		// The VM can exist although the call failed (timeout, cancel, a
 		// lost answer): match it only by this request's marker when present.
 		// Not after a definite refusal (4xx except 408, including 409): then
-		// the VM by that name is another one (release audit, L-01).
+		// the VM by that name is another one.
 		if createDefinitelyRejected(err) {
 			if opts.OnCreateRejected != nil {
 				opts.OnCreateRejected()
@@ -458,7 +466,9 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	return finishApply(ctx, cloud, plan, vm, start, pollTimeout, opts, until, show, "")
 }
 
-func continuedVMMissingError(id string) error {
+// ContinuedVMMissingError returns the refusal error when a continued VM UUID
+// is no longer present or does not match the expected adoption target.
+func ContinuedVMMissingError(id string) error {
 	safeID := quoteCloud(id)
 	return clierrors.New(clierrors.CodeVMNotFound,
 		i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created",
@@ -721,6 +731,22 @@ poll:
 			FIPNote:             fipRes.localizedErr,
 		}, clierrors.Wrap(code, fipRes.localizedErr, hint, fipRes.persistErr)
 	}
+	if fipRes.fatalErr != nil {
+		return &ApplyResult{
+			VMID:                 vm.ID,
+			Status:               status,
+			FloatingIPID:         fipRes.fipID,
+			PendingFloatingIPID:  fipRes.pendingFIPID,
+			FloatingIPExternal:   fipRes.external,
+			ExternalFloatingIPID: fipRes.observedFIPID,
+			FloatingIPConflict:   fipRes.conflict,
+			LostFloatingIP:       lostName,
+			FIPReceipt:           lostFIP,
+			ElapsedSec:           int(clock.Since(start).Seconds()),
+			Note:                 joinNotes(note, fipRes.note),
+			FIPNote:              fipRes.localizedErr,
+		}, fipRes.fatalErr
+	}
 	if ctx.Err() != nil {
 		// The steps below would only fail on the cancelled context and
 		// report a half-done VM as "running".
@@ -732,15 +758,16 @@ poll:
 	}
 	if fipRes.actionChanged {
 		return &ApplyResult{
-			VMID:                vm.ID,
-			Status:              status,
-			FloatingIPID:        fipRes.fipID,
-			PendingFloatingIPID: fipRes.pendingFIPID,
-			FloatingIPExternal:  fipRes.external,
-			FIPActionChanged:    true,
-			ElapsedSec:          int(clock.Since(start).Seconds()),
-			Note:                joinNotes(note, fipRes.note),
-			FIPNote:             fipRes.localizedErr,
+			VMID:                 vm.ID,
+			Status:               status,
+			FloatingIPID:         fipRes.fipID,
+			PendingFloatingIPID:  fipRes.pendingFIPID,
+			FloatingIPExternal:   fipRes.external,
+			ExternalFloatingIPID: fipRes.observedFIPID,
+			FIPActionChanged:     true,
+			ElapsedSec:           int(clock.Since(start).Seconds()),
+			Note:                 joinNotes(note, fipRes.note),
+			FIPNote:              fipRes.localizedErr,
 		}, nil
 	}
 
@@ -776,20 +803,21 @@ poll:
 	}
 
 	return &ApplyResult{
-		VMID:                vm.ID,
-		Status:              status,
-		PublicIP:            ip,
-		FloatingIPID:        fipRes.fipID,
-		PendingFloatingIPID: fipRes.pendingFIPID,
-		FloatingIPExternal:  fipRes.external,
-		FloatingIPConflict:  fipRes.conflict,
-		LostFloatingIP:      lostName,
-		FIPReceipt:          lostFIP,
-		SSH:                 sshString(plan.SSH.Login, ip),
-		ElapsedSec:          int(clock.Since(start).Seconds()),
-		Note:                joinNotes(note, fipRes.note, sshNote, opened.Note()),
-		FIPNote:             fipRes.localizedErr,
-		Ports:               ports,
+		VMID:                 vm.ID,
+		Status:               status,
+		PublicIP:             ip,
+		FloatingIPID:         fipRes.fipID,
+		PendingFloatingIPID:  fipRes.pendingFIPID,
+		FloatingIPExternal:   fipRes.external,
+		ExternalFloatingIPID: fipRes.observedFIPID,
+		FloatingIPConflict:   fipRes.conflict,
+		LostFloatingIP:       lostName,
+		FIPReceipt:           lostFIP,
+		SSH:                  sshString(plan.SSH.Login, ip),
+		ElapsedSec:           int(clock.Since(start).Seconds()),
+		Note:                 joinNotes(note, fipRes.note, sshNote, opened.Note()),
+		FIPNote:              fipRes.localizedErr,
+		Ports:                ports,
 	}, nil
 }
 
@@ -890,11 +918,10 @@ func sshUnreachedNote(ip string, waited time.Duration, state portState) string {
 
 // ensureFloatingIP returns the VM's public IP, its floating IP id and a
 // note. The floating IP is evo's own, as in the CLI deploy: one already on
-// the VM (a retried deploy_apply adopts the VM with it — a second FIP used
-// to be created, QA r3 R2), the one a plan of an older version named, or a
-// new one. A free FIP of the user is never taken over: destroy releases the
-// deployment's FIP, and it used to release the user's reserved address with
-// it (QA r3 R9).
+// the VM (a retried deploy_apply adopts the VM with it instead of creating a
+// second FIP), the one a plan of an older version named, or a new one. A free
+// FIP of the user is never taken over, so destroy never releases the user's
+// reserved address.
 func quoteCloud(s string) string { return strconv.Quote(s) }
 
 func fipStateReady(st string) bool {
@@ -1072,6 +1099,22 @@ func planPendingFIPIDForVM(plan *Plan, vmID string) string {
 	return plan.PendingFIPID
 }
 
+func planHasExplicitForeignFIP(plan *Plan, vmID, fipID string) bool {
+	if plan == nil || fipID == "" {
+		return false
+	}
+	recorded := planRecordedFIPIDForVM(plan, vmID)
+	if plan.RecordedFIPExplicitForeign && recorded != "" && fipID == recorded {
+		return true
+	}
+	for _, e := range plan.ExplicitForeignFIPs {
+		if e.FIPID == fipID && (vmID == "" || e.VMID == "" || e.VMID == vmID) {
+			return true
+		}
+	}
+	return false
+}
+
 // attachedFloatingIPOwnership classifies an already-attached floating IP on
 // vmID: it returns (fipID, false) only when evo provenance is positively
 // confirmed (matching this plan's proven evo-owned recorded FIP ID, confirmed
@@ -1082,7 +1125,7 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 	getFIP func(string) (*provision.FloatingIP, error),
 	listFIPs func() ([]*provision.FloatingIP, error)) (ownedID string, external bool) {
 	recorded := planRecordedFIPIDForVM(plan, vmID)
-	if plan != nil && plan.RecordedFIPExplicitForeign && recorded != "" && id != "" && id == recorded {
+	if planHasExplicitForeignFIP(plan, vmID, id) {
 		return "", true
 	}
 	matchesRecorded := plan != nil && plan.RecordedFIPOwned && recorded != "" && id != "" && id == recorded
@@ -1130,7 +1173,7 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 			return "", true
 		}
 	}
-	if plan != nil && plan.RecordedFIPExplicitForeign && recorded != "" && f != nil && f.ID == recorded {
+	if f != nil && planHasExplicitForeignFIP(plan, vmID, f.ID) {
 		return "", true
 	}
 	if matchesRecorded {
@@ -1166,7 +1209,7 @@ func pendingFIPOwnership(plan *Plan, vmID, ifaceID, id string,
 
 // attachedFloatingIP reads any ready floating IP already on a stopped VM and
 // classifies whether evo owns it.
-func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, refreshAuth func(context.Context) error) (ip, fipID string, external bool) {
+func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, refreshAuth func(context.Context) error) (ip, fipID, observedID string, external bool) {
 	retryAuthRead := func(err error) bool {
 		if clierrors.Reason(err) != clierrors.CodeAuthExpired || ctx.Err() != nil {
 			return false
@@ -1181,7 +1224,7 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Pla
 		detail, err = cloud.GetVMDetail(ctx, vmID)
 	}
 	if err != nil || detail == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	getFIP := func(id string) (*provision.FloatingIP, error) {
 		f, gerr := cloud.GetFloatingIP(ctx, id)
@@ -1199,10 +1242,14 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Pla
 	}
 	attachedIP, attachedID, ifaceID := detailAttachedFIP(detail, "", vmID, getFIP, listFIPs)
 	if attachedIP == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, attachedIP, attachedID, getFIP, listFIPs)
-	return attachedIP, ownedID, ext
+	obsID := ""
+	if ext {
+		obsID = attachedID
+	}
+	return attachedIP, ownedID, obsID, ext
 }
 
 func fipPendingNote() string {
@@ -1235,13 +1282,34 @@ func fipReadyForApply(f *provision.FloatingIP, expectedID, vmID, ifaceID string)
 type ensureFIPResult struct {
 	ip            string
 	fipID         string
+	observedFIPID string
 	pendingFIPID  string
 	external      bool
 	conflict      bool
 	actionChanged bool
+	fatalErr      error
 	persistErr    error
 	note          string
 	localizedErr  string
+}
+
+func externalObsID(id string, ext bool) string {
+	if ext {
+		return id
+	}
+	return ""
+}
+
+func isSingleRecordedFIPConflict(binding floatingip.VMBindingResult, recordedID, attachID, pendingID string) bool {
+	if !binding.Conflict || len(binding.AmbiguousIDs) != 1 {
+		return false
+	}
+	id := binding.AmbiguousIDs[0]
+	return id != "" && (id == recordedID || id == attachID || id == pendingID)
+}
+
+func expectsExistingFIP(action string) bool {
+	return action == "reuse" || action == "attached"
 }
 
 // fipBoundToOther reports whether f is attached to a NAT gateway or to a VM /
@@ -1395,62 +1463,73 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	recordedFIPID := planRecordedFIPIDForVM(plan, vmID)
 	pendingFIPID := planPendingFIPIDForVM(plan, vmID)
 	expectedReuseID := ""
-	if plan.ExpectedFIPAction == "reuse" {
+	if expectsExistingFIP(plan.ExpectedFIPAction) {
 		expectedReuseID = plan.ExpectedFIPID
+	}
+
+	// Memoize full FIP card and list lookups across ambiguity checks,
+	// detailAttachedFIP, detailPendingFIP, and post-detail resolution.
+	type cachedCard struct {
+		f   *provision.FloatingIP
+		err error
+	}
+	cardCache := map[string]cachedCard{}
+	cachedGetFIP := func(id string) (*provision.FloatingIP, error) {
+		if c, ok := cardCache[id]; ok {
+			return c.f, c.err
+		}
+		f, gerr := getFIP(id)
+		cardCache[id] = cachedCard{f: f, err: gerr}
+		return f, gerr
+	}
+	var detailList []*provision.FloatingIP
+	var detailListErr error
+	detailListLoaded := false
+	cachedListFIPs := func() ([]*provision.FloatingIP, error) {
+		if !detailListLoaded {
+			detailList, detailListErr = listFIPs()
+			detailListLoaded = true
+		}
+		return detailList, detailListErr
 	}
 
 	detail, err := getDetail()
 	if err == nil && detail != nil {
-		// Memoize full FIP card lookups across detailAttachedFIP and
-		// detailPendingFIP for this detail snapshot to avoid duplicate reads.
-		type cachedCard struct {
-			f   *provision.FloatingIP
-			err error
-		}
-		cardCache := map[string]cachedCard{}
-		cachedGetFIP := func(id string) (*provision.FloatingIP, error) {
-			if c, ok := cardCache[id]; ok {
-				return c.f, c.err
+		var boundList []*provision.FloatingIP
+		if len(plan.LostFIPs) > 0 || opts.Adopted != nil {
+			if listSnap, listSnapErr := cachedListFIPs(); listSnapErr == nil {
+				boundList = listSnap
 			}
-			f, gerr := getFIP(id)
-			cardCache[id] = cachedCard{f: f, err: gerr}
-			return f, gerr
 		}
-		var detailList []*provision.FloatingIP
-		var detailListErr error
-		detailListLoaded := false
-		cachedListFIPs := func() ([]*provision.FloatingIP, error) {
-			if !detailListLoaded {
-				detailList, detailListErr = listFIPs()
-				detailListLoaded = true
-			}
-			return detailList, detailListErr
+		if binding := floatingip.ResolveVMBound(detail, vmID, boundList); binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+			ambErr := binding.AmbiguousErr(vmID)
+			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 		}
 		switch {
 		case recordedFIPID != "":
 			if dip, did, ifaceID := detailAttachedFIP(detail, recordedFIPID, vmID, cachedGetFIP, cachedListFIPs); dip != "" {
 				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, cachedGetFIP, cachedListFIPs)
-				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
+				return ensureFIPResult{ip: dip, fipID: ownedID, observedFIPID: externalObsID(did, ext), external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
 			}
 		case plan.Network.AttachFIPID != "":
 			if dip, did, ifaceID := detailAttachedFIP(detail, plan.Network.AttachFIPID, vmID, cachedGetFIP, cachedListFIPs); dip != "" {
 				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, cachedGetFIP, cachedListFIPs)
-				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+				return ensureFIPResult{ip: dip, fipID: ownedID, observedFIPID: externalObsID(did, ext), external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
 			}
 		case pendingFIPID != "":
 			if dip, did, ifaceID := detailAttachedFIP(detail, pendingFIPID, vmID, cachedGetFIP, cachedListFIPs); dip != "" {
 				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, cachedGetFIP, cachedListFIPs)
-				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+				return ensureFIPResult{ip: dip, fipID: ownedID, observedFIPID: externalObsID(did, ext), external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
 			}
 		case expectedReuseID != "":
 			if dip, did, ifaceID := detailAttachedFIP(detail, expectedReuseID, vmID, cachedGetFIP, cachedListFIPs); dip != "" {
 				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, cachedGetFIP, cachedListFIPs)
-				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+				return ensureFIPResult{ip: dip, fipID: ownedID, observedFIPID: externalObsID(did, ext), external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
 			}
 		default:
 			if dip, did, ifaceID := detailAttachedFIP(detail, "", vmID, cachedGetFIP, cachedListFIPs); dip != "" {
 				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, dip, did, cachedGetFIP, cachedListFIPs)
-				return ensureFIPResult{ip: dip, fipID: ownedID, external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
+				return ensureFIPResult{ip: dip, fipID: ownedID, observedFIPID: externalObsID(did, ext), external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
 			}
 		}
 		// Keep a floating IP already attaching/creating on this VM pending
@@ -1490,8 +1569,11 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if plan.Network.AttachFIPID != "" {
 		if f, gerr := getFIP(plan.Network.AttachFIPID); gerr == nil && fipReadyForApply(f, plan.Network.AttachFIPID, vmID, ifaceID) {
 			ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
-			return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
+			return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, observedFIPID: externalObsID(f.ID, ext), external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
 		} else if gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID && !f.OnNATGateway() {
+			if plan.ExpectedFIPAction == "attached" && f.Available() {
+				return fipActionChangedResult()
+			}
 			ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, f.ID, getFIP, listFIPs)
 			msg := fipPendingNote()
 			return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
@@ -1501,7 +1583,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 				"пока не удалось подтвердить существующий floating IP — повторите deploy_apply с тем же plan_id",
 			)
 			return ensureFIPResult{pendingFIPID: plan.Network.AttachFIPID, external: true, note: msg, localizedErr: msg}
-		} else if plan.ExpectedFIPAction == "reuse" {
+		} else if expectsExistingFIP(plan.ExpectedFIPAction) {
 			return fipActionChangedResult()
 		}
 	}
@@ -1532,10 +1614,13 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if gerr == nil && f != nil && f.ID == recordedFIPID {
 			if fipReadyForApply(f, recordedFIPID, vmID, ifaceID) {
 				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
-				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
+				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, observedFIPID: externalObsID(f.ID, ext), external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
 			}
 			if fipBoundToOther(f, vmID, ifaceID) {
 				return fipConflictResult(plan, vmID, recordedFIPID, false, opts.OnFIPConflict)
+			}
+			if plan.ExpectedFIPAction == "attached" && f.Available() {
+				return fipActionChangedResult()
 			}
 			if plan.RecordedFIPOwned && f.IPAddress != "" && f.Available() && ifaceID != "" {
 				attachName := f.Name
@@ -1570,7 +1655,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if plan.RecordedFIPConflict {
 			return fipConflictResult(plan, vmID, recordedFIPID, true, opts.OnFIPConflict)
 		}
-		if plan.ExpectedFIPAction == "reuse" {
+		if expectsExistingFIP(plan.ExpectedFIPAction) {
 			return fipActionChangedResult()
 		}
 	}
@@ -1587,10 +1672,13 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if gerr == nil && f != nil && f.ID == trackID {
 			if fipReadyForApply(f, trackID, vmID, ifaceID) {
 				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
-				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
+				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, observedFIPID: externalObsID(f.ID, ext), external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
 			}
 			if trackID == pendingFIPID && fipBoundToOther(f, vmID, ifaceID) {
 				return fipConflictResult(plan, vmID, pendingFIPID, false, opts.OnFIPConflict)
+			}
+			if plan.ExpectedFIPAction == "attached" && f.Available() {
+				return fipActionChangedResult()
 			}
 			st := strings.ToLower(f.EffectiveState())
 			if !f.OnNATGateway() && (f.BoundTo(vmID) || f.BoundTo(ifaceID) || fipStateInProgress(st) ||
@@ -1599,7 +1687,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 				msg := fipPendingNote()
 				return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, conflict: plan.RecordedFIPConflict, note: msg, localizedErr: msg}
 			}
-			if plan.ExpectedFIPAction == "reuse" {
+			if expectsExistingFIP(plan.ExpectedFIPAction) {
 				return fipActionChangedResult()
 			}
 		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
@@ -1610,7 +1698,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			return ensureFIPResult{pendingFIPID: trackID, external: true, conflict: plan.RecordedFIPConflict, note: msg, localizedErr: msg}
 		} else if trackID == pendingFIPID && plan.RecordedFIPConflict {
 			return fipConflictResult(plan, vmID, pendingFIPID, true, opts.OnFIPConflict)
-		} else if plan.ExpectedFIPAction == "reuse" {
+		} else if expectsExistingFIP(plan.ExpectedFIPAction) {
 			return fipActionChangedResult()
 		}
 	}
@@ -1619,18 +1707,22 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// This VM's address only: bound to it or to its interface (the list may
 	// name only one), or still being created or attached — the create named
 	// the interface. A free one of the name is an orphan of an earlier VM,
-	// not this VM's public IP (Cursor 1.2.3, A3).
+	// not this VM's public IP.
 	own := FloatingIPMatch(vmID, ifaceID)
 	// One an earlier apply asked for with no answer, listed now, is taken:
-	// not a second create (D107; «Риск», conclusion 180, У2).
+	// not a second create (D107).
 	var x *provision.FloatingIP
 	var fips []*provision.FloatingIP
 	var listErr error
 	if len(plan.LostFIPs) != 0 {
 		sf := &state.File{LostFloatingIPs: append([]state.LostFloatingIP(nil), plan.LostFIPs...)}
-		fips, listErr = listFIPs()
+		fips, listErr = cachedListFIPs()
 		if listErr != nil {
 			fips = nil
+		}
+		if binding := floatingip.ResolveVMBound(detail, vmID, fips); binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+			ambErr := binding.AmbiguousErr(vmID)
+			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 		}
 		x, err = floatingip.SettleIn(fips, sf, plan.ProjectID, plan.VM.Name, vmID, own)
 		if err != nil {
@@ -1659,7 +1751,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			return ensureFIPResult{note: msg, localizedErr: msg}
 		}
 	} else {
-		fips, listErr = listFIPs()
+		fips, listErr = cachedListFIPs()
 		if listErr != nil && plan.ExpectedFIPAction != "" {
 			msg := i18n.T(
 				"could not verify floating IP state before reserving an address — retry deploy_apply with the same plan_id",
@@ -1668,32 +1760,44 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			return ensureFIPResult{note: msg, localizedErr: msg}
 		}
 		if listErr == nil {
+			binding := floatingip.ResolveVMBound(detail, vmID, fips)
+			if binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+				ambErr := binding.AmbiguousErr(vmID)
+				return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
+			}
 			var anyBound *provision.FloatingIP
-			for _, f := range fips {
-				if f == nil || f.ID == "" || f.OnNATGateway() {
-					continue
+			if binding.Attached != nil && binding.Attached.Card != nil {
+				anyBound = binding.Attached.Card
+				if anyBound.Name == name {
+					x = anyBound
 				}
-				if !f.BoundTo(vmID) && !f.BoundTo(ifaceID) {
-					continue
-				}
-				if f.Name == name {
-					if x != nil && f.ID != x.ID {
-						x = nil
-						break
+			} else {
+				for _, f := range fips {
+					if f == nil || f.ID == "" || f.OnNATGateway() {
+						continue
 					}
-					x = f
-				}
-				if anyBound == nil {
-					anyBound = f
+					if !f.BoundTo(vmID) && !f.BoundTo(ifaceID) {
+						continue
+					}
+					if f.Name == name {
+						if x != nil && f.ID != x.ID {
+							x = nil
+							break
+						}
+						x = f
+					}
+					if anyBound == nil {
+						anyBound = f
+					}
 				}
 			}
 			if x == nil && anyBound != nil {
 				if fipReadyForApply(anyBound, anyBound.ID, vmID, ifaceID) {
-					ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, anyBound.IPAddress, anyBound.ID, getFIP, listFIPs)
-					return ensureFIPResult{ip: anyBound.IPAddress, fipID: ownedID, external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
+					ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, anyBound.IPAddress, anyBound.ID, cachedGetFIP, cachedListFIPs)
+					return ensureFIPResult{ip: anyBound.IPAddress, fipID: ownedID, observedFIPID: externalObsID(anyBound.ID, ext), external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}
 				}
 				if !strings.EqualFold(anyBound.EffectiveState(), "detaching") {
-					ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, anyBound.ID, getFIP, listFIPs)
+					ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, anyBound.ID, cachedGetFIP, cachedListFIPs)
 					msg := fipPendingNote()
 					return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
 				}
@@ -1708,8 +1812,8 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		msg := fipPendingNote()
 		return ensureFIPResult{fipID: x.ID, note: msg, localizedErr: msg}
 	}
-	// Never escalate a preview-confirmed reuse into a paid POST /floating-ips.
-	if plan.ExpectedFIPAction == "reuse" {
+	// Never escalate a preview-confirmed reuse or attached FIP into a paid POST /floating-ips.
+	if expectsExistingFIP(plan.ExpectedFIPAction) {
 		return fipActionChangedResult()
 	}
 	// Re-check whether the confirmed floating IP name became occupied after
@@ -1738,8 +1842,8 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		}
 	}
 	// One create: with no answer it is looked for by its name, and not
-	// sent again (floatingip.Reserve; conclusion 180, У1). Hooks persist the
-	// in-flight attempt before POST and the created ID before any follow-up read.
+	// sent again (floatingip.Reserve). Hooks persist the in-flight attempt
+	// before POST and the created ID before any follow-up read.
 	f, e := floatingip.Reserve(ctx, cloud, provision.CreateFloatingIPRequest{
 		Name:               name,
 		ProjectID:          plan.ProjectID,

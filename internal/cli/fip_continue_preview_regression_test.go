@@ -1197,3 +1197,267 @@ func TestDryRunTextPreview_AlreadyAttachedFIP_DoesNotPromiseCreate_RUAndEN(t *te
 		})
 	}
 }
+
+// CLI JSON preview for private 'evo vm create <name> --no-public-ip --dry-run --json'
+// adopting an existing creating VM must carry preview.adopting_vm_id and a
+// continuation message without promising a public IP.
+func TestCLIJSON_PrivateProvisionAdoptPreview_HasAdoptingVMIDAndNoPublicIPPromise(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-000000000881"
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			world := withParityWorld(t)
+			prevLang := i18n.Lang()
+			t.Cleanup(func() { i18n.SetLang(prevLang) })
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:        vmID,
+				VMID:      vmID,
+				VMName:    "priv-adopt-cli",
+				Source:    state.SourceProvision,
+				ProjectID: pvProject,
+				Region:    pvZone,
+				Status:    "creating",
+				CreatedAt: time.Now().Add(-time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(world.dir), sf); err != nil {
+				t.Fatal(err)
+			}
+			cloud := &cliWaitFalsePrivatePublicCloud{
+				vmID:   vmID,
+				vmName: "priv-adopt-cli",
+			}
+			base := toolEngine
+			toolEngine = func(over map[string]any) (*engine.Engine, error) {
+				e, err := base(over)
+				if err != nil {
+					return nil, err
+				}
+				cloud.CloudAPI = e.Cloud
+				e.Cloud = cloud
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+
+			code, out, errOut := runCLI(t, "", "vm", "create", "priv-adopt-cli", "--no-public-ip", "--dry-run", "--json")
+			if code != 0 {
+				t.Fatalf("vm create --no-public-ip --dry-run --json exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
+			}
+			var env struct {
+				Preview struct {
+					Summary string         `json:"summary"`
+					Details map[string]any `json:"details"`
+				} `json:"preview"`
+			}
+			if err := json.Unmarshal([]byte(out), &env); err != nil {
+				t.Fatalf("unmarshal CLI JSON: %v\nstdout=%s", err, out)
+			}
+			innerPreview, _ := env.Preview.Details["preview"].(map[string]any)
+			if innerPreview["adopting_vm_id"] != vmID {
+				t.Fatalf("CLI JSON preview.details.preview.adopting_vm_id = %v, want %q\nstdout=%s", innerPreview["adopting_vm_id"], vmID, out)
+			}
+			if !strings.Contains(env.Preview.Summary, "continue existing VM") {
+				t.Errorf("CLI JSON (%s) summary = %q, want 'continue existing VM'", lang, env.Preview.Summary)
+			}
+			msg, _ := env.Preview.Details["message"].(string)
+			if strings.Contains(msg, "gives it its public IP") || strings.Contains(msg, "даст ей внешний IP") {
+				t.Errorf("CLI JSON (%s) message promised public IP: %q", lang, msg)
+			}
+
+			// Text dry-run must also reflect RU/EN continuation summary without promising a public IP.
+			codeTxt, outTxt, errTxt := runCLI(t, "", "vm", "create", "priv-adopt-cli", "--no-public-ip", "--dry-run")
+			if codeTxt != 0 {
+				t.Fatalf("vm create --no-public-ip --dry-run (%s) exit=%d\nstdout=%s\nstderr=%s", lang, codeTxt, outTxt, errTxt)
+			}
+			combined := outTxt + errTxt
+			if lang == i18n.EN {
+				if !strings.Contains(combined, "Will continue existing VM") {
+					t.Errorf("EN text preview missing 'Will continue existing VM':\n%s", combined)
+				}
+			} else {
+				if !strings.Contains(combined, "Будет продолжена существующая ВМ") {
+					t.Errorf("RU text preview missing 'Будет продолжена существующая ВМ':\n%s", combined)
+				}
+			}
+		})
+	}
+}
+
+type cliAttachedToFreeCloud struct {
+	provision.CloudAPI
+	vmID        string
+	vmName      string
+	fipID       string
+	fipIP       string
+	detached    atomic.Bool
+	fipAttaches atomic.Int32
+}
+
+func (c *cliAttachedToFreeCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{{ID: c.vmID, Name: c.vmName, Status: "active", Region: pvZone, CreatedAt: time.Now().Add(-time.Minute)}}, nil
+}
+
+func (c *cliAttachedToFreeCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	return &provision.VM{ID: id, Name: c.vmName, Status: "active", Region: pvZone, CreatedAt: time.Now().Add(-time.Minute)}, nil
+}
+
+func (c *cliAttachedToFreeCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	iface := provision.VMInterface{ID: "if-cli-att-1", Primary: true, Type: "regular", State: "created"}
+	if !c.detached.Load() {
+		iface.FloatingIP = &provision.IfaceFloatingIP{
+			ID:        c.fipID,
+			Name:      c.vmName + "-fip",
+			IPAddress: c.fipIP,
+			State:     "in_use",
+		}
+	}
+	return &provision.VMDetail{ID: id, State: "active", Interfaces: []provision.VMInterface{iface}}, nil
+}
+
+func (c *cliAttachedToFreeCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	if id != c.fipID {
+		return nil, clerrors.New(clerrors.CodeNotFound, "not found", "")
+	}
+	if c.detached.Load() {
+		return &provision.FloatingIP{ID: c.fipID, Name: c.vmName + "-fip", IPAddress: c.fipIP, State: "available"}, nil
+	}
+	return &provision.FloatingIP{ID: c.fipID, Name: c.vmName + "-fip", IPAddress: c.fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + c.vmID + `"}`)}, nil
+}
+
+func (c *cliAttachedToFreeCloud) ListFloatingIPs(ctx context.Context, _ string) ([]*provision.FloatingIP, error) {
+	f, _ := c.GetFloatingIP(ctx, c.fipID)
+	if f == nil {
+		return nil, nil
+	}
+	return []*provision.FloatingIP{f}, nil
+}
+
+func (c *cliAttachedToFreeCloud) AttachFloatingIP(_ context.Context, fipID, _, _, _ string) (*provision.FloatingIP, error) {
+	c.fipAttaches.Add(1)
+	c.detached.Store(false)
+	return &provision.FloatingIP{ID: fipID, Name: c.vmName + "-fip", IPAddress: c.fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + c.vmID + `"}`)}, nil
+}
+
+// CLI 'evo deploy apply': when the same FIP UUID transitions from attached to
+// free between preview and confirmation, CLI must exit with code 3
+// (CONFIRMATION_REQUIRED) and send 0 AttachFloatingIP until freshly confirmed.
+func TestCLI_DeployApply_AttachedToFreeFIP_Exits3ZeroAttach(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-000000000891"
+		fipID = "00000000-0000-4000-8000-000000000892"
+		fipIP = "203.0.113.192"
+	)
+	world := withParityWorld(t)
+	ownerKey, err := deployplan.ParseOwnerPublicKey("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := &deployplan.Plan{
+		PlanID:             "plan-aa11bb22cc33",
+		CreatedAt:          time.Now().Add(-time.Minute),
+		ExpiresAt:          time.Now().Add(time.Hour),
+		ProjectID:          pvProject,
+		Product:            "app",
+		PublicKey:          ownerKey,
+		CallerSSHKey:       true,
+		MetaSchemaVerified: true,
+		MetaFields:         []string{"public_key"},
+		SSHKeyFields:       []string{"public_key"},
+		SSHKeyFingerprint:  deployplan.KeyFingerprint(ownerKey),
+		MetaStatic:         map[string]string{"public_key": ownerKey},
+		VM: deployplan.VMSpec{
+			Name:   "cli-att-drift",
+			Flavor: deployplan.FlavorSpec{ID: "f1", Name: "low-1-1", VCPUs: 1, RAMGB: 1},
+			Image:  deployplan.RefSpec{ID: "i1", Name: "Ubuntu-24.04"},
+			Zone:   deployplan.RefSpec{ID: "z1", Name: "ru.AZ-1"},
+			Disk:   deployplan.DiskSpec{SizeGB: 10, Type: "SSD"},
+		},
+		Network: deployplan.NetworkSpec{
+			SubnetID:        "sub-1",
+			SecurityGroupID: "sg-1",
+			FloatingIP:      true,
+		},
+		SSH: deployplan.SSHSpec{Login: "user1"},
+	}
+	if err := deployplan.Save(world.dir, plan); err != nil {
+		t.Fatal(err)
+	}
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:              vmID,
+		VMID:            vmID,
+		VMName:          plan.VM.Name,
+		FloatingIPID:    fipID,
+		FloatingIPOwned: true,
+		PlanID:          plan.PlanID,
+		Source:          state.SourceDeployApply,
+		ProjectID:       pvProject,
+		Region:          pvZone,
+		Status:          "creating",
+		CreatedAt:       time.Now().Add(-time.Minute),
+	})
+	if err := state.Write(state.DefaultPath(world.dir), sf); err != nil {
+		t.Fatal(err)
+	}
+	cloud := &cliAttachedToFreeCloud{
+		vmID:   vmID,
+		vmName: plan.VM.Name,
+		fipID:  fipID,
+		fipIP:  fipIP,
+	}
+	base := toolEngine
+	toolEngine = func(over map[string]any) (*engine.Engine, error) {
+		e, err := base(over)
+		if err != nil {
+			return nil, err
+		}
+		cloud.CloudAPI = e.Cloud
+		e.Cloud = cloud
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = base })
+
+	// Step 1: non-interactive apply without --yes -> exit 3 with attached preview.
+	code1, out1, err1 := runCLI(t, "", "deploy", "apply", plan.PlanID, "--json")
+	if code1 != 3 {
+		t.Fatalf("step 1 exit=%d, want 3\nstdout=%s\nstderr=%s", code1, out1, err1)
+	}
+	var env1 struct {
+		Error struct {
+			Details map[string]any `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out1), &env1); err != nil {
+		t.Fatalf("unmarshal step 1: %v\n%s", err, out1)
+	}
+	tok1, _ := env1.Error.Details["preview_token"].(string)
+	if tok1 == "" {
+		// Interactive / non-yes preview does not persist until drift, use preview_token from dry-run or registry.
+		var envP struct {
+			Preview struct {
+				Details map[string]any `json:"details"`
+			} `json:"preview"`
+		}
+		_ = json.Unmarshal([]byte(out1), &envP)
+		tok1, _ = envP.Preview.Details["preview_token"].(string)
+	}
+
+	// Now detach the FIP between preview and confirmation.
+	cloud.detached.Store(true)
+
+	// Step 2: confirm with prior attached preview -> must exit 3 (CONFIRMATION_REQUIRED)
+	// and send 0 AttachFloatingIP.
+	args2 := []string{"deploy", "apply", plan.PlanID, "--yes", "--json"}
+	if tok1 != "" {
+		args2 = append(args2, "--confirm-preview", tok1)
+	}
+	code2, out2, err2 := runCLI(t, "", args2...)
+	if code2 != 3 {
+		t.Fatalf("step 2 exit=%d, want 3 (CONFIRMATION_REQUIRED)\nstdout=%s\nstderr=%s", code2, out2, err2)
+	}
+	if cloud.fipAttaches.Load() != 0 {
+		t.Fatalf("AttachFloatingIP called %d times before fresh consent, want 0", cloud.fipAttaches.Load())
+	}
+}

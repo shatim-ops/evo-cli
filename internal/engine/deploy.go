@@ -2336,9 +2336,9 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		}
 		actual := FIPChoice{}
 		if f != nil {
-			actual = FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+			actual = FIPChoice{Name: f.Name, ID: f.ID, Reused: true, Attached: f.BoundToAny(matchIDs...)}
 		} else if binding.Attached != nil {
-			actual = FIPChoice{Name: binding.Attached.Name, ID: binding.Attached.ID, Reused: true}
+			actual = FIPChoice{Name: binding.Attached.Name, ID: binding.Attached.ID, Reused: true, Attached: true}
 		} else {
 			base := fipBase
 			if base == "" {
@@ -2349,7 +2349,7 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 		return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 	}
 	if f != nil {
-		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true}
+		actual := FIPChoice{Name: f.Name, ID: f.ID, Reused: true, Attached: f.BoundToAny(matchIDs...)}
 		if hasExpected && actual != expected {
 			return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 		}
@@ -2408,7 +2408,7 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	}
 	if ask == nil && vmID != "" && binding.Attached != nil {
 		att := binding.Attached
-		actual := FIPChoice{Name: att.Name, ID: att.ID, Reused: true}
+		actual := FIPChoice{Name: att.Name, ID: att.ID, Reused: true, Attached: true}
 		if hasExpected && actual != expected {
 			return AssignedFIP{}, &FIPChoiceChangedError{Expected: expected, Actual: actual}
 		}
@@ -2548,222 +2548,18 @@ func (e *Engine) giveFloatingIP(ctx context.Context, progress func(string), vmID
 	return AssignedFIP{IP: ip, ID: id}, err
 }
 
-type vmAttachedFIP struct {
-	ID        string
-	Name      string
-	IPAddress string
-	Card      *provision.FloatingIP
-}
-
-type vmFIPBindingResult struct {
-	PrimaryIfaceID string
-	IfaceIDs       []string
-	Attached       *vmAttachedFIP
-	Ambiguous      bool
-	AmbiguousIDs   []string
-	Conflict       bool
-}
-
-func (r vmFIPBindingResult) MatchIDs(vmID string) []string {
-	var ids []string
-	add := func(id string) {
-		if id != "" && !slices.Contains(ids, id) {
-			ids = append(ids, id)
-		}
-	}
-	add(vmID)
-	add(r.PrimaryIfaceID)
-	for _, id := range r.IfaceIDs {
-		add(id)
-	}
-	return ids
-}
-
 // AmbiguousFIPBindingError reports conflicting or multiple floating IP bindings
 // observed on a VM. Callers must stop without attaching/creating a floating IP
 // or proceeding to security group / running transitions.
-type AmbiguousFIPBindingError struct {
-	VMID   string
-	Detail string
-	err    error
-}
-
-func (e *AmbiguousFIPBindingError) Error() string { return e.err.Error() }
-func (e *AmbiguousFIPBindingError) Unwrap() error { return e.err }
+type AmbiguousFIPBindingError = floatingip.AmbiguousBindingError
 
 // AsAmbiguousFIPBinding unwraps AmbiguousFIPBindingError from err.
 func AsAmbiguousFIPBinding(err error) (*AmbiguousFIPBindingError, bool) {
-	var target *AmbiguousFIPBindingError
-	return target, stderrors.As(err, &target)
+	return floatingip.AsAmbiguousBinding(err)
 }
 
-func (r vmFIPBindingResult) AmbiguousErr(vmID string) error {
-	detail := strings.Join(r.AmbiguousIDs, ", ")
-	if detail == "" {
-		detail = i18n.T("conflicting or multiple addresses", "конфликтующие или несколько адресов")
-	}
-	return &AmbiguousFIPBindingError{
-		VMID:   vmID,
-		Detail: detail,
-		err: clerrors.New(clerrors.CodeAPIError,
-			i18n.Tf("floating IP binding for VM %q is ambiguous (%s); no new floating IP was created",
-				"привязка floating IP для ВМ %q неоднозначна (%s); новый floating IP не создан", vmID, detail),
-			i18n.T("Check the VM interfaces and floating IPs before retrying.",
-				"Проверьте интерфейсы ВМ и список floating IP перед повтором.")),
-	}
-}
-
-func fipStateUsableForVM(st string) bool {
-	st = strings.ToLower(strings.TrimSpace(st))
-	return !provision.DeletingState(st) && st != "detaching" && !strings.HasPrefix(st, "error")
-}
-
-// resolveVMBoundFIP unifies already-attached floating IP detection across
-// preview (InspectVMFloatingIPWithBase) and execution (giveFloatingIP /
-// assignFloatingIP) using three signals: VM UUID on FIP cards, primary and
-// VM interface UUIDs on FIP cards, and FloatingIP on VMDetail interfaces.
-// Multiple distinct addresses or conflicting VM/NAT bindings mark Ambiguous.
-func resolveVMBoundFIP(detail *provision.VMDetail, vmID string, fips []*provision.FloatingIP) vmFIPBindingResult {
-	var res vmFIPBindingResult
-	if detail != nil && (detail.ID == "" || vmID == "" || detail.ID == vmID) {
-		res.PrimaryIfaceID = detail.PrimaryInterfaceID()
-		if res.PrimaryIfaceID != "" {
-			res.IfaceIDs = append(res.IfaceIDs, res.PrimaryIfaceID)
-		}
-		for _, in := range detail.Interfaces {
-			if in.ID != "" && !slices.Contains(res.IfaceIDs, in.ID) {
-				res.IfaceIDs = append(res.IfaceIDs, in.ID)
-			}
-		}
-	}
-	matchIDs := res.MatchIDs(vmID)
-
-	byID := make(map[string]*provision.FloatingIP, len(fips))
-	byIP := make(map[string][]*provision.FloatingIP, len(fips))
-	for _, f := range fips {
-		if f == nil {
-			continue
-		}
-		if f.ID != "" {
-			byID[f.ID] = f
-		}
-		if f.IPAddress != "" && !f.OnNATGateway() && fipStateUsableForVM(f.EffectiveState()) {
-			byIP[f.IPAddress] = append(byIP[f.IPAddress], f)
-		}
-	}
-
-	var candidates []vmAttachedFIP
-	addCandidate := func(c vmAttachedFIP) {
-		for i := range candidates {
-			sameID := c.ID != "" && candidates[i].ID != "" && c.ID == candidates[i].ID
-			sameIP := (c.ID == "" || candidates[i].ID == "") && c.IPAddress != "" && candidates[i].IPAddress != "" && c.IPAddress == candidates[i].IPAddress
-			if sameID || sameIP {
-				if candidates[i].ID == "" {
-					candidates[i].ID = c.ID
-				}
-				if candidates[i].Name == "" {
-					candidates[i].Name = c.Name
-				}
-				if candidates[i].IPAddress == "" {
-					candidates[i].IPAddress = c.IPAddress
-				}
-				if candidates[i].Card == nil {
-					candidates[i].Card = c.Card
-				}
-				return
-			}
-		}
-		candidates = append(candidates, c)
-	}
-
-	for _, f := range fips {
-		if f == nil || !fipStateUsableForVM(f.EffectiveState()) {
-			continue
-		}
-		if !f.BoundToAny(matchIDs...) {
-			continue
-		}
-		if f.OnNATGateway() || (f.BoundVMID() != "" && vmID != "" && f.BoundVMID() != vmID) {
-			res.Conflict = true
-			res.Ambiguous = true
-			if label := firstNonEmpty(f.ID, f.IPAddress, f.Name); label != "" {
-				res.AmbiguousIDs = append(res.AmbiguousIDs, label)
-			}
-			continue
-		}
-		addCandidate(vmAttachedFIP{
-			ID:        f.ID,
-			Name:      f.Name,
-			IPAddress: f.IPAddress,
-			Card:      f,
-		})
-	}
-
-	if detail != nil && (detail.ID == "" || vmID == "" || detail.ID == vmID) {
-		for _, in := range detail.Interfaces {
-			if in.FloatingIP == nil || !fipStateUsableForVM(in.FloatingIP.EffectiveState()) {
-				continue
-			}
-			if in.FloatingIP.ID == "" && in.FloatingIP.IPAddress == "" && in.FloatingIP.Name == "" {
-				continue
-			}
-			cand := vmAttachedFIP{
-				ID:        in.FloatingIP.ID,
-				Name:      in.FloatingIP.Name,
-				IPAddress: in.FloatingIP.IPAddress,
-			}
-			if cand.ID != "" {
-				if card := byID[cand.ID]; card != nil {
-					if card.OnNATGateway() || (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) {
-						res.Conflict = true
-						res.Ambiguous = true
-						res.AmbiguousIDs = append(res.AmbiguousIDs, cand.ID)
-						continue
-					}
-					cand.Name = firstNonEmpty(cand.Name, card.Name)
-					cand.IPAddress = firstNonEmpty(cand.IPAddress, card.IPAddress)
-					cand.Card = card
-				}
-			} else if cand.IPAddress != "" {
-				matched := byIP[cand.IPAddress]
-				if len(matched) > 1 {
-					res.Ambiguous = true
-					for _, card := range matched {
-						res.AmbiguousIDs = append(res.AmbiguousIDs, firstNonEmpty(card.ID, card.IPAddress))
-					}
-					continue
-				}
-				if len(matched) == 1 {
-					card := matched[0]
-					if card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID {
-						res.Conflict = true
-						res.Ambiguous = true
-						res.AmbiguousIDs = append(res.AmbiguousIDs, firstNonEmpty(card.ID, card.IPAddress))
-						continue
-					}
-					cand.ID = card.ID
-					cand.Name = firstNonEmpty(cand.Name, card.Name)
-					cand.Card = card
-				}
-			}
-			addCandidate(cand)
-		}
-	}
-
-	if res.Conflict || len(candidates) > 1 {
-		res.Ambiguous = true
-		for _, c := range candidates {
-			if label := firstNonEmpty(c.ID, c.IPAddress, c.Name); label != "" && !slices.Contains(res.AmbiguousIDs, label) {
-				res.AmbiguousIDs = append(res.AmbiguousIDs, label)
-			}
-		}
-		return res
-	}
-	if len(candidates) == 1 {
-		c := candidates[0]
-		res.Attached = &c
-	}
-	return res
+func resolveVMBoundFIP(detail *provision.VMDetail, vmID string, fips []*provision.FloatingIP) floatingip.VMBindingResult {
+	return floatingip.ResolveVMBound(detail, vmID, fips)
 }
 
 type assignFIPCheckKey struct{}
@@ -2881,7 +2677,7 @@ func assignFloatingIP(ctx context.Context, cloud provision.CloudAPI, t Timings, 
 	}
 	if postBinding.Attached != nil {
 		att := postBinding.Attached
-		actual := FIPChoice{Name: att.Name, ID: att.ID, Reused: true}
+		actual := FIPChoice{Name: att.Name, ID: att.ID, Reused: true, Attached: true}
 		if hasExpected && actual != expected {
 			return "", "", &FIPChoiceChangedError{Expected: expected, Actual: actual}
 		}

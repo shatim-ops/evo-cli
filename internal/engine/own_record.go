@@ -37,9 +37,9 @@ func (e *Engine) AdoptedRecord(ctx context.Context, rec state.DeploymentRecord) 
 // a VM the cloud no longer has is no error: the record still names it).
 func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, passed, err error) {
 	// A record another key made is read whatever its age: its 404 is no
-	// proof the VM is gone (L3, «Риск» 43). A record with a recorded
-	// FloatingIPID and empty VMIP also reads the live VM before DELETE VM
-	// so any floating IP address conflict is caught even when CreatedAt is zero.
+	// proof the VM is gone. A record with a recorded FloatingIPID and empty
+	// VMIP also reads the live VM before DELETE VM so any floating IP address
+	// conflict is caught even when CreatedAt is zero.
 	other := rec.CreatedBy.Other(e.Maker())
 	needLiveVMIP := rec.FloatingIPID != "" && rec.VMIP == ""
 	if rec.VMID == "" || (rec.CreatedAt.IsZero() && !other && !needLiveVMIP) || e.Auth == nil || e.Cloud == nil {

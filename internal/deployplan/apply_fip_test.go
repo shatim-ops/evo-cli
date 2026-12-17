@@ -6,11 +6,15 @@ package deployplan
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -256,5 +260,104 @@ func TestFIPReadyForApplyAndEnsureFloatingIP_RejectsNonReadyAndDeletingStates(t 
 				t.Fatalf("CreateFloatingIP calls (incomplete detail) = %d, want 0", cloud3.createHits)
 			}
 		})
+	}
+}
+
+func TestApplyWithOptions_AdoptedWithRequireCreate_RefusesWithoutWrites(t *testing.T) {
+	c := &adoptFIPCloud{}
+	plan := &Plan{
+		ProjectID: "p-1",
+		Owned:     ownedOld,
+		VM:        VMSpec{Name: "x"},
+		Network:   NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+		Ports:     []int{80},
+	}
+	res, err := ApplyWithOptions(context.Background(), c, plan, time.Second, time.Time{}, nil, ApplyOptions{
+		Adopted:       &provision.VM{ID: "vm-old", Name: "x", Status: "running"},
+		RequireCreate: true,
+	})
+	var unexpected *UnexpectedExistingVMError
+	if !errors.As(err, &unexpected) || unexpected.VM == nil || unexpected.VM.ID != "vm-old" {
+		t.Fatalf("ApplyWithOptions = (%+v, %v), want *UnexpectedExistingVMError for vm-old", res, err)
+	}
+	if c.fipCreates != 0 {
+		t.Fatalf("fipCreates = %d, want 0", c.fipCreates)
+	}
+}
+
+type ambiguousInterfaceFIPCloud struct {
+	existingCloud
+	fipCreates int
+	fipAttach  int
+	sgAdds     int
+}
+
+func (c *ambiguousInterfaceFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:         "vm-old",
+		State:      "active",
+		Interfaces: []provision.VMInterface{{ID: "if-amb-1", Primary: true, Type: "regular", State: "created"}},
+	}, nil
+}
+
+func (c *ambiguousInterfaceFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return []*provision.FloatingIP{
+		{
+			ID:        "00000000-0000-4000-8000-000000000a01",
+			Name:      "x-fip",
+			IPAddress: "203.0.113.21",
+			State:     "in_use",
+			Interface: json.RawMessage(`{"id":"if-amb-1"}`),
+		},
+		{
+			ID:        "00000000-0000-4000-8000-000000000a02",
+			Name:      "other-fip",
+			IPAddress: "203.0.113.22",
+			State:     "in_use",
+			Interface: json.RawMessage(`{"id":"if-amb-1"}`),
+		},
+	}, nil
+}
+
+func (c *ambiguousInterfaceFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipCreates++
+	return &provision.FloatingIP{ID: "fip-unexpected", IPAddress: "203.0.113.99"}, nil
+}
+
+func (c *ambiguousInterfaceFIPCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
+	c.fipAttach++
+	return &provision.FloatingIP{ID: "fip-unexpected", IPAddress: "203.0.113.99"}, nil
+}
+
+func (c *ambiguousInterfaceFIPCloud) AddSecurityGroupRule(context.Context, string, string, provision.SGRule) (*provision.SGRule, error) {
+	c.sgAdds++
+	return &provision.SGRule{ID: "rule-1"}, nil
+}
+
+func TestApplyWithOptions_AmbiguousFIPBinding_WithPendingReceiptAndPorts_ZeroWrites(t *testing.T) {
+	c := &ambiguousInterfaceFIPCloud{}
+	plan := &Plan{
+		ProjectID: "p-1",
+		Owned:     ownedOld,
+		VM:        VMSpec{Name: "x"},
+		Network:   NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+		Ports:     []int{80, 443},
+		LostFIPs: []state.LostFloatingIP{{
+			Name:      "x-fip",
+			Attempt:   "evo-fip-pending-1",
+			ProjectID: "p-1",
+			VMName:    "x",
+			VMID:      "vm-old",
+		}},
+	}
+	res, err := ApplyWithOptions(context.Background(), c, plan, time.Second, time.Time{}, nil, ApplyOptions{
+		Adopted: &provision.VM{ID: "vm-old", Name: "x", Status: "running"},
+	})
+	if _, ok := floatingip.AsAmbiguousBinding(err); !ok {
+		t.Fatalf("ApplyWithOptions = (%+v, %v), want AmbiguousBindingError", res, err)
+	}
+	if c.fipCreates != 0 || c.fipAttach != 0 || c.sgAdds != 0 {
+		t.Fatalf("unexpected writes on ambiguous FIP binding: fipCreates=%d fipAttach=%d sgAdds=%d",
+			c.fipCreates, c.fipAttach, c.sgAdds)
 	}
 }

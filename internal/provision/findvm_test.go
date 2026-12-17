@@ -55,7 +55,7 @@ func TestFindCreatedVM(t *testing.T) {
 }
 
 // Отказ API (4xx, лимит запросов) — create ничего не сделал; обрыв, отмена
-// и 5xx — не отказ: ВМ могла быть создана (release audit, L-01).
+// и 5xx — не отказ: ВМ могла быть создана.
 func TestCreateRejected(t *testing.T) {
 	for _, tc := range []struct {
 		err  error

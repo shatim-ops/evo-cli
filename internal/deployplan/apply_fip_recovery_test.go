@@ -160,8 +160,8 @@ func TestApply_AdoptChecksZoneAndState(t *testing.T) {
 	}
 }
 
-// Релизный QA (B-lifecycle 3): подхваченная ВМ в creating — ожидание, затем
-// floating IP и порты плана, как у новой ВМ; не готова к сроку — timeout.
+// Подхваченная ВМ в creating — ожидание, затем floating IP и порты плана,
+// как у новой ВМ; не готова к сроку — timeout.
 type adoptCreatingCloud struct {
 	existingCloud
 	polls, fipCreates, rules int

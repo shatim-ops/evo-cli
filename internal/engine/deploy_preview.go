@@ -184,7 +184,7 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 	}
 	fip := e.InspectBootFIP(ctx, cfg.ProjectID, receiptProject, p.Name, sf)
 	p.BootFIP = fip
-	p.FloatingIPAction = fip.PreviewAction()
+	p.SetFloatingIPAction(fip.PreviewAction())
 	p.Add("floating_ip_name", fip.Name)
 	if !fip.Checked && fip.Err != nil {
 		p.Add("floating_ip_name_checked", false)
@@ -227,18 +227,21 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 }
 
 // FIPChoice is the floating IP selection confirmed by the caller before a
-// write: whether an existing address is reused or a new one is created, its
-// name, and (for reuse) its cloud ID.
+// write: whether an existing address is already attached, reused, or a new one
+// is created, its name, and (for existing addresses) its cloud ID.
 type FIPChoice struct {
-	Name   string
-	ID     string
-	Reused bool
+	Name     string
+	ID       string
+	Reused   bool
+	Attached bool
 }
 
 // Sig returns a stable comparison key for this floating IP selection.
 func (c FIPChoice) Sig() string {
 	action := "create"
-	if c.Reused {
+	if c.Attached {
+		action = "attached"
+	} else if c.Reused {
 		action = "reuse"
 	}
 	return fmt.Sprintf("action=%s|id=%q|name=%q", action, c.ID, c.Name)
@@ -502,16 +505,21 @@ type BootFIPPreview struct {
 	Checked  bool
 	Reused   bool
 	Attached bool
+	Foreign  bool
 	Ask      *floatingip.AskError
 	Err      error
 }
 
 // PreviewAction returns the CreatePreview FloatingIPAction for this preview:
-// "attached" when a floating IP is already attached to the VM, "reuse" when an
+// "attached" when a floating IP is already attached to this VM, "foreign" when
+// the recorded floating IP is bound to another resource, "reuse" when an
 // existing address will be reused, or "" for creating a new floating IP.
 func (p BootFIPPreview) PreviewAction() string {
 	if p.Attached {
 		return "attached"
+	}
+	if p.Foreign {
+		return "foreign"
 	}
 	if p.Reused {
 		return "reuse"
@@ -521,7 +529,7 @@ func (p BootFIPPreview) PreviewAction() string {
 
 // Choice returns the FIPChoice corresponding to this preview.
 func (p BootFIPPreview) Choice() FIPChoice {
-	return FIPChoice{Name: p.Name, ID: p.ID, Reused: p.Reused}
+	return FIPChoice{Name: p.Name, ID: p.ID, Reused: p.Reused, Attached: p.Attached}
 }
 
 // Sig returns the comparison signature for this floating IP preview.
@@ -604,9 +612,19 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 			}
 			if authed {
 				if f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID); err == nil && f != nil {
+					attached := false
+					foreign := false
+					if f.OnNATGateway() {
+						foreign = true
+					} else if vmID != "" {
+						owned, isForeign, _ := e.fipOwnedByVM(lctx, f, vmID, false)
+						attached = owned && !isForeign
+						foreign = isForeign
+					} else if f.Bound() {
+						foreign = true
+					}
 					cancel()
-					attached := vmID != "" && (f.BoundTo(vmID) || (!f.Available() && f.Bound()))
-					return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true, Attached: attached}
+					return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true, Attached: attached, Foreign: foreign}
 				}
 			}
 			cancel()

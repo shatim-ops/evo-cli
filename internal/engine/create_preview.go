@@ -962,10 +962,23 @@ func createdLine(p CreatePreview) string {
 	case ResourceVM:
 		if p.AdoptingVMID != "" {
 			if p.PublicIP == nil || *p.PublicIP {
-				if p.FloatingIPAction == "attached" {
+				switch p.FloatingIPAction {
+				case "attached":
 					return i18n.Tf(
 						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; completes remaining setup steps",
 						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; будут выполнены оставшиеся шаги настройки",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				case "reuse":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; completes remaining network and setup steps (existing floating IP, ports)",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; будут выполнены оставшиеся сетевые и настроечные шаги (существующий floating IP, порты)",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				case "foreign":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; recorded floating IP is bound to another resource",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; сохранённый floating IP привязан к другому ресурсу",
 						p.Name, PreviewText(p.AdoptingVMID),
 					)
 				}

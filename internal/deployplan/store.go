@@ -137,14 +137,18 @@ type Plan struct {
 	RecordedFIPOwned           bool   `json:"-"`
 	RecordedFIPExplicitForeign bool   `json:"-"`
 	RecordedFIPConflict        bool   `json:"-"`
+	// ExplicitForeignFIPs carries explicit floating_ip_owned=false prohibitions
+	// recorded for VMs in this project regardless of plan_id so a new plan
+	// adopting a VM never promotes an explicitly non-owned address to evo-owned.
+	ExplicitForeignFIPs []ExplicitForeignFIP `json:"-"`
 	// PendingFIPID tracks a floating IP ID for resuming an unfinished apply
 	// without granting automatic evo release provenance (e.g. an older plan's
 	// attach_fip_id or an attaching external address).
 	PendingFIPID   string `json:"-"`
 	PendingFIPVMID string `json:"-"`
-	// ExpectedFIPAction ("reuse" or "create") and ExpectedFIPID carry the
-	// floating IP action confirmed at preview/preflight all the way to the
-	// reserve point so reuse never silently turns into a paid POST.
+	// ExpectedFIPAction ("attached", "reuse", or "create") and ExpectedFIPID
+	// carry the floating IP action confirmed at preview/preflight all the way
+	// to the attach/reserve point so attached/reuse never silently escalates.
 	ExpectedFIPAction string `json:"-"`
 	ExpectedFIPID     string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
@@ -400,10 +404,17 @@ func (p *Plan) MaterialDigest() string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// FIPPreview persists the last observed floating IP choice for a plan so a
-// subsequent CLI process can explicitly confirm the updated selection
-// (bound to project, plan, material plan digest, and chosen FIP) and re-check
-// cloud occupancy right before POST /vms.
+// ExplicitForeignFIP records a (VMID, FIPID) pair explicitly marked
+// floating_ip_owned=false in local state for the same project.
+type ExplicitForeignFIP struct {
+	VMID  string
+	FIPID string
+}
+
+// FIPPreview persists the last observed floating IP / VM preview choice for a
+// plan so a subsequent CLI process can explicitly confirm the updated selection
+// (bound to project, plan, material plan digest, VM action, and chosen FIP)
+// and re-check cloud state right before any write.
 type FIPPreview struct {
 	PlanID         string    `json:"plan_id"`
 	ProjectID      string    `json:"project_id"`
@@ -413,7 +424,9 @@ type FIPPreview struct {
 	ID             string    `json:"id,omitempty"`
 	TargetVMID     string    `json:"target_vm_id,omitempty"`
 	VMAction       string    `json:"vm_action,omitempty"`
+	FIPAction      string    `json:"fip_action,omitempty"`
 	Reused         bool      `json:"reused,omitempty"`
+	Attached       bool      `json:"attached,omitempty"`
 	OmitPreviewKey bool      `json:"omit_preview_key,omitempty"`
 	Token          string    `json:"token"`
 	Nonce          string    `json:"nonce,omitempty"`

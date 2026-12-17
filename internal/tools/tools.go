@@ -2372,7 +2372,7 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 
 // deployAddressAnswer is the answer of deploy's question: with the address
 // an earlier run asked for with no answer named in it when the list does
-// not show it (addressQuestionReadOnly; D107, «Риск», conclusion 180, У2).
+// not show it (addressQuestionReadOnly; D107).
 func (s *Registry) deployAddressAnswer(ctx context.Context, eng *engine.Engine, answer map[string]any) string {
 	if ask := eng.DeployAddressAsked(ctx); ask != nil {
 		return addressQuestionReadOnly("deploy", ask, answer)
@@ -2460,12 +2460,15 @@ func parseDeployFIPSig(sig string) (engine.FIPChoice, bool) {
 	if !ok {
 		return engine.FIPChoice{}, false
 	}
-	var reused bool
+	var reused, attached bool
 	switch actionPart {
 	case "action=create":
 		reused = false
 	case "action=reuse":
 		reused = true
+	case "action=attached":
+		reused = true
+		attached = true
 	default:
 		return engine.FIPChoice{}, false
 	}
@@ -2488,7 +2491,7 @@ func parseDeployFIPSig(sig string) (engine.FIPChoice, bool) {
 	if name == "" && id == "" {
 		return engine.FIPChoice{}, false
 	}
-	return engine.FIPChoice{Name: name, ID: id, Reused: reused}, true
+	return engine.FIPChoice{Name: name, ID: id, Reused: reused, Attached: attached}, true
 }
 
 // deployTargetMismatchBeforeFIP reports whether the confirmed deploy target
@@ -2936,16 +2939,21 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		"message": i18n.T("provision creates a billable VM (and a public floating IP unless no_public_ip=true). preview has the VM and its monthly cost.",
 			"provision создаёт платную ВМ (и публичный floating IP, если не задано no_public_ip=true). В preview — ВМ и её цена в месяц."),
 		"will_create": will,
-		"preview":     preview,
 	}
 	if vm != nil {
 		status := provisionStatus(vm.Status)
 		preview.AdoptingVMID = rec.VMID
 		answer["vm_id"] = rec.VMID
 		answer["adopts"] = map[string]any{"vm_id": rec.VMID, "vm_status": status}
-		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
-			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
+		if noPublicIP {
+			answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM and opens its ports (no public IP). preview has the VM and its monthly cost.",
+				"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и откроет её порты (без внешнего IP). В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
+		} else {
+			answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
+				"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
+		}
 	}
+	answer["preview"] = preview
 	mode := vmAccessModeForConfig(ctx, eng.Config)
 	if vm == nil {
 		if img := preview.BootImage; img != nil {
@@ -2999,10 +3007,10 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 					ID:     rec.PlannedFloatingIP.ID,
 					Reused: rec.PlannedFloatingIP.Reused,
 				}
-				previewAnchorSig = fmt.Sprintf("vm=%s|adopt=%q|fip=%s|no_ip=%t", vmName, rec.VMID, savedChoice.Sig(), noPublicIP)
+				previewAnchorSig = fmt.Sprintf("vm=%s|action=adopt|adopt=%q|fip=%s|no_ip=%t", vmName, rec.VMID, savedChoice.Sig(), noPublicIP)
 			}
 		}
-		preview.FloatingIPAction = plannedFIP.PreviewAction()
+		preview.SetFloatingIPAction(plannedFIP.PreviewAction())
 		if plannedFIP.Name != "" {
 			preview.Add("floating_ip_name", plannedFIP.Name)
 		}
@@ -3014,6 +3022,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			return answered(s.addressQuestion(ctx, "provision", eng, plannedFIP.Ask, answer), false), nil
 		}
 	}
+	answer["preview"] = preview
 	expectedAdoptVMID := stringArg(args, continuedVMArg)
 	if vm != nil && rec != nil && rec.VMID != "" {
 		expectedAdoptVMID = rec.VMID
@@ -3023,10 +3032,11 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 		nameScope = "name=" + explicit
 	}
 	previewKey := fmt.Sprintf("provision|%s|%s|%s|%s", eng.StateDir, projectscope.Canonical(project), eng.Config.Region, nameScope)
-	if vm != nil && rec != nil && rec.VMID != "" {
-		previewKey = fmt.Sprintf("%s|adopt=%q", previewKey, rec.VMID)
+	vmAction := "create"
+	if expectedAdoptVMID != "" {
+		vmAction = "adopt"
 	}
-	previewSig := fmt.Sprintf("vm=%s|adopt=%q|fip=%s|no_ip=%t", vmName, expectedAdoptVMID, plannedFIP.Sig(), noPublicIP)
+	previewSig := fmt.Sprintf("vm=%s|action=%s|adopt=%q|fip=%s|no_ip=%t", vmName, vmAction, expectedAdoptVMID, plannedFIP.Sig(), noPublicIP)
 	return &Plan{
 		Preview:          answer,
 		PreviewKey:       previewKey,
@@ -4751,7 +4761,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		// local state (whether the VM is unrecorded here or was saved without
 		// a floating IP, e.g. provision with a refused boot FIP) is released
 		// only when evo provenance is proved; otherwise it stays unless
-		// release_ip=true was asked for explicitly (release QA, B-lifecycle 5).
+		// release_ip=true was asked for explicitly.
 		if addr != "" && fipRec.FloatingIPID == "" && !explicitRelease && releaseIP {
 			evoMade := false
 			receiptBlocked := false
