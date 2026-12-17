@@ -42,7 +42,7 @@ type diskFile struct {
 type diskDeploymentRecord DeploymentRecord
 
 func (d diskDeploymentRecord) MarshalJSON() ([]byte, error) {
-	if d.floatingIPOwnedExplicitFalse && !d.FloatingIPOwned {
+	if (d.floatingIPOwnedExplicitFalse || d.FloatingIPExternal) && !d.FloatingIPOwned {
 		type explicitNotOwned struct {
 			DeploymentRecord
 			FloatingIPOwned bool `json:"floating_ip_owned"`

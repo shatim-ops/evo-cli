@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,18 +25,23 @@ import (
 
 type fipConsistencyCloud struct {
 	*faultCloud
-	mu            sync.Mutex
-	mode          string // "late_ambig", "iface_vm_conflict", "dup_contradictory", "clean_free"
+	mode          string // "late_ambig", "iface_vm_conflict", "vm_iface_missing_conflict", "vm_iface_missing_get_only", "dup_contradictory", "dup_contradictory_attached_first", "clean_free"
 	vmID          string
 	ifaceID       string
 	recordedFIPID string
 	fipName       string
 	fipIP         string
 	listCalls     atomic.Int32
+	vmCreates     atomic.Int32
 	fipCreates    atomic.Int32
 	fipAttaches   atomic.Int32
 	sgAdds        atomic.Int32
 	attached      atomic.Bool
+}
+
+func (c *fipConsistencyCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.vmCreates.Add(1)
+	return c.faultCloud.CreateVM(ctx, req)
 }
 
 func (c *fipConsistencyCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
@@ -66,6 +73,15 @@ func (c *fipConsistencyCloud) GetFloatingIP(_ context.Context, id string) (*prov
 			State:     "in_use",
 			Interface: json.RawMessage(`{"id":"` + c.ifaceID + `"}`),
 			VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`),
+		}, nil
+	case "vm_iface_missing_conflict", "vm_iface_missing_get_only":
+		return &provision.FloatingIP{
+			ID:        c.recordedFIPID,
+			Name:      c.fipName,
+			IPAddress: c.fipIP,
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+			Interface: json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000998"}`),
 		}, nil
 	case "clean_free":
 		if c.attached.Load() {
@@ -139,6 +155,17 @@ func (c *fipConsistencyCloud) ListFloatingIPs(_ context.Context, _ string) ([]*p
 			Interface: json.RawMessage(`{"id":"` + c.ifaceID + `"}`),
 			VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`),
 		}}, nil
+	case "vm_iface_missing_conflict":
+		return []*provision.FloatingIP{{
+			ID:        c.recordedFIPID,
+			Name:      c.fipName,
+			IPAddress: c.fipIP,
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+			Interface: json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000998"}`),
+		}}, nil
+	case "vm_iface_missing_get_only":
+		return nil, nil
 	case "dup_contradictory":
 		return []*provision.FloatingIP{
 			{
@@ -153,6 +180,22 @@ func (c *fipConsistencyCloud) ListFloatingIPs(_ context.Context, _ string) ([]*p
 				IPAddress: c.fipIP,
 				State:     "in_use",
 				VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`),
+			},
+		}, nil
+	case "dup_contradictory_attached_first":
+		return []*provision.FloatingIP{
+			{
+				ID:        c.recordedFIPID,
+				Name:      c.fipName,
+				IPAddress: c.fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`),
+			},
+			{
+				ID:        c.recordedFIPID,
+				Name:      c.fipName,
+				IPAddress: c.fipIP,
+				State:     "available",
 			},
 		}, nil
 	case "clean_free":
@@ -216,7 +259,10 @@ func TestDeployApplyMCP_RecordedFIPConsistencyBeforeAttachAndSG(t *testing.T) {
 	}{
 		{mode: "late_ambig", wantErr: true, wantAtt: 0, wantMinSGs: 0, needPreview: true},
 		{mode: "iface_vm_conflict", wantErr: true, wantAtt: 0, wantMinSGs: 0},
+		{mode: "vm_iface_missing_conflict", wantErr: true, wantAtt: 0, wantMinSGs: 0},
+		{mode: "vm_iface_missing_get_only", wantErr: true, wantAtt: 0, wantMinSGs: 0},
 		{mode: "dup_contradictory", wantErr: true, wantAtt: 0, wantMinSGs: 0},
+		{mode: "dup_contradictory_attached_first", wantErr: true, wantAtt: 0, wantMinSGs: 0},
 		{mode: "clean_free", wantErr: false, wantAtt: 1, wantMinSGs: 1, needPreview: true},
 	}
 
@@ -236,7 +282,7 @@ func TestDeployApplyMCP_RecordedFIPConsistencyBeforeAttachAndSG(t *testing.T) {
 			}
 			r, dir := faultToolsRegistryOver(t, cloud)
 			plan := withOwnerSSHKey(faultPlan())
-			plan.Ports = []int{80, 443}
+			plan.Ports = []int{80, 443, 8080}
 			if err := deployplan.Save(dir, plan); err != nil {
 				t.Fatal(err)
 			}
@@ -282,6 +328,9 @@ func TestDeployApplyMCP_RecordedFIPConsistencyBeforeAttachAndSG(t *testing.T) {
 				if obj["reason"] != clierrors.CodeAPIError {
 					t.Fatalf("reason = %v, want %s (%s)", obj["reason"], clierrors.CodeAPIError, text)
 				}
+			}
+			if cloud.vmCreates.Load() != 0 {
+				t.Fatalf("CreateVM = %d, want 0", cloud.vmCreates.Load())
 			}
 			if cloud.fipCreates.Load() != 0 {
 				t.Fatalf("CreateFloatingIP = %d, want 0", cloud.fipCreates.Load())
@@ -730,6 +779,13 @@ func TestDeployApplyMCP_PreExistingNamedExternalFIP_NeverOwnedOrDeleted(t *testi
 	if rec1 == nil || rec1.FloatingIPOwned || !rec1.FloatingIPExternal || rec1.FloatingIPID != "" {
 		t.Fatalf("state after repeat deploy_apply = %+v, want FloatingIPOwned=false FloatingIPExternal=true FloatingIPID=\"\"", rec1)
 	}
+	rawState1, err := os.ReadFile(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawState1), `"floating_ip_owned": false`) {
+		t.Fatalf("state.json must explicitly serialize floating_ip_owned=false for external FIP:\n%s", string(rawState1))
+	}
 
 	// 4. Repeat deploy_apply with a brand-new plan_id -> must STILL keep floating_ip_owned=false!
 	plan2 := makePlan("plan-444455556666")
@@ -771,8 +827,16 @@ type recordedFIPTimeoutCloud struct {
 	*faultCloud
 	fipID     string
 	ifaceID   string
+	listFIPs  []*provision.FloatingIP
 	fipErr    error
 	detailErr error
+}
+
+func (c *recordedFIPTimeoutCloud) ListFloatingIPs(ctx context.Context, projectID string) ([]*provision.FloatingIP, error) {
+	if c.listFIPs != nil {
+		return c.listFIPs, nil
+	}
+	return c.faultCloud.ListFloatingIPs(ctx, projectID)
 }
 
 func (c *recordedFIPTimeoutCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
@@ -796,8 +860,9 @@ func (c *recordedFIPTimeoutCloud) GetVMDetail(ctx context.Context, id string) (*
 }
 
 // When GetFloatingIP or GetVMDetail times out during provision preview for a
-// recorded creating VM with FloatingIPID, the preview must mark
-// floating_ip_name_checked=false and must not claim floating_ip_action="reuse".
+// recorded creating VM (with FloatingIPID or with a LostFloatingIPs receipt),
+// the preview must mark floating_ip_name_checked=false and must not claim
+// floating_ip_action="reuse".
 func TestProvisionPreview_RecordedFIPOrInterfaceTimeout_NotReuse(t *testing.T) {
 	const (
 		vmID    = "00000000-0000-4000-8000-000000000741"
@@ -806,12 +871,14 @@ func TestProvisionPreview_RecordedFIPOrInterfaceTimeout_NotReuse(t *testing.T) {
 	)
 
 	for _, tc := range []struct {
-		name      string
-		fipErr    error
-		detailErr error
+		name           string
+		fipErr         error
+		detailErr      error
+		useLostReceipt bool
 	}{
 		{name: "get_fip_timeout", fipErr: context.DeadlineExceeded},
 		{name: "get_vm_detail_timeout", detailErr: context.DeadlineExceeded},
+		{name: "lost_fip_receipt_get_vm_detail_timeout", detailErr: context.DeadlineExceeded, useLostReceipt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := &faultCloud{
@@ -824,20 +891,42 @@ func TestProvisionPreview_RecordedFIPOrInterfaceTimeout_NotReuse(t *testing.T) {
 				fipErr:     tc.fipErr,
 				detailErr:  tc.detailErr,
 			}
+			if tc.useLostReceipt {
+				cloud.listFIPs = []*provision.FloatingIP{{
+					ID:          fipID,
+					Name:        "web-fip",
+					Description: "evo-fip-lost-1",
+					IPAddress:   "203.0.113.176",
+					State:       "available",
+				}}
+			}
 			r, dir := faultToolsRegistryOver(t, cloud)
 			sf := &state.File{Version: state.CurrentVersion}
-			sf.UpsertDeployment(state.DeploymentRecord{
-				ID:              vmID,
-				VMID:            vmID,
-				VMName:          "web",
-				Source:          state.SourceProvision,
-				ProjectID:       faultProject,
-				Region:          faultZone,
-				Status:          "creating",
-				FloatingIPID:    fipID,
-				FloatingIPOwned: true,
-				CreatedAt:       time.Now(),
-			})
+			rec := state.DeploymentRecord{
+				ID:        vmID,
+				VMID:      vmID,
+				VMName:    "web",
+				Source:    state.SourceProvision,
+				ProjectID: faultProject,
+				Region:    faultZone,
+				Status:    "creating",
+				CreatedAt: time.Now(),
+			}
+			if tc.useLostReceipt {
+				sf.LostFloatingIPs = []state.LostFloatingIP{{
+					ID:          fipID,
+					Name:        "web-fip",
+					Attempt:     "evo-fip-lost-1",
+					ProjectID:   faultProject,
+					VMName:      "web",
+					VMID:        vmID,
+					RequestedAt: time.Now().Add(-time.Minute),
+				}}
+			} else {
+				rec.FloatingIPID = fipID
+				rec.FloatingIPOwned = true
+			}
+			sf.UpsertDeployment(rec)
 			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 				t.Fatal(err)
 			}
@@ -853,6 +942,85 @@ func TestProvisionPreview_RecordedFIPOrInterfaceTimeout_NotReuse(t *testing.T) {
 			}
 			if checked, ok := previewFloatingIPNameChecked(t, prevText); !ok || checked {
 				t.Fatalf("floating_ip_name_checked = (%v, %v), want (false, true): %s", checked, ok, prevText)
+			}
+		})
+	}
+}
+
+// When deploy_apply preview has a recorded floating_ip_id, an empty FIP list,
+// and GET /api/v1/floating-ips/<id> fails (HTTP 403, API error, or timeout),
+// MCP deploy_apply preview must not promise floating_ip_action="reuse" and
+// must mark floating_ip_name_checked=false with a warning.
+func TestDeployApplyMCP_PreviewRecordedFIPReadError_NotReuse(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-000000000751"
+		fipID   = "00000000-0000-4000-8000-000000000752"
+		ifaceID = "00000000-0000-4000-8000-000000000753"
+	)
+
+	cases := []struct {
+		name   string
+		fipErr error
+	}{
+		{name: "http_403", fipErr: &provision.StatusError{Status: http.StatusForbidden}},
+		{name: "api_error", fipErr: clierrors.New(clierrors.CodeAPIError, "backend failure", "")},
+		{name: "timeout", fipErr: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &faultCloud{
+				vms: []faultVM{{ID: vmID, Name: "web", Status: "active", CreatedAt: time.Now().Add(-time.Minute)}},
+			}
+			cloud := &recordedFIPTimeoutCloud{
+				faultCloud: base,
+				fipID:      fipID,
+				ifaceID:    ifaceID,
+				listFIPs:   []*provision.FloatingIP{},
+				fipErr:     tc.fipErr,
+			}
+			r, dir := faultToolsRegistryOver(t, cloud)
+			plan := withOwnerSSHKey(faultPlan())
+			plan.Ports = []int{80, 8080}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          plan.VM.Name,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+				PlanID:          plan.PlanID,
+				Source:          state.SourceDeployApply,
+				ProjectID:       faultProject,
+				Region:          faultZone,
+				Status:          "creating",
+				CreatedAt:       time.Now().Add(-time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			prevText, _ := r.handlers["deploy_apply"](context.Background(), map[string]any{
+				"plan_id": plan.PlanID,
+				"vm_id":   vmID,
+			})
+			var prev map[string]any
+			if err := json.Unmarshal([]byte(prevText), &prev); err != nil {
+				t.Fatalf("decode preview: %v (%s)", err, prevText)
+			}
+			pm, _ := prev["preview"].(map[string]any)
+			if act, _ := pm["floating_ip_action"].(string); act == "reuse" {
+				t.Fatalf("deploy_apply preview (%s) falsely promised floating_ip_action=reuse: %s", tc.name, prevText)
+			}
+			if checked, ok := previewFloatingIPNameChecked(t, prevText); !ok || checked {
+				t.Fatalf("deploy_apply preview (%s) floating_ip_name_checked = (%v, %v), want (false, true): %s", tc.name, checked, ok, prevText)
+			}
+			warnings, _ := pm["warnings"].([]any)
+			if len(warnings) == 0 {
+				t.Fatalf("deploy_apply preview (%s) expected warning for unreadable recorded FIP: %s", tc.name, prevText)
 			}
 		})
 	}

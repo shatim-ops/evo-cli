@@ -1194,7 +1194,7 @@ func TestDeployApply_AgreedCreate_DoesNotSilentlyAdoptExistingVM(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vmID := faultID(0xe4)
-			plan := testDeployPlan("plan-334455667788", "no-silent-adopt", !tc.floatingIP, []int{80, 443})
+			plan := withOwnerSSHKey(testDeployPlan("plan-334455667788", "no-silent-adopt", false, []int{80, 443}))
 			plan.Network.FloatingIP = tc.floatingIP
 			plan.CreatedAt = time.Now().Add(-2 * time.Minute)
 			const attemptDesc = "evo-vm-pending-attempt-1"
@@ -2031,7 +2031,7 @@ func TestDeployApply_PrivatePlan_ReconfirmTokenAcrossCLIProcesses_RUAndEN(t *tes
 			i18n.SetLang(lang)
 
 			vmID := faultID(0xf5)
-			plan := testDeployPlan("plan-9900aabbccdd", "priv-cli-reconfirm", true, nil)
+			plan := withOwnerSSHKey(testDeployPlan("plan-9900aabbccdd", "priv-cli-reconfirm", false, nil))
 			plan.Network.FloatingIP = false
 			plan.CreatedAt = time.Now().Add(-2 * time.Minute)
 

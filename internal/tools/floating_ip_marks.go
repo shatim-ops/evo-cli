@@ -18,6 +18,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
@@ -394,6 +395,9 @@ func (p deployApplyFIPPlan) fipAction() string {
 	if p.Reused {
 		return "reuse"
 	}
+	if !p.Checked && p.Err != nil {
+		return "unchecked"
+	}
 	return "create"
 }
 
@@ -668,6 +672,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		return fips, nil
 	}
 	var detail *provision.VMDetail
+	var detailErr error
 	var binding floatingip.VMBindingResult
 	if targetVMID != "" {
 		if d, derr := eng.Cloud.GetVMDetail(lctx, targetVMID); derr == nil && d != nil {
@@ -681,8 +686,17 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 					}
 				}
 			}
+		} else if derr != nil {
+			detailErr = derr
 		}
-		boundList, _ := loadFIPs()
+		boundList, boundListErr := loadFIPs()
+		if boundListErr != nil && provision.IsIncompleteList(boundListErr) {
+			return deployApplyFIPPlan{
+				Name:    floatingip.FreeName(sf, nil, receiptProject, base),
+				Checked: false,
+				Err:     boundListErr,
+			}
+		}
 		binding = floatingip.ResolveVMBound(detail, targetVMID, boundList)
 		trackedIDs := []string{recordedFIPID, plan.Network.AttachFIPID, pendingFIPID}
 		for _, m := range allMarks {
@@ -691,10 +705,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 			}
 		}
 		binding.CheckTrackedIDs(trackedIDs...)
-		isSingleRecordedConflict := !binding.Inconsistent && binding.Conflict && len(binding.AmbiguousIDs) == 1 &&
-			binding.AmbiguousIDs[0] != "" &&
-			(binding.AmbiguousIDs[0] == recordedFIPID || binding.AmbiguousIDs[0] == plan.Network.AttachFIPID || binding.AmbiguousIDs[0] == pendingFIPID)
-		if binding.Ambiguous && !isSingleRecordedConflict {
+		if binding.Ambiguous && !binding.IsSingleTrackedConflict(recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
 			return deployApplyFIPPlan{
 				Name:    floatingip.FreeName(sf, boundList, receiptProject, base),
 				Checked: false,
@@ -720,6 +731,26 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 				}
 			}
 		}
+	} else if plan.Network.AttachFIPID != "" {
+		boundList, boundListErr := loadFIPs()
+		if boundListErr != nil && provision.IsIncompleteList(boundListErr) {
+			return deployApplyFIPPlan{
+				Name:    floatingip.FreeName(sf, nil, receiptProject, base),
+				Checked: false,
+				Err:     boundListErr,
+			}
+		}
+		if boundListErr == nil {
+			b := floatingip.ResolveVMBound(nil, "", boundList)
+			b.CheckTrackedIDs(plan.Network.AttachFIPID)
+			if b.Ambiguous {
+				return deployApplyFIPPlan{
+					Name:    floatingip.FreeName(sf, boundList, receiptProject, base),
+					Checked: false,
+					Err:     b.AmbiguousErr(""),
+				}
+			}
+		}
 	}
 	matchIDs := binding.MatchIDs(targetVMID)
 	isBoundToTarget := func(f *provision.FloatingIP) bool {
@@ -731,57 +762,85 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		}
 		return f.BoundToAny(matchIDs...)
 	}
+	missingCardErr := func(id string) error {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("floating IP %q read returned no card", "чтение floating IP %q не вернуло карточку", id), "")
+	}
 	if plan.Network.AttachFIPID != "" {
 		if f, gerr := eng.Cloud.GetFloatingIP(lctx, plan.Network.AttachFIPID); gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID {
-			if floatingip.CardSelfContradictsVM(f, targetVMID, matchIDs) {
+			if binding.CardSelfContradicts(f, targetVMID) {
 				ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(targetVMID)
 				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Checked: false, Err: ambErr}
+			}
+			if targetVMID != "" && detailErr != nil && f.Bound() && f.BoundVMID() == "" {
+				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, OmitPreviewKey: true, Checked: false, Err: detailErr}
 			}
 			if !f.OnNATGateway() {
 				bound := isBoundToTarget(f)
 				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, Attached: bound, Foreign: f.Bound() && !bound, OmitPreviewKey: true, Checked: true}
 			}
 		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
-			return deployApplyFIPPlan{ID: plan.Network.AttachFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
+			return deployApplyFIPPlan{ID: plan.Network.AttachFIPID, OmitPreviewKey: true, Checked: false, Err: gerr}
+		} else if gerr == nil {
+			return deployApplyFIPPlan{ID: plan.Network.AttachFIPID, OmitPreviewKey: true, Checked: false, Err: missingCardErr(plan.Network.AttachFIPID)}
 		}
 	}
 	if recordedFIPID != "" {
 		if f, gerr := eng.Cloud.GetFloatingIP(lctx, recordedFIPID); gerr == nil && f != nil && f.ID == recordedFIPID {
-			if floatingip.CardSelfContradictsVM(f, targetVMID, matchIDs) {
+			if binding.CardSelfContradicts(f, targetVMID) {
 				ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(targetVMID)
 				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Checked: false, Err: ambErr}
+			}
+			if targetVMID != "" && detailErr != nil && f.Bound() && f.BoundVMID() == "" {
+				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, OmitPreviewKey: true, Checked: false, Err: detailErr}
 			}
 			if !f.OnNATGateway() {
 				bound := isBoundToTarget(f)
 				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, Attached: bound, Foreign: f.Bound() && !bound, OmitPreviewKey: true, Checked: true}
 			}
-		} else if recordedFIPConflict {
+		} else if recordedFIPConflict && floatingip.ServiceNotFound(gerr) {
 			// A previously observed foreign-binding conflict on recordedFIPID
 			// survives a subsequent 404: hold recordedFIPID so apply reports
 			// the conflict instead of proposing or creating a new floating IP.
 			return deployApplyFIPPlan{ID: recordedFIPID, Reused: true, OmitPreviewKey: true, Checked: true}
 		} else if !floatingip.ServiceNotFound(gerr) {
-			return deployApplyFIPPlan{ID: recordedFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
+			if gerr == nil {
+				gerr = missingCardErr(recordedFIPID)
+			}
+			return deployApplyFIPPlan{ID: recordedFIPID, OmitPreviewKey: true, Checked: false, Err: gerr}
 		}
 	}
 	if pendingFIPID != "" && pendingFIPID != plan.Network.AttachFIPID && pendingFIPID != recordedFIPID {
 		if f, gerr := eng.Cloud.GetFloatingIP(lctx, pendingFIPID); gerr == nil && f != nil && f.ID == pendingFIPID {
-			if floatingip.CardSelfContradictsVM(f, targetVMID, matchIDs) {
+			if binding.CardSelfContradicts(f, targetVMID) {
 				ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(targetVMID)
 				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Checked: false, Err: ambErr}
+			}
+			if targetVMID != "" && detailErr != nil && f.Bound() && f.BoundVMID() == "" {
+				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, OmitPreviewKey: true, Checked: false, Err: detailErr}
 			}
 			if !f.OnNATGateway() {
 				bound := isBoundToTarget(f)
 				return deployApplyFIPPlan{ID: f.ID, Name: f.Name, Reused: true, Attached: bound, Foreign: f.Bound() && !bound, OmitPreviewKey: true, Checked: true}
 			}
-		} else if recordedFIPConflict {
+		} else if recordedFIPConflict && floatingip.ServiceNotFound(gerr) {
 			return deployApplyFIPPlan{ID: pendingFIPID, Reused: true, OmitPreviewKey: true, Checked: true}
-		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
-			return deployApplyFIPPlan{ID: pendingFIPID, Reused: true, OmitPreviewKey: true, Checked: false, Err: gerr}
+		} else if !floatingip.ServiceNotFound(gerr) {
+			if gerr == nil {
+				gerr = missingCardErr(pendingFIPID)
+			}
+			return deployApplyFIPPlan{ID: pendingFIPID, OmitPreviewKey: true, Checked: false, Err: gerr}
 		}
 	}
 
 	list, lerr := loadFIPs()
+	if lerr != nil && provision.IsIncompleteList(lerr) {
+		return deployApplyFIPPlan{
+			Name:    floatingip.FreeName(sf, nil, receiptProject, base),
+			Checked: false,
+			Err:     lerr,
+		}
+	}
 	checked := lerr == nil
 	if !checked {
 		list = nil
@@ -789,6 +848,13 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	settleSF := settleStateForTarget(sf, receiptProject, plan.VM.Name, targetVMID)
 	own := deployplan.FloatingIPMatch(targetVMID, targetIfaceID)
 	if f, ask := floatingip.PeekSettle(list, settleSF, receiptProject, plan.VM.Name, targetVMID, own); f != nil {
+		if targetVMID != "" && detailErr != nil {
+			errOut := lerr
+			if errOut == nil {
+				errOut = detailErr
+			}
+			return deployApplyFIPPlan{Name: f.Name, ID: f.ID, Reused: false, Checked: false, Err: errOut}
+		}
 		return deployApplyFIPPlan{Name: f.Name, ID: f.ID, Reused: true, Attached: isBoundToTarget(f), Checked: checked, Err: lerr}
 	} else if ask != nil {
 		return deployApplyFIPPlan{
@@ -799,6 +865,9 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		}
 	}
 	if checked && targetVMID != "" && binding.Attached != nil {
+		if detailErr != nil {
+			return deployApplyFIPPlan{ID: binding.Attached.ID, Name: binding.Attached.Name, Reused: false, OmitPreviewKey: true, Checked: false, Err: detailErr}
+		}
 		return deployApplyFIPPlan{ID: binding.Attached.ID, Name: binding.Attached.Name, Reused: true, Attached: true, OmitPreviewKey: true, Checked: true}
 	}
 	return deployApplyFIPPlan{

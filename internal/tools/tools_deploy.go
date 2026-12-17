@@ -372,7 +372,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 		}
 		if rec.FloatingIPExternal {
 			rec.FloatingIPID = ""
-			rec.FloatingIPOwned = false
+			rec.MarkFloatingIPNotOwned()
 		}
 		// The record is as old as the plan the VM was made by, not the end
 		// of the wait for it: a VM slow to SSH would be older than its own
@@ -414,7 +414,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			samePlanVM := sameVM && old.PlanID == rec.PlanID
 			if rec.FloatingIPExternal {
 				rec.FloatingIPID = ""
-				rec.FloatingIPOwned = false
+				rec.MarkFloatingIPNotOwned()
 				matchesOldFIP := res.ExternalFloatingIPID == "" || res.ExternalFloatingIPID == old.FloatingIPID
 				if sameVM && old.FloatingIPID != "" && old.ExplicitForeignFloatingIP() && !old.FloatingIPExternal && matchesOldFIP {
 					rec.FloatingIPID = old.FloatingIPID
@@ -429,6 +429,9 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 				}
 				if rec.FloatingIPID == "" {
 					rec.FloatingIPExternal = old.FloatingIPExternal
+					if rec.FloatingIPExternal {
+						rec.MarkFloatingIPNotOwned()
+					}
 				}
 			} else if rec.FloatingIPID == "" && sameVM && old.FloatingIPID != "" && old.ExplicitForeignFloatingIP() && !old.FloatingIPOwned {
 				rec.FloatingIPID = old.FloatingIPID
@@ -654,7 +657,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	resumeVMID := stringArg(args, continuedVMArg)
 	if plan.Network.FloatingIP {
 		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, resumeVMID, false)
-		if _, amb := floatingip.AsAmbiguousBinding(fip.Err); amb {
+		if _, amb := floatingip.AsAmbiguousBinding(fip.Err); amb || provision.IsIncompleteList(fip.Err) {
 			return nil, fip.Err
 		}
 		resumeVMID = firstNonEmptyStr(fip.TargetVMID, resumeVMID)
@@ -718,8 +721,15 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		if !fip.OmitPreviewKey && fip.Name != "" {
 			preview.Add("floating_ip_name", fip.Name)
 		}
-		if !fip.Checked && !fip.OmitPreviewKey {
+		if !fip.Checked && (!fip.OmitPreviewKey || fip.Err != nil) {
 			preview.Add("floating_ip_name_checked", false)
+		}
+		if !fip.Checked && fip.Err != nil && fip.ID != "" {
+			preview.Warnings = append(preview.Warnings, i18n.Tf(
+				"could not verify recorded floating IP %s in the cloud; its current state will be checked again before applying",
+				"не удалось проверить сохранённый floating IP %s в облаке; его текущее состояние будет проверено повторно перед применением",
+				quoteCloud(fip.ID),
+			))
 		}
 		deployApplyAsk = fip.Ask
 		curFIP = fip
@@ -932,7 +942,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			if vmID := firstNonEmptyStr(fip.TargetVMID, requiredVMID); vmID != "" {
 				fields["vm_id"] = vmID
 			}
-			if _, amb := floatingip.AsAmbiguousBinding(fip.Err); amb {
+			if _, amb := floatingip.AsAmbiguousBinding(fip.Err); amb || provision.IsIncompleteList(fip.Err) {
 				return errAnswer(fip.Err, fields), true
 			}
 			code := clierrors.Reason(fip.Err)
@@ -975,7 +985,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			if !fip.OmitPreviewKey && fip.Name != "" {
 				updated.Add("floating_ip_name", fip.Name)
 			}
-			if !fip.Checked && !fip.OmitPreviewKey {
+			if !fip.Checked && (!fip.OmitPreviewKey || fip.Err != nil) {
 				updated.Add("floating_ip_name_checked", false)
 			}
 			updated.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
@@ -1539,6 +1549,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 					} else if old.FloatingIPID == "" {
 						old.PendingFloatingIPID = fipID
 						old.FloatingIPExternal = true
+						old.MarkFloatingIPNotOwned()
 					}
 					old.FloatingIPConflict = true
 					old.UpdatedAt = time.Now()

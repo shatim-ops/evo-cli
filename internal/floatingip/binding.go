@@ -26,14 +26,15 @@ type VMAttachedFIP struct {
 // VMBindingResult summarizes floating IP bindings observed for a VM across
 // both VMDetail interfaces and the project's floating IP list.
 type VMBindingResult struct {
-	PrimaryIfaceID   string
-	IfaceIDs         []string
-	Attached         *VMAttachedFIP
-	Ambiguous        bool
-	AmbiguousIDs     []string
-	Conflict         bool
-	Inconsistent     bool
-	ContradictoryIDs []string
+	PrimaryIfaceID    string
+	IfaceIDs          []string
+	IfaceListComplete bool
+	Attached          *VMAttachedFIP
+	Ambiguous         bool
+	AmbiguousIDs      []string
+	Conflict          bool
+	Inconsistent      bool
+	ContradictoryIDs  []string
 }
 
 // CheckTrackedIDs marks r as ambiguous and inconsistent when any of the
@@ -57,14 +58,47 @@ func (r *VMBindingResult) CheckTrackedIDs(ids ...string) {
 	}
 }
 
-// CardSelfContradictsVM reports whether a single floating IP card claims
-// attachment to vmID (or one of its interfaces in matchIDs) while
-// simultaneously naming a NAT gateway or a different VM ID.
-func CardSelfContradictsVM(f *provision.FloatingIP, vmID string, matchIDs []string) bool {
-	if f == nil || !f.BoundToAny(matchIDs...) {
+// IsSingleTrackedConflict reports whether r reflects solely a non-inconsistent
+// foreign-binding conflict on one of the caller's tracked floating IP IDs.
+func (r VMBindingResult) IsSingleTrackedConflict(trackedIDs ...string) bool {
+	if r.Inconsistent || !r.Conflict || len(r.AmbiguousIDs) != 1 {
 		return false
 	}
-	return f.OnNATGateway() || (f.BoundVMID() != "" && vmID != "" && f.BoundVMID() != vmID)
+	id := r.AmbiguousIDs[0]
+	return id != "" && slices.Contains(trackedIDs, id)
+}
+
+// CardSelfContradictsVM reports whether a single floating IP card claims
+// attachment to vmID (or one of its interfaces in ifaceIDs) while
+// simultaneously naming a NAT gateway, a different VM ID, or — when
+// ifaceListComplete is true — an interface ID absent from ifaceIDs.
+func CardSelfContradictsVM(f *provision.FloatingIP, vmID string, ifaceIDs []string, ifaceListComplete bool) bool {
+	if f == nil {
+		return false
+	}
+	boundVM := f.BoundVMID()
+	boundIface := f.BoundInterfaceID()
+	matchesVM := vmID != "" && boundVM == vmID
+	matchesIface := boundIface != "" && slices.Contains(ifaceIDs, boundIface)
+	if !matchesVM && !matchesIface {
+		return false
+	}
+	if f.OnNATGateway() {
+		return true
+	}
+	if boundVM != "" && vmID != "" && boundVM != vmID {
+		return true
+	}
+	if ifaceListComplete && matchesVM && boundIface != "" && !slices.Contains(ifaceIDs, boundIface) {
+		return true
+	}
+	return false
+}
+
+// CardSelfContradicts reports whether f contradicts the VM identity or
+// confirmed interface set captured in r.
+func (r VMBindingResult) CardSelfContradicts(f *provision.FloatingIP, vmID string) bool {
+	return CardSelfContradictsVM(f, vmID, r.IfaceIDs, r.IfaceListComplete)
 }
 
 func fipsContradict(a, b *provision.FloatingIP) bool {
@@ -163,11 +197,17 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 		if res.PrimaryIfaceID != "" {
 			res.IfaceIDs = append(res.IfaceIDs, res.PrimaryIfaceID)
 		}
+		allHaveID := len(detail.Interfaces) > 0
 		for _, in := range detail.Interfaces {
-			if in.ID != "" && !slices.Contains(res.IfaceIDs, in.ID) {
+			if in.ID == "" {
+				allHaveID = false
+				continue
+			}
+			if !slices.Contains(res.IfaceIDs, in.ID) {
 				res.IfaceIDs = append(res.IfaceIDs, in.ID)
 			}
 		}
+		res.IfaceListComplete = allHaveID
 	}
 	matchIDs := res.MatchIDs(vmID)
 
@@ -242,7 +282,7 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 		if !f.BoundToAny(matchIDs...) {
 			continue
 		}
-		if CardSelfContradictsVM(f, vmID, matchIDs) {
+		if res.CardSelfContradicts(f, vmID) {
 			res.Conflict = true
 			res.Inconsistent = true
 			res.Ambiguous = true
@@ -278,9 +318,9 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 					continue
 				}
 				if card := byID[cand.ID]; card != nil {
-					if card.OnNATGateway() || (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) {
+					if card.OnNATGateway() || (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) || res.CardSelfContradicts(card, vmID) {
 						res.Conflict = true
-						if CardSelfContradictsVM(card, vmID, matchIDs) {
+						if res.CardSelfContradicts(card, vmID) {
 							res.Inconsistent = true
 						}
 						res.Ambiguous = true
@@ -309,9 +349,9 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 						addAmbiguousID(card.ID)
 						continue
 					}
-					if card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID {
+					if (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) || res.CardSelfContradicts(card, vmID) {
 						res.Conflict = true
-						if CardSelfContradictsVM(card, vmID, matchIDs) {
+						if res.CardSelfContradicts(card, vmID) {
 							res.Inconsistent = true
 						}
 						res.Ambiguous = true

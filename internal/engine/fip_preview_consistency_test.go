@@ -271,8 +271,13 @@ func TestFloatingIPPreviewConsistency_FreeOwnAndForeign_RUAndEN(t *testing.T) {
 type fipReadTimeoutCloud struct {
 	provision.CloudAPI
 	fip       *provision.FloatingIP
+	list      []*provision.FloatingIP
 	fipErr    error
 	detailErr error
+}
+
+func (c *fipReadTimeoutCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return c.list, nil
 }
 
 func (c *fipReadTimeoutCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
@@ -334,6 +339,42 @@ func TestInspectVMFloatingIP_ReadTimeoutMarksUnchecked(t *testing.T) {
 		}
 		if got.Reused || got.PreviewAction() == "reuse" {
 			t.Fatalf("GetVMDetail timeout promised reuse: %+v action=%q", got, got.PreviewAction())
+		}
+	})
+
+	t.Run("lost_receipt_get_vm_detail_timeout", func(t *testing.T) {
+		const attempt = "evo-fip-attempt-1"
+		fip := &provision.FloatingIP{
+			ID:          fipID,
+			Name:        "web-fip",
+			Description: attempt,
+			IPAddress:   "203.0.113.56",
+			State:       "available",
+		}
+		sf := &state.File{
+			Version: state.CurrentVersion,
+			LostFloatingIPs: []state.LostFloatingIP{{
+				ID:        fipID,
+				Name:      "web-fip",
+				Attempt:   attempt,
+				ProjectID: projectID,
+				VMName:    "web",
+				VMID:      vmID,
+			}},
+		}
+		eng := &Engine{Cloud: &fipReadTimeoutCloud{
+			list:      []*provision.FloatingIP{fip},
+			detailErr: context.DeadlineExceeded,
+		}}
+		got := eng.InspectVMFloatingIPWithBase(context.Background(), projectID, projectID, vmID, "web", "", "", sf)
+		if got.Checked {
+			t.Fatalf("Checked = true on LostFloatingIPs + GetVMDetail timeout, want false (%+v)", got)
+		}
+		if got.Err == nil {
+			t.Fatalf("Err = nil on LostFloatingIPs + GetVMDetail timeout, want non-nil (%+v)", got)
+		}
+		if got.Reused || got.PreviewAction() == "reuse" {
+			t.Fatalf("LostFloatingIPs + GetVMDetail timeout promised reuse: %+v action=%q", got, got.PreviewAction())
 		}
 	})
 }

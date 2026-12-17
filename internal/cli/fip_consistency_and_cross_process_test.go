@@ -5,9 +5,13 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +24,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
+	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
 type cliFIPConsistencyErrEnv struct {
@@ -85,7 +90,7 @@ func makeCLIDeployPlan(t *testing.T, dir, planID, vmName string, publicIP bool, 
 
 type cliFIPConsistencyCloud struct {
 	provision.CloudAPI
-	mode          string // "late_ambig", "iface_vm_conflict", "dup_contradictory", "clean_free"
+	mode          string // "late_ambig", "iface_vm_conflict", "vm_iface_missing_conflict", "vm_iface_missing_get_only", "dup_contradictory", "dup_contradictory_attached_first", "clean_free"
 	vmID          string
 	vmName        string
 	ifaceID       string
@@ -93,10 +98,16 @@ type cliFIPConsistencyCloud struct {
 	fipName       string
 	fipIP         string
 	listCalls     atomic.Int32
+	vmCreates     atomic.Int32
 	fipCreates    atomic.Int32
 	fipAttaches   atomic.Int32
 	sgAdds        atomic.Int32
 	attached      atomic.Bool
+}
+
+func (c *cliFIPConsistencyCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	c.vmCreates.Add(1)
+	return c.CloudAPI.CreateVM(ctx, req)
 }
 
 func (c *cliFIPConsistencyCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
@@ -137,6 +148,15 @@ func (c *cliFIPConsistencyCloud) GetFloatingIP(_ context.Context, id string) (*p
 			Interface: json.RawMessage(`{"id":"` + c.ifaceID + `"}`),
 			VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`),
 		}, nil
+	case "vm_iface_missing_conflict", "vm_iface_missing_get_only":
+		return &provision.FloatingIP{
+			ID:        c.recordedFIPID,
+			Name:      c.fipName,
+			IPAddress: c.fipIP,
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+			Interface: json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000998"}`),
+		}, nil
 	case "clean_free":
 		if c.attached.Load() {
 			return &provision.FloatingIP{
@@ -176,10 +196,26 @@ func (c *cliFIPConsistencyCloud) ListFloatingIPs(ctx context.Context, _ string) 
 			Interface: json.RawMessage(`{"id":"` + c.ifaceID + `"}`),
 			VM:        json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`),
 		}}, nil
+	case "vm_iface_missing_conflict":
+		return []*provision.FloatingIP{{
+			ID:        c.recordedFIPID,
+			Name:      c.fipName,
+			IPAddress: c.fipIP,
+			State:     "in_use",
+			VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+			Interface: json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000998"}`),
+		}}, nil
+	case "vm_iface_missing_get_only":
+		return nil, nil
 	case "dup_contradictory":
 		return []*provision.FloatingIP{
 			{ID: c.recordedFIPID, Name: c.fipName, IPAddress: c.fipIP, State: "available"},
 			{ID: c.recordedFIPID, Name: c.fipName, IPAddress: c.fipIP, State: "in_use", VM: json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`)},
+		}, nil
+	case "dup_contradictory_attached_first":
+		return []*provision.FloatingIP{
+			{ID: c.recordedFIPID, Name: c.fipName, IPAddress: c.fipIP, State: "in_use", VM: json.RawMessage(`{"id":"00000000-0000-4000-8000-000000000999"}`)},
+			{ID: c.recordedFIPID, Name: c.fipName, IPAddress: c.fipIP, State: "available"},
 		}, nil
 	case "clean_free":
 		f, _ := c.GetFloatingIP(ctx, c.recordedFIPID)
@@ -241,12 +277,15 @@ func TestCLI_DeployApply_RecordedFIPConsistencyBeforeAttachAndSG(t *testing.T) {
 	}{
 		{mode: "late_ambig", wantCode: clerrors.ExitAPI, wantAtt: 0, wantMinSG: 0},
 		{mode: "iface_vm_conflict", wantCode: clerrors.ExitAPI, wantAtt: 0, wantMinSG: 0},
+		{mode: "vm_iface_missing_conflict", wantCode: clerrors.ExitAPI, wantAtt: 0, wantMinSG: 0},
+		{mode: "vm_iface_missing_get_only", wantCode: clerrors.ExitAPI, wantAtt: 0, wantMinSG: 0},
 		{mode: "dup_contradictory", wantCode: clerrors.ExitAPI, wantAtt: 0, wantMinSG: 0},
+		{mode: "dup_contradictory_attached_first", wantCode: clerrors.ExitAPI, wantAtt: 0, wantMinSG: 0},
 		{mode: "clean_free", wantCode: 0, wantAtt: 1, wantMinSG: 1},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			world := withParityWorld(t)
-			plan := makeCLIDeployPlan(t, world.dir, "plan-aa22bb33cc44", "cli-cons", true, []int{80, 443})
+			plan := makeCLIDeployPlan(t, world.dir, "plan-aa22bb33cc44", "cli-cons", true, []int{80, 443, 8080})
 			sf := &state.File{Version: state.CurrentVersion}
 			sf.UpsertDeployment(state.DeploymentRecord{
 				ID:              vmID,
@@ -295,6 +334,9 @@ func TestCLI_DeployApply_RecordedFIPConsistencyBeforeAttachAndSG(t *testing.T) {
 				if env.Error.Reason != clerrors.CodeAPIError {
 					t.Fatalf("reason=%q, want %q\nstderr=%s", env.Error.Reason, clerrors.CodeAPIError, errOut)
 				}
+			}
+			if cloud.vmCreates.Load() != 0 {
+				t.Fatalf("CreateVM=%d, want 0", cloud.vmCreates.Load())
 			}
 			if cloud.fipCreates.Load() != 0 {
 				t.Fatalf("CreateFloatingIP=%d, want 0", cloud.fipCreates.Load())
@@ -682,6 +724,13 @@ func TestCLI_DeployApply_PreExistingNamedExternalFIP_NeverOwnedOrDeleted(t *test
 	}
 	if rec := sf1.FindDeployment(vmID); rec == nil || rec.FloatingIPOwned || !rec.FloatingIPExternal || rec.FloatingIPID != "" {
 		t.Fatalf("state after repeat apply = %+v, want FloatingIPOwned=false FloatingIPExternal=true", rec)
+	}
+	rawState1, err := os.ReadFile(state.DefaultPath(world.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawState1), `"floating_ip_owned": false`) {
+		t.Fatalf("state.json must explicitly serialize floating_ip_owned=false for external FIP:\n%s", string(rawState1))
 	}
 
 	// 5. Repeat deploy apply with new plan_id -> must still keep floating_ip_owned=false.
@@ -1086,12 +1135,11 @@ func (c *cliPrivateCreatingCloud) GetVM(_ context.Context, id string) (*provisio
 func TestCLI_VMCreate_PrivateWaitFalse_NextOmitsPublicIP(t *testing.T) {
 	for _, lang := range []string{i18n.EN, i18n.RU} {
 		t.Run(lang, func(t *testing.T) {
+			_ = withParityWorld(t)
 			t.Setenv("EVO_LANG", lang)
 			origLang := i18n.Lang()
 			i18n.SetLang(lang)
 			t.Cleanup(func() { i18n.SetLang(origLang) })
-
-			_ = withParityWorld(t)
 			base := toolEngine
 			toolEngine = func(over map[string]any) (*engine.Engine, error) {
 				e, err := base(over)
@@ -1125,6 +1173,403 @@ func TestCLI_VMCreate_PrivateWaitFalse_NextOmitsPublicIP(t *testing.T) {
 			nextArgs, _ := obj["next_args"].(map[string]any)
 			if nextArgs == nil || nextArgs["no_public_ip"] != true {
 				t.Fatalf("next_args = %#v, want no_public_ip=true", nextArgs)
+			}
+			if lang == i18n.RU {
+				// Human Russian output (without --json, since --json forces EN) must
+				// include --no-public-ip in its recommended continuation command, and
+				// executing that extracted command with --dry-run --json must plan
+				// public_ip=false with no floating IP creation.
+				newProcess()
+				hCode, hOut, hErr := runCLI(t, "", "vm", "create", "priv-cli-vm",
+					"--meta", "public_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example",
+					"--no-public-ip", "--wait=false", "--yes")
+				if hCode != 0 {
+					t.Fatalf("human RU vm create exit=%d, want 0\nstdout=%s\nstderr=%s", hCode, hOut, hErr)
+				}
+				combined := hOut + "\n" + hErr
+				if strings.Contains(strings.ToLower(combined), "публичный ip") {
+					t.Fatalf("human RU next promised public IP on private vm create:\n%s", combined)
+				}
+				const prefix = "evo vm create "
+				idx := strings.Index(combined, prefix)
+				if idx < 0 {
+					t.Fatalf("human RU output missing %q:\n%s", prefix, combined)
+				}
+				rest := combined[idx+len(prefix):]
+				const stop = " из той же папки"
+				end := strings.Index(rest, stop)
+				if end < 0 {
+					t.Fatalf("human RU output missing %q:\n%s", stop, combined)
+				}
+				cmdTokens := strings.Fields(rest[:end])
+				cliArgs := append([]string{"vm", "create"}, cmdTokens...)
+				cliArgs = append(cliArgs,
+					"--meta", "public_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example",
+					"--dry-run", "--json")
+				newProcess()
+				dCode, dOut, dErr := runCLI(t, "", cliArgs...)
+				if dCode != 0 {
+					t.Fatalf("RU next dry-run (%v) exit=%d, want 0\nstdout=%s\nstderr=%s", cliArgs, dCode, dOut, dErr)
+				}
+				var dryEnv struct {
+					Preview struct {
+						Details struct {
+							Preview struct {
+								PublicIP         *bool  `json:"public_ip"`
+								FloatingIPAction string `json:"floating_ip_action"`
+							} `json:"preview"`
+						} `json:"details"`
+					} `json:"preview"`
+				}
+				if err := json.Unmarshal([]byte(dOut), &dryEnv); err != nil {
+					t.Fatalf("decode dry-run JSON: %v\n%s", err, dOut)
+				}
+				if dryEnv.Preview.Details.Preview.PublicIP == nil || *dryEnv.Preview.Details.Preview.PublicIP {
+					t.Fatalf("RU next dry-run public_ip = %v, want false\nstdout=%s", dryEnv.Preview.Details.Preview.PublicIP, dOut)
+				}
+				if dryEnv.Preview.Details.Preview.FloatingIPAction != "" {
+					t.Fatalf("RU next dry-run planned floating_ip_action = %q, want empty\nstdout=%s", dryEnv.Preview.Details.Preview.FloatingIPAction, dOut)
+				}
+			}
+		})
+	}
+}
+
+type httpDupFIPRoundTripper struct {
+	vmID          string
+	vmName        string
+	ifaceID       string
+	fipID         string
+	fipName       string
+	fipIP         string
+	otherVMID     string
+	attachedFirst bool
+
+	vmPosts     atomic.Int32
+	fipPosts    atomic.Int32
+	fipPuts     atomic.Int32
+	sgRulePosts atomic.Int32
+}
+
+func (rt *httpDupFIPRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	jsonResp := func(status int, payload any) *http.Response {
+		b, _ := json.Marshal(payload)
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(b)),
+			Request:    req,
+		}
+	}
+	p := req.URL.Path
+	switch {
+	case req.Method == http.MethodPost && p == "/api/v1/vms":
+		rt.vmPosts.Add(1)
+		return jsonResp(http.StatusOK, map[string]any{"id": rt.vmID, "name": rt.vmName, "state": "active"}), nil
+	case req.Method == http.MethodGet && p == "/api/v1/vms":
+		return jsonResp(http.StatusOK, map[string]any{
+			"items": []map[string]any{{"id": rt.vmID, "name": rt.vmName, "state": "active", "created_time": time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)}},
+			"total": 1,
+		}), nil
+	case req.Method == http.MethodGet && p == "/api/v1/vms/"+rt.vmID:
+		return jsonResp(http.StatusOK, map[string]any{
+			"id":    rt.vmID,
+			"name":  rt.vmName,
+			"state": "active",
+			"interfaces": []map[string]any{{
+				"id":      rt.ifaceID,
+				"primary": true,
+				"type":    "regular",
+				"state":   "created",
+			}},
+		}), nil
+	case req.Method == http.MethodGet && p == "/api/v1/floating-ips":
+		freeEntry := map[string]any{
+			"id":         rt.fipID,
+			"name":       rt.fipName,
+			"ip_address": rt.fipIP,
+			"state":      "available",
+		}
+		attachedEntry := map[string]any{
+			"id":         rt.fipID,
+			"name":       rt.fipName,
+			"ip_address": rt.fipIP,
+			"state":      "in_use",
+			"vm":         map[string]any{"id": rt.otherVMID},
+		}
+		items := []map[string]any{freeEntry, attachedEntry}
+		if rt.attachedFirst {
+			items = []map[string]any{attachedEntry, freeEntry}
+		}
+		return jsonResp(http.StatusOK, map[string]any{"items": items, "total": 2}), nil
+	case req.Method == http.MethodGet && p == "/api/v1/floating-ips/"+rt.fipID:
+		return jsonResp(http.StatusOK, map[string]any{
+			"id":         rt.fipID,
+			"name":       rt.fipName,
+			"ip_address": rt.fipIP,
+			"state":      "available",
+		}), nil
+	case req.Method == http.MethodPost && p == "/api/v1/floating-ips":
+		rt.fipPosts.Add(1)
+		return jsonResp(http.StatusOK, map[string]any{"id": rt.fipID, "name": rt.fipName, "ip_address": rt.fipIP, "state": "available"}), nil
+	case req.Method == http.MethodPut && p == "/api/v1/floating-ips/"+rt.fipID:
+		rt.fipPuts.Add(1)
+		return jsonResp(http.StatusOK, map[string]any{"id": rt.fipID, "name": rt.fipName, "ip_address": rt.fipIP, "state": "in_use"}), nil
+	case req.Method == http.MethodGet && strings.HasPrefix(p, "/api/v1/security-groups"):
+		return jsonResp(http.StatusOK, map[string]any{"items": []any{}, "total": 0}), nil
+	case req.Method == http.MethodPost && strings.Contains(p, "/rules"):
+		rt.sgRulePosts.Add(1)
+		return jsonResp(http.StatusOK, map[string]any{"id": "rule-1"}), nil
+	default:
+		return jsonResp(http.StatusNotFound, map[string]any{"message": "not found"}), nil
+	}
+}
+
+// Over the real HTTP CloudRuAdapter, when GET /api/v1/floating-ips returns two
+// contradictory duplicate entries for one FIP ID (in either order) while
+// GET /api/v1/floating-ips/<id> returns available, both CLI and MCP deploy_apply
+// must fail with API_ERROR and 0 POST VM / 0 POST FIP / 0 PUT FIP / 0 POST SG.
+func TestCLIAndMCP_HTTPDuplicateContradictoryFIPList_CannotBypassViaGetFIP(t *testing.T) {
+	prevWait := deployplan.SSHPortWait
+	prevDial := deployplan.DialSSH
+	deployplan.SSHPortWait = time.Millisecond
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return errors.New("test no dial") }
+	t.Cleanup(func() {
+		deployplan.SSHPortWait = prevWait
+		deployplan.DialSSH = prevDial
+	})
+
+	const (
+		vmID      = "00000000-0000-4000-8000-000000000891"
+		ifaceID   = "00000000-0000-4000-8000-000000000892"
+		fipID     = "00000000-0000-4000-8000-000000000893"
+		otherVMID = "00000000-0000-4000-8000-000000000899"
+	)
+
+	for _, order := range []struct {
+		name          string
+		attachedFirst bool
+	}{
+		{name: "free_then_attached", attachedFirst: false},
+		{name: "attached_then_free", attachedFirst: true},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			for _, surface := range []string{"cli", "mcp"} {
+				t.Run(surface, func(t *testing.T) {
+					world := withParityWorld(t)
+					plan := makeCLIDeployPlan(t, world.dir, "plan-aa99bb88cc77", "http-dup-vm", true, []int{80, 8080})
+					sf := &state.File{Version: state.CurrentVersion}
+					sf.UpsertDeployment(state.DeploymentRecord{
+						ID:              vmID,
+						VMID:            vmID,
+						VMName:          plan.VM.Name,
+						FloatingIPID:    fipID,
+						FloatingIPOwned: true,
+						PlanID:          plan.PlanID,
+						Source:          state.SourceDeployApply,
+						ProjectID:       pvProject,
+						Region:          pvZone,
+						Status:          "creating",
+						CreatedAt:       time.Now().Add(-time.Minute),
+					})
+					if err := state.Write(state.DefaultPath(world.dir), sf); err != nil {
+						t.Fatal(err)
+					}
+
+					rt := &httpDupFIPRoundTripper{
+						vmID:          vmID,
+						vmName:        plan.VM.Name,
+						ifaceID:       ifaceID,
+						fipID:         fipID,
+						fipName:       plan.VM.Name + "-fip",
+						fipIP:         "203.0.113.191",
+						otherVMID:     otherVMID,
+						attachedFirst: order.attachedFirst,
+					}
+					adapter := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "https://compute.fixture.invalid")
+
+					base := toolEngine
+					toolEngine = func(over map[string]any) (*engine.Engine, error) {
+						e, err := base(over)
+						if err != nil {
+							return nil, err
+						}
+						e.Cloud = adapter
+						return e, nil
+					}
+					t.Cleanup(func() { toolEngine = base })
+
+					if surface == "cli" {
+						newProcess()
+						code, out, errOut := runCLI(t, "", "deploy", "apply", plan.PlanID, "--vm-id", vmID, "--yes", "--json")
+						if code != clerrors.ExitAPI {
+							t.Fatalf("CLI exit=%d, want %d\nstdout=%s\nstderr=%s", code, clerrors.ExitAPI, out, errOut)
+						}
+						env := parseLastJSONLine(t, errOut)
+						if env.Error.Reason != clerrors.CodeAPIError {
+							t.Fatalf("CLI reason=%q, want %q\nstderr=%s", env.Error.Reason, clerrors.CodeAPIError, errOut)
+						}
+					} else {
+						reg := tools.New(func(o map[string]any) (*engine.Engine, error) { return toolEngine(o) })
+						reg.SetStateDir(world.dir)
+						tl, ok := reg.Lookup("deploy_apply")
+						if !ok {
+							t.Fatal("deploy_apply tool not found")
+						}
+						text, isErr := tl.Handler(context.Background(), map[string]any{
+							"plan_id":   plan.PlanID,
+							"vm_id":     vmID,
+							"confirmed": true,
+						})
+						if !isErr {
+							t.Fatalf("MCP deploy_apply succeeded unexpectedly: %s", text)
+						}
+						var obj map[string]any
+						if err := json.Unmarshal([]byte(text), &obj); err != nil {
+							t.Fatalf("decode MCP error: %v (%s)", err, text)
+						}
+						if obj["reason"] != clerrors.CodeAPIError {
+							t.Fatalf("MCP reason=%v, want %q (%s)", obj["reason"], clerrors.CodeAPIError, text)
+						}
+					}
+					if rt.vmPosts.Load() != 0 || rt.fipPosts.Load() != 0 || rt.fipPuts.Load() != 0 || rt.sgRulePosts.Load() != 0 {
+						t.Fatalf("unexpected writes (%s/%s): POST VM=%d POST FIP=%d PUT FIP=%d POST SG=%d, want 0/0/0/0",
+							order.name, surface, rt.vmPosts.Load(), rt.fipPosts.Load(), rt.fipPuts.Load(), rt.sgRulePosts.Load())
+					}
+				})
+			}
+		})
+	}
+}
+
+type cliPreviewFIPReadErrCloud struct {
+	provision.CloudAPI
+	vmID   string
+	vmName string
+	fipID  string
+	fipErr error
+}
+
+func (c *cliPreviewFIPReadErrCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{{ID: c.vmID, Name: c.vmName, Status: "active", CreatedAt: time.Now().Add(-time.Minute)}}, nil
+}
+
+func (c *cliPreviewFIPReadErrCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	if id == c.vmID {
+		return &provision.VM{ID: c.vmID, Name: c.vmName, Status: "active", CreatedAt: time.Now().Add(-time.Minute)}, nil
+	}
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+}
+
+func (c *cliPreviewFIPReadErrCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID: id, State: "active",
+		Interfaces: []provision.VMInterface{{ID: "00000000-0000-4000-8000-000000000895", Primary: true, Type: "regular", State: "created"}},
+	}, nil
+}
+
+func (c *cliPreviewFIPReadErrCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return []*provision.FloatingIP{}, nil
+}
+
+func (c *cliPreviewFIPReadErrCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	return nil, c.fipErr
+}
+
+// When CLI deploy apply preview has a recorded floating_ip_id, an empty FIP list,
+// and GetFloatingIP fails (HTTP 403, API error, or timeout), --dry-run --json
+// must not claim floating_ip_action="reuse" and must mark floating_ip_name_checked=false.
+func TestCLI_DeployApply_PreviewRecordedFIPReadError_NotReuse(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-000000000896"
+		fipID = "00000000-0000-4000-8000-000000000897"
+	)
+
+	cases := []struct {
+		name   string
+		fipErr error
+	}{
+		{name: "http_403", fipErr: &provision.StatusError{Status: http.StatusForbidden}},
+		{name: "api_error", fipErr: clerrors.New(clerrors.CodeAPIError, "backend failure", "")},
+		{name: "timeout", fipErr: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			world := withParityWorld(t)
+			plan := makeCLIDeployPlan(t, world.dir, "plan-bb11cc22dd33", "cli-prev-err", true, []int{80, 8080})
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          plan.VM.Name,
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+				PlanID:          plan.PlanID,
+				Source:          state.SourceDeployApply,
+				ProjectID:       pvProject,
+				Region:          pvZone,
+				Status:          "creating",
+				CreatedAt:       time.Now().Add(-time.Minute),
+			})
+			if err := state.Write(state.DefaultPath(world.dir), sf); err != nil {
+				t.Fatal(err)
+			}
+
+			cloud := &cliPreviewFIPReadErrCloud{
+				vmID:   vmID,
+				vmName: plan.VM.Name,
+				fipID:  fipID,
+				fipErr: tc.fipErr,
+			}
+			base := toolEngine
+			toolEngine = func(over map[string]any) (*engine.Engine, error) {
+				e, err := base(over)
+				if err != nil {
+					return nil, err
+				}
+				cloud.CloudAPI = e.Cloud
+				e.Cloud = cloud
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = base })
+
+			newProcess()
+			code, out, errOut := runCLI(t, "", "deploy", "apply", plan.PlanID, "--vm-id", vmID, "--dry-run", "--json")
+			if code != 0 {
+				t.Fatalf("dry-run (%s) exit=%d, want 0\nstdout=%s\nstderr=%s", tc.name, code, out, errOut)
+			}
+			var env struct {
+				Preview struct {
+					Details struct {
+						Preview struct {
+							FloatingIPAction string   `json:"floating_ip_action"`
+							Warnings         []string `json:"warnings"`
+							Params           []struct {
+								Key   string `json:"key"`
+								Value any    `json:"value"`
+							} `json:"params"`
+						} `json:"preview"`
+					} `json:"details"`
+				} `json:"preview"`
+			}
+			if err := json.Unmarshal([]byte(out), &env); err != nil {
+				t.Fatalf("decode dry-run JSON: %v\n%s", err, out)
+			}
+			if env.Preview.Details.Preview.FloatingIPAction == "reuse" {
+				t.Fatalf("CLI dry-run (%s) falsely promised floating_ip_action=reuse:\n%s", tc.name, out)
+			}
+			foundUnchecked := false
+			for _, p := range env.Preview.Details.Preview.Params {
+				if p.Key == "floating_ip_name_checked" && p.Value == false {
+					foundUnchecked = true
+				}
+			}
+			if !foundUnchecked {
+				t.Fatalf("CLI dry-run (%s) missing floating_ip_name_checked=false:\n%s", tc.name, out)
+			}
+			if len(env.Preview.Details.Preview.Warnings) == 0 {
+				t.Fatalf("CLI dry-run (%s) missing warning for unreadable recorded FIP:\n%s", tc.name, out)
 			}
 		})
 	}

@@ -1306,14 +1306,6 @@ func externalObsID(id string, ext bool) string {
 	return ""
 }
 
-func isSingleRecordedFIPConflict(binding floatingip.VMBindingResult, recordedID, attachID, pendingID string) bool {
-	if binding.Inconsistent || !binding.Conflict || len(binding.AmbiguousIDs) != 1 {
-		return false
-	}
-	id := binding.AmbiguousIDs[0]
-	return id != "" && (id == recordedID || id == attachID || id == pendingID)
-}
-
 func trackedFIPIDs(plan *Plan, recordedID, pendingID string) []string {
 	var ids []string
 	add := func(id string) {
@@ -1525,18 +1517,21 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		needEarlyList := len(plan.LostFIPs) > 0 || opts.Adopted != nil || opts.RequireAdoptVMID != "" ||
 			recordedFIPID != "" || pendingFIPID != "" || plan.Network.AttachFIPID != "" || expectedReuseID != ""
 		if needEarlyList {
-			if listSnap, listSnapErr := cachedListFIPs(); listSnapErr == nil {
+			listSnap, listSnapErr := cachedListFIPs()
+			if listSnapErr != nil && provision.IsIncompleteList(listSnapErr) {
+				return ensureFIPResult{fatalErr: listSnapErr, note: listSnapErr.Error(), localizedErr: listSnapErr.Error()}
+			}
+			if listSnapErr == nil {
 				boundList = listSnap
 			}
 		}
 		initialBinding = floatingip.ResolveVMBound(detail, vmID, boundList)
 		initialBinding.CheckTrackedIDs(trackedIDs...)
-		if initialBinding.Ambiguous && !isSingleRecordedFIPConflict(initialBinding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+		if initialBinding.Ambiguous && !initialBinding.IsSingleTrackedConflict(recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
 			ambErr := initialBinding.AmbiguousErr(vmID)
 			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 		}
 	}
-	matchIDs := initialBinding.MatchIDs(vmID)
 	if err == nil && detail != nil {
 		switch {
 		case recordedFIPID != "":
@@ -1600,7 +1595,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// Require confirmed IP and confirmed binding to this VM or its interface,
 	// and never promote an unproved attach_fip_id to an evo-owned FloatingIPID.
 	if plan.Network.AttachFIPID != "" {
-		if f, gerr := cachedGetFIP(plan.Network.AttachFIPID); gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID && floatingip.CardSelfContradictsVM(f, vmID, matchIDs) {
+		if f, gerr := cachedGetFIP(plan.Network.AttachFIPID); gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID && initialBinding.CardSelfContradicts(f, vmID) {
 			ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(vmID)
 			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 		} else if gerr == nil && fipReadyForApply(f, plan.Network.AttachFIPID, vmID, ifaceID) {
@@ -1648,7 +1643,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if recordedFIPID != "" {
 		f, gerr := cachedGetFIP(recordedFIPID)
 		if gerr == nil && f != nil && f.ID == recordedFIPID {
-			if floatingip.CardSelfContradictsVM(f, vmID, matchIDs) {
+			if initialBinding.CardSelfContradicts(f, vmID) {
 				ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(vmID)
 				return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 			}
@@ -1710,7 +1705,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if trackID != "" && trackID != plan.Network.AttachFIPID && trackID != recordedFIPID {
 		f, gerr := cachedGetFIP(trackID)
 		if gerr == nil && f != nil && f.ID == trackID {
-			if floatingip.CardSelfContradictsVM(f, vmID, matchIDs) {
+			if initialBinding.CardSelfContradicts(f, vmID) {
 				ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(vmID)
 				return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 			}
@@ -1761,12 +1756,15 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	if len(plan.LostFIPs) != 0 {
 		sf := &state.File{LostFloatingIPs: append([]state.LostFloatingIP(nil), plan.LostFIPs...)}
 		fips, listErr = cachedListFIPs()
+		if listErr != nil && provision.IsIncompleteList(listErr) {
+			return ensureFIPResult{fatalErr: listErr, note: listErr.Error(), localizedErr: listErr.Error()}
+		}
 		if listErr != nil {
 			fips = nil
 		}
 		binding := floatingip.ResolveVMBound(detail, vmID, fips)
 		binding.CheckTrackedIDs(trackedIDs...)
-		if binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+		if binding.Ambiguous && !binding.IsSingleTrackedConflict(recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
 			ambErr := binding.AmbiguousErr(vmID)
 			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 		}
@@ -1798,6 +1796,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		}
 	} else {
 		fips, listErr = cachedListFIPs()
+		if listErr != nil && provision.IsIncompleteList(listErr) {
+			return ensureFIPResult{fatalErr: listErr, note: listErr.Error(), localizedErr: listErr.Error()}
+		}
 		if listErr != nil && plan.ExpectedFIPAction != "" {
 			msg := i18n.T(
 				"could not verify floating IP state before reserving an address — retry deploy_apply with the same plan_id",
@@ -1808,7 +1809,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if listErr == nil {
 			binding := floatingip.ResolveVMBound(detail, vmID, fips)
 			binding.CheckTrackedIDs(trackedIDs...)
-			if binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+			if binding.Ambiguous && !binding.IsSingleTrackedConflict(recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
 				ambErr := binding.AmbiguousErr(vmID)
 				return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 			}

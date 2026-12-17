@@ -698,21 +698,27 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 			Err:     binding.AmbiguousErr(vmID),
 		}
 	}
-	matchIDs := binding.MatchIDs(vmID)
-	own := floatingip.FreeOrOf(matchIDs...)
-	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, own); f != nil {
-		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true, Attached: f.BoundToAny(matchIDs...)}
-	} else if ask != nil {
-		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
-	}
-	if binding.Attached != nil {
-		return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: checked, Reused: true, Attached: true}
-	}
 	if vmID != "" && detailErr != nil {
 		checked = false
 		if lookupErr == nil {
 			lookupErr = detailErr
 		}
+	}
+	matchIDs := binding.MatchIDs(vmID)
+	own := floatingip.FreeOrOf(matchIDs...)
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, own); f != nil {
+		if vmID != "" && detailErr != nil {
+			return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: false, Reused: false, Err: lookupErr}
+		}
+		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true, Attached: f.BoundToAny(matchIDs...)}
+	} else if ask != nil {
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
+	}
+	if binding.Attached != nil {
+		if vmID != "" && detailErr != nil {
+			return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: false, Reused: false, Err: lookupErr}
+		}
+		return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: checked, Reused: true, Attached: true}
 	}
 	return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Err: lookupErr}
 }
