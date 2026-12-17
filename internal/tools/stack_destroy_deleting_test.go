@@ -783,14 +783,13 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					{ID: ifB, VM: &provision.InterfaceVM{ID: vmID}},
 				}
 				job := setupJob(t, root)
-				// Let LockJob succeed, then fail the durable cleanup checkpoint
-				// before DeleteVMInProject, independently of filesystem permissions.
+				// Fail only the cleanup checkpoint after ListFloatingIPs. The final
+				// save must succeed so it cannot cause destroy_failed on its own.
 				var listed, syncFailed atomic.Bool
 				cloud.onListFIPs = func() { listed.Store(true) }
 				syncFile := stack.DurableSyncFile
 				stack.DurableSyncFile = func(f *os.File) error {
-					if listed.Load() {
-						syncFailed.Store(true)
+					if listed.Load() && syncFailed.CompareAndSwap(false, true) {
 						return os.ErrPermission
 					}
 					return syncFile(f)
@@ -810,6 +809,13 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 				cloud.mu.Unlock()
 				if vmDels != 0 {
 					t.Fatalf("CleanupState save failure MUST abort before DELETE VM, got deleteVMCalls=%d", vmDels)
+				}
+				saved, err := stack.LoadJob(job.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if saved.Status != "destroy_failed" || len(saved.CleanupPending) != 0 || len(saved.CleanupState) != 0 {
+					t.Fatalf("failed checkpoint must roll back before the final save: status=%q pending=%v state=%v", saved.Status, saved.CleanupPending, saved.CleanupState)
 				}
 			})
 		})

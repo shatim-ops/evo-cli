@@ -7,8 +7,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 )
@@ -284,6 +286,25 @@ func TestStack_DestroyCallsDeleteByItsTarget(t *testing.T) {
 			}
 			if k != dt.arg && k != dt.parent && k != "confirmed" {
 				t.Errorf("step %s: %s called with %q besides its target %q", st.Key, c.delete, k, dt.arg)
+			}
+		}
+	}
+}
+
+func TestStack_CandidateMismatchNamesResource(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	const id = "00000019-b700-4700-8700-0000000000ab"
+	row := map[string]any{"id": id, "name": "other", "state": "ACTIVE"}
+	for _, tc := range []struct{ tool, en, ru string }{
+		{"vpc_create", "the VPC does not match the listed candidate", "VPC не совпадает с кандидатом из списка"},
+		{"disk_create", "the disk does not match the listed candidate", "диск не совпадает с кандидатом из списка"},
+	} {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			i18n.SetLang(lang)
+			check := stackDeleteCheck{candidateName: "expected"}
+			err := check.verifyCandidateCard(row, id, decls[tc.tool].Created.delete)
+			if err == nil || check.verified || check.err != err || !strings.Contains(err.Error(), i18n.T(tc.en, tc.ru)) {
+				t.Errorf("%s (%s): unexpected candidate verification: %+v, %v", tc.tool, lang, check, err)
 			}
 		}
 	}

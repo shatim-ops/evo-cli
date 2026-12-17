@@ -146,7 +146,7 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 			if err != nil {
 				return nil, err
 			}
-			if err := stackDeleteCheckOf(ctx).verifyVPC(row, id); err != nil {
+			if err := stackDeleteCheckOf(ctx).verifyCandidateCard(row, id, "vpc_delete"); err != nil {
 				return nil, err
 			}
 			return row, nil

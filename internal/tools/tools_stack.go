@@ -917,7 +917,7 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 			return "", pager.Incomplete(unconfirmedStatusDetail())
 		}
 		check := stackDeleteCheck{candidateName: f.name}
-		if err := check.verifyVPC(card, id); err != nil {
+		if err := check.verifyCandidateCard(card, id, c.delete); err != nil {
 			return "", err
 		}
 	}
@@ -3195,7 +3195,7 @@ func (check *stackDeleteCheck) verifyGateway(row map[string]any, duplicate bool)
 	return check.err
 }
 
-func (check *stackDeleteCheck) verifyVPC(row map[string]any, id string) error {
+func (check *stackDeleteCheck) verifyCandidateCard(row map[string]any, id, deleteTool string) error {
 	if check == nil || check.candidateName == "" {
 		return nil
 	}
@@ -3204,7 +3204,9 @@ func (check *stackDeleteCheck) verifyVPC(row map[string]any, id string) error {
 	}
 	got, valid := intentRowID(row)
 	if !valid || !sameResourceID(got, id) || stringArg(row, "name") != check.candidateName {
-		return check.incomplete(i18n.T("the VPC does not match the listed candidate", "VPC не совпадает с кандидатом из списка"))
+		target := decls[deleteTool].Delete
+		return check.incomplete(i18n.Tf("the %s does not match the listed candidate", "%s не совпадает с кандидатом из списка",
+			i18n.T(target.what, target.whRU)))
 	}
 	check.verified = true
 	return nil
