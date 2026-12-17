@@ -182,6 +182,9 @@ func TestMCPStdio_K8sUpgradeRequiresDeliveredPreviewID(t *testing.T) {
 			// client never reads/uses it and blindly sends confirmed=true (no preview_id).
 			r1 := send(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":{%q:%q,"version":"v1.32.1"}}}`, tc.tool, tc.idKey, tc.idVal))
 			m1, err1 := decodeToolResult(t, r1)
+			if note, _ := m1["approval"].(string); !strings.Contains(note, "preview_id") || !strings.Contains(note, "same session") || !strings.Contains(note, "one-use") {
+				t.Errorf("approval: %q", note)
+			}
 			lostPreviewID, _ := m1["preview_id"].(string)
 			if !err1 || m1["status"] != "confirmation_required" || lostPreviewID == "" || rt.postCount() != 0 {
 				t.Fatalf("step 1 preview: err=%v posts=%d %v", err1, rt.postCount(), m1)
@@ -291,6 +294,9 @@ func TestMCPHTTP_K8sUpgradePreviewBoundToSessionAndDeliveredID(t *testing.T) {
 
 			// 1. Stateless HTTP (no Mcp-Session-Id): no preview_id issued, 0 POST.
 			m, isErr := callHTTP("", previewCall)
+			if note, _ := m["approval"].(string); !strings.Contains(note, "session") || strings.Contains(note, "confirmed=true") {
+				t.Errorf("stateless approval: %q", note)
+			}
 			if !isErr || m["status"] != "confirmation_required" || m["preview_id"] != nil || rt.postCount() != 0 {
 				t.Fatalf("stateless preview: err=%v posts=%d %v", isErr, rt.postCount(), m)
 			}
@@ -303,6 +309,9 @@ func TestMCPHTTP_K8sUpgradePreviewBoundToSessionAndDeliveredID(t *testing.T) {
 			sessA := openSession()
 			sessB := openSession()
 			m, isErr = callHTTP(sessA, previewCall)
+			if note, _ := m["approval"].(string); !strings.Contains(note, "preview_id") || !strings.Contains(note, "same session") || !strings.Contains(note, "one-use") {
+				t.Errorf("approval: %q", note)
+			}
 			pidA, _ := m["preview_id"].(string)
 			if !isErr || m["status"] != "confirmation_required" || pidA == "" || rt.postCount() != 0 {
 				t.Fatalf("session A preview: err=%v posts=%d %v", isErr, rt.postCount(), m)
