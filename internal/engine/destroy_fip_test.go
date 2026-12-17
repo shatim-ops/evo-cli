@@ -648,7 +648,17 @@ func TestDestroy_LegacyRecordedFIPUnknownProvenance_ZeroDelete(t *testing.T) {
 // repeated destroys with state re-read from disk, keeping DELETE=0 for the
 // disputed floating IP.
 func TestDestroy_ConflictingReceiptSurvivesDetachmentAcrossRetries(t *testing.T) {
-	const projectID = "00000000-0000-0000-0000-000000000001"
+	const project = "00000000-0000-0000-0000-000000000001"
+	t.Run("same_project", func(t *testing.T) {
+		checkDisputedReceipt(t, project, project)
+	})
+	t.Run("project_uuid_case", func(t *testing.T) {
+		checkDisputedReceipt(t, "00000000-0000-0000-0000-0000000000ab", "00000000-0000-0000-0000-0000000000AB")
+	})
+}
+
+func checkDisputedReceipt(t *testing.T, projectID, receiptProject string) {
+	t.Helper()
 	const disputedID = "fip-disputed"
 	const receiptID = "fip-other-receipt"
 	const fipName = "app-fip"
@@ -659,6 +669,7 @@ func TestDestroy_ConflictingReceiptSurvivesDetachmentAcrossRetries(t *testing.T)
 		Status: "running", CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	eng, cloud, _ := destroyFixture(t, rec)
+	eng.Config.ProjectID = projectID
 
 	// Add conflicting lost-FIP receipt to state on disk.
 	sf, err := state.Read(state.DefaultPath(eng.StateDir))
@@ -668,7 +679,7 @@ func TestDestroy_ConflictingReceiptSurvivesDetachmentAcrossRetries(t *testing.T)
 	sf.LostFloatingIPs = append(sf.LostFloatingIPs, state.LostFloatingIP{
 		Name:        fipName,
 		ID:          receiptID,
-		ProjectID:   projectID,
+		ProjectID:   receiptProject,
 		VMName:      "app",
 		VMID:        "vm-1",
 		RequestedAt: time.Now(),

@@ -765,12 +765,19 @@ func TestProvision_InterruptedThenCompletedWithNewPreviewToken_SettlesOldIntent(
 		t.Fatalf("preview #2 token = %q (tok1=%q), want distinct non-empty token", tok2, tok1)
 	}
 
-	// Step 4: answer the cut-call prompt and complete the same named provision with tok2.
-	r2.CutCallAnswered(context.Background(), "provision", map[string]any{"name": "intent-web"}, map[string]any{"tool": "provision"})
+	// Step 4: the preview binds the target. An interrupted create also
+	// requires explicit permission to send a second billable request.
+	interrupted, _ := p2["interrupted"].(map[string]any)
+	retry := stringArg(interrupted, "retry_confirmation")
+	if retry == "" || len(intent.Pending(intent.Dir(dir))) != len(pendingBefore) {
+		t.Fatalf("expected a retry question with the original receipt still open: %s", p2Text)
+	}
+	r2.CutCallAnswered(context.Background(), "provision", map[string]any{"name": "intent-web"}, interrupted)
 	okText, okErr := r2.handlers["provision"](context.Background(), map[string]any{
-		"name":          "intent-web",
-		"confirmed":     true,
-		"preview_token": tok2,
+		"name":               "intent-web",
+		"confirmed":          true,
+		"preview_token":      tok2,
+		"retry_confirmation": retry,
 	})
 	if okErr {
 		t.Fatalf("retry with tok2 failed: %s", okText)

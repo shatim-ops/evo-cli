@@ -1761,7 +1761,7 @@ func (e *Engine) CheckRecordedFIPReceiptConflict(ctx context.Context, rec *state
 	projectID := e.projectOf(rec)
 	hasProjectReceipt := false
 	for _, m := range lost {
-		if projectID == "" || m.ProjectID == projectID {
+		if projectID == "" || projectscope.SameResourceID(m.ProjectID, projectID) {
 			hasProjectReceipt = true
 			break
 		}

@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 
@@ -14,6 +15,29 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
+
+func stubDeployUpdateList(t *testing.T, cause string, cleanReads int32) *httpBindingRoundTripper {
+	t.Helper()
+	w := withParityWorld(t)
+	writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n    ports: ['8080:80']\n")
+	sf := &state.File{Version: state.CurrentVersion, Deployments: []state.DeploymentRecord{{
+		ID: "dep-no-ip", VMID: parityVM, VMName: "web", ProjectID: pvProject,
+		Region: pvZone, Status: "provisioned", ComposeHash: "0000", SSHUser: "user1",
+	}}}
+	if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
+		t.Fatal(err)
+	}
+	rt := stubFloatingIPList(t, w, "fip-"+parityVM, cause, 1, cleanReads)
+	rt.vmID, rt.vmName, rt.primaryIface = parityVM, "web", "00000000-0000-4000-8000-000000000023"
+	list := w.rt.extra
+	w.rt.extra = func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+parityVM {
+			return rt.RoundTrip(r)
+		}
+		return list(r)
+	}
+	return rt
+}
 
 func TestDeployUpdateFloatingIPList(t *testing.T) {
 	for _, cause := range []string{"http_500", "conflicting_ids"} {
@@ -27,16 +51,7 @@ func TestDeployUpdateFloatingIPList(t *testing.T) {
 			{"cli_token", 1}, {"stdio", 1},
 		} {
 			t.Run(tc.surface+"/"+cause, func(t *testing.T) {
-				w := withParityWorld(t)
-				writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n    ports: ['8080:80']\n")
-				sf := &state.File{Version: state.CurrentVersion, Deployments: []state.DeploymentRecord{{
-					ID: "dep-no-ip", VMID: parityVM, VMName: "web", ProjectID: pvProject,
-					Region: pvZone, Status: "provisioned", ComposeHash: "0000", SSHUser: "user1",
-				}}}
-				if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
-					t.Fatal(err)
-				}
-				rt := stubFloatingIPList(t, w, "fip-"+parityVM, cause, 1, tc.cleanReads)
+				rt := stubDeployUpdateList(t, cause, tc.cleanReads)
 				checkUpdate := func(p map[string]any) {
 					t.Helper()
 					creates, _ := p["creates"].([]any)
@@ -73,6 +88,53 @@ func TestDeployUpdateFloatingIPList(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A failed first read must still bind the preview to the unchecked choice.
+// Once the list recovers, a different name needs fresh consent before POST.
+func TestDeployUpdateFloatingIPListRecovery(t *testing.T) {
+	name := "fip-" + parityVM
+	occupied := func(int32) (int, any) {
+		taken := map[string]any{"id": parityRecordedFIP, "name": name, "ip_address": "203.0.113.12",
+			"state": "in_use", "vm": map[string]any{"id": parityRunningVM}}
+		return http.StatusOK, map[string]any{"items": []any{taken}, "total": 1}
+	}
+	t.Run("cli", func(t *testing.T) {
+		rt := stubDeployUpdateList(t, "conflicting_ids", 0)
+		first := rt.fipListResp
+		rt.fipListResp = func(n int32) (int, any) {
+			if n == 1 {
+				return first(n)
+			}
+			return occupied(n)
+		}
+		newProcess()
+		code, _, stderr := runCLI(t, "", "deploy", "--yes", "--json")
+		env, ok := errorEnvelope(stderr)
+		if !ok || code != clerrors.ExitConfirmationRequired || env.Reason != clerrors.CodeConfirmationRequired ||
+			env.Details["floating_ip_name"] != provision.NextFIPName(name, 1) || !isValidDeployPreviewToken(env.Details["preview_token"]) {
+			t.Fatalf("expected a fresh preview for the next free name, got exit=%d reason=%s name=%v", code, env.Reason, env.Details["floating_ip_name"])
+		}
+	})
+	for _, cause := range []string{"http_500", "conflicting_ids"} {
+		t.Run(cause, func(t *testing.T) {
+			rt := stubDeployUpdateList(t, cause, 0)
+			srv := mcp.New(toolEngine, "test")
+			declareStateDir(srv)
+			prev, _, failed := callStdioMCPTool(t, srv, "deploy", map[string]any{})
+			token := prev["preview_token"]
+			if !failed || prev["status"] != "confirmation_required" || prev["update"] != true ||
+				prev["floating_ip_name_checked"] != false || !isValidDeployPreviewToken(token) {
+				t.Fatalf("expected unchecked update preview, got %v", prev["status"])
+			}
+			rt.fipListResp = occupied
+			next, _, failed := callStdioMCPTool(t, srv, "deploy", map[string]any{"confirmed": true, "preview_token": token})
+			if !failed || next["status"] != "confirmation_required" || !isValidDeployPreviewToken(next["preview_token"]) ||
+				next["preview_token"] == token || next["floating_ip_name"] != provision.NextFIPName(name, 1) {
+				t.Fatalf("expected new consent for the next free name, got status=%v name=%v", next["status"], next["floating_ip_name"])
+			}
+		})
 	}
 }
 

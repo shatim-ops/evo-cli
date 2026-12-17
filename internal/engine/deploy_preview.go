@@ -683,7 +683,12 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 		if lookupErr == nil {
 			fips, lookupErr = e.Cloud.ListFloatingIPs(lctx, projectID)
 			if provision.IsIncompleteList(lookupErr) {
-				return BootFIPPreview{Err: lookupErr}
+				// Bind consent to the unchecked choice without using partial
+				// cloud data. A later successful read may pick another name.
+				if recordedFIPID != "" {
+					return BootFIPPreview{ID: recordedFIPID, Err: lookupErr}
+				}
+				return BootFIPPreview{Name: floatingip.FreeName(sf, nil, receiptProject, base), Err: lookupErr}
 			}
 			checked = lookupErr == nil
 			if vmID != "" {

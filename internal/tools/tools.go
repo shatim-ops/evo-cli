@@ -5647,7 +5647,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			preview["floating_ip"] = unverifiedDestroyFIP(previewReleaseIP, identifyPreviewErr)
 		}
 		if !onlyRuleReceipts && (identifyErr == nil || (cachedFIPErr == nil && !hasPriorIPDecision)) {
-			applyRetainedFIPPreview(preview, previewReleaseIP, retainedCheck, priorUnresolved, previewHasFIP || keptFIP != "", identifyErr != nil)
+			applyRetainedFIPPreview(preview, previewReleaseIP, retainedCheck, priorUnresolved, previewHasFIP || keptFIP != "", identifyErr != nil, fipDecision.Lost)
 		}
 		previewMsg := destroyTargetMessage(alreadyGone)
 		var previewFacts []string
@@ -6676,8 +6676,19 @@ func retainedPreviewHasExternalIP(check engine.RetainedFloatingIPCheck, ip strin
 	return false
 }
 
-func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check engine.RetainedFloatingIPCheck, priorRetained engine.PriorRetainedFIP, hasPrimaryFIP, afterIdentifyErr bool) {
+func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check engine.RetainedFloatingIPCheck, priorRetained engine.PriorRetainedFIP, hasPrimaryFIP, afterIdentifyErr bool, lost []engine.DestroyLostFIPPreview) {
 	bounds, cands := check.Deduplicated()
+	// A receipt can be the only named address in the preview. Keep its
+	// decision and append only other addresses found on the VM.
+	if !afterIdentifyErr && len(lost) > 0 {
+		shown := func(f *provision.FloatingIP) bool {
+			return f.ID != "" && slices.ContainsFunc(lost, func(item engine.DestroyLostFIPPreview) bool {
+				return sameResourceID(item.ID, f.ID)
+			})
+		}
+		bounds = slices.DeleteFunc(bounds, shown)
+		cands = slices.DeleteFunc(cands, shown)
+	}
 	var parts []string
 	if len(bounds) > 0 {
 		if releaseIP {
@@ -6734,7 +6745,7 @@ func applyRetainedFIPPreview(preview map[string]any, releaseIP bool, check engin
 	if extra == "" {
 		return
 	}
-	if hasPrimaryFIP {
+	if hasPrimaryFIP || len(lost) > 0 {
 		if existing, _ := preview["floating_ip"].(string); existing != "" {
 			if afterIdentifyErr {
 				preview["floating_ip"] = existing + "; " + extra

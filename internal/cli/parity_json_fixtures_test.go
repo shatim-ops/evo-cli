@@ -316,11 +316,14 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 			return write(`{}`)
 		case knownFIP && get:
 			f.mu.Lock()
-			bound, released := f.fipBound || fipID == parityRecordedFIP, f.releasedFIPs[fipID]
+			bound, released := f.fipBound, f.releasedFIPs[fipID]
 			f.mu.Unlock()
 			if released {
 				w.WriteHeader(http.StatusNotFound)
 				return write(`{"message":"floating IP not found"}`)
+			}
+			if fipID == parityRecordedFIP {
+				return write(`{"id":"` + fipID + `","name":"fip-` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
 			}
 			if bound {
 				return write(`{"id":"` + fipID + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
