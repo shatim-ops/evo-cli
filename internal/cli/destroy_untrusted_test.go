@@ -43,7 +43,7 @@ type cliDestroyUntrustedCloud struct {
 func (*cliDestroyUntrustedCloud) SetToken(string) {}
 
 func (c *cliDestroyUntrustedCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
-	if c.vm == nil {
+	if c.vm == nil || (c.vmDel > 0 && (c.delVMErr == nil || clerrors.Reason(c.delVMErr) == clerrors.CodeVMNotFound)) {
 		return nil, nil
 	}
 	return []*provision.VM{c.vm}, nil

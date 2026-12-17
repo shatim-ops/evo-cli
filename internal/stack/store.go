@@ -238,6 +238,64 @@ type VMAccess struct {
 	Owner string `json:"owner"`
 }
 
+// StepCleanupState persists residual cleanup information (such as retained or
+// unverified floating IPs, or versioned S3 delete markers) across stack_destroy
+// restarts so retries and status checks preserve warnings and pending cleanup.
+type StepCleanupState struct {
+	RetainedFIPIDs     []string `json:"retained_fip_ids,omitempty"`
+	RetainedFIPUnknown bool     `json:"retained_fip_unknown,omitempty"`
+	DeleteMarker       bool     `json:"delete_marker,omitempty"`
+	Warning            string   `json:"warning,omitempty"`
+}
+
+// DeleteMarkerSteps returns the step keys and billing warnings for S3 steps
+// where s3_rm placed a delete marker in a versioned bucket, ordered by the
+// job's steps (then lexicographically for any unlisted keys).
+func (j *Job) DeleteMarkerSteps() (steps, warnings []string) {
+	if j == nil || len(j.CleanupState) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(j.CleanupState))
+	add := func(key string, st StepCleanupState) {
+		if !st.DeleteMarker || seen[key] {
+			return
+		}
+		seen[key] = true
+		steps = append(steps, key)
+		w := strings.TrimSpace(st.Warning)
+		if w == "" {
+			w = i18n.Tf(
+				"object removal placed a delete marker for %s in a versioned bucket; earlier object versions remain stored and billed.",
+				"удаление объекта установило delete marker для %s в версионируемом бакете; прежние версии объекта сохранены и продолжают тарифицироваться.",
+				key,
+			)
+		}
+		warnings = append(warnings, w)
+	}
+	for _, s := range j.Steps {
+		if st, ok := j.CleanupState[s.Key]; ok {
+			add(s.Key, st)
+		}
+	}
+	var extra []string
+	for k, st := range j.CleanupState {
+		if st.DeleteMarker && !seen[k] {
+			extra = append(extra, k)
+		}
+	}
+	for i := 0; i < len(extra); i++ {
+		for k := i + 1; k < len(extra); k++ {
+			if extra[k] < extra[i] {
+				extra[i], extra[k] = extra[k], extra[i]
+			}
+		}
+	}
+	for _, k := range extra {
+		add(k, j.CleanupState[k])
+	}
+	return steps, warnings
+}
+
 type Job struct {
 	ID       string   `json:"id"`
 	Manifest Manifest `json:"manifest"`
@@ -259,35 +317,54 @@ type Job struct {
 	// accepted but not finished (Postgres, NLB, …): the job is not done
 	// with until a destroy finds them gone.
 	Deleting []string `json:"deleting,omitempty"`
+	// CleanupPending are the steps whose nested destroy finished deleting the
+	// primary resource (such as a VM) but left residual or unverified cleanup
+	// pending (such as a retained floating IP or a failed floating IP list).
+	CleanupPending []string `json:"cleanup_pending,omitempty"`
+	// CleanupState holds per-step continuation state (such as retained floating
+	// IP IDs or unknown FIP inventory) for steps in CleanupPending.
+	CleanupState map[string]StepCleanupState `json:"cleanup_state,omitempty"`
 }
 
 // Teardown states of a job. StatusDeleting: a stack_destroy deleted what
 // it could and the cloud is still deleting the steps in Deleting; the job
-// holds resources until a destroy finds them gone. StatusDestroyed: all of
-// them are gone. Jobs saved by 1.8.0-rc.1 and earlier say destroyed with
-// Deleting not empty: that is StatusDeleting (D96).
+// holds resources until a destroy finds them gone. StatusCleanupPending: the
+// primary resources were deleted, but residual cleanup (such as retained or
+// unverified floating IPs) remains pending. StatusDestroyed: all of them are
+// gone. Jobs saved by 1.8.0-rc.1 and earlier say destroyed with Deleting not
+// empty: that is StatusDeleting (D96).
 const (
-	StatusDeleting  = "deleting"
-	StatusDestroyed = "destroyed"
+	StatusDeleting       = "deleting"
+	StatusCleanupPending = "cleanup_pending"
+	StatusDestroyed      = "destroyed"
 )
 
 // TeardownStatus is the status a stack_destroy leaves: destroyed only when
-// nothing is still being deleted (axis 3 of CLAUDE.md §6).
-func TeardownStatus(deleting []string) string {
+// nothing is still being deleted and no cleanup remains pending (axis 3 of CLAUDE.md §6).
+func TeardownStatus(deleting, cleanupPending []string) string {
 	if len(deleting) > 0 {
 		return StatusDeleting
+	}
+	if len(cleanupPending) > 0 {
+		return StatusCleanupPending
 	}
 	return StatusDestroyed
 }
 
+// CleanupStillPending reports a teardown with pending residual cleanup.
+func (j *Job) CleanupStillPending() bool {
+	return j.Status == StatusCleanupPending || len(j.CleanupPending) > 0
+}
+
 // DeletionsPending reports a teardown the cloud has not finished.
 func (j *Job) DeletionsPending() bool {
-	return j.Status == StatusDeleting || (j.Status == StatusDestroyed && len(j.Deleting) > 0)
+	return j.Status == StatusDeleting || j.Status == StatusCleanupPending ||
+		(j.Status == StatusDestroyed && (len(j.Deleting) > 0 || len(j.CleanupPending) > 0))
 }
 
 // Destroyed reports a teardown that is finished: nothing of the job is left.
 func (j *Job) Destroyed() bool {
-	return j.Status == StatusDestroyed && len(j.Deleting) == 0
+	return j.Status == StatusDestroyed && len(j.Deleting) == 0 && len(j.CleanupPending) == 0
 }
 
 // Planned reports a job stack_plan made and stack_apply has not started.
@@ -307,12 +384,12 @@ func (j *Job) Failed() bool { return j.Status == "error" }
 // are deleted at once, so a job being deleted holds them no more; a failed
 // deletion (destroy_failed) may still hold them.
 func (j *Job) SecretsDeleted() bool {
-	return j.Status == StatusDestroyed || j.Status == StatusDeleting
+	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == StatusCleanupPending
 }
 
 // TornDown reports a job stack_destroy has run on, finished or not.
 func (j *Job) TornDown() bool {
-	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == "destroy_failed"
+	return j.Status == StatusDestroyed || j.Status == StatusDeleting || j.Status == StatusCleanupPending || j.Status == "destroy_failed"
 }
 
 // --- Persistence ---
@@ -468,10 +545,60 @@ func secretHolders(dir, path, excludeID string, admit func(string) bool) []strin
 	return out
 }
 
+// DurableSyncFile and DurableSyncDir flush stack job checkpoints to durable
+// storage in SaveDurable. Tests may replace them to inject sync faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
 // Save persists a job to disk: the directory 0700, the file 0600 via a
 // temporary file and rename. Secret values and S3 object bodies that are
 // already in the cloud are dropped first (see redactSpent).
 func (j *Job) Save() error {
+	return j.save(false)
+}
+
+// SaveDurable persists a job to disk like Save and fsyncs both the temporary
+// file before rename and the jobs directory after rename so critical cleanup
+// checkpoints survive crashes before destructive operations run.
+func (j *Job) SaveDurable() error {
+	return j.save(true)
+}
+
+// SyncDurable re-confirms that the persisted job file and its parent directory
+// are durably flushed to storage before callers treat a saved teardown state
+// (such as "destroyed") as final or settle related receipts.
+func (j *Job) SyncDurable() error {
+	dir, err := jobsDir()
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(dir, j.ID+".json")
+	f, err := config.OpenNoFollow(target, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	syncFile := DurableSyncFile
+	if syncFile == nil {
+		syncFile = func(f *os.File) error { return f.Sync() }
+	}
+	err = syncFile(f)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	syncDir := DurableSyncDir
+	if syncDir == nil {
+		syncDir = config.SyncDir
+	}
+	return syncDir(dir)
+}
+
+func (j *Job) save(durable bool) error {
 	dir, err := jobsDir()
 	if err != nil {
 		return err
@@ -489,7 +616,14 @@ func (j *Job) Save() error {
 	if err != nil {
 		return err
 	}
-	return config.WriteFilePrivate(filepath.Join(dir, j.ID+".json"), data)
+	target := filepath.Join(dir, j.ID+".json")
+	if durable {
+		return config.WriteFileAtomic(target, data, 0o600,
+			config.WithDurableSync(),
+			config.WithSyncHooks(DurableSyncFile, DurableSyncDir),
+		)
+	}
+	return config.WriteFilePrivate(target, data)
 }
 
 // redactedValue replaces a secret value or object body on disk.
@@ -953,7 +1087,11 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 	// (D96; delta audit Fable 1.8.0, FB180-15).
 	status := j.Status
 	if j.DeletionsPending() {
-		status = StatusDeleting
+		if j.CleanupStillPending() && len(j.Deleting) == 0 {
+			status = StatusCleanupPending
+		} else {
+			status = StatusDeleting
+		}
 	}
 	out := map[string]any{
 		"job_id":  j.ID,
@@ -987,8 +1125,19 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 	if j.Error != "" {
 		out["error"] = j.Error
 	}
-	if j.DeletionsPending() {
+	if len(j.Deleting) > 0 || (j.DeletionsPending() && !j.CleanupStillPending()) {
 		out["deleting"] = j.Deleting
+	}
+	if j.CleanupStillPending() {
+		out["cleanup_pending"] = true
+		if len(j.CleanupPending) > 0 {
+			out["cleanup_pending_steps"] = j.CleanupPending
+		}
+	}
+	if dmSteps, dmWarnings := j.DeleteMarkerSteps(); len(dmSteps) > 0 {
+		out["delete_marker"] = true
+		out["delete_marker_steps"] = dmSteps
+		out["warnings"] = dmWarnings
 	}
 	// What a step met and how many creates it used: a step that stays
 	// pending or ends in error says why (G130-04, D41) in details, as text;

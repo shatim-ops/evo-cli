@@ -24,11 +24,12 @@ package history
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -149,13 +150,35 @@ func DirOf(intentsDir string) string {
 // a line is a write of a few hundred bytes.
 const lockWait = 2 * time.Second
 
+// DurableSyncFile and DurableSyncDir flush journal data and directory entries
+// to durable storage in AppendDurable. Tests may replace them to inject sync
+// faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
 // Append writes l as one line of the file of its day (UTC) in dir, under
 // the lock of the directory. A line whose outcome is not of the list, or
 // whose time is not a time, is not written. The directory and the file
 // are evo's own: a link in their place is refused, not followed.
 func Append(dir string, l Line) error {
+	return writeLine(dir, l, false)
+}
+
+// AppendDurable writes l like Append and fsyncs both the journal file and its
+// directory before returning so critical settlement records survive an OS
+// crash or power loss.
+func AppendDurable(dir string, l Line) error {
+	return writeLine(dir, l, true)
+}
+
+func writeLine(dir string, l Line, durable bool) error {
 	if !Known(l.Outcome) {
-		return fmt.Errorf(i18n.T("outcome %q is not of the journal", "исход %q не относится к журналу"), l.Outcome)
+		return errors.New(i18n.Tf("outcome %q is not of the journal", "исход %q не относится к журналу", l.Outcome))
+	}
+	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
+		return errors.New(i18n.Tf("%s is not a directory of evo", "%s не является каталогом evo", dir))
 	}
 	l.Format = Format
 	// What evo writes evo reads: a text longer than a reader takes is cut,
@@ -177,9 +200,6 @@ func Append(dir string, l Line) error {
 	// the times (Астра, #2229). Lines of one second keep the order they
 	// are written in.
 	l.Time = at.UTC().Format(time.RFC3339)
-	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
-		return fmt.Errorf(i18n.T("%s is not a directory of evo", "%s не является каталогом evo"), dir)
-	}
 	if err := config.MkdirPrivate(dir); err != nil {
 		return err
 	}
@@ -214,7 +234,81 @@ func Append(dir string, l Line) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if durable {
+		syncFile := DurableSyncFile
+		if syncFile == nil {
+			syncFile = func(f *os.File) error { return f.Sync() }
+		}
+		if err := syncFile(f); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if durable {
+		syncDir := DurableSyncDir
+		if syncDir == nil {
+			syncDir = config.SyncDir
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SyncJournalDurable re-confirms that all journal files in dir and the
+// directory itself are durably flushed to storage using DurableSyncFile and
+// DurableSyncDir before callers remove the last remaining local proof (such as
+// an open intent receipt).
+func SyncJournalDurable(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return &os.PathError{Op: "syncdir", Path: dir, Err: os.ErrInvalid}
+	}
+	unlock, err := state.FileLock(filepath.Join(dir, DirName+".lock"), lockWait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	syncFile := DurableSyncFile
+	if syncFile == nil {
+		syncFile = func(f *os.File) error { return f.Sync() }
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		if !e.Type().IsRegular() {
+			return &os.PathError{Op: "open", Path: filepath.Join(dir, e.Name()), Err: os.ErrInvalid}
+		}
+		f, err := config.OpenNoFollow(filepath.Join(dir, e.Name()), os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		serr := syncFile(f)
+		cerr := f.Close()
+		if serr != nil {
+			return serr
+		}
+		if cerr != nil {
+			return cerr
+		}
+	}
+	syncDir := DurableSyncDir
+	if syncDir == nil {
+		syncDir = config.SyncDir
+	}
+	return syncDir(dir)
 }
 
 // FileOf is the file of the day of at in dir.

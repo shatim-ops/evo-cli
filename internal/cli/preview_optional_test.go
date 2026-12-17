@@ -12,7 +12,9 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -153,7 +155,25 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			continue
 		}
 		tl, _ := reg.Lookup(c.tool.Name)
-		call := func(confirmed bool) (string, []string) {
+		needsRetryToken := slices.Contains(set, "retry_confirmation")
+		if needsRetryToken {
+			name, _ := full["name"].(string)
+			project, _ := full["project_id"].(string)
+			if project == "" {
+				project = pvProject
+			}
+			if _, err := intent.Open(intent.Dir(w.dir), intent.Intent{
+				Tool:      c.tool.Name,
+				Name:      name,
+				ProjectID: project,
+				StartedAt: time.Now().Add(-time.Minute),
+				Sent:      true,
+				Ended:     true,
+			}); err != nil {
+				t.Fatalf("%s: seed interrupted intent: %v", c.tool.Name, err)
+			}
+		}
+		call := func(confirmed, keepRun bool) (string, []string) {
 			args := copyArgs(full)
 			end := func() {}
 			if c.setup != nil {
@@ -172,16 +192,25 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			text, _ := tl.Handler(context.Background(), args)
 			writes := fake.takeWrites()
 			end()
-			forgetRun(w)
+			if !keepRun {
+				forgetRun(w)
+			}
 			return text, writes
 		}
-		preview, _ := call(false)
+		preview, _ := call(false, needsRetryToken)
 		if slices.Contains(set, "preview_id") {
 			if pid, _ := parseObject(preview)["preview_id"].(string); pid != "" {
 				full["preview_id"] = pid
 			}
 		}
-		answer, writes := call(true)
+		if needsRetryToken {
+			if interrupted, _ := parseObject(preview)["interrupted"].(map[string]any); interrupted != nil {
+				if tok, _ := interrupted["retry_confirmation"].(string); tok != "" {
+					full["retry_confirmation"] = tok
+				}
+			}
+		}
+		answer, writes := call(true, false)
 		if len(writes) == 0 {
 			bad = append(bad, fmt.Sprintf("%s: the call with every optional argument writes nothing — a value of optionalArgs, or a line of optionalLeftOut: %s", c.tool.Name, clipLine(answer)))
 			continue

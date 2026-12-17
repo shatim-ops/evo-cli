@@ -115,6 +115,111 @@ func TestFindCreatedVM_RequiresTheCreateMarker(t *testing.T) {
 	}
 }
 
+type completeCheckVMsCloud struct {
+	CloudAPI
+	vms            []*VM
+	err            error
+	sawCompleteCtx bool
+}
+
+func (c *completeCheckVMsCloud) ListVMsInProject(ctx context.Context, _ string) ([]*VM, error) {
+	c.sawCompleteCtx = completeListRequested(ctx)
+	return c.vms, c.err
+}
+
+func TestFindCreatedVM_RequiresCompleteListAndUniqueValidRows(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	t.Run("requests complete list", func(t *testing.T) {
+		cloud := &completeCheckVMsCloud{
+			vms: []*VM{{ID: "00000019-1111-4111-8111-000000000001", Name: "web", CreatedAt: now}},
+		}
+		vm, err := FindCreatedVMChecked(context.Background(), cloud, "p", "web", now)
+		if err != nil || vm == nil || !cloud.sawCompleteCtx {
+			t.Fatalf("FindCreatedVMChecked = (%v, %v), sawCompleteCtx=%v", vm, err, cloud.sawCompleteCtx)
+		}
+	})
+	t.Run("duplicate name without marker fails closed", func(t *testing.T) {
+		vms := []*VM{
+			{ID: "00000019-1111-4111-8111-000000000001", Name: "web", CreatedAt: now},
+			{ID: "00000019-1111-4111-8111-000000000002", Name: "web", CreatedAt: now.Add(time.Second)},
+		}
+		if vm := MatchCreatedVM(vms, "p", "web", now); vm != nil {
+			t.Fatalf("duplicate candidates returned %v, want nil", vm)
+		}
+	})
+	t.Run("second live VM with empty name fails closed", func(t *testing.T) {
+		vms := []*VM{
+			{ID: "00000019-1111-4111-8111-000000000001", Name: "web", CreatedAt: now},
+			{ID: "00000019-1111-4111-8111-000000000002", Name: "", CreatedAt: now},
+		}
+		if vm := MatchCreatedVM(vms, "p", "web", now); vm != nil {
+			t.Fatalf("unnamed second live VM allowed match %v, want nil", vm)
+		}
+	})
+	t.Run("duplicate row with same ID fails closed", func(t *testing.T) {
+		const id = "00000019-1111-4111-8111-000000000001"
+		vms := []*VM{
+			{ID: id, Name: "web", Status: "running", CreatedAt: now},
+			{ID: id, Name: "web", Status: "running", CreatedAt: now},
+		}
+		if vm := MatchCreatedVM(vms, "p", "web", now); vm != nil {
+			t.Fatalf("duplicate same-ID rows returned %v, want nil", vm)
+		}
+		vmsCase := []*VM{
+			{ID: id, Name: "web", Status: "running", CreatedAt: now},
+			{ID: "00000019-1111-4111-8111-000000000001", Name: "other", Status: "running", CreatedAt: now},
+		}
+		if vm := MatchCreatedVM(vmsCase, "p", "web", now); vm != nil {
+			t.Fatalf("duplicate same-ID neighbor row returned %v, want nil", vm)
+		}
+	})
+	t.Run("placeholder and control char IDs or statuses fail closed", func(t *testing.T) {
+		for _, bad := range []string{"<nil>", "null", "nil", "undefined", "!!", " ", "id\nline", "id\x00x"} {
+			vms := []*VM{{ID: bad, Name: "web", Status: "running", CreatedAt: now}}
+			if vm := MatchCreatedVM(vms, "p", "web", now); vm != nil {
+				t.Fatalf("placeholder/control ID %q matched %v, want nil", bad, vm)
+			}
+			vmsBadSt := []*VM{{ID: "00000019-1111-4111-8111-000000000001", Name: "web", Status: bad, CreatedAt: now}}
+			if vm := MatchCreatedVM(vmsBadSt, "p", "web", now); vm != nil {
+				t.Fatalf("placeholder/control status %q matched %v, want nil", bad, vm)
+			}
+		}
+	})
+}
+
+func TestFloatingIP_OpaqueIDCaseSensitivityAndUUIDCaseFolding(t *testing.T) {
+	const (
+		vmLower = "00000011-aaaa-4111-8111-000000000001"
+		vmUpper = "00000011-AAAA-4111-8111-000000000001"
+		ifLower = "00000031-bbbb-4111-8111-000000000001"
+		ifUpper = "00000031-BBBB-4111-8111-000000000001"
+	)
+	fUUID := FloatingIP{
+		VM:        json.RawMessage(`{"id":"` + vmUpper + `"}`),
+		Interface: json.RawMessage(`{"id":"` + ifUpper + `"}`),
+	}
+	if !fUUID.BoundToAny(vmLower) || !fUUID.BoundToAny(ifLower) || !fUUID.BoundTo(vmLower) || !fUUID.BoundTo(ifLower) {
+		t.Fatal("UUID binding should match case-insensitively")
+	}
+	if fUUID.BoundToOtherVM(vmLower) {
+		t.Fatal("BoundToOtherVM must treat different-case UUID as same VM")
+	}
+
+	fOpaque := FloatingIP{
+		VM:        json.RawMessage(`{"id":"vm-A"}`),
+		Interface: json.RawMessage(`{"id":"if-A"}`),
+	}
+	if !fOpaque.BoundToAny("vm-A") || !fOpaque.BoundToAny("if-A") || !fOpaque.BoundTo("if-A") {
+		t.Fatal("exact opaque ID must match")
+	}
+	if fOpaque.BoundToAny("vm-a") || fOpaque.BoundToAny("if-a") || fOpaque.BoundTo("vm-a") || fOpaque.BoundTo("if-a") {
+		t.Fatal("opaque non-UUID IDs must remain strictly case-sensitive")
+	}
+	if !fOpaque.BoundToOtherVM("vm-a") {
+		t.Fatal("BoundToOtherVM must treat opaque vm-A != vm-a as another VM")
+	}
+}
+
 func TestVMCreationDescriptionIsUsedOnlyForRecovery(t *testing.T) {
 	const marker = "evo-vm-test-attempt"
 	body, err := json.Marshal(CreateVMRequest{Description: marker})

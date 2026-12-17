@@ -29,14 +29,29 @@ type CreateDiskReq struct {
 	ProjectID          string `json:"project_id"`
 }
 
-// ListDisks lists disks (volumes) in a project.
+// ListDisks lists disks (volumes) in a project. When WithCompleteList(ctx) is
+// set, every page must use the paginated {items, total} envelope
+// (listCompleteEnvelope) and every row must carry a usable ID.
 func (a *CloudRuAdapter) ListDisks(ctx context.Context, projectID string) ([]map[string]any, error) {
 	// Every page: the API's default page is 50 disks (release QA, C-api 2).
 	shape := listCompatible
-	if completeListRequested(ctx) {
-		shape = listComplete
+	complete := completeListRequested(ctx)
+	if complete {
+		shape = listCompleteEnvelope
 	}
-	return listRaw(a, ctx, "/api/v1/disks", projectID, shape)
+	disks, err := listRaw(a, ctx, "/api/v1/disks", projectID, shape)
+	if err != nil {
+		return nil, err
+	}
+	if complete {
+		for _, d := range disks {
+			id, _ := d["id"].(string)
+			if strings.TrimSpace(id) == "" {
+				return nil, invalidListPage("/api/v1/disks")
+			}
+		}
+	}
+	return disks, nil
 }
 
 // GetDisk reads one disk by id (GET /api/v1/disks/{id}); a disk that is

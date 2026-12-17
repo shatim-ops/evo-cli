@@ -28,6 +28,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -180,6 +181,90 @@ func (s *Registry) pendingNetworkIntents(ctx context.Context, job *stack.Job, st
 		}
 	}
 	return matched, false
+}
+
+// hasOpenSentStackApply reports whether local intent storage still holds an
+// open sent stack_apply receipt for job (for example after a crash right after
+// a child step's POST completed, before job.json was updated).
+func (s *Registry) hasOpenSentStackApply(ctx context.Context, job *stack.Job) (hasOpen, blocked bool) {
+	if job == nil || s.newEngine == nil {
+		return false, false
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return false, false
+	}
+	project := projectscope.Canonical(job.ProjectID)
+	wantTarget := parentRef("job_id", job.ID)
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return false, true
+		}
+		for _, in := range records {
+			if in.Tool != "stack_apply" {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Held && !in.InFlight() && !in.Ended {
+				continue
+			}
+			if !sameCanonicalIntentTarget(in.Target, wantTarget) {
+				continue
+			}
+			return true, false
+		}
+	}
+	return false, false
+}
+
+// hasOpenSentStepIntent reports whether local intent storage holds an open
+// sent/ended create receipt matching step st (even when job.json has not yet
+// recorded Attempts, StartedAt, or Outputs for st).
+func (s *Registry) hasOpenSentStepIntent(ctx context.Context, job *stack.Job, st *stack.Step) (hasOpen, blocked bool) {
+	if st == nil || s.newEngine == nil {
+		return false, false
+	}
+	if networkCreate(st.Tool) {
+		pending, blk := s.pendingNetworkIntents(ctx, job, st)
+		return len(pending) > 0, blk
+	}
+	if _, isCreate := createdOf(st.Tool); !isCreate {
+		return false, false
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return false, false
+	}
+	project := s.stackStepProject(ctx, job, st)
+	name, target, err := s.resourceOf(ctx, st.Tool, st.Args)
+	if err != nil {
+		return false, true
+	}
+	if name == "" && target == "" {
+		return false, false
+	}
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return false, true
+		}
+		for _, in := range records {
+			if in.Tool != st.Tool {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Held && !in.InFlight() && !in.Ended {
+				continue
+			}
+			if in.Name == name && sameOptionalIntentTarget(in.Target, target) {
+				return true, false
+			}
+		}
+	}
+	return false, false
 }
 
 func (s *Registry) historyMakerMatches(l history.Line, eng *engine.Engine) bool {
@@ -538,6 +623,87 @@ func warnIntentCloseFailure(stepKey string, err error) {
 // are settled here so an older destroyed job without IntentID cannot match and
 // close a newer operation's open intent by resource attributes. No cloud DELETE
 // is ever sent.
+// settleDestroyedStackIntents closes all open stack_destroy receipts for this
+// specific job within the same project and owner once full destruction is
+// confirmed (both on reaching "destroyed" and consistently on
+// "already_destroyed" in CLI and MCP). Never touches in-flight calls, other
+// jobs, other projects, or other owners, and is a no-op during --dry-run.
+func (s *Registry) settleDestroyedStackIntents(ctx context.Context, job *stack.Job) error {
+	if job == nil || !job.Destroyed() || isDryRun(ctx) {
+		return nil
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return nil
+	}
+	jobProj := projectscope.Canonical(job.ProjectID)
+	if jobProj == "" {
+		return nil
+	}
+	var eng *engine.Engine
+	if s.projectBound {
+		eng, _ = s.engineForRecord(jobProj)
+	} else {
+		eng, _ = s.engineOfProjectCall(ctx, map[string]any{"project_id": jobProj})
+	}
+	if eng == nil {
+		return nil
+	}
+	if !s.admitRecordProject(jobProj) {
+		return nil
+	}
+	cur := pinnedMaker(ctx, eng)
+	fp := makerFingerprint(eng)
+	dir := intent.Dir(root)
+	sameProject := s.sameRecordProject(jobProj)
+	records, err := intent.ReadRecords(dir, sameProject)
+	if err != nil {
+		return err
+	}
+	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+	wantTarget := parentRef("job_id", job.ID)
+	out := history.Outcome{Kind: "stack", ResourceID: job.ID, JobID: job.ID, Result: history.Deleted}
+	closedAny := false
+	var firstErr error
+	for _, in := range records {
+		if in.Tool != "stack_destroy" {
+			continue
+		}
+		if own != nil && slices.Contains(own.ids, in.ID) {
+			continue
+		}
+		if in.InFlight() {
+			continue
+		}
+		if !sameCanonicalIntentTarget(in.Target, wantTarget) {
+			continue
+		}
+		inProj := projectscope.Canonical(in.ProjectID)
+		if inProj == "" || inProj != jobProj {
+			continue
+		}
+		if !in.SameMaker(cur, fp) || in.DifferentMaker(cur, fp) || in.Key.Other(cur) {
+			continue
+		}
+		var closeErr error
+		_, termIDs, ambig, complete := s.recordedOwnOutcomesChecked(ctx, in.Dir, []intent.Intent{in})
+		if complete && !ambig[in.ID] && termIDs[in.ID] == job.ID {
+			closeErr = intent.RemoveSettled(in)
+		} else {
+			closeErr = intent.CloseWithDurableJournal(in, out)
+		}
+		if closeErr == nil {
+			closedAny = true
+		} else if firstErr == nil {
+			firstErr = closeErr
+		}
+	}
+	if closedAny {
+		forgetPending(ctx)
+	}
+	return firstErr
+}
+
 func (s *Registry) settleDestroyedNetworkIntents(ctx context.Context, job *stack.Job) {
 	if job == nil || !job.Destroyed() {
 		return
@@ -559,18 +725,62 @@ func (s *Registry) settleDestroyedNetworkIntents(ctx context.Context, job *stack
 	}
 }
 
-// findStepID finds only a listed resource with a usable ID.
-func (s *Registry) findStepID(ctx context.Context, st *stack.Step) string {
+type stepLookupOutcome int
+
+const (
+	stepLookupFound stepLookupOutcome = iota
+	stepLookupAbsent
+	stepLookupUnknown
+)
+
+// lookupStepID distinguishes a unique found resource ID from confirmed absence
+// and an unknown/ambiguous lookup so callers never turn errors, malformed
+// neighbor rows, or incomplete lists into "already gone".
+func (s *Registry) lookupStepID(ctx context.Context, st *stack.Step) (string, stepLookupOutcome, bool) {
 	if st.VMRequest != "" {
+		st.UnknownOutcome = false
+		st.AmbiguousOutcome = false
 		id, _ := s.findStepResource(ctx, st)
-		return id
+		if id != "" {
+			return id, stepLookupFound, false
+		}
+		if st.AmbiguousOutcome {
+			return "", stepLookupUnknown, true
+		}
+		if st.UnknownOutcome {
+			return "", stepLookupUnknown, false
+		}
+		return "", stepLookupAbsent, false
 	}
 	if st.AmbiguousOutcome && st.ResourceID == "" {
-		return ""
+		return "", stepLookupUnknown, true
+	}
+	if _, ok := stepFinder(st); !ok {
+		return "", stepLookupUnknown, false
 	}
 	id, err := s.stackNamedResource(ctx, st, false)
-	if isAmbiguousMatch(err) && st.ResourceID == "" {
-		st.AmbiguousOutcome = true
+	if err != nil {
+		if isAmbiguousMatch(err) {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", stepLookupUnknown, true
+		}
+		if st.ResourceID == "" {
+			st.UnknownOutcome = true
+		}
+		return "", stepLookupUnknown, false
+	}
+	if id != "" {
+		return id, stepLookupFound, false
+	}
+	return "", stepLookupAbsent, false
+}
+
+// findStepID finds only a listed resource with a usable ID.
+func (s *Registry) findStepID(ctx context.Context, st *stack.Step) string {
+	id, outcome, _ := s.lookupStepID(ctx, st)
+	if outcome != stepLookupFound {
 		return ""
 	}
 	return id
@@ -585,7 +795,7 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 	if !ok {
 		return "", nil
 	}
-	res, err := s.callTool(ctx, f.list, f.args)
+	res, err := s.callTool(provision.WithCompleteList(ctx), f.list, f.args)
 	if err != nil {
 		return "", err
 	}
@@ -602,14 +812,43 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 			return "", err
 		}
 		id := ""
+		seenIDs := make(map[string]bool, len(arr))
 		for _, it := range arr {
-			row, _ := it.(map[string]any)
-			if !snatMatches(row, f.name, zone) {
+			row, ok := it.(map[string]any)
+			if !ok || row == nil {
+				return "", pager.Incomplete(i18n.Tf("%s returned a malformed row", "%s вернул некорректную строку", f.list))
+			}
+			stVal, stOK := requiredRowStatus(row)
+			if !stOK {
+				return "", pager.Incomplete(unconfirmedStatusDetail())
+			}
+			if statusGone(stVal) {
 				continue
 			}
-			cur := strings.TrimSpace(stringArg(row, "id"))
-			if cur == "" {
-				return "", fmt.Errorf(i18n.T("%s listed %q without an id", "%s вернул %q без id"), f.list, f.name)
+			if !intentRowHasValidName(st.Tool, row) {
+				return "", pager.Incomplete(i18n.Tf("%s returned a row without a valid name", "%s вернул строку без корректного имени", f.list))
+			}
+			cur, hasID := intentRowID(row)
+			if !hasID {
+				return "", pager.Incomplete(i18n.Tf("%s returned a row without a valid id", "%s вернул строку без корректного id", f.list))
+			}
+			idKey := canonicalResourceIDKey(cur)
+			if seenIDs[idKey] {
+				return "", ambiguousMatchError{errors.New(i18n.T("snat_list returned duplicate live gateway IDs", "snat_list вернул дублирующиеся ID действующих шлюзов"))}
+			}
+			seenIDs[idKey] = true
+			if stringArg(row, "name") != f.name {
+				continue
+			}
+			rowZone, err := checkedGatewayZone(row)
+			if err != nil {
+				if check := stackDeleteCheckOf(ctx); check != nil {
+					check.err = err
+				}
+				return "", err
+			}
+			if rowZone != zone {
+				continue
 			}
 			if id != "" {
 				return "", ambiguousMatchError{errors.New(i18n.T("snat_list returned multiple gateways with this name and zone", "snat_list вернул несколько шлюзов с таким именем в этой зоне"))}
@@ -620,12 +859,28 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 	}
 	if checkingName {
 		for _, it := range arr {
-			m, _ := it.(map[string]any)
-			if stringArg(m, "name") != f.name || statusGone(rowStatus(m)) {
+			m, ok := it.(map[string]any)
+			if !ok || m == nil {
+				return "", fmt.Errorf(i18n.T("%s returned a malformed row", "%s вернул некорректную строку"), f.list)
+			}
+			stVal, stOK := intentRowStatus(m)
+			if !stOK {
+				return "", fmt.Errorf(i18n.T("%s returned a row with invalid status", "%s вернул строку с некорректным статусом"), f.list)
+			}
+			if statusGone(stVal) {
 				continue
 			}
-			if cur := strings.TrimSpace(stringArg(m, "id")); cur != "" {
+			if !intentRowHasValidName(st.Tool, m) {
+				return "", fmt.Errorf(i18n.T("%s returned a row without a valid name", "%s вернул строку без корректного имени"), f.list)
+			}
+			if stringArg(m, "name") != f.name {
+				continue
+			}
+			if cur, hasID := intentRowID(m); hasID {
 				return cur, nil
+			}
+			if decls[st.Tool].Created.arg == "" {
+				return "", fmt.Errorf(i18n.T("%s returned a row without a valid id", "%s вернул строку без корректного id"), f.list)
 			}
 			return f.name, nil
 		}
@@ -633,15 +888,40 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 	}
 	rows := make([]map[string]any, 0, len(arr))
 	for _, it := range arr {
-		if m, ok := it.(map[string]any); ok {
-			rows = append(rows, m)
+		m, ok := it.(map[string]any)
+		if !ok || m == nil {
+			return "", pager.Incomplete(i18n.Tf("%s returned a malformed row", "%s вернул некорректную строку", f.list))
 		}
+		rows = append(rows, m)
 	}
-	match, err := uniqueLiveMatch(rows, f.name, decls[st.Tool].Created.arg == "")
+	c := decls[st.Tool].Created
+	statusOf := intentRowStatus
+	if c.requireStatus {
+		statusOf = requiredRowStatus
+	}
+	match, err := uniqueLiveMatchMode(rows, f.name, c.arg == "", statusOf)
 	if err != nil {
+		if check := stackDeleteCheckOf(ctx); check != nil && !isAmbiguousMatch(err) {
+			check.err = err
+		}
 		return "", err
 	}
-	return strings.TrimSpace(stringArg(match, "id")), nil
+	id := strings.TrimSpace(stringArg(match, "id"))
+	// During teardown the delete planner checks the card immediately
+	// before DELETE. During apply/status verify it before adopting the ID.
+	if id != "" && c.requireStatus && !checkingName && st.ResourceID == "" && stackDeleteCheckOf(ctx) == nil {
+		candidate := *st
+		candidate.ResourceID = id
+		card, found, _, _, _, _ := s.stepRead(ctx, &candidate)
+		if !found {
+			return "", pager.Incomplete(unconfirmedStatusDetail())
+		}
+		check := stackDeleteCheck{candidateName: f.name}
+		if err := check.verifyCandidateCard(card, id, c.delete); err != nil {
+			return "", err
+		}
+	}
+	return id, nil
 }
 
 // The list is scoped by zone_id. A dotted name or the apex on either side
@@ -702,11 +982,17 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 			return "", ""
 		}
 		id, err := s.stackNamedResource(ctx, st, false)
-		if isAmbiguousMatch(err) && st.ResourceID == "" {
-			st.AmbiguousOutcome = true
+		if err != nil {
+			if st.ResourceID == "" {
+				if isAmbiguousMatch(err) {
+					st.AmbiguousOutcome = true
+				} else {
+					st.UnknownOutcome = true
+				}
+			}
 			return "", ""
 		}
-		if st.ResourceID != "" && id != st.ResourceID {
+		if st.ResourceID != "" && !sameResourceID(id, st.ResourceID) {
 			return "", ""
 		}
 		return id, ""
@@ -717,10 +1003,34 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 	if st.VMRequest != "" {
 		eng, err := s.authedEngine(ctx, nil)
 		if err != nil {
+			if st.ResourceID == "" {
+				st.UnknownOutcome = true
+			}
 			return "", ""
 		}
-		vm := provision.FindCreatedVM(eng.Cloud, eng.Config.ProjectID, f.name, st.StartedAt, st.VMRequest)
-		if vm == nil || !isUUID(vm.ID) || (st.ResourceID != "" && vm.ID != st.ResourceID) {
+		vm, err := provision.FindCreatedVMChecked(ctx, eng.Cloud, eng.Config.ProjectID, f.name, st.StartedAt, st.VMRequest)
+		if err != nil {
+			if st.ResourceID == "" {
+				st.UnknownOutcome = true
+			}
+			return "", ""
+		}
+		if vm == nil {
+			return "", ""
+		}
+		if !projectscope.IsNonZeroUUID(vm.ID) {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		if _, stOK := validCloudStatus(vm.Status); !stOK {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		if st.ResourceID != "" && !sameResourceID(vm.ID, st.ResourceID) {
 			return "", ""
 		}
 		return vm.ID, provisionStatus(vm.Status)
@@ -728,28 +1038,98 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 	if st.AmbiguousOutcome && st.ResourceID == "" {
 		return "", ""
 	}
-	res, err := s.callTool(ctx, f.list, f.args)
+	res, err := s.callTool(provision.WithCompleteList(ctx), f.list, f.args)
 	if err != nil {
+		if st.ResourceID == "" {
+			st.UnknownOutcome = true
+		}
 		return "", ""
 	}
-	arr, _ := res[f.field].([]any)
+	arr, ok := res[f.field].([]any)
+	if !ok {
+		if st.ResourceID == "" {
+			st.UnknownOutcome = true
+		}
+		return "", ""
+	}
 	var matchID, matchState string
+	seenIDs := make(map[string]bool, len(arr))
 	for _, it := range arr {
 		m, ok := it.(map[string]any)
-		if !ok {
+		if !ok || m == nil {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		var (
+			rowSt string
+			stOK  bool
+		)
+		if st.ResourceID == "" {
+			rowSt, stOK = intentRowStatusStrict(m)
+		} else {
+			rowSt, stOK = intentRowStatus(m)
+		}
+		if !stOK {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		if statusGone(rowSt) {
 			continue
 		}
-		if n, _ := m["name"].(string); n != f.name {
-			continue
+		vid, hasID := intentRowID(m)
+		if !hasID {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
 		}
-		vid := strings.TrimSpace(stringArg(m, "id"))
-		if st.ResourceID != "" && vid != st.ResourceID {
-			continue
+		if st.ResourceID == "" {
+			idKey := canonicalResourceIDKey(vid)
+			if seenIDs[idKey] {
+				st.AmbiguousOutcome = true
+				return "", ""
+			}
+			seenIDs[idKey] = true
 		}
-		created, _ := m["created_time"].(string)
-		t, err := time.Parse(time.RFC3339, created)
-		if err != nil || t.Before(st.StartedAt.Add(-vmClockSkew)) {
-			continue
+		if st.ResourceID != "" {
+			if !sameResourceID(vid, st.ResourceID) {
+				continue
+			}
+			created, _ := m["created_time"].(string)
+			t, err := time.Parse(time.RFC3339, strings.TrimSpace(created))
+			if err != nil || t.Before(st.StartedAt.Add(-vmClockSkew)) {
+				continue
+			}
+		} else {
+			if !intentRowHasValidName(st.Tool, m) {
+				st.AmbiguousOutcome = true
+				return "", ""
+			}
+			if n, _ := m["name"].(string); n != f.name {
+				continue
+			}
+			if strings.TrimSpace(rowSt) == "" {
+				st.AmbiguousOutcome = true
+				return "", ""
+			}
+			createdRaw, hasCreated := m["created_time"]
+			created, ok := createdRaw.(string)
+			if !hasCreated || createdRaw == nil || !ok || strings.TrimSpace(created) == "" {
+				st.AmbiguousOutcome = true
+				return "", ""
+			}
+			t, err := time.Parse(time.RFC3339, strings.TrimSpace(created))
+			if err != nil {
+				st.AmbiguousOutcome = true
+				return "", ""
+			}
+			if t.Before(st.StartedAt.Add(-vmClockSkew)) {
+				continue
+			}
 		}
 		if matchID != "" {
 			if st.ResourceID == "" {
@@ -757,11 +1137,8 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 			}
 			return "", ""
 		}
-		if vid == "" {
-			return "", ""
-		}
 		matchID = vid
-		matchState = stringArg(m, "state")
+		matchState = rowSt
 	}
 	return matchID, matchState
 }
@@ -1118,6 +1495,13 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 						// («Риск», 222, У2).
 						if st.ResourceID == "" {
 							st.ResourceID = s.findStepID(ctx, st)
+							if st.ResourceID == "" && decls[st.Tool].Created.requireStatus {
+								st.UnknownOutcome = true
+								if stepMissing(job, st, unconfirmedStatusDetail(), st.PollTool, clierrors.CodeAPIError) {
+									return
+								}
+								continue
+							}
 						} else if _, found, _, reason, check, _ := s.stepRead(ctx, st); check != "" && !found {
 							// The operation is done and the step's resource
 							// is not read: not found, or the read fails. Not
@@ -1130,6 +1514,9 @@ func (s *Registry) advance(ctx context.Context, job *stack.Job) {
 							continue
 						}
 						foundAgain(st)
+						if st.ResourceID != "" {
+							st.UnknownOutcome = false
+						}
 						id := st.ResourceID
 						job.Outputs[st.Key] = id
 						if st.Key == "lb" && id != "" {
@@ -2713,11 +3100,36 @@ func stackDestroyNext(out map[string]any, id string) {
 	nextStep(out, "stack_destroy", map[string]any{"job_id": id, "confirmed": true})
 }
 
+func appendDeleteMarkerInfo(out map[string]any, job *stack.Job) {
+	dmSteps, dmWarnings := job.DeleteMarkerSteps()
+	if len(dmSteps) == 0 {
+		return
+	}
+	out["delete_marker"] = true
+	out["delete_marker_steps"] = dmSteps
+	out["warnings"] = dmWarnings
+	warnNote := i18n.Tf(
+		"S3 steps (%s) placed delete markers in a versioned bucket: earlier object versions remain stored and continue to be billed until removed manually.",
+		"Для шагов S3 (%s) в версионируемом бакете установлены delete marker: прежние версии объектов сохранены и продолжают тарифицироваться до ручного удаления.",
+		strings.Join(dmSteps, ", "),
+	)
+	if prev, _ := out["note"].(string); prev != "" {
+		out["note"] = prev + " " + warnNote
+	} else {
+		out["note"] = warnNote
+	}
+}
+
 // alreadyDestroyed is the answer of stack_destroy for a job Destroyed.
-func alreadyDestroyed(id string) string {
-	return toJSON(map[string]any{"status": "already_destroyed", "job_id": id,
+func alreadyDestroyed(job *stack.Job) string {
+	out := map[string]any{
+		"status": "already_destroyed",
+		"job_id": job.ID,
 		"note": i18n.T("The stack was destroyed earlier; its deletions were all finished.",
-			"Стек удалён раньше; все его удаления завершены.")})
+			"Стек удалён раньше; все его удаления завершены."),
+	}
+	appendDeleteMarkerInfo(out, job)
+	return toJSON(out)
 }
 
 // A bounded destroy can also answer NOT_FOUND when a local receipt changed.
@@ -2731,16 +3143,73 @@ func (s *Registry) stackVMGone(ctx context.Context, project, id string) bool {
 	if err != nil || authorize(ctx, eng) != nil {
 		return false
 	}
-	vms, err := eng.Cloud.ListVMsInProject(ctx, project)
+	vms, err := eng.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), project)
 	if err != nil {
 		return false
 	}
 	for _, vm := range vms {
-		if vm == nil || !projectscope.IsUUID(vm.ID) || strings.EqualFold(vm.ID, id) {
+		if vm == nil || !projectscope.IsUUID(vm.ID) {
+			return false
+		}
+		if !vm.MatchesProject(project) {
+			continue
+		}
+		if strings.EqualFold(vm.ID, id) {
 			return false
 		}
 	}
 	return true
+}
+
+// A by-name candidate stays provisional until the delete planner has
+// checked the actual target. An incomplete read must leave it retryable.
+type stackDeleteKey struct{}
+
+type stackDeleteCheck struct {
+	candidateName string
+	verified      bool
+	err           error
+}
+
+func stackDeleteCheckOf(ctx context.Context) *stackDeleteCheck {
+	check, _ := ctx.Value(stackDeleteKey{}).(*stackDeleteCheck)
+	return check
+}
+
+func (check *stackDeleteCheck) incomplete(detail string) error {
+	check.err = pager.Incomplete(detail)
+	return check.err
+}
+
+func (check *stackDeleteCheck) verifyGateway(row map[string]any, duplicate bool) error {
+	if check == nil {
+		return nil
+	}
+	if _, valid := intentRowID(row); !valid {
+		return check.incomplete(i18n.T("invalid gateway ID in snat_list", "в snat_list некорректный ID шлюза"))
+	}
+	if duplicate {
+		return check.incomplete(i18n.T("duplicate gateway ID in snat_list", "в snat_list повторяется ID шлюза"))
+	}
+	_, check.err = checkedGatewayZone(row)
+	return check.err
+}
+
+func (check *stackDeleteCheck) verifyCandidateCard(row map[string]any, id, deleteTool string) error {
+	if check == nil || check.candidateName == "" {
+		return nil
+	}
+	if _, ok := requiredRowStatus(row); !ok {
+		return check.incomplete(unconfirmedStatusDetail())
+	}
+	got, valid := intentRowID(row)
+	if !valid || !sameResourceID(got, id) || stringArg(row, "name") != check.candidateName {
+		target := decls[deleteTool].Delete
+		return check.incomplete(i18n.Tf("the %s does not match the listed candidate", "%s не совпадает с кандидатом из списка",
+			i18n.T(target.what, target.whRU)))
+	}
+	check.verified = true
+	return nil
 }
 
 func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*Plan, error) {
@@ -2767,11 +3236,20 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		if s.projectBound {
 			ctx = withCallProject(ctx, job.ProjectID)
 		}
+		if job.ProjectID != "" {
+			noteIntentProject(ctx, job.ProjectID)
+		}
 		// confirmed=true answers as the preview: the CLI's --yes stops at the
 		// preview's already_destroyed, MCP gets here (TestParity_YesEqualsConfirmed).
 		if job.Destroyed() {
+			if e := stackStorageError(job.SyncDurable(), s.projectBound); e != nil {
+				return errResult(e), true
+			}
 			s.settleDestroyedNetworkIntents(ctx, job)
-			return alreadyDestroyed(id), false
+			if e := stackStorageError(s.settleDestroyedStackIntents(ctx, job), s.projectBound); e != nil {
+				return errResult(e), true
+			}
+			return alreadyDestroyed(job), false
 		}
 		// Reconcile ids from the STEPS before teardown: a resource created but not yet
 		// "done" (e.g. a k8s cluster still PROVISIONING) has its id on the step, not in
@@ -2779,17 +3257,46 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// by-name for async resources whose op hadn't completed.
 		var unresolved []string
 		unresolvedAmbiguous := map[string]bool{}
+		unresolvedDetail := map[string]string{}
+		candidates := map[string]string{}
 		alreadyConfirmedDeleted := map[string]string{}
+		hasOpenApply, applyBlocked := s.hasOpenSentStackApply(ctx, job)
 		for _, st := range job.Steps {
 			if job.Outputs[st.Key] != "" {
 				continue
 			}
 			if st.ResourceID != "" {
+				validRID := true
+				if st.Tool == "provision" {
+					_, validRID = validCloudUUID(st.ResourceID)
+				} else if c, isCreate := createdOf(st.Tool); isCreate && c.arg == "" {
+					_, validRID = validCloudID(st.ResourceID)
+				}
+				if !validRID {
+					st.ResourceID = ""
+					st.UnknownOutcome = true
+					st.AmbiguousOutcome = true
+					st.Detail = ambiguousStepDetail()
+					unresolved = append(unresolved, st.Key)
+					unresolvedAmbiguous[st.Key] = true
+					continue
+				}
 				job.Outputs[st.Key] = st.ResourceID
 				st.UnknownOutcome = false
 				st.AmbiguousOutcome = false
-			} else if st.MayHaveCreated() {
-				if id, _ := s.findStepResource(ctx, st); id != "" {
+			} else {
+				hasStepIntent, stepBlocked := s.hasOpenSentStepIntent(ctx, job, st)
+				pendingApplyStep := (hasOpenApply || applyBlocked) && st.Status == "pending"
+				if !st.MayHaveCreated() && !hasStepIntent && !stepBlocked && !pendingApplyStep {
+					continue
+				}
+				lookup := &stackDeleteCheck{}
+				lookupCtx := context.WithValue(ctx, stackDeleteKey{}, lookup)
+				if id, _ := s.findStepResource(lookupCtx, st); id != "" {
+					if decls[st.Tool].Created.requireStatus {
+						candidates[st.Key] = id
+						continue
+					}
 					job.Outputs[st.Key] = id
 					st.ResourceID = id
 					st.UnknownOutcome = false
@@ -2815,8 +3322,12 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					unresolvedAmbiguous[st.Key] = true
 				} else {
 					pending, pendingBlocked := s.pendingNetworkIntents(ctx, job, st)
-					if st.UnknownOutcome || res == networkStepUnresolved || pendingBlocked || len(pending) > 0 {
+					if st.UnknownOutcome || st.Interrupted && networkCreate(st.Tool) || res == networkStepUnresolved || pendingBlocked || len(pending) > 0 || hasStepIntent || stepBlocked || pendingApplyStep {
 						st.UnknownOutcome = true
+						if lookup.err != nil {
+							st.Detail = lookup.err.Error()
+							unresolvedDetail[st.Key] = st.Detail
+						}
 						if st.IntentID == "" && !pendingBlocked && len(pending) == 1 {
 							st.IntentID = pending[0].ID
 						}
@@ -2836,13 +3347,132 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// (status "deleting" with an operation): Postgres takes ~5 min, so the
 		// answer must not read as if it were gone already (release audit, L-37).
 		var deleted, deleting, failed []string
+		// Preserve previously recorded residual cleanup state across retries:
+		// a step is removed from CleanupPending / CleanupState only after it
+		// succeeds and explicitly confirms cleanup_pending == false, so a
+		// transient failure (e.g. destroy_failed on a VM list outage) never
+		// wipes retained FIP IDs before they can be re-checked.
+		cloneCleanupState := func(src map[string]stack.StepCleanupState) map[string]stack.StepCleanupState {
+			if len(src) == 0 {
+				return nil
+			}
+			dst := make(map[string]stack.StepCleanupState, len(src))
+			for k, st := range src {
+				dst[k] = stack.StepCleanupState{
+					RetainedFIPIDs:     slices.Clone(st.RetainedFIPIDs),
+					RetainedFIPUnknown: st.RetainedFIPUnknown,
+					DeleteMarker:       st.DeleteMarker,
+					Warning:            st.Warning,
+				}
+			}
+			return dst
+		}
+		cleanupPending := slices.Clone(job.CleanupPending)
+		nextCleanupState := cloneCleanupState(job.CleanupState)
+		if nextCleanupState == nil {
+			nextCleanupState = map[string]stack.StepCleanupState{}
+		}
+		clearCleanup := func(label string) {
+			cleanupPending = slices.DeleteFunc(cleanupPending, func(k string) bool { return k == label })
+			if st, ok := nextCleanupState[label]; ok && st.DeleteMarker {
+				nextCleanupState[label] = stack.StepCleanupState{
+					DeleteMarker: true,
+					Warning:      st.Warning,
+				}
+			} else {
+				delete(nextCleanupState, label)
+			}
+		}
 		confirmedDeleted := map[string]string{}
 		var vmDeletionUnverified bool
-		del := func(label, tool string, dargs map[string]any, ref string) {
+		del := func(step *stack.Step, tool string, dargs map[string]any, ref string) {
+			label := step.Key
 			dargs["confirmed"] = true
-			res, e := s.callTool(ctx, tool, dargs)
+			callCtx := ctx
+			var cleanupCapture *stackDestroyCleanup
+			if tool == "destroy" {
+				var prior engine.PriorRetainedFIP
+				if st, ok := nextCleanupState[label]; ok && (len(st.RetainedFIPIDs) > 0 || st.RetainedFIPUnknown) {
+					prior = engine.PriorRetainedFIP{
+						Retained: true,
+						IDs:      slices.Clone(st.RetainedFIPIDs),
+						Unknown:  st.RetainedFIPUnknown || len(st.RetainedFIPIDs) == 0,
+					}
+				}
+				persistStepCleanup := func(retained engine.PriorRetainedFIP) error {
+					if !retained.Retained {
+						return nil
+					}
+					merged := retained
+					if st, ok := nextCleanupState[label]; ok && (len(st.RetainedFIPIDs) > 0 || st.RetainedFIPUnknown) {
+						merged = engine.PriorRetainedFIP{
+							Retained: true,
+							IDs:      slices.Clone(st.RetainedFIPIDs),
+							Unknown:  st.RetainedFIPUnknown || len(st.RetainedFIPIDs) == 0,
+						}.Merge(retained)
+					}
+					candPending := slices.Clone(cleanupPending)
+					if !slices.Contains(candPending, label) {
+						candPending = append(candPending, label)
+					}
+					candState := cloneCleanupState(nextCleanupState)
+					if candState == nil {
+						candState = map[string]stack.StepCleanupState{}
+					}
+					candState[label] = stack.StepCleanupState{
+						RetainedFIPIDs:     slices.Clone(merged.IDs),
+						RetainedFIPUnknown: merged.Unknown || len(merged.IDs) == 0,
+					}
+					prevPending := job.CleanupPending
+					prevState := job.CleanupState
+					job.CleanupPending = candPending
+					job.CleanupState = candState
+					if err := stackStorageError(job.SaveDurable(), s.projectBound); err != nil {
+						job.CleanupPending = prevPending
+						job.CleanupState = prevState
+						return err
+					}
+					cleanupPending = candPending
+					nextCleanupState = candState
+					return nil
+				}
+				callCtx, cleanupCapture = withStackDestroyCleanup(ctx, prior, persistStepCleanup)
+			}
+			captureRetained := func() {
+				if cleanupCapture == nil || !cleanupCapture.hasFinal || !cleanupCapture.final.Retained {
+					return
+				}
+				if !slices.Contains(cleanupPending, label) {
+					cleanupPending = append(cleanupPending, label)
+				}
+				nextCleanupState[label] = stack.StepCleanupState{
+					RetainedFIPIDs:     slices.Clone(cleanupCapture.final.IDs),
+					RetainedFIPUnknown: cleanupCapture.final.Unknown || len(cleanupCapture.final.IDs) == 0,
+				}
+			}
+			check := &stackDeleteCheck{}
+			if candidates[label] != "" {
+				f, _ := stepFinder(step)
+				check.candidateName = f.name
+			}
+			res, e := s.callTool(context.WithValue(callCtx, stackDeleteKey{}, check), tool, dargs)
+			if check.err != nil || candidates[label] != "" && !check.verified {
+				if step.ResourceID == "" {
+					step.UnknownOutcome = true
+				}
+				unresolved = append(unresolved, label)
+				if check.err != nil {
+					unresolvedDetail[label] = check.err.Error()
+				}
+				return
+			}
+			if candidates[label] != "" {
+				job.Outputs[label] = ref
+				step.ResourceID, step.UnknownOutcome, step.Detail = ref, false, ""
+			}
 			status, _ := res["status"].(string)
 			if e != nil {
+				captureRetained()
 				msg := e.Error()
 				reason, _ := res["reason"].(string)
 				// The code decides; the text only for an answer without one: a
@@ -2854,31 +3484,73 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 						strings.Contains(strings.ToLower(msg), "not found") || strings.Contains(msg, "не найден")
 				}
 				if !gone {
+					if s.projectBound && tool == "destroy" {
+						vmDeletionUnverified = true
+						failed = append(failed, label+": "+i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
+							"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
+						return
+					}
 					failed = append(failed, label+": "+msg)
 					return
 				}
-				status = "already_deleted"
-			}
-			switch status {
-			case "already_deleted":
 				if s.projectBound && tool == "destroy" && !s.stackVMGone(ctx, job.ProjectID, stringArg(dargs, "vm_id")) {
 					vmDeletionUnverified = true
 					failed = append(failed, label+": "+i18n.T("VM deletion could not be verified. Ask the operator to check the deployment and repeat stack_destroy.",
 						"Не удалось подтвердить удаление ВМ. Попросите оператора проверить развёртывание и повторите stack_destroy."))
 					return
 				}
+				if slices.Contains(cleanupPending, label) {
+					return
+				}
+				if st, hasState := nextCleanupState[label]; hasState && (len(st.RetainedFIPIDs) > 0 || st.RetainedFIPUnknown) {
+					cleanupPending = append(cleanupPending, label)
+					return
+				}
+				status = "already_deleted"
+			}
+			if status == "deleting" {
+				captureRetained()
+				deleting = append(deleting, label)
+				return
+			}
+			if boolArg(res, "cleanup_pending", false) {
+				if !slices.Contains(cleanupPending, label) {
+					cleanupPending = append(cleanupPending, label)
+				}
+				if cleanupCapture != nil && cleanupCapture.hasFinal {
+					if cleanupCapture.final.Retained {
+						nextCleanupState[label] = stack.StepCleanupState{
+							RetainedFIPIDs:     slices.Clone(cleanupCapture.final.IDs),
+							RetainedFIPUnknown: cleanupCapture.final.Unknown || len(cleanupCapture.final.IDs) == 0,
+						}
+					} else {
+						delete(nextCleanupState, label)
+					}
+				}
+				return
+			}
+			if boolArg(res, "delete_marker", false) {
+				st := nextCleanupState[label]
+				st.DeleteMarker = true
+				st.Warning = firstNonEmptyStr(stringArg(res, "message"), i18n.Tf(
+					"object removal placed a delete marker for %s in a versioned bucket; earlier object versions remain stored and billed.",
+					"удаление объекта установило delete marker для %s в версионируемом бакете; прежние версии объекта сохранены и продолжают тарифицироваться.", label))
+				nextCleanupState[label] = st
+			}
+			switch status {
+			case "already_deleted":
+				clearCleanup(label)
 				deleted = append(deleted, label+" (already gone)")
 				confirmedDeleted[label] = ref
-			case "deleting":
-				deleting = append(deleting, label)
 			default:
+				clearCleanup(label)
 				deleted = append(deleted, label)
 				confirmedDeleted[label] = ref
 			}
 		}
 		for _, tool := range stackTeardown {
 			for _, st := range job.Steps {
-				ref := job.Outputs[st.Key]
+				ref := firstNonEmptyStr(job.Outputs[st.Key], candidates[st.Key])
 				if st.Tool != tool || ref == "" {
 					continue
 				}
@@ -2889,6 +3561,14 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				}
 				c := decls[tool].Created
 				dt := decls[c.delete].Delete
+				if ref == "ok" && c.arg == "" && st.ResourceID != "" {
+					// A persisted ID takes precedence over a legacy success marker.
+					if s.argRefused(c.delete, dt.arg, st.ResourceID) {
+						unresolved = append(unresolved, st.Key)
+						continue
+					}
+					ref = st.ResourceID
+				}
 				if c.arg != "" {
 					// Deleted by the argument that named it (a secret by its
 					// path): its output only says it was made.
@@ -2896,9 +3576,29 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				} else if s.argRefused(c.delete, dt.arg, ref) {
 					// Not of the form the delete takes (its schema, D36): a job
 					// saved before G13-14 holds "ok" for its SNAT gateway. Its
-					// name finds it; nothing found is gone.
-					if ref = s.findStepID(ctx, st); ref == "" {
+					// name finds it; only confirmed absence counts as already gone.
+					lookup := &stackDeleteCheck{}
+					foundID, outcome, ambiguous := s.lookupStepID(context.WithValue(ctx, stackDeleteKey{}, lookup), st)
+					switch outcome {
+					case stepLookupFound:
+						ref = foundID
+						if c.requireStatus {
+							candidates[st.Key] = ref
+						}
+					case stepLookupAbsent:
 						deleted = append(deleted, st.Key+" (already gone)")
+						continue
+					default:
+						st.UnknownOutcome = true
+						if ambiguous {
+							st.AmbiguousOutcome = true
+							st.Detail = ambiguousStepDetail()
+							unresolvedAmbiguous[st.Key] = true
+						} else if lookup.err != nil {
+							st.Detail = lookup.err.Error()
+							unresolvedDetail[st.Key] = st.Detail
+						}
+						unresolved = append(unresolved, st.Key)
 						continue
 					}
 				}
@@ -2906,10 +3606,14 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				if dt.parent != "" {
 					dargs[dt.parent] = st.Args[dt.parent]
 				}
-				del(st.Key, c.delete, dargs, ref)
+				del(st, c.delete, dargs, ref)
 			}
 		}
 		for _, key := range unresolved {
+			if detail := unresolvedDetail[key]; detail != "" {
+				failed = append(failed, key+": "+detail)
+				continue
+			}
 			if unresolvedAmbiguous[key] {
 				failed = append(failed, key+": "+i18n.T(
 					"multiple live resources with the same name were observed (ambiguous ownership); automatic DELETE is disabled — inspect the cloud and reconcile manually",
@@ -2925,11 +3629,19 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		// "destroyed" would hide it from the duplicate warning of stack_plan
 		// and read as gone (axis 3 of CLAUDE.md §6, D96). Calling stack_destroy
 		// again retries; what is gone already counts as deleted.
-		job.Status, job.Deleting = stack.TeardownStatus(deleting), deleting
+		job.Status = stack.TeardownStatus(deleting, cleanupPending)
+		job.Deleting = deleting
+		job.CleanupPending = cleanupPending
+		if len(nextCleanupState) > 0 {
+			job.CleanupState = nextCleanupState
+		} else {
+			job.CleanupState = nil
+		}
 		if len(failed) > 0 {
 			job.Status = "destroy_failed"
 		}
-		if e := stackStorageError(job.Save(), s.projectBound); e != nil {
+		if e := stackStorageError(job.SaveDurable(), s.projectBound); e != nil {
+			job.Status = "destroy_failed"
 			failed = append(failed, "persist job: "+e.Error())
 		} else {
 			for _, st := range job.Steps {
@@ -2939,10 +3651,17 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					}
 				}
 			}
+			if job.Destroyed() {
+				_ = s.settleDestroyedStackIntents(ctx, job)
+			}
 		}
 		out := map[string]any{"status": job.Status, "deleted": deleted, "failed": failed}
 		if len(unresolved) > 0 {
 			out["unresolved"] = unresolved
+		}
+		if len(cleanupPending) > 0 {
+			out["cleanup_pending"] = true
+			out["cleanup_pending_steps"] = cleanupPending
 		}
 		if len(deleting) > 0 {
 			out["deleting"] = deleting
@@ -2951,11 +3670,16 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			// The same call checks them again and finishes what waits for
 			// them — a VM's floating IP and record (D69).
 			stackDestroyNext(out, id)
+		} else if len(cleanupPending) > 0 {
+			out["note"] = i18n.T("Cleanup is still pending for the resources in 'cleanup_pending_steps' (such as retained or unverified floating IPs). Inspect the cloud and repeat stack_destroy to re-check.",
+				"Уборка не завершена для ресурсов из cleanup_pending_steps (например, остались удержанные или непроверенные floating IP). Проверьте облако и повторите stack_destroy для перепроверки.")
+			stackDestroyNext(out, id)
 		} else if len(unresolved) > 0 {
 			out["note"] = i18n.T("Some steps have an unknown create outcome and were kept unresolved so billable resources that appear later can still be deleted. Check the cloud and repeat stack_destroy.",
 				"У части шагов исход создания остаётся неизвестным; они сохранены незавершёнными, чтобы при появлении платного ресурса его можно было удалить. Проверьте облако и повторите stack_destroy.")
 			stackDestroyNext(out, id)
 		}
+		appendDeleteMarkerInfo(out, job)
 		if len(failed) > 0 {
 			// Every error answer has a reason (docs/mcp.md «Ошибки»). This one
 			// is the reason the CLI has given the answer since it had none
@@ -2972,40 +3696,56 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 	// Its resources were deleted by an earlier stack_destroy and none
 	// was still being deleted: nothing to ask about (D26, G130-31; D41).
 	if job.Destroyed() {
-		if c := callerOf(ctx); c == nil || !c.DryRun {
+		if !isDryRun(ctx) {
+			if e := stackStorageError(job.SyncDurable(), s.projectBound); e != nil {
+				return nil, e
+			}
 			s.settleDestroyedNetworkIntents(ctx, job)
+			if e := stackStorageError(s.settleDestroyedStackIntents(ctx, job), s.projectBound); e != nil {
+				return nil, e
+			}
 		}
-		return answered(alreadyDestroyed(id), false), nil
+		return answered(alreadyDestroyed(job), false), nil
 	}
 	// Deletions the cloud was still finishing: the question again, so
 	// that the CLI's --yes, which calls this preview first, gets to the
 	// confirmed call that re-checks them, as MCP does (cloud-e2e 1.3.1).
 	if job.DeletionsPending() {
-		res := make([]map[string]any, 0, len(job.Deleting))
+		res := make([]map[string]any, 0, len(job.Deleting)+len(job.CleanupPending))
 		for _, st := range job.Steps {
-			if slices.Contains(job.Deleting, st.Key) {
+			switch {
+			case slices.Contains(job.Deleting, st.Key):
 				res = append(res, map[string]any{"step": st.Key, "status": "deleting", "id": job.Outputs[st.Key]})
+			case slices.Contains(job.CleanupPending, st.Key):
+				res = append(res, map[string]any{"step": st.Key, "status": "cleanup_pending", "id": job.Outputs[st.Key]})
 			}
 		}
-		out := map[string]any{"resources": res,
-			"message": i18n.Tf("stack %s is being deleted: the cloud is still deleting %d resource(s) listed in resources; stack_destroy checks them again and deletes what is left.",
-				"стек %s удаляется: облако ещё удаляет ресурсы (%d), перечисленные в resources; stack_destroy проверит их снова и удалит, что осталось.", id, len(res))}
+		msg := i18n.Tf("stack %s is being deleted: the cloud is still deleting %d resource(s) listed in resources; stack_destroy checks them again and deletes what is left.",
+			"стек %s удаляется: облако ещё удаляет ресурсы (%d), перечисленные в resources; stack_destroy проверит их снова и удалит, что осталось.", id, len(res))
+		if job.CleanupStillPending() && len(job.Deleting) == 0 {
+			msg = i18n.Tf("stack %s still has pending cleanup for %d resource(s) listed in resources; stack_destroy re-checks what is left without deleting user-owned resources.",
+				"у стека %s остаётся незавершённая уборка для ресурсов (%d), перечисленных в resources; stack_destroy перепроверит остаток без удаления пользовательских ресурсов.", id, len(res))
+		}
+		out := map[string]any{"resources": res, "message": msg}
 		if s.projectBound {
 			out["project_id"] = job.ProjectID
 		}
 		return &Plan{Execute: execute, Preview: out}, nil
 	}
 	var res []map[string]any
+	hasOpenApply, applyBlocked := s.hasOpenSentStackApply(ctx, job)
 	for _, st := range job.Steps {
 		rid := firstNonEmptyStr(job.Outputs[st.Key], st.ResourceID)
-		if rid == "" && !st.MayHaveCreated() {
+		hasStepIntent, stepBlocked := s.hasOpenSentStepIntent(ctx, job, st)
+		pendingApplyStep := (hasOpenApply || applyBlocked) && st.Status == "pending"
+		if rid == "" && !st.MayHaveCreated() && !hasStepIntent && !stepBlocked && !pendingApplyStep {
 			continue
 		}
 		row := map[string]any{"step": st.Key, "status": st.Status}
 		if rid != "" {
 			row["id"] = rid
 		}
-		if st.UnknownOutcome {
+		if st.UnknownOutcome || (rid == "" && (hasStepIntent || stepBlocked || pendingApplyStep)) {
 			row["unknown_outcome"] = true
 		}
 		if st.AmbiguousOutcome {

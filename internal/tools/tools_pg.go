@@ -23,6 +23,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/postgresql"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -1144,7 +1145,7 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 
 func pgBackupID(id, clusterID, operationID string) bool {
 	id = strings.TrimSpace(id)
-	return id != "" && !strings.EqualFold(id, strings.TrimSpace(clusterID)) && !strings.EqualFold(id, strings.TrimSpace(operationID))
+	return id != "" && !projectscope.SameResourceID(id, clusterID) && !projectscope.SameResourceID(id, operationID)
 }
 
 // pgCreatePreview is the preview of pg_create: the cluster as resolved,

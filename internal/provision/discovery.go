@@ -47,7 +47,11 @@ func listRaw(a *CloudRuAdapter, ctx context.Context, path, projectID string, sha
 // requires project_id there: without one nothing is sent, and the caller
 // gets CONFIG_INVALID instead of the API's 422 (release audit, R-06).
 func listProjectScoped[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string) ([]*T, error) {
-	return listProjectPages[T](a, ctx, path, projectID, listCompatible)
+	shape := listCompatible
+	if completeListRequested(ctx) {
+		shape = listCompleteEnvelope
+	}
+	return listProjectPages[T](a, ctx, path, projectID, shape)
 }
 
 func listProjectPages[T any](a *CloudRuAdapter, ctx context.Context, path, projectID string, shape listShape) ([]*T, error) {
@@ -242,8 +246,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				if i < len(ids) {
 					id = ids[i].ID
 				}
-				if id != "" {
-					key := strings.ToLower(strings.TrimSpace(id))
+				if key := projectscope.CanonicalResourceIDKey(id); key != "" {
 					if seen[key] {
 						continue
 					}
@@ -276,7 +279,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 		}
 		var arr []*T
 		if err := json.Unmarshal(body, &arr); err == nil {
-			if shape == listCompleteEnvelope || arr == nil || offset != 0 {
+			if shape == listCompleteEnvelope || arr == nil || offset != 0 || (complete && paged && len(arr) >= listPageSize) {
 				return nil, invalidListPage(path)
 			}
 			var ids []struct {
@@ -292,7 +295,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 					return nil, invalidListPage(path)
 				}
 				if idsErr == nil && i < len(ids) {
-					if key := strings.ToLower(strings.TrimSpace(ids[i].ID)); key != "" {
+					if key := projectscope.CanonicalResourceIDKey(ids[i].ID); key != "" {
 						if arrSeen[key] {
 							return nil, invalidListPage(path)
 						}
@@ -326,9 +329,10 @@ const (
 
 type completeListKey struct{}
 
-// WithCompleteList marks ctx so compute list reads (images, disks, backups)
-// require explicit total pagination metadata on every page (listComplete),
-// failing closed with API_ERROR when a pre-write inventory response omits total.
+// WithCompleteList marks ctx so compute list reads (VMs, images, disks,
+// backups, floating IPs) require explicit total pagination metadata on every
+// page, failing closed with API_ERROR when a strict inventory response omits
+// total or uses an incomplete page shape.
 func WithCompleteList(ctx context.Context) context.Context {
 	return context.WithValue(ctx, completeListKey{}, true)
 }
@@ -481,9 +485,31 @@ func offsetPageEnd(items, fresh, read, offset, total, pageSize int) (bool, error
 }
 
 // ListVMsInProject lists VMs scoped to a project (the /vms endpoint requires
-// project_id in this tenant).
+// project_id in this tenant). When WithCompleteList(ctx) is set, every page
+// must use the paginated {items, total} envelope (listCompleteEnvelope) and
+// every row must carry a usable ID.
 func (a *CloudRuAdapter) ListVMsInProject(ctx context.Context, projectID string) ([]*VM, error) {
-	return listProjectScoped[VM](a, ctx, "/api/v1/vms", projectID)
+	const path = "/api/v1/vms"
+	shape := listCompatible
+	complete := completeListRequested(ctx)
+	if complete {
+		shape = listCompleteEnvelope
+	}
+	vms, err := listProjectPages[VM](a, ctx, path, projectID, shape)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]*VM, 0, len(vms))
+	for _, vm := range vms {
+		if complete && (vm == nil || strings.TrimSpace(vm.ID) == "") {
+			return nil, invalidListPage(path)
+		}
+		if vm != nil && !vm.MatchesProject(projectID) {
+			continue
+		}
+		filtered = append(filtered, vm)
+	}
+	return filtered, nil
 }
 
 // DeleteVMInProject deletes a VM by ID, passing project_id.
@@ -702,6 +728,29 @@ func expectedProjectFrom(ctx context.Context) string {
 	return strings.TrimSpace(p)
 }
 
+// parseRefusalFields decodes a single JSON error object once, normalizing keys
+// to lowercase and rejecting duplicate keys (case-insensitive) and gateway
+// error_msg fields.
+func parseRefusalFields(body []byte) (map[string]json.RawMessage, bool) {
+	object := singleRefusalObject(body)
+	if object == nil {
+		return nil, false
+	}
+	rawFields, ok := decodeUniqueObject(object)
+	if !ok {
+		return nil, false
+	}
+	fields := make(map[string]json.RawMessage, len(rawFields))
+	for name, val := range rawFields {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if lower == "error_msg" {
+			return nil, false
+		}
+		fields[lower] = val
+	}
+	return fields, true
+}
+
 // A gateway field or repeated key makes the source or meaning of the
 // error ambiguous. Unmarshal alone would accept the last value.
 func computeRefusal(body []byte) (code json.RawMessage, message string, ok bool) {
@@ -710,21 +759,21 @@ func computeRefusal(body []byte) (code json.RawMessage, message string, ok bool)
 }
 
 func computeRefusalFields(body []byte) (fields map[string]json.RawMessage, code json.RawMessage, message string, ok bool) {
-	object := singleRefusalObject(body)
-	if object == nil {
-		return nil, nil, "", false
-	}
-	fields, ok = decodeUniqueObject(object)
+	fields, ok = parseRefusalFields(body)
 	if !ok {
-		return nil, nil, "", false
-	}
-	if _, hasErrMsg := fields["error_msg"]; hasErrMsg {
 		return nil, nil, "", false
 	}
 	if json.Unmarshal(fields["message"], &message) != nil {
 		return nil, nil, "", false
 	}
-	return fields, fields["code"], strings.ToLower(strings.TrimSpace(message)), true
+	normMsg := strings.ToLower(strings.TrimSpace(message))
+	if rawDetail, hasDetail := fields["detail"]; hasDetail {
+		var detail string
+		if json.Unmarshal(rawDetail, &detail) != nil || strings.ToLower(strings.TrimSpace(detail)) != normMsg {
+			return nil, nil, "", false
+		}
+	}
+	return fields, fields["code"], normMsg, true
 }
 
 func decodeUniqueObject(raw []byte) (map[string]json.RawMessage, bool) {
@@ -1095,7 +1144,7 @@ func singleRefusalObject(body []byte) []byte {
 		if json.Unmarshal(body, &entries) != nil || len(entries) != 1 {
 			return nil
 		}
-		body = entries[0]
+		body = bytes.TrimSpace(entries[0])
 	}
 	if len(body) == 0 || body[0] != '{' || !json.Valid(body) {
 		return nil
@@ -1111,7 +1160,7 @@ func (a *CloudRuAdapter) groupAbsentInProject(ctx context.Context, projectID, sg
 		return false, err
 	}
 	for _, group := range groups {
-		if strings.EqualFold(group.ID, sgID) {
+		if projectscope.SameResourceID(group.ID, sgID) {
 			return false, nil
 		}
 	}
@@ -1175,8 +1224,23 @@ func (a *CloudRuAdapter) ListDiskTypes(ctx context.Context, projectID string) ([
 }
 
 // ListSubnets lists subnets via GET /api/v1/subnets.
+// When WithCompleteList(ctx) is set, every page must use the paginated
+// {items, total} envelope (listCompleteEnvelope) and every row must carry a
+// usable ID.
 func (a *CloudRuAdapter) ListSubnets(ctx context.Context, projectID string) ([]*Subnet, error) {
-	return listProjectScoped[Subnet](a, ctx, "/api/v1/subnets", projectID)
+	const path = "/api/v1/subnets"
+	subnets, err := listProjectScoped[Subnet](a, ctx, path, projectID)
+	if err != nil {
+		return nil, err
+	}
+	if completeListRequested(ctx) {
+		for _, sn := range subnets {
+			if sn == nil || strings.TrimSpace(sn.ID) == "" {
+				return nil, invalidListPage(path)
+			}
+		}
+	}
+	return subnets, nil
 }
 
 // ListSecurityGroups lists security groups via GET /api/v1/security-groups.
@@ -1188,8 +1252,28 @@ func (a *CloudRuAdapter) ListSecurityGroups(ctx context.Context, projectID strin
 }
 
 // ListFloatingIPs lists floating IPs via GET /api/v1/floating-ips.
+// When WithCompleteList(ctx) is set, every page must use the paginated
+// {items, total} envelope (listCompleteEnvelope) and every row must carry a
+// usable ID so an unidentifiable row cannot hide ambiguity in strict inventory.
 func (a *CloudRuAdapter) ListFloatingIPs(ctx context.Context, projectID string) ([]*FloatingIP, error) {
-	return listProjectScoped[FloatingIP](a, ctx, "/api/v1/floating-ips", projectID)
+	const path = "/api/v1/floating-ips"
+	shape := listCompatible
+	complete := completeListRequested(ctx)
+	if complete {
+		shape = listCompleteEnvelope
+	}
+	fips, err := listProjectPages[FloatingIP](a, ctx, path, projectID, shape)
+	if err != nil {
+		return nil, err
+	}
+	if complete {
+		for _, fip := range fips {
+			if fip == nil || strings.TrimSpace(fip.ID) == "" {
+				return nil, invalidListPage(path)
+			}
+		}
+	}
+	return fips, nil
 }
 
 // AttachFloatingIP binds an existing floating IP to a VM interface via

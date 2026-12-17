@@ -48,7 +48,7 @@ func TestMCPStartupWarnings(t *testing.T) {
 	}
 	abandonedFile := func(t *testing.T) string {
 		t.Helper()
-		in, err := intent.Open(intent.Dir("."), intent.Intent{ProjectID: otherProject, Counts: true})
+		in, err := intent.Open(intent.Dir("."), intent.Intent{Tool: "disk_create", ProjectID: otherProject, Counts: true})
 		if err != nil {
 			t.Fatal(err)
 		}

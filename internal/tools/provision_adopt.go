@@ -15,6 +15,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -24,16 +25,19 @@ import (
 // its record: the repeat of the call adopts it and finishes it instead of
 // creating a second VM. The record is the evidence the VM is this folder's
 // own: a VM of the name the state does not hold is not adopted (D73). A
-// record whose VM the cloud no longer has is dropped when drop is set (the
-// call, not the preview, which writes nothing). nil, nil: nothing to adopt.
-// creatingVM resolves the creating VM for name, or — when continuedID is set —
-// binds strictly to that UUID so a targeted continuation never falls through to
-// creating a second VM if the target vanishes or changes identity between
-// pre-check and execution.
+// record whose VM the cloud no longer has is dropped only when drop is set
+// and continuedID is empty. A targeted 404 never drops the local record.
+// Both an explicit vm_id and a receipt bind the caller to the recorded VM.
+// Neither lets the caller create another VM if the original vanishes.
 func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID string, drop bool) (*state.DeploymentRecord, *provision.VM, error) {
 	cli := callerOf(ctx) != nil
+	// reviewProvisionRetry only binds a receipt when the caller supplied no
+	// vm_id. Such a record may hold an opaque cloud ID, not a continuation UUID.
+	fromReceipt := continuedID != "" && continuedID == provisionAdoptIDOf(ctx)
 	if continuedID != "" && !isUUID(continuedID) {
-		return nil, nil, continuedVMInvalidIDError(continuedID, cli)
+		if _, valid := projectscope.ValidStrictResourceID(continuedID); !fromReceipt || !valid {
+			return nil, nil, continuedVMInvalidIDError(continuedID, cli)
+		}
 	}
 	if name == "" && continuedID == "" {
 		return nil, nil, nil
@@ -58,7 +62,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 			continue
 		}
 		if continuedID != "" {
-			if d.VMID == continuedID && (name == "" || d.VMName == name) {
+			if sameResourceID(d.VMID, continuedID) && (name == "" || d.VMName == name || fromReceipt && d.VMName == "") {
 				rec = d
 			}
 			continue
@@ -67,7 +71,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 			rec = d
 		}
 	}
-	if continuedID != "" {
+	if continuedID != "" && !fromReceipt {
 		// Always verify the exact continued UUID against the cloud first so a
 		// deleted VM reports the standard VM-gone refusal (and never falls
 		// through to creating a second VM or dropping the record silently).
@@ -78,7 +82,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 			return nil, nil, continuedVMGoneError("provision", continuedID, cli)
 		case err != nil:
 			return nil, nil, provisionVMReadError(continuedID, err)
-		case vm == nil || vm.ID != continuedID:
+		case vm == nil || !sameResourceID(vm.ID, continuedID):
 			return nil, nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the recorded ID",
 				"ID в ответе облака не совпадает с сохранённым ID ВМ"), "")
 		case name != "" && vm.Name != "" && vm.Name != name:
@@ -95,7 +99,9 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 	var ce *clierrors.CLIError
 	switch {
 	case stderrors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
-		if drop {
+		// A receipt-bound repeat lets the planner report a taken name before
+		// refusing the missing VM. Keep its record even on a transient 404.
+		if drop && continuedID == "" {
 			err := state.Update(path, stateLockWait, func(sf *state.File) error {
 				if callProject(ctx) == "" {
 					sf.RemoveDeployment(rec.ID)
@@ -117,7 +123,7 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 		return nil, nil, nil
 	case err != nil:
 		return nil, nil, provisionVMReadError(rec.VMID, err)
-	case vm == nil || vm.ID != rec.VMID:
+	case vm == nil || !sameResourceID(vm.ID, rec.VMID):
 		return nil, nil, clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the recorded ID",
 			"ID в ответе облака не совпадает с сохранённым ID ВМ"), "")
 	}
@@ -190,7 +196,7 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 const continuedVMArg = "vm_id"
 
 // continuedVMDesc is the description of continuedVMArg in a schema.
-const continuedVMDesc = "next_args: its VM"
+const continuedVMDesc = "next_args VM"
 
 // continuedVM checks the VM a next step goes on with (D102; R-85, «Риск»,
 // conclusion 125). The step of provision and deploy_apply carries the
@@ -335,7 +341,7 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	// goes by the name, and under another name the call would make a new
 	// VM on the consent of this one (the check of the shared files of
 	// D102, «разработка B»).
-	if tool == "provision" && (vm == nil || vm.ID != id) {
+	if tool == "provision" && (vm == nil || !sameResourceID(vm.ID, id)) {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the requested ID", "ID в ответе облака не совпадает с запрошенным ID ВМ"), "")
 	}
 	if !allowRenamed && name != "" && vm.Name != "" && vm.Name != name {

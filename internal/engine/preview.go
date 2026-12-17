@@ -432,8 +432,8 @@ func pendingRulesPreview(sf *state.File, pending []string, unchecked error) conf
 	}
 }
 
-// destroyPreview lists what destroy deletes and what it leaves behind.
-func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error) confirm.Preview {
+// destroyPreviewWithRetained lists what destroy deletes and what it leaves behind.
+func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, retained RetainedFloatingIPCheck, priorRetained PriorRetainedFIP) confirm.Preview {
 	res := []destroyResource{
 		{Type: "vm", ID: rec.VMID, Name: rec.VMName, Address: rec.VMIP, Action: "delete",
 			Note: i18n.T("all data on its disks is lost", "все данные на её дисках будут потеряны")},
@@ -446,7 +446,7 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 	// boundary.
 	prov := ProvenanceOf(ProvenanceVM, rec.VMID, made, madeErr, sf, nil)
 	lines = append(lines, ProvenanceLine(prov))
-	if rec.VMIP != "" || rec.FloatingIPID != "" {
+	if rec.FloatingIPID != "" || (recordedExternalIP(rec.VMIP) && !retained.Retained) {
 		if rec.NeedsFIPReleaseCheck() {
 			note := i18n.T(
 				"binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
@@ -458,6 +458,60 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 			// releases it after the VM (by floating_ip_id, else by address).
 			res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})
 			lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(rec.VMIP, rec.FloatingIPID)))
+		}
+	}
+	bounds, cands := retained.Deduplicated()
+	if len(bounds) > 0 {
+		for _, b := range bounds {
+			res = append(res, destroyResource{
+				Type: "floating_ip", ID: b.ID, Address: b.IPAddress, Action: "keep",
+				Note: i18n.T("not released automatically; may remain billed", "не освобождается автоматически; может оставаться платным"),
+			})
+		}
+		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
+			"floating IP %s will be kept (not released automatically; may remain billed)",
+			"floating IP %s будет сохранён (не освобождается автоматически; может оставаться платным)",
+			fipLabels(bounds)))
+	}
+	if len(cands) > 0 {
+		for _, c := range cands {
+			res = append(res, destroyResource{
+				Type: "floating_ip", ID: c.ID, Address: c.IPAddress, Action: "keep",
+				Note: i18n.T("VM binding unconfirmed; not released automatically", "привязка к ВМ не подтверждена; не освобождается автоматически"),
+			})
+		}
+		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
+			"floating IP %s may remain (VM binding unconfirmed; not released automatically)",
+			"floating IP %s может остаться (привязка к ВМ не подтверждена; не освобождается автоматически)",
+			fipLabels(cands)))
+	}
+	if retained.Err != nil {
+		res = append(res, destroyResource{Type: "floating_ip", Action: "unchecked", Note: clerrors.Reason(retained.Err)})
+		lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
+			"could not verify floating IP (%s); it will not be released automatically and may remain billed",
+			"не удалось проверить floating IP (%s); адрес не будет освобождён автоматически и может оставаться платным",
+			PreviewText(retained.Err.Error())))
+	}
+	if len(bounds) == 0 && len(cands) == 0 && retained.Err == nil && priorRetained.Retained {
+		if len(priorRetained.IDs) > 0 {
+			for _, id := range priorRetained.IDs {
+				res = append(res, destroyResource{
+					Type: "floating_ip", ID: id, Action: "keep",
+					Note: i18n.T("observed on earlier delete attempt; not released automatically", "обнаружен на предыдущей попытке удаления; не освобождается автоматически"),
+				})
+			}
+			lines = append(lines, previewLabel("warning", "внимание")+i18n.Tf(
+				"floating IP %s observed on earlier delete attempt may remain billed (not released automatically)",
+				"floating IP %s, обнаруженный на предыдущей попытке удаления, может оставаться платным (не освобождается автоматически)",
+				fipIDLabels(priorRetained.IDs)))
+		} else {
+			res = append(res, destroyResource{
+				Type: "floating_ip", Action: "keep",
+				Note: i18n.T("observed on earlier delete attempt; not released automatically", "обнаружен на предыдущей попытке удаления; не освобождается автоматически"),
+			})
+			lines = append(lines, previewLabel("warning", "внимание")+i18n.T(
+				"floating IP observed on earlier delete attempt may remain billed (not released automatically)",
+				"floating IP, обнаруженный на предыдущей попытке удаления, может оставаться платным (не освобождается автоматически)"))
 		}
 	}
 	// The addresses asked for this VM with no answer (floatingip): each

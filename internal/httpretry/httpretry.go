@@ -69,6 +69,10 @@ func NewBaseTransport() *http.Transport {
 // replaces it alone.
 var DefaultBase http.RoundTripper = NewBaseTransport()
 
+// DefaultBackoff is the initial retry delay used by Transport when
+// Transport.Backoff is zero. Tests may shorten it to avoid multi-second waits.
+var DefaultBackoff = time.Second
+
 const (
 	// MaxRetries is the number of repeats after the first attempt.
 	MaxRetries = 3
@@ -643,7 +647,10 @@ func (t *Transport) renewing(req *http.Request, reads *readAttempts) (*http.Resp
 func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatus bool) (*http.Response, error) {
 	backoff := t.Backoff
 	if backoff <= 0 {
-		backoff = time.Second
+		backoff = DefaultBackoff
+		if backoff <= 0 {
+			backoff = time.Second
+		}
 	}
 	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 	for attempt := 0; ; attempt++ {

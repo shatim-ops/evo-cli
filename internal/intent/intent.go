@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -42,6 +43,7 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -102,6 +104,12 @@ type Intent struct {
 	// where the resource is, which the call's project does not tell (R-82).
 	ProjectID string `json:"project_id,omitempty"`
 	Zone      string `json:"zone,omitempty"`
+	// Visibility distinguishes resource visibility scopes that share a list
+	// endpoint and name namespace (e.g. "public" vs "private" DNS zones).
+	Visibility string `json:"visibility,omitempty"`
+	// LinkedVPCID records the VPC linked at creation time for VPC-scoped
+	// resources (e.g. a private DNS zone).
+	LinkedVPCID string `json:"linked_vpc_id,omitempty"`
 	// Key is the key the call was sent with: a read by id answers for the
 	// resource only with the key that saw it (state.Maker.Other). Nil in a
 	// record of evo before 1.9.
@@ -111,6 +119,13 @@ type Intent struct {
 	// KeyAuthDigest proves possession of the paired access key secret for local
 	// manual receipt review without storing raw credentials on disk.
 	KeyAuthDigest string `json:"key_auth_digest,omitempty"`
+	// S3Endpoint and S3Principal identify the canonical Object Storage endpoint
+	// and a non-secret hash of the S3 access key for S3 tool receipts.
+	S3Endpoint  string `json:"s3_endpoint,omitempty"`
+	S3Principal string `json:"s3_principal,omitempty"`
+	// S3VersionID records the object version returned by a versioned S3 upload,
+	// so an unversioned delete (or delete marker) does not settle that version.
+	S3VersionID string `json:"s3_version_id,omitempty"`
 	// Evidence retained when a network create was accepted but its progress
 	// receipt could not be saved or the call was interrupted after acceptance.
 	AcceptedID        string `json:"accepted_id,omitempty"`
@@ -150,6 +165,9 @@ type Intent struct {
 	// value. "" in a record of evo before the print: such a record is
 	// told by its name and target.
 	Print string `json:"print,omitempty"`
+	// MadeFingerprint lets a later observer publish the same create receipt
+	// without storing the original arguments or reconstructing them from a list.
+	MadeFingerprint string `json:"made_fingerprint,omitempty"`
 	// Ended tells a call that returned with the record kept: its outcome
 	// is not known, and it is no longer in flight. A record without it
 	// whose process lives is a call that has not returned (InFlight).
@@ -172,6 +190,18 @@ type Intent struct {
 	// one that sent nothing («Риск», conclusion 187, У2-3). A hash, not
 	// the name of the host: the file names nothing of the machine.
 	Machine string `json:"machine,omitempty"`
+	// FloatingIPRetained records that an earlier incomplete VM delete observed a
+	// billed floating IP left in the project (for example with release_ip=false
+	// or a user-owned address). It keeps create receipts open when a later retry
+	// finishes deleting the VM after detachment, without authorizing FIP deletion.
+	FloatingIPRetained bool `json:"floating_ip_retained,omitempty"`
+	// RetainedFloatingIPIDs lists specific floating IP IDs observed as retained
+	// on an earlier incomplete VM delete.
+	RetainedFloatingIPIDs []string `json:"retained_floating_ip_ids,omitempty"`
+	// RetainedFloatingIPUnknown records that an earlier incomplete VM delete
+	// observed an unidentified/unconfirmed floating IP or failed to verify
+	// floating IPs, so releasing known IDs alone cannot clear the remainder.
+	RetainedFloatingIPUnknown bool `json:"retained_floating_ip_unknown,omitempty"`
 	// CutSend is when a call that went on with this held operation sent
 	// its write again and was cut before the answer: the operation's
 	// resource may have been changed once more, and the next call asks
@@ -281,13 +311,19 @@ func sameTarget(a, b string, trimSelectors []string) bool {
 	if a == b {
 		return true
 	}
-	if len(trimSelectors) == 0 {
-		return false
-	}
 	argA, valA, okA := strings.Cut(a, "=")
 	argB, valB, okB := strings.Cut(b, "=")
-	return okA && okB && argA == argB && slices.Contains(trimSelectors, argA) &&
-		strings.TrimSpace(valA) == strings.TrimSpace(valB)
+	if !okA || !okB || argA != argB {
+		return false
+	}
+	if len(trimSelectors) > 0 && slices.Contains(trimSelectors, argA) {
+		valA = strings.TrimSpace(valA)
+		valB = strings.TrimSpace(valB)
+		if valA == valB {
+			return true
+		}
+	}
+	return projectscope.IsUUID(valA) && projectscope.IsUUID(valB) && strings.EqualFold(valA, valB)
 }
 
 // KeyFingerprint returns the SHA-256 fingerprint of a raw access key ID for
@@ -320,7 +356,7 @@ func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {
 		return false
 	}
 	if in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
-		return strings.EqualFold(strings.TrimSpace(in.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
+		return projectscope.SameResourceID(in.Key.ServiceAccountID, cur.ServiceAccountID)
 	}
 	return fingerprint != "" && in.KeyFingerprint == fingerprint
 }
@@ -330,7 +366,7 @@ func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {
 // account information available at the time.
 func (in Intent) DifferentMaker(cur *state.Maker, fingerprint string) bool {
 	if in.Key != nil && cur != nil && in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
-		return !strings.EqualFold(strings.TrimSpace(in.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
+		return !projectscope.SameResourceID(in.Key.ServiceAccountID, cur.ServiceAccountID)
 	}
 	if in.KeyFingerprint != "" && fingerprint != "" {
 		return in.KeyFingerprint != fingerprint
@@ -620,6 +656,72 @@ func MarkCutSend(in Intent, at time.Time) {
 	_ = write(in)
 }
 
+// MarkFloatingIPRetainedInfo durably records retained floating IP IDs and
+// whether any unidentified/unconfirmed remainder was observed before VM
+// deletion.
+func MarkFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
+	in.FloatingIPRetained = true
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if !slices.ContainsFunc(in.RetainedFloatingIPIDs, func(existing string) bool {
+			return projectscope.SameResourceID(existing, id)
+		}) {
+			in.RetainedFloatingIPIDs = append(in.RetainedFloatingIPIDs, id)
+		}
+	}
+	if unknown || len(in.RetainedFloatingIPIDs) == 0 {
+		in.RetainedFloatingIPUnknown = true
+	}
+	if err := write(in); err != nil {
+		return notWritten(in.Dir, err)
+	}
+	return nil
+}
+
+// SetFloatingIPRetainedInfo replaces the retained floating IP ID list and
+// unknown flag on a delete intent and writes it durably.
+func SetFloatingIPRetainedInfo(in Intent, ids []string, unknown bool) error {
+	in.FloatingIPRetained = true
+	var cleaned []string
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if !slices.ContainsFunc(cleaned, func(existing string) bool {
+			return projectscope.SameResourceID(existing, id)
+		}) {
+			cleaned = append(cleaned, id)
+		}
+	}
+	in.RetainedFloatingIPIDs = cleaned
+	in.RetainedFloatingIPUnknown = unknown || len(cleaned) == 0
+	if err := write(in); err != nil {
+		return notWritten(in.Dir, err)
+	}
+	return nil
+}
+
+// KeepFloatingIPRetained updates the open receipt with its retained floating IP
+// set (preserving original StartedAt, project, and owner) and records out in
+// the journal once the receipt update succeeds.
+func KeepFloatingIPRetained(in Intent, ids []string, unknown bool, out history.Outcome) error {
+	if err := SetFloatingIPRetainedInfo(in, ids, unknown); err != nil {
+		return err
+	}
+	journal(in, out)
+	return nil
+}
+
+// RecordOutcome appends out to the journal for in without modifying or removing
+// the open receipt file on disk.
+func RecordOutcome(in Intent, out history.Outcome) {
+	journal(in, out)
+}
+
 // End marks the record in as a call that returned with its outcome not
 // known: the record stays, and a later call of the same may settle it.
 // Its line is unknown, with what out says of the answer (its code).
@@ -631,6 +733,16 @@ func End(in Intent, out history.Outcome) {
 	if in.EndedAt.IsZero() {
 		in.EndedAt = clock.Now()
 	}
+	_ = write(in)
+}
+
+// Keep records out in the journal while keeping the receipt open as ended for
+// follow-up cleanup (for example, a deleted VM whose retained floating IP
+// remains to be verified or released).
+func Keep(in Intent, out history.Outcome) {
+	defer releaseOwner(in)
+	journal(in, out)
+	in.Ended = true
 	_ = write(in)
 }
 
@@ -686,9 +798,11 @@ func Open(dir string, in Intent) (Intent, error) {
 }
 
 func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, error) {
-	if err := config.MkdirPrivate(dir); err != nil {
+	intentsRoot, err := OpenIntentsRoot(dir)
+	if err != nil {
 		return Intent{}, notWritten(dir, err)
 	}
+	defer intentsRoot.Close()
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return Intent{}, notWritten(dir, err)
@@ -704,7 +818,7 @@ func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, erro
 	sort.Strings(in.Args)
 	sort.Strings(in.Parties)
 	if in.PID == os.Getpid() && !in.Ended && !in.Held {
-		f, err := in.lockOwner()
+		f, err := in.lockOwner(intentsRoot)
 		if err != nil {
 			return Intent{}, notWritten(dir, err)
 		}
@@ -715,7 +829,7 @@ func openRecord(dir string, in Intent, publish func(Intent) error) (Intent, erro
 	if err := publish(in); err != nil {
 		if in.OpenedHere() {
 			releaseOwner(in)
-			remove(dir, in.ID, ".lock")
+			_ = removeInRoot(intentsRoot, dir, in.ID, ".lock")
 		}
 		return Intent{}, notWritten(dir, err)
 	}
@@ -728,10 +842,7 @@ func write(in Intent) error {
 	if in.Dir == "" || !validID(in.ID) {
 		return os.ErrInvalid
 	}
-	if err := config.MkdirPrivate(in.Dir); err != nil {
-		return err
-	}
-	intentsRoot, err := OpenExistingIntentsRoot(in.Dir)
+	intentsRoot, err := OpenIntentsRoot(in.Dir)
 	if err != nil {
 		return err
 	}
@@ -739,10 +850,28 @@ func write(in Intent) error {
 	return writeInRoot(intentsRoot, in)
 }
 
+// DurableSyncFile and DurableSyncDir flush intent receipt files and directory
+// entries to durable storage. Tests may replace them to inject sync faults.
+var (
+	DurableSyncFile = func(f *os.File) error { return f.Sync() }
+	DurableSyncDir  = config.SyncDir
+)
+
+// needsDurableSync reports whether writing in represents a crash-critical
+// checkpoint that must be fsynced (file + directory) before returning.
+// An initial pre-send open (Counts && !Sent with no durable metadata) precedes
+// any cloud write and is followed by a durable MarkSent before the first HTTP
+// write leaves the process.
+func needsDurableSync(in Intent) bool {
+	return !in.Counts || in.Sent || in.Ended || in.Held || in.FloatingIPRetained ||
+		in.AcceptedID != "" || in.AcceptedOperation != "" || !in.ObservedAt.IsZero() || !in.CutSend.IsZero()
+}
+
 func writeInRoot(root *os.Root, in Intent) error {
 	if root == nil || !validID(in.ID) {
 		return os.ErrInvalid
 	}
+	durable := needsDurableSync(in)
 	data, err := json.MarshalIndent(in, "", "  ")
 	if err != nil {
 		return err
@@ -762,12 +891,34 @@ func writeInRoot(root *os.Root, in Intent) error {
 		_ = f.Close()
 		return err
 	}
+	if durable {
+		syncFile := DurableSyncFile
+		if syncFile == nil {
+			syncFile = func(f *os.File) error { return f.Sync() }
+		}
+		if err := syncFile(f); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return config.YieldingToReaders(func() error {
+	if err := config.YieldingToReaders(func() error {
 		return root.Rename(tmpName, name)
-	})
+	}); err != nil {
+		return err
+	}
+	if durable && in.Dir != "" {
+		syncDir := DurableSyncDir
+		if syncDir == nil {
+			syncDir = config.SyncDir
+		}
+		if err := syncDir(in.Dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Hold keeps the record in as an operation that goes on (Held), as the
@@ -1230,7 +1381,7 @@ func readReceiptInRoot(root *os.Root, dir, name, id string) (Intent, error) {
 	if err := json.Unmarshal(data, &in); err != nil {
 		return in, err
 	}
-	if in.ID != id {
+	if in.ID != id || strings.TrimSpace(in.Tool) == "" {
 		return in, os.ErrInvalid
 	}
 	return in, nil
@@ -1288,11 +1439,44 @@ func Settle(dir string, done Intent, out history.Outcome, sameProject func(strin
 // SettleRecords removes the earlier intents of the same call as done and
 // returns both the settled records and any records kept for another key.
 func SettleRecords(dir string, done Intent, out history.Outcome, sameProject func(string) bool) (settled, kept []Intent) {
-	if out.CleanupPending || (done.Name == "" && done.Target == "") {
+	return SettleRecordsWithIDs(dir, done, out, sameProject, false, nil)
+}
+
+// SettleRecordsWithIDs behaves like SettleRecords and may resolve a legacy
+// create record's resource ID via acceptedID when AcceptedID was not stored on
+// the intent file. When requireByID is true (e.g. a nameless create that may
+// carry input-only targets such as image_id), settlement requires a terminal
+// non-error outcome, a matching AcceptedID, and a positive SameMaker match.
+func SettleRecordsWithIDs(dir string, done Intent, out history.Outcome, sameProject func(string) bool, requireByID bool, acceptedID func(Intent) string) (settled, kept []Intent) {
+	namelessByID := requireByID || (done.Name == "" && done.Target == "")
+	if out.CleanupPending || (namelessByID && done.AcceptedID == "") {
+		return nil, nil
+	}
+	// A nameless create (such as deploy, with or without --image-id) or any
+	// create carrying an AcceptedID may settle an earlier record only on a
+	// confirmed terminal non-error outcome, never on a failure (e.g.
+	// COMPOSE_FAILED) or an in-progress update.
+	if (namelessByID || done.AcceptedID != "") && (out.Reason != "" || (out.Result != history.Found && out.Result != history.Changed && out.Result != history.Created)) {
 		return nil, nil
 	}
 	for _, in := range PendingFor(dir, sameProject) {
 		if in.ID == done.ID || in.Tool != done.Tool || (sameProject == nil && in.ProjectID != done.ProjectID) {
+			continue
+		}
+		if in.S3Endpoint != "" || done.S3Endpoint != "" || in.S3Principal != "" || done.S3Principal != "" {
+			if in.S3Endpoint == "" || in.S3Endpoint != done.S3Endpoint || in.S3Principal == "" || in.S3Principal != done.S3Principal {
+				continue
+			}
+		}
+		if namelessByID {
+			inID := in.AcceptedID
+			if inID == "" && acceptedID != nil {
+				inID = acceptedID(in)
+			}
+			if inID == "" || !projectscope.SameResourceID(inID, done.AcceptedID) {
+				continue
+			}
+		} else if in.AcceptedID != "" && done.AcceptedID != "" && !projectscope.SameResourceID(in.AcceptedID, done.AcceptedID) {
 			continue
 		}
 		if in.Print != "" {
@@ -1306,17 +1490,27 @@ func SettleRecords(dir string, done Intent, out history.Outcome, sameProject fun
 				in.Parties != nil && done.Parties != nil && !slices.Equal(in.Parties, done.Parties) {
 				continue
 			}
+			// A tool that names no resource in its arguments (such as deploy)
+			// settles only an earlier identical call without a distinct target
+			// (allowing the recordAcceptedVM fallback target vm_id=<AcceptedID>).
+			gotTargetID, isVMTarget := strings.CutPrefix(in.Target, "vm_id=")
+			if namelessByID && done.Target == "" && ((in.Name != "" && in.Name != done.Name) || (in.Target != "" && !(isVMTarget && projectscope.SameResourceID(gotTargetID, done.AcceptedID)))) {
+				continue
+			}
 		} else {
+			if namelessByID {
+				continue
+			}
 			nameMatch := in.Name == done.Name || (len(done.TrimSelectors) > 0 && strings.TrimSpace(in.Name) == strings.TrimSpace(done.Name))
 			if !nameMatch || !sameTarget(in.Target, done.Target, done.TrimSelectors) {
 				continue
 			}
 		}
-		if in.Key.Other(done.Key) || (sameProject != nil && !in.SameMaker(done.Key, done.KeyFingerprint)) {
+		if in.Key.Other(done.Key) || in.DifferentMaker(done.Key, done.KeyFingerprint) || ((sameProject != nil || namelessByID) && !in.SameMaker(done.Key, done.KeyFingerprint)) {
 			kept = append(kept, in)
 			continue
 		}
-		if in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || (in.Print != "" && in.Key == nil) {
+		if in.StartedAt.After(done.StartedAt) || in.Held || in.InFlight() || in.FloatingIPRetained || (in.Print != "" && in.Key == nil) {
 			continue
 		}
 		if Close(in, out) == nil {
@@ -1333,6 +1527,18 @@ func SettleRecords(dir string, done Intent, out history.Outcome, sameProject fun
 // cannot be verified, and propagates any permanent error removing <id>.json
 // (treating os.ErrNotExist as already removed).
 func Close(in Intent, out history.Outcome) error {
+	return closeIntent(in, out, false)
+}
+
+// CloseWithDurableJournal closes the intent like Close, except that a failure
+// appending the outcome line to the journal aborts before removing <id>.json
+// and returns the error so the receipt stays open until the journal evidence
+// is durably persisted.
+func CloseWithDurableJournal(in Intent, out history.Outcome) error {
+	return closeIntent(in, out, true)
+}
+
+func closeIntent(in Intent, out history.Outcome, requireJournal bool) error {
 	defer releaseOwner(in)
 	if in.Dir == "" || !validID(in.ID) {
 		return nil
@@ -1346,7 +1552,9 @@ func Close(in Intent, out history.Outcome) error {
 	}
 	defer intentsRoot.Close()
 	if openedHereLive(in.Dir, in.ID) {
-		journal(in, out)
+		if err := journalLine(in, out, requireJournal); err != nil {
+			return err
+		}
 		removeErr := removeInRoot(intentsRoot, in.Dir, in.ID, ".json")
 		releaseOwner(in)
 		if removeErr != nil {
@@ -1377,7 +1585,69 @@ func Close(in Intent, out history.Outcome) error {
 		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
 		return nil
 	}
-	journal(in, out)
+	if err := journalLine(in, out, requireJournal); err != nil {
+		_ = lockFile.Close()
+		return err
+	}
+	return removeReceiptFiles(intentsRoot, in.Dir, in.ID, lockFile)
+}
+
+// RemoveSettled removes an open receipt file whose terminal outcome was already
+// persisted to the journal (for example after an earlier unlink or sync failed),
+// without writing a duplicate journal line. Before unlinking the receipt file,
+// it re-confirms durability of the journal files and directory so a repeat call
+// after a Sync failure never deletes the last local evidence while EIO persists.
+func RemoveSettled(in Intent) error {
+	defer releaseOwner(in)
+	if in.Dir == "" || !validID(in.ID) {
+		return nil
+	}
+	intentsRoot, err := OpenExistingIntentsRoot(in.Dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer intentsRoot.Close()
+	if openedHereLive(in.Dir, in.ID) {
+		if err := history.SyncJournalDurable(history.DirOf(in.Dir)); err != nil {
+			return err
+		}
+		removeErr := removeInRoot(intentsRoot, in.Dir, in.ID, ".json")
+		releaseOwner(in)
+		if removeErr != nil {
+			return removeErr
+		}
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+		return nil
+	}
+	jsonName := in.ID + ".json"
+	if _, err := intentsRoot.Lstat(jsonName); errors.Is(err, os.ErrNotExist) {
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+		return nil
+	}
+	lockFile, err := acquireReceiptMetaLock(intentsRoot, in.Dir, in.ID, receiptCloseWait)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+			_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+			return nil
+		}
+		return err
+	}
+	if _, err := intentsRoot.Lstat(jsonName); errors.Is(err, os.ErrNotExist) {
+		_ = lockFile.Close()
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
+		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
+		return nil
+	}
+	if err := history.SyncJournalDurable(history.DirOf(in.Dir)); err != nil {
+		_ = lockFile.Close()
+		return err
+	}
 	return removeReceiptFiles(intentsRoot, in.Dir, in.ID, lockFile)
 }
 
@@ -1387,9 +1657,10 @@ func CloseErr(in Intent, out history.Outcome) error {
 	return Close(in, out)
 }
 
-// Discard removes the intent in without writing a history journal line.
+// Discard removes an open intent receipt without writing a history journal line.
 // Used when a call stopped at a fresh confirmation_required preview before
-// sending any write.
+// sending any write, or when a repeated no-mutation call reuses an existing
+// open cleanup receipt.
 func Discard(in Intent) {
 	defer releaseOwner(in)
 	in.removeFiles()
@@ -1402,8 +1673,12 @@ func Discard(in Intent) {
 // would: a journal that fails leaves no intent hanging. A record not of
 // evo's form (its id) has no line: it is no record of a call.
 func journal(in Intent, out history.Outcome) {
+	_ = journalLine(in, out, false)
+}
+
+func journalLine(in Intent, out history.Outcome, require bool) error {
 	if !validID(in.ID) || in.Dir == "" {
-		return
+		return nil
 	}
 	surface := in.Surface
 	if surface == "" {
@@ -1417,10 +1692,18 @@ func journal(in Intent, out history.Outcome) {
 		in.Tool == "snat_delete" || in.Tool == "dns_record_delete" || in.Tool == "vpc_route_delete" {
 		l.KeyFingerprint = in.KeyFingerprint
 	}
-	if err := appendLine(history.DirOf(in.Dir), l); err != nil {
+	fn := appendLine
+	if require && reflect.ValueOf(appendLine).Pointer() == reflect.ValueOf(history.Append).Pointer() {
+		fn = history.AppendDurable
+	}
+	if err := fn(history.DirOf(in.Dir), l); err != nil {
+		if require {
+			return err
+		}
 		config.Warn(i18n.Tf("the journal of changes in %s got no line of %s (%v); the call is as it answered",
 			"в журнал изменений %s не записана строка %s (%v); вызов — как он ответил", history.DirOf(in.Dir), in.Tool, err))
 	}
+	return nil
 }
 
 // appendLine writes a line of the journal; tests see the order of a line
@@ -1519,18 +1802,4 @@ func removeInRoot(root *os.Root, dir, id, suffix string) error {
 		return nil
 	}
 	return err
-}
-
-// remove accepts only an ID of evo's form. The suffix is supplied by the
-// caller, never read from a receipt.
-func remove(dir, id, suffix string) {
-	if !validID(id) {
-		return
-	}
-	intentsRoot, err := OpenExistingIntentsRoot(dir)
-	if err != nil {
-		return
-	}
-	defer intentsRoot.Close()
-	_ = removeInRoot(intentsRoot, dir, id, suffix)
 }

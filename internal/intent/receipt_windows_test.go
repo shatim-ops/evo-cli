@@ -19,7 +19,7 @@ import (
 
 func TestReceiptPendingDeletionOnWindows(t *testing.T) {
 	dir := Dir(t.TempDir())
-	in, err := Open(dir, Intent{PID: os.Getpid()})
+	in, err := Open(dir, Intent{Tool: "vm_reboot", PID: os.Getpid()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestReceiptPendingDeletionOnWindows(t *testing.T) {
 
 func TestForeignReportsUnshareableReceiptOnWindows(t *testing.T) {
 	dir := Dir(t.TempDir())
-	in, err := Open(dir, Intent{PID: os.Getpid()})
+	in, err := Open(dir, Intent{Tool: "vm_reboot", PID: os.Getpid()})
 	if err != nil {
 		t.Fatal(err)
 	}

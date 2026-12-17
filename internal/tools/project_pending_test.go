@@ -264,7 +264,7 @@ func TestProjectRecords_PreserveOtherMadeFiles(t *testing.T) {
 	if _, err := os.Stat(scoped); err != nil {
 		t.Fatalf("allowed create lost its repeat record: %v", err)
 	}
-	forgetDeletedMade(root, "disk_delete", map[string]any{"disk_id": "disk-1"}, `{"status":"deleted"}`, r.sameRecordProject(rec.ProjectID))
+	forgetDeletedMadeFor(root, intent.Intent{Tool: "disk_delete"}, map[string]any{"disk_id": "disk-1"}, `{"status":"deleted"}`, r.sameRecordProject(rec.ProjectID), nil)
 	if _, err := os.Stat(scoped); !os.IsNotExist(err) {
 		t.Fatalf("allowed record left after delete: %v", err)
 	}

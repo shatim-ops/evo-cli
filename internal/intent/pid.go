@@ -48,19 +48,17 @@ func foundProcessAlive(p *os.Process, err error) bool {
 // The owner locks a separate file because MarkSent replaces the JSON
 // atomically. Only the opener can hold this lock when the receipt appears.
 // The kernel releases it when the process exits, including after a crash.
-func (in Intent) lockOwner() (*os.File, error) {
-	dir, err := os.OpenRoot(in.Dir)
-	if err != nil {
-		return nil, err
+func (in Intent) lockOwner(dir *os.Root) (*os.File, error) {
+	if dir == nil || !validID(in.ID) {
+		return nil, os.ErrInvalid
 	}
-	defer dir.Close()
 	f, err := dir.OpenFile(in.ID+".lock", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if err := config.LockFile(f); err != nil {
 		f.Close()
-		remove(in.Dir, in.ID, ".lock")
+		_ = removeInRoot(dir, in.Dir, in.ID, ".lock")
 		return nil, err
 	}
 	return f, nil

@@ -175,9 +175,9 @@ func TestDeployApply_ContinuationPreviewParity_ProjectAndUserKeys(t *testing.T) 
 						desc := vmDesc
 						mu.Unlock()
 						if !has {
-							return consentJSON(http.StatusOK, `{"items":[]}`), nil
+							return consentJSON(http.StatusOK, `{"total":0,"items":[]}`), nil
 						}
-						return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-cont","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+						return consentJSON(http.StatusOK, `{"total":1,"items":[{"id":"`+vmUUID+`","name":"web-cont","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 						mu.Lock()
 						desc := vmDesc

@@ -23,3 +23,25 @@ func TestPolicyCopiesAndCanonicalizesMembership(t *testing.T) {
 		t.Fatal("an empty configured member must not grant access")
 	}
 }
+
+func TestCanonicalResourceIDKeyAndSameResourceID(t *testing.T) {
+	const (
+		uuidLower = "00000019-abcd-4111-8111-00000000081a"
+		uuidUpper = "00000019-ABCD-4111-8111-00000000081A"
+	)
+	if got := CanonicalResourceIDKey(" " + uuidUpper + " "); got != uuidLower {
+		t.Fatalf("CanonicalResourceIDKey(uuidUpper) = %q, want %q", got, uuidLower)
+	}
+	if got := CanonicalResourceIDKey("S3/Key-Case"); got != "S3/Key-Case" {
+		t.Fatalf("CanonicalResourceIDKey(non-UUID) = %q, want case-preserved", got)
+	}
+	if !SameResourceID(uuidLower, uuidUpper) {
+		t.Fatal("SameResourceID must match UUIDs regardless of case")
+	}
+	if SameResourceID("S3/Key-Case", "s3/key-case") {
+		t.Fatal("SameResourceID must stay case-sensitive for non-UUID identifiers")
+	}
+	if SameResourceID("", "") || SameResourceID("   ", "   ") {
+		t.Fatal("SameResourceID must not match empty identifiers")
+	}
+}

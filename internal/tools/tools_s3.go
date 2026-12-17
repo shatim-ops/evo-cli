@@ -131,11 +131,15 @@ func (s *Registry) planS3Put(ctx context.Context, args map[string]any) (*Plan, e
 		"preview": willPreview(engine.ResourceS3Object, "s3://"+bucket+"/"+key, "", map[string]any{"size_bytes": len(data)}, []string{"size_bytes"}),
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		n, err := cli.PutObject(ctx, bucket, key, data, stringArg(args, "content_type"))
+		res, err := cli.PutObjectMeta(ctx, bucket, key, data, stringArg(args, "content_type"))
 		if err != nil {
 			return errResult(err), true
 		}
-		return toJSON(map[string]any{"status": "ok", "bucket": bucket, "key": key, "size": n}), false
+		out := map[string]any{"status": "ok", "bucket": bucket, "key": key, "size": res.Size}
+		if res.VersionID != "" {
+			out[s3VersionIDField] = res.VersionID
+		}
+		return toJSON(out), false
 	}}, nil
 }
 
@@ -164,14 +168,21 @@ func (s *Registry) planS3Rm(ctx context.Context, args map[string]any) (*Plan, er
 		return answered(s.deleteFailed("s3_rm", key, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no object s3://%s/%s", "объекта s3://%s/%s нет", bucket, key), ""))), nil
 	}
-	preview := map[string]any{"message": i18n.Tf("s3_rm permanently deletes s3://%s/%s.",
-		"s3_rm безвозвратно удаляет s3://%s/%s.", bucket, key),
+	preview := map[string]any{"message": i18n.Tf("s3_rm deletes s3://%s/%s. If bucket versioning is enabled, previous object versions may be retained and continue to be billed.",
+		"s3_rm удалит s3://%s/%s. Если в бакете включено версионирование, предыдущие версии объекта могут сохраниться и продолжить тарифицироваться.", bucket, key),
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		if err := cli.RemoveObject(ctx, bucket, key); err != nil {
+		res, err := cli.RemoveObjectMeta(ctx, bucket, key)
+		if err != nil {
 			return errResult(err), true
 		}
-		return toJSON(map[string]any{"status": "deleted", "bucket": bucket, "key": key}), false
+		out := map[string]any{"status": "deleted", "bucket": bucket, "key": key}
+		if res.DeleteMarker {
+			out["delete_marker"] = true
+			out["message"] = i18n.Tf("s3_rm placed a delete marker on s3://%s/%s in a versioned bucket; earlier object versions remain stored and billed.",
+				"s3_rm установил delete marker для s3://%s/%s в версионируемом бакете; прежние версии объекта сохранены и продолжают тарифицироваться.", bucket, key)
+		}
+		return toJSON(out), false
 	}}, nil
 }
 

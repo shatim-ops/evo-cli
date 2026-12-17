@@ -19,7 +19,7 @@ import (
 
 func TestReadRecordsDuringMarkSent(t *testing.T) {
 	dir := t.TempDir()
-	in, err := intent.Open(dir, intent.Intent{Counts: true, PID: os.Getpid()})
+	in, err := intent.Open(dir, intent.Intent{Tool: "vm_reboot", Counts: true, PID: os.Getpid()})
 	if err != nil {
 		t.Fatal(err)
 	}

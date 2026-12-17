@@ -20,11 +20,13 @@ import (
 	stderrors "errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -155,20 +157,38 @@ func Lookup(ctx context.Context, cloud provision.CloudAPI, projectID, name strin
 }
 
 // Find is the address of the project with exactly that name that own
-// takes; nil when the list does not show exactly one match, or cannot be read.
+// takes; nil when the list does not show exactly one match, contains a row
+// without a usable ID, or cannot be read.
 func Find(ctx context.Context, cloud provision.CloudAPI, projectID, name string, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+	fips, err := listCompleteFloatingIPs(ctx, cloud, projectID)
 	if err != nil {
 		return nil
 	}
 	return uniqueAddress(fips, name, own)
 }
 
-// A single create cannot own two distinct IDs. Refuse an ambiguous list.
+func listCompleteFloatingIPs(ctx context.Context, cloud provision.CloudAPI, projectID string) ([]*provision.FloatingIP, error) {
+	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fips {
+		if f == nil || strings.TrimSpace(f.ID) == "" {
+			return nil, stderrors.New(i18n.T("floating IP list contained an entry without a valid ID", "список floating IP содержит запись без корректного ID"))
+		}
+	}
+	return fips, nil
+}
+
+// A single create cannot own two distinct IDs, and an unidentifiable row
+// makes the inventory incomplete. Refuse an ambiguous or incomplete list.
 func uniqueAddress(fips []*provision.FloatingIP, name string, own func(provision.FloatingIP) bool) *provision.FloatingIP {
 	var found *provision.FloatingIP
 	for _, f := range fips {
-		if f == nil || f.ID == "" || f.Name != name || (own != nil && !own(*f)) {
+		if f == nil || strings.TrimSpace(f.ID) == "" {
+			return nil
+		}
+		if f.Name != name || (own != nil && !own(*f)) {
 			continue
 		}
 		if found != nil && f.ID != found.ID {
@@ -183,8 +203,16 @@ func uniqueAddress(fips []*provision.FloatingIP, name string, own func(provision
 // not created yet (К1 of conclusion 180).
 func Free(f provision.FloatingIP) bool { return !f.Bound() && !f.OnNATGateway() }
 
+// sameID compares two identifiers with canonical UUID case-folding while
+// preserving exact case-sensitive equality for non-UUID identifiers.
+func sameID(a, b string) bool {
+	ca, cb := projectscope.Canonical(a), projectscope.Canonical(b)
+	return ca != "" && ca == cb
+}
+
 // FreeOrOf takes an address bound to nothing or to the VM (or its
-// interface) of these ids: the one a create for that VM made.
+// interface) of these ids: the one a create for that VM made. A contradictory
+// binding (vm naming another VM or an unrecognized shape) is rejected.
 func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 	return func(f provision.FloatingIP) bool {
 		if f.OnNATGateway() {
@@ -193,12 +221,21 @@ func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 		if Free(f) {
 			return true
 		}
-		for _, id := range ids {
-			if f.BoundTo(id) {
-				return true
+		if vmID, st := f.BoundVM(); st == provision.RefUnknown {
+			return false
+		} else if st == provision.RefID {
+			matched := false
+			for _, id := range ids {
+				if sameID(id, vmID) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
 			}
 		}
-		return false
+		return f.BoundToAny(ids...)
 	}
 }
 
@@ -211,9 +248,9 @@ type requestKey struct {
 }
 
 func receiptKey(m state.LostFloatingIP) requestKey {
-	k := requestKey{project: m.ProjectID, name: m.Name, attempt: m.Attempt}
+	k := requestKey{project: projectscope.Canonical(m.ProjectID), name: m.Name, attempt: m.Attempt}
 	if m.Attempt == "" {
-		k.legacyVM, k.legacyName, k.legacyID, k.legacyTime = m.VMID, m.VMName, m.ID, m.RequestedAt.UTC()
+		k.legacyVM, k.legacyName, k.legacyID, k.legacyTime = projectscope.Canonical(m.VMID), m.VMName, projectscope.Canonical(m.ID), m.RequestedAt.UTC()
 		if m.CreatedBy != nil {
 			k.legacyMaker = *m.CreatedBy
 		}
@@ -250,8 +287,9 @@ func Forget(sf *state.File, mark state.LostFloatingIP) {
 // name: the mark stays (the first address may still come), and asks no
 // more.
 func Answer(sf *state.File, projectID, name string) {
+	wantProject := projectscope.Canonical(projectID)
 	for i := range sf.LostFloatingIPs {
-		if m := &sf.LostFloatingIPs[i]; m.ProjectID == projectID && m.Name == name && !m.Answered {
+		if m := &sf.LostFloatingIPs[i]; projectscope.Canonical(m.ProjectID) == wantProject && m.Name == name && !m.Answered {
 			m.Answered = true
 			return
 		}
@@ -264,15 +302,18 @@ func Of(sf *state.File, projectID, vmName, vmID string) []state.LostFloatingIP {
 	if sf == nil {
 		return nil
 	}
+	wantProject := projectscope.Canonical(projectID)
+	wantVMID := projectscope.Canonical(vmID)
 	var out []state.LostFloatingIP
 	for _, m := range sf.LostFloatingIPs {
-		if m.ProjectID != projectID {
+		if projectscope.Canonical(m.ProjectID) != wantProject {
 			continue
 		}
+		markVMID := projectscope.Canonical(m.VMID)
 		// By the name alone when one side has no id: a mark made before the
 		// VM, or a call that knows the VM by its name only (a plan).
-		byName := vmName != "" && m.VMName == vmName && (m.VMID == "" || vmID == "")
-		if (vmID != "" && m.VMID == vmID) || byName {
+		byName := vmName != "" && m.VMName == vmName && (markVMID == "" || wantVMID == "")
+		if (wantVMID != "" && markVMID == wantVMID) || byName {
 			out = append(out, m)
 		}
 	}
@@ -298,9 +339,9 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 	if len(marks) == 0 {
 		return nil, nil
 	}
-	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+	fips, err := listCompleteFloatingIPs(ctx, cloud, projectID)
 	if err != nil {
-		fips = nil // not read: a mark not found asks, as one not listed
+		fips = nil // not read or incomplete: an unanswered mark asks; answered marks fail closed
 	}
 	var ask *state.LostFloatingIP
 	for _, m := range marks {
@@ -315,20 +356,23 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 	if ask != nil {
 		return nil, &AskError{Mark: *ask}
 	}
+	if err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 
 // A cloud name can belong to someone else, including for a legacy mark.
 func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	if m.Attempt == "" && m.ID == "" {
+	if m.Attempt == "" && strings.TrimSpace(m.ID) == "" {
 		return nil
 	}
 	return uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
 		if own != nil && !own(f) {
 			return false
 		}
-		if m.ID != "" {
-			return f.ID == m.ID
+		if strings.TrimSpace(m.ID) != "" {
+			return sameID(f.ID, m.ID)
 		}
 		return f.Description == m.Attempt
 	})
@@ -375,8 +419,10 @@ func Apply(f *state.File, before, after []state.LostFloatingIP) {
 }
 
 func sameMark(a, b state.LostFloatingIP) bool {
-	return a.Name == b.Name && a.ProjectID == b.ProjectID && a.VMName == b.VMName && a.VMID == b.VMID &&
-		a.RequestedAt.Equal(b.RequestedAt) && a.Answered == b.Answered && a.Attempt == b.Attempt && a.ID == b.ID && sameMaker(a.CreatedBy, b.CreatedBy)
+	return a.Name == b.Name && projectscope.Canonical(a.ProjectID) == projectscope.Canonical(b.ProjectID) &&
+		a.VMName == b.VMName && projectscope.Canonical(a.VMID) == projectscope.Canonical(b.VMID) &&
+		a.RequestedAt.Equal(b.RequestedAt) && a.Answered == b.Answered && a.Attempt == b.Attempt &&
+		projectscope.Canonical(a.ID) == projectscope.Canonical(b.ID) && sameMaker(a.CreatedBy, b.CreatedBy)
 }
 
 func sameMaker(a, b *state.Maker) bool {
@@ -392,12 +438,12 @@ func Release(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proj
 	marks := Of(sf, projectID, vmName, vmID)
 	var fips []*provision.FloatingIP
 	var listErr error
-	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return m.ID == "" }) {
-		fips, listErr = cloud.ListFloatingIPs(ctx, projectID)
+	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return strings.TrimSpace(m.ID) == "" }) {
+		fips, listErr = listCompleteFloatingIPs(ctx, cloud, projectID)
 	}
 	err = listErr
 	for _, m := range marks {
-		if m.ID == "" {
+		if strings.TrimSpace(m.ID) == "" {
 			if listErr != nil {
 				continue
 			}
@@ -432,10 +478,10 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	if err != nil {
 		return err
 	}
-	if f == nil || f.ID != m.ID || f.OnNATGateway() || !FreeOrOf(vmID)(*f) {
+	if f == nil || !sameID(f.ID, m.ID) || f.OnNATGateway() || !FreeOrOf(vmID)(*f) {
 		return stderrors.New(i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name))
 	}
-	if m.ID != keep {
+	if !sameID(m.ID, keep) {
 		// If the reply is lost, the next destroy checks this receipt's ID first.
 		if err := cloud.DeleteFloatingIP(httpretry.Once(ctx), m.ID, m.ProjectID); err != nil && !NotFound(err) {
 			return err
@@ -457,11 +503,12 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 // two addresses never bear one name and each mark finds only its own
 // («Риск», conclusion 205).
 func NameFor(sf *state.File, projectID, base string, now time.Time) string {
+	wantProject := projectscope.Canonical(projectID)
 	name := base
 	for n := 0; sf != nil; n++ {
 		used := false
 		for _, m := range sf.LostFloatingIPs {
-			if m.ProjectID == projectID && m.Name == name {
+			if projectscope.Canonical(m.ProjectID) == wantProject && m.Name == name {
 				used = true
 				break
 			}

@@ -130,7 +130,7 @@ func TestForeignDuringOpenAndClose(t *testing.T) {
 	defer readers.Wait()
 	defer close(stop)
 	for range 32 {
-		in, err := Open(dir, Intent{PID: os.Getpid(), Counts: true})
+		in, err := Open(dir, Intent{Tool: "vm_reboot", PID: os.Getpid(), Counts: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +142,7 @@ func TestScanSkipsReceiptClosedAfterReadDir(t *testing.T) {
 	dir := Dir(t.TempDir())
 	var receipts []Intent
 	for range 2 {
-		in, err := Open(dir, Intent{PID: os.Getpid()})
+		in, err := Open(dir, Intent{Tool: "vm_reboot", PID: os.Getpid()})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -161,6 +161,61 @@ func TestScanSkipsReceiptClosedAfterReadDir(t *testing.T) {
 	}, nil)
 	if len(got) != 1 || got[0].ID == second.ID || len(foreign) != 0 {
 		t.Fatalf("scan after Close returned records %v, foreign %v", got, foreign)
+	}
+}
+
+func TestReadRecords_RejectsReceiptWithoutTool(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "missing tool", body: `{"id":"0123456789abcdef","sent":true,"ended":true}`},
+		{name: "whitespace tool", body: `{"id":"0123456789abcdef","tool":"   ","sent":true,"ended":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := Dir(t.TempDir())
+			valid, err := Open(dir, Intent{Tool: "provision", Name: "keep-me", PID: os.Getpid(), Sent: true, Ended: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			badPath := filepath.Join(dir, "0123456789abcdef.json")
+			if err := os.WriteFile(badPath, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			got, readErr := ReadRecords(dir, nil)
+			if readErr == nil {
+				t.Fatalf("expected ReadRecords error for receipt without tool, got records=%+v", got)
+			}
+			if foreign := Foreign(dir); !slices.Contains(foreign, badPath) {
+				t.Errorf("expected malformed receipt %s in Foreign, got %v", badPath, foreign)
+			}
+			if _, statErr := os.Stat(recordPath(dir, valid.ID)); statErr != nil {
+				t.Errorf("valid sibling receipt %s was disturbed: %v", valid.ID, statErr)
+			}
+		})
+	}
+}
+
+func TestReadRecords_RejectsDirectoryAtReceiptPath(t *testing.T) {
+	dir := Dir(t.TempDir())
+	valid, err := Open(dir, Intent{Tool: "provision", Name: "keep-me", PID: os.Getpid(), Sent: true, Ended: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirReceipt := filepath.Join(dir, "0123456789abcdef.json")
+	if err := os.Mkdir(dirReceipt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, readErr := ReadRecords(dir, nil)
+	if readErr == nil {
+		t.Fatalf("expected ReadRecords error when a directory occupies a receipt filename, got records=%+v", got)
+	}
+	if foreign := Foreign(dir); !slices.Contains(foreign, dirReceipt) {
+		t.Errorf("expected directory receipt %s in Foreign, got %v", dirReceipt, foreign)
+	}
+	if _, statErr := os.Stat(recordPath(dir, valid.ID)); statErr != nil {
+		t.Errorf("valid sibling receipt %s was disturbed: %v", valid.ID, statErr)
 	}
 }
 

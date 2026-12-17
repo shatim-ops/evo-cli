@@ -72,14 +72,7 @@ func (c *Client) CreateNodePool(ctx context.Context, req CreateNodePoolReq) (*Op
 	if err != nil {
 		return nil, err
 	}
-	if st != 200 {
-		return nil, c.apiError(st, data)
-	}
-	var op Operation
-	if err := json.Unmarshal(data, &op); err != nil {
-		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
-	}
-	return &op, nil
+	return c.parseCreateOperation(st, data)
 }
 
 // ListNodePools lists the node pools of a cluster, following

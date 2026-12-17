@@ -401,9 +401,9 @@ func (vm *stackVMBackend) cloud(t *testing.T, project string) stackLifecycleClou
 				t.Errorf("VM list used %s", r.URL)
 			}
 			if vm.creates.Load() == 0 || vm.fake.gone() {
-				return consentJSON(http.StatusOK, "[]"), nil
+				return consentJSON(http.StatusOK, `{"items":[],"total":0}`), nil
 			}
-			return consentJSON(http.StatusOK, `[{"id":"`+parityVM+`","name":"web","state":"running"}]`), nil
+			return consentJSON(http.StatusOK, `{"items":[{"id":"`+parityVM+`","name":"web","state":"running"}],"total":1}`), nil
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 			var req []provision.CreateVMRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req) != 1 || req[0].ProjectID != project {
@@ -422,7 +422,7 @@ func (vm *stackVMBackend) cloud(t *testing.T, project string) stackLifecycleClou
 			vm.fake.fipBound = false
 			vm.fake.mu.Unlock()
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/floating-ips" || r.URL.Path == "/api/v1/interfaces" || strings.HasSuffix(r.URL.Path, "/rules")):
-			return consentJSON(http.StatusOK, "[]"), nil
+			return consentJSON(http.StatusOK, `{"items":[],"total":0}`), nil
 		}
 		if resp := vm.fake.answer(r); resp != nil {
 			return resp, nil
@@ -504,8 +504,8 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 	const foreign = "00000000-0000-4000-8000-00000000ccdd"
 	const target = "00000000-0000-4000-8000-00000000ffee"
 	const unrelated = "00000000-0000-4000-8000-00000000ddcc"
-	const visible = `[{"id":"` + target + `","name":"private-vm","state":"running"}]`
-	const absent = `[{"id":"` + unrelated + `","name":"another-private-vm"}]`
+	const visible = `{"items":[{"id":"` + target + `","name":"private-vm","state":"running"}],"total":1}`
+	const absent = `{"items":[{"id":"` + unrelated + `","name":"another-private-vm"}],"total":1}`
 	for _, transport := range []string{"stdio", "SSE"} {
 		var unverified, gone string
 		for _, tc := range []struct {
@@ -517,7 +517,7 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 			{"uppercase-vm-id-on-recheck", project, absent, strings.Replace(visible, target, strings.ToUpper(target), 1), 200, false},
 			{"replaced-receipt", project, visible, visible, 200, false},
 			{"list-error", strings.ToUpper(project), visible, `{"message":"private-service-error"}`, 403, false},
-			{"unidentified-row", strings.ToUpper(project), visible, `[{"name":"private-vm"}]`, 200, false},
+			{"unidentified-row", strings.ToUpper(project), visible, `{"items":[{"name":"private-vm"}],"total":1}`, 200, false},
 			{"absent", project, absent, absent, 200, true},
 			{"other-project", foreign, absent, absent, 200, true},
 		} {
@@ -634,7 +634,8 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 func TestStackDestroyConfirmsVMDeleteNotFound(t *testing.T) {
 	const target = "00000000-0000-4000-8000-00000000ffee"
 	const card = `{"id":"` + target + `","name":"private-vm","state":"running"}`
-	const visible = "[" + card + "]"
+	const visible = `{"items":[` + card + `],"total":1}`
+	const absent = `{"items":[],"total":0}`
 	var unverified string
 	for _, transport := range []string{"stdio", "SSE"} {
 		for _, tc := range []struct {
@@ -644,16 +645,16 @@ func TestStackDestroyConfirmsVMDeleteNotFound(t *testing.T) {
 		}{
 			{"still-visible", strings.Replace(visible, target, strings.ToUpper(target), 1), 200, true, false},
 			{"list-denied", `{"message":"private-service-error"}`, 403, true, false},
-			{"absent", "[]", 200, true, true},
-			{"unrestricted", visible, 200, false, true},
+			{"absent", absent, 200, true, true},
+			{"unrestricted", absent, 200, false, true},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
 				setupCLI(t)
 				var projects []string
-				defaultProject, wantReads := otherProject, int32(1)
+				defaultProject, wantReads := otherProject, int32(2)
 				if tc.bound {
 					projects = []string{allowedProject, otherProject}
-					defaultProject, wantReads = allowedProject, 2
+					defaultProject = allowedProject
 				}
 				saveProfile(t, "default", defaultProject)
 				job := stack.Plan(stack.Manifest{Name: "group", VM: &stack.VMSpec{Name: "web"}})
@@ -690,7 +691,7 @@ func TestStackDestroyConfirmsVMDeleteNotFound(t *testing.T) {
 					case r.Method == http.MethodGet && deletes.Load() == 0:
 						switch r.URL.Path {
 						case "/api/v1/security-groups", "/api/v1/interfaces", "/api/v1/floating-ips":
-							return consentJSON(http.StatusOK, "[]"), nil
+							return consentJSON(http.StatusOK, absent), nil
 						case "/api/v1/vms/" + target:
 							return consentJSON(http.StatusOK, card), nil
 						}

@@ -348,6 +348,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			}
 			*existing = toCommit
 		}
+		if opts.OnVMAccepted != nil && existing.VMID != "" {
+			if err := opts.OnVMAccepted(ctx, existing.VMID); err != nil {
+				return clerrors.Wrap(clerrors.CodeConfigInvalid,
+					i18n.Tf("could not record accepted VM %q before redeploy", "не удалось записать ID ВМ %q перед повторным развёртыванием", existing.VMID),
+					i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."),
+					err)
+			}
+		}
 	}
 
 	// An existing VM needs the key for SSH from here on; a new one gets it
@@ -1011,7 +1019,7 @@ func (e *Engine) resolvePendingDeployAttempt(ctx context.Context, sf *state.File
 	if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
 		ts.SetToken(tok.Value)
 	}
-	vms, err := e.Cloud.ListVMsInProject(ctx, projectID)
+	vms, err := e.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
 		if ctx.Err() != nil {
 			if stderrors.Is(err, ctx.Err()) {
@@ -1031,7 +1039,7 @@ func (e *Engine) resolvePendingDeployAttempt(ctx context.Context, sf *state.File
 		if since.IsZero() {
 			since = time.Now().Add(-24 * time.Hour)
 		}
-		found := provision.MatchCreatedVM(vms, vmName, since, a.Description)
+		found := provision.MatchCreatedVM(vms, projectID, vmName, since, a.Description)
 		if found != nil {
 			// If the receipt has no full CreatedBy record to preserve, refuse a
 			// different owner rather than overwriting the VM creator.
@@ -1170,6 +1178,22 @@ func (e *Engine) DeployAddressAsked(ctx context.Context) *floatingip.AskError {
 	_, err = floatingip.Settle(lctx, e.Cloud, sf, projectID, vmName, vmID, own)
 	ask, _ := floatingip.AsAsk(err)
 	return ask
+}
+
+// DeployVMName returns the VM name deploy will create or update in this
+// directory, or "" when neither ProjectName nor StateDir is configured.
+func (e *Engine) DeployVMName(force bool) string {
+	if !force {
+		if sf, err := e.ReadDeploymentView(); err == nil && sf != nil {
+			if rec := sf.ActiveComposeDeployment(); rec != nil && rec.VMName != "" {
+				return rec.VMName
+			}
+		}
+	}
+	if e.Config.ProjectName == "" && e.StateDir == "" {
+		return ""
+	}
+	return e.deployVMName()
 }
 
 // deployVMName is the name deploy gives the VM of this directory.
@@ -1565,6 +1589,10 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	if !stateFile.TryUpsertDeployment(rec) {
 		return rec, e.deployRecordConflictError(vm.ID)
 	}
+	var acceptedErr error
+	if opts.OnVMAccepted != nil && vm.ID != "" {
+		acceptedErr = opts.OnVMAccepted(ctx, vm.ID)
+	}
 	if err := state.Write(statePath, stateFile); err != nil {
 		// The VM exists and is billed; without its ID here nothing would
 		// point to it.
@@ -1573,6 +1601,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			i18n.Tf("VM %s is running and billed. Delete it in the Cloud.ru console, or fix the state file problem and record it there.",
 				"ВМ %s работает и тарифицируется. Удалите её в консоли Cloud.ru или устраните проблему с файлом state и запишите ВМ туда.", strconv.Quote(vm.ID)),
 			e.deployStateError(err))
+	}
+	if acceptedErr != nil {
+		return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
+			i18n.Tf("VM %q was created, but its ID could not be saved for recovery", "ВМ %q создана, но сохранить её ID для восстановления не удалось", vm.ID),
+			i18n.Tf("VM %q is billed and recorded in the state: check access to the state directory and verify the VM with 'evo vm get %q' before retrying.",
+				"ВМ %q тарифицируется и записана в state: проверьте доступ к каталогу состояния и проверьте ВМ через 'evo vm get %q' перед повтором.", vm.ID, vm.ID),
+			acceptedErr)
 	}
 	if createErr != nil {
 		return rec, clerrors.Wrap(clerrors.CodeVMProvisionFailed,
@@ -5155,9 +5190,84 @@ func (e *Engine) ReleaseBootFIP(fip *provision.FloatingIP, projectID string) err
 	return e.releaseBootFIP(fip, projectID)
 }
 
+func sameVMID(a, b string) bool {
+	return projectscope.SameResourceID(a, b)
+}
+
+func isVMStatusGone(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "DELETED", "ERASED":
+		return true
+	}
+	return false
+}
+
+// listedVMInProject checks the complete project VM list for vmID using
+// case-insensitive ID matching. It returns the matching live/deleting VM when
+// present, confirmedAbsent=true only when the full list succeeded and every
+// row carried a valid unique ID without matching vmID, or a non-nil listErr
+// when the state could not be verified.
+func (e *Engine) listedVMInProject(ctx context.Context, projectID, vmID string) (listed *provision.VM, confirmedAbsent bool, listErr error) {
+	if projectID == "" || e.Cloud == nil {
+		return nil, false, nil
+	}
+	targetID := strings.TrimSpace(vmID)
+	if targetID == "" {
+		return nil, false, nil
+	}
+	vms, err := e.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
+	if err != nil {
+		return nil, false, err
+	}
+	targetIsUUID := projectscope.IsUUID(targetID)
+	valid := true
+	seen := make(map[string]bool, len(vms))
+	for _, v := range vms {
+		if v == nil {
+			valid = false
+			continue
+		}
+		if !v.MatchesProject(projectID) {
+			continue
+		}
+		rawID := strings.TrimSpace(v.ID)
+		if rawID == "" || (targetIsUUID && !projectscope.IsUUID(rawID)) {
+			valid = false
+		} else {
+			canon := projectscope.CanonicalResourceIDKey(rawID)
+			if seen[canon] {
+				valid = false
+			} else {
+				seen[canon] = true
+			}
+		}
+		if sameVMID(rawID, targetID) && !isVMStatusGone(v.Status) {
+			return v, false, nil
+		}
+	}
+	if !valid {
+		return nil, false, clerrors.New(clerrors.CodeAPIError, i18n.T("The project's VM list is incomplete.", "Список ВМ проекта неполон."), "")
+	}
+	return nil, true, nil
+}
+
+// ListedVMInProject checks the complete project VM list for vmID using
+// case-insensitive ID matching. It returns the matching live/deleting VM when
+// present, or confirmedAbsent=true only when the full list succeeded and every
+// row carried a valid unique ID without matching vmID.
+func (e *Engine) ListedVMInProject(ctx context.Context, projectID, vmID string) (listed *provision.VM, confirmedAbsent bool) {
+	listed, confirmedAbsent, _ = e.listedVMInProject(ctx, projectID, vmID)
+	return listed, confirmedAbsent
+}
+
+type verifyVMGoneProjectKey struct{}
+
 // waitVMGone polls until the VM is not found, ctx ends or DestroyPollTimeout
-// passes. It returns the last nonempty status observed during the wait.
+// passes. When ctx carries a project ID from WaitVMGoneInProject, a 404 from
+// GetVM is accepted only after the complete project VM list also omits vmID.
+// It returns the last nonempty status observed during the wait.
 func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string) {
+	verifyProject, _ := ctx.Value(verifyVMGoneProjectKey{}).(string)
 	t := e.timings()
 	deadline := time.Now().Add(t.DestroyPollTimeout)
 	for ctx.Err() == nil && time.Now().Before(deadline) {
@@ -5165,7 +5275,17 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 		if err != nil {
 			var ce *clerrors.CLIError
 			if stderrors.As(err, &ce) && ce.Code == clerrors.CodeVMNotFound {
-				return true, lastStatus
+				if verifyProject == "" {
+					return true, lastStatus
+				}
+				listed, confirmedAbsent := e.ListedVMInProject(ctx, verifyProject, vmID)
+				if confirmedAbsent {
+					return true, lastStatus
+				}
+				if listed != nil && listed.Status != "" && listed.Status != lastStatus {
+					lastStatus = listed.Status
+					e.Printer.Step(0, 0, i18n.Tf("VM %s: %s, waiting until it is deleted…", "ВМ %s: %s, жду, пока она удалится…", vmID, strconv.Quote(listed.Status)))
+				}
 			}
 		} else if vm != nil && vm.Status != "" && vm.Status != lastStatus {
 			// The wait says the VM's state when it changes (CLAUDE.md §6,
@@ -5182,8 +5302,14 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 	return false, lastStatus
 }
 
-// WaitVMGone is waitVMGone for MCP destroy by vm_id.
-func (e *Engine) WaitVMGone(ctx context.Context, vmID string) (gone bool, lastStatus string) {
+// WaitVMGoneInProject polls until GetVM confirms the VM is not found and, when
+// projectID is non-empty, the complete project VM list also confirms the VM is
+// absent. When the project list still reports the VM or cannot be verified
+// completely while GetVM returns 404, deletion remains unconfirmed.
+func (e *Engine) WaitVMGoneInProject(ctx context.Context, projectID, vmID string) (gone bool, lastStatus string) {
+	if projectID != "" {
+		ctx = context.WithValue(ctx, verifyVMGoneProjectKey{}, projectID)
+	}
 	return e.waitVMGone(ctx, vmID)
 }
 

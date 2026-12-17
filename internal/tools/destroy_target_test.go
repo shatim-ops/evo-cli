@@ -18,8 +18,11 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -40,13 +43,22 @@ type targetCloud struct {
 func (*targetCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
 	return nil, nil
 }
+func (*targetCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
 
 func (*targetCloud) SetToken(string) {}
-func (*targetCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+func (c *targetCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.vmGone {
+		return nil, nil
+	}
 	return []*provision.VM{{ID: "0000a1a1-0000-4000-8000-000000000001", Name: "web"}}, nil
 }
 func (c *targetCloud) DeleteVMInProject(context.Context, string, string) error {
 	if c.deleteErr != nil {
+		if clerrors.Reason(c.deleteErr) == clerrors.CodeVMNotFound {
+			c.vmGone = true
+		}
 		return c.deleteErr
 	}
 	c.vmGone = true
@@ -554,4 +566,446 @@ func TestDestroyTargeted_RefusedForGoodNamesTheWayOutAndTheFIP(t *testing.T) {
 		t.Errorf("refused VM deletion with release_ip=false: %s, address deletes=%d", text, cloud.fipTries)
 	}
 
+}
+
+type foreignProjectVMCloud struct {
+	provision.CloudAPI
+	vms         []*provision.VM
+	deleteCalls int
+	detailCalls int
+}
+
+func (*foreignProjectVMCloud) SetToken(string) {}
+func (*foreignProjectVMCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	return nil, nil
+}
+func (*foreignProjectVMCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
+func (*foreignProjectVMCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	return nil, nil
+}
+func (c *foreignProjectVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return c.vms, nil
+}
+func (c *foreignProjectVMCloud) DeleteVMInProject(context.Context, string, string) error {
+	c.deleteCalls++
+	return nil
+}
+func (c *foreignProjectVMCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+}
+func (c *foreignProjectVMCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	c.detailCalls++
+	return &provision.VMDetail{ID: "unexpected"}, nil
+}
+
+func TestDestroy_AllowProjectRejectsForeignProjectVMRow(t *testing.T) {
+	const (
+		allowedProj = "00000000-0000-4000-8000-000000000001"
+		foreignProj = "00000000-0000-4000-8000-000000000002"
+		foreignVMID = "0000a1a1-0000-4000-8000-0000000000f2"
+		omittedVMID = "0000a1a1-0000-4000-8000-0000000000a1"
+	)
+	cloud := &foreignProjectVMCloud{
+		vms: []*provision.VM{
+			{
+				ID:         foreignVMID,
+				ProjectID:  "  " + foreignProj + "  ",
+				Name:       "foreign-secret-vm",
+				Status:     "running",
+				FloatingIP: "198.51.100.77",
+			},
+			{
+				ID:     omittedVMID,
+				Name:   "allowed-no-project-id",
+				Status: "running",
+			},
+		},
+	}
+	dir := t.TempDir()
+	r := New(func(map[string]any) (*engine.Engine, error) {
+		var buf bytes.Buffer
+		return &engine.Engine{
+			Config:   config.Config{ProjectID: allowedProj, KeyID: "k", Secret: "s"},
+			Auth:     staticToken{},
+			Cloud:    cloud,
+			Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+			StateDir: dir,
+		}, nil
+	})
+	r.SetStateDir(dir)
+	r.SetProjectPolicy(projectscope.New([]string{allowedProj}))
+	r.SetProjectBound()
+
+	destroyTool, ok := r.Lookup("destroy")
+	if !ok {
+		t.Fatal("destroy tool missing")
+	}
+	for _, tc := range []struct {
+		label string
+		args  map[string]any
+		leaks []string
+	}{
+		{
+			label: "destroy_by_vm_id_confirmed",
+			args:  map[string]any{"vm_id": foreignVMID, "confirmed": true},
+			leaks: []string{"foreign-secret-vm", foreignProj, "198.51.100.77"},
+		},
+		{
+			label: "destroy_by_vm_id_preview",
+			args:  map[string]any{"vm_id": foreignVMID},
+			leaks: []string{"foreign-secret-vm", foreignProj, "198.51.100.77"},
+		},
+		{
+			label: "destroy_by_name_confirmed",
+			args:  map[string]any{"name": "foreign-secret-vm", "confirmed": true},
+			leaks: []string{foreignVMID, foreignProj, "198.51.100.77"},
+		},
+	} {
+		text, isErr := destroyTool.Handler(context.Background(), tc.args)
+		var out map[string]any
+		if !isErr || json.Unmarshal([]byte(text), &out) != nil || out["reason"] != clerrors.CodeNotFound {
+			t.Fatalf("%s: got isErr=%v text=%s, want NOT_FOUND", tc.label, isErr, text)
+		}
+		for _, leak := range tc.leaks {
+			if strings.Contains(text, leak) {
+				t.Fatalf("%s: response leaked %q: %s", tc.label, leak, text)
+			}
+		}
+	}
+	if cloud.deleteCalls != 0 {
+		t.Fatalf("foreign VM triggered %d DELETE calls, want 0", cloud.deleteCalls)
+	}
+
+	vmGetTool, ok := r.Lookup("vm_get")
+	if !ok {
+		t.Fatal("vm_get tool missing")
+	}
+	text, isErr := vmGetTool.Handler(context.Background(), map[string]any{"vm_id": foreignVMID})
+	var getOut map[string]any
+	if !isErr || json.Unmarshal([]byte(text), &getOut) != nil || getOut["reason"] != clerrors.CodeNotFound {
+		t.Fatalf("vm_get foreign VM: got isErr=%v text=%s, want NOT_FOUND", isErr, text)
+	}
+	if cloud.detailCalls != 0 {
+		t.Fatalf("vm_get foreign VM called GetVMDetail %d times, want 0", cloud.detailCalls)
+	}
+
+	vmListTool, ok := r.Lookup("vm_list")
+	if !ok {
+		t.Fatal("vm_list tool missing")
+	}
+	listText, listErr := vmListTool.Handler(context.Background(), nil)
+	if listErr || strings.Contains(listText, foreignVMID) || strings.Contains(listText, "foreign-secret-vm") {
+		t.Fatalf("vm_list leaked foreign VM: err=%v text=%s", listErr, listText)
+	}
+	if !strings.Contains(listText, omittedVMID) {
+		t.Fatalf("vm_list dropped VM with empty project_id: %s", listText)
+	}
+}
+
+type boundHeldGetVMCloud struct {
+	provision.CloudAPI
+	listVMs     []*provision.VM
+	getVMCard   *provision.VM
+	getVMErr    error
+	fips        []*provision.FloatingIP
+	deleteVMs   int
+	deletedFIPs []string
+}
+
+func (*boundHeldGetVMCloud) SetToken(string) {}
+func (*boundHeldGetVMCloud) ListInterfaces(context.Context, string) ([]*provision.Interface, error) {
+	return nil, nil
+}
+func (*boundHeldGetVMCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
+	return nil, nil
+}
+func (c *boundHeldGetVMCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	out := make([]*provision.FloatingIP, 0, len(c.fips))
+	for _, f := range c.fips {
+		cp := *f
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+func (c *boundHeldGetVMCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	for _, f := range c.fips {
+		if f.ID == id {
+			cp := *f
+			return &cp, nil
+		}
+	}
+	return nil, clerrors.New(clerrors.CodeNotFound, "floating IP not found", "")
+}
+func (c *boundHeldGetVMCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
+	c.deletedFIPs = append(c.deletedFIPs, id)
+	for i, f := range c.fips {
+		if f.ID == id {
+			c.fips = append(c.fips[:i], c.fips[i+1:]...)
+			return nil
+		}
+	}
+	return clerrors.New(clerrors.CodeNotFound, "floating IP not found", "")
+}
+func (c *boundHeldGetVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	out := make([]*provision.VM, 0, len(c.listVMs))
+	for _, v := range c.listVMs {
+		cp := *v
+		out = append(out, &cp)
+	}
+	return out, nil
+}
+func (c *boundHeldGetVMCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	if c.getVMErr != nil {
+		return nil, c.getVMErr
+	}
+	if c.getVMCard == nil {
+		return nil, nil
+	}
+	cp := *c.getVMCard
+	return &cp, nil
+}
+func (c *boundHeldGetVMCloud) DeleteVMInProject(context.Context, string, string) error {
+	c.deleteVMs++
+	return nil
+}
+
+func TestDestroy_AllowProjectHeldContinuationChecksGetVMProject(t *testing.T) {
+	const (
+		allowedProj = "00000000-0000-4000-8000-000000000001"
+		foreignProj = "00000000-0000-4000-8000-000000000002"
+		vmID        = "0000a1a1-0000-4000-8000-0000000000f9"
+		fipID       = "0000f1f1-0000-4000-8000-0000000000f9"
+		fipIP       = "203.0.113.55"
+	)
+
+	setup := func(t *testing.T, cloud *boundHeldGetVMCloud) (*Registry, string, string, intent.Intent, []byte) {
+		t.Helper()
+		dir := t.TempDir()
+		statePath := state.DefaultPath(dir)
+		newEng := func() *engine.Engine {
+			var buf bytes.Buffer
+			return &engine.Engine{
+				Config:   config.Config{ProjectID: allowedProj, KeyID: "key-bound-held", Secret: "sec-bound-held"},
+				Auth:     staticToken{},
+				Cloud:    cloud,
+				Printer:  output.NewWithWriter(&buf, output.ModeText, false),
+				StateDir: dir,
+			}
+		}
+		eng := newEng()
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:           vmID,
+			VMID:         vmID,
+			VMName:       "web-p",
+			ProjectID:    allowedProj,
+			VMIP:         fipIP,
+			FloatingIPID: fipID,
+			Status:       "running",
+			CreatedBy:    eng.Maker(),
+			CreatedAt:    time.Now(),
+			UpdatedAt:    time.Now(),
+		})
+		if err := state.Write(statePath, sf); err != nil {
+			t.Fatal(err)
+		}
+		origStateBytes, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		in, err := intent.Open(intent.Dir(dir), intent.Intent{
+			Tool:           "destroy",
+			Target:         "vm_id=" + vmID,
+			ProjectID:      allowedProj,
+			Key:            eng.Maker(),
+			KeyFingerprint: makerFingerprint(eng),
+			Sent:           true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent.Hold(in, history.Outcome{Result: history.Unknown, Kind: "VM", ResourceID: vmID, CleanupPending: true})
+
+		r := New(func(map[string]any) (*engine.Engine, error) { return newEng(), nil })
+		r.SetStateDir(dir)
+		r.SetProjectPolicy(projectscope.New([]string{allowedProj}))
+		return r, dir, statePath, in, origStateBytes
+	}
+
+	assertUnchanged := func(t *testing.T, dir, statePath string, origStateBytes []byte, in intent.Intent, cloud *boundHeldGetVMCloud) {
+		t.Helper()
+		if cloud.deleteVMs != 0 || len(cloud.deletedFIPs) != 0 {
+			t.Fatalf("expected 0 DELETE calls, got vm=%d fips=%v", cloud.deleteVMs, cloud.deletedFIPs)
+		}
+		gotStateBytes, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotStateBytes, origStateBytes) {
+			t.Fatalf("state.json was modified:\nbefore: %s\nafter:  %s", origStateBytes, gotStateBytes)
+		}
+		pending := intent.Pending(intent.Dir(dir))
+		if len(pending) != 1 || pending[0].ID != in.ID || !pending[0].Held {
+			t.Fatalf("expected Held receipt %s unchanged, got %+v", in.ID, pending)
+		}
+		j, err := history.ReadAll(history.DirOf(intent.Dir(dir)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		liveUnknown := false
+		for _, l := range history.LiveByProject(j.Lines) {
+			if l.IntentID == in.ID && l.Outcome == history.Unknown {
+				liveUnknown = true
+			}
+		}
+		if !liveUnknown {
+			t.Fatalf("expected history.Unknown to remain live for %s, got %+v", in.ID, j.Lines)
+		}
+		for _, l := range j.Lines {
+			if l.IntentID == in.ID && (l.Outcome == history.Deleted || l.Outcome == history.AlreadyDeleted) {
+				t.Fatalf("unexpected terminal delete line %s for %s: %+v", l.Outcome, in.ID, j.Lines)
+			}
+		}
+	}
+
+	foreignCard := &provision.VM{
+		ID:         vmID,
+		ProjectID:  " " + foreignProj + " ",
+		Name:       "foreign-secret-vm",
+		Status:     "running",
+		FloatingIP: "198.51.100.99",
+	}
+
+	for _, tc := range []struct {
+		name      string
+		listVMs   []*provision.VM
+		getVMCard *provision.VM
+		wantCode  string
+		leaks     []string
+	}{
+		{
+			name:      "foreign_getvm_with_foreign_list_row_returns_NOT_FOUND",
+			listVMs:   []*provision.VM{foreignCard},
+			getVMCard: foreignCard,
+			wantCode:  clerrors.CodeNotFound,
+			leaks:     []string{"foreign-secret-vm", foreignProj, "198.51.100.99", "live VM", "активную ВМ", stateReadErrorField, boundAbsentConfirmedField},
+		},
+		{
+			name:      "foreign_getvm_with_empty_list_returns_NOT_FOUND",
+			listVMs:   nil,
+			getVMCard: foreignCard,
+			wantCode:  clerrors.CodeNotFound,
+			leaks:     []string{"foreign-secret-vm", foreignProj, "198.51.100.99", "live VM", "активную ВМ", stateReadErrorField, boundAbsentConfirmedField},
+		},
+		{
+			name:    "own_project_getvm_matching_project_id_returns_API_ERROR",
+			listVMs: nil,
+			getVMCard: &provision.VM{
+				ID:        vmID,
+				ProjectID: allowedProj,
+				Name:      "web-p",
+				Status:    "running",
+			},
+			wantCode: clerrors.CodeAPIError,
+			leaks:    []string{stateReadErrorField, boundAbsentConfirmedField},
+		},
+		{
+			name:    "own_project_getvm_empty_project_id_returns_API_ERROR",
+			listVMs: nil,
+			getVMCard: &provision.VM{
+				ID:     vmID,
+				Name:   "web-p",
+				Status: "running",
+			},
+			wantCode: clerrors.CodeAPIError,
+			leaks:    []string{stateReadErrorField, boundAbsentConfirmedField},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &boundHeldGetVMCloud{
+				listVMs:   tc.listVMs,
+				getVMCard: tc.getVMCard,
+				fips: []*provision.FloatingIP{
+					{ID: fipID, Name: "evo-web-p", IPAddress: fipIP, State: "available"},
+				},
+			}
+			r, dir, statePath, in, origStateBytes := setup(t, cloud)
+			destroyTool, ok := r.Lookup("destroy")
+			if !ok {
+				t.Fatal("destroy tool missing")
+			}
+
+			for _, call := range []struct {
+				label string
+				args  map[string]any
+			}{
+				{label: "preview", args: map[string]any{"vm_id": vmID}},
+				{label: "confirmed", args: map[string]any{"vm_id": vmID, "confirmed": true}},
+			} {
+				text, isErr := destroyTool.Handler(context.Background(), call.args)
+				var out map[string]any
+				if !isErr || json.Unmarshal([]byte(text), &out) != nil || out["reason"] != tc.wantCode {
+					t.Fatalf("%s: got isErr=%v text=%s, want reason=%s", call.label, isErr, text, tc.wantCode)
+				}
+				for _, leak := range tc.leaks {
+					if strings.Contains(text, leak) {
+						t.Fatalf("%s: response leaked %q: %s", call.label, leak, text)
+					}
+				}
+				assertUnchanged(t, dir, statePath, origStateBytes, in, cloud)
+			}
+		})
+	}
+
+	t.Run("getvm_404_continues_deferred_cleanup", func(t *testing.T) {
+		cloud := &boundHeldGetVMCloud{
+			listVMs:  nil,
+			getVMErr: clerrors.New(clerrors.CodeVMNotFound, "vm not found", ""),
+			fips: []*provision.FloatingIP{
+				{ID: fipID, Name: "evo-web-p", IPAddress: fipIP, State: "available"},
+			},
+		}
+		r, dir, statePath, in, _ := setup(t, cloud)
+		destroyTool, ok := r.Lookup("destroy")
+		if !ok {
+			t.Fatal("destroy tool missing")
+		}
+
+		prevText, _ := destroyTool.Handler(context.Background(), map[string]any{"vm_id": vmID})
+		var prev map[string]any
+		if json.Unmarshal([]byte(prevText), &prev) != nil || prev["status"] != "confirmation_required" {
+			t.Fatalf("preview on 404 want confirmation_required, got text=%s", prevText)
+		}
+
+		text, isErr := destroyTool.Handler(context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		var out map[string]any
+		if isErr || json.Unmarshal([]byte(text), &out) != nil || out["status"] != "already_deleted" || out["cleanup_pending"] == true {
+			t.Fatalf("confirmed on 404 want already_deleted without cleanup_pending, got err=%v text=%s", isErr, text)
+		}
+		if cloud.deleteVMs != 0 || !slices.Equal(cloud.deletedFIPs, []string{fipID}) {
+			t.Fatalf("confirmed on 404 deletes: vm=%d fips=%v, want vm=0 fips=[%s]", cloud.deleteVMs, cloud.deletedFIPs, fipID)
+		}
+		sfAfter, err := state.Read(statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sfAfter.FindDeployment(vmID) != nil {
+			t.Fatalf("expected deployment %s retired from state.json, got %+v", vmID, sfAfter.Deployments)
+		}
+		if pending := intent.Pending(intent.Dir(dir)); len(pending) != 0 {
+			t.Fatalf("expected Held receipt %s closed after 404 continuation, got %+v", in.ID, pending)
+		}
+		j, err := history.ReadAll(history.DirOf(intent.Dir(dir)), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range history.LiveByProject(j.Lines) {
+			if l.IntentID == in.ID {
+				t.Fatalf("expected %s settled in history, got live %+v", in.ID, l)
+			}
+		}
+	})
 }
