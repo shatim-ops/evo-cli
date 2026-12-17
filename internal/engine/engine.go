@@ -79,6 +79,9 @@ type Engine struct {
 	// (FB171-4: two readings of the clock gave the record one answer and
 	// the caller another).
 	decided bool
+	// mcp records whether the running Deploy was invoked over MCP rather than
+	// the CLI so post-VM failure hints name the caller's own commands.
+	mcp bool
 }
 
 // DeployTarget pins the approved deploy action, project, target identity,
@@ -146,6 +149,9 @@ type DeployOptions struct {
 	// known (before persisting deployment state on create, and after consent on
 	// update) so an intent receipt keeps the VM link even on SIGKILL.
 	OnVMAccepted func(ctx context.Context, vmID string) error
+	// MCP marks a call invoked via MCP (stdio/HTTP) so recovery hints name MCP
+	// tools instead of CLI commands.
+	MCP bool
 }
 
 // EnsureSSHKey fills SSHKeyPEM/SSHPubKey from SSHKeyLoader unless they are

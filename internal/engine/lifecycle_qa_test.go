@@ -162,7 +162,7 @@ func TestAssignFloatingIP_LostResponseRecoversFIPByName(t *testing.T) {
 		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
 			return []*provision.FloatingIP{
 				{ID: "fip-other", Name: "fip-vm-0", IPAddress: "198.51.100.1"},
-				{ID: "fip-made", Description: attempt, Name: "fip-vm-1", IPAddress: "198.51.100.2", State: "in_use"},
+				{ID: "fip-made", Description: attempt, Name: "fip-vm-1", IPAddress: "198.51.100.2", State: "in_use", VM: json.RawMessage(`{"id":"vm-1"}`)},
 			}, nil
 		},
 	}

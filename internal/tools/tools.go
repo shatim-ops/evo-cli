@@ -1879,6 +1879,7 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 				Yes:                 true, // confirmed above
 				Cidr:                stringArg(args, "cidr"),
 				OnVMAccepted:        recordAcceptedDeployVM,
+				MCP:                 callerOf(ctx) == nil,
 			}
 			// The budget of an MCP call (D69): what goes on past it is
 			// answered as it is, the stages on the VM go on (vmstage).
@@ -1941,10 +1942,12 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 	if fields == nil {
 		fields = map[string]any{}
 	}
-	if fields["deployment"] == nil && !(s.projectBound && clierrors.Reason(err) == clierrors.CodeNotFound) {
+	reason := clierrors.Reason(err)
+	hideOtherProject := s.projectBound && (reason == clierrors.CodeNotFound || reason == clierrors.CodeConfigInvalid)
+	if fields["deployment"] == nil && !hideOtherProject {
 		if sf, readErr := eng.ReadDeploymentView(); readErr == nil {
 			rec := sf.ActiveComposeDeployment()
-			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && rec.ProjectID == eng.Config.ProjectID)) {
+			if rec != nil && (!s.projectBound || (rec.ProjectID != "" && projectscope.Canonical(rec.ProjectID) == projectscope.Canonical(eng.Config.ProjectID))) {
 				shown := *rec
 				if s.projectBound {
 					shown.ComposePath = ""
@@ -1953,7 +1956,69 @@ func (s *Registry) deployRefusal(eng *engine.Engine, err error, fields map[strin
 			}
 		}
 	}
-	return errAnswer(err, deployFields(err, fields))
+	out := deployFields(err, fields)
+	if !hideOtherProject {
+		if existing, _ := out["vm_id"].(string); existing == "" {
+			if rec, ok := out["deployment"].(*state.DeploymentRecord); ok && rec != nil && rec.VMID != "" {
+				out["vm_id"] = rec.VMID
+			} else if reason != clierrors.CodeStateCorrupted {
+				if vmID := s.uniqueSavedPlanVMID(eng); vmID != "" {
+					out["vm_id"] = vmID
+				}
+			}
+		}
+	}
+	if hideOtherProject {
+		delete(out, "vm_id")
+	}
+	return errAnswer(err, out)
+}
+
+func (s *Registry) uniqueSavedPlanVMID(eng *engine.Engine) string {
+	if eng == nil || eng.StateDir == "" || eng.Config.ProjectID == "" {
+		return ""
+	}
+	if sf, readErr := eng.ReadDeploymentView(); readErr != nil || (sf != nil && len(sf.ActiveDeployments()) > 0) {
+		return ""
+	}
+	wantProject := projectscope.Canonical(eng.Config.ProjectID)
+	if wantProject == "" {
+		return ""
+	}
+	if s.projectBound && !s.admitStoredProject(wantProject) {
+		return ""
+	}
+	admits := func(p string) bool {
+		if p == "" || projectscope.Canonical(p) != wantProject {
+			return false
+		}
+		return !s.projectBound || s.admitStoredProject(p)
+	}
+	plans, err := deployplan.ListContinuationPlans(eng.StateDir, admits)
+	if err != nil {
+		return ""
+	}
+	now := time.Now()
+	var vmID string
+	count := 0
+	for _, p := range plans {
+		if p == nil || p.ExpiresAt.IsZero() || now.After(p.ExpiresAt) {
+			continue
+		}
+		id, _, ok := p.ConfirmedCreatedVM()
+		if !ok || !isUUID(id) {
+			continue
+		}
+		count++
+		if count > 1 {
+			return ""
+		}
+		vmID = id
+	}
+	if count != 1 {
+		return ""
+	}
+	return vmID
 }
 
 // deployPortsOnlyFromGroups puts into the answer of deploy the ports the
@@ -2098,6 +2163,7 @@ func (s *Registry) deployAnswer(ctx context.Context, args map[string]any, eng *e
 }
 
 func (s *Registry) deployAnswerWithOptions(ctx context.Context, args map[string]any, eng *engine.Engine, requireToken bool) (string, error) {
+	eng.SetMCP(callerOf(ctx) == nil)
 	will := withProject(previewArgs(args, "compose_file", "flavor", "region", "image_id", "disk_size", "force"),
 		firstNonEmptyStr(stringArg(args, "project_id"), s.projectID(ctx)))
 	if s.projectBound && filepath.IsAbs(stringArg(args, "compose_file")) {
@@ -2172,16 +2238,26 @@ func (s *Registry) deployAnswerWithOptions(ctx context.Context, args map[string]
 			return "", err
 		}
 		if !u.Unchanged {
+			if rec.Status != "creating" {
+				if err := eng.VerifyDeployFloatingIP(ctx, &rec); err != nil {
+					return "", err
+				}
+				if rec.FloatingIPID != "" {
+					answer["creates"] = []string{}
+				}
+			}
 			ports, err := eng.UpdatePortPreview(ctx, u, stringArg(args, "cidr"), s.projectBound)
 			if err != nil {
 				return "", err
 			}
 			answer["port_rules"] = ports
-			if probed, reach := eng.ReachSSH(ctx, rec.VMIP); probed {
-				answer["ssh_reachable"] = reach == nil
-				if reach != nil {
-					answer["ssh_probe_error"] = engine.SSHProbeClass(reach)
-					answer["warnings"] = []string{engine.SSHUnreachable(rec.VMIP, reach)}
+			if rec.Status != "creating" {
+				if probed, reach := eng.ReachSSH(ctx, rec.VMIP); probed {
+					answer["ssh_reachable"] = reach == nil
+					if reach != nil {
+						answer["ssh_probe_error"] = engine.SSHProbeClass(reach)
+						answer["warnings"] = []string{engine.SSHUnreachable(rec.VMIP, reach)}
+					}
 				}
 			}
 		}
@@ -2322,6 +2398,7 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 		Region:              eng.Config.Region,
 		Force:               force,
 		NonInteractive:      c.NonInteractive,
+		Yes:                 c.Yes,
 		DryRun:              c.DryRun,
 		Cidr:                stringArg(args, "cidr"),
 		OnVMAccepted:        recordAcceptedDeployVM,
@@ -2372,6 +2449,14 @@ func deployFields(err error, fields map[string]any) map[string]any {
 	}
 	var ce *clierrors.CLIError
 	if stderrors.As(err, &ce) {
+		if status, _ := ce.Details["status"].(string); status == "partial" {
+			add("status", status)
+		}
+		if id, _ := ce.Details["vm_id"].(string); isUUID(id) {
+			if existing, _ := fields["vm_id"].(string); existing == "" {
+				add("vm_id", id)
+			}
+		}
 		if out, _ := ce.Details["output"].(string); out != "" {
 			add("output", out)
 		}
@@ -2428,7 +2513,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	// answers, so the plan refuses it before the question (dogfood 1.2.0).
 	eng, err := s.engineFor(ctx, overrides)
 	if err == nil && eng == nil {
-		err = stderrors.New("engine unavailable")
+		err = stderrors.New(i18n.T("engine unavailable", "движок недоступен"))
 	}
 	if err != nil {
 		return nil, err
@@ -2480,7 +2565,7 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 			return answered(ans, true), nil
 		}
 		if boundID != "" {
-			return nil, continuedVMNotFoundError("provision", boundID)
+			return nil, continuedVMGoneError("provision", boundID, callerOf(ctx) != nil)
 		}
 	}
 	preview := provisionPreview(eng.Config, zone, args)
@@ -2511,7 +2596,11 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	if vm != nil {
 		status := provisionStatus(vm.Status)
-		answer["adopts"] = map[string]any{"vm_id": rec.VMID, "vm_status": status}
+		adopts := map[string]any{"vm_id": rec.VMID, "vm_status": status}
+		if fipID := strings.TrimSpace(rec.FloatingIPID); fipID != "" {
+			adopts["floating_ip_id"] = fipID
+		}
+		answer["adopts"] = adopts
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
 			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
 	}
@@ -2631,8 +2720,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	if err != nil {
 		return errResult(err), true
 	}
-	if adopted == nil && boundID != "" {
-		return errResult(continuedVMNotFoundError("provision", boundID)), true
+	if boundID != "" && (adopted == nil || adoptRec == nil || !sameResourceID(adopted.ID, boundID)) {
+		return errResult(continuedVMGoneError("provision", boundID, callerOf(ctx) != nil)), true
 	}
 	if adopted != nil && adopted.Name != "" && stringArg(args, "name") == "" {
 		vmName = adopted.Name
@@ -2707,7 +2796,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		return errResult(fmt.Errorf(i18n.T("list subnets: %w", "список подсетей: %w"), err)), true
 	}
 	if len(subnets) == 0 {
-		return errResult(fmt.Errorf("no subnets in project — cannot attach a network interface")), true
+		return errResult(fmt.Errorf("%s", i18n.T("no subnets in project — cannot attach a network interface", "в проекте нет подсетей — невозможно подключить сетевой интерфейс"))), true
 	}
 	// subnet_id as given; else the zone's main subnet, then a routed one
 	// (provision.PickSubnet, as deploy). A subnet the project does not
@@ -2884,63 +2973,98 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// missing from the state is billed and destroy cannot find it.
 	// ports holds what sgrules.Open recorded (the group, the ports, the
 	// rules it created): destroy deletes those rules.
+	expectedVMIP := ""
+	if adoptRec != nil {
+		expectedVMIP = adoptRec.ExpectedPublicIP()
+	}
 	var ports state.DeploymentRecord
-	saveState := func(vmID, status, publicIP string) error {
+	saveState := func(vmID, status, publicIP string, fipUnconfirmed bool) error {
 		return state.Update(statePath, stateLockWait, func(sf *state.File) error {
 			recordProject := projectID
-			if old := sf.FindDeployment(vmID); s.projectBound && old != nil {
-				if !sameCallProject(ctx, old.ProjectID, projectID) {
-					return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+			var prevUnconfirmed bool
+			var prevExpectedIP string
+			var prevFIPID string
+			if old := sf.FindDeployment(vmID); old != nil {
+				if s.projectBound {
+					if !sameCallProject(ctx, old.ProjectID, projectID) {
+						return clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Cannot update the saved deployment.", "Не удалось обновить сохранённое развёртывание."), "")
+					}
+					recordProject = old.ProjectID
 				}
-				recordProject = old.ProjectID
+				prevUnconfirmed = old.FloatingIPUnconfirmed
+				prevExpectedIP = old.ExpectedPublicIP()
+				prevFIPID = old.FloatingIPID
+			}
+			if prevExpectedIP == "" {
+				prevExpectedIP = expectedVMIP
+			}
+			effectiveFIPID := firstNonEmptyStr(fipID, prevFIPID)
+			// Keep FloatingIPUnconfirmed=true from the moment a FloatingIPID or
+			// expected IP is recorded through cutShort, timeout, cancellation, and
+			// adoption, clearing it only after positive binding confirmation.
+			unconfirmed := (effectiveFIPID != "" || prevExpectedIP != "") && (fipUnconfirmed || (prevUnconfirmed && publicIP == ""))
+			savedExpectedIP := ""
+			if unconfirmed || publicIP == "" {
+				savedExpectedIP = prevExpectedIP
 			}
 			rec := state.DeploymentRecord{
-				ID:                 vmID,
-				VMID:               vmID,
-				VMIP:               publicIP,
-				VMName:             vmName,
-				CreatedBy:          eng.Maker(),
-				Source:             state.SourceProvision,
-				ProjectID:          recordProject,
-				VMFlavor:           flavorID,
-				Region:             region,
-				SSHUser:            sshUser,
-				SSHKeyFingerprint:  localKeyFingerprint,
-				Status:             status,
-				FloatingIPID:       fipID,
-				SecurityGroupID:    ports.SecurityGroupID,
-				SecurityGroupPorts: ports.SecurityGroupPorts,
-				OpenedRules:        ports.OpenedRules,
-				CreatedAt:          createdAt,
-				UpdatedAt:          time.Now(),
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMIP:                  publicIP,
+				ExpectedVMIP:          savedExpectedIP,
+				VMName:                vmName,
+				CreatedBy:             eng.Maker(),
+				Source:                state.SourceProvision,
+				ProjectID:             recordProject,
+				VMFlavor:              flavorID,
+				Region:                region,
+				SSHUser:               sshUser,
+				SSHKeyFingerprint:     localKeyFingerprint,
+				Status:                status,
+				FloatingIPID:          effectiveFIPID,
+				FloatingIPUnconfirmed: unconfirmed,
+				SecurityGroupID:       ports.SecurityGroupID,
+				SecurityGroupPorts:    ports.SecurityGroupPorts,
+				OpenedRules:           ports.OpenedRules,
+				CreatedAt:             createdAt,
+				UpdatedAt:             time.Now(),
 			}
 			rec.SetVMAccessID(access.fileID)
 			sf.UpsertDeployment(rec)
 			return nil
 		})
 	}
+	cli := callerOf(ctx) != nil
 	// notInState is the sentence an answer gets when saveState failed.
 	notInState := func(vmID string, err error) string {
 		if err == nil {
 			return ""
 		}
 		if s.projectBound {
-			return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
-				" Не удалось сохранить состояние. Проверьте ВМ %s по ID через vm_get и попросите оператора восстановить запись перед повтором.", quoteCloud(vmID))
+			if isUUID(vmID) {
+				return i18n.Tf(" The state file could not be saved. Check VM %s by ID with vm_get and ask the operator to recover its state before retrying.",
+					" Не удалось сохранить состояние. Проверьте ВМ %[1]s командой evo vm get %[1]s и попросите оператора восстановить запись перед повтором.", vmID)
+			}
+			return i18n.Tf(" The state file could not be saved. Find VM %s with vm_list (or evo vm list) and ask the operator to recover its state before retrying.",
+				" Не удалось сохранить состояние. Найдите ВМ %s через evo vm list и попросите оператора восстановить запись перед повтором.", quoteCloud(vmID))
 		}
 		if recorded, _ := recordedVM(statePath, vmID); recorded {
 			return i18n.Tf(" WARNING: the state file could not be updated (%v); an earlier record for VM %s remains in the state and may lack its final status, IP or opened ports; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
 				" Не удалось обновить файл состояния (%v). В файле состояния осталась прежняя запись о ВМ %s без итогового статуса, IP или открытых портов. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
 		}
+		if cli {
+			return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and evo destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
+				" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому evo destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
+		}
 		return i18n.Tf(" WARNING: the state file could not be saved (%v), so VM %s is NOT in the state and destroy will not find it by this folder; whether and when to delete it (by its id, or in the Cloud.ru console) — ask the person.",
-			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
+			" Не удалось сохранить файл состояния (%v). Запись о ВМ %s отсутствует, поэтому evo destroy из этой папки её не найдёт. Спросите человека, нужно ли удалить ВМ по ID или в консоли Cloud.ru.", err, quoteCloud(vmID))
 	}
 
 	vm := adopted
 	if vm != nil {
 		pp.StepDone(i18n.Tf("VM %s (id %s), which an earlier call left creating, is adopted: no second VM", "ВМ %s (id %s), которую оставил создаваться прошлый вызов, подхвачена: второй ВМ не будет", vmName, quoteCloud(vm.ID)))
 	} else if boundID != "" {
-		return errResult(continuedVMNotFoundError("provision", boundID)), true
+		return errResult(continuedVMGoneError("provision", boundID, callerOf(ctx) != nil)), true
 	} else {
 		createStart := time.Now()
 		removeFile = false
@@ -2956,15 +3080,17 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			// made for this call is released (release audit, L-01).
 			fipErr := eng.ReleaseBootFIP(bootFIP, projectID)
 			if provision.IsNameTaken(err) {
+				hint := i18n.Tf("Check that VM with vm_get %s (or vm_list); pass another name.",
+					"Проверьте её: evo vm get %s — если это ВМ прерванного запуска, она ещё создаётся; иначе укажите другое имя.", vmName)
+				if cli {
+					hint = i18n.Tf("Check that VM with evo vm get %s (or evo vm list); pass another name.",
+						"Проверьте её: evo vm get %s — если это ВМ прерванного запуска, она ещё создаётся; иначе укажите другое имя.", vmName)
+				}
 				return fipLeftAnswer(clierrors.Wrap(clierrors.CodeUsage,
 					i18n.Tf("a VM named %s already exists in this project (Cloud.ru answered 409); no VM was created", "ВМ с именем %s в проекте уже есть (Cloud.ru ответил 409); ВМ не создана", vmName),
-					// The Russian hint is the CLI's (MCP speaks English, D6): a
-					// repeat after Ctrl-C lands here, and the VM is the one the
-					// interrupted run is still creating.
-					i18n.Tf("Check that VM with vm_get %s (or vm_list); pass another name.",
-						"Проверьте её: evo vm get %s — если это ВМ прерванного запуска, она ещё создаётся; иначе укажите другое имя.", vmName), err), bootFIP, fipErr, ""), true
+					hint, err), bootFIP, fipErr, "", cli), true
 			}
-			return fipLeftAnswer(vmCreateError(err, req.SecretMetadata), bootFIP, fipErr, ""), true
+			return fipLeftAnswer(vmCreateError(err, req.SecretMetadata), bootFIP, fipErr, "", cli), true
 		}
 		if err != nil {
 			// The VM can exist although the call failed (HTTP 408, 5xx, timeout,
@@ -2972,10 +3098,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			// An empty or unreadable list does not prove the VM was not created,
 			// so never release the boot FIP while the outcome is unknown.
 			if found, _ := provision.FindCreatedVMChecked(ctx, eng.Cloud, projectID, vmName, createStart, req.Description); found != nil && !echoesVMPassword(found.ID, imgMeta, filled) {
-				serr := saveState(found.ID, "creating", "")
+				serr := saveState(found.ID, "creating", "", true)
 				pp.Hint(vmLeftNote(found.ID, ""))
-				msg := i18n.Tf("VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", quoteCloud(found.ID), notInState(found.ID, serr))
+				msg := provisionLostOrInterruptedMsg(cli, found.ID, notInState(found.ID, serr), true)
 				reason := clierrors.CodeAPIError
 				if stderrors.Is(err, context.Canceled) {
 					reason = clierrors.ReasonInterrupted
@@ -2987,14 +3112,14 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			if access.fileID != "" {
 				createErr = unknownVMCreateError(err)
 			}
-			return fipRetainedAnswer(createErr, bootFIP, access.fileID), true
+			return fipRetainedAnswer(createErr, bootFIP, access.fileID, cli), true
 		}
 		// Recorded at once, as the CLI deploy does: a hard stop during the wait
 		// below (kill, OOM) must not leave the VM and its boot FIP billed with no
 		// record (QA r3 R5). The later saves update it.
 		vm = created
 		recordErr := recordAcceptedVM(ctx, vm.ID)
-		_ = saveState(vm.ID, "creating", "")
+		_ = saveState(vm.ID, "creating", "", true)
 		if recordErr != nil {
 			msg := i18n.Tf("VM %s was created, but its ID could not be saved for recovery. Check the VM by ID before retrying.",
 				"ВМ %s создана, но сохранить её ID для восстановления не удалось. Проверьте ВМ по ID перед повторным вызовом.", quoteCloud(vm.ID))
@@ -3011,11 +3136,10 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// interrupted answers a cancelled call (client gone, notifications/
 	// cancelled, server stopping): the VM exists and is billed, so the
 	// answer names it, and the state has it.
-	interrupted := func(publicIP string) (string, bool) {
-		serr := saveState(vm.ID, "creating", publicIP)
+	interrupted := func(publicIP string, fipUnconfirmed bool) (string, bool) {
+		serr := saveState(vm.ID, "creating", publicIP, fipUnconfirmed)
 		pp.Hint(vmLeftNote(vm.ID, ""))
-		msg := i18n.Tf("VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get before deciding whether to delete it.%[2]s",
-			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её через evo vm get перед решением об удалении.%[2]s", quoteCloud(vm.ID), notInState(vm.ID, serr))
+		msg := provisionLostOrInterruptedMsg(cli, vm.ID, notInState(vm.ID, serr), false)
 		return errAnswer(clierrors.Wrap(clierrors.ReasonInterrupted, msg, "", context.Canceled),
 			leftFields(map[string]any{})), true
 	}
@@ -3055,8 +3179,8 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	vmStatus := "creating"
 	// cutShort is the answer of a call the budget ended: the VM as it is.
 	cutShort := func() (string, bool) {
-		serr := saveState(vm.ID, "creating", "")
-		return toJSON(provisionCreating(args, vm.ID, vmName, vmStatus, access, int(clock.Since(started).Seconds()), notInState(vm.ID, serr))), false
+		serr := saveState(vm.ID, "creating", "", true)
+		return toJSON(provisionCreating(args, vm.ID, vmName, vmStatus, access, int(clock.Since(started).Seconds()), notInState(vm.ID, serr), cli)), false
 	}
 
 	for {
@@ -3069,17 +3193,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			return cutShort()
 		case <-deadline:
 			// Billed whatever its state: keep it where destroy finds it.
-			serr := saveState(vm.ID, "creating", "")
+			serr := saveState(vm.ID, "creating", "", true)
 			pp.Hint(vmLeftNote(vm.ID, "") + i18n.T("; to wait longer next time: CLOUDRU_TIMEOUT (seconds)", "; ждать дольше: CLOUDRU_TIMEOUT (в секундах)"))
 			saved := ""
 			if serr == nil {
 				saved = i18n.T(", and it is recorded in the state", ". Запись о ВМ сохранена в файле состояния")
 			}
-			msg := i18n.T(
-				fmt.Sprintf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
-					quoteCloud(vm.ID), pollTimeout, saved, notInState(vm.ID, serr)),
-				fmt.Sprintf("ВМ %s не стала активной за %s. Создание продолжается, ВМ оплачивается%s. Проверьте её через evo vm get. Спросите человека, нужно ли %s. Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%s",
-					quoteCloud(vm.ID), pollTimeout, saved, vmDeleteHintRU(vm.ID), notInState(vm.ID, serr)))
+			msg := provisionTimeoutMsg(cli, vm.ID, pollTimeout, saved, notInState(vm.ID, serr))
 			return errAnswer(stderrors.New(msg), leftFields(map[string]any{"status": "timeout"})), true
 		case <-wait.C():
 			wait.Show()
@@ -3112,7 +3232,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if _, lost := floatingip.AsLost(err); lost {
 						// No second address: the VM is recorded, the call
 						// stops with what may be billed (D107).
-						serr := saveState(vm.ID, "provisioned", "")
+						serr := saveState(vm.ID, "provisioned", "", true)
 						fields := leftFields(s.addressFields(err, werr))
 						msg := i18n.Tf("VM %s is active and billed. The floating IP create did not return an address. Check the VM and its addresses.%s",
 							"ВМ %s работает и оплачивается. Запрос создания плавающего IP не вернул адрес. Проверьте ВМ и её адреса.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))
@@ -3121,8 +3241,28 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					}
 					publicIP, fipID, fipErr = ip, id, err
 				}
+				if fipErr == nil && !noPublicIP && expectedVMIP != "" {
+					validWant, ok := provision.ConfirmedIPAddress(expectedVMIP)
+					if !ok {
+						fipErr = clierrors.New(clierrors.CodeAPIError,
+							i18n.Tf("recorded public IP %q for VM %s is invalid",
+								"записанный публичный IP %q для ВМ %s некорректен", expectedVMIP, quoteCloud(vm.ID)),
+							"")
+						publicIP = ""
+					} else if publicIP != "" && strings.TrimSpace(publicIP) != validWant {
+						fipErr = clierrors.New(clierrors.CodeAPIError,
+							i18n.Tf("floating IP %[1]s reports public IP %[2]s instead of recorded %[3]s for VM %[4]s",
+								"floating IP %[1]s сообщает публичный IP %[2]s вместо записанного %[3]s для ВМ %[4]s",
+								quoteCloud(fipID), quoteCloud(publicIP), quoteCloud(validWant), quoteCloud(vm.ID)),
+							"")
+						publicIP = ""
+					}
+				}
 				if ctx.Err() != nil {
-					return interrupted(publicIP)
+					if fipErr != nil {
+						publicIP = ""
+					}
+					return interrupted(publicIP, fipErr != nil || publicIP == "")
 				}
 				if readCtx.Err() != nil {
 					// The budget ended the wait for the address: the
@@ -3147,7 +3287,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					portsNote = res.Note()
 					engine.ShowOpenedPorts(pp, res, &ports, firstNonEmptyStr(sgName, sgIDs[0]))
 				}
-				if serr := saveState(vm.ID, "running", publicIP); serr != nil {
+				if serr := saveState(vm.ID, "running", publicIP, fipErr != nil || (fipID != "" && publicIP == "")); serr != nil {
 					return errAnswer(stderrors.New(i18n.Tf("VM %s is active and billed.%s", "ВМ %s работает и оплачивается.%s", quoteCloud(vm.ID), notInState(vm.ID, serr))),
 						leftFields(map[string]any{"vm_ip": publicIP})), true
 				}
@@ -3212,10 +3352,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				}
 				if fipErr != nil {
 					if len(filled.Sensitive) > 0 {
-						reason, _, _ := errReason(fipErr, nil)
-						fipErr = clierrors.New(reason, i18n.T("address attachment failed", "не удалось привязать адрес"), "")
+						fipErr = clierrors.New(clierrors.CodeAPIError, i18n.T("address attachment failed", "не удалось привязать адрес"), "")
 					}
-					return provisionNoPublicIP(res, vm.ID, fipID, fipErr), true
+					return provisionNoPublicIP(cli, res, vm.ID, fipID, fipErr), true
 				}
 				// Only when it was: an attach that failed is the answer above.
 				if !noPublicIP && bootFIP == nil {
@@ -3238,24 +3377,155 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				if bootFIP != nil {
 					ip = bootFIP.IPAddress
 				}
-				serr := saveState(vm.ID, "error", ip)
+				serr := saveState(vm.ID, "error", ip, true)
 				pp.Hint(vmLeftNote(vm.ID, vmStatus))
 				fipNote := ""
 				if fipID != "" {
-					fipNote = i18n.Tf(" Its floating IP %s is attached and billed too; a destroy of the VM releases it — ask the person before deleting.",
-						" Плавающий IP %s тоже привязан и оплачивается. При удалении ВМ адрес освобождается. Подтвердите удаление у пользователя.", ip)
+					fipDisplay := addrLabel(ip, fipID)
+					fipNote = i18n.Tf(" Floating IP %s was reserved and may also be billed, but its binding to the VM is unconfirmed; when deleting the VM, evo will re-verify ownership in the cloud before releasing it (otherwise inspect it manually) — ask the person before deleting.",
+						" Floating IP %s был зарезервирован и может тарифицироваться, но его привязка к ВМ не подтверждена; при удалении ВМ evo перепроверит принадлежность адреса в облаке перед освобождением (иначе его нужно проверить вручную). Подтвердите удаление у пользователя.", fipDisplay)
 				}
-				return errAnswer(stderrors.New(i18n.T(
-					fmt.Sprintf("VM %[1]s entered state %[2]s. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
-						quoteCloud(vm.ID), quoteCloud(vmStatus), fipNote, notInState(vm.ID, serr)),
-					fmt.Sprintf("ВМ %s перешла в состояние %s. Проверьте её и спросите человека, нужно ли %s.%s%s",
-						quoteCloud(vm.ID), quoteCloud(vmStatus), vmDeleteHintRU(vm.ID), fipNote, notInState(vm.ID, serr)))),
+				return errAnswer(stderrors.New(provisionFailedMsg(cli, vm.ID, vmStatus, fipNote, notInState(vm.ID, serr))),
 					leftFields(map[string]any{"floating_ip_id": fipID})), true
 			}
 		case <-ctx.Done():
-			return interrupted("")
+			return interrupted("", true)
 		}
 	}
+}
+
+// safeVMID keeps a UUID bare for display and quotes any non-UUID cloud value.
+func safeVMID(vmID string) string {
+	if isUUID(vmID) {
+		return vmID
+	}
+	return quoteCloud(vmID)
+}
+
+// provisionLostOrInterruptedMsg formats the billed-VM error when create's
+// response was lost or waiting was cancelled. A non-UUID cloud ID is quoted
+// and never placed into a copyable command.
+func provisionLostOrInterruptedMsg(cli bool, vmID, notInState string, lostCreate bool) string {
+	if lostCreate {
+		if isUUID(vmID) {
+			if cli {
+				return i18n.Tf(
+					"VM %[1]s was found after the create response was lost. It is billed. Check it with evo vm get %[1]s and ask the person whether to delete it (evo vm delete %[1]s).%[2]s",
+					"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
+					vmID, notInState,
+				)
+			}
+			return i18n.Tf(
+				"VM %[1]s was found after the create response was lost. It is billed. Check it with vm_get and ask the person whether to delete it (destroy vm_id %[1]s).%[2]s",
+				"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
+				vmID, notInState,
+			)
+		}
+		if cli {
+			return i18n.Tf(
+				"VM %[1]s was found after the create response was lost. It is billed. Check the VM list in this project with evo vm list and ask the person whether to delete it.%[2]s",
+				"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+				quoteCloud(vmID), notInState,
+			)
+		}
+		return i18n.Tf(
+			"VM %[1]s was found after the create response was lost. It is billed. Check the VM list in this project with vm_list (or evo vm list) and ask the person whether to delete it.%[2]s",
+			"После потери ответа на создание найдена ВМ %[1]s. Она оплачивается. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+			quoteCloud(vmID), notInState,
+		)
+	}
+	if isUUID(vmID) {
+		if cli {
+			return i18n.Tf(
+				"VM %[1]s was created, but VM creation was interrupted. It is billed. Check it with evo vm get %[1]s and ask the person whether to delete it (evo vm delete %[1]s).%[2]s",
+				"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
+				vmID, notInState,
+			)
+		}
+		return i18n.Tf(
+			"VM %[1]s was created, but provision was interrupted. It is billed. Check it with vm_get and ask the person whether to delete it (destroy vm_id %[1]s).%[2]s",
+			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, нужно ли удалить ВМ (evo vm delete %[1]s).%[2]s",
+			vmID, notInState,
+		)
+	}
+	if cli {
+		return i18n.Tf(
+			"VM %[1]s was created, but VM creation was interrupted. It is billed. Check the VM list in this project with evo vm list and ask the person whether to delete it.%[2]s",
+			"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+			quoteCloud(vmID), notInState,
+		)
+	}
+	return i18n.Tf(
+		"VM %[1]s was created, but provision was interrupted. It is billed. Check the VM list in this project with vm_list (or evo vm list) and ask the person whether to delete it.%[2]s",
+		"Создание ВМ %[1]s прервано после отправки запроса. ВМ оплачивается. Сверьте список ВМ в текущем проекте командой evo vm list и спросите человека, нужно ли удалить ВМ.%[2]s",
+		quoteCloud(vmID), notInState,
+	)
+}
+
+// provisionTimeoutMsg formats the billed-VM timeout error. Commands include
+// vmID only when it has UUID form (or single-quoted CLI hint in Russian).
+func provisionTimeoutMsg(cli bool, vmID string, pollTimeout time.Duration, saved, notInState string) string {
+	if cli {
+		if isUUID(vmID) {
+			return i18n.Tf(
+				"VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+				"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Проверьте её командой evo vm get %[1]s. Спросите человека, нужно ли удалить ВМ (evo vm delete '%[1]s'). Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s",
+				vmID, pollTimeout, saved, notInState,
+			)
+		}
+		return i18n.Tf(
+			"VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — find it with evo vm list; whether to delete it — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+			"ВМ %[1]s не стала активной за %[2]s. Создание продолжается, ВМ оплачивается%[3]s. Найдите её через evo vm list. Спросите человека, нужно ли удалить ВМ. Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%[4]s",
+			quoteCloud(vmID), pollTimeout, saved, notInState,
+		)
+	}
+	ru := fmt.Sprintf("ВМ %s не стала активной за %s. Создание продолжается, ВМ оплачивается%s. Проверьте её через evo vm get. Спросите человека, нужно ли %s. Чтобы ждать дольше, задайте CLOUDRU_TIMEOUT в секундах.%s",
+		quoteCloud(vmID), pollTimeout, saved, vmDeleteHintRU(vmID), notInState)
+	if isUUID(vmID) {
+		return i18n.T(
+			fmt.Sprintf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — check it with vm_get; whether to delete it (destroy vm_id %[1]s) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+				vmID, pollTimeout, saved, notInState),
+			ru,
+		)
+	}
+	return i18n.T(
+		fmt.Sprintf("VM %[1]s created but did not become active within %[2]s; it is still being created and is billed%[3]s — find it with vm_list (or evo vm list); whether to delete it (destroy) — ask the person; to wait longer, set CLOUDRU_TIMEOUT (seconds).%[4]s",
+			quoteCloud(vmID), pollTimeout, saved, notInState),
+		ru,
+	)
+}
+
+// provisionFailedMsg formats the billed-VM failure error. Commands include
+// vmID only when it has UUID form (or single-quoted CLI hint in Russian).
+func provisionFailedMsg(cli bool, vmID, vmStatus, fipNote, notInState string) string {
+	if cli {
+		if isUUID(vmID) {
+			return i18n.Tf(
+				"VM %[1]s entered state %[2]s and is billed. Check it with evo vm get %[1]s and ask the person whether to delete it (evo vm delete %[1]s).%[3]s%[4]s",
+				"ВМ %[1]s перешла в состояние %[2]s и оплачивается. Проверьте её командой evo vm get %[1]s и спросите человека, удалять ли ВМ (evo vm delete %[1]s).%[3]s%[4]s",
+				vmID, quoteCloud(vmStatus), fipNote, notInState,
+			)
+		}
+		return i18n.Tf(
+			"VM %[1]s entered state %[2]s and is billed. Find it with evo vm list and ask the person whether to delete it.%[3]s%[4]s",
+			"ВМ %[1]s перешла в состояние %[2]s и оплачивается. Найдите её через evo vm list и спросите человека, удалять ли ВМ.%[3]s%[4]s",
+			quoteCloud(vmID), quoteCloud(vmStatus), fipNote, notInState,
+		)
+	}
+	ru := fmt.Sprintf("ВМ %s перешла в состояние %s и оплачивается. Проверьте её и спросите человека, нужно ли %s.%s%s",
+		quoteCloud(vmID), quoteCloud(vmStatus), vmDeleteHintRU(vmID), fipNote, notInState)
+	if isUUID(vmID) {
+		return i18n.T(
+			fmt.Sprintf("VM %[1]s entered state %[2]s and is billed. Check it and ask the person whether to delete it (destroy vm_id %[1]s).%[3]s%[4]s",
+				vmID, quoteCloud(vmStatus), fipNote, notInState),
+			ru,
+		)
+	}
+	return i18n.T(
+		fmt.Sprintf("VM %[1]s entered state %[2]s and is billed. Find it with vm_list (or evo vm list) and ask the person whether to delete it (destroy).%[3]s%[4]s",
+			quoteCloud(vmID), quoteCloud(vmStatus), fipNote, notInState),
+		ru,
+	)
 }
 
 // vmDeleteHintRU returns a copyable Russian CLI delete hint when id can be
@@ -3277,15 +3547,15 @@ func vmDeleteHintRU(id string) string {
 // (quoteCloud), never a part of a command («Риск», conclusion 291-2).
 func vmLeftNote(vmID, failed string) string {
 	if !isUUID(vmID) {
-		return i18n.Tf("VM %s is billed; its id is not of the form of an id, so no command is named with it; find the VM: evo vm list",
-			"ВМ %s оплачивается; её id не той формы, поэтому команда с ним не названа; найти ВМ: evo vm list", quoteCloud(vmID))
+		return i18n.Tf("VM %s is billed; its id is not of the form of an id, so no command is named with it; find the VM: evo vm list; ask the person before deleting it",
+			"ВМ %s оплачивается; её id не той формы, поэтому команда с ним не названа; найти ВМ: evo vm list; удалять ли её — спросите человека", quoteCloud(vmID))
 	}
 	if failed != "" {
-		return i18n.Tf("VM %[1]s is in state %[2]s and is billed; check it: evo vm get %[1]s; delete it: evo vm delete %[1]s",
-			"ВМ %[1]s в состоянии %[2]s и оплачивается; проверить: evo vm get %[1]s; удалить: evo vm delete %[1]s", vmID, quoteCloud(failed))
+		return i18n.Tf("VM %[1]s is in state %[2]s and is billed; check it: evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person",
+			"ВМ %[1]s в состоянии %[2]s и оплачивается; проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека", vmID, quoteCloud(failed))
 	}
-	return i18n.Tf("VM %[1]s is still being created and is billed; check it: evo vm get %[1]s; delete it: evo vm delete %[1]s",
-		"ВМ %[1]s продолжает создаваться и оплачивается; проверить: evo vm get %[1]s; удалить: evo vm delete %[1]s", vmID)
+	return i18n.Tf("VM %[1]s is still being created and is billed; check it: evo vm get %[1]s; whether to delete it (evo vm delete %[1]s) — ask the person",
+		"ВМ %[1]s продолжает создаваться и оплачивается; проверить: evo vm get %[1]s; удалять ли её (evo vm delete %[1]s) — спросите человека", vmID)
 }
 
 // vmReadyText is the last line of evo vm create: the VM, its zone, its
@@ -3400,7 +3670,24 @@ func (s *Registry) handleLogs(ctx context.Context, args map[string]any) (string,
 		eng.Printer = c.Printer
 		opts.Follow = c.Follow
 	}
+	if callerOf(ctx) == nil && s.callBudget > 0 {
+		opts.Until = time.Now().Add(s.callBudget)
+	}
 	if err := eng.Logs(ctx, opts); err != nil {
+		var going *engine.InProgress
+		if callerOf(ctx) == nil && stderrors.As(err, &going) {
+			nextArgs := map[string]any{"tail": opts.Tail}
+			if opts.Service != "" {
+				nextArgs["service"] = opts.Service
+			}
+			return toJSON(map[string]any{
+				"status":    "waiting",
+				"note":      i18n.T("floating IP verification is still in progress within this call's time budget; call logs again to retry.", "проверка floating IP ещё не завершилась в пределах бюджета вызова; повторите вызов logs."),
+				"next":      i18n.T("Call logs again to retry once the floating IP binding settles.", "Повторите вызов logs после подтверждения привязки floating IP."),
+				"next_tool": "logs",
+				"next_args": nextArgs,
+			}), false
+		}
 		fields := logField(buf.String())
 		return failed(ctx, err, engineStep(err, fields)), true
 	}
@@ -3445,6 +3732,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 			// What 'evo destroy' lists before it asks (spec REQ-4): the VM by
 			// name, its floating IP, the port rules and the record.
 			if eng, err := s.engineFor(ctx, nil); err == nil && eng != nil {
+				eng.SetMCP(callerOf(ctx) == nil)
 				p, ok, err := eng.DestroyPreview(ctx)
 				if err != nil {
 					return errResult(err), true
@@ -3460,6 +3748,7 @@ func (s *Registry) handleDestroy(ctx context.Context, args map[string]any) (stri
 			if err != nil {
 				return errResult(err), true
 			}
+			eng.SetMCP(callerOf(ctx) == nil)
 			// Confirmed with no terminal (MCP, 'evo tools call destroy
 			// --yes'): the call names its target. confirmed alone deleted
 			// whatever the server's folder recorded, which the caller may
@@ -3756,7 +4045,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		return nil, err
 	}
 	if eng == nil {
-		return nil, fmt.Errorf("engine unavailable")
+		return nil, fmt.Errorf("%s", i18n.T("engine unavailable", "движок недоступен"))
 	}
 	projectID := eng.Config.ProjectID
 	if projectID == "" {
@@ -3887,9 +4176,14 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				target, alreadyGone = &provision.VM{ID: vmID}, true
 			case gerr != nil:
 				// Not "no VM matching": the cloud did not say the VM is gone.
-				return answered(errAnswer(fmt.Errorf("VM %s is not in this project's VM list, and asking for it by ID failed (%w); "+
-					"nothing was deleted and its local record is kept — call destroy again", vmID, gerr),
-					map[string]any{stateReadErrorField: true}), true), nil
+				retry := destroyRetry(ctx, vmID, args, false)
+				reason, _, _ := errReason(gerr, nil)
+				return answered(errAnswer(clierrors.Wrap(reason,
+					i18n.Tf(
+						"VM %s is not in this project's VM list, and asking for it by ID failed (%v); nothing was deleted and its local record is kept",
+						"ВМ %s нет в списке ВМ этого проекта, а запрос по ID завершился ошибкой (%v); ничего не удалено, локальная запись сохранена",
+						vmID, gerr),
+					retry, gerr), map[string]any{stateReadErrorField: true}), true), nil
 			default:
 				// Contradictory read: GET returned a live VM even though the project list omitted it.
 				return answered(errAnswer(clierrors.New(clierrors.CodeAPIError,
@@ -4039,9 +4333,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			return answered(errAnswer(boundDeleteNotFound("destroy", ref), fields), true), nil
 		}
+		notFoundHint := i18n.T("List the project's VMs with vm_list (evo vm list).", "ВМ проекта — в выводе vm_list (evo vm list).")
+		if callerOf(ctx) != nil {
+			notFoundHint = i18n.T("List the project's VMs with evo vm list.", "ВМ проекта — в выводе evo vm list.")
+		}
 		return answered(s.deleteFailedAs("destroy", key, ref, clierrors.New(clierrors.CodeVMNotFound,
 			i18n.Tf("no VM %s in project %s; nothing was deleted", "ВМ %s в проекте %s нет; ничего не удалено", ref, projectID),
-			i18n.T("List the project's VMs with vm_list (evo vm list).", "ВМ проекта — в выводе vm_list (evo vm list).")))), nil
+			notFoundHint))), nil
 	}
 
 	// The VM's floating IP, found before the VM goes: the record deploy or
@@ -4077,6 +4375,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		}
 		return answered(errAnswer(readErr, map[string]any{stateReadErrorField: true}), true), nil
 	}
+	allDeployApply := true
 	{
 		var ids []string
 		hasResolution, otherMaker := false, false
@@ -4102,15 +4401,22 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return nil, err
 				}
 				recordedHere = true
+				allDeployApply = allDeployApply && d.Source == state.SourceDeployApply
 				original = d
 				hasResolution = hasResolution || d.LegacyFloatingIPPending || len(d.FloatingIPResolutions) > 0
 				ids = append(ids, d.ID)
 				if d.FloatingIPID != "" {
 					fipRec.FloatingIPID = d.FloatingIPID
 				}
+				if d.FloatingIPUnconfirmed {
+					fipRec.FloatingIPUnconfirmed = true
+				}
 				fipRec.ProjectID = d.ProjectID
 				if d.VMIP != "" {
 					fipRec.VMIP = d.VMIP
+				}
+				if d.ExpectedVMIP != "" {
+					fipRec.ExpectedVMIP = d.ExpectedVMIP
 				}
 			}
 		}
@@ -4196,7 +4502,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	explicitRelease := releaseAsked && releaseIP
 	keptFIP, keptWhy := "", i18n.T("evo did not make it", "его создал не evo")
 	keptFIPUnconfirmed := false
+	keptNoAutoRelease := false
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
+	deployApplyWithoutFIP := recordedHere && allDeployApply &&
+		fipRec.FloatingIPID == "" && fipRec.ExpectedPublicIP() == "" &&
+		!hasPriorIPDecision && !fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	var cachedFIPs []*provision.FloatingIP
 	var cachedFIPErr error
 	fipsLoaded := false
@@ -4211,7 +4521,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	missingAddressID := fipRec.FloatingIPID == ""
 	targetAddrs := target.ExternalAddresses()
 	keptFIPID := ""
-	if fipRec.VMIP == "" && !hasPriorIPDecision {
+	// A live address cannot confirm ownership of an unconfirmed FIP or
+	// become a release target of a plan created without an address.
+	if deployApplyWithoutFIP {
+		if addr := targetAddrs.FirstExternalIP(); addr != "" {
+			keptFIP = addr
+			keptWhy = i18n.T("not created by this deployment plan", "не создан этим планом развёртывания")
+			keptNoAutoRelease = true
+		}
+	} else if fipRec.ExpectedPublicIP() == "" && !hasPriorIPDecision && !fipRec.FloatingIPUnconfirmed {
 		addr := targetAddrs.FirstExternalIP()
 		// An address found only on a VM this directory did not record is
 		// released only when a single bound floating IP UUID is proven evo's
@@ -4305,7 +4623,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		!fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// Keeping an IP can still contradict a recorded release. Read the
 	// binding before the VM detaches it, without authorizing an IP DELETE.
-	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts {
+	if (releaseIP || hasPriorIPDecision) && keptFIP == "" && !onlyRuleReceipts && !deployApplyWithoutFIP {
 		// The preview must not modify the snapshot used for the locked check.
 		fipRec.FloatingIPResolutions = slices.Clone(fipRec.FloatingIPResolutions)
 		if fipRec.FloatingIPID == "" && (fipRec.VMID != "" || fipRec.VMIP != "" || fipRec.LegacyFloatingIPPending) {
@@ -4387,7 +4705,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		engine.RecordedExternalIP(fipRec.VMIP) && retainedPreviewHasExternalIP(retainedCheck, fipRec.VMIP) {
 		previewHasFIP = false
 	}
-	preview := destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, previewReleaseIP, previewHasFIP, &fipRec, keptFIP, keptWhy, identifyPreviewErr, rulesPlanned)
+	preview := destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, previewReleaseIP, previewHasFIP, &fipRec, keptFIP, keptWhy, identifyPreviewErr, rulesPlanned, keptNoAutoRelease)
 	if !onlyRuleReceipts && (identifyErr == nil || (cachedFIPErr == nil && !hasPriorIPDecision)) {
 		applyRetainedFIPPreview(preview, previewReleaseIP, retainedCheck, priorUnresolved, previewHasFIP || keptFIP != "", identifyErr != nil)
 	}
@@ -4628,6 +4946,10 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			}
 			return eng.Cloud.DeleteVMInProject(ctx, target.ID, projectID)
 		}
+		var primaryIfaceID string
+		if !alreadyGone && releaseIP && hasFIP && fipRec.NeedsFIPReleaseCheck() {
+			primaryIfaceID = eng.PrimaryInterfaceIDForCleanup(ctx, target.ID)
+		}
 		if err := deleteVM(); err != nil {
 			if stderrors.Is(err, errDestroyAttemptReleaseConflict) {
 				refreshedArgs := map[string]any{"vm_id": target.ID}
@@ -4834,7 +5156,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if alreadyGone && fipRec.Status != "destroying" {
 					fipRec.Status = "destroying"
 				}
-				ferr = eng.ReleaseFloatingIP(ctx, &fipRec)
+				ferr = eng.ReleaseFloatingIP(ctx, &fipRec, primaryIfaceID)
 			}
 			if ferr != nil {
 				fipLeft = true
@@ -5017,6 +5339,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				rec.Status = "destroying"
 				rec.LegacyFloatingIPPending = legacyPending || rec.LegacyFloatingIPPending
 				rec.FloatingIPID = firstNonEmptyStr(fipRec.FloatingIPID, rec.FloatingIPID)
+				rec.FloatingIPUnconfirmed = rec.FloatingIPUnconfirmed || fipRec.FloatingIPUnconfirmed
 				rec.VMIP = firstNonEmptyStr(fipRec.VMIP, rec.VMIP)
 				rec.UpdatedAt = time.Now()
 				sf.UpsertDeployment(rec)
@@ -5079,16 +5402,26 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if len(warnings) > 0 {
 			out["warning"] = strings.Join(warnings, "; ")
 		}
+		appendSentence := func(base, extra string) string {
+			extra = strings.TrimSpace(extra)
+			if extra == "" {
+				return base
+			}
+			if strings.HasSuffix(base, ".") {
+				return base + " " + extra
+			}
+			return base + ". " + extra
+		}
 		if receiptPending {
 			hint := receiptHint(ctx)
 			out["hint"] = hint
-			msg += ". " + hint
+			msg = appendSentence(msg, hint)
 		}
 		if fipLeft && fipRec.FloatingIPID != "" {
 			out["floating_ip_id"] = fipRec.FloatingIPID
 			if stateErr == nil {
-				msg += i18n.T(". The deployment record keeps this address ID for the next cleanup attempt.",
-					". ID этого адреса сохранён в записи развёртывания для следующей попытки уборки.")
+				msg = appendSentence(msg, i18n.T("The deployment record keeps this address ID for the next cleanup attempt.",
+					"ID этого адреса сохранён в записи развёртывания для следующей попытки уборки."))
 			}
 		}
 		setRetainedFIPFields(out, finalRetained)
@@ -5144,7 +5477,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		if len(rules.Failed) > 0 || uncheckedErr != nil || fipLeft || extraPending || fipListPending {
 			retry := destroyRetry(ctx, target.ID, args, s.projectBound)
 			appendCleanupHint(out, retry)
-			msg += i18n.T(". See hint for the next step.", ". Следующий шаг — в поле hint.")
+			msg = appendSentence(msg, i18n.T("See hint for the next step.", "Следующий шаг — в поле hint."))
 		}
 		if !rules.Empty() {
 			out["security_group_rules"] = rules
@@ -5536,23 +5869,59 @@ func destroyTargetMessage(alreadyGone bool, extra ...string) string {
 // which VM goes, not only an instruction.
 func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
 	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, rules []sgrules.Planned) map[string]any {
-	return destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, releaseIP, hasFIP, fipRec, keptFIP, keptWhy, nil, rules)
+	return destroyTargetPreviewWithIdentifyErr(target, alreadyGone, projectID, releaseIP, hasFIP, fipRec, keptFIP, keptWhy, nil, rules, false)
 }
 
 func destroyTargetPreviewWithIdentifyErr(target *provision.VM, alreadyGone bool, projectID string, releaseIP, hasFIP bool,
-	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, identifyErr error, rules []sgrules.Planned) map[string]any {
+	fipRec *state.DeploymentRecord, keptFIP, keptWhy string, identifyErr error, rules []sgrules.Planned, keptNoAutoRelease bool) map[string]any {
 	tgt := map[string]any{"id": target.ID, "name": target.Name, "zone": vmZone(target), "status": target.Status,
 		"public_ip": firstNonEmptyStr(target.FirstExternalIP(), firstNonEmptyStr(target.FloatingIP, target.PublicIP), fipRec.VMIP)}
 	if !target.CreatedAt.IsZero() {
 		tgt["created_at"] = target.CreatedAt
 	}
 	msg := destroyTargetMessage(alreadyGone)
-	fip := i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
+	type destroyFIPDecision int
+	const (
+		destroyFIPNone destroyFIPDecision = iota
+		destroyFIPKeptNoAutoRelease
+		destroyFIPKeptOther
+		destroyFIPUnknown
+		destroyFIPKeepExplicit
+		destroyFIPUnconfirmedReverify
+		destroyFIPRelease
+	)
+	decision := destroyFIPNone
 	switch {
+	case keptFIP != "" && keptNoAutoRelease:
+		decision = destroyFIPKeptNoAutoRelease
 	case keptFIP != "":
+		decision = destroyFIPKeptOther
+	case identifyErr != nil:
+		decision = destroyFIPUnknown
+	case hasFIP && !releaseIP:
+		decision = destroyFIPKeepExplicit
+	case hasFIP && releaseIP && fipRec != nil && fipRec.NeedsFIPReleaseCheck():
+		decision = destroyFIPUnconfirmedReverify
+	case hasFIP:
+		decision = destroyFIPRelease
+	}
+
+	var fip, fipRule string
+	defaultRule := i18n.T("evo releases a floating IP it made for this VM (recorded here, or named fip-<id>, fip-<name>-…, <name>-fip); "+
+		"any other address on the VM is kept unless release_ip=true",
+		"evo освобождает floating IP, который сам создал для этой ВМ (записан здесь или назван fip-<id>, fip-<name>-…, <name>-fip); "+
+			"любой другой адрес ВМ сохраняется, если не указан release_ip=true (в команде — --release-ip)")
+	switch decision {
+	case destroyFIPKeptNoAutoRelease:
+		fip = i18n.Tf("will be kept: %s — %s",
+			"будет сохранён: %s — %s", engine.PreviewText(keptFIP), keptWhy)
+		fipRule = i18n.T("this deployment plan was created without a floating IP: evo keeps the floating IP found on the VM and does not release it automatically (even when release_ip=true is passed); release it separately if needed",
+			"этот план развёртывания создан без floating IP: evo сохраняет найденный на ВМ floating IP и не освобождает его автоматически (даже при указании release_ip=true / --release-ip); при необходимости освободите его отдельно")
+	case destroyFIPKeptOther:
 		fip = i18n.Tf("will be kept: %s — %s (call with release_ip=true to release it)",
 			"будет сохранён: %s — %s (чтобы освободить, вызовите с release_ip=true, в команде — --release-ip)", engine.PreviewText(keptFIP), keptWhy)
-	case identifyErr != nil:
+		fipRule = defaultRule
+	case destroyFIPUnknown:
 		if releaseIP {
 			fip = i18n.Tf("unknown: could not verify floating IP (%s); it will not be released automatically and may remain billed",
 				"неизвестно: не удалось проверить floating IP (%s); адрес не будет освобождён автоматически и может остаться платным", quoteCloud(identifyErr.Error()))
@@ -5560,23 +5929,37 @@ func destroyTargetPreviewWithIdentifyErr(target *provision.VM, alreadyGone bool,
 			fip = i18n.Tf("unknown: could not verify floating IP (%s); if this VM has one, it will be kept (release_ip=false) and may remain billed",
 				"неизвестно: не удалось проверить floating IP (%s); если у ВМ есть адрес, он будет сохранён (release_ip=false, в команде — --release-ip=false) и может остаться платным", quoteCloud(identifyErr.Error()))
 		}
-	case hasFIP && releaseIP:
+		fipRule = defaultRule
+	case destroyFIPKeepExplicit:
+		fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		fipRule = i18n.T("release_ip=false was specified: evo keeps the VM's floating IP and does not release it on delete (even if evo created it or its binding is unconfirmed)",
+			"указан release_ip=false (в команде — --release-ip=false): evo сохраняет floating IP этой ВМ и не освобождает его при удалении (даже если адрес создан evo или его привязка не подтверждена)")
+	case destroyFIPUnconfirmedReverify:
+		fip = i18n.Tf("%s: binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
+			"%s: привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки",
+			addrLabel(fipRec.VMIP, fipRec.FloatingIPID))
+		fipRule = i18n.T("when floating IP binding is unconfirmed, evo does not release the recorded address unconditionally: "+
+			"on delete, evo will re-verify ownership in the cloud and release it only if confirmed on this VM (or matching recorded IP), otherwise keep it for manual review; "+
+			"any other address on the VM is kept unless release_ip=true",
+			"если привязка floating IP не подтверждена, evo не освобождает записанный адрес безусловно: "+
+				"при удалении evo перепроверит принадлежность адреса этой ВМ в облаке и освободит его только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки; "+
+				"любой другой адрес ВМ сохраняется, если не указан release_ip=true (в команде — --release-ip)")
+	case destroyFIPRelease:
 		// Future tense: the preview is before consent; "released:" read as
 		// already done (G130-36). The answer after confirmed=true still says
 		// "released floating IP …".
 		fip = i18n.T("will be released: ", "будет освобождён: ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
-	case hasFIP:
-		fip = i18n.T("will be kept (release_ip=false): ", "будет сохранён (release_ip=false, в команде — --release-ip=false): ") + addrLabel(fipRec.VMIP, fipRec.FloatingIPID)
+		fipRule = defaultRule
+	default:
+		fip = i18n.T("none: no floating IP of this VM is known", "нет: floating IP этой ВМ не известен")
+		fipRule = defaultRule
 	}
 	out := map[string]any{
-		"message":     msg,
-		"project_id":  projectID,
-		"target":      tgt,
-		"floating_ip": fip,
-		"floating_ip_rule": i18n.T("evo releases a floating IP it made for this VM (recorded here, or named fip-<id>, fip-<name>-…, <name>-fip); "+
-			"any other address on the VM is kept unless release_ip=true",
-			"evo освобождает floating IP, который сам создал для этой ВМ (записан здесь или назван fip-<id>, fip-<name>-…, <name>-fip); "+
-				"любой другой адрес ВМ сохраняется, если не указан release_ip=true (в команде — --release-ip)"),
+		"message":          msg,
+		"project_id":       projectID,
+		"target":           tgt,
+		"floating_ip":      fip,
+		"floating_ip_rule": fipRule,
 	}
 	var ports []string
 	for _, p := range rules {
@@ -5616,7 +5999,8 @@ func (s *Registry) addressFields(err, werr error) map[string]any {
 
 // fipLeftAnswer reports a boot floating IP whose release DELETE was attempted
 // after a definite VM create rejection and failed or remained unconfirmed.
-func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID string) string {
+func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	fields := map[string]any{}
 	if path := config.VMAccessPath(fileID); path != "" {
 		fields["access_file"] = path
@@ -5631,9 +6015,15 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 		if safeFIPAddr(fip.IPAddress) {
 			fields["floating_ip"] = fip.IPAddress
 		}
-		fields["warning"] = i18n.T(
-			"The floating IP created for this VM could not be released and may still be billed; check floating_ip_id / floating_ip and ask the person whether to release it (release_floating_ip).",
-			"Floating IP, созданный для этой ВМ, не удалось освободить, и он может тарифицироваться; проверьте floating_ip_id / floating_ip и спросите человека, освободить ли его (release_floating_ip).")
+		if cli {
+			fields["warning"] = i18n.T(
+				"The floating IP created for this VM could not be released and may still be billed; check floating_ip_id / floating_ip and ask the person whether to release it ('evo vpc fip-release').",
+				"Floating IP, созданный для этой ВМ, не удалось освободить, и он может тарифицироваться; проверьте floating_ip_id / floating_ip и спросите человека, освободить ли его ('evo vpc fip-release').")
+		} else {
+			fields["warning"] = i18n.T(
+				"The floating IP created for this VM could not be released and may still be billed; check floating_ip_id / floating_ip and ask the person whether to release it (release_floating_ip).",
+				"Floating IP, созданный для этой ВМ, не удалось освободить, и он может тарифицироваться; проверьте floating_ip_id / floating_ip и спросите человека, освободить ли его (release_floating_ip).")
+		}
 	}
 	return errAnswer(err, fields)
 }
@@ -5641,7 +6031,8 @@ func fipLeftAnswer(err error, fip *provision.FloatingIP, fipErr error, fileID st
 // fipRetainedAnswer reports a boot floating IP that was intentionally kept
 // (no DELETE was sent) because the VM creation outcome is unknown (e.g. HTTP
 // 500, 408, or dropped connection with an empty or unreadable VM list).
-func fipRetainedAnswer(err error, fip *provision.FloatingIP, fileID string) string {
+func fipRetainedAnswer(err error, fip *provision.FloatingIP, fileID string, cliFlag ...bool) string {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	fields := map[string]any{}
 	if path := config.VMAccessPath(fileID); path != "" {
 		fields["access_file"] = path
@@ -5656,14 +6047,26 @@ func fipRetainedAnswer(err error, fip *provision.FloatingIP, fileID string) stri
 		if safeFIPAddr(fip.IPAddress) {
 			fields["floating_ip"] = fip.IPAddress
 		}
-		fields["warning"] = i18n.T(
-			"The floating IP was kept (not released) because the VM creation outcome is unknown and the VM may still be created with this address; it may still be billed. Check vm_list and list_floating_ips and ask the person whether to delete the VM or release the address (release_floating_ip).",
-			"Floating IP намеренно удержан (удаление не вызывалось), так как исход создания ВМ неизвестен и ВМ может создаться с этим адресом; адрес может тарифицироваться. Проверьте vm_list и list_floating_ips и спросите человека, удалять ли ВМ или освобождать адрес (release_floating_ip).")
-		var ce *clierrors.CLIError
-		if !stderrors.As(err, &ce) || ce.Hint == "" {
-			fields["hint"] = i18n.T(
-				"Check vm_list and list_floating_ips to verify whether the VM was created before retrying or releasing floating_ip_id.",
-				"Проверьте vm_list и list_floating_ips, чтобы выяснить, создалась ли ВМ, прежде чем повторять вызов или освобождать floating_ip_id.")
+		if cli {
+			fields["warning"] = i18n.T(
+				"The floating IP was kept (not released) because the VM creation outcome is unknown and the VM may still be created with this address; it may still be billed. Check 'evo vm list' and 'evo vpc fips' and ask the person whether to delete the VM or release the address ('evo vpc fip-release').",
+				"Floating IP намеренно удержан (удаление не вызывалось), так как исход создания ВМ неизвестен и ВМ может создаться с этим адресом; адрес может тарифицироваться. Проверьте 'evo vm list' и 'evo vpc fips' и спросите человека, удалять ли ВМ или освобождать адрес ('evo vpc fip-release').")
+			var ce *clierrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Hint == "" {
+				fields["hint"] = i18n.T(
+					"Check 'evo vm list' and 'evo vpc fips' to verify whether the VM was created before retrying or releasing floating_ip_id.",
+					"Проверьте 'evo vm list' и 'evo vpc fips', чтобы выяснить, создалась ли ВМ, прежде чем повторять вызов или освобождать floating_ip_id.")
+			}
+		} else {
+			fields["warning"] = i18n.T(
+				"The floating IP was kept (not released) because the VM creation outcome is unknown and the VM may still be created with this address; it may still be billed. Check vm_list and list_floating_ips and ask the person whether to delete the VM or release the address (release_floating_ip).",
+				"Floating IP намеренно удержан (удаление не вызывалось), так как исход создания ВМ неизвестен и ВМ может создаться с этим адресом; адрес может тарифицироваться. Проверьте vm_list и list_floating_ips и спросите человека, удалять ли ВМ или освобождать адрес (release_floating_ip).")
+			var ce *clierrors.CLIError
+			if !stderrors.As(err, &ce) || ce.Hint == "" {
+				fields["hint"] = i18n.T(
+					"Check vm_list and list_floating_ips to verify whether the VM was created before retrying or releasing floating_ip_id.",
+					"Проверьте vm_list и list_floating_ips, чтобы выяснить, создалась ли ВМ, прежде чем повторять вызов или освобождать floating_ip_id.")
+			}
 		}
 	}
 	return errAnswer(err, fields)
@@ -5802,31 +6205,55 @@ func markDestroying(statePath, projectID string, target *provision.VM, fipRec *s
 // whose public IP could not be attached: status partial, an error, no
 // "SSH: ssh user@IP" with an address that is not on the VM (release audit,
 // R-02). res is the ok answer; the VM and its FIP are in the state.
-func provisionNoPublicIP(res map[string]any, vmID, fipID string, fipErr error) string {
+func provisionNoPublicIP(cli bool, res map[string]any, vmID, fipID string, fipErr error) string {
 	code := clierrors.CodeAPIError
-	var ce *clierrors.CLIError
-	if stderrors.As(fipErr, &ce) && clierrors.IsCode(ce.Code) {
-		code = ce.Code
-	}
+	fipID = strings.TrimSpace(fipID)
 	fipNote := ""
 	if fipID != "" {
-		fipNote = i18n.Tf(" Its floating IP %s is recorded in the state: a destroy of the VM releases it — ask the person before deleting.",
-			" Плавающий IP %s записан в состоянии развёртывания. При удалении ВМ evo освобождает этот адрес. Сначала подтвердите удаление у пользователя.", quoteCloud(fipID))
+		if cli {
+			fipNote = i18n.Tf(" Its floating IP %s is recorded in the state: binding is unconfirmed, so when deleting the VM evo will re-verify ownership in the cloud before releasing it (otherwise it is kept for manual review) — ask the person before deleting.",
+				" Floating IP %s записан в состоянии развёртывания: его привязка не подтверждена, поэтому при удалении ВМ evo перепроверит принадлежность адреса в облаке перед освобождением (иначе адрес останется для ручной проверки). Сначала подтвердите удаление у пользователя.", quoteCloud(fipID))
+		} else {
+			fipNote = i18n.Tf(" Its floating IP %s is recorded in the state: binding is unconfirmed, so a destroy of the VM will re-verify ownership in the cloud before releasing it (otherwise it is kept for manual review) — ask the person before deleting.",
+				" Floating IP %s записан в состоянии развёртывания: его привязка не подтверждена, поэтому при удалении ВМ evo перепроверит принадлежность адреса в облаке перед освобождением (иначе адрес останется для ручной проверки). Сначала подтвердите удаление у пользователя.", quoteCloud(fipID))
+		}
 	}
+	id := safeVMID(vmID)
 	res["status"] = "partial"
 	res["vm_ip"] = ""
-	res["floating_ip_id"] = fipID
-	res["message"] = i18n.Tf("VM %s is active and billed, but it has no public IP: attaching one failed, so it cannot be reached by SSH from outside.%s",
-		"ВМ %s работает и тарифицируется. Подключить публичный IP не удалось, поэтому подключение по SSH извне недоступно.%s", quoteCloud(vmID), fipNote)
+	if fipID != "" {
+		res["floating_ip_id"] = fipID
+	} else {
+		delete(res, "floating_ip_id")
+	}
+	res["message"] = i18n.Tf("VM %s is active and billed, but its public IP attachment could not be confirmed, so evo did not establish an external SSH address.%s",
+		"ВМ %s работает и тарифицируется, но привязку публичного IP к ней не удалось подтвердить, поэтому внешний адрес для подключения по SSH не установлен.%s", id, fipNote)
 	if pw, _ := res["password"].(string); pw != "" {
 		res["note"] = strings.TrimSpace((provisionAccess{password: pw}).note())
 	} else if af, _ := res["access_file"].(string); af != "" {
 		res["access_file_note"] = accessFileNote()
 	}
+	var hint string
+	switch {
+	case cli && isUUID(vmID):
+		hint = i18n.Tf(
+			"List free addresses with evo vpc fips. To attach one, run evo vpc fip-attach <address> --vm %[1]s. Whether to delete the VM instead (evo vm delete %[1]s) — ask the person.",
+			"Посмотрите свободные адреса командой evo vpc fips. Чтобы привязать выбранный адрес, выполните evo vpc fip-attach <адрес> --vm %[1]s. Если хотите удалить ВМ, спросите человека и выполните evo vm delete %[1]s.", vmID)
+	case cli:
+		hint = i18n.Tf(
+			"List free addresses with evo vpc fips and find VM %s with evo vm list, then attach one with evo vpc fip-attach <address> --vm <id>. Whether to delete the VM instead — ask the person.",
+			"Посмотрите свободные адреса командой evo vpc fips и найдите ВМ %s через evo vm list, затем привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>. Если хотите удалить ВМ, спросите человека.", quoteCloud(vmID))
+	case isUUID(vmID):
+		hint = i18n.Tf("Attach a free address with fip_attach (vm %[1]s; addresses from list_floating_ips); whether to delete the VM instead (destroy vm_id=%[1]s) — ask the person.",
+			"Посмотрите свободные адреса командой evo vpc fips. Чтобы привязать выбранный адрес, выполните evo vpc fip-attach <адрес> --vm %[1]s. Если хотите удалить ВМ, спросите человека и выполните evo vm delete %[1]s.", vmID)
+	default:
+		hint = i18n.Tf("Attach a free address with fip_attach (addresses from list_floating_ips; find VM %s with vm_list or evo vm list); whether to delete the VM instead (destroy) — ask the person.",
+			"Посмотрите свободные адреса командой evo vpc fips и найдите ВМ %s через evo vm list, затем привяжите выбранный адрес командой evo vpc fip-attach <адрес> --vm <id>. Если хотите удалить ВМ, спросите человека.", quoteCloud(vmID))
+	}
 	return errAnswer(clierrors.Wrap(code,
-		i18n.Tf("VM %s is active, but its public IP was not attached (%v)", "ВМ %s работает, но публичный IP не привязан: %v", vmID, fipErr),
-		i18n.Tf("Attach a free address with fip_attach (vm %s; addresses from list_floating_ips); whether to delete the VM instead (destroy vm_id=%s) — ask the person.",
-			"Посмотрите свободные адреса командой evo vpc fips. Чтобы привязать выбранный адрес, выполните evo vpc fip-attach <адрес> --vm %s. Если хотите удалить ВМ, подтвердите у пользователя удаление ВМ %s.", vmID, vmID),
+		i18n.Tf("VM %s is active and billed, but its public IP is not attached or attachment is unconfirmed (%v)",
+			"ВМ %s работает и оплачивается, но публичный IP не привязан или привязка не подтверждена: %v", id, fipErr),
+		hint,
 		fipErr), res)
 }
 

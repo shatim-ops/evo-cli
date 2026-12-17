@@ -939,6 +939,31 @@ func (c *late408MCPCloud) GetVM(_ context.Context, id string) (*provision.VM, er
 	c.vmGets++
 	return &provision.VM{ID: id, Name: c.vm.Name, Status: "active", PublicIP: c.fip.IPAddress, CreatedAt: c.vm.CreatedAt}, nil
 }
+func (c *late408MCPCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	iface := provision.VMInterface{
+		ID:        "iface-1",
+		IPAddress: "10.0.0.10",
+		Primary:   true,
+		State:     "created",
+	}
+	if c.fip != nil {
+		iface.FloatingIP = &provision.IfaceFloatingIP{
+			ID:        c.fip.ID,
+			IPAddress: c.fip.IPAddress,
+			State:     "in_use",
+		}
+	}
+	name := ""
+	if c.vm != nil {
+		name = c.vm.Name
+	}
+	return &provision.VMDetail{
+		ID:         id,
+		Name:       name,
+		State:      "active",
+		Interfaces: []provision.VMInterface{iface},
+	}, nil
+}
 func (c *late408MCPCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
 	c.fipGets++
 	cp := *c.fip

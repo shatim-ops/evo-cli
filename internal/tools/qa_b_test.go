@@ -322,8 +322,13 @@ func TestQAB_DestroyTargeted_FIPListFailsSaysSo(t *testing.T) {
 	}
 }
 
-func (*sgCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{}, nil
+func (*sgCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID: id,
+		Interfaces: []provision.VMInterface{
+			{ID: "0000a1a1-0000-4000-8000-000000000101", Primary: true, Type: "regular"},
+		},
+	}, nil
 }
 
 // «Риск», заключение 238 к #1888: текст ошибки списка floating IP — данные

@@ -115,7 +115,7 @@ func TestMCPDeploy_ConsentPreviewKeepsInterruptedDeploy(t *testing.T) {
 		return &engine.Engine{
 			Config:   cfg,
 			Auth:     staticToken{},
-			Cloud:    &goneCloud{},
+			Cloud:    runningVMCloud{&cancelCloud{cancel: func() { t.Fatal("consent preview attempted to create a VM") }}},
 			Printer:  output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false),
 			StateDir: root,
 		}, nil
@@ -124,7 +124,7 @@ func TestMCPDeploy_ConsentPreviewKeepsInterruptedDeploy(t *testing.T) {
 
 	eng, _ := r.newEngine(nil)
 	sf := &state.File{Deployments: []state.DeploymentRecord{{
-		ID: "dep-1", VMID: vmID, VMName: "evo-web", VMIP: "203.0.113.10",
+		ID: "dep-1", VMID: vmID, VMName: "evo-web", VMIP: "203.0.113.7",
 		ProjectID: proj, Region: "z", Status: "running", ComposeHash: "old-hash-000000000000",
 		CreatedBy: eng.Maker(),
 	}}}
@@ -660,6 +660,7 @@ type cliDeployCloud struct {
 	*listingCancelCloud
 	onGetVM     func(id string)
 	deletedFIPs map[string]bool
+	bootFIP     *provision.FloatingIP
 }
 
 func (c *cliDeployCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
@@ -680,6 +681,9 @@ func (c *cliDeployCloud) GetVM(ctx context.Context, id string) (*provision.VM, e
 func (c *cliDeployCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
 	if c.deletedFIPs[id] {
 		return nil, clerrors.New(clerrors.CodeNotFound, "fip not found", "")
+	}
+	if c.bootFIP != nil && c.bootFIP.ID == id {
+		return c.bootFIP, ctx.Err()
 	}
 	if len(c.made) == 0 {
 		if err := ctx.Err(); err != nil {
@@ -707,6 +711,9 @@ func (c *cliDeployCloud) ListSubnets(context.Context, string) ([]*provision.Subn
 }
 
 func (c *cliDeployCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	if c.bootFIP != nil && !c.deletedFIPs[c.bootFIP.ID] {
+		return []*provision.FloatingIP{c.bootFIP}, nil
+	}
 	return nil, nil
 }
 
@@ -893,11 +900,19 @@ func TestDeploy_SIGKILLAfterStateWriteSettledByDestroy(t *testing.T) {
 		t.Fatalf("expected open deploy intent with AcceptedID=%s after SIGKILL, got %+v", vmID, pending)
 	}
 
-	// Confirmed destroy closes the SIGKILLed deploy receipt.
-	cloud := &cliDeployCloud{listingCancelCloud: &listingCancelCloud{
-		cancelCloud: &cancelCloud{cancel: func() {}},
-		made:        []*provision.VM{{ID: vmID, Name: "evo-web", Status: "running"}},
-	}}
+	// The boot address still identifies this VM in both the project list
+	// and the card until the separate FIP release completes.
+	owner, err := json.Marshal(vmID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloud := &cliDeployCloud{
+		bootFIP: &provision.FloatingIP{ID: "fip-boot", IPAddress: "203.0.113.9", State: "in_use", VM: owner},
+		listingCancelCloud: &listingCancelCloud{
+			cancelCloud: &cancelCloud{cancel: func() {}},
+			made:        []*provision.VM{{ID: vmID, Name: "evo-web", Status: "running"}},
+		},
+	}
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		return &engine.Engine{
 			Config:   config.Config{ProjectID: "p-kill", Region: "z", ImageID: "img-1", KeyID: "k-kill", Secret: "s", ComposeFile: composePath},
@@ -917,6 +932,9 @@ func TestDeploy_SIGKILLAfterStateWriteSettledByDestroy(t *testing.T) {
 	text, isErr := r.handlers["destroy"](WithCaller(context.Background(), caller), map[string]any{})
 	if isErr {
 		t.Fatalf("destroy failed: %s", text)
+	}
+	if !cloud.deletedFIPs[sf.ActiveDeployment().FloatingIPID] {
+		t.Fatal("destroy did not release the verified boot floating IP")
 	}
 	if left := intent.Pending(dir); len(left) != 0 {
 		t.Fatalf("confirmed destroy did not close SIGKILLed deploy receipt: %+v", left)

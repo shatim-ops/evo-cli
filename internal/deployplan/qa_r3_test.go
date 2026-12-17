@@ -7,13 +7,16 @@ package deployplan
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/shatim-ops/evo-cli/internal/state"
-
-	"github.com/shatim-ops/evo-cli/internal/provision"
 	"time"
+
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // adoptFIPCloud: the plan's VM exists with a floating IP already attached.
@@ -25,6 +28,14 @@ type adoptFIPCloud struct {
 func (c *adoptFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
 	return &provision.VMDetail{ID: "vm-old", Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true, Type: "regular",
 		FloatingIP: &provision.IfaceFloatingIP{ID: "fip-have", IPAddress: "203.0.113.5", State: "in_use"}}}}, nil
+}
+func (c *adoptFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{
+		ID:        id,
+		IPAddress: "203.0.113.5",
+		State:     "in_use",
+		Interface: json.RawMessage(`{"id":"if-1"}`),
+	}, nil
 }
 func (c *adoptFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.fipCreates++
@@ -122,9 +133,22 @@ func (c *unlistedFIPCloud) ListFloatingIPs(context.Context, string) ([]*provisio
 // adopts the VM with the address on it, never to the console, where a
 // second billed address would be attached (Qwen review of #211).
 func TestApply_LostFIPUnlistedRetryNotConsole(t *testing.T) {
-	_, _, note := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-	if !strings.Contains(note, "deploy_apply again") || strings.Contains(note, "console") {
-		t.Fatalf("note %q: want deploy_apply again, not the console", note)
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			got := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+			if lang == i18n.RU {
+				if !strings.Contains(got.note, "повторите deploy_apply") || strings.Contains(strings.ToLower(got.note), "консол") {
+					t.Fatalf("RU note %q: want repeat deploy_apply, not console", got.note)
+				}
+			} else {
+				if !strings.Contains(got.note, "deploy_apply again") || strings.Contains(got.note, "console") {
+					t.Fatalf("EN note %q: want deploy_apply again, not the console", got.note)
+				}
+			}
+		})
 	}
 }
 
@@ -177,9 +201,14 @@ func (c *adoptCreatingCloud) GetVMDetail(context.Context, string) (*provision.VM
 func (c *adoptCreatingCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	return nil, nil
 }
-func (c *adoptCreatingCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+func (c *adoptCreatingCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.fipCreates++
-	return &provision.FloatingIP{ID: "fip-1", IPAddress: "203.0.113.20", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        "fip-1",
+		IPAddress: "203.0.113.20",
+		State:     "in_use",
+		Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+	}, nil
 }
 func (c *adoptCreatingCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	return nil, nil
@@ -241,9 +270,20 @@ func (c *orphanOnlyFIPCloud) ListFloatingIPs(context.Context, string) ([]*provis
 // the note sends the user to deploy_apply again, which adopts the VM with
 // the address it has.
 func TestApply_LostFIPOrphanByNameNotTaken(t *testing.T) {
-	ip, id, note := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-	if ip != "" || id != "" || !strings.Contains(note, "deploy_apply again") {
-		t.Errorf("orphan taken: ip %q id %q note %q", ip, id, note)
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			got := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+			want := "deploy_apply again"
+			if lang == i18n.RU {
+				want = "повторите deploy_apply"
+			}
+			if got.ip != "" || got.id != "" || !strings.Contains(got.note, want) {
+				t.Errorf("%s orphan taken: ip %q id %q note %q", lang, got.ip, got.id, got.note)
+			}
+		})
 	}
 }
 
@@ -266,22 +306,1120 @@ func (c *ownLostFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision
 // interface). Left unrecorded, the next deploy_apply would make a second
 // one and leave this one billed.
 func TestApply_LostFIPOwnTakenInEveryForm(t *testing.T) {
-	for label, f := range map[string]provision.FloatingIP{
-		"bound through the interface": {ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "in_use",
-			Interface: json.RawMessage(`{"id":"if-1","name":"eth0"}`)},
-		"being attached": {ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "attaching"},
-		"being created":  {ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "creating"},
-	} {
-		c := &ownLostFIPCloud{fip: f}
-		ip, id, _ := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-		if id != "fip-made" || ip != "203.0.113.7" {
-			t.Errorf("%s: ip %q id %q, want fip-made recorded", label, ip, id)
+	cases := []struct {
+		label         string
+		fip           provision.FloatingIP
+		wantIP        string
+		wantConfirmed bool
+	}{
+		{
+			label: "bound through the interface",
+			fip: provision.FloatingIP{ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "in_use",
+				Interface: json.RawMessage(`{"id":"if-1","name":"eth0"}`)},
+			wantIP:        "203.0.113.7",
+			wantConfirmed: true,
+		},
+		{
+			label:         "being attached",
+			fip:           provision.FloatingIP{ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "attaching"},
+			wantIP:        "",
+			wantConfirmed: false,
+		},
+		{
+			label:         "being created",
+			fip:           provision.FloatingIP{ID: "fip-made", Name: "x-fip", IPAddress: "203.0.113.7", State: "creating"},
+			wantIP:        "",
+			wantConfirmed: false,
+		},
+	}
+	for _, tc := range cases {
+		c := &ownLostFIPCloud{fip: tc.fip}
+		got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+		if got.err != nil || got.id != "fip-made" || got.ip != tc.wantIP || got.verified != tc.wantConfirmed {
+			t.Errorf("%s: got %+v, want id=fip-made ip=%q verified=%v err=nil", tc.label, got, tc.wantIP, tc.wantConfirmed)
 		}
 	}
 	// Bound to another VM's interface: not this VM's.
 	c := &ownLostFIPCloud{fip: provision.FloatingIP{ID: "fip-other", Name: "x-fip", IPAddress: "203.0.113.8", State: "in_use",
 		Interface: json.RawMessage(`{"id":"if-9"}`), VM: json.RawMessage(`{"id":"vm-9"}`)}}
-	if _, id, _ := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP)); id != "" {
-		t.Errorf("another VM's address taken: %q", id)
+	if got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP)); got.id != "" {
+		t.Errorf("another VM's address taken: %q", got.id)
+	}
+}
+
+type multiIfaceFIPCloud struct {
+	existingCloud
+	ifaces     []provision.VMInterface
+	cards      map[string]*provision.FloatingIP
+	fipCreates int
+	getFIPIDs  []string
+}
+
+func (c *multiIfaceFIPCloud) GetVMDetail(_ context.Context, vmID string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: vmID, State: "running", Interfaces: append([]provision.VMInterface(nil), c.ifaces...)}, nil
+}
+
+func (c *multiIfaceFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	c.getFIPIDs = append(c.getFIPIDs, id)
+	if f, ok := c.cards[id]; ok {
+		cp := *f
+		return &cp, nil
+	}
+	return nil, clierrors.New(clierrors.CodeNotFound, "not found", "")
+}
+
+func (c *multiIfaceFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipCreates++
+	return &provision.FloatingIP{ID: "fip-unexpected", IPAddress: "203.0.113.250", State: "in_use"}, nil
+}
+
+// Verify RecordedFIPID priority over a different interface FIP, primary
+// interface selection across multiple interfaces, intra-interface floating_ip_id
+// vs floating_ip.id conflict detection, and RU/EN VM/interface ID ordering.
+func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmID    = "00000000-0000-4000-8000-00000000aa11"
+		secIfID = "00000000-0000-4000-8000-00000000bb11"
+		priIfID = "00000000-0000-4000-8000-00000000bb22"
+		fipA    = "00000000-0000-4000-8000-00000000cc01"
+		fipB    = "00000000-0000-4000-8000-00000000cc02"
+	)
+
+	t.Run("recorded_fip_rejected_when_primary_interface_has_different_fip", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &multiIfaceFIPCloud{
+			ifaces: []provision.VMInterface{
+				{ID: priIfID, Primary: true, Type: "regular", FloatingIP: &provision.IfaceFloatingIP{ID: fipB, IPAddress: "203.0.113.2", State: "in_use"}},
+			},
+			cards: map[string]*provision.FloatingIP{
+				fipA: {ID: fipA, State: "attaching"},
+				fipB: {ID: fipB, IPAddress: "203.0.113.2", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + priIfID + `"}`)},
+			},
+		}
+		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}, RecordedFIPID: fipA}
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got.err == nil || clierrors.Reason(got.err) != clierrors.CodeAPIError {
+			t.Fatalf("got err=%v (reason=%s), want API_ERROR", got.err, clierrors.Reason(got.err))
+		}
+		if got.id != fipA || got.ip != "" || got.verified {
+			t.Fatalf("got %+v, want preserved id=%s empty ip unverified", got, fipA)
+		}
+		if c.fipCreates != 0 || len(c.getFIPIDs) != 0 {
+			t.Fatalf("fipCreates=%d getFIPIDs=%v, want 0/empty", c.fipCreates, c.getFIPIDs)
+		}
+	})
+
+	t.Run("secondary_interface_fip_ignored_while_recorded_fip_pending_on_primary", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &multiIfaceFIPCloud{
+			ifaces: []provision.VMInterface{
+				{ID: secIfID, Primary: false, Type: "regular", FloatingIP: &provision.IfaceFloatingIP{ID: fipB, IPAddress: "203.0.113.2", State: "in_use"}},
+				{ID: priIfID, Primary: true, Type: "regular"},
+			},
+			cards: map[string]*provision.FloatingIP{
+				fipA: {ID: fipA, State: "attaching"},
+				fipB: {ID: fipB, IPAddress: "203.0.113.2", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + secIfID + `"}`)},
+			},
+		}
+		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}, RecordedFIPID: fipA}
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got.err != nil || got.verified || got.ip != "" || got.id != fipA {
+			t.Fatalf("got %+v, want pending recorded id=%s with empty ip and verified=false", got, fipA)
+		}
+		if c.fipCreates != 0 || len(c.getFIPIDs) != 1 || c.getFIPIDs[0] != fipA {
+			t.Fatalf("fipCreates=%d getFIPIDs=%v, want 0 and [%s]", c.fipCreates, c.getFIPIDs, fipA)
+		}
+	})
+
+	t.Run("primary_interface_selected_over_earlier_secondary_interface", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &multiIfaceFIPCloud{
+			ifaces: []provision.VMInterface{
+				{ID: secIfID, Primary: false, Type: "regular", FloatingIP: &provision.IfaceFloatingIP{ID: fipB, IPAddress: "203.0.113.2", State: "in_use"}},
+				{ID: priIfID, Primary: true, Type: "regular", FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: "203.0.113.1", State: "in_use"}},
+			},
+			cards: map[string]*provision.FloatingIP{
+				fipA: {ID: fipA, IPAddress: "203.0.113.1", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + priIfID + `"}`)},
+				fipB: {ID: fipB, IPAddress: "203.0.113.2", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + secIfID + `"}`)},
+			},
+		}
+		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got.err != nil || !got.verified || got.id != fipA || got.ip != "203.0.113.1" {
+			t.Fatalf("got %+v, want primary fipA 203.0.113.1", got)
+		}
+	})
+
+	t.Run("missing_interface_fip_id_argument_order_ru_and_en", func(t *testing.T) {
+		c := &multiIfaceFIPCloud{
+			ifaces: []provision.VMInterface{
+				{ID: priIfID, Primary: true, Type: "regular", FloatingIP: &provision.IfaceFloatingIP{IPAddress: "203.0.113.10"}},
+			},
+		}
+		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
+
+		i18n.SetLang(i18n.EN)
+		gotEN := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		wantEN := `floating IP on VM "` + vmID + `" interface "` + priIfID + `" has no ID`
+		if gotEN.err == nil || !strings.Contains(gotEN.err.Error(), wantEN) {
+			t.Fatalf("EN err = %v, want substring %q", gotEN.err, wantEN)
+		}
+
+		i18n.SetLang(i18n.RU)
+		gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		wantRU := `у floating IP на интерфейсе "` + priIfID + `" ВМ "` + vmID + `" отсутствует ID`
+		if gotRU.err == nil || !strings.Contains(gotRU.err.Error(), wantRU) {
+			t.Fatalf("RU err = %v, want substring %q", gotRU.err, wantRU)
+		}
+	})
+
+	t.Run("secondary_interface_conflict_without_expected_fip_does_not_return_conflicting_id_and_recovers", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &multiIfaceFIPCloud{
+			ifaces: []provision.VMInterface{
+				{ID: priIfID, Primary: true, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: "203.0.113.1", State: "in_use"}},
+				{ID: secIfID, Primary: false, Type: "regular", FloatingIPID: fipB, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: "203.0.113.2", State: "in_use"}},
+			},
+			cards: map[string]*provision.FloatingIP{
+				fipA: {ID: fipA, IPAddress: "203.0.113.1", State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + priIfID + `"}`)},
+			},
+		}
+		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
+		got1 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got1.err == nil || clierrors.Reason(got1.err) != clierrors.CodeAPIError {
+			t.Fatalf("call 1: err=%v (reason=%s), want API_ERROR", got1.err, clierrors.Reason(got1.err))
+		}
+		if got1.id != "" || got1.ip != "" || got1.verified {
+			t.Fatalf("call 1: got %+v, want empty id/ip/unverified (must not pin conflicting secondary ID %s)", got1, fipB)
+		}
+		if !strings.Contains(got1.err.Error(), fipB) || !strings.Contains(got1.err.Error(), fipA) {
+			t.Fatalf("call 1: error must diagnose both conflicting IDs: %v", got1.err)
+		}
+		if c.fipCreates != 0 {
+			t.Fatalf("call 1: fipCreates=%d, want 0", c.fipCreates)
+		}
+
+		// Cloud fixes the secondary interface; retry with empty RecordedFIPID recovers primary A.
+		c.ifaces[1] = provision.VMInterface{ID: secIfID, Primary: false, Type: "regular"}
+		got2 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got2.err != nil || !got2.verified || got2.id != fipA || got2.ip != "203.0.113.1" {
+			t.Fatalf("call 2: got %+v, want verified primary %s 203.0.113.1", got2, fipA)
+		}
+		if c.fipCreates != 0 {
+			t.Fatalf("call 2: fipCreates=%d, want 0", c.fipCreates)
+		}
+	})
+
+	t.Run("stopped_vm_preserves_recorded_fip_and_ignores_mismatched_ip", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &stoppedFIPCloud{zoneCloud: zoneCloud{vm: &provision.VM{ID: "vm-old", Name: "x", Status: "stopped"}}}
+		plan := &Plan{
+			ProjectID:     "p-1",
+			Owned:         ownedOld,
+			VM:            VMSpec{Name: "x"},
+			Network:       NetworkSpec{FloatingIP: true},
+			RecordedFIPID: fipA,
+		}
+		res, err := ApplyWithTimeout(context.Background(), c, plan, 0, time.Time{}, nil)
+		if err != nil || res.Status != "stopped" {
+			t.Fatalf("err=%v res=%+v, want stopped", err, res)
+		}
+		if res.FloatingIPID != fipA || res.PublicIP != "" || res.FIPConfirmed {
+			t.Fatalf("res=%+v, want preserved RecordedFIPID=%s, empty PublicIP, FIPConfirmed=false", res, fipA)
+		}
+		if c.fipCreates != 0 {
+			t.Fatalf("fipCreates=%d, want 0", c.fipCreates)
+		}
+	})
+}
+
+type explicitPrimaryCreateCloud struct {
+	multiIfaceFIPCloud
+	vmID           string
+	vmStatus       string
+	detailErr      error
+	nilDetail      bool
+	onGetVMDetail  func()
+	getDetailCalls int
+	createdFIPID   string
+	createdIP      string
+	createdIfaces  []string
+	listFIPsCalled int
+	sgListCalls    int
+	sgAddCalls     int
+}
+
+func (c *explicitPrimaryCreateCloud) status() string {
+	if c.vmStatus != "" {
+		return c.vmStatus
+	}
+	return "running"
+}
+
+func (c *explicitPrimaryCreateCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{{ID: c.vmID, Name: "x", Status: c.status()}}, nil
+}
+
+func (c *explicitPrimaryCreateCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	return &provision.VM{ID: c.vmID, Name: "x", Status: c.status()}, nil
+}
+
+func (c *explicitPrimaryCreateCloud) GetVMDetail(_ context.Context, vmID string) (*provision.VMDetail, error) {
+	c.getDetailCalls++
+	if c.onGetVMDetail != nil {
+		c.onGetVMDetail()
+	}
+	if c.detailErr != nil {
+		return nil, c.detailErr
+	}
+	if c.nilDetail {
+		return nil, nil
+	}
+	var ifaces []provision.VMInterface
+	if c.ifaces != nil {
+		ifaces = append([]provision.VMInterface{}, c.ifaces...)
+	}
+	return &provision.VMDetail{ID: vmID, State: c.status(), Interfaces: ifaces}, nil
+}
+
+func (c *explicitPrimaryCreateCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	c.listFIPsCalled++
+	return nil, nil
+}
+
+func (c *explicitPrimaryCreateCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipCreates++
+	c.createdIfaces = append(c.createdIfaces, req.InterfaceID)
+	return &provision.FloatingIP{
+		ID:        c.createdFIPID,
+		IPAddress: c.createdIP,
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"` + c.vmID + `"}`),
+		Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+	}, nil
+}
+
+func (c *explicitPrimaryCreateCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
+	c.sgListCalls++
+	return nil, nil
+}
+
+func (c *explicitPrimaryCreateCloud) AddSecurityGroupRule(_ context.Context, _, _ string, r provision.SGRule) (*provision.SGRule, error) {
+	c.sgAddCalls++
+	r.ID = "rule-" + r.PortRange
+	return &r, nil
+}
+
+// Verify that ensureFloatingIP and attachedFloatingIP require a single
+// explicitly marked primary=true interface with a non-empty ID before
+// inspecting FIP cards or reserving a new paid floating IP.
+func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		vmID   = "00000000-0000-4000-8000-00000000aa21"
+		iface1 = "00000000-0000-4000-8000-00000000bb21"
+		iface2 = "00000000-0000-4000-8000-00000000bb22"
+		fipA   = "00000000-0000-4000-8000-00000000cc21"
+		fipNew = "00000000-0000-4000-8000-00000000cc22"
+		fipIP  = "203.0.113.41"
+		planID = "plan-0123456789ef"
+	)
+
+	ambiguousCases := []struct {
+		name   string
+		ifaces []provision.VMInterface
+	}{
+		{
+			name: "none_primary_with_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: false, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: fipIP, State: "in_use"}},
+				{ID: iface2, Primary: false, Type: "regular"},
+			},
+		},
+		{
+			name: "none_primary_without_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: false, Type: "regular"},
+				{ID: iface2, Primary: false, Type: "regular"},
+			},
+		},
+		{
+			name: "double_primary_with_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: true, Type: "regular"},
+				{ID: iface2, Primary: true, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: fipIP, State: "in_use"}},
+			},
+		},
+		{
+			name: "double_primary_without_fip",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: true, Type: "regular"},
+				{ID: iface2, Primary: true, Type: "regular"},
+			},
+		},
+		{
+			name: "empty_primary_id",
+			ifaces: []provision.VMInterface{
+				{ID: "   ", Primary: true, Type: "regular", FloatingIPID: fipA, FloatingIP: &provision.IfaceFloatingIP{ID: fipA, IPAddress: fipIP, State: "in_use"}},
+			},
+		},
+	}
+
+	for _, tc := range ambiguousCases {
+		for _, recorded := range []string{"", fipA} {
+			for _, cliMode := range []bool{false, true} {
+				sub := tc.name + "/rec_" + recorded + "/cli_" + strconv.FormatBool(cliMode)
+				t.Run(sub, func(t *testing.T) {
+					c := &explicitPrimaryCreateCloud{
+						multiIfaceFIPCloud: multiIfaceFIPCloud{
+							ifaces: tc.ifaces,
+							cards: map[string]*provision.FloatingIP{
+								fipA: {ID: fipA, IPAddress: fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`), Interface: json.RawMessage(`{"id":"` + iface2 + `"}`)},
+							},
+						},
+						vmID:         vmID,
+						createdFIPID: fipNew,
+						createdIP:    fipIP,
+					}
+					plan := &Plan{
+						PlanID:        planID,
+						ProjectID:     "p-1",
+						VM:            VMSpec{Name: "x"},
+						Network:       NetworkSpec{FloatingIP: true},
+						RecordedFIPID: recorded,
+					}
+					i18n.SetLang(i18n.EN)
+					got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+					if got.err == nil || clierrors.Reason(got.err) != clierrors.CodeAPIError {
+						t.Fatalf("EN err=%v (reason=%s), want API_ERROR", got.err, clierrors.Reason(got.err))
+					}
+					if got.ip != "" || got.verified || got.id != recorded {
+						t.Fatalf("got %+v, want empty ip, verified=false, preserved id=%q", got, recorded)
+					}
+					if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 {
+						t.Fatalf("side effects create=%d getFIP=%v listFIP=%d, want all 0", c.fipCreates, c.getFIPIDs, c.listFIPsCalled)
+					}
+
+					i18n.SetLang(i18n.RU)
+					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+					if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
+						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+					}
+					if !strings.Contains(gotRU.err.Error(), "нет подтверждённого основного интерфейса") {
+						t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.err.Error())
+					}
+
+					ip, id := attachedFloatingIP(context.Background(), c, vmID, recorded)
+					if ip != "" || id != recorded {
+						t.Fatalf("attachedFloatingIP=(%q, %q), want (\"\", %q)", ip, id, recorded)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("positive_single_explicit_primary_creates_on_primary_interface", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &explicitPrimaryCreateCloud{
+			multiIfaceFIPCloud: multiIfaceFIPCloud{
+				ifaces: []provision.VMInterface{
+					{ID: iface1, Primary: false, Type: "regular"},
+					{ID: iface2, Primary: true, Type: "regular"},
+				},
+			},
+			vmID:         vmID,
+			createdFIPID: fipNew,
+			createdIP:    fipIP,
+		}
+		plan := &Plan{
+			PlanID:    planID,
+			ProjectID: "p-1",
+			VM:        VMSpec{Name: "x"},
+			Network:   NetworkSpec{FloatingIP: true},
+		}
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		if got.err != nil || !got.verified || got.id != fipNew || got.ip != fipIP {
+			t.Fatalf("got %+v, want verified %s %s", got, fipNew, fipIP)
+		}
+		if c.fipCreates != 1 || len(c.createdIfaces) != 1 || c.createdIfaces[0] != iface2 {
+			t.Fatalf("createdIfaces=%v fipCreates=%d, want [%s] / 1", c.createdIfaces, c.fipCreates, iface2)
+		}
+	})
+
+	for _, tc := range ambiguousCases {
+		for _, cliMode := range []bool{false, true} {
+			sub := "private_plan/" + tc.name + "/cli_" + strconv.FormatBool(cliMode)
+			t.Run(sub, func(t *testing.T) {
+				c := &explicitPrimaryCreateCloud{
+					multiIfaceFIPCloud: multiIfaceFIPCloud{
+						ifaces: tc.ifaces,
+					},
+					vmID: vmID,
+				}
+				plan := &Plan{
+					PlanID:    planID,
+					ProjectID: "p-1",
+					Owned:     []string{vmID},
+					VM:        VMSpec{Name: "x"},
+					Network:   NetworkSpec{FloatingIP: false, SecurityGroupID: "sg-1"},
+					Ports:     []int{80},
+				}
+				i18n.SetLang(i18n.EN)
+				res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{CLI: cliMode})
+				if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("EN err=%v (reason=%s), want API_ERROR", err, clierrors.Reason(err))
+				}
+				if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != "" || res.FIPConfirmed {
+					t.Fatalf("res=%+v, want partial without public IP/FIP", res)
+				}
+				if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+					t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgList=%d sgAdd=%d, want all 0",
+						c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgListCalls, c.sgAddCalls)
+				}
+
+				i18n.SetLang(i18n.RU)
+				gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+				if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
+					t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+				}
+				if !strings.Contains(gotRU.err.Error(), "нет подтверждённого основного интерфейса") {
+					t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.err.Error())
+				}
+			})
+		}
+	}
+
+	t.Run("private_plan/positive_single_explicit_primary_opens_ports_without_fip", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &explicitPrimaryCreateCloud{
+			multiIfaceFIPCloud: multiIfaceFIPCloud{
+				ifaces: []provision.VMInterface{
+					{ID: iface1, Primary: false, Type: "regular"},
+					{ID: iface2, Primary: true, Type: "regular"},
+				},
+			},
+			vmID: vmID,
+		}
+		plan := &Plan{
+			PlanID:    planID,
+			ProjectID: "p-1",
+			Owned:     []string{vmID},
+			VM:        VMSpec{Name: "x"},
+			Network:   NetworkSpec{FloatingIP: false, SecurityGroupID: "sg-1"},
+			Ports:     []int{80},
+		}
+		res, err := ApplyWithTimeout(context.Background(), c, plan, 0, time.Time{}, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res == nil || res.Status != "running" || !res.FIPConfirmed || res.PublicIP != "" || res.FloatingIPID != "" {
+			t.Fatalf("res=%+v, want running private VM with FIPConfirmed=true and no public IP", res)
+		}
+		if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgAddCalls != 1 {
+			t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgAdd=%d, want 0/[]/0/1",
+				c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgAddCalls)
+		}
+	})
+
+	unavailableCases := []struct {
+		name      string
+		detailErr error
+		nilDetail bool
+		ifaces    []provision.VMInterface
+		wantRU    string
+	}{
+		{
+			name:      "get_vm_detail_error",
+			detailErr: clierrors.New(clierrors.CodeAPIError, "compute API unavailable", ""),
+			wantRU:    "не удалось подтвердить основной интерфейс",
+		},
+		{
+			name:      "detail_nil",
+			nilDetail: true,
+			wantRU:    "нет подтверждённого основного интерфейса",
+		},
+		{
+			name:   "interfaces_nil",
+			ifaces: nil,
+			wantRU: "нет подтверждённого основного интерфейса",
+		},
+		{
+			name:   "interfaces_empty",
+			ifaces: []provision.VMInterface{},
+			wantRU: "нет подтверждённого основного интерфейса",
+		},
+	}
+
+	for _, tc := range unavailableCases {
+		for _, cliMode := range []bool{false, true} {
+			sub := "private_plan/" + tc.name + "/cli_" + strconv.FormatBool(cliMode)
+			t.Run(sub, func(t *testing.T) {
+				c := &explicitPrimaryCreateCloud{
+					multiIfaceFIPCloud: multiIfaceFIPCloud{
+						ifaces: tc.ifaces,
+					},
+					vmID:      vmID,
+					detailErr: tc.detailErr,
+					nilDetail: tc.nilDetail,
+				}
+				plan := &Plan{
+					PlanID:    planID,
+					ProjectID: "p-1",
+					Owned:     []string{vmID},
+					VM:        VMSpec{Name: "x"},
+					Network:   NetworkSpec{FloatingIP: false, SecurityGroupID: "sg-1"},
+					Ports:     []int{80},
+				}
+				i18n.SetLang(i18n.EN)
+				res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{CLI: cliMode})
+				if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("EN err=%v (reason=%s), want API_ERROR", err, clierrors.Reason(err))
+				}
+				if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != "" || res.FIPConfirmed {
+					t.Fatalf("res=%+v, want partial without public IP/FIP", res)
+				}
+				if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+					t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgList=%d sgAdd=%d, want all 0",
+						c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgListCalls, c.sgAddCalls)
+				}
+
+				i18n.SetLang(i18n.RU)
+				gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+				if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
+					t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+				}
+				if gotRU.verified || gotRU.ip != "" || gotRU.id != "" {
+					t.Fatalf("RU outcome=%+v, want unverified empty outcome", gotRU)
+				}
+				if !strings.Contains(gotRU.err.Error(), tc.wantRU) {
+					t.Fatalf("RU err=%q, want substring %q", gotRU.err.Error(), tc.wantRU)
+				}
+			})
+		}
+	}
+
+	t.Run("private_plan/cancel_during_get_vm_detail_preserves_interrupted", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &explicitPrimaryCreateCloud{
+			vmID:          vmID,
+			detailErr:     context.Canceled,
+			onGetVMDetail: cancel,
+		}
+		plan := &Plan{
+			PlanID:    planID,
+			ProjectID: "p-1",
+			Owned:     []string{vmID},
+			VM:        VMSpec{Name: "x"},
+			Network:   NetworkSpec{FloatingIP: false, SecurityGroupID: "sg-1"},
+			Ports:     []int{80},
+		}
+		res, err := ApplyWithTimeout(ctx, c, plan, 0, time.Time{}, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v, want wrapped context.Canceled", err)
+		}
+		if res == nil || res.Status != "interrupted" || res.FIPConfirmed {
+			t.Fatalf("res=%+v, want interrupted with FIPConfirmed=false", res)
+		}
+		if c.fipCreates != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+			t.Fatalf("side effects createFIP=%d sgList=%d sgAdd=%d, want all 0", c.fipCreates, c.sgListCalls, c.sgAddCalls)
+		}
+	})
+
+	t.Run("private_plan/budget_expired_building_preserves_creating", func(t *testing.T) {
+		i18n.SetLang(i18n.EN)
+		c := &explicitPrimaryCreateCloud{
+			vmID:     vmID,
+			vmStatus: "building",
+		}
+		plan := &Plan{
+			PlanID:    planID,
+			ProjectID: "p-1",
+			Owned:     []string{vmID},
+			VM:        VMSpec{Name: "x"},
+			Network:   NetworkSpec{FloatingIP: false, SecurityGroupID: "sg-1"},
+			Ports:     []int{80},
+		}
+		res, err := ApplyWithTimeout(context.Background(), c, plan, time.Second, time.Now().Add(-time.Millisecond), nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res == nil || res.Status != "creating" || res.FIPConfirmed {
+			t.Fatalf("res=%+v, want creating with FIPConfirmed=false", res)
+		}
+		if c.getDetailCalls != 0 || c.fipCreates != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+			t.Fatalf("side effects getDetail=%d createFIP=%d sgList=%d sgAdd=%d, want all 0",
+				c.getDetailCalls, c.fipCreates, c.sgListCalls, c.sgAddCalls)
+		}
+	})
+
+	publicUnavailableModes := []struct {
+		name     string
+		recorded string
+		cards    map[string]*provision.FloatingIP
+	}{
+		{
+			name:     "public_plan_recorded_fip_vm_only_card",
+			recorded: fipA,
+			cards: map[string]*provision.FloatingIP{
+				// Card confirms only VMID with no interface field: must NOT pass
+				// verifyFIPCard when primary interface is unavailable.
+				fipA: {ID: fipA, IPAddress: fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			},
+		},
+		{
+			name:     "public_plan_without_recorded_fip",
+			recorded: "",
+		},
+	}
+
+	for _, pm := range publicUnavailableModes {
+		for _, tc := range unavailableCases {
+			for _, cliMode := range []bool{false, true} {
+				sub := pm.name + "/" + tc.name + "/cli_" + strconv.FormatBool(cliMode)
+				t.Run(sub, func(t *testing.T) {
+					prevWait := SSHPortWait
+					prevDial := DialSSH
+					tcp22 := 0
+					SSHPortWait = 100 * time.Millisecond
+					DialSSH = func(context.Context, string, time.Duration) error {
+						tcp22++
+						return nil
+					}
+					t.Cleanup(func() {
+						SSHPortWait = prevWait
+						DialSSH = prevDial
+					})
+
+					c := &explicitPrimaryCreateCloud{
+						multiIfaceFIPCloud: multiIfaceFIPCloud{
+							ifaces: tc.ifaces,
+							cards:  pm.cards,
+						},
+						vmID:         vmID,
+						detailErr:    tc.detailErr,
+						nilDetail:    tc.nilDetail,
+						createdFIPID: fipNew,
+						createdIP:    fipIP,
+					}
+					plan := &Plan{
+						PlanID:        planID,
+						ProjectID:     "p-1",
+						Owned:         []string{vmID},
+						VM:            VMSpec{Name: "x"},
+						Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+						RecordedFIPID: pm.recorded,
+						Ports:         []int{80},
+					}
+
+					i18n.SetLang(i18n.EN)
+					res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{CLI: cliMode})
+					if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+						t.Fatalf("EN err=%v (reason=%s), want API_ERROR", err, clierrors.Reason(err))
+					}
+					var ceEN *clierrors.CLIError
+					if !errors.As(err, &ceEN) {
+						t.Fatalf("EN err=%T, want *clierrors.CLIError", err)
+					}
+					wantHintEN := "Check vm_get"
+					if cliMode {
+						wantHintEN = "Check the VM interfaces"
+					}
+					if !strings.Contains(ceEN.Hint, wantHintEN) {
+						t.Fatalf("EN hint=%q, want primaryUnconfirmedHint containing %q", ceEN.Hint, wantHintEN)
+					}
+					if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != pm.recorded || res.FIPConfirmed || res.SSH != "" {
+						t.Fatalf("res=%+v, want partial without public IP/SSH and preserved FloatingIPID=%q", res, pm.recorded)
+					}
+					if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 || tcp22 != 0 {
+						t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgList=%d sgAdd=%d tcp22=%d, want all 0",
+							c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgListCalls, c.sgAddCalls, tcp22)
+					}
+
+					i18n.SetLang(i18n.RU)
+					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
+					if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
+						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+					}
+					if gotRU.verified || gotRU.ip != "" || gotRU.id != pm.recorded {
+						t.Fatalf("RU outcome=%+v, want unverified empty ip and preserved id=%q", gotRU, pm.recorded)
+					}
+					if !strings.Contains(gotRU.err.Error(), tc.wantRU) {
+						t.Fatalf("RU err=%q, want substring %q", gotRU.err.Error(), tc.wantRU)
+					}
+					var ceRU *clierrors.CLIError
+					if !errors.As(gotRU.err, &ceRU) {
+						t.Fatalf("RU err=%T, want *clierrors.CLIError", gotRU.err)
+					}
+					wantHintRU := "Проверьте vm_get"
+					if cliMode {
+						wantHintRU = "Проверьте интерфейсы ВМ"
+					}
+					if !strings.Contains(ceRU.Hint, wantHintRU) {
+						t.Fatalf("RU hint=%q, want primaryUnconfirmedHint containing %q", ceRU.Hint, wantHintRU)
+					}
+				})
+			}
+		}
+	}
+
+	for _, recorded := range []string{"", fipA} {
+		t.Run("public_plan/cancel_during_get_vm_detail_preserves_interrupted/rec_"+recorded, func(t *testing.T) {
+			i18n.SetLang(i18n.EN)
+			ctx, cancel := context.WithCancel(context.Background())
+			c := &explicitPrimaryCreateCloud{
+				vmID:          vmID,
+				detailErr:     context.Canceled,
+				onGetVMDetail: cancel,
+			}
+			plan := &Plan{
+				PlanID:        planID,
+				ProjectID:     "p-1",
+				Owned:         []string{vmID},
+				VM:            VMSpec{Name: "x"},
+				Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+				RecordedFIPID: recorded,
+				Ports:         []int{80},
+			}
+			res, err := ApplyWithTimeout(ctx, c, plan, 0, time.Time{}, nil)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err=%v, want wrapped context.Canceled", err)
+			}
+			if res == nil || res.Status != "interrupted" || res.FIPConfirmed || res.FloatingIPID != recorded {
+				t.Fatalf("res=%+v, want interrupted with FIPConfirmed=false and FloatingIPID=%q", res, recorded)
+			}
+			if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+				t.Fatalf("side effects createFIP=%d getFIP=%v sgList=%d sgAdd=%d, want all 0",
+					c.fipCreates, c.getFIPIDs, c.sgListCalls, c.sgAddCalls)
+			}
+		})
+
+		t.Run("public_plan/budget_expired_building_preserves_creating/rec_"+recorded, func(t *testing.T) {
+			i18n.SetLang(i18n.EN)
+			c := &explicitPrimaryCreateCloud{
+				vmID:     vmID,
+				vmStatus: "building",
+			}
+			plan := &Plan{
+				PlanID:        planID,
+				ProjectID:     "p-1",
+				Owned:         []string{vmID},
+				VM:            VMSpec{Name: "x"},
+				Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+				RecordedFIPID: recorded,
+				Ports:         []int{80},
+			}
+			res, err := ApplyWithTimeout(context.Background(), c, plan, time.Second, time.Now().Add(-time.Millisecond), nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res == nil || res.Status != "creating" || res.FIPConfirmed {
+				t.Fatalf("res=%+v, want creating with FIPConfirmed=false", res)
+			}
+			if c.getDetailCalls != 0 || c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+				t.Fatalf("side effects getDetail=%d createFIP=%d getFIP=%v sgList=%d sgAdd=%d, want all 0",
+					c.getDetailCalls, c.fipCreates, c.getFIPIDs, c.sgListCalls, c.sgAddCalls)
+			}
+		})
+	}
+}
+
+// Primary interface confirmation must run strictly before ConflictingFloatingIPInterface:
+// when a VM card simultaneously has an ambiguous/missing/empty-ID primary interface
+// AND conflicting floating_ip_id vs floating_ip.id, ensureFloatingIP must report
+// primaryUnconfirmedHint (EN and RU) rather than fipUnconfirmedHint; when a single
+// explicit primary interface with a non-empty ID is present alongside the FIP conflict,
+// it must continue to report fipUnconfirmedHint.
+func TestEnsureFloatingIP_PrimaryConfirmedBeforeFIPConflictHint(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const (
+		planID      = "plan-primary-before-fip-conflict"
+		vmID        = "00000000-0000-4000-8000-00000000a801"
+		fipA        = "00000000-0000-4000-8000-00000000a80a"
+		fipConflict = "00000000-0000-4000-8000-00000000a80b"
+		fipNew      = "00000000-0000-4000-8000-00000000a80c"
+		fipIP       = "203.0.113.88"
+	)
+
+	cases := []struct {
+		name               string
+		ifaces             []provision.VMInterface
+		wantPrimaryHint    bool
+		wantFIPConflictErr bool
+	}{
+		{
+			name: "no_primary_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{ID: "iface-1", Primary: false},
+				{
+					ID:           "iface-2",
+					Primary:      false,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint: true,
+		},
+		{
+			name: "double_primary_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{ID: "iface-1", Primary: true},
+				{
+					ID:           "iface-2",
+					Primary:      true,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint: true,
+		},
+		{
+			name: "empty_primary_id_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{
+					ID:           "",
+					Primary:      true,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint: true,
+		},
+		{
+			name: "single_explicit_primary_with_fip_conflict",
+			ifaces: []provision.VMInterface{
+				{ID: "iface-1", Primary: false},
+				{
+					ID:           "iface-2",
+					Primary:      true,
+					FloatingIPID: fipA,
+					FloatingIP:   &provision.IfaceFloatingIP{ID: fipConflict, IPAddress: fipIP},
+				},
+			},
+			wantPrimaryHint:    false,
+			wantFIPConflictErr: true,
+		},
+	}
+
+	for _, recorded := range []string{"", fipA} {
+		recName := "no_recorded_fip"
+		if recorded != "" {
+			recName = "with_recorded_fip"
+		}
+		for _, tc := range cases {
+			for _, cliMode := range []bool{false, true} {
+				sub := recName + "/" + tc.name + "/cli_" + strconv.FormatBool(cliMode)
+				t.Run(sub, func(t *testing.T) {
+					c := &explicitPrimaryCreateCloud{
+						multiIfaceFIPCloud: multiIfaceFIPCloud{
+							ifaces: tc.ifaces,
+							cards: map[string]*provision.FloatingIP{
+								fipA: {ID: fipA, IPAddress: fipIP, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+							},
+						},
+						vmID:         vmID,
+						createdFIPID: fipNew,
+						createdIP:    fipIP,
+					}
+					plan := &Plan{
+						PlanID:        planID,
+						ProjectID:     "p-1",
+						Owned:         []string{vmID},
+						VM:            VMSpec{Name: "x"},
+						Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+						RecordedFIPID: recorded,
+						Ports:         []int{80},
+					}
+
+					for _, lang := range []string{i18n.EN, i18n.RU} {
+						i18n.SetLang(lang)
+						res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{CLI: cliMode})
+						if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+							t.Fatalf("%s err=%v (reason=%s), want API_ERROR", lang, err, clierrors.Reason(err))
+						}
+						if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != recorded || res.FIPConfirmed || res.SSH != "" {
+							t.Fatalf("%s res=%+v, want partial without public_ip/ssh and preserved FloatingIPID=%q", lang, res, recorded)
+						}
+						var ce *clierrors.CLIError
+						if !errors.As(err, &ce) {
+							t.Fatalf("%s err=%T, want *clierrors.CLIError", lang, err)
+						}
+						var wantHint, forbidHint string
+						switch {
+						case tc.wantPrimaryHint && lang == i18n.EN && cliMode:
+							wantHint, forbidHint = "Check the VM interfaces", "Check evo vpc fips"
+						case tc.wantPrimaryHint && lang == i18n.EN && !cliMode:
+							wantHint, forbidHint = "Check vm_get", "Check list_floating_ips"
+						case tc.wantPrimaryHint && lang == i18n.RU && cliMode:
+							wantHint, forbidHint = "Проверьте интерфейсы ВМ", "Проверьте evo vpc fips"
+						case tc.wantPrimaryHint && lang == i18n.RU && !cliMode:
+							wantHint, forbidHint = "Проверьте vm_get", "Проверьте list_floating_ips"
+						case !tc.wantPrimaryHint && lang == i18n.EN && cliMode:
+							wantHint, forbidHint = "Check evo vpc fips", "Check the VM interfaces"
+						case !tc.wantPrimaryHint && lang == i18n.EN && !cliMode:
+							wantHint, forbidHint = "Check list_floating_ips", "Check vm_get"
+						case !tc.wantPrimaryHint && lang == i18n.RU && cliMode:
+							wantHint, forbidHint = "Проверьте evo vpc fips", "Проверьте интерфейсы ВМ"
+						default:
+							wantHint, forbidHint = "Проверьте list_floating_ips", "Проверьте vm_get"
+						}
+						if !strings.Contains(ce.Hint, wantHint) || strings.Contains(ce.Hint, forbidHint) {
+							t.Fatalf("%s hint=%q, want %q and not %q", lang, ce.Hint, wantHint, forbidHint)
+						}
+						if tc.wantFIPConflictErr && !strings.Contains(err.Error(), fipA) && !strings.Contains(err.Error(), fipConflict) {
+							t.Fatalf("%s err=%q, want conflicting FIP IDs", lang, err.Error())
+						}
+					}
+					if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.sgListCalls != 0 || c.sgAddCalls != 0 {
+						t.Fatalf("side effects createFIP=%d getFIP=%v listFIP=%d sgList=%d sgAdd=%d, want all 0",
+							c.fipCreates, c.getFIPIDs, c.listFIPsCalled, c.sgListCalls, c.sgAddCalls)
+					}
+				})
+			}
+		}
+	}
+}
+
+type detailIDOverrideCloud struct {
+	explicitPrimaryCreateCloud
+	detailID string
+}
+
+func (c *detailIDOverrideCloud) GetVMDetail(_ context.Context, _ string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:         c.detailID,
+		State:      "running",
+		Interfaces: c.ifaces,
+	}, nil
+}
+
+// deploy_apply must reject mismatched non-empty detail.ID, embedded
+// primary.FloatingIP in detaching/deleting/error* states, and nested
+// interface.nat_gateway references, with 0 TCP/SSH dials, status=partial,
+// empty PublicIP, and FIPConfirmed=false.
+func TestApply_RejectsDetailIDMismatchNestedDetachingAndInterfaceNAT(t *testing.T) {
+	prevDial := DialSSH
+	prevWait := SSHPortWait
+	t.Cleanup(func() {
+		DialSSH = prevDial
+		SSHPortWait = prevWait
+	})
+	SSHPortWait = 20 * time.Millisecond
+
+	const (
+		vmID      = "00000000-0000-4000-8000-00000000a404"
+		otherVMID = "00000000-0000-4000-8000-00000000b404"
+		ifaceID   = "00000000-0000-4000-8000-00000000c404"
+		fipID     = "00000000-0000-4000-8000-00000000f404"
+		planID    = "plan-0123456789c4"
+		fipIP     = "203.0.113.144"
+	)
+
+	cases := []struct {
+		name     string
+		detailID string
+		ifaces   []provision.VMInterface
+		fipCard  *provision.FloatingIP
+	}{
+		{
+			name:     "detail_id_mismatch",
+			detailID: otherVMID,
+			ifaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				Type:         "regular",
+				FloatingIPID: fipID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"},
+			}},
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+			},
+		},
+		{
+			name:     "embedded_primary_fip_detaching",
+			detailID: vmID,
+			ifaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				Type:         "regular",
+				FloatingIPID: fipID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "detaching"},
+			}},
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+			},
+		},
+		{
+			name:     "nested_interface_nat_gateway",
+			detailID: vmID,
+			ifaces: []provision.VMInterface{{
+				ID:           ifaceID,
+				Primary:      true,
+				Type:         "regular",
+				FloatingIPID: fipID,
+				FloatingIP:   &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"},
+			}},
+			fipCard: &provision.FloatingIP{
+				ID:        fipID,
+				IPAddress: fipIP,
+				State:     "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `","nat_gateway":{"id":"nat-404"}}`),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dials := 0
+			DialSSH = func(_ context.Context, _ string, _ time.Duration) error {
+				dials++
+				return nil
+			}
+			c := &detailIDOverrideCloud{
+				explicitPrimaryCreateCloud: explicitPrimaryCreateCloud{
+					multiIfaceFIPCloud: multiIfaceFIPCloud{
+						ifaces: tc.ifaces,
+						cards:  map[string]*provision.FloatingIP{fipID: tc.fipCard},
+					},
+					vmID: vmID,
+				},
+				detailID: tc.detailID,
+			}
+			plan := &Plan{
+				PlanID:        planID,
+				ProjectID:     "p-1",
+				Owned:         []string{vmID},
+				VM:            VMSpec{Name: "x"},
+				Network:       NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"},
+				RecordedFIPID: fipID,
+				Ports:         []int{80},
+			}
+			res, err := ApplyWithOptions(context.Background(), c, plan, 0, time.Time{}, nil, ApplyOptions{})
+			if err == nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("err = %v (reason=%s), want API_ERROR", err, clierrors.Reason(err))
+			}
+			if res == nil || res.Status != "partial" || res.PublicIP != "" || res.FloatingIPID != fipID || res.FIPConfirmed || res.SSH != "" {
+				t.Fatalf("res = %+v, want partial with preserved FloatingIPID=%s, empty PublicIP/SSH, FIPConfirmed=false", res, fipID)
+			}
+			if dials != 0 {
+				t.Fatalf("DialSSH called %d times, want 0", dials)
+			}
+		})
 	}
 }

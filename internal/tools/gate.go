@@ -57,6 +57,18 @@ type Plan struct {
 	PreviewBinding string
 	PreviewSession string
 	PreviewVerify  func(finalPreview map[string]any) bool
+	// PreviewTargetSession, PreviewTargetKey, and PreviewTarget bind a
+	// continuation preview (e.g. deploy_apply continuing an existing VM from
+	// state) to that VM and its approved floating-IP creates scope across
+	// preview and confirmed execution within the consent session. Showing a
+	// continuation preview (non-empty VMID) records the target; showing a fresh
+	// creation preview (empty VMID) clears it. OnPreviewShown, when non-nil,
+	// runs after a preview is returned so the tool can also persist or clear
+	// the binding on disk across restarts and stateless calls.
+	PreviewTargetSession string
+	PreviewTargetKey     string
+	PreviewTarget        previewTarget
+	OnPreviewShown       func(previewTarget) (string, bool)
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
@@ -157,7 +169,19 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 				return text, isErr
 			}
 		} else if !confirmed && NeedsConsent(t, args) {
-			text, isErr, _ := previewResponse(ctx, p, false, "")
+			text, isErr, ok := previewResponse(ctx, p, false, "")
+			if ok && p.PreviewTargetKey != "" {
+				if p.OnPreviewShown != nil {
+					if errText, errFlag := p.OnPreviewShown(p.PreviewTarget); errText != "" {
+						return errText, errFlag
+					}
+				}
+				if p.PreviewTarget.hasBinding() {
+					r.recordPreviewTarget(p.PreviewTargetSession, p.PreviewTargetKey, p.PreviewTarget)
+				} else {
+					r.clearPreviewTarget(p.PreviewTargetKey)
+				}
+			}
 			return text, isErr
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
@@ -180,6 +204,11 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 					firstVPC = p.provenVPCIDs[0]
 				}
 				noteIntentScope(ctx, p.provenVisibility, firstVPC)
+			}
+		}
+		if p.PreviewTargetKey != "" {
+			if bound, ok := r.lookupPreviewTarget(p.PreviewTargetKey); ok && bound.hasBinding() {
+				ctx = withPreviewTarget(ctx, bound)
 			}
 		}
 		if tr != nil {
@@ -684,6 +713,39 @@ const (
 type consentSessionKey struct{}
 type consentSessionStatelessKey struct{}
 type confirmAttemptedKey struct{}
+type previewTarget struct {
+	VMID           string
+	FloatingIPID   string
+	AllowCreateFIP *bool
+	PlanDigest     string
+	RequireDiskPin bool
+}
+
+func (t previewTarget) hasBinding() bool {
+	return t.VMID != "" || t.PlanDigest != ""
+}
+
+type previewTargetKey struct{}
+
+func withPreviewTarget(ctx context.Context, target previewTarget) context.Context {
+	return context.WithValue(ctx, previewTargetKey{}, clonePreviewTarget(target))
+}
+
+func previewTargetFrom(ctx context.Context) (previewTarget, bool) {
+	v, ok := ctx.Value(previewTargetKey{}).(previewTarget)
+	if !ok || !v.hasBinding() {
+		return previewTarget{}, false
+	}
+	return clonePreviewTarget(v), true
+}
+
+func clonePreviewTarget(t previewTarget) previewTarget {
+	if t.AllowCreateFIP != nil {
+		v := *t.AllowCreateFIP
+		t.AllowCreateFIP = &v
+	}
+	return t
+}
 
 func withConfirmAttempted(ctx context.Context) context.Context {
 	return context.WithValue(ctx, confirmAttemptedKey{}, true)
@@ -740,9 +802,16 @@ type previewBindingEntry struct {
 	expires time.Time
 }
 
+type previewTargetEntry struct {
+	session string
+	target  previewTarget
+	expires time.Time
+}
+
 type previewBindings struct {
 	mu      sync.Mutex
 	entries map[string]previewBindingEntry // keyed by one-use preview_id
+	targets map[string]previewTargetEntry  // keyed by session-scoped continuation key
 }
 
 func (b *previewBindings) pruneLocked(now time.Time) {
@@ -830,6 +899,72 @@ func (r *Registry) consumePreviewBinding(key, previewID string) bool {
 	return true
 }
 
+func (b *previewBindings) pruneTargetsLocked(now time.Time) {
+	for k, e := range b.targets {
+		if !e.expires.After(now) {
+			delete(b.targets, k)
+		}
+	}
+	if len(b.targets) < previewBindingMaxSize {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	for k, e := range b.targets {
+		if oldestKey == "" || e.expires.Before(oldestExp) {
+			oldestKey, oldestExp = k, e.expires
+		}
+	}
+	if oldestKey != "" {
+		delete(b.targets, oldestKey)
+	}
+}
+
+func (r *Registry) recordPreviewTarget(session, key string, target previewTarget) {
+	if key == "" || !target.hasBinding() {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	if r.previews.targets == nil {
+		r.previews.targets = map[string]previewTargetEntry{}
+	}
+	r.previews.pruneTargetsLocked(now)
+	r.previews.targets[key] = previewTargetEntry{
+		session: session,
+		target:  clonePreviewTarget(target),
+		expires: now.Add(previewBindingTTL),
+	}
+}
+
+func (r *Registry) lookupPreviewTarget(key string) (previewTarget, bool) {
+	if key == "" {
+		return previewTarget{}, false
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	now := clock.Now()
+	e, ok := r.previews.targets[key]
+	if !ok {
+		return previewTarget{}, false
+	}
+	if !e.expires.After(now) {
+		delete(r.previews.targets, key)
+		return previewTarget{}, false
+	}
+	return clonePreviewTarget(e.target), true
+}
+
+func (r *Registry) clearPreviewTarget(key string) {
+	if key == "" {
+		return
+	}
+	r.previews.mu.Lock()
+	defer r.previews.mu.Unlock()
+	delete(r.previews.targets, key)
+}
+
 // DropConsentSession drops all preview bindings recorded for session (for
 // example when an MCP HTTP session is closed or evicted).
 func (r *Registry) DropConsentSession(session string) {
@@ -841,6 +976,11 @@ func (r *Registry) DropConsentSession(session string) {
 	for k, e := range r.previews.entries {
 		if e.session == session {
 			delete(r.previews.entries, k)
+		}
+	}
+	for k, e := range r.previews.targets {
+		if e.session == session {
+			delete(r.previews.targets, k)
 		}
 	}
 }

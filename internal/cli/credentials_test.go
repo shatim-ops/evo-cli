@@ -237,13 +237,18 @@ func resetStdioFile(t *testing.T, dir, name string, fp **os.File, content string
 // runCLI runs the CLI with stdin and returns the exit code, stdout, stderr.
 func runCLI(t *testing.T, stdin string, args ...string) (int, string, string) {
 	t.Helper()
+	return runCLIWith(t, run, stdin, args...)
+}
+
+func runCLIWith(t *testing.T, execute func([]string) int, stdin string, args ...string) (int, string, string) {
+	t.Helper()
 	s := getCLIStdio(t)
 	in := resetStdioFile(t, s.dir, "stdin", &s.in, stdin)
 	out := resetStdioFile(t, s.dir, "stdout", &s.out, "")
 	errOut := resetStdioFile(t, s.dir, "stderr", &s.errOut, "")
 	oldIn, oldOut, oldErr := os.Stdin, os.Stdout, os.Stderr
 	os.Stdin, os.Stdout, os.Stderr = in, out, errOut
-	code := run(args)
+	code := execute(args)
 	os.Stdin, os.Stdout, os.Stderr = oldIn, oldOut, oldErr
 	readBack := func(f *os.File, name string) string {
 		if _, err := f.Seek(0, io.SeekStart); err == nil {

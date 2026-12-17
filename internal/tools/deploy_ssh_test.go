@@ -27,6 +27,23 @@ func (runningVMCloud) GetVM(_ context.Context, id string) (*provision.VM, error)
 	return &provision.VM{ID: id, Status: "running"}, nil
 }
 
+func (runningVMCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{
+		ID:    id,
+		State: "running",
+		Interfaces: []provision.VMInterface{{
+			ID:        "iface-1",
+			Primary:   true,
+			State:     "created",
+			IPAddress: "10.0.0.8",
+			FloatingIP: &provision.IfaceFloatingIP{
+				IPAddress: "203.0.113.7",
+				State:     "in_use",
+			},
+		}},
+	}, nil
+}
+
 // M2 (axis 4, axis 1): deploy uploads over SSH from this host. Its preview
 // names what that needs of this host's network — outbound TCP 22 to the
 // VM's public address — for a new VM and an update alike; an update probes

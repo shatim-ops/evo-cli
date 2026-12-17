@@ -61,12 +61,23 @@ func (b *stateBackend) GetVM(_ context.Context, id string) (*provision.VM, error
 }
 
 func (b *stateBackend) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	iface := provision.VMInterface{
+		ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+	}
+	if len(b.addresses) == 0 {
+		iface.FloatingIP = &provision.IfaceFloatingIP{IPAddress: "192.0.2.10", State: "in_use"}
+	} else {
+		for _, a := range b.addresses {
+			if a != nil && a.BoundTo(id) {
+				iface.FloatingIPID = a.ID
+				iface.FloatingIP = &provision.IfaceFloatingIP{ID: a.ID, IPAddress: a.IPAddress, State: a.State}
+				break
+			}
+		}
+	}
 	return &provision.VMDetail{
 		ID: id, Name: "cloud-" + id, State: "active",
-		Interfaces: []provision.VMInterface{{
-			ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
-			FloatingIP: &provision.IfaceFloatingIP{IPAddress: "192.0.2.10", State: "in_use"},
-		}},
+		Interfaces: []provision.VMInterface{iface},
 	}, nil
 }
 

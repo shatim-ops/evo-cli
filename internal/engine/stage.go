@@ -35,7 +35,7 @@ type InProgress struct {
 }
 
 func (p *InProgress) Error() string {
-	return fmt.Sprintf("deploy is still in progress: %s (%s)", p.Phase, p.Detail)
+	return i18n.Tf("deploy is still in progress: %s (%s)", "развёртывание ещё выполняется: %s (%s)", p.Phase, p.Detail)
 }
 
 // stages is the Runner of the long stages of deploy on the VM.
@@ -103,7 +103,7 @@ func (e *Engine) startMargin() time.Duration {
 }
 
 // errStageWait: the stage still ran at the limit of runStage's wait.
-var errStageWait = stderrors.New("the stage still runs")
+var errStageWait = i18n.Err("the stage still runs", "этап ещё выполняется")
 
 // runStage runs the stage name on the VM for input — unless it runs, or is
 // done for this input and rerun is false — and waits for its end until the bound of the

@@ -129,7 +129,7 @@ func listAll[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.V
 	return items, err
 }
 
-var errMissingListPage = errors.New("a promised list page was not found")
+var errMissingListPage = i18n.Err("a promised list page was not found", "обещанная страница списка не найдена")
 
 type incompleteListError struct{ err error }
 
@@ -677,7 +677,7 @@ func (a *CloudRuAdapter) ListSecurityGroupRules(ctx context.Context, sgID string
 	return nil, pager.Named(base, pager.TooManyPages(sgRulesMaxPages))
 }
 
-var errRuleGroupMissing = errors.New("compute reported a missing security group")
+var errRuleGroupMissing = i18n.Err("compute reported a missing security group", "сервис вычислений сообщил об отсутствующей группе безопасности")
 
 // Compute uses both JSON objects and arrays for resource errors. Only an
 // explicit not-found message can trigger the independent inventory read.
@@ -1296,9 +1296,8 @@ func (a *CloudRuAdapter) AttachFloatingIP(ctx context.Context, fipID, projectID,
 
 	var fip FloatingIP
 	if err := json.NewDecoder(resp.Body).Decode(&fip); err != nil {
-		// PUT may return 204/empty; return the minimal ID-only object so callers
-		// that require positive ownership verification perform a confirming GET.
-		return &FloatingIP{ID: fipID}, nil
+		// PUT may return 204/empty; leave ID empty so callers verify binding via control read.
+		return &FloatingIP{}, nil
 	}
 	return &fip, nil
 }

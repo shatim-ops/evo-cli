@@ -500,12 +500,12 @@ func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any)
 		embed = v
 	}
 	if !embed {
-		return toJSON(map[string]any{"kubeconfig": plain, "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
+		return toJSON(map[string]any{"kubeconfig": mk8s.SanitizeKubeconfig(plain), "auth": i18n.T("cloudlogin exec-plugin (must be installed)", "плагин cloudlogin (должен быть установлен)")}), false
 	}
 	keyID, secret := s.accessKey(ctx)
 	if keyID == "" || secret == "" {
 		return toJSON(map[string]any{
-			"kubeconfig": plain,
+			"kubeconfig": mk8s.SanitizeKubeconfig(plain),
 			"warning": i18n.T("embed_token requested but no Cloud.ru access key is configured (evo configure, or CLOUDRU_KEY_ID/CLOUDRU_SECRET) — returned the raw kubeconfig, which needs the 'cloudlogin' exec plugin.",
 				"embed_token запрошен, но ключ доступа Cloud.ru не настроен (evo configure или CLOUDRU_KEY_ID/CLOUDRU_SECRET) — возвращён исходный kubeconfig, которому нужен плагин cloudlogin."),
 		}), false
@@ -514,9 +514,9 @@ func (s *Registry) handleK8sKubeconfig(ctx context.Context, args map[string]any)
 	if e != nil {
 		return errResult(fmt.Errorf(i18n.T("embed_token: OIDC token exchange failed: %w", "embed_token: не удалось получить токен OIDC: %w"), e)), true
 	}
-	embedded, e := mk8s.EmbedToken(plain, tok)
+	embedded, e := mk8s.EmbedToken(mk8s.SanitizeKubeconfig(plain), tok)
 	if e != nil {
-		return errResult(fmt.Errorf("embed_token: %w", e)), true
+		return errResult(fmt.Errorf(i18n.T("embed_token: %w", "embed_token: %w"), e)), true
 	}
 	return toJSON(map[string]any{
 		"kubeconfig": embedded,

@@ -7,6 +7,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -17,6 +18,7 @@ type DeploymentRecord struct {
 	ID                    string `json:"id"`
 	VMID                  string `json:"vm_id"`
 	VMIP                  string `json:"vm_ip"`
+	ExpectedVMIP          string `json:"expected_vm_ip,omitempty"`          // last expected public IP kept while VMIP is cleared on unconfirmed/partial FIP
 	FloatingIPID          string `json:"floating_ip_id,omitempty"`          // released by destroy
 	FloatingIPUnconfirmed bool   `json:"floating_ip_unconfirmed,omitempty"` // held/boot FIP binding not yet verified on this VM
 	// A legacy receipt that was ambiguous stays pending across empty lists.
@@ -111,6 +113,24 @@ type DeploymentRecord struct {
 type RuleScanReceipt struct {
 	ProjectID string `json:"project_id"`
 	StartedBy *Maker `json:"started_by,omitempty"`
+}
+
+// ExpectedPublicIP returns the known expected public IP for this deployment:
+// VMIP when set, otherwise ExpectedVMIP.
+func (d *DeploymentRecord) ExpectedPublicIP() string {
+	if d == nil {
+		return ""
+	}
+	if ip := strings.TrimSpace(d.VMIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(d.ExpectedVMIP)
+}
+
+// NeedsFIPReleaseCheck reports whether cleanup must prove the binding again.
+// A saved expected address survives even if the unconfirmed flag is missing.
+func (d *DeploymentRecord) NeedsFIPReleaseCheck() bool {
+	return d.FloatingIPUnconfirmed || d.ExpectedVMIP != ""
 }
 
 // RecordedCleanupProject returns the project recorded at deploy or established

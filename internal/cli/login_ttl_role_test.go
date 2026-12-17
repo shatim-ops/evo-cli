@@ -778,3 +778,113 @@ func TestLoginCLI_D6_D13_D14_D55_JSONRoleContract_ThreeStatesOldAndNewConsumers(
 		})
 	}
 }
+
+// TestLoginCLI_MissingProductRole_RUENAndJSON verifies that a missing product
+// role during existing-permission verification keeps the public API_ERROR /
+// exit 5 classification and the refused() recovery hint across RU, EN, and
+// --json CLI outputs.
+func TestLoginCLI_MissingProductRole_RUENAndJSON(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	for _, tc := range []struct {
+		name     string
+		lang     string
+		asJSON   bool
+		wantMsg  string
+		wantHint string
+	}{
+		{
+			name:     "en_text",
+			lang:     i18n.EN,
+			wantMsg:  "iam: no product role " + auth.LoginRoleName,
+			wantHint: "Run evo login again",
+		},
+		{
+			name:     "ru_text",
+			lang:     i18n.RU,
+			wantMsg:  "iam: продуктовая роль " + auth.LoginRoleName + " не найдена",
+			wantHint: "Повторите evo login",
+		},
+		{
+			name:     "json_from_en",
+			lang:     i18n.EN,
+			asJSON:   true,
+			wantMsg:  "iam: no product role " + auth.LoginRoleName,
+			wantHint: "Run evo login again",
+		},
+		{
+			name:     "json_from_ru",
+			lang:     i18n.RU,
+			asJSON:   true,
+			wantMsg:  "iam: no product role " + auth.LoginRoleName,
+			wantHint: "Run evo login again",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupCLI(t)
+			i18n.SetLang(tc.lang)
+			variant := loginworld.Variant{
+				AccountExists: true,
+				Perm:          loginworld.PermLonger,
+				BeforeAdmin: func(rw http.ResponseWriter, r *http.Request) bool {
+					if r.URL.Path == "/api/v1/roles" {
+						rw.Header().Set("Content-Type", "application/json")
+						_, _ = rw.Write([]byte(`{"roles":[]}`))
+						return true
+					}
+					return false
+				},
+			}
+			_, pages := grantingWorldWithPages(t, variant, login.ForMe, "7")
+
+			var args []string
+			if tc.asJSON {
+				args = append(args, "--json")
+			}
+			args = append(args, "login", "--for", "me", "--key-ttl", "7d")
+			code, stdout, stderr := runCLI(t, "", args...)
+			_, _ = pages()
+
+			if code != 5 {
+				t.Fatalf("exit code = %d, want 5 (API_ERROR)\nstdout=%s\nstderr=%s", code, stdout, stderr)
+			}
+			if tc.asJSON {
+				var env struct {
+					Error struct {
+						Code    int            `json:"code"`
+						Reason  string         `json:"reason"`
+						Message string         `json:"message"`
+						Hint    string         `json:"hint"`
+						Details map[string]any `json:"details"`
+					} `json:"error"`
+				}
+				lines := strings.Split(strings.TrimSpace(stderr), "\n")
+				last := strings.TrimSpace(lines[len(lines)-1])
+				if err := json.Unmarshal([]byte(last), &env); err != nil {
+					t.Fatalf("invalid JSON error line %q: %v (stderr=%s)", last, err, stderr)
+				}
+				if env.Error.Code != 5 || env.Error.Reason != "API_ERROR" {
+					t.Errorf("error = %+v, want code=5 reason=API_ERROR (raw=%s)", env.Error, last)
+				}
+				if env.Error.Details["step"] != "permission" {
+					t.Errorf("details.step = %v, want permission (raw=%s)", env.Error.Details["step"], last)
+				}
+				if !strings.Contains(env.Error.Message, tc.wantMsg) {
+					t.Errorf("error.message = %q, want substring %q", env.Error.Message, tc.wantMsg)
+				}
+				if !strings.Contains(env.Error.Hint, tc.wantHint) {
+					t.Errorf("error.hint = %q, want substring %q", env.Error.Hint, tc.wantHint)
+				}
+				return
+			}
+			combined := stdout + "\n" + stderr
+			if !strings.Contains(combined, tc.wantMsg) {
+				t.Errorf("output missing %q:\n%s", tc.wantMsg, combined)
+			}
+			if !strings.Contains(combined, tc.wantHint) {
+				t.Errorf("output missing hint %q:\n%s", tc.wantHint, combined)
+			}
+		})
+	}
+}

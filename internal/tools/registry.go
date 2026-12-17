@@ -660,6 +660,130 @@ func cliDeployTokenFile(token string) string {
 	return "cli-" + token + ".json"
 }
 
+type persistedPlanPreview struct {
+	PlanID string    `json:"plan_id"`
+	Digest string    `json:"digest"`
+	At     time.Time `json:"at"`
+}
+
+func isValidPlanPreviewID(planID string) bool {
+	const prefix = "plan-"
+	if !strings.HasPrefix(planID, prefix) || len(planID) != len(prefix)+12 {
+		return false
+	}
+	for i := len(prefix); i < len(planID); i++ {
+		c := planID[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func planPreviewFileLocation(stateDir, planID string) (dir, name string, corrupt bool) {
+	if stateDir == "" || planID == "" {
+		return "", "", false
+	}
+	if !isValidPlanPreviewID(planID) {
+		return "", "", true
+	}
+	dataDir := config.DataDir(stateDir)
+	if info, err := os.Lstat(dataDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", "", true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", true
+	}
+	dir = filepath.Join(dataDir, "plan-previews")
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return "", "", true
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", "", true
+	}
+	return dir, planID + ".json", false
+}
+
+func savePersistedPlanPreview(stateDir, planID, digest string) error {
+	if stateDir == "" || planID == "" || digest == "" {
+		return nil
+	}
+	dir, name, corrupt := planPreviewFileLocation(stateDir, planID)
+	if corrupt {
+		return errors.New(i18n.T("plan preview storage location is invalid", "некорректное расположение хранилища превью плана"))
+	}
+	if dir == "" || name == "" {
+		return nil
+	}
+	if err := config.MkdirPrivate(dir); err != nil {
+		return err
+	}
+	data, err := json.Marshal(persistedPlanPreview{
+		PlanID: planID,
+		Digest: digest,
+		At:     time.Now().UTC(),
+	})
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(filepath.Join(dir, name), data, 0o600, config.WithDurableSync())
+}
+
+func loadPersistedPlanPreview(stateDir, planID string) (string, deployPinDiskStatus) {
+	if stateDir == "" || planID == "" {
+		return "", deployPinDiskMissing
+	}
+	dir, name, corrupt := planPreviewFileLocation(stateDir, planID)
+	if corrupt {
+		return "", deployPinDiskCorrupt
+	}
+	if dir == "" || name == "" {
+		return "", deployPinDiskMissing
+	}
+	data, err := config.ReadFileNoFollow(filepath.Join(dir, name))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", deployPinDiskMissing
+		}
+		return "", deployPinDiskCorrupt
+	}
+	var entry persistedPlanPreview
+	if json.Unmarshal(data, &entry) != nil || entry.Digest == "" {
+		return "", deployPinDiskCorrupt
+	}
+	if entry.PlanID != "" && entry.PlanID != planID {
+		return "", deployPinDiskCorrupt
+	}
+	return entry.Digest, deployPinDiskFound
+}
+
+func deletePersistedPlanPreview(stateDir, planID string) error {
+	if stateDir == "" || planID == "" {
+		return nil
+	}
+	dir, name, corrupt := planPreviewFileLocation(stateDir, planID)
+	if corrupt {
+		return errors.New(i18n.T("plan preview storage location is invalid", "некорректное расположение хранилища превью плана"))
+	}
+	if dir == "" || name == "" {
+		return nil
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func saveCLIDeployToken(stateDir, token string, entry persistedCLIDeployToken) error {
 	dir, _, corrupt := deployPinDiskLocation(stateDir)
 	if corrupt {
@@ -1106,7 +1230,7 @@ type resolvedOnlyKey struct{}
 
 // errNotResolved is onceACall's answer under resolvedOnly for what the
 // call has not resolved.
-var errNotResolved = errors.New("not resolved by the call")
+var errNotResolved = i18n.Err("not resolved by the call", "вызов не дал значения")
 
 // resolvedOnly is ctx in which onceACall reads nothing (resolvedOnlyKey).
 func resolvedOnly(ctx context.Context) context.Context {
@@ -1579,7 +1703,7 @@ func ParseToolsets(groups []string) ([]string, error) {
 		case !known[g]:
 			// Named by its place in the list, not repeated: anything typed
 			// may be a secret in the wrong place (Астра, #2371).
-			return nil, fmt.Errorf("unknown toolset (item %d of the list); known: all, %s", i+1, strings.Join(Groups(), ", "))
+			return nil, fmt.Errorf(i18n.T("unknown toolset (item %d of the list); known: all, %s", "неизвестный набор инструментов (элемент %d списка); допустимые: all, %s"), i+1, strings.Join(Groups(), ", "))
 		default:
 			seen[g] = true
 			want = append(want, g)

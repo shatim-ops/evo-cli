@@ -90,6 +90,10 @@ type mockCloudAPI struct {
 	token        string
 	createCalled bool
 	createReq    provision.CreateVMRequest
+	lastVMID     string
+	lastIfaceID  string
+	lastFIPID    string
+	lastFIPIP    string
 	getCalls     int
 	deletedFIPs  []string
 	releasedFIPs map[string]bool
@@ -120,16 +124,23 @@ func (m *mockCloudAPI) CreateVM(ctx context.Context, req provision.CreateVMReque
 		}
 	}
 	if err == nil && vm != nil && vm.ID != "" {
+		m.mu.Lock()
+		m.lastVMID = vm.ID
 		for _, iface := range req.Interfaces {
 			if iface.AttachExternalIPID != "" {
-				m.mu.Lock()
 				if m.fipVM == nil {
 					m.fipVM = map[string]string{}
 				}
 				m.fipVM[iface.AttachExternalIPID] = vm.ID
-				m.mu.Unlock()
+				if m.lastFIPID == "" {
+					m.lastFIPID = iface.AttachExternalIPID
+					if m.lastFIPIP == "" {
+						m.lastFIPIP = firstNonEmpty(vm.PublicIP, "127.0.0.1")
+					}
+				}
 			}
 		}
+		m.mu.Unlock()
 	}
 	return vm, err
 }
@@ -288,19 +299,41 @@ func (m *mockCloudAPI) GetVMDetail(ctx context.Context, id string) (*provision.V
 	if m.getVMDetailFn != nil {
 		return m.getVMDetailFn(ctx, id)
 	}
+	m.mu.Lock()
+	fipID := m.lastFIPID
+	fipIP := firstNonEmpty(m.lastFIPIP, "127.0.0.1")
+	released := m.releasedFIPs[fipID]
+	m.mu.Unlock()
+	iface := provision.VMInterface{ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created"}
+	if fipID != "" && !released {
+		iface.FloatingIPID = fipID
+		iface.FloatingIP = &provision.IfaceFloatingIP{ID: fipID, IPAddress: fipIP, State: "in_use"}
+	}
 	return &provision.VMDetail{
-		ID:    id,
-		Name:  "test-vm",
-		State: "running",
-		Interfaces: []provision.VMInterface{
-			{ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created"},
-		},
+		ID:         id,
+		Name:       "test-vm",
+		State:      "running",
+		Interfaces: []provision.VMInterface{iface},
 	}, nil
 }
 
 func (m *mockCloudAPI) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	if req.InterfaceID != "" {
+		m.mu.Lock()
+		m.lastIfaceID = req.InterfaceID
+		m.mu.Unlock()
+	}
 	if m.createFloatingIPFn != nil {
-		return m.createFloatingIPFn(ctx, req)
+		fip, err := m.createFloatingIPFn(ctx, req)
+		if err == nil && fip != nil && fip.ID != "" && req.InterfaceID != "" {
+			m.mu.Lock()
+			m.lastFIPID = fip.ID
+			if fip.IPAddress != "" {
+				m.lastFIPIP = fip.IPAddress
+			}
+			m.mu.Unlock()
+		}
+		return fip, err
 	}
 	fip := &provision.FloatingIP{
 		ID:        "fip-1",
@@ -311,6 +344,10 @@ func (m *mockCloudAPI) CreateFloatingIP(ctx context.Context, req provision.Creat
 	if req.InterfaceID != "" {
 		fip.State = "in_use"
 		fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(req.InterfaceID) + `}`)
+		m.mu.Lock()
+		m.lastFIPID = fip.ID
+		m.lastFIPIP = fip.IPAddress
+		m.mu.Unlock()
 	}
 	return fip, nil
 }
@@ -326,10 +363,41 @@ func (m *mockCloudAPI) GetFloatingIP(ctx context.Context, id string) (*provision
 	}
 	fip := &provision.FloatingIP{
 		ID:        id,
-		IPAddress: "127.0.0.1",
+		IPAddress: firstNonEmpty(m.lastFIPIP, "127.0.0.1"),
 		State:     "in_use",
 	}
 	if vmID := m.fipVM[id]; vmID != "" {
+		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
+	} else if m.lastVMID != "" {
+		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(m.lastVMID) + `}`)
+	}
+	if m.lastIfaceID != "" {
+		fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(m.lastIfaceID) + `}`)
+	}
+	return fip, nil
+}
+
+func (m *mockCloudAPI) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, name string) (*provision.FloatingIP, error) {
+	m.mu.Lock()
+	m.lastFIPID = fipID
+	m.lastIfaceID = ifaceID
+	if m.lastFIPIP == "" {
+		m.lastFIPIP = "127.0.0.1"
+	}
+	ip := m.lastFIPIP
+	vmID := m.fipVM[fipID]
+	if vmID == "" {
+		vmID = m.lastVMID
+	}
+	m.mu.Unlock()
+	fip := &provision.FloatingIP{
+		ID:        fipID,
+		Name:      name,
+		IPAddress: ip,
+		State:     "in_use",
+		Interface: json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`),
+	}
+	if vmID != "" {
 		fip.VM = json.RawMessage(`{"id":` + strconv.Quote(vmID) + `}`)
 	}
 	return fip, nil
@@ -398,6 +466,7 @@ type mockDeployer struct {
 	hostFingerprint string
 	connectCalled   bool
 	connectCalls    int
+	connectHost     string
 	uploadCalled    bool
 	execCalls       []string
 	closeCalled     bool
@@ -427,6 +496,7 @@ func (m *mockDeployer) Connect(ctx context.Context, host string, port int, user 
 	defer m.mu.Unlock()
 	m.connectCalled = true
 	m.connectCalls++
+	m.connectHost = host
 	return m.connectErr
 }
 

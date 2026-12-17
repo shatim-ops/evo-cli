@@ -25,7 +25,6 @@ package history
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -164,12 +163,6 @@ var (
 // whose time is not a time, is not written. The directory and the file
 // are evo's own: a link in their place is refused, not followed.
 func Append(dir string, l Line) error {
-	if !Known(l.Outcome) {
-		return fmt.Errorf("outcome %q is not of the journal", l.Outcome)
-	}
-	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
-		return fmt.Errorf("%s is not a directory of evo", dir)
-	}
 	return writeLine(dir, l, false)
 }
 
@@ -177,16 +170,16 @@ func Append(dir string, l Line) error {
 // directory before returning so critical settlement records survive an OS
 // crash or power loss.
 func AppendDurable(dir string, l Line) error {
+	return writeLine(dir, l, true)
+}
+
+func writeLine(dir string, l Line, durable bool) error {
 	if !Known(l.Outcome) {
 		return errors.New(i18n.Tf("outcome %q is not of the journal", "исход %q не относится к журналу", l.Outcome))
 	}
 	if fi, err := os.Lstat(dir); err == nil && !fi.IsDir() {
 		return errors.New(i18n.Tf("%s is not a directory of evo", "%s не является каталогом evo", dir))
 	}
-	return writeLine(dir, l, true)
-}
-
-func writeLine(dir string, l Line, durable bool) error {
 	l.Format = Format
 	// What evo writes evo reads: a text longer than a reader takes is cut,
 	// with a mark, not dropped with its line (311, У1).

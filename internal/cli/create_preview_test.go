@@ -185,7 +185,7 @@ func TestVMCreatePreview_Russian(t *testing.T) {
 		"  внешний IP: будет создан и привязан floating IP\n",
 		"  цена:       ~1090.65 RUB в месяц (вычисления 712.92, 0.98 в час + диск 228.40 + floating IP 149.33), оценка по тарифной карте evo, а не счёт\n",
 		"  цена API:   не получена (price-calculation: not in this fake), показана оценка\n",
-		"provision не выполняется: нужно подтверждение, а stdin — не терминал",
+		"evo vm create не выполняется: нужно подтверждение, а stdin — не терминал",
 	})
 	assertNoJargon(t, errOut)
 	if strings.Contains(errOut, "project:") || strings.Contains(errOut, "billable") {

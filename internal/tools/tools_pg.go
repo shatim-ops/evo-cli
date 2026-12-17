@@ -619,7 +619,7 @@ func (s *Registry) planPgDelete(ctx context.Context, args map[string]any) (*Plan
 		func(ctx context.Context) (string, bool) {
 			op, err := cli.DeleteCluster(ctx, id)
 			if err != nil {
-				msg := fmt.Sprintf("delete cluster: %v", err)
+				msg := i18n.Tf("delete cluster: %v", "удаление кластера: %v", err)
 				switch {
 				case errors.Is(err, postgresql.ErrDeleteRequiresForce):
 					return errAnswer(clierrors.New(clierrors.CodeAPIError,

@@ -61,6 +61,9 @@ type Caller struct {
 	Yes bool
 	// DryRun is the command's --dry-run: nothing is locked or changed.
 	DryRun bool
+	// JSON is the command's --json: machine output stays byte-for-byte identical
+	// to the underlying tool answer (TestParity_JSONEqualsTool).
+	JSON bool
 	// NonInteractive is deploy --non-interactive: never prompt, Ctrl-C
 	// included.
 	NonInteractive bool

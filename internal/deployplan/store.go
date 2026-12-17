@@ -20,10 +20,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -94,6 +96,35 @@ type SSHSpec struct {
 	KeyName string `json:"key_name"` // "user-key" | "generated-password" | "image-default"
 }
 
+// CreatedVMBinding records the immutable creation provenance proving that this
+// folder's evo created VMID for this plan. It is written only after CreateVM
+// acceptance or from a verified local deployment record of this plan and is
+// never replaced by temporary preview parameters.
+type CreatedVMBinding struct {
+	VMID        string `json:"vm_id,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// ContinuationBinding persists the VM and floating-IP scope established by
+// an earlier apply attempt or a continuation preview for this plan. It survives
+// process restarts, separate CLI invocations, and stateless HTTP calls so a
+// confirmed call cannot silently escalate from continuing an existing VM (or
+// reusing an existing floating IP) to creating a new billed resource.
+type ContinuationBinding struct {
+	VMID           string `json:"vm_id,omitempty"`
+	FloatingIPID   string `json:"floating_ip_id,omitempty"`
+	ExpectedVMIP   string `json:"expected_vm_ip,omitempty"`
+	AllowCreateFIP *bool  `json:"allow_create_fip,omitempty"`
+	// CreatedByPlan records that this folder's evo created VMID for this plan
+	// (proven by CreateVM acceptance or a verified local deployment record of
+	// this plan, never by an unverified caller-supplied vm_id argument).
+	CreatedByPlan bool `json:"created_by_plan,omitempty"`
+	// Description holds the creation marker sent in CreateVMRequest when this
+	// plan created VMID, used to cross-check cloud attributes if local state
+	// is removed before continuation completes.
+	Description string `json:"description,omitempty"`
+}
+
 // Plan is a fully-resolved, costed deploy plan.
 type Plan struct {
 	PlanID    string    `json:"plan_id"`
@@ -125,6 +156,31 @@ type Plan struct {
 	FloatingIPName string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
 	LostFIPs []state.LostFloatingIP `json:"-"`
+	// RecordedFIPID is the floating IP ID already recorded in local state for
+	// this plan's VM (e.g. discovered while attaching on a previous attempt).
+	// Filled by the caller, not saved in the plan file.
+	RecordedFIPID string `json:"-"`
+	// RecordedVMIP is the public IP address already recorded in local state
+	// for this plan's VM. Filled by the caller, not saved in the plan file.
+	RecordedVMIP string `json:"-"`
+	// DisallowCreateFIP forbids reserving a new paid floating IP when the
+	// approved continuation preview declared creates: []. Runtime-only, never
+	// persisted in the plan file.
+	DisallowCreateFIP bool `json:"-"`
+
+	// CreatedVM persists immutable provenance of the VM actually created by
+	// this plan, separate from temporary continuation preview parameters.
+	CreatedVM *CreatedVMBinding `json:"created_vm,omitempty"`
+
+	// Continuation persists the VM and floating-IP scope bound to this plan by
+	// a prior apply attempt or continuation preview (no secrets).
+	Continuation *ContinuationBinding `json:"continuation,omitempty"`
+
+	// PreviewPinned records that a durable per-plan preview digest file was
+	// written for this plan by deploy_plan or a deploy_apply preview. When true,
+	// confirmed execution requires that persisted digest file to be present and
+	// match the current plan's ExecutionDigest.
+	PreviewPinned bool `json:"preview_pinned,omitempty"`
 
 	// Internal fields needed by Apply (persisted, no secrets).
 	ComposeFile string            `json:"compose_file,omitempty"`
@@ -173,7 +229,8 @@ func plansDir(stateDir string) (string, error) {
 // without a floating IP and reserved one, leaving a second billed address
 // (break r3a R3A-3). The second call is refused at once instead of
 // waiting minutes; called again after the first ends, it adopts the VM.
-func LockApply(stateDir string, p *Plan) (unlock func(), err error) {
+func LockApply(stateDir string, p *Plan, cliFlag ...bool) (unlock func(), err error) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	dir, err := plansDir(stateDir)
 	if err != nil {
 		return nil, err
@@ -181,7 +238,12 @@ func LockApply(stateDir string, p *Plan) (unlock func(), err error) {
 	sum := sha256.Sum256([]byte(p.ProjectID + "/" + p.VM.Name))
 	unlock, err = state.FileLock(filepath.Join(dir, "apply-"+hex.EncodeToString(sum[:8])+".lock"), 0)
 	if errors.Is(err, state.ErrFileLocked) {
-		return nil, fmt.Errorf("another deploy_apply for VM %q is running; wait for it to finish, then call deploy_apply again (the VM is adopted, not recreated)", p.VM.Name)
+		if cli {
+			return nil, fmt.Errorf(i18n.T("another evo deploy apply for VM %q is running; wait for it to finish, then re-run evo deploy apply (the VM is adopted, not recreated)",
+				"для ВМ %q уже выполняется другой evo deploy apply; дождитесь завершения и повторите evo deploy apply (ВМ будет подхвачена, а не создана заново)"), p.VM.Name)
+		}
+		return nil, fmt.Errorf(i18n.T("another deploy_apply for VM %q is running; wait for it to finish, then call deploy_apply again (the VM is adopted, not recreated)",
+			"для ВМ %q уже выполняется другой evo deploy apply; дождитесь завершения и повторите evo deploy apply (ВМ будет подхвачена, а не создана заново)"), p.VM.Name)
 	}
 	return unlock, err
 }
@@ -215,15 +277,27 @@ func validPlanID(id string) bool {
 // expired. It only reads: deploy_apply
 // loads the plan for its preview before consent (B12-8), and a read-only
 // server reads a base_plan_id, so no directory is made here.
-func Load(stateDir, planID string) (*Plan, error) {
-	return LoadFor(stateDir, planID, nil)
+func Load(stateDir, planID string, cliFlag ...bool) (*Plan, error) {
+	return LoadFor(stateDir, planID, nil, cliFlag...)
 }
 
 // LoadFor admits the identity in the saved document before decoding any of
 // its parameters or reporting its expiry. A nil predicate is unrestricted.
-func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
+// When cliFlag is true, user-facing errors reference "evo deploy plan" instead
+// of the MCP tool name "deploy_plan".
+func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool) (*Plan, error) {
+	cli := len(cliFlag) > 0 && cliFlag[0]
 	if !validPlanID(planID) {
-		return nil, fmt.Errorf(i18n.T("plan %q not found: a plan_id looks like plan-0123456789ab (run deploy_plan to get one)", "план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)"), planID)
+		if cli {
+			return nil, clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("plan %q not found: a plan_id looks like plan-0123456789ab (run evo deploy plan to get one)",
+					"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт evo deploy plan)", planID),
+				"")
+		}
+		return nil, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("plan %q not found: a plan_id looks like plan-0123456789ab (run deploy_plan to get one)",
+				"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)", planID),
+			"")
 	}
 	read := os.ReadFile
 	if admits != nil {
@@ -231,23 +305,34 @@ func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
 	}
 	data, err := read(filepath.Join(plansPath(stateDir), planID+".json"))
 	if err != nil {
-		return nil, planNotFound(planID)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, planNotFound(planID, cli)
+		}
+		return nil, planUnreadable(planID, admits != nil, err)
 	}
 	if admits != nil {
 		var owner struct {
 			PlanID    string `json:"plan_id"`
 			ProjectID string `json:"project_id"`
 		}
-		if json.Unmarshal(data, &owner) != nil || owner.PlanID != planID || !admits(owner.ProjectID) {
-			return nil, planNotFound(planID)
+		if err := json.Unmarshal(data, &owner); err != nil {
+			return nil, planCorrupt(planID, true, err)
+		}
+		if owner.PlanID != planID || !admits(owner.ProjectID) {
+			return nil, planNotFound(planID, cli)
 		}
 	}
 	var p Plan
 	if err := json.Unmarshal(data, &p); err != nil {
+		return nil, planCorrupt(planID, admits != nil, err)
+	}
+	if p.PlanID != planID {
 		if admits != nil {
-			return nil, planNotFound(planID)
+			return nil, planNotFound(planID, cli)
 		}
-		return nil, fmt.Errorf(i18n.T("plan %q is corrupt: %w", "план %q повреждён: %w"), planID, err)
+		return nil, planCorrupt(planID, false, fmt.Errorf(
+			i18n.T("saved plan_id %q does not match requested %q", "сохранённый plan_id %q не совпадает с запрошенным %q"),
+			p.PlanID, planID))
 	}
 	if admits != nil {
 		p.ProjectID = projectscope.Canonical(p.ProjectID)
@@ -256,18 +341,65 @@ func LoadFor(stateDir, planID string, admits func(string) bool) (*Plan, error) {
 	// came from elsewhere (a repository with .evo/ in it) and is refused as
 	// expired (audit Fable 1.8, FB180-7).
 	if p.ExpiresAt.IsZero() {
+		if cli {
+			return nil, fmt.Errorf(i18n.T("plan %q has no expires_at: evo deploy plan did not make it; run evo deploy plan again",
+				"у плана %q нет expires_at: его составил не evo deploy plan; снова выполните evo deploy plan"), planID)
+		}
 		return nil, fmt.Errorf(i18n.T("plan %q has no expires_at: deploy_plan did not make it; run deploy_plan again",
 			"у плана %q нет expires_at: его составил не deploy_plan; снова выполните deploy_plan"), planID)
 	}
 	if time.Now().After(p.ExpiresAt) {
+		if cli {
+			return nil, fmt.Errorf(i18n.T("plan %q expired at %s; run evo deploy plan again",
+				"срок действия плана %q истёк %s. Снова выполните evo deploy plan"), planID, p.ExpiresAt.Format(time.RFC3339))
+		}
 		return nil, fmt.Errorf(i18n.T("plan %q expired at %s; run deploy_plan again",
 			"срок действия плана %q истёк %s. Снова выполните deploy_plan"), planID, p.ExpiresAt.Format(time.RFC3339))
 	}
 	return &p, nil
 }
 
-func planNotFound(planID string) error {
-	return fmt.Errorf(i18n.T("plan %q not found (it may have expired; run deploy_plan again)", "план %q не найден (возможно, истёк срок; снова выполните deploy_plan)"), planID)
+func planNotFound(planID string, cli bool) error {
+	if cli {
+		return clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("plan %q not found (it may have expired; run evo deploy plan again)",
+				"план %q не найден (возможно, истёк срок; снова выполните evo deploy plan)", planID),
+			"")
+	}
+	return clierrors.New(clierrors.CodeNotFound,
+		i18n.Tf("plan %q not found (it may have expired; run deploy_plan again)",
+			"план %q не найден (возможно, истёк срок; снова выполните deploy_plan)", planID),
+		"")
+}
+
+func planCorrupt(planID string, bound bool, err error) error {
+	if bound {
+		return clierrors.New(clierrors.CodeStateCorrupted,
+			i18n.T("saved deployment plan is corrupt or unreadable",
+				"сохранённый план развёртывания повреждён или нечитаем"),
+			i18n.T("Ask the server operator to check and restore local deployment plans before retrying.",
+				"Попросите оператора сервера проверить и восстановить локальные планы развёртывания перед повтором."))
+	}
+	corruptErr := fmt.Errorf(i18n.T("plan %q is corrupt: %w", "план %q повреждён: %w"), planID, err)
+	return clierrors.Wrap(clierrors.CodeStateCorrupted, corruptErr.Error(),
+		i18n.T("Inspect or restore .evo/plans and check existing VMs in the cloud before retrying; do not assume the plan expired.",
+			"Проверьте или восстановите каталог .evo/plans и проверьте существующие ВМ в облаке перед повтором; не считайте план истёкшим."),
+		corruptErr)
+}
+
+func planUnreadable(planID string, bound bool, err error) error {
+	if bound {
+		return clierrors.New(clierrors.CodeStateCorrupted,
+			i18n.T("saved deployment plan is unavailable or unreadable",
+				"сохранённый план развёртывания недоступен или нечитаем"),
+			i18n.T("Ask the server operator to check and restore local deployment plans before retrying.",
+				"Попросите оператора сервера проверить и восстановить локальные планы развёртывания перед повтором."))
+	}
+	return clierrors.Wrap(clierrors.CodeStateCorrupted,
+		i18n.Tf("cannot read plan %q: %v", "не удалось прочитать план %q: %v", planID, err),
+		i18n.T("Check permissions and integrity of .evo/plans and check existing VMs in the cloud before retrying; do not assume the plan expired.",
+			"Проверьте права доступа и целостность каталога .evo/plans и проверьте существующие ВМ в облаке перед повтором; не считайте план истёкшим."),
+		err)
 }
 
 // Gone reports whether planID has the form of a plan's id and no plan file:
@@ -280,6 +412,192 @@ func Gone(stateDir, planID string) bool {
 	}
 	_, err := os.Stat(filepath.Join(plansPath(stateDir), planID+".json"))
 	return os.IsNotExist(err)
+}
+
+// ConfirmedCreatedVM returns the VM UUID and creation description proven to
+// have been created by this plan, preferring the immutable CreatedVM provenance
+// and falling back to a legacy CreatedByPlan ContinuationBinding.
+func (p *Plan) ConfirmedCreatedVM() (vmID, description string, ok bool) {
+	if p == nil {
+		return "", "", false
+	}
+	if p.CreatedVM != nil && projectscope.IsUUID(p.CreatedVM.VMID) {
+		desc := p.CreatedVM.Description
+		if desc == "" && p.Continuation != nil && p.Continuation.VMID == p.CreatedVM.VMID {
+			desc = p.Continuation.Description
+		}
+		return p.CreatedVM.VMID, desc, true
+	}
+	if p.Continuation != nil && p.Continuation.CreatedByPlan && projectscope.IsUUID(p.Continuation.VMID) {
+		return p.Continuation.VMID, p.Continuation.Description, true
+	}
+	return "", "", false
+}
+
+// ContinuationVMID returns the valid continuation VM UUID recorded on p,
+// preferring the confirmed created VM when present.
+func (p *Plan) ContinuationVMID() string {
+	if vmID, _, ok := p.ConfirmedCreatedVM(); ok {
+		return vmID
+	}
+	if p != nil && p.Continuation != nil && projectscope.IsUUID(p.Continuation.VMID) {
+		return p.Continuation.VMID
+	}
+	return ""
+}
+
+// PlanFileError reports that a saved plan file in .evo/plans could not be read
+// or decoded, so evo cannot verify whether an unfinished plan already created
+// a VM in the cloud.
+type PlanFileError struct {
+	PlanID  string
+	Corrupt bool
+	Err     error
+}
+
+func (e *PlanFileError) Error() string {
+	if e.Corrupt {
+		return i18n.T("saved deployment plan file is corrupt or incomplete",
+			"файл сохранённого плана развёртывания повреждён или неполон")
+	}
+	return i18n.T("saved deployment plan file could not be read",
+		"не удалось прочитать файл сохранённого плана развёртывания")
+}
+
+func (e *PlanFileError) Unwrap() error { return e.Err }
+
+// ListContinuationPlans returns saved unfinished plans in stateDir whose
+// project satisfies admits (when non-nil) and that carry a valid continuation
+// VM UUID.
+//
+// Each plan file has three distinct outcomes:
+//  1. Reliably absent (disappeared concurrently), valid plan of another project
+//     outside admits, or valid plan with no continuation VM — skipped.
+//  2. Valid continuation plan belonging to an admitted project — returned.
+//  3. Unreadable or corrupt plan file — returned as a *PlanFileError so callers
+//     stop before creating a duplicate billable VM or floating IP.
+func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, error) {
+	entries, err := os.ReadDir(plansPath(stateDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	read := os.ReadFile
+	if admits != nil {
+		read = config.ReadFileNoFollow
+	}
+	var out []*Plan
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		planID := strings.TrimSuffix(name, ".json")
+		if !validPlanID(planID) {
+			continue
+		}
+		data, rerr := read(filepath.Join(plansPath(stateDir), name))
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				continue
+			}
+			return nil, &PlanFileError{PlanID: planID, Err: rerr}
+		}
+		var owner struct {
+			PlanID    string `json:"plan_id"`
+			ProjectID string `json:"project_id"`
+		}
+		if err := json.Unmarshal(data, &owner); err != nil {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true, Err: err}
+		}
+		if owner.PlanID != planID {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true}
+		}
+		if admits != nil {
+			if strings.TrimSpace(owner.ProjectID) == "" {
+				return nil, &PlanFileError{PlanID: planID, Corrupt: true}
+			}
+			if !admits(owner.ProjectID) {
+				continue
+			}
+		}
+		var p Plan
+		if err := json.Unmarshal(data, &p); err != nil {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true, Err: err}
+		}
+		if p.PlanID != planID {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true}
+		}
+		if (p.CreatedVM != nil && strings.TrimSpace(p.CreatedVM.VMID) != "" && !projectscope.IsUUID(p.CreatedVM.VMID)) ||
+			(p.Continuation != nil && strings.TrimSpace(p.Continuation.VMID) != "" && !projectscope.IsUUID(p.Continuation.VMID)) {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true}
+		}
+		if _, _, confirmed := p.ConfirmedCreatedVM(); !confirmed {
+			continue
+		}
+		if p.ExpiresAt.IsZero() || time.Now().After(p.ExpiresAt) {
+			continue
+		}
+		if admits != nil {
+			p.ProjectID = projectscope.Canonical(p.ProjectID)
+		}
+		out = append(out, &p)
+	}
+	slices.SortFunc(out, func(a, b *Plan) int {
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			if a.CreatedAt.After(b.CreatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.PlanID, b.PlanID)
+	})
+	return out, nil
+}
+
+// ExecutionDigest computes a canonical SHA-256 hex digest over all immutable
+// execution parameters of p (excluding continuation/created-VM provenance and
+// runtime-only fields). Any change to project_id, VM sizing/disk/image/name,
+// network/subnet/floating_ip, ports, SSH, metadata, or cost produces a
+// different digest.
+func ExecutionDigest(p *Plan) (string, error) {
+	if p == nil {
+		return "", nil
+	}
+	cp := *p
+	cp.ProjectID = projectscope.Canonical(cp.ProjectID)
+	if !cp.CreatedAt.IsZero() {
+		cp.CreatedAt = cp.CreatedAt.UTC()
+	}
+	if !cp.ExpiresAt.IsZero() {
+		cp.ExpiresAt = cp.ExpiresAt.UTC()
+	}
+	if len(cp.Warnings) == 0 {
+		cp.Warnings = nil
+	}
+	if len(cp.SourceParams.Ports) == 0 {
+		cp.SourceParams.Ports = nil
+	}
+	if len(cp.SourceParams.Meta) == 0 {
+		cp.SourceParams.Meta = nil
+	}
+	cp.CreatedVM = nil
+	cp.Continuation = nil
+	cp.PreviewPinned = false
+	cp.Owned = nil
+	cp.FloatingIPName = ""
+	cp.LostFIPs = nil
+	cp.RecordedFIPID = ""
+	cp.RecordedVMIP = ""
+	cp.DisallowCreateFIP = false
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // Delete removes a plan file (best-effort; called after a successful apply).

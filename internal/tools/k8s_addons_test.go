@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
@@ -463,8 +464,58 @@ func TestK8sAddAddon_FailedOperationKeepsID(t *testing.T) {
 		created: `{"id":"op-3","done":true,"error":{"code":9,"message":"addon install failed"}}`}
 	r := addonRegistry(t, f)
 	m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{"cluster_id": addonCluster, "name": "cert-manager", "confirmed": true})
-	if !isErr || m["operation_id"] != "op-3" || m["reason"] == nil || !strings.Contains(m["error"].(string), "addon install failed") {
+	if !isErr || m["operation_id"] != "op-3" || m["reason"] != clierrors.CodeUsage || !strings.Contains(m["error"].(string), "addon install failed") {
 		t.Fatalf("answer: %s", text)
+	}
+	if strings.Contains(m["error"].(string), `{"code":9`) {
+		t.Errorf("raw JSON leaked into error: %s", text)
+	}
+}
+
+func TestK8sAddAddon_FailedOperation_SanitizedAndAPIError_RUEN(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const bearerCanary = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.mcp-secret-canary"
+	for _, tc := range []struct {
+		lang       string
+		want       string
+		wantRedact string
+	}{
+		{lang: i18n.EN, want: `mk8s operation "op-3" failed:`, wantRedact: "Bearer [REDACTED]"},
+		{lang: i18n.RU, want: `операция mk8s "op-3" завершилась ошибкой:`, wantRedact: "Bearer [REDACTED]"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			f := &fakeMK8s{
+				kubeVersion: "v1.30.2",
+				pools:       `{"nodePools":[{"scalePolicy":{"fixedScale":{"count":1}}}]}`,
+				created:     `{"id":"op-3","done":true,"error":{"code":9,"message":"install rejected Bearer ` + bearerCanary + `"}}`,
+			}
+			r := addonRegistry(t, f)
+			m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{"cluster_id": addonCluster, "name": "cert-manager", "confirmed": true})
+			if !isErr {
+				t.Fatalf("expected error, got %s", text)
+			}
+			if m["reason"] != clierrors.CodeUsage {
+				t.Errorf("reason = %v, want %s (%s)", m["reason"], clierrors.CodeUsage, text)
+			}
+			if m["operation_id"] != "op-3" {
+				t.Errorf("operation_id = %v, want op-3 (%s)", m["operation_id"], text)
+			}
+			errMsg, _ := m["error"].(string)
+			if !strings.Contains(errMsg, tc.want) {
+				t.Errorf("error = %q, want substring %q", errMsg, tc.want)
+			}
+			for _, leak := range []string{bearerCanary, `{"code":9`} {
+				if strings.Contains(text, leak) {
+					t.Errorf("MCP answer leaked %q: %s", leak, text)
+				}
+			}
+			if !strings.Contains(errMsg, tc.wantRedact) {
+				t.Errorf("expected %q in error %q", tc.wantRedact, errMsg)
+			}
+		})
 	}
 }
 
