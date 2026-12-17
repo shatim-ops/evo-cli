@@ -316,7 +316,13 @@ func TestDeleteLostAnswer_TokenRenewalAfterDropNeverClaimsNeverExisted(t *testin
 			mu.Lock()
 			firstWrites := writeCalls
 			mu.Unlock()
-			if firstWrites != 3 {
+			// A subnet DELETE cannot be replayed after a lost response. The
+			// other Compute services still exercise drop, renewal and 404.
+			if name == "subnet_delete" {
+				if firstWrites != 1 {
+					t.Fatalf("subnet DELETE after a lost response: got %d attempts, want 1", firstWrites)
+				}
+			} else if firstWrites != 3 {
 				t.Fatalf("%s: expected 3 DELETE attempts (drop, 401, renewed 404), got %d: %s", name, firstWrites, firstText)
 			}
 			if !firstErr || first["status"] == "already_deleted" {

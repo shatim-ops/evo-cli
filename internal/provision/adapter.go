@@ -758,6 +758,10 @@ func (a *CloudRuAdapter) doWithRetry(ctx context.Context, method, path string, b
 
 // verifyMissing is set by callers that use a 404 as proof of absence.
 func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string, body []byte, verifyMissing func(*http.Request, *http.Response) error) (*http.Response, error) {
+	return a.computeRequestWithPolicy(ctx, method, path, body, verifyMissing, computeRetry)
+}
+
+func (a *CloudRuAdapter) computeRequestWithPolicy(ctx context.Context, method, path string, body []byte, verifyMissing func(*http.Request, *http.Response) error, policy httpretry.Policy) (*http.Response, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -777,7 +781,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	}
 
 	client := *a.client
-	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: computeRetry}
+	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: policy}
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
