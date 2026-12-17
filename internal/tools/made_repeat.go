@@ -1860,7 +1860,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if card != nil && acceptedID != "" {
 		_, cardGone, _, _ = r.readByID(ctx, card, acceptedID, mc.Key, mc.KeyFingerprint, eng)
 	}
-	_, listed, listedID, listedStatus, listConfirmedAbsent, nameMatchedUnusable := r.checkByListWithAbsence(listCtx, intent.Intent{
+	_, listed, listedID, listedStatus, row, listConfirmedAbsent, nameMatchedUnusable := r.checkListedResourceDetailExt(listCtx, intent.Intent{
 		Tool:        name,
 		Name:        mc.Name,
 		Target:      mc.Target,
@@ -1868,7 +1868,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		Visibility:  wantVis,
 		LinkedVPCID: wantVPC,
 		AcceptedID:  acceptedID,
-	}, mc.ProjectID)
+	}, mc.ProjectID, "")
 	if card != nil {
 		listConfirmedAbsent = listConfirmedAbsent && cardGone
 		if listed && mc.Next == card.listTool {
@@ -1880,7 +1880,34 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		if text, isErr, handled := listedMadeRepeatAnswer(name, resource, args, mc, listedID, listedStatus); handled {
 			return text, isErr, true
 		}
-		if name != "image_create" && name != "pg_backup_create" {
+		// Once the first list identifies the accepted resource by ID and
+		// original name, a later stale page must not authorize another POST.
+		if sameResourceID(acceptedID, listedID) && itemMatchesIntentName(name, row, mc.Name) {
+			cn := decls[name].CreateName
+			kind, hint := i18n.T(cn.what, cn.whRU), decls[name].Created.list
+			switch name {
+			case "pg_create":
+				hint = "pg_get id=" + quoteCloud(listedID)
+			case "redis_create", "kafka_create":
+				hint = groupOf(name) + "_get cluster_id=" + quoteCloud(listedID)
+			case "k8s_create":
+				kind, hint = i18n.T("Kubernetes cluster", "кластер Kubernetes"), "k8s_get cluster_id="+quoteCloud(listedID)
+			case "vpc_create":
+				hint = "vpc_get id=" + quoteCloud(listedID)
+			case "subnet_create":
+				// For a synchronous subnet the list completes the wait. Retire
+				// its temporary record, but answer from this same read.
+				forget()
+				kind = i18n.T("subnet", "подсеть")
+			case "disk_create":
+				kind = i18n.T("disk", "диск")
+			}
+			if kind != "" && hint != "" {
+				text, isErr := nameTakenResult(kind, mc.Name, listedID, listedStatus, hint)
+				return text, isErr, true
+			}
+		}
+		if name != "image_create" && name != "pg_backup_create" && (acceptedID == "" || intentRowHasValidName(name, row)) {
 			forget()
 			return "", false, false
 		}
