@@ -447,7 +447,7 @@ func destroyPreview(rec *state.DeploymentRecord, sf *state.File, pending []strin
 	prov := ProvenanceOf(ProvenanceVM, rec.VMID, made, madeErr, sf, nil)
 	lines = append(lines, ProvenanceLine(prov))
 	if rec.VMIP != "" || rec.FloatingIPID != "" {
-		if rec.FloatingIPUnconfirmed {
+		if rec.NeedsFIPReleaseCheck() {
 			note := i18n.T(
 				"binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
 				"привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки")

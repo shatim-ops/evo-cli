@@ -370,7 +370,7 @@ func (c *pendingPreviewCloud) ListVMsInProject(context.Context, string) ([]*prov
 	return []*provision.VM{{
 		ID:                  c.vmID,
 		Name:                c.vmName,
-		CreationDescription: "attempt-mcp-h3",
+		CreationDescription: "attempt-mcp-fip-guard",
 		Status:              "running",
 		PublicIP:            c.ip,
 		CreatedAt:           time.Now(),
@@ -423,7 +423,7 @@ func TestMCPDeploy_ReconciledPendingAttemptPreviewZeroTCP22AndReadOnly(t *testin
 	vmName := preview.Name
 	sf := &state.File{Version: state.CurrentVersion}
 	sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
-		Description:  "attempt-mcp-h3",
+		Description:  "attempt-mcp-fip-guard",
 		ProjectID:    faultProject,
 		VMName:       vmName,
 		FloatingIPID: fipID,
@@ -1253,9 +1253,16 @@ func TestDestroyTargetPreview_UnconfirmedFIPConditionalReverifyAndConsistentRule
 				VMIP:                  "",
 				FloatingIPUnconfirmed: true,
 			}
-			prev := destroyTargetPreview(&provision.VM{ID: vmID, Name: "web", Status: "active"}, false, faultProject, true, true, rec, "", "", nil)
+			vm := &provision.VM{ID: vmID, Name: "web", Status: "active"}
+			prev := destroyTargetPreview(vm, false, faultProject, true, true, rec, "", "", nil)
 			fipText, _ := prev["floating_ip"].(string)
 			ruleText, _ := prev["floating_ip_rule"].(string)
+			expected := *rec
+			expected.FloatingIPUnconfirmed, expected.ExpectedVMIP = false, "203.0.113.88"
+			conditional := destroyTargetPreview(vm, false, faultProject, true, true, &expected, "", "", nil)
+			if conditional["floating_ip"] != fipText || conditional["floating_ip_rule"] != ruleText {
+				t.Fatalf("saved expected IP needs the same conditional release preview: %v", conditional)
+			}
 			for _, forbidden := range []string{
 				"will be released:",
 				"будет освобождён:",

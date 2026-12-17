@@ -71,6 +71,35 @@ func TestDestroy_ReleasesFloatingIPFromState(t *testing.T) {
 	}
 }
 
+func TestDestroy_ExpectedVMIPConflictSurvivesRetry(t *testing.T) {
+	rec := runningRecord()
+	rec.ExpectedVMIP = "198.51.100.11"
+	eng, cloud, _ := destroyFixture(t, rec)
+	cloud.getFloatingIPFn = func(context.Context, string) (*provision.FloatingIP, error) {
+		return &provision.FloatingIP{ID: rec.FloatingIPID, IPAddress: rec.VMIP, State: "available"}, nil
+	}
+	preview, offered, err := eng.DestroyPreview(t.Context())
+	if err != nil || !offered {
+		t.Fatalf("missing destroy preview: %v", err)
+	}
+	resources := preview.Details.(map[string]any)["resources"].([]destroyResource)
+	if !slices.ContainsFunc(resources, func(r destroyResource) bool {
+		return r.ID == rec.FloatingIPID && r.Action == "release_if_confirmed"
+	}) {
+		t.Errorf("missing conditional address release: %+v", resources)
+	}
+	for range 2 {
+		var result DestroyResult
+		if err := eng.Destroy(t.Context(), DestroyOptions{Force: true, Result: &result}); err != nil {
+			t.Fatal(err)
+		}
+		left := readActive(t, eng.StateDir)
+		if !result.CleanupPending || len(cloud.deletedFIPs) != 0 || left == nil || left.ExpectedVMIP != rec.ExpectedVMIP {
+			t.Fatalf("conflicting address: result=%+v, deletes=%v, receipt=%+v", result, cloud.deletedFIPs, left)
+		}
+	}
+}
+
 // Old state: the recorded address and a verified VM binding recover its ID.
 func TestDestroy_OldStateFindsFloatingIPByAddress(t *testing.T) {
 	rec := runningRecord()

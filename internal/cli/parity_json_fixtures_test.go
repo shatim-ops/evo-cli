@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -547,9 +546,6 @@ func withJSONWorld(t *testing.T) (parityWorld, *jsonFake) {
 			return nil, err
 		}
 		pc := e.Cloud.(parityCloud)
-		if a, ok := pc.CloudAPI.(*provision.CloudRuAdapter); ok {
-			a.Backoff = time.Microsecond // the retries of a failing cloud (TestParity_ErrorReasonEqualsTool)
-		}
 		e.Cloud = jsonCloud{parityCloud: pc, fake: fake}
 		return e, nil
 	}

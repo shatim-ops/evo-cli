@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -26,6 +27,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -235,6 +237,105 @@ func TestDeployApply_TamperedPlanAfterPreviewRejectedAcrossSurfaces(t *testing.T
 	})
 }
 
+// A successful Dial can return before the server has run Accept.
+func verifyLoopback(t *testing.T) (port int, check func(wantProbe bool)) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, serveDone := make(chan struct{}), make(chan struct{})
+	dialed := 0
+	go func() {
+		defer close(serveDone)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dialed++
+			if dialed == 1 {
+				close(accepted)
+			}
+			_ = c.Close()
+		}
+	}()
+	stop := sync.OnceFunc(func() {
+		_ = ln.Close()
+		<-serveDone
+	})
+	t.Cleanup(stop)
+	return ln.Addr().(*net.TCPAddr).Port, func(wantProbe bool) {
+		t.Helper()
+		if wantProbe {
+			select {
+			case <-accepted:
+			case <-time.After(2 * time.Second):
+				t.Error("timed out waiting for the loopback probe")
+			}
+		}
+		stop()
+		if (dialed > 0) != wantProbe {
+			t.Errorf("loopback connections = %d, want probe = %t", dialed, wantProbe)
+		}
+	}
+}
+
+func TestVerify_LocalRecordFloatingIP(t *testing.T) {
+	const (
+		vmID = "00000000-0000-4000-8000-00000000e701"
+		fip  = `"floating_ip_id":"00000000-0000-4000-8000-00000000f701"`
+	)
+	for _, mode := range []string{"credentials", "no_credentials"} {
+		for _, tc := range []struct {
+			name, fields string
+			local        bool
+		}{
+			{"missing_vm_id", fip, false},
+			{"empty_vm_id", fip + `,"vm_id":""`, false},
+			{"blank_vm_id", fip + `,"vm_id":"  "`, false},
+			{"invalid_vm_id", fip + `,"vm_id":"invalid"`, false},
+			{"padded_vm_id", fip + `,"vm_id":" ` + vmID + ` "`, false},
+			{"blank_fip_id", `"floating_ip_id":"  ","vm_id":"` + vmID + `"`, false},
+			{"unconfirmed_only", `"floating_ip_unconfirmed":true`, false},
+			{"local", `"floating_ip_unconfirmed":false`, true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				port, checkTCP := verifyLoopback(t)
+				w, _ := withJSONWorld(t)
+				if mode == "no_credentials" {
+					t.Setenv("CLOUDRU_KEY_ID", "")
+					t.Setenv("CLOUDRU_SECRET", "")
+				}
+				w.rt.extra = func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host != net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) {
+						t.Errorf("unexpected cloud request: %s %s", r.Method, r.URL.Path)
+					}
+					return consentJSON(http.StatusOK, `{}`), nil
+				}
+				path := state.DefaultPath(w.dir)
+				before := []byte(`{"version":1,"deployments":[{"id":"` + vmID + `","status":"running","vm_ip":"127.0.0.1","exposed_ports":[` + strconv.Itoa(port) + `],` + tc.fields + `}]}`)
+				if err := config.WriteFilePrivate(path, before); err != nil {
+					t.Fatal(err)
+				}
+				newProcess()
+				code, stdout, stderr := runCLI(t, "", "verify", "--json")
+				checkTCP(tc.local)
+				if tc.local {
+					if code != 0 || stderr != "" {
+						t.Errorf("local verify: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+					}
+				} else if env, ok := errorEnvelope(stderr); !ok || env.Reason != clerrors.CodeAPIError || code != clerrors.ExitAPI || stdout != "" {
+					t.Errorf("verify: exit=%d stdout=%q stderr=%q, want API_ERROR", code, stdout, stderr)
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+					t.Errorf("state.json changed or unreadable: %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing.T) {
 	const (
 		vmUUID    = "00000000-0000-4000-8000-00000000e701"
@@ -268,28 +369,13 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 		"fip_timeout",
 		"fip_404",
 		"token_503",
+		"no_credentials",
 	}
 
 	for _, tc := range tokenCases {
 		for _, fault := range verifyFaults {
 			t.Run(tc.name+"/"+fault, func(t *testing.T) {
-				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatalf("listen loopback: %v", err)
-				}
-				defer ln.Close()
-				var dialed atomic.Int32
-				go func() {
-					for {
-						c, aerr := ln.Accept()
-						if aerr != nil {
-							return
-						}
-						dialed.Add(1)
-						_ = c.Close()
-					}
-				}()
-				port := ln.Addr().(*net.TCPAddr).Port
+				port, checkTCP := verifyLoopback(t)
 
 				w, _ := withJSONWorld(t)
 				unwrapJSONWorldCloud(t)
@@ -305,6 +391,7 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 					currentCloudIP = staleIP
 				}
 				activeFault := ""
+				var iamPosts, vmReads, fipReads atomic.Int32
 
 				world := w.rt.extra
 				w.rt.extra = func(r *http.Request) (*http.Response, error) {
@@ -315,6 +402,7 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 
 					if r.URL.Host == "iam.api.cloud.ru" && r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/token" {
 						if vf == "token_503" {
+							iamPosts.Add(1)
 							return consentJSON(http.StatusServiceUnavailable, `{"message":"iam unavailable"}`), nil
 						}
 						return consentJSON(http.StatusOK, `{"access_token":"test-token","expires_in":3600}`), nil
@@ -322,6 +410,7 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 					if r.URL.Host == "compute.api.cloud.ru" {
 						switch {
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+							vmReads.Add(1)
 							switch vf {
 							case "compute_503":
 								return consentJSON(http.StatusServiceUnavailable, `{"message":"compute unavailable"}`), nil
@@ -345,6 +434,7 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 							}
 							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceUUID+`","name":"eth0","primary":true,"state":"created","ip_address":"10.0.0.11","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+ip+`","state":"in_use"}}]}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+							fipReads.Add(1)
 							switch vf {
 							case "vm_card_empty_object", "vm_card_null", "vm_card_missing_id", "vm_card_missing_interfaces", "vm_card_empty_interfaces":
 								// Return matching IP on FIP so only the VM card validation can reject verify.
@@ -443,6 +533,9 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 				if fault == "token_503" {
 					// Rotate key ID so any cached token from deploy cannot be reused.
 					t.Setenv("CLOUDRU_KEY_ID", "11111111111111111111111111111111")
+				} else if fault == "no_credentials" {
+					t.Setenv("CLOUDRU_KEY_ID", "")
+					t.Setenv("CLOUDRU_SECRET", "")
 				}
 
 				// Direct engine.Verify check with a Probe counter.
@@ -465,7 +558,18 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 
 				// End-to-end CLI `evo verify --json` check against live loopback listener.
 				newProcess()
-				code, stdout, stderr := runCLI(t, "", "verify", "--json")
+				vmReads.Store(0)
+				fipReads.Store(0)
+				execute := run
+				if fault == "token_503" {
+					// IAM has its own retry timers. Keep the process signal
+					// handler outside the virtual clock.
+					execute = func(args []string) (exit int) {
+						synctest.Test(t, func(t *testing.T) { exit = runContext(t.Context(), args) })
+						return exit
+					}
+				}
+				code, stdout, stderr := runCLIWith(t, execute, "", "verify", "--json")
 				if code != clerrors.ExitAPI || stdout != "" {
 					t.Fatalf("CLI verify --json (%s/%s) want API_ERROR (exit %d), got exit=%d stdout=%q stderr=%q", tc.name, fault, clerrors.ExitAPI, code, stdout, stderr)
 				}
@@ -473,8 +577,24 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 				if !ok || env.Reason != clerrors.CodeAPIError {
 					t.Fatalf("CLI verify envelope (%s/%s) = %+v (ok=%v), want API_ERROR", tc.name, fault, env, ok)
 				}
-				if dialed.Load() != 0 {
-					t.Fatalf("CLI verify (%s/%s) dialed stale IP %d times, want 0", tc.name, fault, dialed.Load())
+				checkTCP(false)
+				// The power-state and binding checks each read the VM.
+				const attempts = 1 + httpretry.MaxRetries
+				wantVM, wantFIP, wantIAM := int32(2), int32(0), int32(0)
+				switch fault {
+				case "compute_503", "compute_timeout":
+					wantVM = 2 * attempts
+				case "fip_503", "fip_timeout":
+					wantFIP = attempts
+				case "fip_404":
+					wantFIP = 1
+				case "token_503":
+					wantVM, wantIAM = 0, 2*3
+				case "no_credentials":
+					wantVM = 0
+				}
+				if vmReads.Load() != wantVM || fipReads.Load() != wantFIP || iamPosts.Load() != wantIAM {
+					t.Errorf("VM/FIP reads and failed token requests = %d/%d/%d, want %d/%d/%d", vmReads.Load(), fipReads.Load(), iamPosts.Load(), wantVM, wantFIP, wantIAM)
 				}
 
 				// Verify must never mutate state.json (byte-for-byte identical).
@@ -490,23 +610,7 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 	}
 
 	t.Run("positive_complete_vm_card_probes_once", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen loopback: %v", err)
-		}
-		defer ln.Close()
-		var dialed atomic.Int32
-		go func() {
-			for {
-				c, aerr := ln.Accept()
-				if aerr != nil {
-					return
-				}
-				dialed.Add(1)
-				_ = c.Close()
-			}
-		}()
-		port := ln.Addr().(*net.TCPAddr).Port
+		port, checkTCP := verifyLoopback(t)
 
 		w, _ := withJSONWorld(t)
 		unwrapJSONWorldCloud(t)
@@ -587,9 +691,7 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 		if code != 0 || stderr != "" {
 			t.Fatalf("CLI verify --json positive control want exit 0, got exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
-		if dialed.Load() == 0 {
-			t.Fatalf("CLI verify positive control dialed loopback %d times, want >= 1", dialed.Load())
-		}
+		checkTCP(true)
 
 		stateAfterVerify, err := os.ReadFile(statePath)
 		if err != nil {

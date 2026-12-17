@@ -390,7 +390,7 @@ func TestNextStep_TOCTOU_TargetLostBetweenPreCheckAndExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := toctouBudgetRegistry(t, cloud, dir)
-		sessCtx := WithConsentSession(context.Background(), "mcp:stdio:r502")
+		sessCtx := WithConsentSession(context.Background(), "mcp:stdio:next-step-check")
 
 		// 1. Preview with ONLY plan_id (no vm_id): finds existing VM from state
 		//    and promises continuation (continue_existing_vm=true, no new VM).

@@ -1139,7 +1139,7 @@ func TestFipAttach_MissingInterfacesFallback(t *testing.T) {
 		otherNic  = "33333333-3333-4333-8333-333333333339"
 	)
 
-	fipList := fmt.Sprintf(`{"items":[{"id":%q,"name":"qa-fip","ip_address":"203.0.113.10","state":"available"}],"total":1}`, fipID)
+	fipList := fmt.Sprintf(`{"items":[{"id":%q,"name":"web-fip","ip_address":"203.0.113.10","state":"available"}],"total":1}`, fipID)
 	vmList := fmt.Sprintf(`{"items":[{"id":%q,"name":"web","state":"running"}],"total":1}`, vmID)
 	vmCardOmitted := fmt.Sprintf(`{"id":%q,"name":"web","state":"running"}`, vmID)
 	vmCardNull := fmt.Sprintf(`{"id":%q,"name":"web","state":"running","interfaces":null}`, vmID)
@@ -1213,7 +1213,7 @@ func TestFipAttach_MissingInterfacesFallback(t *testing.T) {
 			case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipID:
 				puts++
 				_ = json.NewDecoder(r.Body).Decode(&putBody)
-				_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"name":"qa-fip","ip_address":"203.0.113.10","state":"in_use","vm":{"id":%q},"interface":{"id":%q}}`, fipID, vmID, nic2ID))
+				_, _ = io.WriteString(w, fmt.Sprintf(`{"id":%q,"name":"web-fip","ip_address":"203.0.113.10","state":"in_use","vm":{"id":%q},"interface":{"id":%q}}`, fipID, vmID, nic2ID))
 			case r.Method != http.MethodGet:
 				puts++
 				http.Error(w, "unexpected write", http.StatusMethodNotAllowed)

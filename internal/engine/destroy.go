@@ -231,7 +231,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 	}
 
 	var primaryIfaceID string
-	if active.VMID != "" && active.FloatingIPID != "" && active.FloatingIPUnconfirmed {
+	if active.VMID != "" && active.FloatingIPID != "" && active.NeedsFIPReleaseCheck() {
 		primaryIfaceID = e.PrimaryInterfaceIDForCleanup(ctx, active.VMID)
 	}
 	if active.VMID == "" {
@@ -925,7 +925,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 	t := e.timings()
 	var lastErr error
 	for attempt := 0; attempt < fipReleaseAttempts; attempt++ {
-		if rec.Status == "destroying" || rec.FloatingIPUnconfirmed || attempt > 0 {
+		if rec.Status == "destroying" || rec.NeedsFIPReleaseCheck() || attempt > 0 {
 			// A previous DELETE may have landed, the FIP binding was never
 			// confirmed before SSH, or the address may now belong to another VM.
 			fip, err := provision.ReadFloatingIPForCleanup(ctx, e.Cloud, fipID)
@@ -934,7 +934,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 				return nil
 			}
 			ownedOrFree := fip != nil && floatingip.FreeOrOf(rec.VMID)(*fip)
-			if rec.FloatingIPUnconfirmed {
+			if rec.NeedsFIPReleaseCheck() {
 				// An unconfirmed floating IP requires a complete,
 				// self-consistent cloud card proving safe ownership: never
 				// auto-delete on detaching/deleting, mismatched interface ID,
@@ -988,14 +988,17 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecor
 	if st == "" || DeletingState(st) || strings.HasPrefix(st, "error") {
 		return false
 	}
+	// VMIP and ExpectedVMIP are independent constraints when both are set.
+	gotIP := strings.TrimSpace(f.IPAddress)
+	if gotIP == "" || rec.ExpectedVMIP != "" && gotIP != strings.TrimSpace(rec.ExpectedVMIP) {
+		return false
+	}
 	wantIP := rec.ExpectedPublicIP()
+	if wantIP != "" && gotIP != wantIP {
+		return false
+	}
 	if st == "available" {
-		if f.Bound() {
-			return false
-		}
-		return rec.Source != state.SourceDeployApply &&
-			wantIP != "" &&
-			strings.TrimSpace(f.IPAddress) == wantIP
+		return !f.Bound() && rec.Source != state.SourceDeployApply && wantIP != ""
 	}
 	if rec.VMID == "" || !f.BoundTo(rec.VMID) || !fipOwnerRefsConsistentWithVM(f, rec.VMID) {
 		return false
@@ -1004,13 +1007,6 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecor
 		return false
 	}
 	if f.BoundInterfaceID() != "" && strings.TrimSpace(primaryIfaceID) == "" {
-		return false
-	}
-	gotIP := strings.TrimSpace(f.IPAddress)
-	if gotIP == "" {
-		return false
-	}
-	if wantIP != "" && gotIP != wantIP {
 		return false
 	}
 	return isConfirmedFIPState(st)

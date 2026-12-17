@@ -41,12 +41,8 @@ func (e *Engine) Verify(ctx context.Context) error {
 	if err := deployUnfinished(active); err != nil {
 		return err
 	}
-	// A stopped VM answers no probe: the cause, not «unhealthy».
-	transit, err := e.vmStopped(ctx, active, clerrors.CodeUnhealthy)
+	transit, err := e.verifyVMForProbe(ctx, active)
 	if err != nil {
-		return err
-	}
-	if err := e.verifyVMForProbe(ctx, active); err != nil {
 		return err
 	}
 	if active.FloatingIPUnconfirmed {
@@ -122,19 +118,45 @@ func (e *Engine) Verify(ctx context.Context) error {
 	return nil
 }
 
-// verifyVMForProbe performs a read-only check of the VM's primary interface
-// and floating IP binding before Verify dials targetIP. When the record carries
-// a cloud floating IP binding (FloatingIPID) or a live floating IP is observed
-// on the primary interface, Verify requires a positive live confirmation and
-// fails closed with API_ERROR on token errors, HTTP 5xx/404, timeouts,
-// unconfirmed cards, or IP/owner mismatches before Probe runs (0 network
-// connections, 0 state writes).
-func (e *Engine) verifyVMForProbe(ctx context.Context, rec *state.DeploymentRecord) error {
-	if rec == nil || rec.VMID == "" || e.Cloud == nil {
-		return nil
+// verifyVMForProbe checks the local binding before even the power-state
+// lookup. Only records without a floating IP can be probed offline.
+func (e *Engine) verifyVMForProbe(ctx context.Context, rec *state.DeploymentRecord) (string, error) {
+	if rec == nil {
+		return "", nil
 	}
+	requireLiveCheck := rec.FloatingIPID != "" || rec.FloatingIPUnconfirmed
+	if requireLiveCheck {
+		switch {
+		case !projectscope.IsUUID(rec.VMID):
+			return "", clerrors.New(clerrors.CodeAPIError,
+				i18n.T("cannot verify the floating IP binding: missing or invalid VM ID in state.json",
+					"невозможно проверить привязку floating IP: в state.json отсутствует или некорректен ID ВМ"),
+				i18n.T("Check the VM and its address with 'evo vm list' and 'evo vpc fips'.",
+					"Проверьте ВМ и её адрес командами 'evo vm list' и 'evo vpc fips'."))
+		case rec.FloatingIPID != "" && strings.TrimSpace(rec.FloatingIPID) == "":
+			return "", clerrors.New(clerrors.CodeAPIError,
+				i18n.T("cannot verify the floating IP binding: blank floating IP ID in state.json",
+					"невозможно проверить привязку floating IP: в state.json указан пустой ID адреса"),
+				i18n.T("Check the address with 'evo vpc fips'.", "Проверьте адрес командой 'evo vpc fips'."))
+		case e.Cloud == nil:
+			return "", clerrors.New(clerrors.CodeAPIError,
+				i18n.T("cannot verify the floating IP binding: cloud client unavailable",
+					"невозможно проверить привязку floating IP: клиент облака недоступен"),
+				i18n.T("Check cloud credentials and retry 'evo verify'.",
+					"Проверьте учётные данные облака и повторите 'evo verify'."))
+		}
+	}
+	transit, err := e.vmStopped(ctx, rec, clerrors.CodeUnhealthy)
+	if err != nil || rec.VMID == "" || e.Cloud == nil {
+		return transit, err
+	}
+	return transit, e.confirmProbeBinding(ctx, rec, requireLiveCheck)
+}
+
+// confirmProbeBinding checks the primary interface and any recorded or
+// observed floating IP without modifying the deployment.
+func (e *Engine) confirmProbeBinding(ctx context.Context, rec *state.DeploymentRecord, requireLiveCheck bool) error {
 	expectedFIPID := strings.TrimSpace(rec.FloatingIPID)
-	requireLiveCheck := expectedFIPID != ""
 	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	if e.Auth != nil {

@@ -358,7 +358,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 						created = true
 						vmDesc = req.Description
 						mu.Unlock()
-						return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"creating"}]`), nil
+						return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-recovery","state":"creating"}]`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 						mu.Lock()
 						has := created
@@ -371,7 +371,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 						// Intentionally omit created_time to prove plan confirmation
 						// (UUID + name + evo description) authorizes continuation
 						// without relying on CreatedAt clock heuristics.
-						return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+						return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"`+st+`","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 						mu.Lock()
 						has := created
@@ -381,7 +381,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 						if !has {
 							return consentJSON(http.StatusNotFound, `{"error":"not found"}`), nil
 						}
-						return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
+						return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"`+st+`","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
 						return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceID+`"}}`), nil
 					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
@@ -519,7 +519,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 					created = true
 					vmDesc = req.Description
 					mu.Unlock()
-					return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"running"}]`), nil
+					return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-recovery","state":"running"}]`), nil
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 					mu.Lock()
 					has, desc := created, vmDesc
@@ -527,7 +527,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 					if !has {
 						return consentJSON(http.StatusOK, `{"items":[]}`), nil
 					}
-					return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+					return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 					mu.Lock()
 					ok := fipConfirmed
@@ -535,9 +535,9 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 					mu.Unlock()
 					if !ok {
 						// Initial run: interface reports FIP but GET /floating-ips returns error -> partial.
-						return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"error"}}]}`), nil
+						return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"error"}}]}`), nil
 					}
-					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
+					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"running","description":`+strconv.Quote(desc)+`,"availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceID+`","primary":true,"state":"created","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
 					mu.Lock()
 					ok := fipConfirmed
@@ -611,14 +611,14 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 			if r.URL.Host == "compute.api.cloud.ru" {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
-					return consentJSON(http.StatusOK, `{"items":[{"id":"`+foreignVM+`","name":"web-qa","state":"running","description":"created-by-someone-else","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+					return consentJSON(http.StatusOK, `{"items":[{"id":"`+foreignVM+`","name":"web-recovery","state":"running","description":"created-by-someone-else","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+foreignVM:
-					return consentJSON(http.StatusOK, `{"id":"`+foreignVM+`","name":"web-qa","state":"running","description":"created-by-someone-else","availability_zone":{"id":"`+pvZone+`"}}`), nil
+					return consentJSON(http.StatusOK, `{"id":"`+foreignVM+`","name":"web-recovery","state":"running","description":"created-by-someone-else","availability_zone":{"id":"`+pvZone+`"}}`), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 					mu.Lock()
 					vmCreates++
 					mu.Unlock()
-					return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000e198","name":"web-qa","state":"running"}]`), nil
+					return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000e198","name":"web-recovery","state":"running"}]`), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
 					mu.Lock()
 					fipCreates++
@@ -673,7 +673,7 @@ func TestDeploy_SavedPlanEmptyListBlocksDuplicate_CLIAndMCP(t *testing.T) {
 		{
 			name:       "empty_list_but_vm_detail_available",
 			detailCode: http.StatusOK,
-			detailBody: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","availability_zone":{"id":"` + pvZone + `"}}`,
+			detailBody: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","availability_zone":{"id":"` + pvZone + `"}}`,
 		},
 		{
 			name:       "empty_list_and_vm_detail_500",
@@ -905,7 +905,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet {
 				switch r.URL.Path {
 				case "/api/v1/vms/" + vmUUID:
-					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"running"}`), nil
+					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"running"}`), nil
 				case "/api/v1/vms":
 					return consentJSON(http.StatusForbidden, `{"error":"forbidden"}`), nil
 				}
@@ -929,7 +929,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet {
 				switch r.URL.Path {
 				case "/api/v1/vms":
-					return consentJSON(http.StatusOK, `{"items":[{"id":"`+foreignVMUUID+`","name":"web-qa","state":"running","description":"foreign"}]}`), nil
+					return consentJSON(http.StatusOK, `{"items":[{"id":"`+foreignVMUUID+`","name":"web-recovery","state":"running","description":"foreign"}]}`), nil
 				case "/api/v1/vms/" + vmUUID:
 					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"different-name","state":"running"}`), nil
 				}
@@ -1185,23 +1185,23 @@ func TestDeployApply_ConfirmedOwnVMCannotBeOverwrittenByPreview(t *testing.T) {
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 				return consentJSON(http.StatusOK, `{"items":[`+
-					`{"id":"`+vmA+`","name":"web-qa","state":"running","description":"`+descA+`","availability_zone":{"id":"`+pvZone+`"}},`+
-					`{"id":"`+vmB+`","name":"web-qa","state":"running","description":"other-vm","availability_zone":{"id":"`+pvZone+`"}}`+
+					`{"id":"`+vmA+`","name":"web-recovery","state":"running","description":"`+descA+`","availability_zone":{"id":"`+pvZone+`"}},`+
+					`{"id":"`+vmB+`","name":"web-recovery","state":"running","description":"other-vm","availability_zone":{"id":"`+pvZone+`"}}`+
 					`]}`), nil
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmA:
-				return consentJSON(http.StatusOK, `{"id":"`+vmA+`","name":"web-qa","state":"running","description":"`+descA+`","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceA+`","primary":true,"state":"created","floating_ip_id":"`+fipA+`","floating_ip":{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
+				return consentJSON(http.StatusOK, `{"id":"`+vmA+`","name":"web-recovery","state":"running","description":"`+descA+`","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceA+`","primary":true,"state":"created","floating_ip_id":"`+fipA+`","floating_ip":{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use"}}]}`), nil
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmB:
 				mu.Lock()
 				vmBReads++
 				mu.Unlock()
-				return consentJSON(http.StatusOK, `{"id":"`+vmB+`","name":"web-qa","state":"running","description":"other-vm","availability_zone":{"id":"`+pvZone+`"}}`), nil
+				return consentJSON(http.StatusOK, `{"id":"`+vmB+`","name":"web-recovery","state":"running","description":"other-vm","availability_zone":{"id":"`+pvZone+`"}}`), nil
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipA:
 				return consentJSON(http.StatusOK, `{"id":"`+fipA+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+vmA+`"},"interface":{"id":"`+ifaceA+`"}}`), nil
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 				mu.Lock()
 				vmCreates++
 				mu.Unlock()
-				return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000b199","name":"web-qa","state":"running"}]`), nil
+				return consentJSON(http.StatusCreated, `[{"id":"00000000-0000-4000-8000-00000000b199","name":"web-recovery","state":"running"}]`), nil
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
 				mu.Lock()
 				fipCreates++
@@ -2034,9 +2034,9 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 					return consentJSON(http.StatusOK, `{"items":[]}`), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
-					return consentJSON(http.StatusCreated, `[{"id":"`+createdVMID+`","name":"web-qa","state":"creating"}]`), nil
+					return consentJSON(http.StatusCreated, `[{"id":"`+createdVMID+`","name":"web-recovery","state":"creating"}]`), nil
 				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+createdVMID:
-					return consentJSON(http.StatusOK, `{"id":"`+createdVMID+`","name":"web-qa","state":"creating"}`), nil
+					return consentJSON(http.StatusOK, `{"id":"`+createdVMID+`","name":"web-recovery","state":"creating"}`), nil
 				}
 			}
 			return world(r)
@@ -2282,7 +2282,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 				if hasFIP {
 					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
 				}
-				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				return `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 					`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
 					`{"id":"` + iface2ID + `","primary":false,"state":"created"` + fipExtra + `}` +
 					`]}`
@@ -2296,7 +2296,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 				if hasFIP {
 					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
 				}
-				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				return `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 					`{"id":"` + iface1ID + `","primary":true,"state":"created"},` +
 					`{"id":"` + iface2ID + `","primary":true,"state":"created"` + fipExtra + `}` +
 					`]}`
@@ -2310,7 +2310,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 				if hasFIP {
 					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
 				}
-				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				return `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 					`{"id":"","primary":true,"state":"created"` + fipExtra + `}` +
 					`]}`
 			},
@@ -2323,7 +2323,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 				if hasFIP {
 					fipExtra = `,"floating_ip_id":"` + fipA + `","floating_ip":{"id":"` + fipA + `","ip_address":"` + vmIP + `","state":"in_use"}`
 				}
-				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+				return `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 					`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
 					`{"id":"` + iface2ID + `","primary":true,"state":"created"` + fipExtra + `}` +
 					`]}`
@@ -2343,14 +2343,14 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 		{
 			name: "interfaces_nil",
 			buildCard: func(bool) string {
-				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running"}`
+				return `{"id":"` + vmUUID + `","name":"web-recovery","state":"running"}`
 			},
 			wantOK: false,
 		},
 		{
 			name: "interfaces_empty",
 			buildCard: func(bool) string {
-				return `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[]}`
+				return `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[]}`
 			},
 			wantOK: false,
 		},
@@ -2396,7 +2396,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 						inVMDetail := false
 						tcp22, sshConnects, fipCreates, sgRuleLists, sgRuleCreates, detailCalls := 0, 0, 0, 0, 0, 0
 						var createdForIfaces []string
-						vmCard := `{"id":"` + vmUUID + `","name":"web-qa","state":"running"}`
+						vmCard := `{"id":"` + vmUUID + `","name":"web-recovery","state":"running"}`
 						if pc.buildCard != nil {
 							vmCard = pc.buildCard(nm.hasFIP)
 						}
@@ -2471,13 +2471,13 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 									if !exists {
 										return consentJSON(http.StatusOK, `{"items":[]}`), nil
 									}
-									return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+									return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"`+st+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 								case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 									mu.Lock()
 									vmExists = true
 									st := vmState
 									mu.Unlock()
-									return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`"}]`), nil
+									return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-recovery","state":"`+st+`"}]`), nil
 								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 									mu.Lock()
 									st := vmState
@@ -2487,7 +2487,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 									}
 									mu.Unlock()
 									if st != "running" {
-										return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`"}`), nil
+										return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"`+st+`"}`), nil
 									}
 									if failDetail {
 										return consentJSON(http.StatusBadRequest, `{"message":"compute API unavailable"}`), nil
@@ -2743,17 +2743,17 @@ func TestDeployApply_PublicRecordedFIP_UnavailablePrimary_CLIAndMCP(t *testing.T
 		},
 		{
 			name:   "interfaces_nil",
-			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running"}`,
+			vmCard: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running"}`,
 			wantOK: false,
 		},
 		{
 			name:   "interfaces_empty",
-			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[]}`,
+			vmCard: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[]}`,
 			wantOK: false,
 		},
 		{
 			name: "single_explicit_primary",
-			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+			vmCard: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 				`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
 				`{"id":"` + iface2ID + `","primary":true,"state":"created"}` +
 				`]}`,
@@ -2791,7 +2791,7 @@ func TestDeployApply_PublicRecordedFIP_UnavailablePrimary_CLIAndMCP(t *testing.T
 					Deployments: []state.DeploymentRecord{{
 						ID:           vmUUID,
 						VMID:         vmUUID,
-						VMName:       "web-qa",
+						VMName:       "web-recovery",
 						FloatingIPID: fipA,
 						ProjectID:    pvProject,
 						Region:       pvZone,
@@ -2808,7 +2808,7 @@ func TestDeployApply_PublicRecordedFIP_UnavailablePrimary_CLIAndMCP(t *testing.T
 				tcp22, sshConnects, fipCreates, getFIPCalls, sgRuleLists, sgRuleCreates, detailCalls := 0, 0, 0, 0, 0, 0, 0
 				vmCard := tc.vmCard
 				if vmCard == "" {
-					vmCard = `{"id":"` + vmUUID + `","name":"web-qa","state":"running"}`
+					vmCard = `{"id":"` + vmUUID + `","name":"web-recovery","state":"running"}`
 				}
 
 				prevDial := deployplan.DialSSH
@@ -2869,7 +2869,7 @@ func TestDeployApply_PublicRecordedFIP_UnavailablePrimary_CLIAndMCP(t *testing.T
 					if r.URL.Host == "compute.api.cloud.ru" {
 						switch {
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
-							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 							mu.Lock()
 							failDetail := tc.detailErr && inVMDetail
@@ -3260,7 +3260,7 @@ func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
 	}{
 		{
 			name: "no_primary_with_fip_conflict",
-			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+			vmCard: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 				`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
 				`{"id":"` + iface2ID + `","primary":false,"state":"created"` + conflictFields + `}` +
 				`]}`,
@@ -3268,7 +3268,7 @@ func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
 		},
 		{
 			name: "double_primary_with_fip_conflict",
-			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+			vmCard: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 				`{"id":"` + iface1ID + `","primary":true,"state":"created"},` +
 				`{"id":"` + iface2ID + `","primary":true,"state":"created"` + conflictFields + `}` +
 				`]}`,
@@ -3276,14 +3276,14 @@ func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
 		},
 		{
 			name: "empty_primary_id_with_fip_conflict",
-			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+			vmCard: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 				`{"id":"","primary":true,"state":"created"` + conflictFields + `}` +
 				`]}`,
 			wantPrimaryHint: true,
 		},
 		{
 			name: "single_explicit_primary_with_fip_conflict",
-			vmCard: `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+			vmCard: `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 				`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
 				`{"id":"` + iface2ID + `","primary":true,"state":"created"` + conflictFields + `}` +
 				`]}`,
@@ -3328,7 +3328,7 @@ func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
 						Deployments: []state.DeploymentRecord{{
 							ID:           vmUUID,
 							VMID:         vmUUID,
-							VMName:       "web-qa",
+							VMName:       "web-recovery",
 							FloatingIPID: fm.recordedFIP,
 							ProjectID:    pvProject,
 							Region:       pvZone,
@@ -3378,7 +3378,7 @@ func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
 						if r.URL.Host == "compute.api.cloud.ru" {
 							switch {
 							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
-								return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+								return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 								mu.Lock()
 								detailCalls++
@@ -3596,7 +3596,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 				Deployments: []state.DeploymentRecord{{
 					ID:           vmUUID,
 					VMID:         vmUUID,
-					VMName:       "web-qa",
+					VMName:       "web-recovery",
 					FloatingIPID: sc.recordedFIP,
 					ProjectID:    pvProject,
 					Region:       pvZone,
@@ -3616,7 +3616,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 			if sc.recordedFIP != "" {
 				fipExtra = `,"floating_ip_id":"` + sc.recordedFIP + `","floating_ip":{"id":"` + sc.recordedFIP + `","ip_address":"` + vmIP + `","state":"in_use"}`
 			}
-			healthyVMCard := `{"id":"` + vmUUID + `","name":"web-qa","state":"running","interfaces":[` +
+			healthyVMCard := `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[` +
 				`{"id":"` + iface1ID + `","primary":false,"state":"created"},` +
 				`{"id":"` + iface2ID + `","primary":true,"state":"created"` + fipExtra + `}` +
 				`]}`
@@ -3656,7 +3656,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 				if r.URL.Host == "compute.api.cloud.ru" {
 					switch {
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
-						return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+						return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 						mu.Lock()
 						shouldFail := failVMCard
@@ -3970,7 +3970,7 @@ func TestDeployApplyThenDestroy_UnconfirmedFIPBlocksDelete_CLIAndMCP(t *testing.
 					t.Fatal(err)
 				}
 
-				vmCard := `{"id":"` + vmUUID + `","name":"web-qa","state":"running","availability_zone":{"id":"` + pvZone + `"},"interfaces":[` +
+				vmCard := `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","availability_zone":{"id":"` + pvZone + `"},"interfaces":[` +
 					`{"id":"` + primaryIface + `","primary":true,"state":"created","floating_ip_id":"` + fipID + `","floating_ip":{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"` + tc.embedState + `"}}` +
 					`]}`
 
@@ -3992,7 +3992,7 @@ func TestDeployApplyThenDestroy_UnconfirmedFIPBlocksDelete_CLIAndMCP(t *testing.
 							if deleted {
 								return consentJSON(http.StatusOK, `{"items":[]}`), nil
 							}
-							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 							if deleted {
 								return consentJSON(http.StatusNotFound, `{"message":"not found"}`), nil
@@ -4187,7 +4187,7 @@ func TestTargetedDestroy_UnconfirmedFIPAfterDeployAndProvisionBlocksDelete_CLIAn
 				destroyFIPGets := 0
 				fipDeleteCalls := 0
 
-				vmCard := `{"id":"` + vmUUID + `","name":"web-qa","state":"running","floating_ip":"` + vmIP + `","public_ip":"` + vmIP + `","availability_zone":{"id":"` + pvZone + `"},"interfaces":[` +
+				vmCard := `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","floating_ip":"` + vmIP + `","public_ip":"` + vmIP + `","availability_zone":{"id":"` + pvZone + `"},"interfaces":[` +
 					`{"id":"` + primaryIface + `","primary":true,"state":"created","floating_ip_id":"` + fipID + `","floating_ip":{"id":"` + fipID + `","ip_address":"` + vmIP + `","state":"in_use"}}` +
 					`]}`
 
@@ -4204,12 +4204,12 @@ func TestTargetedDestroy_UnconfirmedFIPAfterDeployAndProvisionBlocksDelete_CLIAn
 							if !created || deleted {
 								return consentJSON(http.StatusOK, `{"items":[]}`), nil
 							}
-							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"running","floating_ip":"`+vmIP+`","public_ip":"`+vmIP+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","floating_ip":"`+vmIP+`","public_ip":"`+vmIP+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 						case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 							mu.Lock()
 							vmCreated = true
 							mu.Unlock()
-							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"running"}]`), nil
+							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-recovery","state":"running"}]`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 							if deleted {
 								return consentJSON(http.StatusNotFound, `{"message":"not found"}`), nil
@@ -4292,7 +4292,7 @@ func TestTargetedDestroy_UnconfirmedFIPAfterDeployAndProvisionBlocksDelete_CLIAn
 				} else {
 					if surface == "cli" {
 						newProcess()
-						code, stdout, stderr := runCLI(t, "", "vm", "create", "web-qa", "--image", imageID, "--yes", "--json")
+						code, stdout, stderr := runCLI(t, "", "vm", "create", "web-recovery", "--image", imageID, "--yes", "--json")
 						if code != clerrors.ExitAPI || stdout != "" {
 							t.Fatalf("CLI vm create exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 						}
@@ -4301,7 +4301,7 @@ func TestTargetedDestroy_UnconfirmedFIPAfterDeployAndProvisionBlocksDelete_CLIAn
 							t.Fatalf("CLI vm create envelope=%+v ok=%v, want API_ERROR/partial\nstderr=%s", env, ok, stderr)
 						}
 					} else {
-						raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-qa", "image": imageID, "confirmed": true})
+						raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-recovery", "image": imageID, "confirmed": true})
 						reply, _ := roDecode(t, raw)
 						got := parseObject(reply.text)
 						if !reply.isErr || got["reason"] != clerrors.CodeAPIError || got["status"] != "partial" {
@@ -4429,17 +4429,17 @@ func TestTargetedDestroy_DeployApplyExternalIPFalseKeepsExternalFIP_CLIAndMCP(t 
 								createdDesc = reqs[0].Description
 							}
 							mu.Unlock()
-							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-qa","state":"creating"}]`), nil
+							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-recovery","state":"creating"}]`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 							if !created || deleted {
 								return consentJSON(http.StatusOK, `{"items":[]}`), nil
 							}
-							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","description":`+strconv.Quote(desc)+`,"floating_ip":"`+extIP+`","public_ip":"`+extIP+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"`+st+`","description":`+strconv.Quote(desc)+`,"floating_ip":"`+extIP+`","public_ip":"`+extIP+`","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 							if deleted {
 								return consentJSON(http.StatusNotFound, `{"message":"not found"}`), nil
 							}
-							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa","state":"`+st+`","description":`+strconv.Quote(desc)+`,"floating_ip":"`+extIP+`","public_ip":"`+extIP+`","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+primaryIface+`","primary":true,"state":"created","floating_ip_id":"`+extFipID+`","floating_ip":{"id":"`+extFipID+`","ip_address":"`+extIP+`","state":"in_use"}}]}`), nil
+							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"`+st+`","description":`+strconv.Quote(desc)+`,"floating_ip":"`+extIP+`","public_ip":"`+extIP+`","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+primaryIface+`","primary":true,"state":"created","floating_ip_id":"`+extFipID+`","floating_ip":{"id":"`+extFipID+`","ip_address":"`+extIP+`","state":"in_use"}}]}`), nil
 						case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/vms/"+vmUUID:
 							mu.Lock()
 							vmDeleted = true
@@ -4636,20 +4636,20 @@ func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) 
 							if !created {
 								return consentJSON(http.StatusOK, `{"items":[]}`), nil
 							}
-							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-f402","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+							return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-fip-check","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 						case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 							mu.Lock()
 							vmCreated = true
 							mu.Unlock()
-							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-f402","state":"running"}]`), nil
+							return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-fip-check","state":"running"}]`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 							if scenario == "empty_ip_unconfirmed" {
-								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-f402","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-fip-check","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+
 									`{"id":"`+primaryIface+`","primary":true,"state":"created","floating_ip_id":"`+fipA+`","floating_ip":{"id":"`+fipA+`","ip_address":"","state":"in_use"}},`+
 									`{"id":"`+secondaryIface+`","primary":false,"state":"created","floating_ip_id":"`+fipB+`","floating_ip":{"id":"","ip_address":"`+wrongIP+`","state":"in_use"}}`+
 									`]}`), nil
 							}
-							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-f402","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+
+							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-fip-check","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+
 								`{"id":"`+primaryIface+`","primary":true,"state":"created"}`+
 								`]}`), nil
 						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
@@ -4695,7 +4695,7 @@ func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) 
 				switch surf.name {
 				case "cli_ru", "cli_en":
 					newProcess()
-					code, stdout, stderr := runCLI(t, "", "vm", "create", "web-f402", "--image", imageID, "--yes")
+					code, stdout, stderr := runCLI(t, "", "vm", "create", "web-fip-check", "--image", imageID, "--yes")
 					if code != clerrors.ExitAPI {
 						t.Fatalf("%s/%s exit=%d, want %d (API_ERROR); stdout=%q stderr=%q", scenario, surf.name, code, clerrors.ExitAPI, stdout, stderr)
 					}
@@ -4708,7 +4708,7 @@ func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) 
 					}
 				case "cli_json":
 					newProcess()
-					code, stdout, stderr := runCLI(t, "", "vm", "create", "web-f402", "--image", imageID, "--yes", "--json")
+					code, stdout, stderr := runCLI(t, "", "vm", "create", "web-fip-check", "--image", imageID, "--yes", "--json")
 					env, ok := errorEnvelope(stderr)
 					if code != clerrors.ExitAPI || !ok || env.Reason != clerrors.CodeAPIError {
 						t.Fatalf("%s/cli_json exit=%d env=%+v ok=%v stdout=%q stderr=%q", scenario, code, env, ok, stdout, stderr)
@@ -4721,7 +4721,7 @@ func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) 
 					}
 				case "mcp":
 					srv := parityServers(t).stdio
-					raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-f402", "image": imageID, "confirmed": true})
+					raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-fip-check", "image": imageID, "confirmed": true})
 					reply, _ := roDecode(t, raw)
 					obj := parseObject(reply.text)
 					if !reply.isErr || obj["reason"] != clerrors.CodeAPIError || obj["status"] != "partial" || obj["vm_id"] != vmUUID || obj["floating_ip_id"] != fipA || obj["vm_ip"] != "" {
@@ -5462,7 +5462,7 @@ func TestDeploy_NeutralNoPublicIPWordingOnVerificationCause_CLIAndMCP(t *testing
 				sf.UpsertDeployment(state.DeploymentRecord{
 					ID:           vmUUID,
 					VMID:         vmUUID,
-					VMName:       "evo-f604",
+					VMName:       "evo-no-public-ip",
 					VMIP:         sc.recordIP,
 					FloatingIPID: fipUUID,
 					ProjectID:    pvProject,
@@ -5489,7 +5489,7 @@ func TestDeploy_NeutralNoPublicIPWordingOnVerificationCause_CLIAndMCP(t *testing
 								ifaceJSON += `,"floating_ip_id":"` + fipUUID + `","floating_ip":{"id":"` + fipUUID + `","ip_address":"` + vmIP + `","state":"in_use"}`
 							}
 							ifaceJSON += `}`
-							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-f604","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+ifaceJSON+`]}`), nil
+							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-no-public-ip","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[`+ifaceJSON+`]}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
 							if sc.name == "control_read_http_500" {
 								mu.Lock()

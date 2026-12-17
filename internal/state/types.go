@@ -127,6 +127,12 @@ func (d *DeploymentRecord) ExpectedPublicIP() string {
 	return strings.TrimSpace(d.ExpectedVMIP)
 }
 
+// NeedsFIPReleaseCheck reports whether cleanup must prove the binding again.
+// A saved expected address survives even if the unconfirmed flag is missing.
+func (d *DeploymentRecord) NeedsFIPReleaseCheck() bool {
+	return d.FloatingIPUnconfirmed || d.ExpectedVMIP != ""
+}
+
 // RecordedCleanupProject returns the project recorded at deploy or established
 // later for a legacy deployment. Conflicting records cannot authorize cleanup.
 func (d *DeploymentRecord) RecordedCleanupProject() (project string, consistent bool) {

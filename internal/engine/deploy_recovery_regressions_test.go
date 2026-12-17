@@ -3433,7 +3433,7 @@ func TestDeploy_ReconciledPendingAttemptPreviewSkipsTCP22AndMutatesNothing(t *te
 					return []*provision.VM{{
 						ID:                  vmID,
 						Name:                vmName,
-						CreationDescription: "attempt-h3",
+						CreationDescription: "attempt-fip-guard",
 						Status:              "running",
 						PublicIP:            ip,
 						CreatedAt:           time.Now(),
@@ -3470,7 +3470,7 @@ func TestDeploy_ReconciledPendingAttemptPreviewSkipsTCP22AndMutatesNothing(t *te
 
 			sf := &state.File{Version: state.CurrentVersion}
 			sf.NoteEngineDeployAttempt(state.EngineDeployAttempt{
-				Description:  "attempt-h3",
+				Description:  "attempt-fip-guard",
 				ProjectID:    eng.Config.ProjectID,
 				VMName:       vmName,
 				FloatingIPID: fipID,

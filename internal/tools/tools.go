@@ -4507,7 +4507,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 			return eng.Cloud.DeleteVMInProject(ctx, target.ID, projectID)
 		}
 		var primaryIfaceID string
-		if !alreadyGone && releaseIP && hasFIP && fipRec.FloatingIPUnconfirmed {
+		if !alreadyGone && releaseIP && hasFIP && fipRec.NeedsFIPReleaseCheck() {
 			primaryIfaceID = eng.PrimaryInterfaceIDForCleanup(ctx, target.ID)
 		}
 		if err := deleteVM(); err != nil {
@@ -5100,7 +5100,7 @@ func destroyTargetPreview(target *provision.VM, alreadyGone bool, projectID stri
 		decision = destroyFIPKeptOther
 	case hasFIP && !releaseIP:
 		decision = destroyFIPKeepExplicit
-	case hasFIP && releaseIP && fipRec != nil && fipRec.FloatingIPUnconfirmed:
+	case hasFIP && releaseIP && fipRec != nil && fipRec.NeedsFIPReleaseCheck():
 		decision = destroyFIPUnconfirmedReverify
 	case hasFIP:
 		decision = destroyFIPRelease

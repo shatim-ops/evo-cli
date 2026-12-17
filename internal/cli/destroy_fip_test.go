@@ -21,6 +21,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -713,6 +714,68 @@ func destroyOver(t *testing.T, surface string, servers parityMCP) destroyWireAns
 		t.Fatalf("invalid MCP answer: %+v", answer)
 	}
 	return a
+}
+
+func TestDestroy_ExpectedVMIPAcrossClients(t *testing.T) {
+	const boundIP = "203.0.113.10"
+	for _, surface := range []string{"CLI JSON", "CLI targeted", "stdio"} {
+		for _, flag := range []string{"true", "false", "absent"} {
+			for _, tc := range []struct {
+				name, vmIP, expected string
+				pending              bool
+			}{
+				{"mismatch", "", "203.0.113.11", true},
+				{"mismatch_with_vm_ip", boundIP, "203.0.113.11", true},
+				{"match", "", boundIP, false},
+				{"empty", boundIP, "", false},
+			} {
+				t.Run(surface+"/"+flag+"/"+tc.name, func(t *testing.T) {
+					w, fake := withJSONWorld(t)
+					path := state.DefaultPath(w.dir)
+					// The normal state writer omits an explicit false.
+					rec := map[string]any{
+						"id": "deployment", "vm_id": parityVM, "project_id": pvProject,
+						"status": "running", "floating_ip_id": parityRecordedFIP,
+						"vm_ip": tc.vmIP, "expected_vm_ip": tc.expected,
+					}
+					if flag != "absent" {
+						rec["floating_ip_unconfirmed"] = flag == "true"
+					}
+					data, err := json.Marshal(map[string]any{"deployments": []any{rec}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := config.WriteFilePrivate(path, data); err != nil {
+						t.Fatal(err)
+					}
+
+					a := destroyOver(t, surface, parityServers(t))
+					writes := w.rt.takeWrites()
+					var deletes []string
+					for _, write := range writes {
+						if strings.HasPrefix(write, "DELETE compute.api.cloud.ru/api/v1/floating-ips/") {
+							deletes = append(deletes, write)
+						}
+					}
+					if a.failed || !fake.gone() || (a.body["cleanup_pending"] == true) != tc.pending {
+						t.Fatalf("want VM gone, cleanup_pending=%t, writes=%v, got %s", tc.pending, writes, a.text)
+					}
+					sf, err := state.Read(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					left := sf.FindDeployment("deployment")
+					if tc.pending {
+						if len(deletes) != 0 || left == nil || left.Status != "destroying" || left.FloatingIPID != parityRecordedFIP || left.ExpectedVMIP != tc.expected {
+							t.Fatalf("expected address kept for retry, deletes=%v, receipt=%+v", deletes, left)
+						}
+					} else if len(deletes) != 1 || !strings.HasSuffix(deletes[0], "/"+parityRecordedFIP) || left != nil {
+						t.Fatalf("expected recorded address released once, deletes=%v, receipt=%+v", deletes, left)
+					}
+				})
+			}
+		}
+	}
 }
 
 // The resource state is independent of the response: accepting DELETE does

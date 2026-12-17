@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -78,6 +80,55 @@ func TestVerify_AllHealthyIsSuccess(t *testing.T) {
 	eng.Probe = probeReturning(map[int]bool{80: true, 8080: true})
 	if err := eng.Verify(context.Background()); err != nil {
 		t.Fatalf("Verify: %v", err)
+	}
+}
+
+func TestVerify_FloatingIPRequiresCloudAndVMID(t *testing.T) {
+	const (
+		vmID  = "00000000-0000-4000-8000-00000000ab11"
+		fipID = "00000000-0000-4000-8000-00000000ab12"
+	)
+	for _, mode := range []string{"cloud", "offline"} {
+		for _, tc := range []struct {
+			name, fields string
+			wantProbe    bool
+		}{
+			{"missing_vm_id", `"floating_ip_id":"` + fipID + `"`, false},
+			{"empty_vm_id", `"floating_ip_id":"` + fipID + `","vm_id":""`, false},
+			{"blank_vm_id", `"floating_ip_id":"` + fipID + `","vm_id":"  "`, false},
+			{"padded_vm_id", `"floating_ip_id":"` + fipID + `","vm_id":" ` + vmID + ` "`, false},
+			{"invalid_vm_id", `"floating_ip_id":"` + fipID + `","vm_id":"invalid"`, false},
+			{"blank_fip_id", `"floating_ip_id":"  ","vm_id":"` + vmID + `"`, false},
+			{"unconfirmed_only", `"floating_ip_unconfirmed":true`, false},
+			{"complete", `"floating_ip_id":"` + fipID + `","vm_id":"` + vmID + `"`, mode == "cloud"},
+			{"local", `"floating_ip_unconfirmed":false`, true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				cloud := &mockCloudAPI{lastVMID: vmID, lastFIPID: fipID}
+				eng, dir := newTestEngine(t, cloud, newMockDeployer())
+				if mode == "offline" {
+					eng.Cloud = nil
+				}
+				path := state.DefaultPath(dir)
+				before := []byte(`{"version":1,"deployments":[{"id":"` + vmID + `","status":"running","vm_ip":"127.0.0.1","exposed_ports":[80],` + tc.fields + `}]}`)
+				if err := config.WriteFilePrivate(path, before); err != nil {
+					t.Fatal(err)
+				}
+				var probe stubProbe
+				eng.Probe = probe.Check
+				err := eng.Verify(context.Background())
+				if tc.wantProbe {
+					if err != nil || probe.calls != 1 {
+						t.Errorf("Verify = %v, probes = %d, want success and one probe", err, probe.calls)
+					}
+				} else if clerrors.Reason(err) != clerrors.CodeAPIError || clerrors.ExitCode(err) != clerrors.ExitAPI || probe.calls != 0 || cloud.getCalls != 0 {
+					t.Errorf("Verify = %v, probes = %d, VM reads = %d, want API_ERROR before any call", err, probe.calls, cloud.getCalls)
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+					t.Errorf("state.json changed or unreadable: %v", err)
+				}
+			})
+		}
 	}
 }
 

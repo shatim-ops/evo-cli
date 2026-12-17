@@ -271,7 +271,7 @@ func TestReleaseFloatingIP_SNATHintRespectsD6(t *testing.T) {
 		t.Run(lang, func(t *testing.T) {
 			i18n.SetLang(lang)
 			r, _ := targetRegistry(t, &natFIPCloud{})
-			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"id": "0000f1f1-0000-4000-8000-0000000000aa"})
+			m, text, isErr := callNamed(t, r, "release_floating_ip", map[string]any{"id": natFIP().ID})
 			if !isErr || m["reason"] != clerrors.CodeUsage {
 				t.Fatalf("unexpected result (%s): %s", lang, text)
 			}
