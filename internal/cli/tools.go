@@ -401,6 +401,7 @@ func newToolsCallCmd() *cobra.Command {
 			return runToolsCall(cmd, args[0], argsFile, argsJSON, argPairs, wait)
 		},
 	}
+	cmd.Flags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Use the preview_token from a previous preview", "Использовать preview_token из предыдущего превью"))
 	cmd.Flags().StringArrayVar(&argPairs, "arg", nil, i18n.T("Tool argument as name=value (repeatable)", "Аргумент инструмента: имя=значение (флаг повторяется)"))
 	cmd.Flags().StringVar(&argsJSON, "args-json", "", i18n.T("Tool arguments as a JSON object", "Аргументы инструмента объектом JSON"))
 	cmd.Flags().StringVar(&argsFile, "args-file", "", i18n.T("Read tool arguments from a JSON file", "Прочитать аргументы инструмента из файла JSON"))
@@ -464,6 +465,9 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 	if err != nil {
 		return err
 	}
+	if cmd.Flags().Changed("confirm-preview") && (callArgs["preview_token"] != nil || flagConfirmPreview == "") {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("Pass a non-empty preview_token either as an argument or with --confirm-preview, only once.", "Укажите непустой preview_token один раз, в аргументах или через --confirm-preview."), helpHint(cmd))
+	}
 	if cmd.Flags().Changed("wait") {
 		if err := applyWait(t, wait, callArgs); err != nil {
 			return err
@@ -500,6 +504,9 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 	params := map[string]param{}
 	for _, p := range schemaParams(t) {
 		params[p.Name] = p
+	}
+	if hasPreviewTokenPattern(t) {
+		params["preview_token"] = param{Name: "preview_token", Type: "string"}
 	}
 	paramOf := func(name string) (param, bool) {
 		if p, ok := params[name]; ok {
