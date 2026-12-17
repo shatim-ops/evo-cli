@@ -43,7 +43,8 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 		{test: "ambiguous in Russian", lang: "ru", list: []string{first, second}, message: "неоднозначно"},
 		{test: "ambiguous in English", lang: "en", list: []string{first, second}, message: "ambiguous"},
 		{test: "ambiguous in JSON", lang: "ru", json: true, list: []string{first, second}, message: "ambiguous"},
-		{test: "unique name with image target", lang: "en", target: "image_id=boot", list: []string{first}, wantID: first},
+		{test: "unique name with image target", lang: "en", target: "image_id=boot", list: []string{second}, wantID: second},
+		{test: "newline ID rejected on name-only", lang: "en", target: "image_id=boot", list: []string{first}, wantID: "", message: strconv.Quote(name)},
 		{test: "continued by VM ID", lang: "en", target: "vm_id=" + second, list: []string{first, second}, wantID: second},
 		{test: "interrupted after VM ID", lang: "en", recorded: second, list: []string{first, second}, wantID: second},
 		{test: "killed during create", lang: "ru", json: true, killDuringWait: true, recorded: killedVMID,
@@ -78,7 +79,7 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 				if reads >= len(tc.list) || reads > 0 && offset != strconv.Itoa(reads) {
 					return nil, fmt.Errorf("unexpected VM list offset %q on read %d", offset, reads+1)
 				}
-				items := []map[string]string{{"id": tc.list[reads], "name": cloudName}}
+				items := []map[string]string{{"id": tc.list[reads], "name": cloudName, "state": "running"}}
 				body, err := json.Marshal(map[string]any{"items": items, "total": len(tc.list)})
 				if err != nil {
 					return nil, err
@@ -138,7 +139,7 @@ func TestDoctorRecoversVMCreation(t *testing.T) {
 			if detail == "" || !strings.Contains(detail, tc.message) || strings.Contains(out, name) || strings.Contains(detail, first) {
 				t.Errorf("unexpected recovery message: %q", detail)
 			}
-			if tc.wantID == "" && tc.recorded == "" {
+			if tc.wantID == "" && tc.recorded == "" && len(tc.list) > 1 {
 				for _, value := range []string{name, first, second} {
 					if !strings.Contains(detail, strconv.Quote(value)) {
 						t.Errorf("missing quoted %q in %q", value, detail)

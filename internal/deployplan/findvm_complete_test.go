@@ -81,4 +81,33 @@ func TestFindVMByName_RequiresCompleteListAndUniqueValidRows(t *testing.T) {
 			t.Fatalf("findVMByName(unique) = (%v, %v), want %s", vm, err, vmA)
 		}
 	})
+
+	t.Run("duplicate row with same ID returns error", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]any{
+			"items": []map[string]any{
+				{"id": vmA, "name": "app", "state": "running"},
+				{"id": vmA, "name": "app", "state": "running"},
+			},
+			"total": 2,
+		})
+		cloud := makeAdapter(t, string(body))
+		if vm, err := findVMByName(context.Background(), cloud, proj, "app"); err == nil || vm != nil {
+			t.Fatalf("findVMByName(duplicate same ID) = (%v, %v), want (nil, error)", vm, err)
+		}
+	})
+
+	t.Run("placeholder and control char IDs return error", func(t *testing.T) {
+		for _, bad := range []string{"<nil>", "null", "undefined", "!!", " ", "id\nline"} {
+			body, _ := json.Marshal(map[string]any{
+				"items": []map[string]any{
+					{"id": bad, "name": "app", "state": "running"},
+				},
+				"total": 1,
+			})
+			cloud := makeAdapter(t, string(body))
+			if vm, err := findVMByName(context.Background(), cloud, proj, "app"); err == nil || vm != nil {
+				t.Fatalf("findVMByName(bad id %q) = (%v, %v), want (nil, error)", bad, vm, err)
+			}
+		}
+	})
 }

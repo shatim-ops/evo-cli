@@ -224,7 +224,23 @@ func openVisibilityDir(intentsDir string) (*os.Root, error) {
 	return intent.OpenPrivateSubdir(intentsRoot, filepath.Join(filepath.Clean(intentsDir), visName), visName)
 }
 
+var (
+	// madeSyncFile and madeSyncDir default to fsync on the temp file and
+	// directory when persisting made/ create receipts; tests may override them
+	// to inject EIO failures deterministically.
+	madeSyncFile = func(f *os.File) error { return f.Sync() }
+	madeSyncDir  = config.SyncDir
+)
+
 func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
+	return writeFileAtomicInRootSync(dir, "", name, data, false)
+}
+
+func writeFileAtomicDurableInRoot(dir *os.Root, dirPath, name string, data []byte) error {
+	return writeFileAtomicInRootSync(dir, dirPath, name, data, true)
+}
+
+func writeFileAtomicInRootSync(dir *os.Root, dirPath, name string, data []byte, durable bool) error {
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return err
@@ -239,12 +255,34 @@ func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
 		f.Close()
 		return err
 	}
+	if durable {
+		syncFile := madeSyncFile
+		if syncFile == nil {
+			syncFile = func(f *os.File) error { return f.Sync() }
+		}
+		if err := syncFile(f); err != nil {
+			f.Close()
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return config.YieldingToReaders(func() error {
+	if err := config.YieldingToReaders(func() error {
 		return dir.Rename(tmpName, name)
-	})
+	}); err != nil {
+		return err
+	}
+	if durable && dirPath != "" {
+		syncDir := madeSyncDir
+		if syncDir == nil {
+			syncDir = config.SyncDir
+		}
+		if err := syncDir(dirPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // openExistingVisibilityDir opens an existing <state>/intents/visibility

@@ -19,7 +19,6 @@ import (
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
@@ -200,127 +199,6 @@ func (s *Registry) handleDnsZones(ctx context.Context, args map[string]any) (str
 	return toJSON(map[string]any{"zones": out}), false
 }
 
-func dnsZoneIntentScope(args map[string]any) (visibility, linkedVPCID string) {
-	vis := dnsVisibility(args)
-	if vis == "private" {
-		return vis, strings.TrimSpace(stringArg(args, "vpc_id"))
-	}
-	return vis, ""
-}
-
-func dnsZoneLinkedVPCIDs(zone map[string]any) []string {
-	if zone == nil {
-		return nil
-	}
-	raw := zone["linkedVpcIds"]
-	if raw == nil {
-		raw = zone["linked_vpc_ids"]
-	}
-	switch xs := raw.(type) {
-	case []string:
-		var out []string
-		for _, s := range xs {
-			if s = strings.TrimSpace(s); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	case []any:
-		var out []string
-		for _, it := range xs {
-			if s, ok := it.(string); ok {
-				if s = strings.TrimSpace(s); s != "" {
-					out = append(out, s)
-				}
-			}
-		}
-		return out
-	}
-	return nil
-}
-
-func dnsZoneIntentVisibility(in intent.Intent) (vis string, provable bool) {
-	if v := strings.ToLower(strings.TrimSpace(in.Visibility)); v == "public" || v == "private" {
-		return v, true
-	}
-	if strings.TrimSpace(in.LinkedVPCID) != "" || slices.Contains(in.Args, "vpc_id") {
-		return "private", true
-	}
-	return "", false
-}
-
-func dnsZoneMatchListedRow(in intent.Intent, row map[string]any) (matches, valid bool) {
-	wantVis, provable := dnsZoneIntentVisibility(in)
-	rowVis := strings.ToLower(strings.TrimSpace(stringArg(row, "visibility")))
-	if provable {
-		if rowVis != "public" && rowVis != "private" {
-			return false, false
-		}
-		if rowVis != wantVis {
-			return false, true
-		}
-		if wantVis == "private" && strings.TrimSpace(in.LinkedVPCID) != "" {
-			if raw, present := row["linked_vpc_ids"]; present && raw != nil {
-				var vpcs []string
-				switch xs := raw.(type) {
-				case []string:
-					vpcs = xs
-				case []any:
-					for _, it := range xs {
-						s, ok := it.(string)
-						if !ok || strings.TrimSpace(s) == "" {
-							return false, false
-						}
-						vpcs = append(vpcs, s)
-					}
-				default:
-					return false, false
-				}
-				if len(vpcs) > 0 && !slices.ContainsFunc(vpcs, func(v string) bool { return projectscope.SameResourceID(v, in.LinkedVPCID) }) {
-					return false, true
-				}
-			}
-		}
-		return true, true
-	}
-	// Legacy receipt without provable visibility: if the call explicitly
-	// passed "type", lacked recorded args, or the listed row is private (which
-	// cannot be proven from a legacy receipt with no visibility/vpc_id), fail
-	// closed so doctor stays open instead of mis-matching across visibilities.
-	if slices.Contains(in.Args, "type") || (len(in.Args) == 0 && rowVis != "") || rowVis == "private" {
-		return false, false
-	}
-	return true, true
-}
-
-func dnsZoneMatchDeletedScope(in intent.Intent, deletedVis string, deletedVPCIDs []string) bool {
-	deletedVis = strings.ToLower(strings.TrimSpace(deletedVis))
-	wantVis, provable := dnsZoneIntentVisibility(in)
-	if provable {
-		if deletedVis == "" {
-			// Real dns_zone_delete always records visibility; if absent on a
-			// scoped intent, fail closed.
-			return false
-		}
-		if deletedVis != wantVis {
-			return false
-		}
-		if wantVis == "private" && strings.TrimSpace(in.LinkedVPCID) != "" && len(deletedVPCIDs) > 0 {
-			if !slices.ContainsFunc(deletedVPCIDs, func(v string) bool { return projectscope.SameResourceID(v, in.LinkedVPCID) }) {
-				return false
-			}
-		}
-		return true
-	}
-	// Legacy receipt without provable visibility.
-	if deletedVis != "" {
-		if slices.Contains(in.Args, "type") || deletedVis == "private" {
-			return false
-		}
-	}
-	return true
-}
-
 func (s *Registry) handleDnsZoneGet(ctx context.Context, args map[string]any) (string, bool) {
 	id := stringArg(args, "id")
 	if id == "" {
@@ -445,10 +323,22 @@ func (s *Registry) planDnsZoneCreate(ctx context.Context, args map[string]any) (
 				err = noID("operation")
 			}
 			hint := "dns_zone_get zone_id"
+			reconcileList := list
 			if vis == "private" {
 				hint = "dns_zone_get zone_id type=private"
+				reconcileList = func(ctx context.Context) ([]map[string]any, error) {
+					zones, zerr := cli.ListZones(ctx, vis)
+					if zerr != nil {
+						return nil, zerr
+					}
+					filtered, ferr := filterPrivateDNSZones(zones, name, vpcID)
+					if ferr != nil {
+						return nil, ferr
+					}
+					return namedResources(filtered, nil)
+				}
 			}
-			return lostCreate(ctx, "dns_zone_create", list, i18n.T("DNS zone", "зона DNS"), name, nil, hint, fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
+			return lostCreate(ctx, "dns_zone_create", reconcileList, i18n.T("DNS zone", "зона DNS"), name, nil, hint, fmt.Errorf(i18n.T("create zone: %w", "создание зоны: %w"), err))
 		}
 		out := map[string]any{"status": "creating", "visibility": vis, "operation_id": op.ID, "note": i18n.T("Async — poll dns_operation(operation_id); then dns_zones for the id (public zones return a verification_token to delegate).",
 			"Асинхронно — опрашивайте evo dns operation <operation_id>; затем id покажет evo dns zones (у публичной зоны есть verification_token для делегирования).")}
@@ -477,7 +367,7 @@ func dnsServerIn(ctx context.Context, cli *dns.Client, vpcID, vpcName string) er
 		return fmt.Errorf(i18n.T("list DNS servers: %w", "список DNS-серверов: %w"), err)
 	}
 	for _, sv := range servers {
-		if v, _ := sv["vpcId"].(string); v == vpcID {
+		if v, _ := sv["vpcId"].(string); projectscope.SameResourceID(v, vpcID) {
 			return nil
 		}
 	}

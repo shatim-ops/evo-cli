@@ -992,13 +992,13 @@ func rawRefMatchesID(raw json.RawMessage, id string) bool {
 	}
 	var str string
 	if json.Unmarshal(raw, &str) == nil {
-		return strings.EqualFold(strings.TrimSpace(str), id)
+		return projectscope.SameResourceID(str, id)
 	}
 	var obj struct {
 		ID string `json:"id"`
 	}
 	if json.Unmarshal(raw, &obj) == nil {
-		return strings.EqualFold(strings.TrimSpace(obj.ID), id)
+		return projectscope.SameResourceID(obj.ID, id)
 	}
 	return false
 }
@@ -1009,7 +1009,7 @@ func rawIfaceRefMatchesID(raw json.RawMessage, id string) bool {
 	}
 	var str string
 	if json.Unmarshal(raw, &str) == nil {
-		return strings.EqualFold(strings.TrimSpace(str), id)
+		return projectscope.SameResourceID(str, id)
 	}
 	var obj struct {
 		ID   string          `json:"id"`
@@ -1017,8 +1017,8 @@ func rawIfaceRefMatchesID(raw json.RawMessage, id string) bool {
 		VM   json.RawMessage `json:"vm"`
 	}
 	if json.Unmarshal(raw, &obj) == nil {
-		return strings.EqualFold(strings.TrimSpace(obj.ID), id) ||
-			strings.EqualFold(strings.TrimSpace(obj.VMID), id) ||
+		return projectscope.SameResourceID(obj.ID, id) ||
+			projectscope.SameResourceID(obj.VMID, id) ||
 			rawRefMatchesID(obj.VM, id)
 	}
 	return false
@@ -1064,7 +1064,7 @@ func (f FloatingIP) BoundToAny(ids ...string) bool {
 		if id == "" {
 			continue
 		}
-		if (vmSt == RefID && strings.EqualFold(vmID, id)) || (ifSt == RefID && strings.EqualFold(ifID, id)) {
+		if (vmSt == RefID && projectscope.SameResourceID(vmID, id)) || (ifSt == RefID && projectscope.SameResourceID(ifID, id)) {
 			return true
 		}
 	}
@@ -1075,7 +1075,7 @@ func (f FloatingIP) BoundToAny(ids ...string) bool {
 func (f FloatingIP) BoundToOtherVM(vmID string) bool {
 	vmID = strings.TrimSpace(vmID)
 	bound, st := f.BoundVM()
-	return vmID != "" && st == RefID && !strings.EqualFold(bound, vmID)
+	return vmID != "" && st == RefID && !projectscope.SameResourceID(bound, vmID)
 }
 
 // Bound reports an address the answer binds to a VM or its interface.

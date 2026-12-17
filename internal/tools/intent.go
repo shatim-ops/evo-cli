@@ -276,7 +276,9 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			// Only a terminal result may settle an earlier create; an
 			// intermediate in-progress step keeps earlier cut creates open.
 			if _, isCreate := createdOf(name); !isCreate {
-				intent.Settle(dir, rec, settledOf(out), r.sameRecordProject(rec.ProjectID))
+				if sameProject, ok := r.settleProjectPredicate(rec); ok {
+					intent.Settle(dir, rec, settledOf(out), sameProject)
+				}
 			}
 			return answer
 		}
@@ -417,7 +419,10 @@ func isNamelessCreateByID(tool string) bool {
 }
 
 func (r *Registry) settleCall(ctx context.Context, dir string, done intent.Intent, out history.Outcome) []intent.Intent {
-	sameProject := r.sameRecordProject(done.ProjectID)
+	sameProject, ok := r.settleProjectPredicate(done)
+	if !ok {
+		return nil
+	}
 	requireByID := isNamelessCreateByID(done.Tool)
 	byID := requireByID || (done.Name == "" && done.Target == "")
 	if byID {
@@ -1302,6 +1307,8 @@ func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Inten
 		return false
 	}
 	matchScope := decls[in.Tool].MatchListedRow
+	requireStatus := listsCreatedVM(in.Tool) || anyListedItemHasNonEmptyStatus(items)
+	seenIDs := make(map[string]bool, len(items))
 	for _, it := range items {
 		o, ok := it.(map[string]any)
 		if !ok || o == nil {
@@ -1316,8 +1323,8 @@ func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Inten
 				continue
 			}
 		}
-		st, stOK := intentRowStatus(o)
-		if !stOK {
+		st, stOK := intentRowStatusStrict(o)
+		if !stOK || (requireStatus && st == "") {
 			return false
 		}
 		if statusGone(st) {
@@ -1326,6 +1333,13 @@ func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Inten
 		id, hasID := intentRowID(o)
 		if c.arg == "" && !hasID {
 			return false
+		}
+		if c.arg == "" && hasID {
+			idKey := canonicalResourceIDKey(id)
+			if seenIDs[idKey] {
+				return false
+			}
+			seenIDs[idKey] = true
 		}
 		if id != "" && sameResourceID(id, deletedID) {
 			continue
@@ -1340,6 +1354,39 @@ func (r *Registry) noOtherLiveNamedResource(ctx context.Context, in intent.Inten
 	return true
 }
 
+func anyListedItemHasNonEmptyStatus(items []any) bool {
+	for _, it := range items {
+		o, ok := it.(map[string]any)
+		if !ok || o == nil {
+			continue
+		}
+		if st, ok := intentRowStatus(o); ok && st != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// validCloudStatus validates a non-empty cloud lifecycle status/state value:
+// it rejects whitespace-only strings and known placeholders (<nil>, null, nil,
+// undefined, !!), while preserving raw cloud status text (which answers mark
+// in _untrusted).
+func validCloudStatus(raw string) (string, bool) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return "", false
+	}
+	switch strings.ToLower(clean) {
+	case "<nil>", "null", "nil", "undefined", "!!":
+		return "", false
+	}
+	return raw, true
+}
+
+// intentRowStatus validates optional status/state fields on a list row.
+// Wrong types, whitespace-only values, and placeholders fail closed, while
+// absent/null/empty values yield ("", true) for collections that do not always
+// carry lifecycle status.
 func intentRowStatus(item map[string]any) (string, bool) {
 	if item == nil {
 		return "", false
@@ -1350,14 +1397,59 @@ func intentRowStatus(item map[string]any) (string, bool) {
 		if !ok {
 			return "", false
 		}
-		statusStr = s
+		if s != "" {
+			clean, ok := validCloudStatus(s)
+			if !ok {
+				return "", false
+			}
+			statusStr = clean
+		}
 	}
 	if raw, present := item["state"]; present && raw != nil {
 		s, ok := raw.(string)
 		if !ok {
 			return "", false
 		}
-		stateStr = s
+		if s != "" {
+			clean, ok := validCloudStatus(s)
+			if !ok {
+				return "", false
+			}
+			stateStr = clean
+		}
+	}
+	return firstNonEmptyStr(statusStr, stateStr), true
+}
+
+// intentRowStatusStrict validates status/state for name-only recovery: whenever
+// a status or state key is present on the row, null or empty values are also
+// rejected alongside wrong types, whitespace, and placeholders.
+func intentRowStatusStrict(item map[string]any) (string, bool) {
+	if item == nil {
+		return "", false
+	}
+	var statusStr, stateStr string
+	if raw, present := item["status"]; present {
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		clean, ok := validCloudStatus(s)
+		if !ok {
+			return "", false
+		}
+		statusStr = clean
+	}
+	if raw, present := item["state"]; present {
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		clean, ok := validCloudStatus(s)
+		if !ok {
+			return "", false
+		}
+		stateStr = clean
 	}
 	return firstNonEmptyStr(statusStr, stateStr), true
 }
@@ -1371,10 +1463,10 @@ func intentRowID(item map[string]any) (string, bool) {
 		return "", false
 	}
 	s, ok := raw.(string)
-	if !ok || strings.TrimSpace(s) == "" {
+	if !ok {
 		return "", false
 	}
-	return s, true
+	return validCloudID(s)
 }
 
 func intentRowHasValidName(tool string, item map[string]any) bool {
@@ -1426,31 +1518,52 @@ func itemMatchesIntentName(tool string, item map[string]any, name string) bool {
 	return false
 }
 
-// recordedCreateIDs looks up the unique unknown-outcome ResourceID recorded in
-// the journal for each open create intent whose ID was not stored on the intent
-// file itself (e.g. a call killed after recordAcceptedVM). It respects the
-// remaining call budget and refuses to infer an ID if the journal is incomplete
-// (err != nil or Skipped > 0).
+func isOwnTerminalOutcome(outcome string) bool {
+	switch outcome {
+	case history.Found, history.Deleted, history.AlreadyDeleted:
+		return true
+	}
+	return false
+}
+
+// recordedCreateIDs looks up the unique ResourceID recorded in the journal for
+// each open create intent whose ID was not stored on the intent file itself
+// (e.g. a call killed after recordAcceptedVM or a terminal Found/Deleted line
+// whose receipt unlink failed). It respects the remaining call budget and
+// refuses to infer an ID if the journal is incomplete (err != nil or Skipped > 0).
 func (r *Registry) recordedCreateIDs(ctx context.Context, dir string, pending []intent.Intent) map[string]string {
 	ids, _, _ := r.recordedCreateIDsChecked(ctx, dir, pending)
 	return ids
 }
 
 func (r *Registry) recordedCreateIDsChecked(ctx context.Context, dir string, pending []intent.Intent) (ids map[string]string, ambiguous map[string]bool, complete bool) {
+	ids, _, ambiguous, complete = r.recordedOwnOutcomesChecked(ctx, dir, pending)
+	return ids, ambiguous, complete
+}
+
+// recordedOwnOutcomesChecked scans the journal for dir and extracts both any
+// own recorded resource ID (Unknown, Found, Deleted, AlreadyDeleted) and any
+// own terminal outcome resource ID (Found, Deleted, AlreadyDeleted) for each
+// intent in pending. Used uniformly by doctor, settleCreatedByDelete,
+// reviewProvisionRetry, and callsOn so an own Deleted(A) or Found(A) whose
+// receipt unlink failed locks in resource A and never re-binds to a namesake B.
+func (r *Registry) recordedOwnOutcomesChecked(ctx context.Context, dir string, pending []intent.Intent) (ids, terminalIDs map[string]string, ambiguous map[string]bool, complete bool) {
 	if len(pending) == 0 {
-		return nil, nil, true
+		return nil, nil, nil, true
 	}
-	if ctx.Err() != nil {
-		return nil, nil, false
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, nil, false
 	}
 	readCtx := ctx
-	if left, capped := budgetLeft(ctx); capped {
-		if left <= 0 {
-			return nil, nil, false
+	if readCtx != nil {
+		if left, capped := budgetLeft(readCtx); capped {
+			if left <= 0 {
+				return nil, nil, nil, false
+			}
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(readCtx, left)
+			defer cancel()
 		}
-		var cancel context.CancelFunc
-		readCtx, cancel = context.WithTimeout(ctx, left)
-		defer cancel()
 	}
 	records := make(map[string]intent.Intent, len(pending))
 	projects := make(map[string]bool, len(pending))
@@ -1458,31 +1571,48 @@ func (r *Registry) recordedCreateIDsChecked(ctx context.Context, dir string, pen
 		records[in.ID] = in
 		projects[projectscope.Canonical(in.ProjectID)] = true
 	}
-	j, err := history.ReadSelectedContext(readCtx, history.DirOf(dir), r.historyCheck, func(p string) bool {
+	selectProject := func(p string) bool {
 		return projects[projectscope.Canonical(p)]
-	})
+	}
+	var (
+		j   history.Journal
+		err error
+	)
+	if readCtx != nil {
+		j, err = history.ReadSelectedContext(readCtx, history.DirOf(dir), r.historyCheck, selectProject)
+	} else {
+		j, err = history.ReadSelected(history.DirOf(dir), r.historyCheck, selectProject)
+	}
 	if err != nil || j.Skipped > 0 {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	ids = make(map[string]string, len(pending))
+	terminalIDs = make(map[string]string, len(pending))
 	for _, line := range j.Lines {
 		in, ok := records[line.IntentID]
-		if !ok || line.Tool != in.Tool || (line.Outcome != history.Unknown && line.Outcome != history.Found) || line.ResourceID == "" ||
+		if !ok || line.Tool != in.Tool || (line.Outcome != history.Unknown && !isOwnTerminalOutcome(line.Outcome)) || line.ResourceID == "" ||
 			projectscope.Canonical(line.ProjectID) != projectscope.Canonical(in.ProjectID) ||
 			line.Key.Other(in.Key) || (in.KeyFingerprint != "" && line.KeyFingerprint != "" && line.KeyFingerprint != in.KeyFingerprint) {
 			continue
 		}
 		if prev, exists := ids[in.ID]; exists && !sameResourceID(prev, line.ResourceID) {
 			ids[in.ID] = ""
+			delete(terminalIDs, in.ID)
 			if ambiguous == nil {
 				ambiguous = make(map[string]bool)
 			}
 			ambiguous[in.ID] = true
-		} else {
-			ids[in.ID] = line.ResourceID
+			continue
+		}
+		if ambiguous[in.ID] {
+			continue
+		}
+		ids[in.ID] = line.ResourceID
+		if isOwnTerminalOutcome(line.Outcome) {
+			terminalIDs[in.ID] = line.ResourceID
 		}
 	}
-	return ids, ambiguous, true
+	return ids, terminalIDs, ambiguous, true
 }
 
 func nonEmptyStrings(vals ...string) []string {
@@ -1551,7 +1681,7 @@ func noteIntentScope(ctx context.Context, visibility, linkedVPCID string) {
 	if v := strings.ToLower(strings.TrimSpace(visibility)); v != "" && own.open.Visibility == "" {
 		own.open.Visibility = v
 	}
-	if vpc := strings.TrimSpace(linkedVPCID); vpc != "" && own.open.LinkedVPCID == "" {
+	if vpc := projectscope.CanonicalResourceIDKey(linkedVPCID); vpc != "" && own.open.LinkedVPCID == "" {
 		own.open.LinkedVPCID = vpc
 	}
 }
@@ -1961,8 +2091,22 @@ func (r *Registry) sameRecordProject(project string) func(string) bool {
 		return nil
 	}
 	project = projectscope.Canonical(project)
-	admitted := r.admitRecordProject(project)
+	admitted := project != "" && r.admitRecordProject(project)
 	return func(p string) bool { return admitted && project == projectscope.Canonical(p) }
+}
+
+func (r *Registry) settleProjectPredicate(done intent.Intent) (func(string) bool, bool) {
+	if decls[done.Tool].SettleRequiresProvenOwner {
+		proj := projectscope.Canonical(done.ProjectID)
+		if proj == "" || !r.admitRecordProject(proj) {
+			return nil, false
+		}
+		return func(p string) bool {
+			cp := projectscope.Canonical(p)
+			return cp != "" && cp == proj
+		}, true
+	}
+	return r.sameRecordProject(done.ProjectID), true
 }
 
 // engineOfCall is the engine a call with args goes with: that of its own
@@ -2116,16 +2260,38 @@ func sameIntentTarget(tool, a, b string) bool {
 // (CLISpec.SecretFiles) — a secret does not enter the print at all, so two
 // calls that differ only in it are one call, as they were before the
 // print («Риск», conclusion 177, У4).
-func (r *Registry) canonArgs(name string, args map[string]any) []byte {
+func isToolIDArg(d Decl, arg string) bool {
+	if arg == "project_id" {
+		return true
+	}
+	return slices.ContainsFunc(d.IDArgs, func(a idArg) bool { return a.name == arg })
+}
+
+func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) []byte {
 	t, _ := r.Lookup(name)
-	sig := make(map[string]any, len(args))
+	sig := make(map[string]any, len(args)+len(extra)/2)
 	for k, v := range args {
 		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
 			if sv, ok := v.(string); ok {
-				v = normalizeDeleteSelector(name, k, sv)
+				sv = normalizeDeleteSelector(name, k, sv)
+				if isToolIDArg(t.Decl, k) && projectscope.IsUUID(sv) {
+					sv = projectscope.CanonicalResourceIDKey(sv)
+				}
+				v = sv
 			}
 			sig[k] = v
 		}
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		extraKey, extraVal := extra[i], extra[i+1]
+		if extraKey == "" || extraVal == "" {
+			continue
+		}
+		sv := normalizeDeleteSelector(name, extraKey, extraVal)
+		if isToolIDArg(t.Decl, extraKey) && projectscope.IsUUID(sv) {
+			sv = projectscope.CanonicalResourceIDKey(sv)
+		}
+		sig[extraKey] = sv
 	}
 	canon, err := json.Marshal(sig)
 	if err != nil {
@@ -2447,9 +2613,39 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 			continue
 		}
 		// What the cut call made is listed: its outcome is read, the
-		// record closes, and nobody is asked about it.
+		// record closes, and nobody is asked about it. First check whether the
+		// journal already recorded an own terminal outcome (Found/Deleted) or
+		// exact ID for this receipt so a failed earlier unlink never lets a
+		// later namesake resource B overwrite resource A.
 		if everySendIsAChange[name].made {
-			if _, listed, id, row := r.checkListedResourceObserved(ctx, in, in.ProjectID, ""); listed {
+			recID := ""
+			if c, isCreate := createdOf(in.Tool); isCreate && c.arg == "" && c.id != "" {
+				jIDs, termIDs, ambig, complete := r.recordedOwnOutcomesChecked(ctx, in.Dir, []intent.Intent{in})
+				if !complete || ambig[in.ID] {
+					mine = append(mine, in)
+					continue
+				}
+				if termID := termIDs[in.ID]; termID != "" {
+					if in.AcceptedID != "" && !sameResourceID(in.AcceptedID, termID) {
+						mine = append(mine, in)
+						continue
+					}
+					if !in.InFlight() && !in.Held && (!r.projectBound || in.SameMaker(cur, makerFingerprint(eng))) {
+						if intent.RemoveSettled(in) == nil {
+							forgetPending(ctx)
+							continue
+						}
+					}
+					mine = append(mine, in)
+					continue
+				}
+				recID = firstNonEmptyStr(in.AcceptedID, jIDs[in.ID])
+			}
+			if _, listed, id, row := r.checkListedResourceObserved(ctx, in, in.ProjectID, recID); listed {
+				if recID == "" && id != "" && r.resourceClaimedByJournalFound(ctx, intentJournalScanDirs(in.Dir), in, id, in.ProjectID) {
+					mine = append(mine, in)
+					continue
+				}
 				if r.settleObservedIntent(in, id, row, eng) {
 					forgetPending(ctx)
 					continue
@@ -4063,11 +4259,12 @@ func (r *Registry) checkByListWithStatus(ctx context.Context, in intent.Intent, 
 }
 
 // checkByListWithAbsence settles a create by its recorded ID or a unique
-// name in the declared complete list, returning its status and whether a
-// complete, unambiguous list confirmed the resource is absent.
-func (r *Registry) checkByListWithAbsence(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID, listedStatus string, confirmedAbsent bool) {
-	found, settled, listedID, listedStatus, _, confirmedAbsent = r.checkListedResourceDetail(ctx, in, active, "")
-	return found, settled, listedID, listedStatus, confirmedAbsent
+// name in the declared complete list, returning its status, whether a complete,
+// unambiguous list confirmed the resource is absent, and whether a live row
+// matched the create name with an unusable/hostile ID.
+func (r *Registry) checkByListWithAbsence(ctx context.Context, in intent.Intent, active string) (found string, settled bool, listedID, listedStatus string, confirmedAbsent, nameMatchedUnusable bool) {
+	found, settled, listedID, listedStatus, _, confirmedAbsent, nameMatchedUnusable = r.checkListedResourceDetailExt(ctx, in, active, "")
+	return found, settled, listedID, listedStatus, confirmedAbsent, nameMatchedUnusable
 }
 
 func (r *Registry) checkListedResourceObserved(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID string, row map[string]any) {
@@ -4076,11 +4273,16 @@ func (r *Registry) checkListedResourceObserved(ctx context.Context, in intent.In
 }
 
 func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID, listedStatus string, row map[string]any, confirmedAbsent bool) {
+	found, settled, listedID, listedStatus, row, confirmedAbsent, _ = r.checkListedResourceDetailExt(ctx, in, active, recordedVMID)
+	return found, settled, listedID, listedStatus, row, confirmedAbsent
+}
+
+func (r *Registry) checkListedResourceDetailExt(ctx context.Context, in intent.Intent, active, recordedVMID string) (found string, settled bool, listedID, listedStatus string, row map[string]any, confirmedAbsent, nameMatchedUnusable bool) {
 	// The list is the active project's: an intent of another one is not
 	// read in it — a target of a delete there is «not listed» here
 	// whatever happened to it («Риск», conclusion 47; the lesson of L3).
 	if in.ProjectID != "" && active != "" && projectscope.Canonical(in.ProjectID) != projectscope.Canonical(active) {
-		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", "", nil, false
+		return i18n.Tf("the record is of project %s, the active one is %s: check it there", "запись из проекта %s, активный — %s: проверьте в нём", quoteCloud(in.ProjectID), active), false, "", "", nil, false, false
 	}
 	rule := everySendIsAChange[in.Tool]
 	if checkList := rule.checkList; checkList != nil {
@@ -4088,7 +4290,7 @@ func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Inte
 			ctx = withCallProject(ctx, active)
 		}
 		found, settled, listedID = checkList(ctx, r, in)
-		return found, settled, listedID, "", nil, false
+		return found, settled, listedID, "", nil, false, false
 	}
 	if observe := rule.observe; observe != nil {
 		// When the observed resource key is scoped to a project rather than a
@@ -4096,7 +4298,7 @@ func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Inte
 		// cannot be attributed to the active project from the list alone.
 		if rule.projectScopedObserve && projectscope.Canonical(in.ProjectID) == "" {
 			return i18n.Tf("the record does not specify a project: check %s in the original project before closing it",
-				"в записи не указан проект: проверьте %s в исходном проекте перед закрытием", quoteCloud(rule.read)), false, "", "", nil, false
+				"в записи не указан проект: проверьте %s в исходном проекте перед закрытием", quoteCloud(rule.read)), false, "", "", nil, false, false
 		}
 		if active != "" {
 			ctx = withCallProject(ctx, active)
@@ -4105,21 +4307,21 @@ func (r *Registry) checkListedResourceDetail(ctx context.Context, in intent.Inte
 		row, complete = observe(ctx, r, in)
 		id := stringArg(row, "id")
 		if id == "" || in.AcceptedID != "" && !sameResourceID(id, in.AcceptedID) || recordedVMID != "" && !sameResourceID(id, recordedVMID) {
-			return "", false, "", "", nil, complete && id == ""
+			return "", false, "", "", nil, complete && id == "", false
 		}
 		list := decls[in.Tool].Created.list
 		st := firstNonEmptyStr(stringArg(row, "status"), stringArg(row, "state"))
 		if isDryRun(ctx) {
 			return i18n.Tf("%s lists the resource with ID %s (dry-run: record remains open).",
-				"%s показывает ресурс с ID %s (dry-run: запись оставлена открытой).", list, quoteCloud(id)), true, id, st, row, false
+				"%s показывает ресурс с ID %s (dry-run: запись оставлена открытой).", list, quoteCloud(id)), true, id, st, row, false, false
 		}
-		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, st, row, false
+		return i18n.Tf("%s lists the resource with ID %s.", "%s показывает ресурс с ID %s.", list, quoteCloud(id)), true, id, st, row, false, false
 	}
-	found, settled, listedID, listedStatus, confirmedAbsent = r.checkListedResourceFallback(ctx, in, recordedVMID)
-	return found, settled, listedID, listedStatus, nil, confirmedAbsent
+	found, settled, listedID, listedStatus, confirmedAbsent, nameMatchedUnusable = r.checkListedResourceFallback(ctx, in, recordedVMID)
+	return found, settled, listedID, listedStatus, nil, confirmedAbsent, nameMatchedUnusable
 }
 
-func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.Intent, recordedVMID string) (found string, settled bool, listedID, listedStatus string, confirmedAbsent bool) {
+func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.Intent, recordedVMID string) (found string, settled bool, listedID, listedStatus string, confirmedAbsent, nameMatchedUnusable bool) {
 	c, isCreate := createdOf(in.Tool)
 	if isCreate && c.list == "" && listsCreatedVM(in.Tool) {
 		c.list = r.listToolOf(in.Tool)
@@ -4134,7 +4336,7 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 		if in.AcceptedID != "" && recordedVMID != "" && !sameResourceID(in.AcceptedID, recordedVMID) {
 			return i18n.Tf("recorded IDs %s and %s do not match. The record remains open.",
 				"сохранённые ID %s и %s не совпадают. Запись остаётся открытой.",
-				quoteCloud(in.AcceptedID), quoteCloud(recordedVMID)), false, "", "", false
+				quoteCloud(in.AcceptedID), quoteCloud(recordedVMID)), false, "", "", false, false
 		}
 		if recordedVMID == "" && hasCreateIDTarget(in.Target, c, d) && targetID != "" {
 			recordedVMID = targetID
@@ -4157,7 +4359,7 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 	// create inside it names the parent as its target.
 	inParent := isCreate && len(c.listArgs) == 1 && c.listArgs[0] == parentArg && targetID != ""
 	if c.list == "" || c.field == "" || (len(c.listArgs) > 0 && !inParent) || !ok || h == nil || (isCreate && in.Name == "" && recordedVMID == "") || (!isCreate && !isDelete) {
-		return "", false, "", "", false
+		return "", false, "", "", false, false
 	}
 	listArgs := map[string]any{}
 	if inParent {
@@ -4173,16 +4375,16 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 	text, isErr := h(listCtx, listArgs)
 	var m map[string]any
 	if isErr || json.Unmarshal([]byte(text), &m) != nil {
-		return "", false, "", "", false
+		return "", false, "", "", false, false
 	}
 	rawItems, hasField := m[c.field]
 	items, hasItems := rawItems.([]any)
 	if !hasField || rawItems == nil || !hasItems {
 		if !isCreate {
 			return i18n.Tf("%s returned an incomplete list: absence of %s could not be confirmed; the record remains open",
-				"%s вернул неполный список: отсутствие %s не удалось подтвердить; запись остаётся открытой", c.list, quoteCloud(targetID)), false, "", "", false
+				"%s вернул неполный список: отсутствие %s не удалось подтвердить; запись остаётся открытой", c.list, quoteCloud(targetID)), false, "", "", false, false
 		}
-		return "", false, "", "", false
+		return "", false, "", "", false, false
 	}
 	// Count matching rows even for lists that omit IDs, such as PostgreSQL users.
 	matches := 0
@@ -4197,12 +4399,15 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 	idScan := newListIDScan(wantedID, len(items))
 	invalidRow := false
 	invalidNameRow := false
+	matchedUnusable := false
 	if in.Visibility == "" {
 		if ctxVis := dnsZoneVisibilityOf(ctx); ctxVis != "" {
 			in.Visibility = ctxVis
 		}
 	}
 	matchScope := decls[in.Tool].MatchListedRow
+	requireStatus := listsCreatedVM(in.Tool) || anyListedItemHasNonEmptyStatus(items)
+	seenIDs := make(map[string]bool, len(items))
 	for _, it := range items {
 		o, ok := it.(map[string]any)
 		if !ok || o == nil {
@@ -4224,14 +4429,28 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 		if !listedRowMatchesTool(in.Tool, o) {
 			continue
 		}
-		st, stOK := intentRowStatus(o)
-		if !stOK {
-			invalidRow = true
-			idScan.markInvalid()
-			continue
+		var (
+			st   string
+			stOK bool
+		)
+		if isCreate && wantedID == "" {
+			st, stOK = intentRowStatusStrict(o)
+		} else {
+			st, stOK = intentRowStatus(o)
 		}
 		id, hasID := o["id"].(string)
 		name, _ := o["name"].(string)
+		if !stOK || (isCreate && wantedID == "" && requireStatus && st == "") {
+			invalidRow = true
+			idScan.markInvalid()
+			if isCreate && wantedID == "" && itemMatchesIntentName(in.Tool, o, in.Name) {
+				matches++
+				if id != "" {
+					ids = append(ids, quoteCloud(id))
+				}
+			}
+			continue
+		}
 		if isCreate && statusGone(st) {
 			continue
 		}
@@ -4252,22 +4471,39 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 				invalidNameRow = true
 				continue
 			}
+			matchedName := itemMatchesIntentName(in.Tool, o, in.Name)
+			if matchedName {
+				matches++
+				if id != "" {
+					ids = append(ids, quoteCloud(id))
+				}
+			}
 			if c.arg == "" {
-				if _, ok := intentRowID(o); !ok {
+				cleanID, ok := intentRowID(o)
+				if !ok {
+					invalidNameRow = true
+					if matchedName {
+						matchedUnusable = true
+						if matchedStatus == "" {
+							matchedStatus = st
+						}
+					}
+					continue
+				}
+				id = cleanID
+				idKey := canonicalResourceIDKey(cleanID)
+				if seenIDs[idKey] {
 					invalidNameRow = true
 					continue
 				}
+				seenIDs[idKey] = true
 			}
-			if itemMatchesIntentName(in.Tool, o, in.Name) {
-				matches++
+			if matchedName {
 				listed = id
 				if name != "" {
 					listedName = name
 				}
 				matchedStatus = st
-				if id != "" {
-					ids = append(ids, quoteCloud(id))
-				}
 			}
 		}
 	}
@@ -4278,33 +4514,33 @@ func (r *Registry) checkListedResourceFallback(ctx context.Context, in intent.In
 		return i18n.Tf(" (id %s)", " (id %s)", quoteCloud(id))
 	}
 	switch {
-	case isCreate && wantedID == "" && (invalidRow || invalidNameRow):
-		return "", false, "", "", false
 	case matches > 1:
 		detail := i18n.Tf("the name %s is ambiguous (%d matches). The record remains open.",
 			"имя %s неоднозначно (совпадений: %d). Запись остаётся открытой.", quoteCloud(in.Name), matches)
 		if len(ids) != 0 {
 			detail += i18n.T(" Matching IDs: ", " ID совпадений: ") + strings.Join(ids, ", ")
 		}
-		return detail, false, "", "", false
+		return detail, false, "", "", false, false
+	case isCreate && wantedID == "" && (invalidRow || invalidNameRow):
+		return "", false, "", matchedStatus, false, matchedUnusable && matches >= 1
 	case isCreate && matches == 1 && (listed != "" || c.arg != "") && (wantedID == "" || sameResourceID(listed, wantedID)):
-		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", c.list, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed, matchedStatus, false
+		return i18n.Tf("%s lists %s%s: the create took effect%s", "%s показывает %s%s: создание прошло%s", c.list, quoteCloud(listedName), idPart(listed), settledRecordSuffix(ctx)), true, listed, matchedStatus, false, false
 	case recordedVMID != "":
 		if c.id == continuedVMArg {
 			return i18n.Tf("no VM in the list has the recorded ID %s. The record remains open.",
-				"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, "", "", !invalidRow && idScan.canConfirmAbsence()
+				"в списке нет ВМ с сохранённым ID %s. Запись остаётся открытой.", quoteCloud(recordedVMID)), false, "", "", !invalidRow && idScan.canConfirmAbsence(), false
 		}
 		return i18n.Tf("no resource in %s has the recorded ID %s. The record remains open.",
-			"в %s нет ресурса с сохранённым ID %s. Запись остаётся открытой.", c.list, quoteCloud(recordedVMID)), false, "", "", !invalidRow && idScan.canConfirmAbsence()
+			"в %s нет ресурса с сохранённым ID %s. Запись остаётся открытой.", c.list, quoteCloud(recordedVMID)), false, "", "", !invalidRow && idScan.canConfirmAbsence(), false
 	case isCreate:
-		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, "", "", !invalidRow
+		return i18n.Tf("%s has no %s yet: the cloud did not make it, or still makes it — run doctor again, or the same %s", "в %s пока нет %s: облако его не создало или ещё создаёт — повторите doctor или тот же %s", c.list, quoteCloud(in.Name), quoteCloud(in.Tool)), false, "", "", !invalidRow, false
 	case matches == 0 && !idScan.canConfirmAbsence():
 		return i18n.Tf("%s returned rows without valid IDs: absence of %s could not be confirmed; the record remains open",
-			"%s вернул строки без корректных ID: отсутствие %s не удалось подтвердить; запись остаётся открытой", c.list, quoteCloud(targetID)), false, "", "", false
+			"%s вернул строки без корректных ID: отсутствие %s не удалось подтвердить; запись остаётся открытой", c.list, quoteCloud(targetID)), false, "", "", false, false
 	case matches == 0:
-		return i18n.Tf("%s no longer lists %s: the delete took effect%s", "%s больше не показывает %s: удаление прошло%s", c.list, quoteCloud(targetID), settledRecordSuffix(ctx)), true, "", "", true
+		return i18n.Tf("%s no longer lists %s: the delete took effect%s", "%s больше не показывает %s: удаление прошло%s", c.list, quoteCloud(targetID), settledRecordSuffix(ctx)), true, "", "", true, false
 	}
-	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, "", "", false
+	return i18n.Tf("%s still lists %s: the delete did not take effect (yet) — run doctor again, or the same %s", "%s ещё показывает %s: удаление не прошло (или идёт) — повторите doctor или тот же %s", c.list, quoteCloud(targetID), quoteCloud(in.Tool)), false, "", "", false, false
 }
 
 // checkBackupCreateList settles a cut backup_create intent only when
@@ -4504,4 +4740,238 @@ func (r *Registry) notePending(ctx context.Context, answer string, own []string,
 		n.shown = nil
 	}
 	return answer
+}
+
+func filterPrivateDNSZones(zones []map[string]any, name, vpcID string) ([]map[string]any, error) {
+	filtered := make([]map[string]any, 0, len(zones))
+	for _, z := range zones {
+		if z == nil {
+			return nil, errors.New(i18n.T("dns_zones returned a malformed row", "dns_zones вернул некорректную строку"))
+		}
+		st, stOK := intentRowStatus(z)
+		if !stOK {
+			return nil, errors.New(i18n.T("dns_zones returned a row with invalid status", "dns_zones вернул строку с некорректным статусом"))
+		}
+		if statusGone(st) {
+			continue
+		}
+		if !dnsZoneRowHasValidName(z) {
+			return nil, errors.New(i18n.T("dns_zones returned a row without a valid name", "dns_zones вернул строку без корректного имени"))
+		}
+		vpcs, vpcOK, malformed := dnsZoneRowVPCIDs(z)
+		if malformed {
+			return nil, errors.New(i18n.T("dns_zones returned a row with invalid linkedVpcIds", "dns_zones вернул строку с некорректным полем linkedVpcIds"))
+		}
+		if !dnsZoneRowMatchesName(z, name) {
+			continue
+		}
+		if !vpcOK {
+			return nil, errors.New(i18n.Tf("private DNS zone %q has no linkedVpcIds to confirm VPC ownership", "у приватной зоны DNS %q отсутствует linkedVpcIds для подтверждения принадлежности VPC", name))
+		}
+		if !slices.ContainsFunc(vpcs, func(v string) bool { return projectscope.SameResourceID(v, vpcID) }) {
+			continue
+		}
+		filtered = append(filtered, z)
+	}
+	return filtered, nil
+}
+
+func dnsZoneIntentScope(args map[string]any) (visibility, linkedVPCID string) {
+	vis := dnsVisibility(args)
+	if vis == "private" {
+		return vis, projectscope.CanonicalResourceIDKey(stringArg(args, "vpc_id"))
+	}
+	return vis, ""
+}
+
+func dnsZoneLinkedVPCIDs(zone map[string]any) []string {
+	vpcs, ok, _ := dnsZoneRowVPCIDs(zone)
+	if !ok {
+		return nil
+	}
+	return vpcs
+}
+
+// dnsZoneRowVPCIDs parses linked_vpc_ids / linkedVpcIds from a DNS zone row.
+// presentNonEmpty is true only when a non-empty list of valid non-empty string
+// VPC IDs is present; malformed is true when the field is present with a
+// non-slice type or contains non-string/invalid elements. Missing, null, or []
+// yields (nil, false, false).
+func dnsZoneRowVPCIDs(row map[string]any) (vpcs []string, presentNonEmpty, malformed bool) {
+	if row == nil {
+		return nil, false, true
+	}
+	raw, present := row["linked_vpc_ids"]
+	if !present {
+		raw, present = row["linkedVpcIds"]
+	}
+	if !present || raw == nil {
+		return nil, false, false
+	}
+	switch xs := raw.(type) {
+	case []string:
+		if len(xs) == 0 {
+			return nil, false, false
+		}
+		for _, s := range xs {
+			clean, ok := validCloudID(s)
+			if !ok {
+				return nil, false, true
+			}
+			vpcs = append(vpcs, clean)
+		}
+		return vpcs, true, false
+	case []any:
+		if len(xs) == 0 {
+			return nil, false, false
+		}
+		for _, it := range xs {
+			s, ok := it.(string)
+			if !ok {
+				return nil, false, true
+			}
+			clean, ok := validCloudID(s)
+			if !ok {
+				return nil, false, true
+			}
+			vpcs = append(vpcs, clean)
+		}
+		return vpcs, true, false
+	default:
+		return nil, false, true
+	}
+}
+
+func dnsZoneIntentVisibility(in intent.Intent) (vis string, provable bool) {
+	if v := strings.ToLower(strings.TrimSpace(in.Visibility)); v == "public" || v == "private" {
+		return v, true
+	}
+	if strings.TrimSpace(in.LinkedVPCID) != "" || slices.Contains(in.Args, "vpc_id") {
+		return "private", true
+	}
+	return "", false
+}
+
+func dnsZoneRowHasValidName(row map[string]any) bool {
+	if row == nil {
+		return false
+	}
+	found := false
+	for _, f := range []string{"name", "domain"} {
+		raw, present := row[f]
+		if !present || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok || hasDisallowedReceiptIDRune(s) {
+			return false
+		}
+		if strings.TrimSpace(s) != "" {
+			found = true
+		}
+	}
+	return found
+}
+
+func dnsZoneRowMatchesName(row map[string]any, name string) bool {
+	if name == "" {
+		return false
+	}
+	if stringArg(row, "name") == name {
+		return true
+	}
+	if d := stringArg(row, "domain"); d != "" {
+		if d == name || strings.EqualFold(strings.TrimSuffix(d, "."), strings.TrimSuffix(name, ".")) {
+			return true
+		}
+	}
+	return false
+}
+
+func dnsZoneMatchListedRow(in intent.Intent, row map[string]any) (matches, valid bool) {
+	wantVis, provable := dnsZoneIntentVisibility(in)
+	rowVis := strings.ToLower(strings.TrimSpace(stringArg(row, "visibility")))
+	// When the receipt already knows its exact zone ID, allow closing on that
+	// exact ID even if VPC links were later removed (linkedVpcIds == []),
+	// provided visibility does not contradict.
+	if in.AcceptedID != "" {
+		if rowID, ok := intentRowID(row); ok && sameResourceID(rowID, in.AcceptedID) {
+			if provable && rowVis != "" && rowVis != wantVis {
+				return false, true
+			}
+			return true, true
+		}
+	}
+	if provable {
+		if rowVis != "public" && rowVis != "private" {
+			return false, false
+		}
+		if rowVis != wantVis {
+			return false, true
+		}
+		if wantVis == "private" {
+			wantVPC := strings.TrimSpace(in.LinkedVPCID)
+			if wantVPC == "" {
+				return false, false
+			}
+			vpcs, hasVPCs, malformed := dnsZoneRowVPCIDs(row)
+			if malformed {
+				return false, false
+			}
+			if !hasVPCs {
+				// Missing, null, or [] linkedVpcIds cannot prove VPC ownership
+				// for a private zone: fail closed whenever the row matches our
+				// name or lacks a valid name.
+				if !dnsZoneRowHasValidName(row) || dnsZoneRowMatchesName(row, in.Name) {
+					return false, false
+				}
+				return false, true
+			}
+			if !slices.ContainsFunc(vpcs, func(v string) bool { return projectscope.SameResourceID(v, wantVPC) }) {
+				return false, true
+			}
+		}
+		return true, true
+	}
+	// Legacy receipt without provable visibility: when Args are absent or
+	// explicitly included "type", visibility cannot be proven, so fail closed
+	// consistently with dnsZoneMatchDeletedScope.
+	if len(in.Args) == 0 || slices.Contains(in.Args, "type") {
+		return false, false
+	}
+	if rowVis != "public" && rowVis != "private" {
+		return false, false
+	}
+	if rowVis == "private" {
+		return false, true
+	}
+	return true, true
+}
+
+func dnsZoneMatchDeletedScope(in intent.Intent, deletedVis string, deletedVPCIDs []string) bool {
+	deletedVis = strings.ToLower(strings.TrimSpace(deletedVis))
+	wantVis, provable := dnsZoneIntentVisibility(in)
+	if provable {
+		if deletedVis == "" || deletedVis != wantVis {
+			return false
+		}
+		if wantVis == "private" {
+			wantVPC := strings.TrimSpace(in.LinkedVPCID)
+			if wantVPC == "" || len(deletedVPCIDs) == 0 {
+				return false
+			}
+			return slices.ContainsFunc(deletedVPCIDs, func(v string) bool { return projectscope.SameResourceID(v, wantVPC) })
+		}
+		return true
+	}
+	// Legacy receipt without provable visibility: when the delete reports a
+	// visibility (all real dns_zone_delete calls do), absent Args, explicit
+	// "type", or a private zone leaves visibility unproven, so keep it open.
+	if deletedVis != "" {
+		if len(in.Args) == 0 || slices.Contains(in.Args, "type") || deletedVis == "private" {
+			return false
+		}
+		return true
+	}
+	return !slices.Contains(in.Args, "type")
 }

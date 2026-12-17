@@ -41,6 +41,9 @@ type created struct {
 	// and an operation, the one step a file of made/ may run (A19-42,
 	// #2470).
 	read string
+	// op is the *_operation polling tool for an async create that may return
+	// an operation_id (including HTTP 202) before a resource ID is assigned.
+	op string
 	// delete is the tool that deletes it (Decl.Delete); "" for none.
 	delete string
 }

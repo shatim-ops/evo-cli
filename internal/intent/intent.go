@@ -353,7 +353,7 @@ func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {
 		return false
 	}
 	if in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
-		return strings.EqualFold(strings.TrimSpace(in.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
+		return projectscope.SameResourceID(in.Key.ServiceAccountID, cur.ServiceAccountID)
 	}
 	return fingerprint != "" && in.KeyFingerprint == fingerprint
 }
@@ -363,7 +363,7 @@ func (in Intent) SameMaker(cur *state.Maker, fingerprint string) bool {
 // account information available at the time.
 func (in Intent) DifferentMaker(cur *state.Maker, fingerprint string) bool {
 	if in.Key != nil && cur != nil && in.Key.ServiceAccountID != "" && cur.ServiceAccountID != "" {
-		return !strings.EqualFold(strings.TrimSpace(in.Key.ServiceAccountID), strings.TrimSpace(cur.ServiceAccountID))
+		return !projectscope.SameResourceID(in.Key.ServiceAccountID, cur.ServiceAccountID)
 	}
 	if in.KeyFingerprint != "" && fingerprint != "" {
 		return in.KeyFingerprint != fingerprint
@@ -1590,8 +1590,10 @@ func closeIntent(in Intent, out history.Outcome, requireJournal bool) error {
 }
 
 // RemoveSettled removes an open receipt file whose terminal outcome was already
-// durably persisted to the journal (for example after an earlier unlink failed),
-// without writing a duplicate journal line.
+// persisted to the journal (for example after an earlier unlink or sync failed),
+// without writing a duplicate journal line. Before unlinking the receipt file,
+// it re-confirms durability of the journal files and directory so a repeat call
+// after a Sync failure never deletes the last local evidence while EIO persists.
 func RemoveSettled(in Intent) error {
 	defer releaseOwner(in)
 	if in.Dir == "" || !validID(in.ID) {
@@ -1606,6 +1608,9 @@ func RemoveSettled(in Intent) error {
 	}
 	defer intentsRoot.Close()
 	if openedHereLive(in.Dir, in.ID) {
+		if err := history.SyncJournalDurable(history.DirOf(in.Dir)); err != nil {
+			return err
+		}
 		removeErr := removeInRoot(intentsRoot, in.Dir, in.ID, ".json")
 		releaseOwner(in)
 		if removeErr != nil {
@@ -1635,6 +1640,10 @@ func RemoveSettled(in Intent) error {
 		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".meta.lock")
 		_ = removeInRoot(intentsRoot, in.Dir, in.ID, ".lock")
 		return nil
+	}
+	if err := history.SyncJournalDurable(history.DirOf(in.Dir)); err != nil {
+		_ = lockFile.Close()
+		return err
 	}
 	return removeReceiptFiles(intentsRoot, in.Dir, in.ID, lockFile)
 }

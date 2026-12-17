@@ -20,12 +20,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 const defaultBaseURL = "https://mk8s.api.cloud.ru"
@@ -314,6 +316,35 @@ func (c *Client) GetCluster(ctx context.Context, id string) (map[string]any, err
 	return m, nil
 }
 
+// parseCreateOperation decodes an async create operation response. Both HTTP
+// 200 and HTTP 202 are accepted; HTTP 202 requires a valid UUID operation ID
+// with done=false and no error payload (resourceId may be absent), while any
+// unsupported 202 shape returns an APIError (non-refusal) so callers preserve
+// unknown-outcome retry protection.
+func (c *Client) parseCreateOperation(st int, data []byte) (*Operation, error) {
+	if st != http.StatusOK && st != http.StatusAccepted {
+		return nil, c.apiError(st, data)
+	}
+	var op Operation
+	if err := json.Unmarshal(data, &op); err != nil {
+		if st == http.StatusAccepted {
+			return nil, c.apiError(st, data)
+		}
+		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
+	}
+	if st == http.StatusAccepted {
+		id := strings.TrimSpace(op.ID)
+		errPayload := bytes.TrimSpace(op.Error)
+		hasErr := len(errPayload) > 0 && string(errPayload) != "null"
+		if !projectscope.IsUUID(id) || op.Done || hasErr {
+			return nil, c.apiError(st, data)
+		}
+		op.ID = id
+		op.ResourceID = strings.TrimSpace(op.ResourceID)
+	}
+	return &op, nil
+}
+
 // CreateCluster submits a create and returns the async operation.
 func (c *Client) CreateCluster(ctx context.Context, req CreateClusterReq) (*Operation, error) {
 	if req.ProjectID == "" {
@@ -323,14 +354,7 @@ func (c *Client) CreateCluster(ctx context.Context, req CreateClusterReq) (*Oper
 	if err != nil {
 		return nil, err
 	}
-	if st != 200 {
-		return nil, c.apiError(st, data)
-	}
-	var op Operation
-	if err := json.Unmarshal(data, &op); err != nil {
-		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
-	}
-	return &op, nil
+	return c.parseCreateOperation(st, data)
 }
 
 // DeleteCluster deletes a cluster by id and returns the async operation.

@@ -16,11 +16,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // A delete answers how it ended, not only that it started (D74, as D66 for
@@ -255,22 +255,18 @@ func nonPlaceholderCloudID(raw string) (string, bool) {
 		return "", false
 	}
 	switch strings.ToLower(s) {
-	case "<nil>", "null", "nil", "undefined":
+	case "<nil>", "null", "nil", "undefined", "!!":
 		return "", false
 	}
 	return s, true
 }
 
 // validCloudID trims a cloud-supplied identifier and rejects empty/blank
-// values, control characters, and stringified nil/null placeholders
-// ("<nil>", "null", "nil", "undefined", case-insensitive).
+// values, control characters (including newlines and Unicode line/paragraph
+// separators), and stringified nil/null placeholders ("<nil>", "null", "nil",
+// "undefined", "!!", case-insensitive).
 func validCloudID(raw string) (string, bool) {
-	for _, r := range raw {
-		if unicode.IsControl(r) {
-			return "", false
-		}
-	}
-	return nonPlaceholderCloudID(raw)
+	return projectscope.ValidResourceID(raw)
 }
 
 // validCloudUUID validates that a cloud-supplied identifier is non-empty, free

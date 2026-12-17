@@ -107,7 +107,10 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 	for _, d := range disks {
 		row := map[string]any{
 			"id": d["id"], "name": d["name"], "size_gb": d["size"],
-			"state": d["state"], "bootable": d["bootable"],
+			"bootable": d["bootable"],
+		}
+		if st, ok := d["state"]; ok {
+			row["state"] = st
 		}
 		if dt, ok := d["disk_type"].(map[string]any); ok {
 			row["disk_type"] = dt["name"]

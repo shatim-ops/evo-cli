@@ -935,7 +935,7 @@ func (e *Engine) resolvePendingDeployAttempt(ctx context.Context, sf *state.File
 	if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
 		ts.SetToken(tok.Value)
 	}
-	vms, err := e.Cloud.ListVMsInProject(ctx, projectID)
+	vms, err := e.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
 		if ctx.Err() != nil {
 			if stderrors.Is(err, ctx.Err()) {

@@ -9,7 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -826,5 +828,33 @@ func TestDeploy_UnknownCreateOutcomeMatrix_NeverReleasesBootFIP(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestResolvePendingDeployAttempt_RequiresCompleteVMListEnvelope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// Missing total field -> incomplete envelope that WithCompleteList must reject.
+		_, _ = io.WriteString(w, `{"items":[{"id":"00000019-1111-4111-8111-000000000001","name":"app-vm","state":"running","created_time":"2026-12-16T12:00:00Z","description":"attempt-1"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	adapter := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
+	eng, _ := newTestEngine(t, &mockCloudAPI{}, newMockDeployer())
+	eng.Cloud = adapter
+	attempt := state.EngineDeployAttempt{
+		ProjectID:   eng.Config.ProjectID,
+		VMName:      "app-vm",
+		Description: "attempt-1",
+		StartedAt:   time.Date(2026, 12, 16, 11, 59, 0, 0, time.UTC),
+	}
+	sf := &state.File{}
+	sf.NoteEngineDeployAttempt(attempt, eng.Maker())
+	match, err := eng.resolvePendingDeployAttempt(context.Background(), sf, eng.Config.ProjectID, "app-vm")
+	if err == nil || match != nil {
+		t.Fatalf("resolvePendingDeployAttempt(incomplete envelope) = (%+v, %v), want (nil, error)", match, err)
+	}
+	if pending := sf.PendingEngineDeployAttempts(eng.Config.ProjectID, "app-vm"); len(pending) != 1 {
+		t.Fatalf("pending deploy attempt must remain open after incomplete VM list envelope, got %+v", pending)
 	}
 }

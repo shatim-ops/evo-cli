@@ -892,6 +892,7 @@ func findVMByName(ctx context.Context, cloud provision.CloudAPI, projectID, name
 		return nil, err
 	}
 	var match *provision.VM
+	seenIDs := make(map[string]bool, len(vms))
 	for _, v := range vms {
 		if v == nil {
 			return nil, errors.New(i18n.T("incomplete VM list: nil entry", "неполный список ВМ: пустая запись"))
@@ -903,11 +904,18 @@ func findVMByName(ctx context.Context, cloud provision.CloudAPI, projectID, name
 		case "DELETED", "ERASED":
 			continue
 		}
-		if strings.TrimSpace(v.ID) == "" || strings.TrimSpace(v.Name) == "" {
+		cleanID, idOK := projectscope.ValidResourceID(v.ID)
+		_, nameOK := projectscope.ValidResourceID(v.Name)
+		if !idOK || !nameOK {
 			return nil, errors.New(i18n.T("incomplete VM list: a VM row is missing id or name", "неполный список ВМ: у строки ВМ отсутствует id или name"))
 		}
+		idKey := projectscope.CanonicalResourceIDKey(cleanID)
+		if seenIDs[idKey] {
+			return nil, errors.New(i18n.Tf("incomplete VM list: duplicate VM id %q in project %s", "неполный список ВМ: дублирующийся id ВМ %q в проекте %s", cleanID, projectID))
+		}
+		seenIDs[idKey] = true
 		if v.Name == name {
-			if match != nil && match.ID != v.ID {
+			if match != nil {
 				return nil, errors.New(i18n.Tf("multiple VMs named %q exist in project %s; cannot uniquely identify the target", "найдено несколько ВМ с именем %q в проекте %s; невозможно однозначно определить цель", name, projectID))
 			}
 			match = v

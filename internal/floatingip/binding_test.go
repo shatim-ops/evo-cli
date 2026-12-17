@@ -65,6 +65,36 @@ func TestFreeOrOf_RejectsContradictoryAndUnknownBindings(t *testing.T) {
 			ids:  []string{vmMine, ifMine},
 			want: false,
 		},
+		{
+			name: "UUID case difference accepted",
+			fip:  provision.FloatingIP{ID: "f-7", State: "in_use", VM: json.RawMessage(`{"id":"00000011-1111-4111-8111-000000000001"}`), Interface: json.RawMessage(`{"id":"00000031-1111-4111-8111-000000000001"}`)},
+			ids:  []string{"00000011-1111-4111-8111-000000000001", "00000031-1111-4111-8111-000000000001"},
+			want: true,
+		},
+		{
+			name: "UUID uppercase accepted against lowercase",
+			fip:  provision.FloatingIP{ID: "f-8", State: "in_use", VM: json.RawMessage(`{"id":"00000011-AAAA-4111-8111-000000000001"}`)},
+			ids:  []string{"00000011-aaaa-4111-8111-000000000001"},
+			want: true,
+		},
+		{
+			name: "opaque interface ID case difference rejected",
+			fip:  provision.FloatingIP{ID: "f-9", State: "in_use", Interface: json.RawMessage(`{"id":"if-A"}`)},
+			ids:  []string{"if-a"},
+			want: false,
+		},
+		{
+			name: "opaque VM ID case difference rejected",
+			fip:  provision.FloatingIP{ID: "f-10", State: "in_use", VM: json.RawMessage(`{"id":"vm-A"}`)},
+			ids:  []string{"vm-a"},
+			want: false,
+		},
+		{
+			name: "opaque interface exact case accepted",
+			fip:  provision.FloatingIP{ID: "f-11", State: "in_use", Interface: json.RawMessage(`{"id":"if-A"}`)},
+			ids:  []string{"if-A"},
+			want: true,
+		},
 	}
 
 	for _, tc := range cases {

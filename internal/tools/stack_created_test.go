@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 )
 
@@ -96,6 +97,81 @@ func TestStack_DestroyOldOKOutput(t *testing.T) {
 			}
 			if left := a.billed(); len(left) > 0 {
 				t.Errorf("stack_destroy left billed: %v", left)
+			}
+		})
+	}
+
+	// Unknown/ambiguous SNAT lookup outcomes (malformed neighbor row, incomplete
+	// list, duplicate gateway name, or API error) must NEVER turn into
+	// "already gone" or "destroyed": the job stays destroy_failed with 0 DELETEs.
+	for _, tc := range []struct {
+		name     string
+		snatResp func() (string, bool)
+	}{
+		{
+			name: "malformed_neighbor_row",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"other","status":"ACTIVE"},{"name":"broken","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "neighbor_invalid_status",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"other","status":""}]}`, false
+			},
+		},
+		{
+			name: "duplicate_gateway_name",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"},{"id":"00000019-7777-4777-8777-000000000002","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "incomplete_list_missing_field",
+			snatResp: func() (string, bool) {
+				return `{"incomplete":true}`, false
+			},
+		},
+		{
+			name: "api_error_on_snat_list",
+			snatResp: func() (string, bool) {
+				return `{"status":"error","reason":"API_ERROR","error":"503 backend unavailable"}`, true
+			},
+		},
+	} {
+		t.Run("unknown_never_destroyed/"+tc.name, func(t *testing.T) {
+			stackHome(t)
+			a := &faultAPI{}
+			r := faultAPIRegistry(t, a)
+			deletes := 0
+			r.Wrap("snat_list", func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) { return tc.snatResp() }
+			})
+			r.Wrap("snat_delete", func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) {
+					deletes++
+					return `{"status":"deleted"}`, false
+				}
+			})
+			j := planJob(t, `{"name":"old","snat":{"name":"evo-n","zone":"ru.AZ-1"}}`)
+			j.Steps[0].Status = "done"
+			j.Outputs["snat"] = "ok"
+			if err := j.Save(); err != nil {
+				t.Fatal(err)
+			}
+			out, isErr := stackCall(t, r, "stack_destroy", map[string]any{"job_id": j.ID, "confirmed": true})
+			if !isErr || out["status"] != "destroy_failed" {
+				t.Fatalf("expected destroy_failed for %s, got isErr=%v out=%v", tc.name, isErr, out)
+			}
+			if deletes != 0 {
+				t.Fatalf("expected 0 snat_delete calls for %s, got %d", tc.name, deletes)
+			}
+			reloaded, err := stack.LoadJob(j.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Destroyed() {
+				t.Fatalf("job %s was wrongly marked destroyed on %s", j.ID, tc.name)
 			}
 		})
 	}

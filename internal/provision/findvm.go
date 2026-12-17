@@ -73,23 +73,41 @@ func MatchCreatedVM(vms []*VM, projectID, name string, since time.Time, descript
 	if len(description) > 0 {
 		wantDesc = description[0]
 	}
+	seenIDs := make(map[string]bool, len(vms))
 	for _, vm := range vms {
 		if vm == nil {
 			return nil
 		}
-		if !vm.MatchesProject(projectID) || vmRowStatusGone(vm.Status) {
+		if !vm.MatchesProject(projectID) {
 			continue
 		}
-		if strings.TrimSpace(vm.ID) == "" || strings.TrimSpace(vm.Name) == "" {
+		if vm.Status != "" {
+			if _, ok := projectscope.ValidResourceID(vm.Status); !ok {
+				return nil
+			}
+		}
+		if vmRowStatusGone(vm.Status) {
+			continue
+		}
+		cleanID, idOK := projectscope.ValidResourceID(vm.ID)
+		if !idOK {
 			return nil
 		}
+		if _, nameOK := projectscope.ValidResourceID(vm.Name); !nameOK {
+			return nil
+		}
+		idKey := projectscope.CanonicalResourceIDKey(cleanID)
+		if seenIDs[idKey] {
+			return nil
+		}
+		seenIDs[idKey] = true
 		if vm.Name != name || !MadeSince(vm, since) {
 			continue
 		}
 		if wantDesc != "" && vm.CreationDescription != wantDesc {
 			continue
 		}
-		if found != nil && !projectscope.SameResourceID(found.ID, vm.ID) {
+		if found != nil {
 			return nil
 		}
 		found = vm

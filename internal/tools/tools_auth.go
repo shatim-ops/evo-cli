@@ -853,7 +853,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		pending = append(pending, recs...)
 	}
 	vmIDs := s.doctorVMIDs(pending)
-	ownFoundIDs, ownFoundConflict := s.doctorOwnFoundIDs(pending, vmIDs)
+	ownFoundIDs, ownFoundConflict := s.doctorOwnFoundIDs(ctx, pending, vmIDs)
 	nameGroupCounts := map[doctorNameGroup]int{}
 	claimedIDs := map[resourceListScope]map[string]bool{}
 	claimID := func(scope resourceListScope, id string) {
@@ -1186,7 +1186,7 @@ func (s *Registry) doctorVMIDs(pending []intent.Intent) map[pendingRecordID]stri
 // unlink failure). That ID is treated as the receipt's exact ID so a later
 // doctor run never rebinds the leftover file by name to a different namesake
 // resource; contradictory IDs are marked in conflict so the receipt stays open.
-func (s *Registry) doctorOwnFoundIDs(pending []intent.Intent, vmIDs map[pendingRecordID]string) (ownFound map[pendingRecordID]string, conflict map[pendingRecordID]bool) {
+func (s *Registry) doctorOwnFoundIDs(ctx context.Context, pending []intent.Intent, vmIDs map[pendingRecordID]string) (ownFound map[pendingRecordID]string, conflict map[pendingRecordID]bool) {
 	byDir := make(map[string]map[string]intent.Intent)
 	for _, in := range pending {
 		c, isCreate := createdOf(in.Tool)
@@ -1201,44 +1201,36 @@ func (s *Registry) doctorOwnFoundIDs(pending []intent.Intent, vmIDs map[pendingR
 	ownFound = make(map[pendingRecordID]string)
 	conflict = make(map[pendingRecordID]bool)
 	for dir, records := range byDir {
-		projects := make(map[string]bool)
+		list := make([]intent.Intent, 0, len(records))
 		for _, in := range records {
-			projects[projectscope.Canonical(in.ProjectID)] = true
+			list = append(list, in)
 		}
-		j, err := history.ReadSelected(history.DirOf(dir), s.historyCheck, func(p string) bool {
-			return projects[projectscope.Canonical(p)]
-		})
-		if err != nil {
+		_, termIDs, ambig, complete := s.recordedOwnOutcomesChecked(ctx, dir, list)
+		if !complete {
+			for _, in := range list {
+				key := pendingRecordID{dir, in.ID}
+				if in.AcceptedID == "" && vmIDs[key] == "" {
+					conflict[key] = true
+				}
+			}
 			continue
 		}
-		for _, line := range j.Lines {
-			in, ok := records[line.IntentID]
-			if !ok || line.Tool != in.Tool || line.Outcome != history.Found || line.ResourceID == "" ||
-				projectscope.Canonical(line.ProjectID) != projectscope.Canonical(in.ProjectID) ||
-				line.Key.Other(in.Key) || (in.KeyFingerprint != "" && line.KeyFingerprint != "" && line.KeyFingerprint != in.KeyFingerprint) {
-				continue
-			}
+		for _, in := range list {
 			key := pendingRecordID{dir, in.ID}
-			if prev, exists := ownFound[key]; exists && !sameResourceID(prev, line.ResourceID) {
+			if ambig[in.ID] {
 				conflict[key] = true
-				delete(ownFound, key)
 				continue
 			}
-			if !conflict[key] {
-				ownFound[key] = line.ResourceID
-			}
-		}
-		for _, in := range records {
-			key := pendingRecordID{dir, in.ID}
-			foundID := ownFound[key]
+			foundID := termIDs[in.ID]
 			if foundID == "" {
 				continue
 			}
 			if (in.AcceptedID != "" && !sameResourceID(in.AcceptedID, foundID)) ||
 				(vmIDs[key] != "" && !sameResourceID(vmIDs[key], foundID)) {
 				conflict[key] = true
-				delete(ownFound, key)
+				continue
 			}
+			ownFound[key] = foundID
 		}
 	}
 	return ownFound, conflict

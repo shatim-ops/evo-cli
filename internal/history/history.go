@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -263,6 +264,58 @@ func writeLine(dir string, l Line, durable bool) error {
 		}
 	}
 	return nil
+}
+
+// SyncJournalDurable re-confirms that all journal files in dir and the
+// directory itself are durably flushed to storage using DurableSyncFile and
+// DurableSyncDir before callers remove the last remaining local proof (such as
+// an open intent receipt).
+func SyncJournalDurable(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return &os.PathError{Op: "syncdir", Path: dir, Err: os.ErrInvalid}
+	}
+	unlock, err := state.FileLock(filepath.Join(dir, DirName+".lock"), lockWait)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	syncFile := DurableSyncFile
+	if syncFile == nil {
+		syncFile = func(f *os.File) error { return f.Sync() }
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		if !e.Type().IsRegular() {
+			return &os.PathError{Op: "open", Path: filepath.Join(dir, e.Name()), Err: os.ErrInvalid}
+		}
+		f, err := config.OpenNoFollow(filepath.Join(dir, e.Name()), os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		serr := syncFile(f)
+		cerr := f.Close()
+		if serr != nil {
+			return serr
+		}
+		if cerr != nil {
+			return cerr
+		}
+	}
+	syncDir := DurableSyncDir
+	if syncDir == nil {
+		syncDir = config.SyncDir
+	}
+	return syncDir(dir)
 }
 
 // FileOf is the file of the day of at in dir.

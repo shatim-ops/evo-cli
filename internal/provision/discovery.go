@@ -246,7 +246,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				if i < len(ids) {
 					id = ids[i].ID
 				}
-				if key := strings.ToLower(strings.TrimSpace(id)); key != "" {
+				if key := projectscope.CanonicalResourceIDKey(id); key != "" {
 					if seen[key] {
 						continue
 					}
@@ -295,7 +295,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 					return nil, invalidListPage(path)
 				}
 				if idsErr == nil && i < len(ids) {
-					if key := strings.ToLower(strings.TrimSpace(ids[i].ID)); key != "" {
+					if key := projectscope.CanonicalResourceIDKey(ids[i].ID); key != "" {
 						if arrSeen[key] {
 							return nil, invalidListPage(path)
 						}
@@ -1160,7 +1160,7 @@ func (a *CloudRuAdapter) groupAbsentInProject(ctx context.Context, projectID, sg
 		return false, err
 	}
 	for _, group := range groups {
-		if strings.EqualFold(group.ID, sgID) {
+		if projectscope.SameResourceID(group.ID, sgID) {
 			return false, nil
 		}
 	}

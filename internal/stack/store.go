@@ -239,11 +239,61 @@ type VMAccess struct {
 }
 
 // StepCleanupState persists residual cleanup information (such as retained or
-// unverified floating IPs) across stack_destroy restarts so a retry can
-// re-check what remains without issuing a second VM deletion.
+// unverified floating IPs, or versioned S3 delete markers) across stack_destroy
+// restarts so retries and status checks preserve warnings and pending cleanup.
 type StepCleanupState struct {
 	RetainedFIPIDs     []string `json:"retained_fip_ids,omitempty"`
 	RetainedFIPUnknown bool     `json:"retained_fip_unknown,omitempty"`
+	DeleteMarker       bool     `json:"delete_marker,omitempty"`
+	Warning            string   `json:"warning,omitempty"`
+}
+
+// DeleteMarkerSteps returns the step keys and billing warnings for S3 steps
+// where s3_rm placed a delete marker in a versioned bucket, ordered by the
+// job's steps (then lexicographically for any unlisted keys).
+func (j *Job) DeleteMarkerSteps() (steps, warnings []string) {
+	if j == nil || len(j.CleanupState) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(j.CleanupState))
+	add := func(key string, st StepCleanupState) {
+		if !st.DeleteMarker || seen[key] {
+			return
+		}
+		seen[key] = true
+		steps = append(steps, key)
+		w := strings.TrimSpace(st.Warning)
+		if w == "" {
+			w = i18n.Tf(
+				"object removal placed a delete marker for %s in a versioned bucket; earlier object versions remain stored and billed.",
+				"удаление объекта установило delete marker для %s в версионируемом бакете; прежние версии объекта сохранены и продолжают тарифицироваться.",
+				key,
+			)
+		}
+		warnings = append(warnings, w)
+	}
+	for _, s := range j.Steps {
+		if st, ok := j.CleanupState[s.Key]; ok {
+			add(s.Key, st)
+		}
+	}
+	var extra []string
+	for k, st := range j.CleanupState {
+		if st.DeleteMarker && !seen[k] {
+			extra = append(extra, k)
+		}
+	}
+	for i := 0; i < len(extra); i++ {
+		for k := i + 1; k < len(extra); k++ {
+			if extra[k] < extra[i] {
+				extra[i], extra[k] = extra[k], extra[i]
+			}
+		}
+	}
+	for _, k := range extra {
+		add(k, j.CleanupState[k])
+	}
+	return steps, warnings
 }
 
 type Job struct {
@@ -514,6 +564,38 @@ func (j *Job) Save() error {
 // checkpoints survive crashes before destructive operations run.
 func (j *Job) SaveDurable() error {
 	return j.save(true)
+}
+
+// SyncDurable re-confirms that the persisted job file and its parent directory
+// are durably flushed to storage before callers treat a saved teardown state
+// (such as "destroyed") as final or settle related receipts.
+func (j *Job) SyncDurable() error {
+	dir, err := jobsDir()
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(dir, j.ID+".json")
+	f, err := config.OpenNoFollow(target, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	syncFile := DurableSyncFile
+	if syncFile == nil {
+		syncFile = func(f *os.File) error { return f.Sync() }
+	}
+	err = syncFile(f)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	syncDir := DurableSyncDir
+	if syncDir == nil {
+		syncDir = config.SyncDir
+	}
+	return syncDir(dir)
 }
 
 func (j *Job) save(durable bool) error {
@@ -1051,6 +1133,11 @@ func (j *Job) Compact(personal bool, owner string) map[string]any {
 		if len(j.CleanupPending) > 0 {
 			out["cleanup_pending_steps"] = j.CleanupPending
 		}
+	}
+	if dmSteps, dmWarnings := j.DeleteMarkerSteps(); len(dmSteps) > 0 {
+		out["delete_marker"] = true
+		out["delete_marker_steps"] = dmSteps
+		out["warnings"] = dmWarnings
 	}
 	// What a step met and how many creates it used: a step that stays
 	// pending or ends in error says why (G130-04, D41) in details, as text;

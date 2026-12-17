@@ -70,7 +70,7 @@ func (s *Registry) projectVPC(ctx context.Context, vpcID string) (id, name strin
 	for _, v := range vpcs {
 		vid, _ := v["id"].(string)
 		vname, _ := v["name"].(string)
-		if vpcID != "" && vid == vpcID {
+		if vpcID != "" && sameResourceID(vid, vpcID) {
 			return vid, vname, nil
 		}
 		if isDefault, _ := v["default"].(bool); isDefault {

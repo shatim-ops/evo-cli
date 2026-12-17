@@ -2149,10 +2149,10 @@ func TestDestroy_MCPAllowProject_RepeatConfirmedPreservesRetainedFIPAndHistory(t
 }
 
 // When release_ip=false has both a confirmed bound floating IP (B) and an
-// unconfirmed candidate floating IP (A) — including when B is recorded in state
-// (R14-01), when a second VM interface reports contradictory UUID A (R14-02),
+// unconfirmed candidate floating IP (A) — including when B is recorded in state,
+// when a second VM interface reports contradictory UUID A,
 // or when A and B share an IP with conflicting non-empty UUIDs — the preview
-// and final destroy answer (R14-03) must display BOTH B and A with their
+// and final destroy answer must display BOTH B and A with their
 // distinct statuses across CLI JSON, CLI EN/RU text, and MCP, without hiding
 // uncertainty or promoting A to confirmed.
 func TestDestroyPreview_ReleaseIPFalse_BoundsAndCandidatesBothShown(t *testing.T) {
@@ -2488,8 +2488,8 @@ func TestDestroyPreview_ReleaseIPFalse_BoundsAndCandidatesBothShown(t *testing.T
 					return
 				}
 
-				// Confirmed delete with release_ip=false: verify final answer consistency (R14-03),
-				// 0 FIP DELETEs, cleanup_pending=true, uncertain receipt preserved, and doctor keeps it open (R14-01).
+				// Confirmed delete with release_ip=false: verify final answer consistency,
+				// 0 FIP DELETEs, cleanup_pending=true, uncertain receipt preserved, and doctor keeps it open.
 				var confirmRendered string
 				var confirmJSON map[string]any
 				switch {
@@ -2562,7 +2562,7 @@ func TestDestroyPreview_ReleaseIPFalse_BoundsAndCandidatesBothShown(t *testing.T
 	}
 }
 
-// QA-2924-R7-04 regression: when an unconfirmed evo-named FIP A (fip-qa-vm-test,
+// When an unconfirmed evo-named FIP A (fip-qa-vm-test,
 // UUID 3333...) and a user-owned FIP B (user-ip, UUID 4444..., bound to the VM)
 // share the exact same external IP 192.0.2.13, confirmed destroy with default
 // release_ip=true MUST NEVER delete user FIP B (0 DELETE calls on B), regardless
@@ -2876,7 +2876,7 @@ func TestDestroy_UUIDConflictSameIP_NeverDeletesUserFIP(t *testing.T) {
 	}
 }
 
-// QA-2924-R7-01 regression: 3 consecutive confirmed destroy calls on CLI RU/EN/JSON,
+// Three consecutive confirmed destroy calls on CLI RU/EN/JSON,
 // plain MCP, and MCP --allow-project must preserve the exact original retained-FIP
 // receipt file (same filename, Intent ID, and SHA-256), send 0 repeat DELETEs,
 // and keep history.live empty.
@@ -3115,7 +3115,7 @@ func TestDestroy_RepeatConfirmedPreservesOriginalReceiptFileAndSHA256(t *testing
 	}
 }
 
-// QA-2924-R7-02 / R15-02 regression: two-step Held deletion (DELETE 202 ->
+// Two-step Held deletion (DELETE 202 ->
 // deleting -> restart evo mcp --allow-project -> VM disappears from project
 // list) with an external user FIP B must:
 //   - return NOT_FOUND on step 2 (H9),
@@ -3422,10 +3422,10 @@ func TestDestroy_MCPAllowProject_TwoStepHeldDeletingThenGoneClearsHistoryLive(t 
 	}
 }
 
-// R15-01 regression: a project-bound Held retained-FIP delete receipt may
+// A project-bound Held retained-FIP delete receipt may
 // record a terminal history.Deleted outcome ONLY when the allowed project's
 // full VM list is read completely without error and confirms the VM is absent.
-// Covers all 5 R15-01 scenarios with receipt SHA-256 immutability, 0 repeat
+// Covers all 5 complete-list absence scenarios with receipt SHA-256 immutability, 0 repeat
 // DELETEs, and H9 public NOT_FOUND preservation.
 func TestDestroy_MCPAllowProject_HeldSettledOnlyByFullListAbsence(t *testing.T) {
 	const (

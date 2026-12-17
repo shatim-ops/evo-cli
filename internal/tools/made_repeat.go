@@ -179,6 +179,9 @@ var madeName = regexp.MustCompile(`^[0-9a-f]{24}\.json$`)
 // file; its project and key are in it. Values are hashed, not written in
 // the name.
 func madeKey(tool string, canon []byte, name, target string) string {
+	if cp := canonicalParent(target); cp != "" {
+		target = cp
+	}
 	h := sha256.New()
 	for _, part := range [][]byte{[]byte(tool), canon, []byte(name), []byte(target)} {
 		h.Write(part)
@@ -325,32 +328,22 @@ func receiptOperation(tool string) string {
 	return ""
 }
 
-// asyncCreateOperation returns the *_operation polling tool for any async
-// create that may return HTTP 202 with an operation_id before a resource_id is
-// assigned.
+var asyncCreateOpLookup func(string) string
+
+func init() {
+	asyncCreateOpLookup = func(tool string) string {
+		return decls[tool].Created.op
+	}
+}
+
+// asyncCreateOperation returns the *_operation polling tool declared on
+// Decl.Created.op for any async create that may return an operation_id
+// (including HTTP 202) before a resource_id is assigned.
 func asyncCreateOperation(tool string) string {
-	if op := receiptOperation(tool); op != "" {
-		return op
+	if asyncCreateOpLookup == nil {
+		return ""
 	}
-	switch tool {
-	case "dns_zone_create":
-		return "dns_operation"
-	case "vpc_create":
-		return "vpc_operation"
-	case "lb_create", "tg_create":
-		return "lb_operation"
-	case "pg_create":
-		return "pg_operation"
-	case "kafka_create":
-		return "kafka_operation"
-	case "redis_create":
-		return "redis_operation"
-	case "k8s_create", "k8s_addon_install":
-		return "k8s_operation"
-	case "ar_create":
-		return "ar_operation"
-	}
-	return ""
+	return asyncCreateOpLookup(tool)
 }
 
 // madeEnded tells a read of the step of a create that says nothing goes
@@ -495,12 +488,12 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 			}
 		}
 	}
-	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Visibility: rec.Visibility, LinkedVPCID: rec.LinkedVPCID, Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
+	mc := madeCall{Tool: rec.Tool, Name: rec.Name, Target: rec.Target, ProjectID: rec.ProjectID, Visibility: rec.Visibility, LinkedVPCID: projectscope.CanonicalResourceIDKey(rec.LinkedVPCID), Key: rec.Key, KeyFingerprint: rec.KeyFingerprint,
 		ID: madeReceiptID(rec.Tool, id), Next: next, NextArgs: nextArgs, StartedAt: clock.Now()}
 	if rec.Tool == "dns_zone_create" {
 		mc.Visibility = firstNonEmptyStr(mc.Visibility, dnsVisibility(args))
 		if mc.Visibility == "private" {
-			mc.LinkedVPCID = firstNonEmptyStr(mc.LinkedVPCID, strings.TrimSpace(stringArg(args, "vpc_id")))
+			mc.LinkedVPCID = projectscope.CanonicalResourceIDKey(firstNonEmptyStr(mc.LinkedVPCID, strings.TrimSpace(stringArg(args, "vpc_id"))))
 		}
 	}
 	if networkCreate(rec.Tool) && mc.KeyFingerprint == "" && eng != nil {
@@ -538,10 +531,18 @@ func (r *Registry) rememberMade(rec intent.Intent, args map[string]any, answer s
 			dir = readyGatewayDir(root)
 		}
 	}
-	key := madeKey(rec.Tool, rec.Canon, rec.Name, rec.Target)
+	canon := rec.Canon
+	madeTarget := rec.Target
+	if rec.Tool == "dns_zone_create" && mc.Visibility == "private" && mc.LinkedVPCID != "" && stringArg(args, "vpc_id") == "" {
+		canon = r.canonArgs(rec.Tool, args, "vpc_id", mc.LinkedVPCID)
+		if madeTarget == "" {
+			madeTarget = parentRef("vpc_id", mc.LinkedVPCID)
+		}
+	}
+	key := madeKey(rec.Tool, canon, rec.Name, madeTarget)
 	if networkCreate(rec.Tool) {
 		key = networkMadeKey(mc)
-	} else if r.projectBound {
+	} else if r.projectBound || (rec.ProjectID != "" && projectOfCall(eng, rec, args) == "") {
 		key = projectMadeKey(key, rec.ProjectID)
 	}
 	return r.saveMade(dir, key, mc, eng)
@@ -590,7 +591,7 @@ func (r *Registry) saveMade(dir, key string, mc madeCall, eng *engine.Engine) bo
 			}
 		}
 	}
-	return writeFileAtomicInRoot(subRoot, key, b) == nil
+	return writeFileAtomicDurableInRoot(subRoot, dir, key, b) == nil
 }
 
 func (mc madeCall) sameNetworkMaker(eng *engine.Engine) bool {
@@ -1455,8 +1456,27 @@ func (r *Registry) repeatOfMadeLocked(ctx context.Context, name string, args map
 	if !r.admitRecordProject(project) {
 		return "", false, false
 	}
-	key := madeKey(name, r.canonArgs(name, args), resource, target)
+	canon := r.canonArgs(name, args)
+	madeTarget := target
+	resolvedDefaultVPC := false
+	if name == "dns_zone_create" && dnsVisibility(args) == "private" && stringArg(args, "vpc_id") == "" {
+		if vpcID, _, vpcErr := r.projectVPC(ctx, ""); vpcErr == nil && strings.TrimSpace(vpcID) != "" {
+			canonVPC := projectscope.CanonicalResourceIDKey(vpcID)
+			canon = r.canonArgs(name, args, "vpc_id", canonVPC)
+			if madeTarget == "" {
+				madeTarget = parentRef("vpc_id", canonVPC)
+			}
+			resolvedDefaultVPC = true
+		}
+	}
+	key := madeKey(name, canon, resource, madeTarget)
 	mc, file, raw, uncertain, readErr := r.findMade(ctx, subRoot, MadeDir(root), name, key, project, eng, entries)
+	if file == "" && !uncertain && readErr == nil && resolvedDefaultVPC {
+		legacyKey := madeKey(name, r.canonArgs(name, args), resource, target)
+		if legacyKey != key {
+			mc, file, raw, uncertain, readErr = r.findMade(ctx, subRoot, MadeDir(root), name, legacyKey, project, eng, entries)
+		}
+	}
 	if readErr != nil {
 		if r.projectBound {
 			return errResult(r.intentWriteError(name, readErr)), true, true
@@ -1590,7 +1610,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if c, isCreate := createdOf(name); isCreate && c.arg == "" && c.id != "" && name != "pg_backup_create" {
 		acceptedID = madeReceiptID(name, mc.ID)
 	}
-	_, listed, listedID, listedStatus, listConfirmedAbsent := r.checkByListWithAbsence(listCtx, intent.Intent{
+	_, listed, listedID, listedStatus, listConfirmedAbsent, nameMatchedUnusable := r.checkByListWithAbsence(listCtx, intent.Intent{
 		Tool:        name,
 		Name:        mc.Name,
 		Target:      mc.Target,
@@ -1606,6 +1626,17 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		if name != "image_create" && name != "pg_backup_create" {
 			forget()
 			return "", false, false
+		}
+	}
+	if name == "pg_backup_create" && !listed && nameMatchedUnusable && mc.Name != "" {
+		clusterID := stringArg(args, "cluster_id")
+		if id, ok := strings.CutPrefix(mc.Target, "cluster_id="); ok && strings.TrimSpace(id) != "" {
+			clusterID = id
+		}
+		clusterID = strings.TrimSpace(clusterID)
+		if clusterID != "" {
+			text, isErr := nameTakenResult(i18n.T("backup", "резервная копия"), mc.Name, "", listedStatus, "pg_backups cluster_id="+quoteCloud(clusterID))
+			return text, isErr, true
 		}
 	}
 	ref, refField := madeReceiptID(name, mc.ID), "id"
@@ -1693,6 +1724,8 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if reads {
 		readArgs := maps.Clone(step)
 		isOp := strings.HasSuffix(nextTool, "_operation")
+		c, _ := createdOf(name)
+		isList := c.list != "" && nextTool == c.list
 		isBackupList := name == "pg_backup_create" && nextTool == "pg_backups"
 		expectedOpID := strings.TrimSpace(stringArg(step, "operation_id"))
 		if isOp {
@@ -1720,7 +1753,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 			if expired {
 				expiredUnknown = true
 			}
-		} else if !(isBackupList && readErr) && madeEnded(read, readErr, age, isOp, listConfirmedAbsent) {
+		} else if !(isBackupList && readErr) && !(isList && readErr) && madeEnded(read, readErr, age, isOp, listConfirmedAbsent) {
 			// The read says the resource is not there, or its operation
 			// failed: nothing goes on, the file goes, and the call is planned
 			// as any other — a new create («Риск», conclusion 268, 1).
@@ -1744,6 +1777,14 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 					}
 				}
 				out["resource_status_error"] = code
+				if expired {
+					expiredUnknown = true
+				}
+			case isList && readErr && madeNotFound(read):
+				out["note"] = i18n.Tf("Reading %s returned not found; whether the earlier resource exists is uncertain — check %s again before creating anew.",
+					"Чтение %s вернуло 404 (not found); существование ранее созданного ресурса не подтверждено — проверьте %s снова перед повторным созданием.",
+					nextTool, nextTool)
+				out["resource_status_error"] = clierrors.CodeNotFound
 				if expired {
 					expiredUnknown = true
 				}

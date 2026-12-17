@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 var uuid = regexp.MustCompile("^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$")
@@ -42,6 +43,26 @@ func SameResourceID(a, b string) bool {
 	ca := CanonicalResourceIDKey(a)
 	cb := CanonicalResourceIDKey(b)
 	return ca != "" && ca == cb
+}
+
+// ValidResourceID trims raw and rejects empty/blank values, control characters
+// (including newlines and Unicode line/paragraph separators), and placeholder
+// tokens ("<nil>", "null", "nil", "undefined", "!!").
+func ValidResourceID(raw string) (string, bool) {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return "", false
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	switch strings.ToLower(s) {
+	case "<nil>", "null", "nil", "undefined", "!!":
+		return "", false
+	}
+	return s, true
 }
 
 // Policy holds the immutable set supplied at server creation. Its zero value

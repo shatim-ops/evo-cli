@@ -1337,7 +1337,7 @@ func TestSettleCreatedByDelete_AllDeclaredCreatedDeletePairs(t *testing.T) {
 	}
 }
 
-// L1: recordedCreateIDs respects call context cancellation and call budget,
+// recordedCreateIDs respects call context cancellation and call budget,
 // refusing to settle when the budget is exhausted.
 func TestRecordedCreateIDs_HonorsCancelledContextAndExhaustedBudget(t *testing.T) {
 	const vmA = "00000000-0000-4000-8000-000000000e01"
@@ -1381,7 +1381,7 @@ func TestRecordedCreateIDs_HonorsCancelledContextAndExhaustedBudget(t *testing.T
 	}
 }
 
-// L2: forgetDeletedMadeFor requires a positive owner match (SameMaker) and
+// forgetDeletedMadeFor requires a positive owner match (SameMaker) and
 // project match before removing a made receipt: two receipts for the same ID
 // owned by different principals (even with identical display masks) or in
 // different projects stay isolated.

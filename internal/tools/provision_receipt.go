@@ -281,6 +281,7 @@ func listProvisionVMs(ctx context.Context, r *Registry, project string) (vms []p
 		return nil, false, false
 	}
 	out := make([]provisionListedVM, 0, len(items))
+	seenIDs := make(map[string]bool, len(items))
 	namesValid = true
 	for _, it := range items {
 		o, ok := it.(map[string]any)
@@ -291,18 +292,22 @@ func listProvisionVMs(ctx context.Context, r *Registry, project string) (vms []p
 		if !hasID {
 			return nil, false, false
 		}
-		id = strings.TrimSpace(id)
-		status, stOK := intentRowStatus(o)
-		if !stOK {
+		status, stOK := intentRowStatusStrict(o)
+		if !stOK || status == "" {
 			return nil, false, false
 		}
 		if statusGone(status) {
 			continue
 		}
+		idKey := canonicalResourceIDKey(id)
+		if seenIDs[idKey] {
+			return nil, false, false
+		}
+		seenIDs[idKey] = true
 		nameStr := ""
 		if rawName, hasName := o["name"]; !hasName || rawName == nil {
 			namesValid = false
-		} else if s, ok := rawName.(string); !ok || strings.TrimSpace(s) == "" {
+		} else if s, ok := rawName.(string); !ok || strings.TrimSpace(s) == "" || hasDisallowedReceiptIDRune(s) {
 			namesValid = false
 		} else {
 			nameStr = s
