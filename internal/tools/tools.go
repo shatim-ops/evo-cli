@@ -5229,12 +5229,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if err := engine.AdoptedVM(d, target); err != nil {
 					var refusal *clierrors.CLIError
 					if callerOf(ctx) != nil && stderrors.As(err, &refusal) {
-						cmd := "evo vm delete <id>"
-						if id, ok := engine.ShellQuoteCLI(d.VMID); ok {
-							cmd = "evo vm delete " + id
+						id, ok := engine.ShellQuoteCLI(d.VMID)
+						if !ok {
+							id = "<id>"
 						}
-						hint := i18n.Tf("Ask the owner to check the VM in evo vm list. If the owner no longer needs it, they can remove it with %s.",
-							"Попросите владельца проверить ВМ через evo vm list. Если ВМ больше не нужна, владелец может удалить её командой %s.", cmd)
+						hint := i18n.Tf("Ask the owner to check the VM in evo vm list. If the owner no longer needs it, they can remove it with evo vm delete %s.",
+							"Попросите владельца проверить ВМ через evo vm list. Если ВМ больше не нужна, владелец может удалить её командой evo vm delete %s.", id)
 						return nil, clierrors.New(refusal.Code, refusal.Message, hint)
 					}
 					return nil, err

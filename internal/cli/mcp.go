@@ -64,7 +64,9 @@ func newMCPCmd() *cobra.Command {
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if flagDryRun {
-				return clerrors.New(clerrors.CodeUsage, "evo mcp does not support --dry-run.", "Use --read-only to prevent changes on either MCP transport.")
+				return clerrors.New(clerrors.CodeUsage,
+					i18n.T("evo mcp does not support --dry-run.", "Команда evo mcp не поддерживает --dry-run."),
+					i18n.T("Use --read-only to prevent changes on either MCP transport.", "Чтобы запретить изменения через оба транспорта MCP, укажите --read-only."))
 			}
 			projects, err := parseAllowedProjects(allowProjects)
 			if err != nil {
