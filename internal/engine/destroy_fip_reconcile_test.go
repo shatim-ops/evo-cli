@@ -117,7 +117,7 @@ func TestLegacyBinding_NormalizedIPsAndUnifiedRefs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			proved, matched, ambig := legacyBinding(&tc.rec, tc.vm, tc.fips, nil, nil)
+			proved, matched, ambig := legacyBinding(tc.rec.ProjectID, &tc.rec, tc.vm, tc.fips, nil, nil)
 			gotID := ""
 			if proved != nil {
 				gotID = proved.ID
@@ -346,15 +346,16 @@ func TestEngineDestroy_AllRetainedFloatingIPScenarios(t *testing.T) {
 		eng.Printer = output.NewWithWriter(&out, output.ModeJSON, false)
 		sf := &state.File{Version: 1}
 		sf.UpsertDeployment(state.DeploymentRecord{
-			ID:           vmID,
-			VMID:         vmID,
-			VMName:       "app-vm",
-			ProjectID:    projID,
-			VMIP:         ipA,
-			FloatingIPID: fipA,
-			Status:       "running",
-			CreatedAt:    time.Now(),
-			UpdatedAt:    time.Now(),
+			ID:              vmID,
+			VMID:            vmID,
+			VMName:          "app-vm",
+			ProjectID:       projID,
+			VMIP:            ipA,
+			FloatingIPID:    fipA,
+			FloatingIPOwned: true,
+			Status:          "running",
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
 		})
 		if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 			t.Fatal(err)
@@ -541,7 +542,7 @@ func TestEngineDestroy_LegacyPrimaryIPAndRetainedB_PreviewMatchesExecution(t *te
 			},
 		}
 		fips := []*provision.FloatingIP{
-			{ID: fipA, Name: "fip-legacy-vm-1", IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
+			{ID: fipA, Name: provision.DefaultBootFIPName("legacy-vm"), IPAddress: ipA, State: "in_use", VM: json.RawMessage(`{"id":"` + vmID + `"}`)},
 			{ID: fipB, Name: "user-extra-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 		}
 		ifaces := []*provision.Interface{
@@ -689,7 +690,7 @@ func TestEngineDestroy_MultipleStateRecords_ReleasedIDUnaffectedByRetireSliceShi
 
 	activeRec := state.DeploymentRecord{
 		ID: "dep-active", ProjectID: projID, VMID: vmA, VMName: "app-a",
-		VMIP: ipA, FloatingIPID: fipA, Status: "running",
+		VMIP: ipA, FloatingIPID: fipA, FloatingIPOwned: true, Status: "running",
 		CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
 	}
 	destroyedWithC := state.DeploymentRecord{
@@ -895,11 +896,14 @@ func TestEngineDestroy_TwoAttemptRealCutAfterAReleasedPreservesB(t *testing.T) {
 			return nil
 		},
 		getFloatingIPFn: func(_ context.Context, id string) (*provision.FloatingIP, error) {
-			if id == fipA && cutAfterDeleteA {
+			if id == fipA && fipADeleted && cutAfterDeleteA {
 				return nil, clerrors.New(clerrors.CodeAPIUnreachable, "connection reset after DELETE A", "")
 			}
 			if id == fipA && fipADeleted {
 				return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+			}
+			if id == fipA {
+				return &provision.FloatingIP{ID: id, IPAddress: ipA, State: "available"}, nil
 			}
 			return &provision.FloatingIP{ID: id, IPAddress: ipB, State: "available"}, nil
 		},
@@ -913,7 +917,7 @@ func TestEngineDestroy_TwoAttemptRealCutAfterAReleasedPreservesB(t *testing.T) {
 		Version: 1,
 		Deployments: []state.DeploymentRecord{{
 			ID: "dep-1", ProjectID: projID, VMID: vmID, VMName: "app-cut",
-			VMIP: ipA, FloatingIPID: fipA, Status: "running",
+			VMIP: ipA, FloatingIPID: fipA, FloatingIPOwned: true, Status: "running",
 			CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
 		}},
 	}
@@ -1045,7 +1049,7 @@ func TestRetainedFloatingIPCheck_DeduplicatedAndPreviewPreserveBoundsCandidatesA
 		VMIP:      ipA,
 		Status:    "running",
 	}
-	pv := destroyPreviewWithRetained(rec, &state.File{}, nil, nil, nil, nil, projA, originRecord, time.Now(), nil, check, PriorRetainedFIP{})
+	pv := destroyPreviewWithRetained(rec, &state.File{}, nil, nil, nil, nil, projA, originRecord, time.Now(), nil, DestroyFIPPreviewDecision{}, check, PriorRetainedFIP{})
 	joined := strings.Join(pv.Lines, "\n")
 	for _, want := range []string{ipB, fipB, ipA, fipA, fipC} {
 		if !strings.Contains(joined, want) {

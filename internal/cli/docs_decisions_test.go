@@ -324,3 +324,73 @@ func TestDocs_D134_MigrationCitesExactDecision(t *testing.T) {
 		t.Fatalf("mutant D134->D131 did not fail mentioning D134: err=%v", mutErr)
 	}
 }
+
+var (
+	// A single refusal must bind the Windows platform, public VM, password-only
+	// access and error code. Do not join unrelated sentences or table cells.
+	d135WindowsPersonalPublic = regexp.MustCompile(`Windows[^.!?\n|]*публичной\s+ВМ\s+(?:только\s+)?с\s+(?:генерируемым\s+)?паролем\s+\(?без\s+(?:публичного\s+)?SSH-ключа[^.!?\n|]*CONFIG_INVALID`)
+	d135WindowsOverbroad      = regexp.MustCompile(`(?i)на\s+Windows\s+создание\s+ВМ\s+с\s+генерируемым\s+паролем`)
+)
+
+func checkD135WindowsPublicVMScope(body string) error {
+	if d135WindowsOverbroad.MatchString(body) {
+		return fmt.Errorf("overbroad Windows wording (must scope personal CLI refusal to public VM)")
+	}
+	if !d135WindowsPersonalPublic.MatchString(body) {
+		return fmt.Errorf("D135 must tie Windows CONFIG_INVALID to a public VM with a password and no SSH key")
+	}
+	return nil
+}
+
+// TestDocs_D135_WindowsPublicVMScopeConsistent checks that user-facing docs
+// (README, guide, release notes, changelog fragment) agree with D135 and RELEASING.md
+// that the Windows personal-CLI CONFIG_INVALID refusal applies specifically to
+// public VMs created with a generated password and no SSH key.
+func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
+	root := filepath.Join("..", "..")
+	t.Run("docs/guide.md", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join(root, "docs", "guide.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The guide states the requirement and its consequence in consecutive sentences.
+		body := strings.Join(strings.Fields(string(b)), " ")
+		const scope = "На Windows для публичной ВМ с генерируемым паролем нужен публичный SSH-ключ. " +
+			"Без него evo возвращает `CONFIG_INVALID` (код выхода 2) до создания ресурсов. " +
+			"Для приватной ВМ на Windows разовый показ пароля сохраняется."
+		if !strings.Contains(body, scope) || d135WindowsOverbroad.MatchString(body) {
+			t.Fatal("the guide must distinguish the public VM SSH key requirement from private VM password delivery on Windows")
+		}
+	})
+	paths := []string{
+		"README.md",
+		"docs/release-notes/v1.10.0.md",
+		"changelog.d/preview-body-unnamed-tail.md",
+		"docs/RELEASING.md",
+		"docs/internal/standalone/DECISIONS.md",
+	}
+	for _, rel := range paths {
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(b)
+		if err := checkD135WindowsPublicVMScope(body); err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		// The two reference tables use the shorter wording "(без SSH-ключа)".
+		withKey := strings.NewReplacer(
+			"без публичного SSH-ключа", "с публичным SSH-ключом",
+			"без SSH-ключа", "с SSH-ключом",
+		).Replace(body)
+		if withKey == body || checkD135WindowsPublicVMScope(withKey) == nil {
+			t.Fatalf("%s: refusal with an SSH key unexpectedly passed", rel)
+		}
+		if rel == "README.md" {
+			overbroad := strings.ReplaceAll(body, "создание публичной ВМ с генерируемым паролем", "на Windows создание ВМ с генерируемым паролем")
+			if overbroad == body || checkD135WindowsPublicVMScope(overbroad) == nil {
+				t.Fatal("overbroad README wording unexpectedly passed")
+			}
+		}
+	}
+}

@@ -11,8 +11,36 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clierr "github.com/shatim-ops/evo-cli/internal/errors"
 )
+
+func TestWrite_PrivateOnCreateAndReplacement(t *testing.T) {
+	path := DefaultPath(t.TempDir())
+	for _, project := range []string{"initial", "replacement"} {
+		if config.PermissionsEnforced() && project == "replacement" {
+			// Simulate a file left by an older version.
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := Write(path, &File{Version: CurrentVersion, Project: project}); err != nil {
+			t.Fatal(err)
+		}
+		if config.PermissionsEnforced() {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode := info.Mode().Perm(); mode != 0o600 {
+				t.Errorf("%s state mode = %04o, want 0600", project, mode)
+			}
+		}
+		if got, err := Read(path); err != nil || got.Project != project {
+			t.Fatalf("read %s state = %+v, %v", project, got, err)
+		}
+	}
+}
 
 func TestReadWrite_Roundtrip(t *testing.T) {
 	dir := t.TempDir()

@@ -14,11 +14,33 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
+
+// isAdoptableCreatingRecord reports whether deployment record d belongs to a
+// creating provision VM that this call (project, owner, region, and optional
+// name) is allowed to adopt and continue. Shared by creatingVM and
+// defaultProvisionVMName so unnamed provision skips names held by creating VMs
+// in other zones, projects, or profiles.
+func isAdoptableCreatingRecord(ctx context.Context, eng *engine.Engine, d *state.DeploymentRecord, name string) bool {
+	if d == nil || d.Source != state.SourceProvision || d.Status != "creating" {
+		return false
+	}
+	if !sameCallProject(ctx, d.ProjectID, eng.Config.ProjectID) {
+		return false
+	}
+	if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
+		return false
+	}
+	if d.Region != eng.Config.Region {
+		return false
+	}
+	return name == "" || d.VMName == name
+}
 
 // creatingVM is the VM an earlier provision of name left creating in this
 // folder — cut by the budget of its MCP call or by wait=false (D69) — with
@@ -52,22 +74,11 @@ func creatingVM(ctx context.Context, eng *engine.Engine, name, continuedID strin
 	}
 	var rec *state.DeploymentRecord
 	for _, d := range sf.ActiveDeployments() {
-		if !sameCallProject(ctx, d.ProjectID, eng.Config.ProjectID) {
-			continue
+		matchName := name
+		if fromReceipt && d.VMName == "" {
+			matchName = ""
 		}
-		if same, known := d.CreatedBy.MatchRuleOwner(eng.Maker()); known && !same {
-			continue
-		}
-		if d.Source != state.SourceProvision || d.Status != "creating" || d.Region != eng.Config.Region {
-			continue
-		}
-		if continuedID != "" {
-			if sameResourceID(d.VMID, continuedID) && (name == "" || d.VMName == name || fromReceipt && d.VMName == "") {
-				rec = d
-			}
-			continue
-		}
-		if d.VMName == name {
+		if isAdoptableCreatingRecord(ctx, eng, d, matchName) && (continuedID == "" || sameResourceID(d.VMID, continuedID)) {
 			rec = d
 		}
 	}
@@ -146,8 +157,9 @@ func provisionVMReadError(id string, err error) error {
 // when the call's budget or wait=false ends the wait (D69): not an error —
 // the VM, the state read last and the next step, the same call, which
 // adopts the VM (creatingVM). next_args leave out wait (wait=false would
-// answer this again) and image_metadata (its values may be passwords; the
-// repeat does not use them).
+// answer this again), image_metadata (its values may be passwords; the
+// repeat does not use them), and one-use preview tokens (already spent by
+// the confirmed call that created the VM).
 func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, access provisionAccess, elapsedSec int, warning string, cliFlag ...bool) map[string]any {
 	cli := len(cliFlag) > 0 && cliFlag[0]
 	out := map[string]any{
@@ -161,6 +173,8 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 		repeat := maps.Clone(args)
 		delete(repeat, "wait")
 		delete(repeat, "image_metadata")
+		delete(repeat, "preview_token")
+		delete(repeat, "preview_id")
 		repeat["name"] = vmName
 		repeat["confirmed"] = true
 		// The consent goes on for this VM and no other (continuedVM, D102).
@@ -172,6 +186,11 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 		} else {
 			out["next"] = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
 				"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
+				vmName, vmID, warning)
+		}
+		if noPublicIP, _ := args["no_public_ip"].(bool); noPublicIP {
+			out["next"] = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, no_public_ip=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
+				"ВМ ещё создаётся. Повторите evo vm create %s --no-public-ip --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
 				vmName, vmID, warning)
 		}
 		nextStep(out, "provision", repeat)
@@ -313,9 +332,11 @@ func continuedVMNameMismatchError(tool, id, actualName, wantName string, cliFlag
 }
 
 func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string]any, name string, allowRenamedFlag ...bool) error {
+	return s.continuedVMID(ctx, tool, stringArg(args, continuedVMArg), name, allowRenamedFlag...)
+}
+
+func (s *Registry) continuedVMID(ctx context.Context, tool, id, name string, allowRenamedFlag ...bool) error {
 	cli := callerOf(ctx) != nil
-	allowRenamed := len(allowRenamedFlag) > 0 && allowRenamedFlag[0]
-	id := stringArg(args, continuedVMArg)
 	if id == "" {
 		return nil
 	}
@@ -325,6 +346,15 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	eng, err := s.authedEngine(ctx, nil)
 	if err != nil {
 		return err
+	}
+	return verifyContinuedVM(ctx, eng, tool, id, name, allowRenamedFlag...)
+}
+
+func verifyContinuedVM(ctx context.Context, eng *engine.Engine, tool, id, name string, allowRenamedFlag ...bool) error {
+	cli := callerOf(ctx) != nil
+	allowRenamed := len(allowRenamedFlag) > 0 && allowRenamedFlag[0]
+	if id == "" {
+		return nil
 	}
 	vm, err := eng.Cloud.GetVM(ctx, id)
 	var ce *clierrors.CLIError
@@ -341,7 +371,12 @@ func (s *Registry) continuedVM(ctx context.Context, tool string, args map[string
 	// goes by the name, and under another name the call would make a new
 	// VM on the consent of this one (the check of the shared files of
 	// D102, «разработка B»).
-	if tool == "provision" && (vm == nil || !sameResourceID(vm.ID, id)) {
+	if vm != nil {
+		if err := floatingip.ValidateVMID(vm.ID, id); err != nil {
+			return err
+		}
+	}
+	if vm == nil || vm.ID == "" {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("the VM response does not match the requested ID", "ID в ответе облака не совпадает с запрошенным ID ВМ"), "")
 	}
 	if !allowRenamed && name != "" && vm.Name != "" && vm.Name != name {

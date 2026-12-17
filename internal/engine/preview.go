@@ -127,8 +127,8 @@ func (e *Engine) deployPreview(ctx context.Context, req provision.CreateVMReques
 		previewLabel("image", "образ") + refText(vm.Image),
 		bootDiskLine(vm.Disk.SizeGB),
 		previewLabel("network", "сеть") + i18n.Tf("subnet %s, security group %s", "подсеть %s, группа безопасности %s",
-			network.SubnetName, network.SecurityGroup),
-		publicIPLine(true),
+			quotePreview(firstNonEmpty(network.SubnetName, network.SubnetID)), quotePreview(firstNonEmpty(network.SecurityGroup, network.SecurityGroupID))),
+		publicIPLine(true, ""),
 		previewLabel("upload", "загрузка") + SSHUpload(""),
 	}
 	var exposed CreatePreview
@@ -136,7 +136,7 @@ func (e *Engine) deployPreview(ctx context.Context, req provision.CreateVMReques
 	exposed.AddPorts(ports, udpPorts, cidr)
 	exposed.PortsGroup(network.SecurityGroup)
 	if len(exposed.Params) > 0 {
-		lines = append(lines, portsLine(paramValue(exposed.Params[0].Value), sgrules.Source(cidr), network.SecurityGroup))
+		lines = append(lines, portsLine(paramValue(exposed.Params[0].Value), sgrules.Source(cidr), PreviewText(network.SecurityGroup)))
 	}
 	lines = append(lines, vmCostLines(cost, vm.Flavor.VCPUs > 0)...)
 	quota := e.quotaCheck(ctx, req.ProjectID)
@@ -199,12 +199,21 @@ func bootDiskLine(sizeGB int) string {
 		"загрузочный, %d ГБ (цена по тарифу SSD)", sizeGB)
 }
 
-// publicIPLine says whether a VM preview gets a public address.
-func publicIPLine(public bool) string {
+// publicIPLine says whether a VM preview gets a public address and how.
+func publicIPLine(public bool, action string) string {
 	if !public {
 		return previewLabel("public IP", "внешний IP") + i18n.T("none (private VM, no floating IP)", "нет (ВМ без floating IP)")
 	}
-	return previewLabel("public IP", "внешний IP") + i18n.T("a floating IP will be created and attached", "будет создан и привязан floating IP")
+	switch action {
+	case "attached":
+		return previewLabel("public IP", "внешний IP") + i18n.T("existing floating IP already attached to the VM (no new floating IP will be created)", "используется уже привязанный к ВМ floating IP (новый floating IP не создаётся)")
+	case "reuse":
+		return previewLabel("public IP", "внешний IP") + i18n.T("existing floating IP will be reused and attached (no new floating IP will be created)", "будет использован и привязан существующий floating IP (новый floating IP не создаётся)")
+	case "foreign":
+		return previewLabel("public IP", "внешний IP") + i18n.T("recorded floating IP is attached to another resource (no new floating IP will be created; check attachment)", "сохранённый floating IP привязан к другому ресурсу (новый floating IP не создаётся; проверьте привязку)")
+	default:
+		return previewLabel("public IP", "внешний IP") + i18n.T("a floating IP will be created and attached", "будет создан и привязан floating IP")
+	}
 }
 
 // continuationPublicIPLine describes the public IP step when continuing an
@@ -292,6 +301,22 @@ func redeployCreates(rec *state.DeploymentRecord) []string {
 	return []string{}
 }
 
+func redeployFloatingIPActionLine(action string) string {
+	switch action {
+	case "attached":
+		return i18n.T("existing floating IP is already attached to the VM (no new floating IP will be created)",
+			"к ВМ уже привязан существующий floating IP (новый floating IP не создаётся)")
+	case "reuse":
+		return i18n.T("the VM has no public IP: an existing floating IP will be reused and attached (no new floating IP will be created)",
+			"у ВМ нет внешнего IP: будет использован и привязан существующий floating IP (новый floating IP не создаётся)")
+	case "foreign":
+		return i18n.T("recorded floating IP is attached to another resource (no new floating IP will be created; check attachment)",
+			"сохранённый floating IP привязан к другому ресурсу (новый floating IP не создаётся; проверьте привязку)")
+	default:
+		return ""
+	}
+}
+
 // redeployPreview describes an update of an already running VM;
 // composeChanged: the compose file is not the deployed one — else the
 // update is --force, or (force false) the retry of a deploy that did not
@@ -348,6 +373,46 @@ func redeployPreview(rec *state.DeploymentRecord, project, from string, composeC
 		Summary: summary,
 		Lines:   lines,
 		Details: details,
+	}
+}
+
+// RedeployFloatingIPLine renders the floating IP name line for a deploy update
+// preview, passing the cloud/planned name through PreviewText so control
+// characters and line breaks are escaped consistently across all surfaces.
+func RedeployFloatingIPLine(name string) string {
+	if name == "" {
+		return ""
+	}
+	return previewLabel("floating IP name", "имя floating IP") + PreviewText(name)
+}
+
+func addRedeployFloatingIPPreview(preview *confirm.Preview, fip BootFIPPreview) {
+	if preview == nil {
+		return
+	}
+	action := fip.PreviewAction()
+	if replacement := redeployFloatingIPActionLine(action); replacement != "" {
+		createPrefix := i18n.T("the VM has no public IP: a floating IP is created", "у ВМ нет внешнего IP: будет создан и привязан floating IP")
+		for i, line := range preview.Lines {
+			if strings.HasPrefix(line, createPrefix) {
+				preview.Lines[i] = replacement
+				break
+			}
+		}
+		if details, ok := preview.Details.(map[string]any); ok {
+			details["creates"] = []string{}
+			details["floating_ip_action"] = action
+		}
+	}
+	if fip.Name == "" {
+		return
+	}
+	preview.Lines = append(preview.Lines, RedeployFloatingIPLine(fip.Name))
+	if details, ok := preview.Details.(map[string]any); ok {
+		details["floating_ip_name"] = fip.Name
+		if !fip.Checked && fip.Err != nil {
+			details["floating_ip_name_checked"] = false
+		}
 	}
 }
 
@@ -433,7 +498,7 @@ func pendingRulesPreview(sf *state.File, pending []string, unchecked error) conf
 }
 
 // destroyPreviewWithRetained lists what destroy deletes and what it leaves behind.
-func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, retained RetainedFloatingIPCheck, priorRetained PriorRetainedFIP) confirm.Preview {
+func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pending []string, labeled []sgrules.Planned, unchecked error, left *OpenLeft, project, from string, made time.Time, madeErr error, fip DestroyFIPPreviewDecision, retained RetainedFloatingIPCheck, priorRetained PriorRetainedFIP) confirm.Preview {
 	res := []destroyResource{
 		{Type: "vm", ID: rec.VMID, Name: rec.VMName, Address: rec.VMIP, Action: "delete",
 			Note: i18n.T("all data on its disks is lost", "все данные на её дисках будут потеряны")},
@@ -446,18 +511,76 @@ func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pen
 	// boundary.
 	prov := ProvenanceOf(ProvenanceVM, rec.VMID, made, madeErr, sf, nil)
 	lines = append(lines, ProvenanceLine(prov))
-	if rec.FloatingIPID != "" || (recordedExternalIP(rec.VMIP) && !retained.Retained) {
-		if rec.NeedsFIPReleaseCheck() {
-			note := i18n.T(
-				"binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
-				"привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки")
-			res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release_if_confirmed", Note: note})
-			lines = append(lines, i18n.Tf("floating IP %s: %s", "floating IP %s: %s", fipLabel(rec.VMIP, rec.FloatingIPID), note))
-		} else {
-			// The public address of a deployed VM is a floating IP; destroy
-			// releases it after the VM (by floating_ip_id, else by address).
-			res = append(res, destroyResource{Type: "floating_ip", ID: rec.FloatingIPID, Address: rec.VMIP, Action: "release"})
-			lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(rec.VMIP, rec.FloatingIPID)))
+	fipID := firstNonEmpty(fip.ID, rec.FloatingIPID)
+	fipAddr := firstNonEmpty(fip.Address, rec.VMIP)
+	if fip.RecheckBinding && rec.NeedsFIPReleaseCheck() {
+		// Only the presentation is conditional. The original conflict
+		// still blocks release until a fresh check succeeds.
+		fip.Action = DestroyFIPRelease
+	}
+	switch fip.Action {
+	case DestroyFIPKeep, DestroyFIPConflict:
+		if fipAddr != "" || fipID != "" {
+			res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "keep", Note: fip.Reason})
+			lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", fipLabel(fipAddr, fipID), fip.Reason))
+		}
+	case DestroyFIPAlreadyGone:
+		if fipAddr != "" || fipID != "" {
+			res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "already_gone", Note: fip.Reason})
+			lines = append(lines, i18n.Tf("floating IP %s is already absent in the cloud (no release needed)", "floating IP %s уже отсутствует в облаке (освобождение не требуется)", fipLabel(fipAddr, fipID)))
+		}
+	case DestroyFIPRelease:
+		if fipAddr != "" || fipID != "" {
+			if rec.NeedsFIPReleaseCheck() {
+				note := i18n.T(
+					"binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
+					"привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки")
+				res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "release_if_confirmed", Note: note})
+				lines = append(lines, i18n.Tf("floating IP %s: %s", "floating IP %s: %s", fipLabel(fipAddr, fipID), note))
+			} else {
+				// The public address of a deployed VM is a floating IP; destroy
+				// releases it after the VM (by floating_ip_id, else by address).
+				res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "release"})
+				lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(fipAddr, fipID)))
+			}
+		}
+	}
+	// The addresses asked for this VM with no answer (floatingip): evaluate
+	// with the same readiness, DeletingState(EffectiveState()), and conflict
+	// rules as execution so preview matches what destroy will actually do.
+	if len(fip.Lost) > 0 {
+		for _, item := range fip.Lost {
+			if fip.Action != "" && fipID != "" && item.ID == fipID {
+				continue
+			}
+			label := lostFIPLabel(item)
+			switch item.Action {
+			case DestroyFIPKeep, DestroyFIPConflict:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "keep", Note: item.Reason})
+				lines = append(lines, i18n.Tf("keep floating IP %s (%s)", "оставить floating IP %s (%s)", label, item.Reason))
+			case DestroyFIPAlreadyGone:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "already_gone", Note: item.Reason})
+				lines = append(lines, i18n.Tf("floating IP %s is already absent in the cloud (no release needed)", "floating IP %s уже отсутствует в облаке (освобождение не требуется)", label))
+			case DestroyFIPRelease:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "release", Note: item.Reason})
+				if item.Reason != "" {
+					lines = append(lines, i18n.Tf("release floating IP %s (%s)", "освободить floating IP %s (%s)", label, item.Reason))
+				} else {
+					lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", label))
+				}
+			default:
+				res = append(res, destroyResource{Type: "floating_ip", ID: item.ID, Name: item.Name, Address: item.Address, Action: "release_if_listed",
+					Note: i18n.T("requested with no answer from the cloud", "запрошен без ответа облака")})
+				lines = append(lines, i18n.Tf("release floating IP %s if the list shows it (requested %s with no answer from the cloud)",
+					"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", strconv.Quote(item.Name), item.RequestedAt.Local().Format("02.01.2006 15:04")))
+			}
+		}
+	} else {
+		for _, m := range floatingip.Of(sf, project, rec.VMName, rec.VMID) {
+			res = append(res, destroyResource{Type: "floating_ip", ID: m.ID, Name: m.Name, Action: "release_if_listed",
+				Note: i18n.T("requested with no answer from the cloud", "запрошен без ответа облака")})
+			lines = append(lines, i18n.Tf("release floating IP %s if the list shows it (requested %s with no answer from the cloud)",
+				"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", strconv.Quote(m.Name), m.RequestedAt.Local().Format("02.01.2006 15:04")))
 		}
 	}
 	bounds, cands := retained.Deduplicated()
@@ -514,14 +637,6 @@ func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pen
 				"floating IP, обнаруженный на предыдущей попытке удаления, может оставаться платным (не освобождается автоматически)"))
 		}
 	}
-	// The addresses asked for this VM with no answer (floatingip): each
-	// is released if the list shows it by its name, else named.
-	for _, m := range floatingip.Of(sf, project, rec.VMName, rec.VMID) {
-		res = append(res, destroyResource{Type: "floating_ip", Name: m.Name, Action: "release_if_listed",
-			Note: i18n.T("requested with no answer from the cloud", "запрошен без ответа облака")})
-		lines = append(lines, i18n.Tf("release floating IP %s if the list shows it (requested %s with no answer from the cloud)",
-			"освободить floating IP %s, если он есть в списке (запрошен %s без ответа облака)", strconv.Quote(m.Name), m.RequestedAt.Local().Format("02.01.2006 15:04")))
-	}
 	ruleRes, ruleLines := rulePreview(sf, append([]string{rec.ID}, pending...), labeled)
 	res = append(res, ruleRes...)
 	lines = append(lines, ruleLines...)
@@ -538,8 +653,14 @@ func destroyPreviewWithRetained(rec *state.DeploymentRecord, sf *state.File, pen
 	// What this destroy does not delete and stays open to the internet in
 	// the VM's group (OpenLeft): a fact, not an advice.
 	lines = append(lines, left.Lines()...)
-	res = append(res, destroyResource{Type: "state_record", ID: rec.ID, Action: "remove"})
-	lines = append(lines, i18n.T("remove the deployment from local state", "удалить запись о развёртывании из локального state"))
+	if fip.RetainState {
+		note := firstNonEmpty(fip.RetainWhy, fip.Reason)
+		res = append(res, destroyResource{Type: "state_record", ID: rec.ID, Action: "keep", Note: note})
+		lines = append(lines, i18n.Tf("keep the deployment in local state for retry (%s)", "сохранить запись о развёртывании в локальном state для повтора (%s)", note))
+	} else {
+		res = append(res, destroyResource{Type: "state_record", ID: rec.ID, Action: "remove"})
+		lines = append(lines, i18n.T("remove the deployment from local state", "удалить запись о развёртывании из локального state"))
+	}
 
 	summary := i18n.T("destroy VM ", "удалить ВМ ") + vmText(rec)
 	if z := zoneText(rec.ZoneName, rec.Region); z != "" {
@@ -560,6 +681,18 @@ func destroyTargetArgs(vmID, project string) map[string]string {
 		return nil
 	}
 	return map[string]string{"vm_id": vmID, "project_id": project}
+}
+
+func lostFIPLabel(item DestroyLostFIPPreview) string {
+	base := fipLabel(item.Address, item.ID)
+	if item.Name != "" {
+		quoted := strconv.Quote(item.Name)
+		if base == "" {
+			return quoted
+		}
+		return base + " / " + quoted
+	}
+	return base
 }
 
 // destroyDetails are the details of destroy's preview; what stays open to

@@ -58,25 +58,40 @@ func TestRepeatOf_CloudIDMarkedAndQuoted(t *testing.T) {
 	}
 }
 
-// The reads of one resource (vm_get, backup_get, k8s_nodepool_get) answer
-// its id as the service has it — no check of its form on the way: the
-// marker names id (#2378, part 2; «Риск», 357).
+// The VM card must match the request. Change the UUID's case so a tool
+// echoing the caller's input cannot pass for one returning the cloud's ID.
+func cloudIDClient(status int, body []byte) *http.Client {
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		reply := body
+		if id, ok := strings.CutPrefix(req.URL.Path, "/api/v1/vms/"); ok && req.Method == http.MethodGet && isUUID(id) {
+			reply = hostileBody(map[string]any{"id": strings.ToUpper(id)})
+		} else if id, ok := strings.CutPrefix(req.URL.Path, "/api/v1/disks/"); ok && req.Method == http.MethodGet {
+			// A disk card must agree with the requested UUID.
+			reply = hostileBody(map[string]any{"id": id})
+		}
+		rec := httptest.NewRecorder()
+		rec.WriteHeader(status)
+		_, _ = rec.Write(reply)
+		return rec.Result(), nil
+	})
+	return &http.Client{Transport: api}
+}
+
+func isCloudVMID(value any, args map[string]any) bool {
+	id := stringArg(args, "vm_id")
+	return isUUID(id) && value != id && value == strings.ToUpper(id)
+}
+
+// Each read must mark the ID it got from the service.
 func TestReads_CloudIDsMarked(t *testing.T) {
 	faultToolsIsolate(t)
 	want := map[string]string{"vm_get": "id", "backup_get": "id", "k8s_nodepool_get": "id", "disk_get": "id"}
 	body := hostileBody(map[string]any{"id": hostileName, "operation_id": hostileName, "operationId": hostileName})
-	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		reply := body
-		if id, ok := strings.CutPrefix(req.URL.Path, "/api/v1/disks/"); ok {
-			// A disk card must agree with the requested UUID.
-			reply = hostileBody(map[string]any{"id": id})
-		}
-		return (&oddAPI{status: http.StatusOK, body: reply}).RoundTrip(req)
-	})
-	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
+	client := cloudIDClient(http.StatusOK, body)
+	cloud := provision.NewCloudRuAdapter(client, "")
 	cloud.SetToken("fixture-test-token")
 	cloud.Backoff = 1
-	r := raRegistry(t, api, cloud, nil)
+	r := raRegistry(t, client.Transport, cloud, nil)
 	r.SetCallBudget(containerBudget)
 	for tool, field := range want {
 		tl, _ := r.Lookup(tool)
@@ -91,7 +106,10 @@ func TestReads_CloudIDsMarked(t *testing.T) {
 			}
 			b, _ := json.Marshal(m[field])
 			matches := strings.Contains(string(b), hostileMarker)
-			if tool == "disk_get" {
+			switch tool {
+			case "vm_get":
+				matches = isCloudVMID(m[field], args)
+			case "disk_get":
 				matches = m[field] == args["disk_id"] && isUUID(stringArg(m, field))
 			}
 			if !matches {

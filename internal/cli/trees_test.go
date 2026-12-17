@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -21,9 +22,24 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
+var (
+	treeGroupsCacheMu sync.Mutex
+	treeGroupsCache   = map[string][]treeGroup{}
+)
+
 // allTreeGroups are the command trees the CLI builds from the registry's
-// CLISpecs.
-func allTreeGroups() []treeGroup { return treeGroupsOf(tools.New(nil)) }
+// CLISpecs, cached per language because tree definitions are static.
+func allTreeGroups() []treeGroup {
+	lang := i18n.Lang()
+	treeGroupsCacheMu.Lock()
+	defer treeGroupsCacheMu.Unlock()
+	if cached, ok := treeGroupsCache[lang]; ok {
+		return cached
+	}
+	groups := treeGroupsOf(tools.New(nil))
+	treeGroupsCache[lang] = groups
+	return groups
+}
 
 // treeCmdOf is the command verb of the tree group.
 func treeCmdOf(t *testing.T, group, verb string) treeCmd {

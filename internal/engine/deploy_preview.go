@@ -10,14 +10,17 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -220,6 +223,17 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 		p.Add("port_range", ranges)
 	}
 	p.Add("upload", SSHUpload(""))
+	receiptProject := cfg.ProjectID
+	if e.DeploymentView != nil {
+		receiptProject = projectscope.Canonical(cfg.ProjectID)
+	}
+	fip := e.InspectBootFIP(ctx, cfg.ProjectID, receiptProject, p.Name, sf)
+	p.BootFIP = fip
+	p.SetFloatingIPAction(fip.PreviewAction())
+	p.Add("floating_ip_name", fip.Name)
+	if !fip.Checked && fip.Err != nil {
+		p.Add("floating_ip_name_checked", false)
+	}
 	// The flavor deploy takes (resolveFlavor): the one given, else the
 	// smallest that fits the compose file's services.
 	pick := func(flavors []*provision.Flavor) (string, error) {
@@ -255,6 +269,480 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 		p.PortsGroup(firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID))
 	}
 	return p, nil
+}
+
+// FIPChoice is the floating IP selection confirmed by the caller before a
+// write: whether an existing address is already attached, bound to another
+// resource (foreign), reused, or a new one is created, its name, and (for
+// existing addresses) its cloud ID.
+type FIPChoice struct {
+	Name     string
+	ID       string
+	Reused   bool
+	Attached bool
+	Foreign  bool
+}
+
+// Sig returns a stable comparison key for this floating IP selection.
+func (c FIPChoice) Sig() string {
+	action := "create"
+	if c.Attached {
+		action = "attached"
+	} else if c.Foreign {
+		action = "foreign"
+	} else if c.Reused {
+		action = "reuse"
+	}
+	return fmt.Sprintf("action=%s|id=%q|name=%q", action, c.ID, c.Name)
+}
+
+// UpdateHeldFIPSig returns the preview signature for an update target that
+// already holds a floating IP ID or public IP (no new FIP selection required).
+func UpdateHeldFIPSig(fipID, vmIP string) string {
+	return fmt.Sprintf("update|held|id=%q|ip=%q", fipID, vmIP)
+}
+
+// HeldFIPSnapshot is the read-only cloud state of an update target's held
+// floating IP (ID, actual IP address, and VM attachment status).
+type HeldFIPSnapshot struct {
+	ID        string
+	IPAddress string
+	Binding   string // "vm", "available", "foreign", "mismatch", "unconfirmed", or "" when fipID is empty
+	Checked   bool
+	Err       error
+}
+
+// Sig returns a stable comparison key for this held floating IP snapshot.
+func (s HeldFIPSnapshot) Sig() string {
+	if s.Binding == "" {
+		return UpdateHeldFIPSig(s.ID, s.IPAddress)
+	}
+	return fmt.Sprintf("update|held|id=%q|ip=%q|bind=%q", s.ID, s.IPAddress, s.Binding)
+}
+
+// MatchesSig reports whether this snapshot matches a previously confirmed
+// held floating IP signature.
+func (s HeldFIPSnapshot) MatchesSig(want string) bool {
+	if want == "" {
+		return true
+	}
+	if strings.Contains(want, "|bind=") {
+		return s.Sig() == want
+	}
+	if s.Binding == "foreign" || s.Binding == "mismatch" {
+		return false
+	}
+	return UpdateHeldFIPSig(s.ID, s.IPAddress) == want
+}
+
+// InspectHeldFIP performs a read-only check of a deployment's held floating IP
+// card (ID, actual IP address, and attachment to vmID) without mutating cloud
+// or local state.
+func (e *Engine) InspectHeldFIP(ctx context.Context, fipID, vmID, fallbackIP string) HeldFIPSnapshot {
+	if fipID == "" {
+		return HeldFIPSnapshot{IPAddress: fallbackIP}
+	}
+	if e.Cloud == nil {
+		return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed"}
+	}
+	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	if e.Auth != nil {
+		tok, err := e.Auth.Token(lctx)
+		if err != nil {
+			return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed", Err: err}
+		}
+		if ts, ok := e.Cloud.(interface{ SetToken(string) }); ok {
+			ts.SetToken(tok.Value)
+		}
+	}
+	f, err := e.Cloud.GetFloatingIP(lctx, fipID)
+	if err != nil || f == nil {
+		return HeldFIPSnapshot{ID: fipID, IPAddress: fallbackIP, Binding: "unconfirmed", Err: err}
+	}
+	if f.ID != "" && f.ID != fipID {
+		return HeldFIPSnapshot{ID: f.ID, IPAddress: f.IPAddress, Binding: "mismatch", Checked: true}
+	}
+	ip := f.IPAddress
+	if ip == "" && vmID != "" {
+		resolved, rerr := e.confirmFIPAddressOnVM(lctx, vmID, fipID, fallbackIP, false)
+		if err, fatal := AsAmbiguousFIPBinding(rerr); fatal {
+			return HeldFIPSnapshot{ID: fipID, Err: err}
+		}
+		if rerr == nil && resolved != "" {
+			ip = resolved
+		}
+	}
+	if ip == "" {
+		ip = fallbackIP
+	}
+	binding := "unconfirmed"
+	var bindErr error
+	switch {
+	case f.OnNATGateway() || strings.HasPrefix(f.State, "error") || f.State == "deleting":
+		binding = "foreign"
+	case f.Available():
+		binding = "available"
+	case vmID != "":
+		owned, foreign, derr := e.fipOwnedByVM(lctx, f, vmID, nil)
+		bindErr = derr
+		switch {
+		case foreign:
+			binding = "foreign"
+		case derr != nil:
+			binding = "unconfirmed"
+		case owned && isConfirmedFIPState(f.State):
+			binding = "vm"
+		default:
+			binding = "unconfirmed"
+		}
+	}
+	return HeldFIPSnapshot{
+		ID:        firstNonEmpty(f.ID, fipID),
+		IPAddress: ip,
+		Binding:   binding,
+		Checked:   true,
+		Err:       bindErr,
+	}
+}
+
+type fipConsentHooksKey struct{}
+
+type fipConsentHooks struct {
+	approvedLostAsk string
+	beforeWrite     func(commitView func(), answered bool) error
+	reloadState     func() error
+}
+
+func withFIPConsentHooks(ctx context.Context, approvedLostAsk string, beforeWrite func(commitView func(), answered bool) error, reloadState func() error) context.Context {
+	return context.WithValue(ctx, fipConsentHooksKey{}, fipConsentHooks{
+		approvedLostAsk: approvedLostAsk,
+		beforeWrite:     beforeWrite,
+		reloadState:     reloadState,
+	})
+}
+
+func fipConsentHooksFrom(ctx context.Context) fipConsentHooks {
+	h, _ := ctx.Value(fipConsentHooksKey{}).(fipConsentHooks)
+	return h
+}
+
+type preWriteCommitError struct {
+	err error
+}
+
+func (e *preWriteCommitError) Error() string { return e.err.Error() }
+func (e *preWriteCommitError) Unwrap() error { return e.err }
+
+func asPreWriteCommitError(err error) (error, bool) {
+	var target *preWriteCommitError
+	if errors.As(err, &target) {
+		return target.err, true
+	}
+	return nil, false
+}
+
+type fipCheckError struct {
+	err error
+}
+
+func (e *fipCheckError) Error() string { return e.err.Error() }
+func (e *fipCheckError) Unwrap() error { return e.err }
+
+func isFIPCheckError(err error) bool {
+	var target *fipCheckError
+	return errors.As(err, &target)
+}
+
+func isAuthLookupErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	r := clerrors.Reason(err)
+	return r == clerrors.CodeAuthRequired || r == clerrors.CodeAuthFailed || r == clerrors.CodeAuthExpired
+}
+
+// A failed list cannot establish that the choice changed after consent.
+func failedFIPLookup(err error) bool {
+	return provision.IsIncompleteList(err) || isAuthLookupErr(err) || clerrors.Reason(err) == clerrors.CodeAPIError
+}
+
+// checkDeployFIPConsent symmetrically verifies that the current floating IP
+// choice and unresolved-receipt prompt (LostFIPAsk) match the consent captured
+// at preview time, refusing unchecked lists when a prior choice was pinned.
+func checkDeployFIPConsent(ctx context.Context, fip BootFIPPreview, approvedLostAsk string) error {
+	if err, fatal := AsAmbiguousFIPBinding(fip.Err); fatal {
+		return err
+	}
+	if !fip.Checked && failedFIPLookup(fip.Err) {
+		return fip.Err
+	}
+	actualAskSig := LostFIPAskSig(fip.Ask)
+	if actualAskSig != approvedLostAsk {
+		if fip.Ask != nil {
+			return askAddress(fip.Ask)
+		}
+		expected, _ := ExpectedFIP(ctx)
+		return &FIPChoiceChangedError{Expected: expected, Actual: fip.Choice()}
+	}
+	if expectedFIP, hasExpected := ExpectedFIP(ctx); hasExpected {
+		if !fip.Checked {
+			return &FIPChoiceChangedError{Expected: expectedFIP, Actual: fip.Choice()}
+		}
+		if actual := fip.Choice(); actual != expectedFIP {
+			return &FIPChoiceChangedError{Expected: expectedFIP, Actual: actual}
+		}
+	}
+	return nil
+}
+
+// LostFIPAskSig returns a stable comparison key for an unresolved
+// lost_floating_ips prompt so deploy preview consent binds to the exact
+// unanswered receipt shown to the caller.
+func LostFIPAskSig(ask *floatingip.AskError) string {
+	if ask == nil {
+		return ""
+	}
+	m := ask.Mark.Stored()
+	return fmt.Sprintf("project=%q|name=%q|id=%q|attempt=%q|vm_id=%q|vm_name=%q",
+		projectscope.Canonical(m.ProjectID), m.Name, m.ID, m.Attempt, m.VMID, m.VMName)
+}
+
+func answerLostFIPMark(sf *state.File, target state.LostFloatingIP) {
+	if sf == nil {
+		return
+	}
+	want := LostFIPAskSig(&floatingip.AskError{Mark: target})
+	for i := range sf.LostFloatingIPs {
+		if !sf.LostFloatingIPs[i].Answered && LostFIPAskSig(&floatingip.AskError{Mark: sf.LostFloatingIPs[i]}) == want {
+			sf.LostFloatingIPs[i].Answered = true
+			return
+		}
+	}
+}
+
+type expectedFIPKey struct{}
+
+// WithExpectedFIP binds ctx to the floating IP choice confirmed at the gate so
+// createBootFIP / giveFloatingIP refuse to send POST if the cloud state drifted
+// between consent and the write.
+func WithExpectedFIP(ctx context.Context, choice FIPChoice) context.Context {
+	return context.WithValue(ctx, expectedFIPKey{}, choice)
+}
+
+// ExpectedFIP returns the floating IP choice confirmed at the gate, if any.
+func ExpectedFIP(ctx context.Context) (FIPChoice, bool) {
+	c, ok := ctx.Value(expectedFIPKey{}).(FIPChoice)
+	return c, ok
+}
+
+// FIPChoiceChangedError reports that the resolved floating IP name, ID, or
+// action (reuse vs create) changed between consent and the write, so no POST
+// was sent and the caller should show an updated preview.
+type FIPChoiceChangedError struct {
+	Expected FIPChoice
+	Actual   FIPChoice
+}
+
+func (e *FIPChoiceChangedError) Error() string {
+	return i18n.Tf("floating IP selection changed after consent (%s -> %s)",
+		"выбор floating IP изменился после согласия (%s -> %s)", e.Expected.Sig(), e.Actual.Sig())
+}
+
+// AsFIPChoiceChanged unwraps FIPChoiceChangedError from err.
+func AsFIPChoiceChanged(err error) (*FIPChoiceChangedError, bool) {
+	var e *FIPChoiceChangedError
+	return e, errors.As(err, &e)
+}
+
+// BootFIPPreview is the read-only preview of the floating IP step for a VM:
+// the floating IP name that execution will reuse or reserve, its cloud ID when
+// reusing an existing address, whether the cloud floating IP list could be
+// verified, whether an existing address is reused, and any unresolved-receipt
+// AskError or lookup error.
+type BootFIPPreview struct {
+	Name     string
+	ID       string
+	Checked  bool
+	Reused   bool
+	Attached bool
+	Foreign  bool
+	Ask      *floatingip.AskError
+	Err      error
+}
+
+// PreviewAction returns the CreatePreview FloatingIPAction for this preview:
+// "attached" when a floating IP is already attached to this VM, "foreign" when
+// the recorded floating IP is bound to another resource, "reuse" when an
+// existing address will be reused, or "" for creating a new floating IP.
+func (p BootFIPPreview) PreviewAction() string {
+	if p.Attached {
+		return "attached"
+	}
+	if p.Foreign {
+		return "foreign"
+	}
+	if p.Reused {
+		return "reuse"
+	}
+	return ""
+}
+
+// Choice returns the FIPChoice corresponding to this preview.
+func (p BootFIPPreview) Choice() FIPChoice {
+	return FIPChoice{Name: p.Name, ID: p.ID, Reused: p.Reused, Attached: p.Attached, Foreign: p.Foreign}
+}
+
+// Sig returns the comparison signature for this floating IP preview.
+func (p BootFIPPreview) Sig() string {
+	if !p.Checked && p.Err != nil {
+		return fmt.Sprintf("action=unchecked|id=%q|name=%q", p.ID, p.Name)
+	}
+	return p.Choice().Sig()
+}
+
+// InspectBootFIP previews the boot floating IP step for vmName without
+// mutating sf or the cloud: it returns the real name of an existing address
+// that Settle or leftBootFIP will reuse, or the next free deterministic name
+// (floatingip.FreeName), together with whether the cloud list was checked and
+// any unresolved-receipt AskError.
+func (e *Engine) InspectBootFIP(ctx context.Context, projectID, receiptProject, vmName string, sf *state.File) BootFIPPreview {
+	base := provision.DefaultBootFIPName(vmName)
+	var fips []*provision.FloatingIP
+	checked := false
+	var lookupErr error
+	if projectID != "" && e.Cloud != nil {
+		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+		authed := e.Auth == nil
+		if e.Auth != nil {
+			tok, err := e.Auth.Token(lctx)
+			if err != nil {
+				lookupErr = err
+			} else {
+				e.Cloud.SetToken(tok.Value)
+				authed = true
+			}
+		}
+		if authed {
+			list, err := e.Cloud.ListFloatingIPs(lctx, projectID)
+			if err != nil {
+				lookupErr = err
+			} else {
+				fips = list
+				checked = true
+			}
+		}
+		cancel()
+	}
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, "", floatingip.Free); f != nil {
+		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true}
+	} else if ask != nil {
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
+	}
+	if checked {
+		if f := leftBootFIPIn(fips, receiptProject, vmName, sf); f != nil {
+			return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true}
+		}
+	}
+	return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Err: lookupErr}
+}
+
+// InspectVMFloatingIP previews the post-boot floating IP step for an already
+// recorded VM (continuing a creating VM in provision or updating a VM without
+// a public IP in deploy): it checks the recorded FIP ID, any already-attached
+// floating IP on the VM, local receipts, and the project's floating IP list
+// using the same rule as giveFloatingIP.
+func (e *Engine) InspectVMFloatingIP(ctx context.Context, projectID, receiptProject, vmID, vmName, recordedFIPID string, sf *state.File) BootFIPPreview {
+	return e.InspectVMFloatingIPWithBase(ctx, projectID, receiptProject, vmID, vmName, recordedFIPID, "", sf)
+}
+
+// InspectVMFloatingIPWithBase is InspectVMFloatingIP with an optional planned
+// base name (such as the boot FIP base name preserved from an earlier preview
+// whose upfront reserve was refused before wait=false / call budget).
+func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, receiptProject, vmID, vmName, recordedFIPID, fipBase string, sf *state.File) BootFIPPreview {
+	base := fipBase
+	if base == "" {
+		base = fipName(vmID)
+	}
+	var fips []*provision.FloatingIP
+	var detail *provision.VMDetail
+	var recorded *provision.FloatingIP
+	var detailErr, lookupErr error
+	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
+	checked := false
+	if projectID != "" && e.Cloud != nil {
+		if e.Auth != nil {
+			tok, err := e.Auth.Token(lctx)
+			if err != nil {
+				lookupErr = err
+			} else {
+				e.Cloud.SetToken(tok.Value)
+			}
+		}
+		if lookupErr == nil {
+			fips, lookupErr = e.Cloud.ListFloatingIPs(lctx, projectID)
+			if provision.IsIncompleteList(lookupErr) || clerrors.Reason(lookupErr) == clerrors.CodeAPIError {
+				// Bind consent to the unchecked choice without using partial
+				// cloud data. A later successful read may pick another name.
+				if recordedFIPID != "" {
+					return BootFIPPreview{ID: recordedFIPID, Err: lookupErr}
+				}
+				return BootFIPPreview{Name: floatingip.FreeName(sf, nil, receiptProject, base), Err: lookupErr}
+			}
+			checked = lookupErr == nil
+			if vmID != "" {
+				detail, detailErr = e.CheckedVMDetail(lctx, vmID)
+				if provision.IsVMIDMismatch(detailErr) {
+					return BootFIPPreview{Err: detailErr}
+				}
+			}
+			if recordedFIPID != "" {
+				f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID)
+				if err != nil {
+					return BootFIPPreview{ID: recordedFIPID, Err: err}
+				}
+				if f == nil || f.ID != recordedFIPID {
+					return BootFIPPreview{ID: recordedFIPID, Err: floatingip.CardContradictionErr(f, vmID)}
+				}
+				recorded = f
+			}
+		}
+	}
+	binding, err := resolveVMBoundFIP(lctx, e.Cloud, detail, vmID, fips, recorded)
+	if err != nil {
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Err: err}
+	}
+	if recordedFIPID != "" {
+		if recorded == nil || detailErr != nil {
+			return BootFIPPreview{ID: recordedFIPID, Err: errors.Join(lookupErr, detailErr)}
+		}
+		return BootFIPPreview{Name: recorded.Name, ID: recorded.ID, Checked: true, Reused: true,
+			Attached: binding.CardBoundToTarget(recorded, vmID), Foreign: binding.CardBoundToOther(recorded, vmID)}
+	}
+	if vmID != "" && detailErr != nil {
+		checked = false
+		if lookupErr == nil {
+			lookupErr = detailErr
+		}
+	}
+	matchIDs := binding.MatchIDs(vmID)
+	own := floatingip.FreeOrOf(matchIDs...)
+	if f, ask := floatingip.PeekSettle(fips, sf, receiptProject, vmName, vmID, own); f != nil {
+		if vmID != "" && detailErr != nil {
+			return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: false, Reused: false, Err: lookupErr}
+		}
+		return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: checked, Reused: true, Attached: f.BoundToAny(matchIDs...)}
+	} else if ask != nil {
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Ask: ask, Err: lookupErr}
+	}
+	if binding.Attached != nil {
+		if vmID != "" && detailErr != nil {
+			return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: false, Reused: false, Err: lookupErr}
+		}
+		return BootFIPPreview{Name: binding.Attached.Name, ID: binding.Attached.ID, Checked: checked, Reused: true, Attached: true}
+	}
+	return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Checked: checked, Err: lookupErr}
 }
 
 // zoneOfPreview is the zone ref names (ResolveZoneRef), read within the

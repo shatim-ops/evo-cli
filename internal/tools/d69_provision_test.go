@@ -198,3 +198,94 @@ func TestD69_ProvisionAdoptsByTheRecordedIDNotTheName(t *testing.T) {
 		}
 	}
 }
+
+func TestD69_ProvisionPreviewTokenExcludedFromNextArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		explicit  string
+		stateless bool
+	}{
+		{name: "named_stateful", explicit: "web", stateless: false},
+		{name: "unnamed_stateful", explicit: "", stateless: false},
+		{name: "named_stateless", explicit: "web", stateless: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud, _, r := provisionWorld(t)
+			ctxFor := func(step string) context.Context {
+				if tc.stateless {
+					return WithClientScope(context.Background(), "http:stateless:prov-"+tc.name+"-"+step)
+				}
+				return context.Background()
+			}
+
+			// 1. Preview provision -> must return confirmation_required + preview_token.
+			previewArgs := map[string]any{}
+			if tc.explicit != "" {
+				previewArgs["name"] = tc.explicit
+			}
+			prevText, prevErr := r.handlers["provision"](ctxFor("preview"), previewArgs)
+			prev := decode(t, prevText)
+			tok, _ := prev["preview_token"].(string)
+			if !prevErr || prev["status"] != "confirmation_required" || tok == "" {
+				t.Fatalf("preview: isErr=%v text=%s, want confirmation_required with preview_token", prevErr, prevText)
+			}
+
+			// 2. Confirm with preview_token and wait=false -> status=creating with next_args.
+			confirmArgs := map[string]any{
+				"confirmed":     true,
+				"preview_token": tok,
+				"wait":          false,
+			}
+			if tc.explicit != "" {
+				confirmArgs["name"] = tc.explicit
+			}
+			createText, createErr := r.handlers["provision"](ctxFor("create"), confirmArgs)
+			created := decode(t, createText)
+			vmID, _ := created["vm_id"].(string)
+			if createErr || created["status"] != "creating" || vmID == "" {
+				t.Fatalf("confirm with wait=false: isErr=%v text=%s, want status=creating with vm_id", createErr, createText)
+			}
+			if created["next_tool"] != "provision" {
+				t.Fatalf("next_tool = %v, want provision: %s", created["next_tool"], createText)
+			}
+			nextArgs, ok := created["next_args"].(map[string]any)
+			if !ok {
+				t.Fatalf("missing next_args: %s", createText)
+			}
+			if _, hasTok := nextArgs["preview_token"]; hasTok {
+				t.Fatalf("next_args leaked spent preview_token: %v", nextArgs)
+			}
+			if _, hasPID := nextArgs["preview_id"]; hasPID {
+				t.Fatalf("next_args leaked preview_id: %v", nextArgs)
+			}
+			if nextArgs["vm_id"] != vmID || nextArgs["confirmed"] != true {
+				t.Fatalf("next_args missing vm_id/confirmed binding: %v", nextArgs)
+			}
+
+			// Make the VM active in the cloud and replay next_args verbatim (no edits).
+			cloud.mu.Lock()
+			cloud.slow = false
+			for i := range cloud.vms {
+				if cloud.vms[i].ID == vmID {
+					cloud.vms[i].Status = "active"
+				}
+			}
+			cloud.mu.Unlock()
+
+			doneText, doneErr := r.handlers["provision"](ctxFor("continue"), nextArgs)
+			done := decode(t, doneText)
+			if doneErr || done["status"] != "ok" || done["vm_id"] != vmID {
+				t.Fatalf("continuing via next_args failed (false confirmation_required or error): isErr=%v text=%s", doneErr, doneText)
+			}
+			vmCreates := 0
+			for _, c := range cloud.callLog() {
+				if c == "CreateVM" {
+					vmCreates++
+				}
+			}
+			if vmCreates != 1 {
+				t.Fatalf("CreateVM calls = %d, want 1 (must continue original VM without duplicating): calls=%v", vmCreates, cloud.callLog())
+			}
+		})
+	}
+}

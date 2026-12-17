@@ -226,15 +226,16 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 		}
 		sf := &state.File{Version: 1}
 		sf.UpsertDeployment(state.DeploymentRecord{
-			ID:           vmID,
-			VMID:         vmID,
-			VMName:       "web",
-			ProjectID:    projA,
-			VMIP:         ipA,
-			FloatingIPID: fipA,
-			Status:       "running",
-			CreatedAt:    time.Now(),
-			UpdatedAt:    time.Now(),
+			ID:              vmID,
+			VMID:            vmID,
+			VMName:          "web",
+			ProjectID:       projA,
+			VMIP:            ipA,
+			FloatingIPID:    fipA,
+			FloatingIPOwned: true,
+			Status:          "running",
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
 		})
 		if err := state.Write(state.DefaultPath(root), sf); err != nil {
 			t.Fatal(err)
@@ -261,7 +262,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					AvailabilityZone:     &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 				}}
 				cloud.fipsByProject[projA] = []*provision.FloatingIP{
-					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 				}
 				cloud.ifacesByProject[projA] = []*provision.Interface{
 					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
@@ -306,7 +307,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 				}}
 				cloud.fipsByProject[projA] = []*provision.FloatingIP{
-					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 				}
 				cloud.ifacesByProject[projA] = []*provision.Interface{
@@ -419,7 +420,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					AvailabilityZone:     &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 				}}
 				cloud.fipsByProject[projA] = []*provision.FloatingIP{
-					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 				}
 				cloud.ifacesByProject[projA] = []*provision.Interface{
 					{ID: ifA, VM: &provision.InterfaceVM{ID: vmID}},
@@ -494,7 +495,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 				}}
 				cloud.fipsByProject[projA] = []*provision.FloatingIP{
-					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 				}
 				cloud.ifacesByProject[projA] = []*provision.Interface{
@@ -601,7 +602,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 				}}
 				cloud.fipsByProject[projA] = []*provision.FloatingIP{
-					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 				}
 				cloud.ifacesByProject[projA] = []*provision.Interface{
@@ -680,7 +681,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 				}}
 				cloud.fipsByProject[projA] = []*provision.FloatingIP{
-					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 				}
 				cloud.ifacesByProject[projA] = []*provision.Interface{
@@ -775,7 +776,7 @@ func TestStackDestroy_CleanupPendingFIPScenarios(t *testing.T) {
 					AvailabilityZone: &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 				}}
 				cloud.fipsByProject[projA] = []*provision.FloatingIP{
-					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+					{ID: fipA, Name: "evo-web", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 					{ID: fipB, Name: "user-reserved-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 				}
 				cloud.ifacesByProject[projA] = []*provision.Interface{

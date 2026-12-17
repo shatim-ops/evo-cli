@@ -88,22 +88,26 @@ type Engine struct {
 // compose hash, and side-effect parameters shown in the preview so Deploy can
 // re-verify them under state.Lock before any cloud write, SSH connect, or upload.
 type DeployTarget struct {
-	ProjectID       string
-	Action          string // "create" or "update"
-	VMID            string // approved VM UUID when Action == "update"
-	VMName          string // approved planned VM name when Action == "create"
-	Attempt         string // pending deployAttempt description when Action == "update" from a receipt
-	ComposeHash     string // SHA-256 hash of the compose file shown at preview
-	Cidr            string // canonical port-rule source CIDR approved at preview (sgrules.Source)
-	Flavor          string // approved flavor for create
-	Region          string // approved region/zone for create
-	Image           string // approved image name for create
-	ImageID         string // approved image UUID for create
-	DiskSize        int    // approved boot disk size (GB) for create
-	SecurityGroup   string // approved configured security_group for create
-	SubnetID        string // approved effective subnet UUID resolved at preview for create
-	SecurityGroupID string // approved effective security group UUID resolved at preview for create
-	Force           bool   // approved force-redeploy flag
+	ProjectID           string
+	Action              string // "create" or "update"
+	VMID                string // approved VM UUID when Action == "update"
+	VMName              string // approved planned VM name when Action == "create"
+	Attempt             string // pending deployAttempt description when Action == "update" from a receipt
+	AttemptFloatingIPID string // held floating_ip_id from pending deployAttempt receipt (when Attempt != "")
+	AttemptFloatingIP   string // held floating_ip address from pending deployAttempt receipt (when Attempt != "")
+	ComposeHash         string // SHA-256 hash of the compose file shown at preview
+	Cidr                string // canonical port-rule source CIDR approved at preview (sgrules.Source)
+	Flavor              string // approved flavor for create
+	Region              string // approved region/zone for create
+	Image               string // approved image name for create
+	ImageID             string // approved image UUID for create
+	DiskSize            int    // approved boot disk size (GB) for create
+	SecurityGroup       string // approved configured security_group for create
+	SubnetID            string // approved effective subnet UUID resolved at preview for create
+	SecurityGroupID     string // approved effective security group UUID resolved at preview for create
+	Force               bool   // approved force-redeploy flag
+	FIPSig              string // approved floating IP state/choice signature from preview
+	LostFIPAsk          string // approved unanswered lost_floating_ips prompt signature from preview
 }
 
 // DeployResult identifies the VM this call created, updated or found unchanged.
@@ -141,6 +145,13 @@ type DeployOptions struct {
 	// is the engine's words for an update of the existing VM, nil for a new
 	// VM, whose preview the tool makes itself.
 	Gate func(ctx context.Context, redeploy *confirm.Preview) (bool, error)
+	// GateExpectedFIP, when non-nil, carries the floating IP choice displayed
+	// by Gate so createBootFIP / recoverFloatingIP verify it right before POST.
+	GateExpectedFIP *FIPChoice
+	// GateExpectedTarget, when non-nil, carries the DeployTarget displayed by
+	// Gate so Deploy re-verifies pending receipts and held floating IPs under
+	// state.Lock right after interactive confirmation before committing state.
+	GateExpectedTarget *DeployTarget
 	// Until bounds the waits of deploy for the cloud and the VM (D69: the
 	// budget of an MCP call); zero, the CLI: none. Past it, Deploy returns
 	// *InProgress with what goes on, and the stages on the VM go on.

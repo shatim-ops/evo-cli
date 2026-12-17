@@ -821,6 +821,7 @@ var parityAnswers = map[string]string{
 // is no {id} and no :action, TestParityWorld_EmptyListsAreLists).
 var parityEmptyLists = map[string]string{
 	"GET certificatemanager.api.cloud.ru/v1/certificate":         "no certificate yet: cert_import and cert_issue_le names are free",
+	"GET compute.api.cloud.ru/api/v1/floating-ips":               "no allocated addresses: deploy can select a free floating IP name",
 	"GET compute.api.cloud.ru/api/v1/images":                     "no private image: image_create's name is free, image_list empty",
 	"GET compute.api.cloud.ru/api/v1/security-groups/{id}/rules": "a group without rules: open_ports adds them all",
 	"GET organization.api.cloud.ru/v3/quotas/resourceTypes":      "no quota types: rows keep their codes",

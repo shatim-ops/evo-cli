@@ -174,6 +174,14 @@ func TestStatus_JSONCloudFields(t *testing.T) {
 					t.Errorf("%v", got)
 				}
 			}},
+		{"different VM", func(context.Context, string) (*provision.VM, error) {
+			return &provision.VM{ID: "vm-2", Name: "foreign", Status: "stopped"}, nil
+		}, StatusOptions{}, func(t *testing.T, got map[string]any) {
+			if got["cloud_checked"] != false || got["cloud_reason"] != clerrors.CodeAPIError ||
+				got["cloud_state"] != nil || got["vm_name"] != nil {
+				t.Errorf("%v", got)
+			}
+		}},
 		{"404", func(context.Context, string) (*provision.VM, error) {
 			return nil, clerrors.New(clerrors.CodeVMNotFound, "resource not found", "")
 		}, StatusOptions{}, func(t *testing.T, got map[string]any) {

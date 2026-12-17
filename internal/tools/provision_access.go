@@ -46,12 +46,44 @@ func (a provisionAccess) fields(out map[string]any) map[string]any {
 	return out
 }
 
+// fileFields publishes only the relative access_file path (never the raw
+// password), for answers such as confirmation_required where raw credentials
+// must not appear in preview output.
+func (a provisionAccess) fileFields(out map[string]any) map[string]any {
+	if path := config.VMAccessPath(a.fileID); path != "" {
+		out["access_file"] = path
+		out["access_file_note"] = accessFileNote()
+	}
+	return out
+}
+
 func (a provisionAccess) note() string {
 	if a.password != "" {
+		if path := config.VMAccessPath(a.fileID); path != "" {
+			return i18n.Tf(
+				" The VM password is in this answer (password) and also backed up locally in %s (relative to the evo configuration directory) until setup completes.",
+				" Пароль ВМ есть в этом ответе (password) и временно продублирован в локальном файле %s (относительно каталога настроек evo) до завершения настройки.",
+				path,
+			)
+		}
 		return i18n.T(" The VM password is in this answer only (password): give it to the user now, evo keeps it nowhere.",
 			" Пароль ВМ есть только в этом ответе (password): сохраните его сейчас — evo нигде его не хранит.")
 	}
 	return ""
+}
+
+// needPersonalAccessFile reports whether a personal CLI call creating a VM with
+// a public IP must persist a local 0600 vm-access backup before POST /vms so a
+// late floating IP collision reconfirmation never leaves the owner locked out.
+// When the VM has no SSH key, password-file protection is mandatory on every
+// platform (failing closed before POST /vms on platforms without owner-only
+// file permissions). When the VM also receives an SSH key, backup is enabled on
+// platforms that support vm-access files.
+func needPersonalAccessFile(hasPublicIP, isCLI, hasSSHKey bool) bool {
+	if !hasPublicIP || !isCLI {
+		return false
+	}
+	return !hasSSHKey || config.VMAccessSupported()
 }
 
 func accessFileNote() string {

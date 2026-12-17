@@ -671,21 +671,23 @@ func TestPersistPlanContinuationLocked_SaveFailure(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				var blockOnce sync.Once
+				var detailReads int
 				cloud := &saveFailurePlanCloud{
 					CloudAPI: &faultCloud{},
 					vmID:     vmA,
 					vmName:   plan.VM.Name,
 					vmDesc:   "evo-vm-save-fail",
 					onGetDetail: func() {
-						blockOnce.Do(func() {
+						detailReads++
+						// The first read now belongs to the read-only preview.
+						if detailReads == 2 {
 							// Replace plan file with a non-empty directory after
 							// LockApply and reloadPlanLocked have succeeded so
 							// deployplan.Save fails cross-platform on rename.
 							_ = os.Remove(planPath)
 							_ = os.Mkdir(planPath, 0o700)
 							_ = os.WriteFile(filepath.Join(planPath, "keep"), []byte("x"), 0o600)
-						})
+						}
 					},
 				}
 

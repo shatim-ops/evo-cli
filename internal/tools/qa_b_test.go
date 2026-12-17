@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -65,6 +64,7 @@ func TestQAB_RecordDeployment_KeepsFloatingIPOfOldRecord(t *testing.T) {
 type foreignVMCloud struct {
 	provision.CloudAPI
 	fipName        string
+	fipDesc        string
 	boundVM        bool
 	gone           bool
 	released       string
@@ -104,10 +104,11 @@ func (c *foreignVMCloud) ListFloatingIPs(context.Context, string) ([]*provision.
 		return nil, nil
 	}
 	fip := &provision.FloatingIP{
-		ID:        "fip-user",
-		Name:      c.fipName,
-		IPAddress: "198.51.100.7",
-		State:     "in_use",
+		ID:          "fip-user",
+		Name:        c.fipName,
+		Description: c.fipDesc,
+		IPAddress:   "198.51.100.7",
+		State:       "in_use",
 	}
 	if c.boundVM && !c.gone {
 		fip.VM = json.RawMessage(`{"id":"0000a1a1-0000-4000-8000-000000000009","name":"user-vm"}`)
@@ -120,7 +121,7 @@ func (c *foreignVMCloud) GetFloatingIP(_ context.Context, id string) (*provision
 	if id == c.released {
 		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 	}
-	return &provision.FloatingIP{ID: id}, nil
+	return &provision.FloatingIP{ID: id, Name: c.fipName, Description: c.fipDesc, IPAddress: "198.51.100.7"}, nil
 }
 func (c *foreignVMCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
 	c.deleteFIPCalls++
@@ -134,30 +135,72 @@ func (c *foreignVMCloud) DeleteFloatingIP(_ context.Context, id, _ string) error
 // Без подтверждённой привязки адрес не удаляется (в т.ч. при release_ip=true),
 // квитанция сохраняется и ответ содержит cleanup_pending=true.
 func TestQAB_DestroyTargeted_ForeignVMFloatingIP(t *testing.T) {
+	const vmID = "0000a1a1-0000-4000-8000-000000000009"
 	for _, tc := range []struct {
-		name    string
-		fipName string
-		release any
-		want    string
+		name        string
+		fipName     string
+		fipDesc     string
+		release     any
+		recordFIPID string
+		receipt     *state.LostFloatingIP
+		want        string
+		wantCalls   int
 	}{
-		{"confirmed binding static IP kept by default", "my-static-ip", nil, ""},
-		{"confirmed binding evo IP released by default", "user-vm-fip", nil, "fip-user"},
-		{"confirmed binding static IP released with release_ip=true", "my-static-ip", true, "fip-user"},
+		{name: "user_static", fipName: "my-static-ip", want: "", wantCalls: 0},
+		{name: "user_r1_unrecorded", fipName: "user-vm-fip-r1", want: "", wantCalls: 0},
+		{name: "user_vmid_r1_unrecorded", fipName: "fip-" + vmID + "-r1", want: "", wantCalls: 0},
+		{name: "evo_base", fipName: "user-vm-fip", want: "fip-user", wantCalls: 1},
+		{name: "user_static_explicit", fipName: "my-static-ip", release: true, want: "fip-user", wantCalls: 1},
+		{name: "user_r1_explicit", fipName: "user-vm-fip-r1", release: true, want: "fip-user", wantCalls: 1},
+		{name: "evo_r1_recorded_id", fipName: "user-vm-fip-r1", recordFIPID: "fip-user", want: "fip-user", wantCalls: 1},
+		{
+			name:    "evo_r1_confirmed_receipt",
+			fipName: "user-vm-fip-r1",
+			fipDesc: "evo-fip-confirmed-attempt",
+			receipt: &state.LostFloatingIP{
+				Name:      "user-vm-fip-r1",
+				Attempt:   "evo-fip-confirmed-attempt",
+				ProjectID: "p",
+				VMName:    "user-vm",
+				VMID:      vmID,
+			},
+			want:      "fip-user",
+			wantCalls: 1,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cloud := &foreignVMCloud{fipName: tc.fipName, boundVM: true}
-			r := qaBRegistry(t, cloud, t.TempDir())
-			preview, _ := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": "0000a1a1-0000-4000-8000-000000000009"})
-			if !strings.Contains(preview, "release_ip=true") {
+			cloud := &foreignVMCloud{fipName: tc.fipName, fipDesc: tc.fipDesc, boundVM: true}
+			dir := t.TempDir()
+			if tc.recordFIPID != "" {
+				writeRecords(t, dir, state.DeploymentRecord{
+					ID:           vmID,
+					VMID:         vmID,
+					VMName:       "user-vm",
+					ProjectID:    "p",
+					VMIP:         "198.51.100.7",
+					FloatingIPID: tc.recordFIPID,
+					Status:       "running",
+				})
+			}
+			if tc.receipt != nil {
+				sf := &state.File{LostFloatingIPs: []state.LostFloatingIP{*tc.receipt}}
+				if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := qaBRegistry(t, cloud, dir)
+			preview, _ := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID})
+			if tc.recordFIPID == "" && !strings.Contains(preview, "release_ip=true") {
 				t.Fatalf("превью не говорит о floating IP: %s", preview)
 			}
-			args := map[string]any{"vm_id": "0000a1a1-0000-4000-8000-000000000009", "confirmed": true}
+			args := map[string]any{"vm_id": vmID, "confirmed": true}
 			if tc.release != nil {
 				args["release_ip"] = tc.release
 			}
 			text, isErr := r.handlers["destroy"](context.Background(), args)
-			if isErr || cloud.released != tc.want {
-				t.Errorf("%s release_ip=%v: освобождён %q, ждали %q; ответ %s", tc.fipName, tc.release, cloud.released, tc.want, text)
+			if isErr || cloud.released != tc.want || cloud.deleteFIPCalls != tc.wantCalls {
+				t.Errorf("%s release_ip=%v: освобождён %q (вызовов DeleteFloatingIP=%d), ждали %q (%d); ответ %s",
+					tc.fipName, tc.release, cloud.released, cloud.deleteFIPCalls, tc.want, tc.wantCalls, text)
 			}
 			if tc.want == "" && !strings.Contains(text, "kept") {
 				t.Errorf("ответ не говорит, что адрес оставлен: %s", text)
@@ -267,7 +310,7 @@ func TestQAB_DeployApply_TimeoutGivesPassword(t *testing.T) {
 			t.Fatal(err)
 		}
 		text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
-		if runtime.GOOS == "windows" {
+		if !config.VMAccessSupported() {
 			if !isErr || !strings.Contains(text, "CONFIG_INVALID") || cloud.lastPassword != "" ||
 				strings.Contains(text, `"password"`) || strings.Contains(text, `"access_file"`) {
 				t.Fatalf("ожидался отказ CONFIG_INVALID на Windows до создания ВМ: %s", text)

@@ -6,7 +6,6 @@ package tools
 
 import (
 	"context"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -47,7 +46,7 @@ func TestStackVMAccessAfterLostReply(t *testing.T) {
 }
 
 func checkLostStackVM(t *testing.T, wantFile bool) {
-	if wantFile && runtime.GOOS == "windows" {
+	if wantFile && !config.VMAccessSupported() {
 		t.Skip("local password files require Unix permissions")
 	}
 	stackHome(t)

@@ -134,7 +134,7 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 		vmID = vm.ID
 	}
 
-	det, err := eng.Cloud.GetVMDetail(ctx, vmID)
+	det, err := eng.CheckedVMDetail(ctx, vmID)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -169,7 +169,7 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 	if img := vmImage(det); img != nil {
 		out["image"] = img
 	}
-	missing := vmCardNetwork(ctx, eng, det, ifaces, out, boolArg(args, "light", false), diagnose)
+	missing := vmCardNetwork(ctx, eng, vmID, det, ifaces, out, boolArg(args, "light", false), diagnose)
 	if det.Flavor != nil && det.Flavor.ID != "" {
 		out["flavor_id"] = det.Flavor.ID
 	} else {
@@ -187,7 +187,7 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 }
 
 // vmCardNetwork adds details that need reads beyond the VM card.
-func vmCardNetwork(ctx context.Context, eng *engine.Engine, det *provision.VMDetail, ifaces []map[string]any, out map[string]any, light, diagnose bool) []map[string]any {
+func vmCardNetwork(ctx context.Context, eng *engine.Engine, vmID string, det *provision.VMDetail, ifaces []map[string]any, out map[string]any, light, diagnose bool) []map[string]any {
 	var missing []map[string]any
 	if light {
 		for _, field := range []string{"security_groups", "subnet", "allowed_address_pairs"} {
@@ -197,7 +197,8 @@ func vmCardNetwork(ctx context.Context, eng *engine.Engine, det *provision.VMDet
 		return missing
 	}
 
-	listed, err := vmInterfaces(ctx, eng, det.ID, !diagnose)
+	// Scope the lookup to the request even if a partial card omits its ID.
+	listed, err := vmInterfaces(ctx, eng, vmID, !diagnose)
 	if err != nil {
 		missing = append(missing, notChecked("interfaces", err))
 	} else {
@@ -346,7 +347,7 @@ func (s *Registry) handleVMConsole(ctx context.Context, args map[string]any) (st
 		}
 		id = vm.ID
 	}
-	det, err := eng.Cloud.GetVMDetail(ctx, id)
+	det, err := eng.CheckedVMDetail(ctx, id)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -402,7 +403,7 @@ func vmImage(det *provision.VMDetail) any {
 // vmImageByID reads the image of VM id from its card: the filter «images»
 // of vm_list (listFilter.card).
 func vmImageByID(ctx context.Context, eng *engine.Engine, id string) (any, error) {
-	det, err := eng.Cloud.GetVMDetail(ctx, id)
+	det, err := eng.CheckedVMDetail(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -608,7 +609,7 @@ func (s *Registry) planVMPower(tool string) Planner {
 			}
 			id = found.ID
 		}
-		vm, err := eng.Cloud.GetVMDetail(ctx, id)
+		vm, err := eng.CheckedVMDetail(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -715,10 +716,9 @@ func (s *Registry) vmPowerRefused(ctx context.Context, eng *engine.Engine, tool 
 	if ctx.Err() != nil {
 		return errResult(cause), true
 	}
-	now, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
+	now, err := eng.CheckedVMDetail(ctx, vm.ID)
 	if err != nil {
-		var ce *clierrors.CLIError
-		if errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
+		if terminalVMReadError(err) {
 			return errResult(err), true
 		}
 		return errResult(cause), true
@@ -899,7 +899,9 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 		return toJSON(ans), false
 	}
 	// The VM as it is after the transition: its address may have changed.
-	if now, err := eng.Cloud.GetVMDetail(ctx, vm.ID); err == nil {
+	if now, err := eng.CheckedVMDetail(ctx, vm.ID); provision.IsVMIDMismatch(err) {
+		return errResult(err), true
+	} else if err == nil {
 		vm = now
 	}
 	ans := vmAnswer(vm, act.done, act.to)
@@ -913,16 +915,20 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 	return toJSON(ans), false
 }
 
+// A missing VM or a different VM cannot confirm a power or resize transition.
+func terminalVMReadError(err error) bool {
+	return provision.IsVMIDMismatch(err) || clierrors.Reason(err) == clierrors.CodeVMNotFound
+}
+
 // waitVM polls the state of vm until done ends the wait (waitState),
 // saying each state it passes.
 func (s *Registry) waitVM(ctx context.Context, eng *engine.Engine, vm *provision.VMDetail, limit time.Duration,
 	done func(state string) (bool, error)) (last string, timedOut time.Duration, atLimit bool, reads waitReads, err error) {
 	return waitState(ctx, eng, limit,
 		func(ctx context.Context) (string, bool, error) {
-			d, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
-			var ce *clierrors.CLIError
+			d, err := eng.CheckedVMDetail(ctx, vm.ID)
 			switch {
-			case errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
+			case terminalVMReadError(err):
 				// The VM was deleted while the call waited: not found, not
 				// «still starting» (П6; audit of the reference, Н2).
 				return "", false, err
@@ -1022,7 +1028,7 @@ func (s *Registry) planVMResize() Planner {
 			}
 			id = found.ID
 		}
-		vm, err := eng.Cloud.GetVMDetail(ctx, id)
+		vm, err := eng.CheckedVMDetail(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -1261,10 +1267,9 @@ func (s *Registry) vmResizeRefused(ctx context.Context, eng *engine.Engine, vm *
 	if ctx.Err() != nil {
 		return errResult(cause), true
 	}
-	now, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
+	now, err := eng.CheckedVMDetail(ctx, vm.ID)
 	if err != nil {
-		var ce *clierrors.CLIError
-		if errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
+		if terminalVMReadError(err) {
 			return errResult(err), true
 		}
 		return errResult(cause), true
@@ -1414,10 +1419,9 @@ func (s *Registry) waitVMDetail(ctx context.Context, eng *engine.Engine, vm *pro
 	cur := vm
 	_, timedOut, atLimit, reads, err = waitState(ctx, eng, limit,
 		func(ctx context.Context) (string, bool, error) {
-			d, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
-			var ce *clierrors.CLIError
+			d, err := eng.CheckedVMDetail(ctx, vm.ID)
 			switch {
-			case errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
+			case terminalVMReadError(err):
 				return "", false, err
 			case err != nil:
 				return "", false, nil

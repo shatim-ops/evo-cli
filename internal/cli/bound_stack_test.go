@@ -567,6 +567,9 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 							t.Errorf("request used another project: %s", r.URL)
 							return consentJSON(http.StatusBadRequest, "{}"), nil
 						}
+						if eng.Config.ProjectID == project && tc.first == visible && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+target {
+							return consentJSON(http.StatusOK, `{"id":"`+target+`","name":"private-vm","state":"running"}`), nil
+						}
 						if eng.Config.ProjectID == project && r.Method == http.MethodGet && replacing {
 							switch r.URL.Path {
 							case "/api/v1/security-groups":
@@ -578,8 +581,6 @@ func TestStackDestroyRequiresVMAbsence(t *testing.T) {
 								return consentJSON(http.StatusOK, "[]"), nil
 							case "/api/v1/floating-ips", "/api/v1/interfaces":
 								return consentJSON(http.StatusOK, "[]"), nil
-							case "/api/v1/vms/" + target:
-								return consentJSON(http.StatusOK, `{"id":"`+target+`","name":"private-vm","state":"running"}`), nil
 							}
 						}
 						if eng.Config.ProjectID != project || r.URL.Query().Get("project_id") != project || r.Method != http.MethodGet || r.URL.Path != "/api/v1/vms" {

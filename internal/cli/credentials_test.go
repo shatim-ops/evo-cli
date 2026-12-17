@@ -163,6 +163,8 @@ func newProcess() {
 	warnedMu.Unlock()
 }
 
+var runCLIDir string
+
 type cliStdio struct {
 	dir             string
 	in, out, errOut *os.File

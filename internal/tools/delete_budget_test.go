@@ -71,7 +71,11 @@ func (c *destroyBudgetCloud) DeleteVMInProject(ctx context.Context, _, _ string)
 	return c.deleteErr
 }
 
-func (c *destroyBudgetCloud) GetVM(ctx context.Context, _ string) (*provision.VM, error) {
+func (c *destroyBudgetCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	// The delays and counters below model polling after DELETE.
+	if c.deleteCalls == 0 {
+		return c.targetCloud.GetVM(ctx, id)
+	}
 	c.getCalls++
 	if c.onGet != nil {
 		return c.onGet(ctx)
@@ -102,13 +106,14 @@ func destroyBudgetRegistry(t *testing.T, cloud provision.CloudAPI, budget time.D
 	dir := t.TempDir()
 	sf := &state.File{Version: 1}
 	sf.UpsertDeployment(state.DeploymentRecord{
-		ID:           destroyBudgetVMID,
-		VMID:         destroyBudgetVMID,
-		VMName:       "web",
-		VMIP:         "203.0.113.5",
-		FloatingIPID: "fip-1",
-		ProjectID:    "p",
-		Status:       "running",
+		ID:              destroyBudgetVMID,
+		VMID:            destroyBudgetVMID,
+		VMName:          "web",
+		VMIP:            "203.0.113.5",
+		FloatingIPID:    "fip-1",
+		FloatingIPOwned: true,
+		ProjectID:       "p",
+		Status:          "running",
 	})
 	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 		t.Fatal(err)

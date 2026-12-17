@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -154,12 +155,45 @@ type Plan struct {
 	// one — a person said yes to one more while the first may still come
 	// (floatingip.NameFor). Not saved: the folder's state tells it.
 	FloatingIPName string `json:"-"`
+	// RecordedFIPID, when set, is the evo-owned floating IP resource ID already
+	// recorded in local state for this plan's VM from an earlier apply whose
+	// address or attachment was still pending: Apply checks and finishes this
+	// resource instead of sending a second POST /floating-ips. RecordedFIPVMID
+	// binds that ID to the VM recorded under this plan so another VM cannot
+	// inherit it. RecordedFIPOwned records whether local state carries explicit
+	// evo provenance proof for RecordedFIPID.
+	RecordedFIPID              string `json:"-"`
+	RecordedFIPVMID            string `json:"-"`
+	RecordedFIPOwned           bool   `json:"-"`
+	RecordedFIPExplicitForeign bool   `json:"-"`
+	RecordedFIPConflict        bool   `json:"-"`
+	// ExplicitForeignFIPs carries explicit floating_ip_owned=false prohibitions
+	// recorded for VMs in this project regardless of plan_id so a new plan
+	// adopting a VM never promotes an explicitly non-owned address to evo-owned.
+	ExplicitForeignFIPs []ExplicitForeignFIP `json:"-"`
+	// ProvenOwnedFIPs carries floating IP UUIDs previously created and recorded
+	// with floating_ip_owned=true for this VM in the same project, so ownership
+	// survives a plan_id change only for exact proven UUIDs (never by name).
+	ProvenOwnedFIPs []string `json:"-"`
+	// RequireFIPCreationProof requires positive creation proof (recorded owned
+	// UUID, ProvenOwnedFIPs, or a matching create receipt) before marking an
+	// already-attached floating IP as evo-owned. Always set by deploy_apply.
+	RequireFIPCreationProof bool `json:"-"`
+	// PendingFIPID tracks a floating IP ID for resuming an unfinished apply
+	// without granting automatic evo release provenance (e.g. an older plan's
+	// attach_fip_id or an attaching external address).
+	PendingFIPID   string `json:"-"`
+	PendingFIPVMID string `json:"-"`
+	// ExpectedFIPAction ("attached", "reuse", or "create") and ExpectedFIPID
+	// carry the floating IP action confirmed at preview/preflight all the way
+	// to the attach/reserve point so attached/reuse never silently escalates.
+	ExpectedFIPAction string `json:"-"`
+	ExpectedFIPID     string `json:"-"`
 	// LostFIPs are the unresolved create receipts of this VM in the folder.
 	LostFIPs []state.LostFloatingIP `json:"-"`
-	// RecordedFIPID is the floating IP ID already recorded in local state for
-	// this plan's VM (e.g. discovered while attaching on a previous attempt).
-	// Filled by the caller, not saved in the plan file.
-	RecordedFIPID string `json:"-"`
+	// AllLostFIPs holds all unresolved floating IP receipts in the folder's
+	// state snapshot for free-name collision checks before reserving a FIP.
+	AllLostFIPs []state.LostFloatingIP `json:"-"`
 	// RecordedVMIP is the public IP address already recorded in local state
 	// for this plan's VM. Filled by the caller, not saved in the plan file.
 	RecordedVMIP string `json:"-"`
@@ -199,8 +233,9 @@ type Plan struct {
 	// UserKeysHash is the hash of the keys of .evo/user_authorized_keys the
 	// plan showed (user_ssh_keys): deploy_apply appends the keys it reads
 	// then only when they are these (R-68, as compose_hash for deploy).
-	UserKeysHash string `json:"user_keys_hash,omitempty"`
-	SourceParams Params `json:"source_params,omitempty"` // the request that produced this plan (for patch/re-plan)
+	UserKeysHash string      `json:"user_keys_hash,omitempty"`
+	SourceParams Params      `json:"source_params,omitempty"` // the request that produced this plan (for patch/re-plan)
+	FIPPreview   *FIPPreview `json:"fip_preview,omitempty"`   // last observed floating IP preview for CLI re-confirmation
 }
 
 // newPlanID returns a short random plan identifier.
@@ -586,6 +621,7 @@ func ExecutionDigest(p *Plan) (string, error) {
 	cp.CreatedVM = nil
 	cp.Continuation = nil
 	cp.PreviewPinned = false
+	cp.FIPPreview = nil
 	cp.Owned = nil
 	cp.FloatingIPName = ""
 	cp.LostFIPs = nil
@@ -610,4 +646,193 @@ func Delete(stateDir, planID string) {
 		return
 	}
 	_ = os.Remove(filepath.Join(dir, planID+".json"))
+}
+
+// MaterialDigest returns a deterministic SHA-256 hex digest of the plan's
+// material execution parameters (canonical project, plan ID, VM, flavor,
+// image, zone, disk, network, ports, SSH/metadata, compose, and cost),
+// excluding ephemeral runtime state and embedded FIPPreview.
+func (p *Plan) MaterialDigest() string {
+	if p == nil {
+		return ""
+	}
+	sortedInts := func(in []int) []int {
+		if len(in) == 0 {
+			return nil
+		}
+		out := slices.Clone(in)
+		slices.Sort(out)
+		return out
+	}
+	sortedStrings := func(in []string) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := slices.Clone(in)
+		slices.Sort(out)
+		return out
+	}
+	payload := struct {
+		PlanID             string            `json:"plan_id"`
+		ProjectID          string            `json:"project_id"`
+		Product            string            `json:"product"`
+		Mode               string            `json:"mode"`
+		VM                 VMSpec            `json:"vm"`
+		Network            NetworkSpec       `json:"network"`
+		Ports              []int             `json:"ports,omitempty"`
+		PortsSource        string            `json:"ports_source,omitempty"`
+		SSH                SSHSpec           `json:"ssh"`
+		Cost               pricing.Estimate  `json:"cost"`
+		ComposeRequired    bool              `json:"compose_required"`
+		ComposeFile        string            `json:"compose_file,omitempty"`
+		MetaFields         []string          `json:"meta_fields,omitempty"`
+		MetaStatic         map[string]string `json:"meta_static,omitempty"`
+		PublicKey          string            `json:"public_key,omitempty"`
+		CallerSSHKey       bool              `json:"caller_ssh_key,omitempty"`
+		SSHKeyFingerprint  string            `json:"ssh_key_fingerprint,omitempty"`
+		SSHKeyFields       []string          `json:"ssh_key_fields,omitempty"`
+		MetaSchemaVerified bool              `json:"meta_schema_verified,omitempty"`
+		CallerMetaKey      bool              `json:"caller_meta_key,omitempty"`
+		CallerMetaPassword bool              `json:"caller_meta_password,omitempty"`
+		SensitiveFields    []string          `json:"sensitive_fields,omitempty"`
+		UserKeysHash       string            `json:"user_keys_hash,omitempty"`
+	}{
+		PlanID:             p.PlanID,
+		ProjectID:          projectscope.Canonical(p.ProjectID),
+		Product:            p.Product,
+		Mode:               p.Mode,
+		VM:                 p.VM,
+		Network:            p.Network,
+		Ports:              sortedInts(p.Ports),
+		PortsSource:        p.PortsSource,
+		SSH:                p.SSH,
+		Cost:               p.Cost,
+		ComposeRequired:    p.ComposeRequired,
+		ComposeFile:        p.ComposeFile,
+		MetaFields:         sortedStrings(p.MetaFields),
+		MetaStatic:         p.MetaStatic,
+		PublicKey:          p.PublicKey,
+		CallerSSHKey:       p.CallerSSHKey,
+		SSHKeyFingerprint:  p.SSHKeyFingerprint,
+		SSHKeyFields:       sortedStrings(p.SSHKeyFields),
+		MetaSchemaVerified: p.MetaSchemaVerified,
+		CallerMetaKey:      p.CallerMetaKey,
+		CallerMetaPassword: p.CallerMetaPassword,
+		SensitiveFields:    sortedStrings(p.SensitiveFields),
+		UserKeysHash:       p.UserKeysHash,
+	}
+	b, _ := json.Marshal(payload)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+// ExplicitForeignFIP records a (VMID, FIPID) pair explicitly marked
+// floating_ip_owned=false in local state for the same project.
+type ExplicitForeignFIP struct {
+	VMID  string
+	FIPID string
+}
+
+// FIPPreview persists the last observed floating IP / VM preview choice for a
+// plan so a subsequent CLI process can explicitly confirm the updated selection
+// (bound to project, plan, material plan digest, VM action, and chosen FIP)
+// and re-check cloud state right before any write.
+type FIPPreview struct {
+	PlanID         string    `json:"plan_id"`
+	ProjectID      string    `json:"project_id"`
+	PlanDigest     string    `json:"plan_digest,omitempty"`
+	Sig            string    `json:"sig"`
+	Name           string    `json:"name,omitempty"`
+	ID             string    `json:"id,omitempty"`
+	TargetVMID     string    `json:"target_vm_id,omitempty"`
+	VMAction       string    `json:"vm_action,omitempty"`
+	FIPAction      string    `json:"fip_action,omitempty"`
+	Reused         bool      `json:"reused,omitempty"`
+	Attached       bool      `json:"attached,omitempty"`
+	Foreign        bool      `json:"foreign,omitempty"`
+	RequireToken   bool      `json:"require_token,omitempty"`
+	OmitPreviewKey bool      `json:"omit_preview_key,omitempty"`
+	Token          string    `json:"token"`
+	Nonce          string    `json:"nonce,omitempty"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
+// SaveFIPPreview records the scoped floating IP preview inside the saved plan
+// file (refusing symlinks on read and replacing atomically on write) so Delete
+// removes the preview along with the plan file.
+func SaveFIPPreview(stateDir string, p FIPPreview) error {
+	if !validPlanID(p.PlanID) || p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() {
+		return fmt.Errorf(i18n.T("invalid floating IP preview for plan %q", "некорректное превью floating IP для плана %q"), p.PlanID)
+	}
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), p.PlanID+".json"))
+	if err != nil {
+		return err
+	}
+	var plan Plan
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return err
+	}
+	p.ProjectID = projectscope.Canonical(p.ProjectID)
+	if plan.PlanID != p.PlanID || projectscope.Canonical(plan.ProjectID) != p.ProjectID {
+		return fmt.Errorf(i18n.T("floating IP preview does not match plan %q", "превью floating IP не соответствует плану %q"), p.PlanID)
+	}
+	digest := plan.MaterialDigest()
+	if p.PlanDigest != "" && p.PlanDigest != digest {
+		return fmt.Errorf(i18n.T("plan %q changed before saving floating IP preview", "план %q изменился до сохранения превью floating IP"), p.PlanID)
+	}
+	p.PlanDigest = digest
+	cp := p
+	plan.FIPPreview = &cp
+	return Save(stateDir, &plan)
+}
+
+// ClearFIPPreview removes any persisted FIPPreview from the saved plan file
+// once that preview has been consumed by a confirmed execution (for example,
+// when a plan creates a VM and stays on disk for a wait=false continuation).
+func ClearFIPPreview(stateDir, planID string) {
+	if !validPlanID(planID) {
+		return
+	}
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), planID+".json"))
+	if err != nil {
+		return
+	}
+	var plan Plan
+	if json.Unmarshal(data, &plan) != nil || plan.FIPPreview == nil {
+		return
+	}
+	plan.FIPPreview = nil
+	_ = Save(stateDir, &plan)
+}
+
+// LoadFIPPreview loads the scoped floating IP preview record embedded in
+// planID for projectID when it exists, matches the plan's material parameters,
+// and has not expired.
+func LoadFIPPreview(stateDir, planID, projectID string) (FIPPreview, bool) {
+	if !validPlanID(planID) {
+		return FIPPreview{}, false
+	}
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), planID+".json"))
+	if err != nil {
+		return FIPPreview{}, false
+	}
+	var plan Plan
+	if json.Unmarshal(data, &plan) != nil || plan.FIPPreview == nil {
+		return FIPPreview{}, false
+	}
+	wantProject := projectscope.Canonical(projectID)
+	if plan.PlanID != planID || projectscope.Canonical(plan.ProjectID) != wantProject {
+		return FIPPreview{}, false
+	}
+	p := *plan.FIPPreview
+	if p.PlanID != planID || projectscope.Canonical(p.ProjectID) != wantProject {
+		return FIPPreview{}, false
+	}
+	if p.PlanDigest == "" || p.PlanDigest != plan.MaterialDigest() {
+		return FIPPreview{}, false
+	}
+	if p.Sig == "" || p.Token == "" || p.ExpiresAt.IsZero() || !clock.Now().Before(p.ExpiresAt) {
+		return FIPPreview{}, false
+	}
+	return p, true
 }

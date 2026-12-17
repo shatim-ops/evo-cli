@@ -251,8 +251,15 @@ func TestDestroyLegacyPrimary_CheckpointAtFirstVMDelete(t *testing.T) {
 			before := confirmations
 			text, failed := destroyLegacyPrimary(t, surface, false)
 			sf, err = state.Read(path)
-			if failed || err != nil || sf.ActiveDeployment() != nil || addressDeletes != 1 || confirmations != before+1 {
-				t.Fatalf("restart: %s, state %+v, error %v, address DELETEs %d, post-delete GETs %d", text, sf, err, addressDeletes, confirmations)
+			wantConfirmations := before + 1
+			if surface == "CLI" && test.partial {
+				// CLI --yes --json verifies the floating IP card both in its
+				// confirmed JSON preview and during execution (never trusting
+				// a preview 404 as proof of release).
+				wantConfirmations = before + 3
+			}
+			if failed || err != nil || sf.ActiveDeployment() != nil || addressDeletes != 1 || confirmations != wantConfirmations {
+				t.Fatalf("restart: %s, state %+v, error %v, address DELETEs %d, post-delete GETs %d (want %d)", text, sf, err, addressDeletes, confirmations, wantConfirmations)
 			}
 			for _, pending := range intent.Pending(intentDir) {
 				if pending.ID == original.ID {

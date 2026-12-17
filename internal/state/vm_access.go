@@ -408,7 +408,18 @@ func (r *DeploymentRecord) SetDeployVMAccessID(id, planID string) {
 	if config.VMAccessPath(id) != "" && planID != "" {
 		r.vmAccessID = id
 		r.vmAccessPlanID = planID
+		r.clearVMAccess = false
 	}
+}
+
+// ClearVMAccess explicitly drops any previous VM access file binding once the
+// generated password has been delivered directly to the owner and the local
+// access file is being removed.
+func (r *DeploymentRecord) ClearVMAccess() {
+	r.vmAccessID = ""
+	r.vmAccessIntent = ""
+	r.vmAccessPlanID = ""
+	r.clearVMAccess = true
 }
 
 // PreserveVMAccessFrom keeps the original owner and proven VM access binding

@@ -96,6 +96,14 @@ func (c *listingCancelCloud) GetVM(ctx context.Context, id string) (*provision.V
 	return nil, errors.New("404 vm not found")
 }
 
+func (c *listingCancelCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	vm, err := c.GetVM(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &provision.VMDetail{ID: vm.ID, Name: vm.Name, State: vm.Status}, nil
+}
+
 // Повтор provision с тем же именем после отмены не создаёт вторую ВМ.
 func TestCancel_ProvisionRepeatAfterCancelMakesNoSecondVM(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

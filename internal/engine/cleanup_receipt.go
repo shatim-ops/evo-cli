@@ -259,7 +259,7 @@ func (e *Engine) HasUnresolvedLegacyFloatingIP(d *state.DeploymentRecord) bool {
 	if d == nil {
 		return false
 	}
-	return d.LegacyFloatingIPPending || (d.FloatingIPID == "" && recordedExternalIP(d.VMIP) && !legacyReceiptResolved(e.projectOf(d), d))
+	return d.LegacyFloatingIPPending || (d.FloatingIPID == "" && !d.ExplicitForeignFloatingIP() && recordedExternalIP(d.VMIP) && !legacyReceiptResolved(e.projectOf(d), d))
 }
 
 // StateHasUnresolvedDestroyAddressReceipts reports whether an already-read
@@ -536,7 +536,7 @@ func (e *Engine) checkIPProof(ctx context.Context, d *state.DeploymentRecord, m 
 			}
 		}
 		resolution := legacyIPResolution(e.projectOf(d), d)
-		proved, _, ambiguous := legacyBinding(d, vm, ips, nil, resolution)
+		proved, _, ambiguous := legacyBinding(e.projectOf(d), d, vm, ips, nil, resolution)
 		if proved != nil || ambiguous || listsReleasedAddress(ips, resolution) {
 			return contradictoryIPProof()
 		}

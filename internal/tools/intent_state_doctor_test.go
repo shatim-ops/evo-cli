@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -355,7 +354,7 @@ func TestIntentState_UnwritableIntentDirRefusesBeforeConsent(t *testing.T) {
 			name: "intents directory is read-only",
 			setup: func(t *testing.T, root string) {
 				t.Helper()
-				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+				if !config.PermissionsEnforced() || os.Geteuid() == 0 {
 					t.Skip("POSIX read-only dir check")
 				}
 				dir := intent.Dir(root)
@@ -429,7 +428,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 		dir := intent.Dir(root)
 		switch mode {
 		case "readonly_dir":
-			if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			if !config.PermissionsEnforced() || os.Geteuid() == 0 {
 				t.Skip("POSIX read-only dir check")
 			}
 			if err := os.Chmod(dir, 0o500); err != nil {
@@ -552,7 +551,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 	// Distinguish fresh retry consent from an already-running (going_on) operation:
 	// an active in-flight intent still reports going_on even when the intent dir is unwritable.
 	t.Run("going_on_askAgainAfterACut_readonly_dir", func(t *testing.T) {
-		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		if !config.PermissionsEnforced() || os.Geteuid() == 0 {
 			t.Skip("POSIX read-only dir check")
 		}
 		t.Setenv(config.EnvConfigDir, t.TempDir())

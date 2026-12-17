@@ -28,6 +28,7 @@ type interruptCloud struct {
 	deleted     []string
 	deletedFIPs []string
 	fipErr      error // DeleteFloatingIP fails with it, if set
+	afterDelete *provision.VM
 }
 
 // No VM has the deployment's name: it is free (FB170-2).
@@ -35,8 +36,11 @@ func (c *interruptCloud) ListVMsInProject(context.Context, string) ([]*provision
 	return nil, nil
 }
 
-// The deleted VM is gone at once.
+// The deleted VM is gone at once unless the test supplies a response.
 func (c *interruptCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	if c.afterDelete != nil && len(c.deleted) > 0 {
+		return c.afterDelete, nil
+	}
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 }
 
@@ -207,6 +211,15 @@ func TestProvisionVM_CancelledInteractive_AsksAndDeletesOnYes(t *testing.T) {
 	if got := clerrors.ExitCode(err); got != clerrors.ExitInterrupted {
 		t.Errorf("exit code = %d (err %v), want %d", got, err, clerrors.ExitInterrupted)
 	}
+}
+
+func TestProvisionVM_ConflictingCardAfterDeleteKeepsIP(t *testing.T) {
+	withPromptStdin(t, strings.NewReader("y\n"), true)
+	cloud, e, _, err := provisionInterruptedWith(t, false, &interruptCloud{afterDelete: &provision.VM{ID: "other"}})
+	if clerrors.Reason(err) != clerrors.CodeAPIError || len(cloud.deleted) != 1 || len(cloud.deletedFIPs) != 0 {
+		t.Fatalf("VM deletes=%v, IP releases=%v, err=%v", cloud.deleted, cloud.deletedFIPs, err)
+	}
+	assertVMRecorded(t, e)
 }
 
 func TestProvisionVM_CancelledInteractive_KeepsVMOnNo(t *testing.T) {

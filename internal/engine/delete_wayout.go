@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
 // DeleteWayOut is what a preview warns of, and the hint of the refusal,
@@ -74,9 +75,5 @@ func PassingDeleteState(status string) bool {
 // (DELETING, ERASING): a delete of the resource has nothing to send and is
 // answered without the question, as a repeat of a delete (D61, D26).
 func DeletingState(status string) bool {
-	switch strings.ToUpper(strings.TrimSpace(status)) {
-	case "DELETING", "ERASING":
-		return true
-	}
-	return false
+	return provision.DeletingState(status)
 }

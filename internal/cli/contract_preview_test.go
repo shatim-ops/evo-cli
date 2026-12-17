@@ -220,7 +220,16 @@ func TestContract_PreviewPriceInTool(t *testing.T) {
 	if code != 0 || !ok {
 		t.Fatalf("evo vm create app --dry-run --json: exit %d %s %s", code, out, errOut)
 	}
-	if mcpPreview := stdioDetails(t, srv.stdio, "provision", map[string]any{"name": "app"}); !reflect.DeepEqual(cli, mcpPreview) {
+	mcpPreview := stdioDetails(t, srv.stdio, "provision", map[string]any{"name": "app"})
+	if !isValidScopedPreviewToken(cli["preview_token"]) || !isValidScopedPreviewToken(mcpPreview["preview_token"]) {
+		t.Fatalf("evo vm create / MCP provision invalid preview_token: cli=%#v mcp=%#v", cli["preview_token"], mcpPreview["preview_token"])
+	}
+	if cli["preview_token"] == mcpPreview["preview_token"] {
+		t.Fatalf("separate provision previews reused the same preview_token %q", cli["preview_token"])
+	}
+	delete(cli, "preview_token")
+	delete(mcpPreview, "preview_token")
+	if !reflect.DeepEqual(cli, mcpPreview) {
 		t.Errorf("evo vm create ≠ MCP provision: %s", valueDiff(cli, mcpPreview))
 	}
 
@@ -361,32 +370,80 @@ func isValidDeployPreviewToken(v any) bool {
 	return true
 }
 
-// normalizePreviewTokens validates and normalizes preview_token only for
-// confirmable deploy previews on MCP transports. Other tools (including
-// destroy) and CLI dry-run outputs are left untouched so any unexpected
-// preview_token is caught by parityDiff.
+func isValidScopedPreviewToken(v any) bool {
+	s, ok := v.(string)
+	if !ok || !strings.HasPrefix(s, "pt-") || len(s) != 27 {
+		return false
+	}
+	for i := 3; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePreviewTokens validates and normalizes per-issuance preview_token
+// values for confirmable deploy (MCP transports) and provision/deploy_apply
+// (all surfaces). Other tools (including destroy) are left untouched so any
+// unexpected preview_token is caught by parityDiff.
 func normalizePreviewTokens(name, toolName string, got map[string]map[string]any) []string {
-	if toolName != "deploy" {
+	switch toolName {
+	case "deploy":
+		var errs []string
+		for _, surf := range []string{"stdio", "http", "http --allow-secret-export"} {
+			m := got[surf]
+			if m == nil || m["status"] != "confirmation_required" {
+				continue
+			}
+			raw, present := m["preview_token"]
+			if !present {
+				errs = append(errs, name+": "+surf+": missing preview_token")
+				continue
+			}
+			if !isValidDeployPreviewToken(raw) {
+				errs = append(errs, fmt.Sprintf("%s: %s: invalid preview_token %T (%v)", name, surf, raw, raw))
+				continue
+			}
+			delete(m, "preview_token")
+		}
+		return errs
+	case "provision", "deploy_apply":
+		var errs []string
+		surfs := []string{"cli", "tools", "stdio", "http", "http --allow-secret-export"}
+		anyToken := false
+		for _, surf := range surfs {
+			if m := got[surf]; m != nil && m["status"] == "confirmation_required" {
+				if _, ok := m["preview_token"]; ok {
+					anyToken = true
+					break
+				}
+			}
+		}
+		if !anyToken {
+			return nil
+		}
+		for _, surf := range surfs {
+			m := got[surf]
+			if m == nil || m["status"] != "confirmation_required" {
+				continue
+			}
+			raw, present := m["preview_token"]
+			if !present {
+				errs = append(errs, name+": "+surf+": missing preview_token")
+				continue
+			}
+			if !isValidScopedPreviewToken(raw) {
+				errs = append(errs, fmt.Sprintf("%s: %s: invalid preview_token %T (%v)", name, surf, raw, raw))
+				continue
+			}
+			delete(m, "preview_token")
+		}
+		return errs
+	default:
 		return nil
 	}
-	var errs []string
-	for _, surf := range []string{"stdio", "http", "http --allow-secret-export"} {
-		m := got[surf]
-		if m == nil || m["status"] != "confirmation_required" {
-			continue
-		}
-		raw, present := m["preview_token"]
-		if !present {
-			errs = append(errs, name+": "+surf+": missing preview_token")
-			continue
-		}
-		if !isValidDeployPreviewToken(raw) {
-			errs = append(errs, fmt.Sprintf("%s: %s: invalid preview_token %T (%v)", name, surf, raw, raw))
-			continue
-		}
-		delete(m, "preview_token")
-	}
-	return errs
 }
 
 func stripValidatedDeployPreviewToken(t *testing.T, obj map[string]any) {
@@ -594,7 +651,6 @@ func commandsByTool() map[string]treeCommand {
 		return cached
 	}
 	commandsByToolMu.Unlock()
-
 	out := map[string]treeCommand{}
 	for _, g := range allTreeGroups() {
 		for _, c := range g.Cmds {

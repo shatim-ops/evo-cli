@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -154,6 +155,31 @@ func TestToolsList(t *testing.T) {
 	first := tools[0].(map[string]any)
 	if _, ok := first["inputSchema"]; !ok {
 		t.Errorf("tool missing inputSchema key: %v", first)
+	}
+}
+
+func TestToolsList_OnlyRepeatedLabelsAreOmitted(t *testing.T) {
+	list := newTestServer(t).ListTools()
+	reg := tools.New(nilFactory)
+	for _, entry := range list {
+		src, ok := reg.Lookup(entry.Name)
+		if !ok {
+			t.Fatalf("unknown tool %q", entry.Name)
+		}
+		original := src.InputSchema["properties"].(map[string]any)
+		for key, raw := range entry.InputSchema["properties"].(map[string]any) {
+			prop := raw.(map[string]any)
+			if _, described := prop["description"]; !described {
+				desc, _ := original[key].(map[string]any)["description"].(string)
+				if strings.ReplaceAll(strings.ToLower(desc), " ", "_") != key {
+					t.Errorf("%s.%s: missing %q in tools/list", entry.Name, key, desc)
+				}
+				prop["description"] = desc
+			}
+		}
+		if !reflect.DeepEqual(entry.InputSchema, src.InputSchema) {
+			t.Errorf("%s: tools/list changed validation rules or argument help", entry.Name)
+		}
 	}
 }
 

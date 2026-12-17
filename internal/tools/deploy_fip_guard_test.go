@@ -381,6 +381,14 @@ func (c *pendingPreviewCloud) GetVM(_ context.Context, id string) (*provision.VM
 	return &provision.VM{ID: id, Name: c.vmName, Status: "running", PublicIP: c.ip}, nil
 }
 
+func (c *pendingPreviewCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	return &provision.FloatingIP{ID: id, IPAddress: c.ip, State: "in_use", VM: json.RawMessage(`{"id":"` + c.vmID + `"}`)}, nil
+}
+
+func (c *pendingPreviewCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: id, Interfaces: []provision.VMInterface{{ID: "iface-1", Primary: true, State: "created"}}}, nil
+}
+
 func (c *pendingPreviewCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
 	c.createVMs.Add(1)
 	return nil, errors.New("unexpected CreateVM")
@@ -1254,12 +1262,12 @@ func TestDestroyTargetPreview_UnconfirmedFIPConditionalReverifyAndConsistentRule
 				FloatingIPUnconfirmed: true,
 			}
 			vm := &provision.VM{ID: vmID, Name: "web", Status: "active"}
-			prev := destroyTargetPreview(vm, false, faultProject, true, true, rec, "", "", nil)
+			prev := destroyTargetPreview(vm, false, faultProject, true, true, rec, engine.DestroyFIPPreviewDecision{}, nil)
 			fipText, _ := prev["floating_ip"].(string)
 			ruleText, _ := prev["floating_ip_rule"].(string)
 			expected := *rec
 			expected.FloatingIPUnconfirmed, expected.ExpectedVMIP = false, "203.0.113.88"
-			conditional := destroyTargetPreview(vm, false, faultProject, true, true, &expected, "", "", nil)
+			conditional := destroyTargetPreview(vm, false, faultProject, true, true, &expected, engine.DestroyFIPPreviewDecision{}, nil)
 			if conditional["floating_ip"] != fipText || conditional["floating_ip_rule"] != ruleText {
 				t.Fatalf("saved expected IP needs the same conditional release preview: %v", conditional)
 			}
@@ -1303,7 +1311,7 @@ func TestDestroyTargetPreview_UnconfirmedFIPConditionalReverifyAndConsistentRule
 			// Explicit release_ip=false for an unconfirmed FIP must take
 			// equal priority in both floating_ip and floating_ip_rule (RU & EN),
 			// and confirmed destroy must send 0 DELETE FIP on both MCP and CLI.
-			prevKeep := destroyTargetPreview(&provision.VM{ID: vmID, Name: "web", Status: "active"}, false, faultProject, false, true, rec, "", "", nil)
+			prevKeep := destroyTargetPreview(&provision.VM{ID: vmID, Name: "web", Status: "active"}, false, faultProject, false, true, rec, engine.DestroyFIPPreviewDecision{}, nil)
 			keepFIPText, _ := prevKeep["floating_ip"].(string)
 			keepRuleText, _ := prevKeep["floating_ip_rule"].(string)
 			for _, forbidden := range []string{

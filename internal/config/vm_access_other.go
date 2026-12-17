@@ -8,5 +8,6 @@ package config
 
 import "errors"
 
+func vmAccessSupported() bool                          { return false }
 func createVMAccess(_, _, _ string) (*VMAccess, error) { return nil, errors.ErrUnsupported }
 func checkVMAccess(string) error                       { return errors.ErrUnsupported }

@@ -6,6 +6,7 @@ package state
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,11 +31,28 @@ func DefaultPath(root string) string {
 // directory. JSON answers expose File, DeploymentRecord or Maker directly.
 type diskFile struct {
 	*File
-	VMAccessIDs   map[string]vmAccessBinding `json:"vm_access_ids,omitempty"`
-	PendingAccess map[string]accessAttempt   `json:"vm_access_attempts,omitempty"`
-	PendingDeploy map[string]deployAttempt   `json:"deploy_attempts,omitempty"`
-	RuleOwnerKeys map[string]string          `json:"rule_owner_keys,omitempty"`
-	RuleScanKeys  map[string]string          `json:"rule_scan_keys,omitempty"`
+	VMAccessIDs          map[string]vmAccessBinding     `json:"vm_access_ids,omitempty"`
+	PendingAccess        map[string]accessAttempt       `json:"vm_access_attempts,omitempty"`
+	PendingDeploy        map[string]deployAttempt       `json:"deploy_attempts,omitempty"`
+	DestroyLostApprovals map[string]destroyLostApproval `json:"destroy_lost_approvals,omitempty"`
+	RuleOwnerKeys        map[string]string              `json:"rule_owner_keys,omitempty"`
+	RuleScanKeys         map[string]string              `json:"rule_scan_keys,omitempty"`
+}
+
+type diskDeploymentRecord DeploymentRecord
+
+func (d diskDeploymentRecord) MarshalJSON() ([]byte, error) {
+	if (d.floatingIPOwnedExplicitFalse || d.FloatingIPExternal) && !d.FloatingIPOwned {
+		type explicitNotOwned struct {
+			DeploymentRecord
+			FloatingIPOwned bool `json:"floating_ip_owned"`
+		}
+		return json.Marshal(explicitNotOwned{
+			DeploymentRecord: DeploymentRecord(d),
+			FloatingIPOwned:  false,
+		})
+	}
+	return json.Marshal(DeploymentRecord(d))
 }
 
 // Read reads the state file. Returns empty File (version=1) if file doesn't exist.
@@ -74,6 +92,18 @@ func Read(path string) (*File, error) {
 			err,
 		)
 	}
+	var rawOwned struct {
+		Deployments []struct {
+			FloatingIPOwned *bool `json:"floating_ip_owned"`
+		} `json:"deployments"`
+	}
+	if json.Unmarshal(data, &rawOwned) == nil {
+		for i := 0; i < len(f.Deployments) && i < len(rawOwned.Deployments); i++ {
+			if rawOwned.Deployments[i].FloatingIPOwned != nil && !*rawOwned.Deployments[i].FloatingIPOwned {
+				f.Deployments[i].floatingIPOwnedExplicitFalse = true
+			}
+		}
+	}
 
 	switch {
 	case f.Version == 0: // written before the field existed
@@ -90,6 +120,7 @@ func Read(path string) (*File, error) {
 
 	f.pendingAccess = disk.PendingAccess
 	f.pendingDeploy = disk.PendingDeploy
+	f.destroyLostApprovals = disk.DestroyLostApprovals
 	for k, d := range f.pendingDeploy {
 		if d.CreatedBy != nil && d.CreatedBy.ServiceAccountID == "" {
 			if digest, ok := strings.CutPrefix(d.Owner, "key:"); ok && digest != "" {
@@ -140,7 +171,12 @@ func Write(path string, f *File) error {
 		)
 	}
 
-	disk := diskFile{File: f, PendingAccess: f.pendingAccess, PendingDeploy: f.pendingDeploy}
+	disk := diskFile{
+		File:                 f,
+		PendingAccess:        f.pendingAccess,
+		PendingDeploy:        f.pendingDeploy,
+		DestroyLostApprovals: f.destroyLostApprovals,
+	}
 	for _, d := range f.Deployments {
 		if d.ID != "" && d.ID == d.VMID && d.vmAccessID != "" {
 			if disk.VMAccessIDs == nil {
@@ -161,7 +197,19 @@ func Write(path string, f *File) error {
 			disk.RuleScanKeys[d.ID] = r.StartedBy.ruleKeyDigest
 		}
 	}
-	data, err := json.MarshalIndent(disk, "", "  ")
+	writeDisk := struct {
+		diskFile
+		Deployments []diskDeploymentRecord `json:"deployments"`
+	}{
+		diskFile: disk,
+	}
+	if f.Deployments != nil {
+		writeDisk.Deployments = make([]diskDeploymentRecord, len(f.Deployments))
+		for i, d := range f.Deployments {
+			writeDisk.Deployments[i] = diskDeploymentRecord(d)
+		}
+	}
+	data, err := json.MarshalIndent(writeDisk, "", "  ")
 	if err != nil {
 		return clierr.Wrap(
 			clierr.CodeStateCorrupted,
@@ -184,15 +232,17 @@ func Write(path string, f *File) error {
 		)
 	}
 	tmp := tmpFile.Name()
-	_, err = tmpFile.Write(data)
+	if config.PermissionsEnforced() {
+		err = tmpFile.Chmod(0o600)
+	}
+	if err == nil {
+		_, err = tmpFile.Write(data)
+	}
 	if err == nil {
 		err = tmpFile.Sync()
 	}
 	if cerr := tmpFile.Close(); err == nil {
 		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(tmp, 0o644) // CreateTemp makes it 0600
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -305,7 +355,65 @@ func (f *File) ProjectView(admit func(string) bool) *File {
 			view.pendingDeploy[desc] = attempt
 		}
 	}
+	for k, approval := range f.destroyLostApprovals {
+		if admit(approval.ProjectID) {
+			if view.destroyLostApprovals == nil {
+				view.destroyLostApprovals = map[string]destroyLostApproval{}
+			}
+			approval.ProjectID = projectscope.Canonical(approval.ProjectID)
+			view.destroyLostApprovals[k] = approval
+		}
+	}
 	return view
+}
+
+func destroyLostApprovalKey(projectID, vmID string, releaseIP bool) string {
+	return fmt.Sprintf("%s\x00%s\x00%t", projectscope.Canonical(projectID), vmID, releaseIP)
+}
+
+// SetDestroyLostApproval records the approved LostFloatingIPs signature for an
+// ongoing destroy tied to (projectID, vmID, releaseIP) so async continuations
+// detect newly added or modified receipts across calls and restarts.
+func (f *File) SetDestroyLostApproval(projectID, vmID string, releaseIP bool, sig string) {
+	if f == nil || vmID == "" || sig == "" {
+		return
+	}
+	if f.destroyLostApprovals == nil {
+		f.destroyLostApprovals = map[string]destroyLostApproval{}
+	}
+	proj := projectscope.Canonical(projectID)
+	f.destroyLostApprovals[destroyLostApprovalKey(proj, vmID, releaseIP)] = destroyLostApproval{
+		ProjectID: proj,
+		VMID:      vmID,
+		ReleaseIP: releaseIP,
+		Sig:       sig,
+	}
+}
+
+// DestroyLostApproval returns the approved LostFloatingIPs signature persisted
+// for an ongoing destroy of (projectID, vmID, releaseIP), if any.
+func (f *File) DestroyLostApproval(projectID, vmID string, releaseIP bool) (string, bool) {
+	if f == nil || vmID == "" || len(f.destroyLostApprovals) == 0 {
+		return "", false
+	}
+	a, ok := f.destroyLostApprovals[destroyLostApprovalKey(projectID, vmID, releaseIP)]
+	if !ok || a.Sig == "" {
+		return "", false
+	}
+	return a.Sig, true
+}
+
+// ClearDestroyLostApproval removes any persisted LostFloatingIPs destroy
+// approval entries for (projectID, vmID) once cleanup finishes.
+func (f *File) ClearDestroyLostApproval(projectID, vmID string) {
+	if f == nil || vmID == "" || len(f.destroyLostApprovals) == 0 {
+		return
+	}
+	delete(f.destroyLostApprovals, destroyLostApprovalKey(projectID, vmID, true))
+	delete(f.destroyLostApprovals, destroyLostApprovalKey(projectID, vmID, false))
+	if len(f.destroyLostApprovals) == 0 {
+		f.destroyLostApprovals = nil
+	}
 }
 
 // StoredAddressMarks copies receipts with their original on-disk project IDs.
@@ -437,13 +545,26 @@ func (f *File) TryUpsertDeployment(rec DeploymentRecord) bool {
 	}
 
 	if idx >= 0 {
-		rec.PreserveVMAccessFrom(&f.Deployments[idx])
+		if rec.clearVMAccess {
+			old := &f.Deployments[idx]
+			if old.vmAccessID != "" && old.CreatedBy != nil {
+				if same, known := old.CreatedBy.MatchRuleOwner(rec.CreatedBy); !same || !known {
+					rec.PreserveVMAccessFrom(old)
+				} else {
+					delete(f.pendingAccess, old.vmAccessID)
+				}
+			}
+		} else {
+			rec.PreserveVMAccessFrom(&f.Deployments[idx])
+		}
+		rec.clearVMAccess = false
 		if pendingID != "" && rec.vmAccessID == pendingID && rec.CreatedBy.VMAccessOwner() == pendingOwner {
 			delete(f.pendingAccess, pendingID)
 		}
 		f.Deployments[idx] = rec
 		return true
 	}
+	rec.clearVMAccess = false
 	if pendingID != "" {
 		delete(f.pendingAccess, pendingID)
 	}

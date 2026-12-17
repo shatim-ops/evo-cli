@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -2453,7 +2453,7 @@ func TestStackDNS408_RepeatableIntentCleanupAfterFSFailure(t *testing.T) {
 	t.Run("cross_platform_hook_preserves_unrelated", func(t *testing.T) {
 		runScenario(t, true, false)
 	})
-	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+	if config.PermissionsEnforced() && os.Geteuid() != 0 {
 		t.Run("posix_chmod_0500_recovers_and_preserves_unrelated", func(t *testing.T) {
 			runScenario(t, true, true)
 		})

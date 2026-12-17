@@ -12,6 +12,7 @@ import (
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
@@ -64,8 +65,14 @@ func (e *Engine) vmStopped(ctx context.Context, rec *state.DeploymentRecord, cod
 		return "", nil
 	}
 	e.Cloud.SetToken(tok.Value)
-	vm, err := e.Cloud.GetVM(cctx, rec.VMID)
-	if err != nil || vm == nil || !VMStateCovered(vm.Status) {
+	vm, err := e.CheckedVM(cctx, rec.VMID)
+	if provision.IsVMIDMismatch(err) {
+		return "", err
+	}
+	if err != nil || vm == nil {
+		return "", nil
+	}
+	if !VMStateCovered(vm.Status) {
 		return "", nil
 	}
 	if vmTransitStates[vm.Status] {
@@ -163,7 +170,10 @@ func (e *Engine) verifyVMPrimaryInterface(ctx context.Context, rec *state.Deploy
 		}
 		e.Cloud.SetToken(tok.Value)
 	}
-	detail, err := e.Cloud.GetVMDetail(cctx, rec.VMID)
+	detail, err := e.CheckedVMDetail(cctx, rec.VMID)
+	if provision.IsVMIDMismatch(err) {
+		return err
+	}
 	if err != nil || detail == nil || len(detail.Interfaces) == 0 {
 		return nil
 	}

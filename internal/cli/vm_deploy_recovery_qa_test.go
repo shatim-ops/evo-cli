@@ -1819,6 +1819,14 @@ func TestDeployApply_ContinuationPreview_VMIPWithoutFloatingIPID_ShowsFIPCost(t 
 				t.Fatal(err)
 			}
 
+			world := w.rt.extra
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID {
+					return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-recovery","state":"stopped","interfaces":[{"id":"`+parityNIC+`","primary":true,"state":"created"}]}`), nil
+				}
+				return world(r)
+			}
+
 			switch surface {
 			case "cli-ru", "cli-en":
 				lang := i18n.RU

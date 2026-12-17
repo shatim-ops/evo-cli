@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,22 +66,65 @@ func TestProvisionVM_InterruptedDeleteFailed_KeepsTheVM(t *testing.T) {
 	assertVMRecorded(t, e)
 }
 
+type breakStateOnCreateVMCloud struct {
+	interruptCloud
+	breakState func()
+}
+
+func (c *breakStateOnCreateVMCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	vm, err := c.interruptCloud.CreateVM(ctx, req)
+	if err == nil && c.breakState != nil {
+		c.breakState()
+	}
+	return vm, err
+}
+
 // CreateVM succeeded, the state write did not: the error must name the VM,
 // or it is billed with no trace anywhere.
 func TestProvisionVM_StateWriteFailsAfterCreate_NamesTheVM(t *testing.T) {
 	dir := t.TempDir()
-	blocker := filepath.Join(dir, "not-a-dir")
-	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+	stateDir := filepath.Join(dir, "state-dir")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
+	}
+	statePath := filepath.Join(stateDir, "state.json")
+	var (
+		mu       sync.Mutex
+		setupErr error
+		ran      bool
+	)
+	cloud := &breakStateOnCreateVMCloud{
+		breakState: func() {
+			err := os.RemoveAll(stateDir)
+			if err == nil {
+				err = os.WriteFile(stateDir, nil, 0o644)
+			}
+			mu.Lock()
+			ran = true
+			if err != nil {
+				setupErr = err
+			}
+			mu.Unlock()
+		},
 	}
 	e := &Engine{
 		Config:   config.Config{ProjectID: "p", ImageID: "img"},
-		Cloud:    &interruptCloud{},
+		Cloud:    cloud,
 		Printer:  output.NewWithWriters(&bytes.Buffer{}, &bytes.Buffer{}, output.ModePlain, false),
 		StateDir: dir,
 	}
 	rec, err := e.provisionVM(context.Background(), DeployOptions{Flavor: "flavor", Yes: true}, &state.File{Version: 1},
-		filepath.Join(blocker, "state.json"), &compose.Project{Hash: "h"}, testZoneID)
+		statePath, &compose.Project{Hash: "h"}, testZoneID)
+	mu.Lock()
+	fixtureErr := setupErr
+	didRun := ran
+	mu.Unlock()
+	if !didRun {
+		t.Fatal("state-blocking hook did not run after CreateVM")
+	}
+	if fixtureErr != nil {
+		t.Fatalf("failed to replace state dir with blocking file: %v", fixtureErr)
+	}
 	if err == nil {
 		t.Fatal("state write into a file path succeeded")
 	}
@@ -261,13 +305,43 @@ func TestDestroy_RecordWithoutVMID(t *testing.T) {
 }
 
 // State without FIP ID and without an address (the FIP response was lost
-// on deploy): destroy finds the FIP by the name deploy gives it.
+// on deploy): destroy preview finds the FIP on a copy of state (without
+// mutating state.json) and shows release, and destroy finds and releases it.
 func TestDestroy_NoFIPIDNoAddress_FindsFIPByName(t *testing.T) {
 	rec := runningRecord()
 	rec.FloatingIPID, rec.VMIP = "", ""
 	eng, cloud, _ := destroyFixture(t, rec)
 	cloud.listFloatingIPsFn = func(context.Context, string) ([]*provision.FloatingIP, error) {
 		return []*provision.FloatingIP{{ID: "fip-x", Name: "fip-vm-1", IPAddress: "198.51.100.7", VM: json.RawMessage(`{"id":"vm-1"}`)}}, nil
+	}
+	cloud.getFloatingIPFn = func(_ context.Context, id string) (*provision.FloatingIP, error) {
+		if id == "fip-x" && !cloud.releasedFIPs["fip-x"] {
+			return &provision.FloatingIP{ID: "fip-x", Name: "fip-vm-1", IPAddress: "198.51.100.7", State: "in_use", VM: json.RawMessage(`{"id":"vm-1"}`)}, nil
+		}
+		return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
+	}
+	statePath := state.DefaultPath(eng.StateDir)
+	beforePreview, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, ok, err := eng.DestroyPreview(context.Background())
+	if err != nil || !ok {
+		t.Fatalf("DestroyPreview = (%+v, %t, %v), want ok preview", preview, ok, err)
+	}
+	joined := strings.Join(preview.Lines, "\n")
+	if !strings.Contains(joined, "release floating IP") || !strings.Contains(joined, "fip-x") || !strings.Contains(joined, "198.51.100.7") {
+		t.Fatalf("DestroyPreview lines missing legacy FIP release:\n%s", joined)
+	}
+	afterPreview, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(beforePreview) != string(afterPreview) {
+		t.Fatalf("DestroyPreview mutated state.json:\nbefore: %s\nafter:  %s", beforePreview, afterPreview)
+	}
+	if len(cloud.deletedFIPs) != 0 {
+		t.Fatalf("DestroyPreview deleted FIPs: %v", cloud.deletedFIPs)
 	}
 	if err := eng.Destroy(context.Background(), DestroyOptions{Force: true}); err != nil {
 		t.Fatalf("Destroy: %v", err)

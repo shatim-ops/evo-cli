@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -295,15 +296,39 @@ func TestProvision_FIPQuota_CreatesNothing(t *testing.T) {
 func TestProvision_StateNotWritable_Warns(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cloud := &cancelCloud{cancel: cancel}
+	cloud := &cancelCloud{}
 	r, dir := cancelRegistry(t, cloud)
-	if err := os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
+	var (
+		mu       sync.Mutex
+		setupErr error
+		ran      bool
+	)
+	cloud.cancel = func() {
+		// Corrupt state right after CreateVM succeeds so boot FIP persistence
+		// passes while saving the newly created VM fails.
+		err := os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700)
+		if err == nil {
+			err = os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600)
+		}
+		mu.Lock()
+		ran = true
+		if err != nil {
+			setupErr = err
+		}
+		mu.Unlock()
+		cancel()
 	}
 	text, isErr := r.handlers["provision"](ctx, map[string]any{"name": "web", "confirmed": true})
+	mu.Lock()
+	err := setupErr
+	didRun := ran
+	mu.Unlock()
+	if !didRun {
+		t.Fatal("state corruption hook did not run after CreateVM")
+	}
+	if err != nil {
+		t.Fatalf("failed to prepare corrupt state fixture: %v", err)
+	}
 	if !isErr || !strings.Contains(text, "vm-made") || !strings.Contains(text, "NOT in the state") {
 		t.Fatalf("ответ не предупреждает о state: %s", text)
 	}

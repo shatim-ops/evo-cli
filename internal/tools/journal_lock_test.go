@@ -8,7 +8,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -22,9 +21,6 @@ import (
 // the call does not wait out the lock before it answers (audit of 1.4.0,
 // hypothesis: an MCP answer delayed up to two seconds).
 func TestJournal_HeldLockDoesNotDelayTheAnswer(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
-		t.Skip("no file locking on this platform")
-	}
 	setJournal(t, journalOnMode)
 	f, err := os.OpenFile(filepath.Join(filepath.Dir(journal.Path()), "journal.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {

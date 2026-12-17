@@ -20,9 +20,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -49,8 +51,11 @@ func TestMain(m *testing.M) {
 	openBrowser = func(string) error { return nil }
 	// Port 22 of a VM of a world gets no answer and no connect is made:
 	// what the CI's network gives a documentation address, on every
-	// network (sshDial).
+	// network (sshDial, deployplan.DialSSH).
 	sshDial = func(context.Context, string) error { return context.DeadlineExceeded }
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error { return context.DeadlineExceeded }
+	deployplan.FIPLookupInterval = time.Millisecond
+	deployplan.SSHPortWait = 10 * time.Millisecond
 	loginConfig = func(say func(string, string), open func(string) error) login.Config {
 		c := login.Default(say, open)
 		c.Issuer = "http://127.0.0.1:1/auth/system"
@@ -58,11 +63,18 @@ func TestMain(m *testing.M) {
 		c.Ports = []int{0} // no test takes a registered port
 		return c
 	}
+	httpretry.DefaultBackoff = time.Microsecond
+	if dir, err := os.MkdirTemp("", "evo-cli-run-*"); err == nil {
+		runCLIDir = dir
+	}
 	// No test goes to the network (noNetwork): a request off this
 	// machine is refused, and the run fails naming it.
 	guard := &noNetwork{base: httpretry.DefaultBase, seen: map[string]bool{}}
 	httpretry.DefaultBase = guard
 	code := m.Run()
+	if runCLIDir != "" {
+		_ = os.RemoveAll(runCLIDir)
+	}
 	removeFakeEvos()
 	removeFakeKubeBins()
 	if leaks := guard.leaks(); len(leaks) > 0 {
@@ -355,6 +367,7 @@ func TestRun_MissingCredentialsExitTwo(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv("CLOUDRU_CONFIG_DIR", dir)
 	t.Setenv("CLOUDRU_KEY_ID", "")
 	t.Setenv("CLOUDRU_SECRET", "")
@@ -395,6 +408,8 @@ func TestRun_DestroyConfirmationFlags(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("CLOUDRU_CONFIG_DIR", dir)
 	t.Setenv("CLOUDRU_KEY_ID", "")
 	t.Setenv("CLOUDRU_SECRET", "")
 	t.Setenv("CLOUDRU_API_KEY", "")
@@ -452,6 +467,7 @@ func TestRun_CommandsWithoutVMCreateNoSSHKey(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv("CLOUDRU_CONFIG_DIR", dir)
 	t.Setenv("CLOUDRU_KEY_ID", "")
 	t.Setenv("CLOUDRU_SECRET", "")

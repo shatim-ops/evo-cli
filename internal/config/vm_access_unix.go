@@ -86,6 +86,8 @@ func openAccessDir(root string, create bool) (int, error) {
 	return fd, nil
 }
 
+func vmAccessSupported() bool { return true }
+
 func checkVMAccess(root string) error {
 	dir, err := openAccessDir(root, false)
 	if err == nil && dir >= 0 {

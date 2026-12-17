@@ -67,6 +67,8 @@ const (
 type CreatePreview struct {
 	// BootImage is the catalogue entry already read for this preview.
 	BootImage *provision.ImageDetail `json:"-"`
+	// BootFIP is the floating IP preview resolved alongside this create preview.
+	BootFIP BootFIPPreview `json:"-"`
 	// AdoptContinuation marks a CLI continuation preview for an existing VM
 	// so public IP rendering does not promise creating a new floating IP.
 	AdoptContinuation bool   `json:"-"`
@@ -80,6 +82,10 @@ type CreatePreview struct {
 	// or vpc_route.
 	Resource string `json:"resource"`
 	Name     string `json:"name,omitempty"`
+	// AdoptingVMID, when non-empty, marks that this preview continues an
+	// already-existing VM (adopt / resume / late FIP reconfirmation) rather
+	// than creating a new VM and boot disk.
+	AdoptingVMID string `json:"adopting_vm_id,omitempty"`
 	// ProjectFrom is where the project comes from: profile, project, env,
 	// flag (the configuration's origins), argument (the call's own), record
 	// (a deployment's state record), plan (the saved plan of deploy_apply)
@@ -92,7 +98,11 @@ type CreatePreview struct {
 	Zone        *deployplan.RefSpec `json:"zone,omitempty"` // of a resource other than a VM
 	VM          *deployplan.VMSpec  `json:"vm,omitempty"`
 	PublicIP    *bool               `json:"public_ip,omitempty"`
-	SubnetID    string              `json:"subnet_id,omitempty"`
+	// FloatingIPAction distinguishes how the public IP is obtained when PublicIP
+	// is true: ""/"create" creates a new floating IP, "reuse" reuses an existing
+	// one, and "attached" keeps a floating IP already attached to the VM.
+	FloatingIPAction string `json:"floating_ip_action,omitempty"`
+	SubnetID         string `json:"subnet_id,omitempty"`
 	// SubnetName and SecurityGroup: the network deploy plugs its new VM
 	// into (DeployPreview), as the preview of evo deploy named it.
 	SubnetName    string               `json:"subnet_name,omitempty"`
@@ -771,7 +781,7 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		case p.SecurityGroup != nil:
 			// deploy: the network it resolved, as its preview said it.
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s, security group %s", "подсеть %s, группа безопасности %s",
-				firstNonEmpty(p.SubnetName, p.SubnetID), firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID)))
+				quotePreview(firstNonEmpty(p.SubnetName, p.SubnetID)), quotePreview(firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID))))
 		case p.SubnetID != "":
 			// deploy_apply: the subnet of the plan, by name when the plan
 			// kept it (Линия CLI).
@@ -782,10 +792,10 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}
 		if p.PublicIP != nil {
-			if p.AdoptContinuation {
+			if p.AdoptContinuation && p.FloatingIPAction == "" {
 				lines = append(lines, continuationPublicIPLine(*p.PublicIP, p.AdoptFloatingIPID))
 			} else {
-				lines = append(lines, publicIPLine(*p.PublicIP))
+				lines = append(lines, publicIPLine(*p.PublicIP, p.FloatingIPAction))
 			}
 		}
 		source, group := sgrules.Anywhere, ""
@@ -847,7 +857,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		lines = append(lines, previewLabel("not set", "не задано")+strings.Join(names, ", ")+
 			i18n.T(": the call will fail without it", ": без этого команда завершится ошибкой"))
 	}
-	lines = append(lines, createCostLines(p)...)
+	// On a deploy_apply continuation the CLI shows the incremental
+	// floating IP cost from the consent fields. The VM already exists.
+	if action != "deploy_apply" || !p.AdoptContinuation {
+		lines = append(lines, createCostLines(p)...)
+	}
 	if l := p.Quota.line(); l != "" {
 		lines = append(lines, l)
 	}
@@ -872,6 +886,13 @@ func createSummary(p CreatePreview, zone string) string {
 	}
 	switch p.Resource {
 	case ResourceVM:
+		if p.AdoptingVMID != "" {
+			s := i18n.Tf("continue existing VM %s (%s)", "продолжить существующую ВМ %s (%s)", p.Name, PreviewText(p.AdoptingVMID))
+			if p.VM != nil && p.VM.Flavor.Name != "" {
+				s += " (" + PreviewText(p.VM.Flavor.Name) + ")"
+			}
+			return s + inZone
+		}
 		s := i18n.Tf("create VM %s", "создать ВМ %s", p.Name)
 		if p.VM != nil && p.VM.Flavor.Name != "" {
 			s += " (" + PreviewText(p.VM.Flavor.Name) + ")"
@@ -942,6 +963,40 @@ func createdLine(p CreatePreview) string {
 	var what []string
 	switch p.Resource {
 	case ResourceVM:
+		if p.AdoptingVMID != "" {
+			if p.PublicIP == nil || *p.PublicIP {
+				switch p.FloatingIPAction {
+				case "attached":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; completes remaining setup steps",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; будут выполнены оставшиеся шаги настройки",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				case "reuse":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; completes remaining network and setup steps (existing floating IP, ports)",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; будут выполнены оставшиеся сетевые и настроечные шаги (существующий floating IP, порты)",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				case "foreign":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; recorded floating IP is bound to another resource",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; сохранённый floating IP привязан к другому ресурсу",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				}
+				return i18n.Tf(
+					"Will continue existing VM %s (%s): no new VM or boot disk will be created; completes remaining network and setup steps (floating IP, ports)",
+					"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются; будут выполнены оставшиеся сетевые и настроечные шаги (floating IP, порты)",
+					p.Name, PreviewText(p.AdoptingVMID),
+				)
+			}
+			return i18n.Tf(
+				"Will continue existing VM %s (%s): no new VM or boot disk will be created; completes remaining setup steps",
+				"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются; будут выполнены оставшиеся шаги настройки",
+				p.Name, PreviewText(p.AdoptingVMID),
+			)
+		}
 		// The same resources as its price_classes (createdResources).
 		for _, r := range createdResources(p) {
 			switch r {
@@ -1181,6 +1236,8 @@ var paramLabels = map[string]struct {
 	"flavor_zones":             {"flavor zones", "зоны flavor", false},
 	"image_min_cpu":            {"image minimum, vCPU", "минимум образа, vCPU", false},
 	"image_min_ram_gb":         {"image minimum, RAM", "минимум образа, RAM", true},
+	"floating_ip_name":         {"floating IP name", "имя floating IP", false},
+	"floating_ip_name_checked": {"floating IP list checked", "список floating IP проверен", false},
 	"interface_types":          {"target interface types", "типы интерфейсов целей", false},
 }
 

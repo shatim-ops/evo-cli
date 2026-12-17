@@ -204,8 +204,8 @@ func (p CreatePreview) MonthlyRub(r string) float64 {
 }
 
 // createdResources are the resources preview p creates, in the order its
-// «Will create» line names them: a VM brings its boot disk and, with a
-// public address, its floating IP.
+// «Will create» line names them: a VM brings its boot disk and, when a new
+// public address will be created, its floating IP.
 func createdResources(p CreatePreview) []string {
 	if p.Resource != ResourceVM {
 		return []string{p.Resource}
@@ -214,10 +214,21 @@ func createdResources(p CreatePreview) []string {
 	if p.VM != nil && p.VM.Disk.SizeGB > 0 {
 		out = append(out, ResourceDisk)
 	}
-	if p.PublicIP == nil || *p.PublicIP {
+	if (p.PublicIP == nil || *p.PublicIP) && p.FloatingIPAction != "reuse" && p.FloatingIPAction != "attached" && p.FloatingIPAction != "foreign" {
 		out = append(out, ResourceFloatingIP)
 	}
 	return out
+}
+
+// SetFloatingIPAction records how the preview obtains a public IP ("attached",
+// "reuse", "foreign", or "" for creating a new floating IP) and refreshes
+// PriceClasses so they stay aligned with createdResources and createdLine.
+func (p *CreatePreview) SetFloatingIPAction(action string) {
+	if p == nil {
+		return
+	}
+	p.FloatingIPAction = action
+	p.setPriceClasses()
 }
 
 // setPriceClasses puts the class of every resource p creates into p.

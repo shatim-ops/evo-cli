@@ -10,12 +10,30 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+func withFastDiskCloud(t *testing.T, cloud provision.CloudAPI) {
+	t.Helper()
+	withCloud(t, cloud)
+	base := toolEngine
+	toolEngine = func(o map[string]any) (*engine.Engine, error) {
+		e, err := base(o)
+		if err != nil {
+			return nil, err
+		}
+		e.Timings.VMPollInterval = 2 * time.Millisecond
+		e.Timings.VMPollTimeout = 20 * time.Millisecond
+		return e, nil
+	}
+	t.Cleanup(func() { toolEngine = base })
+}
 
 const partialDiskID = "00000000-0000-4000-8000-0000000000d1"
 
@@ -66,7 +84,7 @@ func TestDiskCreate_PartialLanguage(t *testing.T) {
 				saveProfile(t, "default", pvProject)
 				t.Setenv("CLOUDRU_TIMEOUT", "1")
 				c := &partialDiskCloud{state: failure.state}
-				withCloud(t, c)
+				withFastDiskCloud(t, c)
 				i18n.SetLang(surface.lang)
 				if surface.mode == "stdio" || surface.mode == "http" {
 					mcp := parityServers(t)
@@ -184,7 +202,7 @@ func TestDiskCreate_PartialLastRead(t *testing.T) {
 				t.Setenv("CLOUDRU_TIMEOUT", "1")
 				i18n.SetLang(i18n.RU)
 				c := &diskWaitReadCloud{rows: tc.rows, readError: tc.readError, hasStatusAlias: tc.hasStatusAlias}
-				withCloud(t, c)
+				withFastDiskCloud(t, c)
 				args := []string{"disk", "create", "data", "--size-gb", "10", "--disk-type", "SSD", "--attach-to", "web", "--yes"}
 				if mode == "json" {
 					args = append(args, "--json")

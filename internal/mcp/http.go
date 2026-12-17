@@ -191,6 +191,7 @@ func (h *HTTPHandler) serveMCP(w http.ResponseWriter, r *http.Request) {
 		h.srv.reg.DropConsentSession("mcp:http:" + id)
 		// The client is done with the session: nobody awaits its calls.
 		h.srv.inflight.cancelScope(id, errSessionDeleted)
+		h.srv.reg.ForgetClientPreviewSigs("http:" + id)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.Header().Set("Allow", "GET, POST, DELETE")
@@ -332,7 +333,10 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 		ctx = tools.WithDeployScope(ctx, "http:stateless")
 	}
 	if scope != "" {
+		ctx = tools.WithClientScope(ctx, "http:"+scope)
 		ctx = tools.WithConsentSession(ctx, "mcp:http:"+scope)
+	} else {
+		ctx = tools.WithClientScope(ctx, "http:stateless:"+crand.Text())
 	}
 	if h.srv.reg.ProjectBound() {
 		if session == nil {
@@ -520,6 +524,7 @@ func (h *HTTPHandler) dispatch(ctx context.Context, scope string, req *rpcReques
 	if scope == "" {
 		// Stateless HTTP calls carry no session across requests and must not
 		// share preview consent across calls or batches.
+		ctx = tools.WithClientScope(ctx, "http:stateless:"+crand.Text())
 		ctx = tools.WithStatelessConsentSession(ctx, "mcp:http-stateless")
 	}
 	start := time.Now()

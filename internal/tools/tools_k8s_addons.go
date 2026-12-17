@@ -505,9 +505,9 @@ func (p *addonPlan) preview(clusterID, resolveMode string, configKeys []string) 
 	if p.addon.IsBillable != nil {
 		cp.Add("billable", *p.addon.IsBillable)
 	}
-	// As a person writes it (NONE, OVERWRITE): the request carries the API
-	// value RESOLVE_CONFLICTS_MODE_*.
-	cp.Add("resolve_mode", strings.TrimPrefix(resolveMode, "RESOLVE_CONFLICTS_MODE_"))
+	// Actual API enum value sent in CreateClusterAddonRequest.resolveMode
+	// (RESOLVE_CONFLICTS_MODE_NONE / RESOLVE_CONFLICTS_MODE_OVERWRITE).
+	cp.Add("resolve_mode", resolveMode)
 	if len(configKeys) > 0 {
 		cp.Add("config_keys", strings.Join(configKeys, ","))
 	}
@@ -577,13 +577,14 @@ func (s *Registry) planK8sAddAddon(ctx context.Context, args map[string]any) (*P
 		out := map[string]any{
 			"message": i18n.Tf("k8s_add_addon installs %s %s into cluster %s (%s).",
 				"k8s_add_addon устанавливает %s %s в кластер %s (%s).",
-				plan.addon.Name, r.AppVersion, clusterID, addonNamespaceText(r.AddonNamespace)),
+				engine.PreviewText(plan.addon.Name), engine.PreviewText(r.AppVersion), clusterID, addonNamespaceText(r.AddonNamespace)),
 			"preview": preview,
 			// The same as the preview's, kept beside it: --json keeps a
 			// field within a major (RELEASING).
 			"version_from": plan.versionFrom(),
 			"requirements": requirements,
 		}
+		cloudText(out, "message")
 		if len(plan.notChecked) > 0 {
 			out["not_checked"] = plan.notChecked
 		}
@@ -662,7 +663,7 @@ func addonNamespaceText(ns string) string {
 	if ns == "" {
 		return i18n.T("the addon's default namespace", "пространство имён плагина по умолчанию")
 	}
-	return i18n.T("namespace ", "пространство имён ") + ns
+	return i18n.T("namespace ", "пространство имён ") + engine.PreviewText(ns)
 }
 
 // releasesOf is the releases of one appVersion, in the order of rels

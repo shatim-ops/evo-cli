@@ -50,6 +50,26 @@ type Plan struct {
 	PreviewOf func(ctx context.Context) (map[string]any, error)
 	// Execute makes the call; the gate runs it only with consent.
 	Execute func(ctx context.Context) (string, bool)
+	// PreviewKey and PreviewSig bind a confirmed call to the dynamic names
+	// (such as generated VM or floating IP names) shown in the last preview
+	// for the same scope. When the current PreviewSig differs from the last
+	// preview shown for PreviewKey, the gate returns an updated
+	// confirmation_required preview instead of executing on changed names.
+	PreviewKey            string
+	PreviewSig            string
+	PreviewAnchorSig      string
+	PreviewRequireToken   bool
+	PreviewSigMatches     func(prior, current string) bool
+	PreviewChangedWarning string
+	// OnPreviewIssued, when non-nil, runs after the gate mints a preview_token
+	// for a confirmation_required answer (initial preview or previewChanged).
+	// Returning (_, true) forgets the minted token and returns errText instead.
+	OnPreviewIssued func(ctx context.Context, tok string, previewChanged bool, out map[string]any) (errText string, failed bool)
+	// PreviewDeferCheck, when true, tells the gate to keep remembering
+	// PreviewSig on unconfirmed previews, but defer comparing priorSig to
+	// Execute (used by deploy_apply when preview stays offline and Execute
+	// checks cloud floating IP occupancy before CreateVM).
+	PreviewDeferCheck bool
 	// PreviewBinding, when non-empty, requires a confirmed call to match a
 	// preview previously shown for the same transition in PreviewSession.
 	// PreviewVerify, when non-nil, validates the finalized preview (after
@@ -141,12 +161,58 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		}
 		t, _ := r.Lookup(name)
 		confirmed, _ := args["confirmed"].(bool)
-		p, err := plan(withDeleteReceiptMode(ctx, t, args, confirmed), args)
+		// Nested calls can bypass intended, and a retry can request a fresh
+		// preview without the outer call's consent. Plan this invocation only.
+		planCtx := withDeleteReceiptMode(ctx, t, args, confirmed)
+		if confirmed != confirmAttempted(ctx) {
+			planCtx = context.WithValue(planCtx, confirmAttemptedKey{}, confirmed)
+		}
+		p, err := plan(planCtx, args)
 		if err != nil {
 			return errResult(err), true
 		}
 		if p.Execute == nil {
 			return p.answer, p.answerErr
+		}
+		previewToken, _ := args["preview_token"].(string)
+		var priorSig string
+		var hasPriorSig bool
+		previewChanged := false
+		previewExpired := false
+		directCLIYes := false
+		if c := callerOf(ctx); c != nil && c.Yes {
+			directCLIYes = true
+		}
+		if confirmed && NeedsConsent(t, args) && p.PreviewKey != "" && p.PreviewSig != "" {
+			sig, status := r.checkPreviewSigWithToken(ctx, p.PreviewKey, previewToken)
+			if status == previewSigAbsent && p.PreviewAnchorSig != "" {
+				sig, status = p.PreviewAnchorSig, previewSigValid
+			}
+			switch status {
+			case previewSigValid:
+				priorSig, hasPriorSig = sig, true
+				if !p.PreviewDeferCheck {
+					matches := priorSig == p.PreviewSig
+					if p.PreviewSigMatches != nil {
+						matches = p.PreviewSigMatches(priorSig, p.PreviewSig)
+					}
+					if !matches {
+						previewChanged = true
+					}
+				}
+			case previewSigStale:
+				if !directCLIYes || previewToken != "" {
+					previewChanged = true
+					previewExpired = true
+				}
+			case previewSigConflict:
+				if !directCLIYes || previewToken != "" {
+					previewChanged = true
+				}
+			}
+			if !previewChanged && previewToken == "" && directCLIYes && p.PreviewRequireToken {
+				previewChanged = true
+			}
 		}
 		if p.PreviewBinding != "" {
 			suppliedPreviewID, _ := args["preview_id"].(string)
@@ -168,9 +234,50 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 				}
 				return text, isErr
 			}
-		} else if !confirmed && NeedsConsent(t, args) {
-			text, isErr, ok := previewResponse(ctx, p, false, "")
-			if ok && p.PreviewTargetKey != "" {
+		} else if (!confirmed || previewChanged) && NeedsConsent(t, args) {
+			preview := p.Preview
+			if p.PreviewOf != nil {
+				if preview, err = p.PreviewOf(ctx); err != nil {
+					return errResult(err), true
+				}
+			}
+			out := map[string]any{"status": "confirmation_required"}
+			for k, v := range preview {
+				out[k] = v
+			}
+			if previewExpired {
+				out["warning"] = i18n.T(
+					"The previous preview expired or is no longer available. Review the updated preview and confirm again.",
+					"Предыдущее превью устарело или больше недоступно. Проверьте обновлённое превью и подтвердите снова.",
+				)
+			} else if previewChanged && p.PreviewChangedWarning != "" {
+				out["warning"] = p.PreviewChangedWarning
+			}
+			if p.PreviewKey != "" && p.PreviewSig != "" {
+				var tok string
+				if previewChanged {
+					if !supportsPreviewToken(name) {
+						r.forgetPreviewSig(ctx, p.PreviewKey)
+					}
+					tok = r.resetPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+				} else {
+					sigToStore := p.PreviewSig
+					if directCLIYes && p.PreviewAnchorSig != "" {
+						sigToStore = p.PreviewAnchorSig
+					}
+					tok = r.rememberPreviewSig(ctx, p.PreviewKey, sigToStore)
+				}
+				if tok != "" && supportsPreviewToken(name) {
+					if p.OnPreviewIssued != nil {
+						if errText, failed := p.OnPreviewIssued(ctx, tok, previewChanged, out); failed {
+							r.forgetPreviewToken(ctx, p.PreviewKey, tok)
+							return errText, true
+						}
+					}
+					out["preview_token"] = tok
+				}
+			}
+			if p.PreviewTargetKey != "" {
 				if p.OnPreviewShown != nil {
 					if errText, errFlag := p.OnPreviewShown(p.PreviewTarget); errText != "" {
 						return errText, errFlag
@@ -182,7 +289,13 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 					r.clearPreviewTarget(p.PreviewTargetKey)
 				}
 			}
-			return text, isErr
+			return toJSON(out), true
+		}
+		if p.PreviewKey != "" {
+			r.forgetPreviewToken(ctx, p.PreviewKey, previewToken)
+			if hasPriorSig {
+				ctx = withConfirmedPreviewSig(ctx, priorSig)
+			}
 		}
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
@@ -607,6 +720,7 @@ func withoutConsent(args map[string]any) map[string]any {
 	out := maps.Clone(args)
 	delete(out, "confirmed")
 	delete(out, "preview_id")
+	delete(out, "preview_token")
 	return out
 }
 
@@ -623,6 +737,7 @@ func nextSameCall(answer map[string]any, tool string, args map[string]any) {
 	next := maps.Clone(args)
 	delete(next, "confirmed")
 	delete(next, "preview_id")
+	delete(next, "preview_token")
 	nextStep(answer, tool, next)
 }
 

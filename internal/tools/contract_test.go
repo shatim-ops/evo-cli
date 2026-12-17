@@ -212,7 +212,7 @@ func (w *contractWorld) newReg(t *testing.T, edit func(*config.Config)) (*Regist
 	t.Helper()
 	dir := t.TempDir()
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: w.rt}, "")
-	cloud.Backoff = time.Millisecond
+	cloud.Backoff = time.Microsecond
 	cloud.SetToken("a.eyJzdWIiOiJ4In0.c")
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer

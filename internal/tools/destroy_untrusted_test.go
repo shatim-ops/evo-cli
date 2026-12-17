@@ -265,13 +265,14 @@ func TestDestroyUntrusted_PreviewAndAlreadyDeleted(t *testing.T) {
 				cloudIP := "203.0.113.5\n" + cloudMark
 				sf := &state.File{Version: 1}
 				sf.UpsertDeployment(state.DeploymentRecord{
-					ID:           vmID,
-					VMID:         vmID,
-					VMName:       "web",
-					VMIP:         cloudIP,
-					FloatingIPID: "fip-1",
-					ProjectID:    "p",
-					Status:       "running",
+					ID:              vmID,
+					VMID:            vmID,
+					VMName:          "web",
+					VMIP:            cloudIP,
+					FloatingIPID:    "fip-1",
+					FloatingIPOwned: true,
+					ProjectID:       "p",
+					Status:          "running",
 				})
 				cloud := &destroyUntrustedCloud{
 					vm:       &provision.VM{ID: vmID, Name: "web\n" + cloudMark},

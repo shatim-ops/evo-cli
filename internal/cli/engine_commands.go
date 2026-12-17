@@ -145,7 +145,29 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 	if c.Err != nil {
 		return text, cliMissingBootImageHint(withAnswerDetails(c.Err, text, tool), text)
 	}
+	if tool == "deploy" && !flagJSON {
+		if resp := parseObject(text); resp["status"] == "confirmation_required" {
+			renderDeployUpdatedPreview(cmd.ErrOrStderr(), resp)
+		}
+	}
 	return text, cliMissingBootImageHint(toolError(text, commandHints(cmd, nil)), text)
+}
+
+func renderDeployUpdatedPreview(w io.Writer, resp map[string]any) {
+	if w == nil || resp == nil {
+		return
+	}
+	p, ok := createPreview("deploy", resp)
+	if !ok {
+		p = toolPreview("deploy", resp)
+	}
+	if p.Summary == "" && len(p.Lines) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "%s%s%s\n", i18n.T("Updated preview: ", "Обновлённое превью: "), p.Summary, i18n.T(":", ""))
+	for _, line := range p.Lines {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
 }
 
 // cliMissingBootImageHint replaces the engine's MCP-safe boot-image argument
@@ -259,6 +281,13 @@ func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(contex
 		if human != nil {
 			p = *human
 			p.Lines = append(p.Lines, deployPortRuleLines(tool, resp["port_rules"])...)
+			if tool == "deploy" {
+				if fipName, _ := resp["floating_ip_name"].(string); fipName != "" {
+					if line := engine.RedeployFloatingIPLine(fipName); line != "" {
+						p.Lines = append(p.Lines, line)
+					}
+				}
+			}
 		} else {
 			p = toolPreview(tool, resp)
 			if cp, ok := createPreview(tool, resp); ok {
@@ -275,7 +304,9 @@ func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(contex
 			// for a cut call of a tool (invokeTool).
 			opts.PersonOnly = true
 			opts.Hint = cutCallHint(cmd, interrupted)
-			opts.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, tool, nil, interrupted) }
+			if m, _ := interrupted.(map[string]any); tool != "deploy" || m["floating_ip"] == nil {
+				opts.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, tool, nil, interrupted) }
+			}
 		}
 		return confirm.Ask(ctx, p, opts)
 	}
@@ -343,6 +374,9 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 			values := map[string]any{"compose-file": composeFile, "flavor": flavor, "region": region, "project-id": projectID,
 				"image-id": imageID, "image": image, "disk-size": float64(diskSize), "force": force, "cidr": cidr, "compose-hash": composeHash}
 			callArgs := engineArgs(cmd, "evo deploy", values)
+			if flagConfirmPreview != "" {
+				callArgs["preview_token"] = flagConfirmPreview
+			}
 			c := &tools.Caller{Printer: cmdPrinter(cmd), Gate: engineGate(cmd, "deploy", flagYes, nonInteractive), Yes: flagYes,
 				DryRun: flagDryRun, NonInteractive: nonInteractive}
 			_, err := callEngineTool(cmd, "deploy", callArgs, c)
@@ -368,6 +402,9 @@ compose file changed (with --force, even if it did not).`, `Развернуть
 		"Хеш compose-файла, для которого дано --yes (next_args незаконченного deploy); другой файл — не развёртывать, спросить снова"))
 	cmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, i18n.T("Never prompt; creating a VM, and updating the VM of an existing deployment, then requires --yes",
 		"Никогда не спрашивать; тогда и для создания ВМ, и для обновления ВМ развёртывания нужен --yes"))
+	cmd.PersistentFlags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Confirmation code for an updated floating IP selection from an earlier preview",
+		"Код подтверждения обновлённого выбора floating IP из прошлого предпросмотра"))
+	_ = cmd.PersistentFlags().MarkHidden("confirm-preview")
 
 	// evo deploy is an action and the group of the deploy wizard (plan,
 	// apply, list: the trees add them) at once (spec.md R7): an argument

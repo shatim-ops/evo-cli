@@ -102,12 +102,13 @@ var (
 
 // Global flags.
 var (
-	flagJSON    bool
-	flagVerbose bool
-	flagNoColor bool
-	flagProfile string
-	flagYes     bool
-	flagDryRun  bool
+	flagJSON           bool
+	flagVerbose        bool
+	flagNoColor        bool
+	flagProfile        string
+	flagYes            bool
+	flagDryRun         bool
+	flagConfirmPreview string
 )
 
 // httpClient is shared by the IAM and compute clients: one connection pool
@@ -207,7 +208,7 @@ func runContext(ctx context.Context, args []string) int {
 	// --project-id or --region.
 	defer func() {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
-		flagProfile, flagProjectID, flagRegion = "", "", ""
+		flagProfile, flagProjectID, flagRegion, flagConfirmPreview = "", "", "", ""
 	}()
 	// Migrate before commands read their profiles. Skip migration for
 	// `evo intent close` so unsupported platforms, flag/non-interactive
@@ -523,14 +524,22 @@ func newRootCmd() *cobra.Command {
 				return nil
 			}
 			// Manual close must not reconcile unrelated receipts during preflight.
-			if cwd, err := stateDir(); err == nil && cmd.CommandPath() != "evo intent close" {
-				var notes []string
-				if flagDryRun {
-					notes = reg.PendingNotesReadOnlyCLI(cwd)
-				} else {
-					notes = reg.PendingNotesCLI(cwd)
+			if cmd.CommandPath() != "evo intent close" {
+				cwd := reg.StateDir()
+				if cwd == "" {
+					cwd, _ = stateDir()
 				}
-				printWarnings(output.New(flagJSON, flagNoColor), notes)
+				if cwd != "" {
+					var notes []string
+					if flagDryRun {
+						notes = reg.PendingNotesReadOnlyCLI(cwd)
+					} else {
+						notes = reg.PendingNotesCLI(cwd)
+					}
+					if len(notes) > 0 {
+						printWarnings(output.New(flagJSON, flagNoColor), notes)
+					}
+				}
 			}
 			return nil
 		},

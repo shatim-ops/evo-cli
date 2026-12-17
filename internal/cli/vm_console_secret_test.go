@@ -409,25 +409,28 @@ func consoleLeaksCompiled(text string, compiled []consoleFieldForms) []string {
 }
 
 // consoleScan walks every file under root and reports each that holds a
-// mark. Append-only logs (answers.jsonl, journal.jsonl, history/*.jsonl)
+// mark. Append-only logs (answers.jsonl, journal.jsonl, dated history/*.jsonl)
 // are read by seeking to the newly appended tail with a consoleMargin
-// overlap instead of re-reading from byte 0 on every call. Every other
-// file — including .evo/plans and .evo/stack-jobs — is read whole on every
-// walk so an in-place overwrite between walks is always caught.
+// overlap instead of re-reading from byte 0 on every call. Rewritten journals
+// (live.jsonl, stray.jsonl) and every other file — including .evo/plans and
+// .evo/stack-jobs — are read whole on every walk so an in-place overwrite
+// between walks is always caught.
 type consoleScan struct {
 	read     map[string]int64
 	fields   []string
 	compiled []consoleFieldForms
 }
 
-// consoleAppendOnly are the files that only grow, by name.
-var consoleAppendOnly = map[string]bool{"answers.jsonl": true, "journal.jsonl": true}
-
+// isConsoleAppendOnly reports strictly append-only log/journal files that only
+// grow during the test: answers.jsonl, legacy journal.jsonl, and dated history
+// journal files (YYYY-MM-DD.jsonl). Rewritten journals (live.jsonl, stray.jsonl)
+// are excluded because pruning replaces them atomically.
 func isConsoleAppendOnly(path, name string) bool {
-	if consoleAppendOnly[name] {
+	if name == "answers.jsonl" || name == "journal.jsonl" {
 		return true
 	}
-	return strings.HasSuffix(name, ".jsonl") && filepath.Base(filepath.Dir(path)) == "history"
+	return filepath.Base(filepath.Dir(path)) == "history" &&
+		len(name) == len("2006-01-02.jsonl") && strings.HasSuffix(name, ".jsonl") && name[4] == '-' && name[7] == '-'
 }
 
 func readFrom(path string, offset int64) ([]byte, error) {
@@ -912,4 +915,72 @@ func TestConsoleScan_CatchesInPlaceOverwriteInPlansAndStackJobs(t *testing.T) {
 			t.Fatal("scan.full ignored missing root error")
 		}
 	})
+}
+
+// Rewritten journals (live.jsonl, stray.jsonl) are replaced atomically during
+// pruning: consoleScan must always re-read them in full and catch a secret
+// written at the same size and mtime, as well as report walk errors.
+func TestConsoleScan_FindsSecretAfterAtomicJournalReplace(t *testing.T) {
+	dir := t.TempDir()
+	fields := []string{"url"}
+	mark := consoleMark("url")
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+
+	atomicReplace := func(dst, content string) {
+		t.Helper()
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(tmp, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Build a clean payload and a secret-bearing payload of the exact same byte
+	// length, with a secret placed before the tail margin so an append-only
+	// scanner would miss it completely.
+	pad := strings.Repeat("x", 2*consoleMargin)
+	cleanLine := `{"k":"` + strings.Repeat("a", len(mark)) + `","p":"` + pad + `"}` + "\n"
+	leakLine := `{"k":"` + mark + `","p":"` + pad + `"}` + "\n"
+	if len(cleanLine) != len(leakLine) {
+		t.Fatalf("fixture size mismatch: clean=%d leak=%d", len(cleanLine), len(leakLine))
+	}
+
+	var scan consoleScan
+	for _, name := range []string{"live.jsonl", "stray.jsonl"} {
+		atomicReplace(filepath.Join(dir, name), cleanLine)
+	}
+	if bad, _, err := scan.in(dir, fields); err != nil || len(bad) != 0 {
+		t.Fatalf("clean journals reported leaks: bad=%v err=%v", bad, err)
+	}
+
+	for _, name := range []string{"live.jsonl", "stray.jsonl"} {
+		atomicReplace(filepath.Join(dir, name), leakLine)
+	}
+	bad, _, err := scan.in(dir, fields)
+	if err != nil {
+		t.Fatalf("scan after atomic replace failed: %v", err)
+	}
+	for _, name := range []string{"live.jsonl", "stray.jsonl"} {
+		found := false
+		for _, msg := range bad {
+			if strings.Contains(msg, name) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("secret after atomic replace of %s was not found: %v", name, bad)
+		}
+	}
+
+	// WalkDir errors (e.g. missing root directory) must be reported, not ignored.
+	missing := filepath.Join(dir, "does-not-exist")
+	if walkBad, _, err := scan.in(missing, fields); err == nil && len(walkBad) == 0 {
+		t.Errorf("expected WalkDir error for %s, got none", missing)
+	}
 }

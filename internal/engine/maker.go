@@ -46,16 +46,18 @@ func makerName(m *state.Maker) string {
 }
 
 // VisibleToThisKey reads the VM of a record another key made: a 404 is
-// NotVisibleToThisKey, before any question or write. Nil for a record of
-// this key or of an unknown one, and when the read fails otherwise — the
-// caller's own reads decide then.
+// NotVisibleToThisKey, before any question or write. A VM API error also
+// stops deletion. Other failures are left to the caller's own reads.
 func (e *Engine) VisibleToThisKey(ctx context.Context, rec state.DeploymentRecord) error {
 	if rec.VMID == "" || !rec.CreatedBy.Other(e.Maker()) || e.Cloud == nil {
 		return nil
 	}
-	_, err := e.Cloud.GetVM(ctx, rec.VMID)
-	if r := clerrors.Reason(err); r == clerrors.CodeVMNotFound || r == clerrors.CodeNotFound {
+	_, err := e.CheckedVM(ctx, rec.VMID)
+	switch clerrors.Reason(err) {
+	case clerrors.CodeVMNotFound, clerrors.CodeNotFound:
 		return e.NotVisibleToThisKey(rec)
+	case clerrors.CodeAPIError:
+		return err
 	}
 	return nil
 }

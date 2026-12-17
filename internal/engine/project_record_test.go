@@ -171,7 +171,7 @@ func TestPreviews_NameTheProject(t *testing.T) {
 
 	rec := runningRecord()
 	rec.ProjectID = projectA
-	p := destroyPreviewWithRetained(&rec, &state.File{}, nil, nil, nil, nil, projectA, originRecord, time.Time{}, nil, RetainedFloatingIPCheck{}, PriorRetainedFIP{})
+	p := destroyPreviewWithRetained(&rec, &state.File{}, nil, nil, nil, nil, projectA, originRecord, time.Time{}, nil, DestroyFIPPreviewDecision{Action: DestroyFIPRelease, ID: rec.FloatingIPID, Address: rec.VMIP}, RetainedFloatingIPCheck{}, PriorRetainedFIP{})
 	if want := "project:   " + projectA + " (where the deployment was created)"; len(p.Lines) == 0 || p.Lines[0] != want {
 		t.Errorf("destroy preview lines = %q, want %q first", p.Lines, want)
 	}

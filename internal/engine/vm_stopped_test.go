@@ -81,6 +81,33 @@ func stoppedEngine(t *testing.T, cloud *mockCloudAPI) (*Engine, *mockDeployer, s
 	return eng, dep, dir
 }
 
+func TestLogsVerifyDeploy_RejectVMIdentityErrorBeforeConnecting(t *testing.T) {
+	cloud := &mockCloudAPI{getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+		return nil, provision.ValidateVMID("other-vm", id)
+	}}
+	eng, dep, dir := stoppedEngine(t, cloud)
+	eng.Probe = func(context.Context, string, []int, time.Duration) []verify.ProbeResult {
+		t.Fatal("unexpected service probe")
+		return nil
+	}
+	eng.SSHDial = func(context.Context, string) error {
+		t.Fatal("unexpected SSH connection")
+		return nil
+	}
+	for cmd, err := range map[string]error{
+		"logs":   eng.Logs(t.Context(), LogsOptions{Tail: 10}),
+		"verify": eng.Verify(t.Context()),
+		"deploy": eng.Deploy(t.Context(), DeployOptions{ComposeFile: writeComposeFile(t, dir), Flavor: "small", NonInteractive: true, Yes: true}),
+	} {
+		if clerrors.Reason(err) != clerrors.CodeAPIError {
+			t.Errorf("%s: got %v, want API_ERROR", cmd, err)
+		}
+	}
+	if dep.connectCalls != 0 {
+		t.Errorf("unexpected connections: %d", dep.connectCalls)
+	}
+}
+
 func TestLogsVerifyDeploy_AStoppedVMSaysSoAndNamesVMStart(t *testing.T) {
 	for _, status := range []string{"stopped", "stopping"} {
 		eng, dep, _ := stoppedEngine(t, vmIn(status))
@@ -299,6 +326,11 @@ func TestLogsVerify_AmbiguousPrimaryInterface_RefusesBeforeSSHAndProbe(t *testin
 			name:       "detail_read_error_allowed",
 			detailErr:  clerrors.New(clerrors.CodeAPIUnreachable, "cannot reach Cloud.ru API", ""),
 			wantRefuse: false,
+		},
+		{
+			name:       "different_vm",
+			detailErr:  provision.ValidateVMID("other-vm", verifyRecord.VMID),
+			wantRefuse: true,
 		},
 	}
 

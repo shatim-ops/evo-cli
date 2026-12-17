@@ -783,6 +783,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		foreignVMUUID  = "00000000-0000-4000-8000-00000000d102"
 		otherProjectID = "00000000-0000-4000-8000-000000009991"
 		otherProjVM    = "00000000-0000-4000-8000-00000000d199"
+		continuedVM    = `{"id":"` + vmUUID + `","name":"web-recovery","state":"running","interfaces":[{"id":"` + parityNIC + `","primary":true,"state":"created"}]}`
 	)
 
 	assertEarlyVMID := func(t *testing.T, label string, raw []byte, wantReason, wantVMID string) {
@@ -839,6 +840,9 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		}
 		world := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID {
+				return consentJSON(http.StatusOK, continuedVM), nil
+			}
 			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" {
 				return consentJSON(http.StatusForbidden, `{"error":"forbidden"}`), nil
 			}
@@ -862,6 +866,9 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		}
 		world := w.rt.extra
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID {
+				return consentJSON(http.StatusOK, continuedVM), nil
+			}
 			if r.URL.Host == "compute.api.cloud.ru" && r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms" {
 				return consentJSON(http.StatusOK, `{"items":[]}`), nil
 			}
@@ -4229,10 +4236,12 @@ func TestTargetedDestroy_UnconfirmedFIPAfterDeployAndProvisionBlocksDelete_CLIAn
 							return consentJSON(http.StatusOK, `{"items":[{"id":"`+fipID+`","ip_address":"`+vmIP+`","state":"in_use","vm":{"id":"`+foreignVM+`"}}],"total":1}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipID:
 							if destroying {
-								mu.Lock()
-								destroyFIPGets++
-								mu.Unlock()
-								// After DELETE VM, the FIP transitions to available.
+								// Count only the control read after DELETE VM, not preview reads.
+								if deleted {
+									mu.Lock()
+									destroyFIPGets++
+									mu.Unlock()
+								}
 								return consentJSON(http.StatusOK, `{"id":"`+fipID+`","ip_address":"`+vmIP+`","state":"available"}`), nil
 							}
 							// During deploy/provision, FIP reports a foreign owner -> partial.

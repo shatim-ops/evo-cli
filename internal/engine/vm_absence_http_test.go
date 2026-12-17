@@ -139,9 +139,9 @@ func TestListedVMInProject_AndWaitVMGone_RealHTTPMatrix(t *testing.T) {
 					listed != nil, confirmedAbsent, tc.wantListed, tc.wantConfirmedGone)
 			}
 
-			gone, _ := eng.WaitVMGoneInProject(ctx, projID, vmID)
-			if gone != tc.wantConfirmedGone {
-				t.Fatalf("WaitVMGoneInProject = %v, want %v", gone, tc.wantConfirmedGone)
+			gone, _, err := eng.WaitVMGoneInProject(ctx, projID, vmID)
+			if err != nil || gone != tc.wantConfirmedGone {
+				t.Fatalf("WaitVMGoneInProject = %v, %v, want %v, nil", gone, err, tc.wantConfirmedGone)
 			}
 		})
 	}
@@ -325,15 +325,16 @@ func TestCheckedRecord_ThreeStatesAndDestroySafety_RealHTTP(t *testing.T) {
 
 			dir := t.TempDir()
 			rec := state.DeploymentRecord{
-				ID:           "dep-checked-record",
-				VMID:         vmID,
-				VMName:       "web",
-				VMIP:         "203.0.113.50",
-				FloatingIPID: fipID,
-				ProjectID:    projID,
-				Status:       "destroying",
-				CreatedAt:    time.Now(),
-				UpdatedAt:    time.Now(),
+				ID:              "dep-checked-record",
+				VMID:            vmID,
+				VMName:          "web",
+				VMIP:            "203.0.113.50",
+				FloatingIPID:    fipID,
+				FloatingIPOwned: true,
+				ProjectID:       projID,
+				Status:          "destroying",
+				CreatedAt:       time.Now(),
+				UpdatedAt:       time.Now(),
 			}
 			sf := &state.File{Version: 1, Deployments: []state.DeploymentRecord{rec}}
 			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
@@ -477,15 +478,16 @@ func TestDestroy_ActiveVMDelete404StillListed_RequiresCompleteListConfirmation(t
 
 	dir := t.TempDir()
 	rec := state.DeploymentRecord{
-		ID:           "dep-active-delete-404",
-		VMID:         vmID,
-		VMName:       "web",
-		VMIP:         ipA,
-		FloatingIPID: fipA,
-		ProjectID:    projID,
-		Status:       "active",
-		CreatedAt:    time.Now(),
-		UpdatedAt:    time.Now(),
+		ID:              "dep-active-delete-404",
+		VMID:            vmID,
+		VMName:          "web",
+		VMIP:            ipA,
+		FloatingIPID:    fipA,
+		FloatingIPOwned: true,
+		ProjectID:       projID,
+		Status:          "active",
+		CreatedAt:       time.Now(),
+		UpdatedAt:       time.Now(),
 	}
 	if err := state.Write(state.DefaultPath(dir), &state.File{Version: 1, Deployments: []state.DeploymentRecord{rec}}); err != nil {
 		t.Fatal(err)
@@ -598,13 +600,14 @@ func TestDestroy_DestroyingRecordWithZeroCreatedAt_SkipsSecondDeleteVM(t *testin
 
 	dir := t.TempDir()
 	rec := state.DeploymentRecord{
-		ID:           "dep-zero-created-at",
-		VMID:         vmID,
-		VMName:       "web",
-		VMIP:         ipA,
-		FloatingIPID: fipA,
-		ProjectID:    projID,
-		Status:       "destroying",
+		ID:              "dep-zero-created-at",
+		VMID:            vmID,
+		VMName:          "web",
+		VMIP:            ipA,
+		FloatingIPID:    fipA,
+		FloatingIPOwned: true,
+		ProjectID:       projID,
+		Status:          "destroying",
 		// CreatedAt intentionally zero.
 	}
 	if err := state.Write(state.DefaultPath(dir), &state.File{Version: 1, Deployments: []state.DeploymentRecord{rec}}); err != nil {

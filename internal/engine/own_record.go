@@ -43,6 +43,31 @@ func (vmListUnconfirmedError) Error() string {
 // complete project VM list after GetVM returned 404.
 var ErrVMListUnconfirmed error = vmListUnconfirmedError{}
 
+// CheckedVM verifies the returned identity even for implementations of
+// CloudAPI that bypass the Compute adapter.
+func (e *Engine) CheckedVM(ctx context.Context, id string) (*provision.VM, error) {
+	vm, err := e.Cloud.GetVM(ctx, id)
+	if err != nil || vm == nil {
+		return nil, err
+	}
+	if err := provision.ValidateVMID(vm.ID, id); err != nil {
+		return nil, err
+	}
+	return vm, nil
+}
+
+// CheckedVMDetail applies the same check to cards with network interfaces.
+func (e *Engine) CheckedVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	vm, err := e.Cloud.GetVMDetail(ctx, id)
+	if err != nil || vm == nil {
+		return nil, err
+	}
+	if err := provision.ValidateVMID(vm.ID, id); err != nil {
+		return nil, err
+	}
+	return vm, nil
+}
+
 // checkedRecord is AdoptedRecord with what its read gave, for the
 // provenance of the preview (ProvenanceOf): the VM it read, nil when it
 // read none, whether GetVM and the complete project VM list confirmed the VM
@@ -51,23 +76,25 @@ var ErrVMListUnconfirmed error = vmListUnconfirmedError{}
 // cloud refuses; a VM the cloud no longer has is no error: the record still
 // names it).
 func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, vmGone, listContradictedGet bool, passed, err error) {
-	// A record another key made is read whatever its age: its 404 is no
-	// proof the VM is gone. A record already in destroying
-	// status is also verified regardless of CreatedAt so retries confirm VM
-	// absence before sending another DELETE.
+	// Even a legacy record without a timestamp must not accept another VM.
+	// A record another key made or a retry also requires proof of absence.
 	other := rec.CreatedBy.Other(e.Maker())
 	destroying := strings.EqualFold(rec.Status, "destroying")
-	if rec.VMID == "" || (rec.CreatedAt.IsZero() && !other && !destroying) || e.Auth == nil || e.Cloud == nil {
+	optional := rec.CreatedAt.IsZero() && !other && !destroying
+	if rec.VMID == "" || e.Auth == nil || e.Cloud == nil {
 		return nil, false, false, nil, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 	defer cancel()
 	tok, err := e.Auth.Token(cctx)
 	if err != nil {
+		if optional {
+			return nil, false, false, passedRead(err), nil
+		}
 		return nil, false, false, passedRead(err), uncheckedRecord(rec, err)
 	}
 	e.Cloud.SetToken(tok.Value)
-	vm, err = e.Cloud.GetVM(cctx, rec.VMID)
+	vm, err = e.CheckedVM(cctx, rec.VMID)
 	if err != nil {
 		r := clerrors.Reason(err)
 		gone := r == clerrors.CodeVMNotFound || r == clerrors.CodeNotFound
@@ -89,6 +116,9 @@ func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) 
 					return nil, false, false, nil, unconfirmedVMList(rec, listErr)
 				}
 			}
+		}
+		if optional && r != clerrors.CodeAPIError {
+			return nil, gone, false, passedRead(err), nil
 		}
 		return nil, gone, false, passedRead(err), uncheckedRecord(rec, err)
 	}

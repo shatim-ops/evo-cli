@@ -86,7 +86,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		in.Surface = "cli"
 	}
 	for k := range args {
-		if k != "confirmed" && k != "preview_id" {
+		if k != "confirmed" && k != "preview_id" && k != "preview_token" {
 			in.Args = append(in.Args, k)
 		}
 	}
@@ -110,7 +110,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		}
 	}
 	if in.Name == "" && isNamelessCreateByID(name) && listsCreatedVM(name) && eng != nil {
-		in.Name = eng.DeployVMName(boolArg(args, "force", false))
+		in.Name = eng.DeployTargetVMName(boolArg(args, "force", false))
 	}
 	if z, _ := args["zone"].(string); z != "" {
 		in.Zone = z
@@ -2364,6 +2364,7 @@ func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) 
 	sig := r.printArgs(name, args, true, extra...)
 	delete(sig, "confirmed")
 	delete(sig, "preview_id")
+	delete(sig, "preview_token")
 	return marshalArgs(sig)
 }
 
@@ -3905,6 +3906,15 @@ func (r *Registry) pendingNotes(root string, own []string, call callResource) (n
 type pendingRecordID struct{ dir, id string }
 
 func (r *Registry) selectPending(root string, own []string, call callResource, shown, kept map[pendingRecordID]bool, readOnly, cli bool) (notes []string, leftOut bool, delivered []pendingRecordID) {
+	var records []intent.Intent
+	if readOnly {
+		records = r.pendingIntentsReadOnly(root)
+	} else {
+		records = r.pendingIntents(root)
+	}
+	if len(records) == 0 {
+		return nil, false, nil
+	}
 	var named []intent.Intent
 	engines := map[string]*engine.Engine{}
 	engineFor := func(in intent.Intent) *engine.Engine {
@@ -3921,12 +3931,6 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
-	var records []intent.Intent
-	if readOnly {
-		records = r.pendingIntentsReadOnly(root)
-	} else {
-		records = r.pendingIntents(root)
-	}
 	for _, in := range records {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true

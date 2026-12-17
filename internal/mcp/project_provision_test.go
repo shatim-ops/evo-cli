@@ -66,6 +66,7 @@ func (c provisionStateFailure) CreateVM(ctx context.Context, req provision.Creat
 	if err != nil {
 		return vm, err
 	}
+	_ = os.Remove(state.DefaultPath(c.dir))
 	return vm, os.Mkdir(state.DefaultPath(c.dir), 0700)
 }
 

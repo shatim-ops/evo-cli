@@ -64,11 +64,11 @@ func (c *targetCloud) DeleteVMInProject(context.Context, string, string) error {
 	c.vmGone = true
 	return nil
 }
-func (c *targetCloud) GetVM(context.Context, string) (*provision.VM, error) {
+func (c *targetCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
 	if c.vmGone {
 		return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 	}
-	return &provision.VM{ID: "0000a1a1-0000-4000-8000-000000000001", Status: firstNonEmptyStr(c.vmStatus, "creating")}, nil
+	return &provision.VM{ID: id, Status: firstNonEmptyStr(c.vmStatus, "creating")}, nil
 }
 func (c *targetCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
 	if id == c.releasedFIP {
@@ -158,8 +158,9 @@ func (*unreadableAddresses) GetFloatingIP(context.Context, string) (*provision.F
 
 type changedReceiptCloud struct {
 	fipNameCloud
-	afterVMDelete func()
-	addressReads  []string
+	afterVMDelete  func()
+	preDeleteReads []string
+	addressReads   []string
 }
 
 func (c *changedReceiptCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
@@ -171,7 +172,11 @@ func (c *changedReceiptCloud) GetVM(ctx context.Context, id string) (*provision.
 }
 
 func (c *changedReceiptCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
-	c.addressReads = append(c.addressReads, id)
+	if c.vmGone {
+		c.addressReads = append(c.addressReads, id)
+	} else {
+		c.preDeleteReads = append(c.preDeleteReads, id)
+	}
 	return nil, clerrors.New(clerrors.CodeNotFound, "gone", "")
 }
 
@@ -226,8 +231,11 @@ func TestDestroyTargeted_ReceiptErrorsKeepKnownAddressIDs(t *testing.T) {
 					t.Fatalf("receipt after failed write: %+v, %v", saved, err)
 				}
 			}
+			if !slices.Equal(cloud.preDeleteReads, []string{mark.ID}) {
+				t.Errorf("pre-delete address reads = %v, want [%s]", cloud.preDeleteReads, mark.ID)
+			}
 			if !slices.Equal(cloud.addressReads, wantReads) {
-				t.Errorf("address reads = %v, want %v", cloud.addressReads, wantReads)
+				t.Errorf("post-delete address reads = %v, want %v", cloud.addressReads, wantReads)
 			}
 		})
 	}
@@ -797,16 +805,17 @@ func TestDestroy_AllowProjectHeldContinuationChecksGetVMProject(t *testing.T) {
 		eng := newEng()
 		sf := &state.File{Version: state.CurrentVersion}
 		sf.UpsertDeployment(state.DeploymentRecord{
-			ID:           vmID,
-			VMID:         vmID,
-			VMName:       "web-p",
-			ProjectID:    allowedProj,
-			VMIP:         fipIP,
-			FloatingIPID: fipID,
-			Status:       "running",
-			CreatedBy:    eng.Maker(),
-			CreatedAt:    time.Now(),
-			UpdatedAt:    time.Now(),
+			ID:              vmID,
+			VMID:            vmID,
+			VMName:          "web-p",
+			ProjectID:       allowedProj,
+			VMIP:            fipIP,
+			FloatingIPID:    fipID,
+			FloatingIPOwned: true,
+			Status:          "running",
+			CreatedBy:       eng.Maker(),
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
 		})
 		if err := state.Write(statePath, sf); err != nil {
 			t.Fatal(err)

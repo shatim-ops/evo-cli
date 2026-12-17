@@ -38,7 +38,7 @@ func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
 			i18n.SetLang(lang)
 
 			// Valid full UUID goes into the command/ID branch.
-			res, err := finishApply(ctx, nil, plan, &provision.VM{ID: validID, Status: "building"}, time.Now(), time.Minute, time.Minute, time.Time{}, nil, "")
+			res, err := finishApply(ctx, nil, plan, &provision.VM{ID: validID, Status: "building"}, time.Now(), time.Minute, ApplyOptions{PollInterval: time.Minute}, time.Time{}, nil, "")
 			if err == nil || !errors.Is(err, context.Canceled) {
 				t.Fatalf("valid UUID: got err=%v, want context.Canceled", err)
 			}
@@ -64,7 +64,7 @@ func TestFinishApply_InterruptedRequiresStrictUUID(t *testing.T) {
 
 			// Prefix-only or trailing-payload IDs must never reach evo vm get/delete.
 			for _, bad := range badIDs {
-				res, err := finishApply(ctx, nil, plan, &provision.VM{ID: bad, Status: "building"}, time.Now(), time.Minute, time.Minute, time.Time{}, nil, "")
+				res, err := finishApply(ctx, nil, plan, &provision.VM{ID: bad, Status: "building"}, time.Now(), time.Minute, ApplyOptions{PollInterval: time.Minute}, time.Time{}, nil, "")
 				if err == nil || !errors.Is(err, context.Canceled) {
 					t.Fatalf("bad ID %q: got err=%v, want context.Canceled", bad, err)
 				}

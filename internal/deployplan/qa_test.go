@@ -61,6 +61,9 @@ const (
 func (applyCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
 	return nil, nil
 }
+func (applyCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	return nil, nil
+}
 func (applyCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
 	return &provision.VM{ID: testMadeVMID}, nil
 }

@@ -19,6 +19,10 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
+func (r ensureFIPResult) trackedID() string {
+	return firstNonEmpty(r.fipID, r.pendingFIPID, r.observedFIPID)
+}
+
 // adoptFIPCloud: the plan's VM exists with a floating IP already attached.
 type adoptFIPCloud struct {
 	existingCloud
@@ -30,21 +34,19 @@ func (c *adoptFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetai
 		FloatingIP: &provision.IfaceFloatingIP{ID: "fip-have", IPAddress: "203.0.113.5", State: "in_use"}}}}, nil
 }
 func (c *adoptFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
-	return &provision.FloatingIP{
-		ID:        id,
-		IPAddress: "203.0.113.5",
-		State:     "in_use",
-		Interface: json.RawMessage(`{"id":"if-1"}`),
-	}, nil
+	if id == "fip-have" {
+		return &provision.FloatingIP{ID: "fip-have", Name: "x-fip", IPAddress: "203.0.113.5", State: "in_use", VM: json.RawMessage(`{"id":"vm-old"}`)}, nil
+	}
+	return nil, nil
 }
 func (c *adoptFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.fipCreates++
 	return &provision.FloatingIP{ID: "fip-second", IPAddress: "203.0.113.6"}, nil
 }
 
-// R2: a retried deploy_apply uses the FIP already on the VM and returns its
+// A retried deploy_apply uses the FIP already on the VM and returns its
 // id for the state, instead of creating a second one.
-func TestQAr3_Apply_AdoptUsesAttachedFIP(t *testing.T) {
+func TestApply_AdoptUsesAttachedFIP(t *testing.T) {
 	c := &adoptFIPCloud{}
 	res, err := ApplyWithTimeout(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, 0, time.Time{}, nil)
 	if err != nil {
@@ -74,9 +76,9 @@ func (c *lostFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.Fl
 		{ID: "fip-made", Description: c.attempt, Name: "x-fip", IPAddress: "203.0.113.7", State: "in_use", VM: json.RawMessage(`{"id":"vm-old"}`)}}, nil
 }
 
-// R2/R9: the lost create is found by its name and recorded; a free FIP of
+// The lost create is found by its name and recorded; a free FIP of
 // the user is never taken.
-func TestQAr3_Apply_LostFIPCreateFoundByName(t *testing.T) {
+func TestApply_LostFIPCreateFoundByName(t *testing.T) {
 	c := &lostFIPCloud{}
 	res, err := ApplyWithTimeout(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, 0, time.Time{}, nil)
 	if err != nil {
@@ -138,7 +140,7 @@ func TestApply_LostFIPUnlistedRetryNotConsole(t *testing.T) {
 	for _, lang := range []string{i18n.EN, i18n.RU} {
 		t.Run(lang, func(t *testing.T) {
 			i18n.SetLang(lang)
-			got := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+			got := ensureFloatingIP(context.Background(), &unlistedFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP), nil)
 			if lang == i18n.RU {
 				if !strings.Contains(got.note, "повторите deploy_apply") || strings.Contains(strings.ToLower(got.note), "консол") {
 					t.Fatalf("RU note %q: want repeat deploy_apply, not console", got.note)
@@ -152,7 +154,7 @@ func TestApply_LostFIPUnlistedRetryNotConsole(t *testing.T) {
 	}
 }
 
-// R8: a VM with the plan's name in another zone is not adopted; a stopped
+// A VM with the plan's name in another zone is not adopted; a stopped
 // one is reported as stopped, not running.
 type zoneCloud struct {
 	existingCloud
@@ -166,7 +168,7 @@ func (c *zoneCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, e
 	return &provision.VMDetail{}, nil
 }
 
-func TestQAr3_Apply_AdoptChecksZoneAndState(t *testing.T) {
+func TestApply_AdoptChecksZoneAndState(t *testing.T) {
 	other := &zoneCloud{vm: &provision.VM{ID: "vm-old", Name: "x", Status: "running", Region: "zone-A"}}
 	if res, err := ApplyWithTimeout(context.Background(), other, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x", Zone: RefSpec{ID: "zone-B"}}}, 0, time.Time{}, nil); err == nil {
 		t.Fatalf("VM of another zone adopted: %+v", res)
@@ -178,8 +180,8 @@ func TestQAr3_Apply_AdoptChecksZoneAndState(t *testing.T) {
 	}
 }
 
-// Релизный QA (B-lifecycle 3): подхваченная ВМ в creating — ожидание, затем
-// floating IP и порты плана, как у новой ВМ; не готова к сроку — timeout.
+// Подхваченная ВМ в creating — ожидание, затем floating IP и порты плана,
+// как у новой ВМ; не готова к сроку — timeout.
 type adoptCreatingCloud struct {
 	existingCloud
 	polls, fipCreates, rules int
@@ -241,6 +243,12 @@ func (c *stoppedFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDet
 	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true,
 		FloatingIP: &provision.IfaceFloatingIP{ID: "fip-9", IPAddress: "203.0.113.9"}}}}, nil
 }
+func (c *stoppedFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	if id == "fip-9" {
+		return &provision.FloatingIP{ID: "fip-9", Name: "x-fip", IPAddress: "203.0.113.9", State: "in_use", VM: json.RawMessage(`{"id":"vm-old"}`)}, nil
+	}
+	return nil, nil
+}
 func (c *stoppedFIPCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.fipCreates++
 	return &provision.FloatingIP{ID: "fip-new"}, nil
@@ -275,13 +283,13 @@ func TestApply_LostFIPOrphanByNameNotTaken(t *testing.T) {
 	for _, lang := range []string{i18n.EN, i18n.RU} {
 		t.Run(lang, func(t *testing.T) {
 			i18n.SetLang(lang)
-			got := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
+			got := ensureFloatingIP(context.Background(), &orphanOnlyFIPCloud{}, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP), nil)
 			want := "deploy_apply again"
 			if lang == i18n.RU {
 				want = "повторите deploy_apply"
 			}
-			if got.ip != "" || got.id != "" || !strings.Contains(got.note, want) {
-				t.Errorf("%s orphan taken: ip %q id %q note %q", lang, got.ip, got.id, got.note)
+			if got.ip != "" || got.trackedID() != "" || !strings.Contains(got.note, want) {
+				t.Errorf("%s orphan taken: ip %q id %q note %q", lang, got.ip, got.trackedID(), got.note)
 			}
 		})
 	}
@@ -300,11 +308,10 @@ func (c *ownLostFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision
 	return []*provision.FloatingIP{&f}, nil
 }
 
-// A3, review of #265: the address the lost create made is this VM's in the
-// forms the list gives it — bound through the interface only (vm absent),
-// or not bound yet while it is created or attached (the create named the
-// interface). Left unrecorded, the next deploy_apply would make a second
-// one and leave this one billed.
+// A lost create whose address is bound through the interface confirms both ID
+// and IP immediately. While still creating or attaching without confirmed
+// binding, the ID is captured so retries never send a second POST, while IP
+// stays empty so the plan is kept until binding is confirmed.
 func TestApply_LostFIPOwnTakenInEveryForm(t *testing.T) {
 	cases := []struct {
 		label         string
@@ -334,16 +341,16 @@ func TestApply_LostFIPOwnTakenInEveryForm(t *testing.T) {
 	}
 	for _, tc := range cases {
 		c := &ownLostFIPCloud{fip: tc.fip}
-		got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP))
-		if got.err != nil || got.id != "fip-made" || got.ip != tc.wantIP || got.verified != tc.wantConfirmed {
+		got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP), nil)
+		if got.fatalErr != nil || got.trackedID() != "fip-made" || got.ip != tc.wantIP || got.verified != tc.wantConfirmed || (got.localizedErr == "") != tc.wantConfirmed {
 			t.Errorf("%s: got %+v, want id=fip-made ip=%q verified=%v err=nil", tc.label, got, tc.wantIP, tc.wantConfirmed)
 		}
 	}
 	// Bound to another VM's interface: not this VM's.
 	c := &ownLostFIPCloud{fip: provision.FloatingIP{ID: "fip-other", Name: "x-fip", IPAddress: "203.0.113.8", State: "in_use",
 		Interface: json.RawMessage(`{"id":"if-9"}`), VM: json.RawMessage(`{"id":"vm-9"}`)}}
-	if got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP)); got.id != "" {
-		t.Errorf("another VM's address taken: %q", got.id)
+	if got := ensureFloatingIP(context.Background(), c, &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}, "vm-old", new(state.LostFloatingIP), nil); got.trackedID() != "" {
+		t.Errorf("another VM's address taken: %q", got.trackedID())
 	}
 }
 
@@ -375,7 +382,7 @@ func (c *multiIfaceFIPCloud) CreateFloatingIP(context.Context, provision.CreateF
 
 // Verify RecordedFIPID priority over a different interface FIP, primary
 // interface selection across multiple interfaces, intra-interface floating_ip_id
-// vs floating_ip.id conflict detection, and RU/EN VM/interface ID ordering.
+// vs floating_ip.trackedID() conflict detection, and RU/EN VM/interface ID ordering.
 func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T) {
 	prevLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(prevLang) })
@@ -400,11 +407,11 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 			},
 		}
 		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}, RecordedFIPID: fipA}
-		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
-		if got.err == nil || clierrors.Reason(got.err) != clierrors.CodeAPIError {
-			t.Fatalf("got err=%v (reason=%s), want API_ERROR", got.err, clierrors.Reason(got.err))
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
+		if got.fatalErr == nil || clierrors.Reason(got.fatalErr) != clierrors.CodeAPIError {
+			t.Fatalf("got err=%v (reason=%s), want API_ERROR", got.fatalErr, clierrors.Reason(got.fatalErr))
 		}
-		if got.id != fipA || got.ip != "" || got.verified {
+		if got.trackedID() != fipA || got.ip != "" || got.verified {
 			t.Fatalf("got %+v, want preserved id=%s empty ip unverified", got, fipA)
 		}
 		if c.fipCreates != 0 || len(c.getFIPIDs) != 0 {
@@ -425,8 +432,8 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 			},
 		}
 		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}, RecordedFIPID: fipA}
-		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
-		if got.err != nil || got.verified || got.ip != "" || got.id != fipA {
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
+		if got.fatalErr != nil || got.verified || got.ip != "" || got.trackedID() != fipA {
 			t.Fatalf("got %+v, want pending recorded id=%s with empty ip and verified=false", got, fipA)
 		}
 		if c.fipCreates != 0 || len(c.getFIPIDs) != 1 || c.getFIPIDs[0] != fipA {
@@ -447,8 +454,8 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 			},
 		}
 		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
-		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
-		if got.err != nil || !got.verified || got.id != fipA || got.ip != "203.0.113.1" {
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
+		if got.fatalErr != nil || !got.verified || got.trackedID() != fipA || got.ip != "203.0.113.1" {
 			t.Fatalf("got %+v, want primary fipA 203.0.113.1", got)
 		}
 	})
@@ -462,17 +469,17 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
 
 		i18n.SetLang(i18n.EN)
-		gotEN := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		gotEN := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
 		wantEN := `floating IP on VM "` + vmID + `" interface "` + priIfID + `" has no ID`
-		if gotEN.err == nil || !strings.Contains(gotEN.err.Error(), wantEN) {
-			t.Fatalf("EN err = %v, want substring %q", gotEN.err, wantEN)
+		if gotEN.fatalErr == nil || !strings.Contains(gotEN.fatalErr.Error(), wantEN) {
+			t.Fatalf("EN err = %v, want substring %q", gotEN.fatalErr, wantEN)
 		}
 
 		i18n.SetLang(i18n.RU)
-		gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
+		gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
 		wantRU := `у floating IP на интерфейсе "` + priIfID + `" ВМ "` + vmID + `" отсутствует ID`
-		if gotRU.err == nil || !strings.Contains(gotRU.err.Error(), wantRU) {
-			t.Fatalf("RU err = %v, want substring %q", gotRU.err, wantRU)
+		if gotRU.fatalErr == nil || !strings.Contains(gotRU.fatalErr.Error(), wantRU) {
+			t.Fatalf("RU err = %v, want substring %q", gotRU.fatalErr, wantRU)
 		}
 	})
 
@@ -488,15 +495,15 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 			},
 		}
 		plan := &Plan{PlanID: "plan-0123456789ab", ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
-		got1 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
-		if got1.err == nil || clierrors.Reason(got1.err) != clierrors.CodeAPIError {
-			t.Fatalf("call 1: err=%v (reason=%s), want API_ERROR", got1.err, clierrors.Reason(got1.err))
+		got1 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
+		if got1.fatalErr == nil || clierrors.Reason(got1.fatalErr) != clierrors.CodeAPIError {
+			t.Fatalf("call 1: err=%v (reason=%s), want API_ERROR", got1.fatalErr, clierrors.Reason(got1.fatalErr))
 		}
-		if got1.id != "" || got1.ip != "" || got1.verified {
+		if got1.trackedID() != "" || got1.ip != "" || got1.verified {
 			t.Fatalf("call 1: got %+v, want empty id/ip/unverified (must not pin conflicting secondary ID %s)", got1, fipB)
 		}
-		if !strings.Contains(got1.err.Error(), fipB) || !strings.Contains(got1.err.Error(), fipA) {
-			t.Fatalf("call 1: error must diagnose both conflicting IDs: %v", got1.err)
+		if !strings.Contains(got1.fatalErr.Error(), fipB) || !strings.Contains(got1.fatalErr.Error(), fipA) {
+			t.Fatalf("call 1: error must diagnose both conflicting IDs: %v", got1.fatalErr)
 		}
 		if c.fipCreates != 0 {
 			t.Fatalf("call 1: fipCreates=%d, want 0", c.fipCreates)
@@ -504,8 +511,8 @@ func TestEnsureFloatingIP_PriorityMultiInterfaceConflictAndArgOrder(t *testing.T
 
 		// Cloud fixes the secondary interface; retry with empty RecordedFIPID recovers primary A.
 		c.ifaces[1] = provision.VMInterface{ID: secIfID, Primary: false, Type: "regular"}
-		got2 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
-		if got2.err != nil || !got2.verified || got2.id != fipA || got2.ip != "203.0.113.1" {
+		got2 := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
+		if got2.fatalErr != nil || !got2.verified || got2.trackedID() != fipA || got2.ip != "203.0.113.1" {
 			t.Fatalf("call 2: got %+v, want verified primary %s 203.0.113.1", got2, fipA)
 		}
 		if c.fipCreates != 0 {
@@ -694,11 +701,11 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 						RecordedFIPID: recorded,
 					}
 					i18n.SetLang(i18n.EN)
-					got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
-					if got.err == nil || clierrors.Reason(got.err) != clierrors.CodeAPIError {
-						t.Fatalf("EN err=%v (reason=%s), want API_ERROR", got.err, clierrors.Reason(got.err))
+					got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil, ApplyOptions{CLI: cliMode})
+					if got.fatalErr == nil || clierrors.Reason(got.fatalErr) != clierrors.CodeAPIError {
+						t.Fatalf("EN err=%v (reason=%s), want API_ERROR", got.fatalErr, clierrors.Reason(got.fatalErr))
 					}
-					if got.ip != "" || got.verified || got.id != recorded {
+					if got.ip != "" || got.verified || got.trackedID() != recorded {
 						t.Fatalf("got %+v, want empty ip, verified=false, preserved id=%q", got, recorded)
 					}
 					if c.fipCreates != 0 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 {
@@ -706,15 +713,15 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 					}
 
 					i18n.SetLang(i18n.RU)
-					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
-					if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
-						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil, ApplyOptions{CLI: cliMode})
+					if gotRU.fatalErr == nil || clierrors.Reason(gotRU.fatalErr) != clierrors.CodeAPIError {
+						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.fatalErr, clierrors.Reason(gotRU.fatalErr))
 					}
-					if !strings.Contains(gotRU.err.Error(), "нет подтверждённого основного интерфейса") {
-						t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.err.Error())
+					if !strings.Contains(gotRU.fatalErr.Error(), "нет подтверждённого основного интерфейса") {
+						t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.fatalErr.Error())
 					}
 
-					ip, id := attachedFloatingIP(context.Background(), c, vmID, recorded)
+					ip, id, _, _ := attachedFloatingIP(context.Background(), c, plan, vmID, nil)
 					if ip != "" || id != recorded {
 						t.Fatalf("attachedFloatingIP=(%q, %q), want (\"\", %q)", ip, id, recorded)
 					}
@@ -742,8 +749,8 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 			VM:        VMSpec{Name: "x"},
 			Network:   NetworkSpec{FloatingIP: true},
 		}
-		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP))
-		if got.err != nil || !got.verified || got.id != fipNew || got.ip != fipIP {
+		got := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil)
+		if got.fatalErr != nil || !got.verified || got.trackedID() != fipNew || got.ip != fipIP {
 			t.Fatalf("got %+v, want verified %s %s", got, fipNew, fipIP)
 		}
 		if c.fipCreates != 1 || len(c.createdIfaces) != 1 || c.createdIfaces[0] != iface2 {
@@ -783,12 +790,12 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 				}
 
 				i18n.SetLang(i18n.RU)
-				gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
-				if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
-					t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+				gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil, ApplyOptions{CLI: cliMode})
+				if gotRU.fatalErr == nil || clierrors.Reason(gotRU.fatalErr) != clierrors.CodeAPIError {
+					t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.fatalErr, clierrors.Reason(gotRU.fatalErr))
 				}
-				if !strings.Contains(gotRU.err.Error(), "нет подтверждённого основного интерфейса") {
-					t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.err.Error())
+				if !strings.Contains(gotRU.fatalErr.Error(), "нет подтверждённого основного интерфейса") {
+					t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.fatalErr.Error())
 				}
 			})
 		}
@@ -889,15 +896,15 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 				}
 
 				i18n.SetLang(i18n.RU)
-				gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
-				if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
-					t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+				gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil, ApplyOptions{CLI: cliMode})
+				if gotRU.fatalErr == nil || clierrors.Reason(gotRU.fatalErr) != clierrors.CodeAPIError {
+					t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.fatalErr, clierrors.Reason(gotRU.fatalErr))
 				}
-				if gotRU.verified || gotRU.ip != "" || gotRU.id != "" {
+				if gotRU.verified || gotRU.ip != "" || gotRU.trackedID() != "" {
 					t.Fatalf("RU outcome=%+v, want unverified empty outcome", gotRU)
 				}
-				if !strings.Contains(gotRU.err.Error(), tc.wantRU) {
-					t.Fatalf("RU err=%q, want substring %q", gotRU.err.Error(), tc.wantRU)
+				if !strings.Contains(gotRU.fatalErr.Error(), tc.wantRU) {
+					t.Fatalf("RU err=%q, want substring %q", gotRU.fatalErr.Error(), tc.wantRU)
 				}
 			})
 		}
@@ -1042,19 +1049,19 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 					}
 
 					i18n.SetLang(i18n.RU)
-					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), cliMode)
-					if gotRU.err == nil || clierrors.Reason(gotRU.err) != clierrors.CodeAPIError {
-						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.err, clierrors.Reason(gotRU.err))
+					gotRU := ensureFloatingIP(context.Background(), c, plan, vmID, new(state.LostFloatingIP), nil, ApplyOptions{CLI: cliMode})
+					if gotRU.fatalErr == nil || clierrors.Reason(gotRU.fatalErr) != clierrors.CodeAPIError {
+						t.Fatalf("RU err=%v (reason=%s), want API_ERROR", gotRU.fatalErr, clierrors.Reason(gotRU.fatalErr))
 					}
-					if gotRU.verified || gotRU.ip != "" || gotRU.id != pm.recorded {
+					if gotRU.verified || gotRU.ip != "" || gotRU.trackedID() != pm.recorded {
 						t.Fatalf("RU outcome=%+v, want unverified empty ip and preserved id=%q", gotRU, pm.recorded)
 					}
-					if !strings.Contains(gotRU.err.Error(), tc.wantRU) {
-						t.Fatalf("RU err=%q, want substring %q", gotRU.err.Error(), tc.wantRU)
+					if !strings.Contains(gotRU.fatalErr.Error(), tc.wantRU) {
+						t.Fatalf("RU err=%q, want substring %q", gotRU.fatalErr.Error(), tc.wantRU)
 					}
 					var ceRU *clierrors.CLIError
-					if !errors.As(gotRU.err, &ceRU) {
-						t.Fatalf("RU err=%T, want *clierrors.CLIError", gotRU.err)
+					if !errors.As(gotRU.fatalErr, &ceRU) {
+						t.Fatalf("RU err=%T, want *clierrors.CLIError", gotRU.fatalErr)
 					}
 					wantHintRU := "Проверьте vm_get"
 					if cliMode {

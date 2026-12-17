@@ -421,15 +421,16 @@ func TestDestroyCleanupPendingAndMultiFIP_CLIAndMCP(t *testing.T) {
 			}
 			sf := &state.File{Version: 1}
 			sf.UpsertDeployment(state.DeploymentRecord{
-				ID:           vmID,
-				VMID:         vmID,
-				VMName:       "app-vm",
-				ProjectID:    pvProject,
-				VMIP:         ipA,
-				FloatingIPID: fipA,
-				Status:       "running",
-				CreatedAt:    time.Now(),
-				UpdatedAt:    time.Now(),
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "app-vm",
+				ProjectID:       pvProject,
+				VMIP:            ipA,
+				FloatingIPID:    fipA,
+				FloatingIPOwned: true,
+				Status:          "running",
+				CreatedAt:       time.Now(),
+				UpdatedAt:       time.Now(),
 			})
 			if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
 				t.Fatal(err)
@@ -887,15 +888,16 @@ func TestDestroyScenario4_AReleasedResponseLostPreservesB_CLIAndMCP(t *testing.T
 
 			sf := &state.File{Version: 1}
 			sf.UpsertDeployment(state.DeploymentRecord{
-				ID:           vmID,
-				VMID:         vmID,
-				VMName:       "app-vm",
-				ProjectID:    pvProject,
-				VMIP:         ipA,
-				FloatingIPID: fipA,
-				Status:       "running",
-				CreatedAt:    t0.Add(-5 * time.Minute),
-				UpdatedAt:    t0.Add(-5 * time.Minute),
+				ID:              vmID,
+				VMID:            vmID,
+				VMName:          "app-vm",
+				ProjectID:       pvProject,
+				VMIP:            ipA,
+				FloatingIPID:    fipA,
+				FloatingIPOwned: true,
+				Status:          "running",
+				CreatedAt:       t0.Add(-5 * time.Minute),
+				UpdatedAt:       t0.Add(-5 * time.Minute),
 			})
 			if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
 				t.Fatal(err)
@@ -1131,15 +1133,16 @@ func TestDestroyScenario4_SubprocessCrashAfterAReleasePreservesB(t *testing.T) {
 			dir := t.TempDir()
 			sf := &state.File{Version: 1}
 			sf.UpsertDeployment(state.DeploymentRecord{
-				ID:           destroyCrashVMID,
-				VMID:         destroyCrashVMID,
-				VMName:       "app-vm",
-				ProjectID:    pvProject,
-				VMIP:         destroyCrashIPA,
-				FloatingIPID: destroyCrashFIPA,
-				Status:       "running",
-				CreatedAt:    time.Now().Add(-5 * time.Minute),
-				UpdatedAt:    time.Now().Add(-5 * time.Minute),
+				ID:              destroyCrashVMID,
+				VMID:            destroyCrashVMID,
+				VMName:          "app-vm",
+				ProjectID:       pvProject,
+				VMIP:            destroyCrashIPA,
+				FloatingIPID:    destroyCrashFIPA,
+				FloatingIPOwned: true,
+				Status:          "running",
+				CreatedAt:       time.Now().Add(-5 * time.Minute),
+				UpdatedAt:       time.Now().Add(-5 * time.Minute),
 			})
 			if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 				t.Fatal(err)
@@ -1727,6 +1730,8 @@ func TestDestroyPreview_ReleaseIPFalseDeduplicatesFloatingIP_CLIAndMCP(t *testin
 				if r.URL.Host == "compute.api.cloud.ru" {
 					p := r.URL.Path
 					switch {
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID:
+						return consentJSON(http.StatusOK, `{"id":"`+vmID+`","name":"dedup-fip-vm","state":"running"}`), nil
 					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
@@ -2635,14 +2640,15 @@ func TestDestroy_UUIDConflictSameIP_NeverDeletesUserFIP(t *testing.T) {
 
 					if sm.hasState {
 						st := &state.File{Version: 1, Deployments: []state.DeploymentRecord{{
-							ID:           "dep-qa-vm",
-							ProjectID:    pvProject,
-							VMID:         vmID,
-							VMName:       "qa-vm",
-							VMIP:         sameIP,
-							FloatingIPID: sm.recordedFIPID,
-							Status:       "running",
-							CreatedAt:    clock.Now(),
+							ID:              "dep-qa-vm",
+							ProjectID:       pvProject,
+							VMID:            vmID,
+							VMName:          "qa-vm",
+							VMIP:            sameIP,
+							FloatingIPID:    sm.recordedFIPID,
+							FloatingIPOwned: sm.recordedFIPID != "",
+							Status:          "running",
+							CreatedAt:       clock.Now(),
 						}}}
 						if err := state.Write(state.DefaultPath(w.dir), st); err != nil {
 							t.Fatal(err)
@@ -3986,14 +3992,15 @@ func TestDestroy_MCPAllowProject_HeldSurvivesUnreadableState_OnlyAAndAB(t *testi
 				statePath := state.DefaultPath(w.dir)
 				sf := &state.File{
 					Deployments: []state.DeploymentRecord{{
-						ID:           "dep-held-state",
-						VMID:         vmID,
-						VMName:       "held-state-vm",
-						VMIP:         ipA,
-						FloatingIPID: fipA,
-						ProjectID:    pvProject,
-						Status:       "active",
-						CreatedAt:    time.Now(),
+						ID:              "dep-held-state",
+						VMID:            vmID,
+						VMName:          "held-state-vm",
+						VMIP:            ipA,
+						FloatingIPID:    fipA,
+						FloatingIPOwned: true,
+						ProjectID:       pvProject,
+						Status:          "active",
+						CreatedAt:       time.Now(),
 					}},
 				}
 				if err := state.Write(statePath, sf); err != nil {
@@ -4680,14 +4687,15 @@ func TestDestroyNoArgs_StdoutIncludesReleasedAndRetainedFIPUUIDs(t *testing.T) {
 			t.Cleanup(func() { toolEngine = prevEngine })
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-stdout-fip",
-					VMID:         vmID,
-					VMName:       "stdout-fip-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					Status:       "active",
-					CreatedAt:    time.Now(),
+					ID:              "dep-stdout-fip",
+					VMID:            vmID,
+					VMName:          "stdout-fip-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					Status:          "active",
+					CreatedAt:       time.Now(),
 				}},
 			}
 			if err := state.Write(state.DefaultPath(w.dir), sf); err != nil {
@@ -5404,14 +5412,15 @@ func TestDestroy_MCPAllowProject_HeldSurvivesSecondPageHTTP400_OnlyAAndAB(t *tes
 			statePath := state.DefaultPath(w.dir)
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-page2-400",
-					VMID:         vmID,
-					VMName:       "page2-400-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					Status:       "active",
-					CreatedAt:    time.Now(),
+					ID:              "dep-page2-400",
+					VMID:            vmID,
+					VMName:          "page2-400-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					Status:          "active",
+					CreatedAt:       time.Now(),
 				}},
 			}
 			if err := state.Write(statePath, sf); err != nil {
@@ -5909,6 +5918,8 @@ func TestDestroy_PrimaryDeleteHTTP500ReceiptSurvivesSecondPageHTTP400AndDoctorCl
 					curPhase := phase
 					mu.Unlock()
 					switch {
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+vmID && curPhase == phaseInitial:
+						return consentJSON(http.StatusOK, `{"id":"`+vmID+`","name":"http500-vm","state":"running"}`), nil
 					case r.Method == http.MethodGet && (p == "/api/v1/vms" || p == "/api/v1.1/vms"):
 						rec := httptest.NewRecorder()
 						rec.Header().Set("Content-Type", "application/json")
@@ -6887,14 +6898,15 @@ func TestDestroy_FirstRunningVM_Contradictory404RequiresCompleteList_FourSurface
 			statePath := state.DefaultPath(w.dir)
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-first-running-404",
-					VMID:         vmID,
-					VMName:       "first-running-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					Status:       "active",
-					CreatedAt:    time.Now(),
+					ID:              "dep-first-running-404",
+					VMID:            vmID,
+					VMName:          "first-running-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					Status:          "active",
+					CreatedAt:       time.Now(),
 				}},
 			}
 			if err := state.Write(statePath, sf); err != nil {
@@ -7244,14 +7256,15 @@ func TestDestroy_CheckedRecordUnknownList_PreservesOpenReceiptAndSkipsFIPRelease
 			statePath := state.DefaultPath(w.dir)
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-checked-unknown",
-					VMID:         vmID,
-					VMName:       "checked-unknown-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					Status:       "active",
-					CreatedAt:    time.Now(),
+					ID:              "dep-checked-unknown",
+					VMID:            vmID,
+					VMName:          "checked-unknown-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					Status:          "active",
+					CreatedAt:       time.Now(),
 				}},
 			}
 			if err := state.Write(statePath, sf); err != nil {
@@ -7533,14 +7546,15 @@ func TestDestroy_IncompleteListOnRetry_PreservesReceiptAndSkipsFIP_FourSurfaces(
 				statePath := state.DefaultPath(w.dir)
 				sf := &state.File{
 					Deployments: []state.DeploymentRecord{{
-						ID:           "dep-incomplete-retry",
-						VMID:         vmID,
-						VMName:       "incomplete-retry-vm",
-						VMIP:         ipA,
-						FloatingIPID: fipA,
-						ProjectID:    pvProject,
-						Status:       "active",
-						CreatedAt:    time.Now(),
+						ID:              "dep-incomplete-retry",
+						VMID:            vmID,
+						VMName:          "incomplete-retry-vm",
+						VMIP:            ipA,
+						FloatingIPID:    fipA,
+						FloatingIPOwned: true,
+						ProjectID:       pvProject,
+						Status:          "active",
+						CreatedAt:       time.Now(),
 					}},
 				}
 				if err := state.Write(statePath, sf); err != nil {
@@ -7865,14 +7879,15 @@ func TestDestroy_ActiveVMDelete404StillListed_FourSurfaces(t *testing.T) {
 			statePath := state.DefaultPath(w.dir)
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-delete-404-listed",
-					VMID:         vmID,
-					VMName:       "delete-404-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					Status:       "active",
-					CreatedAt:    time.Now(),
+					ID:              "dep-delete-404-listed",
+					VMID:            vmID,
+					VMName:          "delete-404-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					Status:          "active",
+					CreatedAt:       time.Now(),
 				}},
 			}
 			if err := state.Write(statePath, sf); err != nil {
@@ -8199,14 +8214,15 @@ func TestDestroy_MCPAllowProject_HeldSurvivesTransientFIPListError_OnlyAAndAB(t 
 				statePath := state.DefaultPath(w.dir)
 				sf := &state.File{
 					Deployments: []state.DeploymentRecord{{
-						ID:           "dep-fip-list-err",
-						VMID:         vmID,
-						VMName:       "fip-err-vm",
-						VMIP:         ipA,
-						FloatingIPID: fipA,
-						ProjectID:    pvProject,
-						Status:       "active",
-						CreatedAt:    time.Now(),
+						ID:              "dep-fip-list-err",
+						VMID:            vmID,
+						VMName:          "fip-err-vm",
+						VMIP:            ipA,
+						FloatingIPID:    fipA,
+						FloatingIPOwned: true,
+						ProjectID:       pvProject,
+						Status:          "active",
+						CreatedAt:       time.Now(),
 					}},
 				}
 				if err := state.Write(statePath, sf); err != nil {
@@ -9003,14 +9019,15 @@ func TestDestroy_CLI_DestroyingWithZeroCreatedAt_NoExtraDeleteVM(t *testing.T) {
 	rawState := map[string]any{
 		"version": 1,
 		"deployments": []map[string]any{{
-			"id":             "dep-zero-created",
-			"vm_id":          vmID,
-			"vm_name":        "zero-created-vm",
-			"vm_ip":          ipA,
-			"floating_ip_id": fipA,
-			"project_id":     pvProject,
-			"created_by":     engSeed.Maker(),
-			"status":         "destroying",
+			"id":                "dep-zero-created",
+			"vm_id":             vmID,
+			"vm_name":           "zero-created-vm",
+			"vm_ip":             ipA,
+			"floating_ip_id":    fipA,
+			"floating_ip_owned": true,
+			"project_id":        pvProject,
+			"created_by":        engSeed.Maker(),
+			"status":            "destroying",
 		}},
 	}
 	b, err := json.MarshalIndent(rawState, "", "  ")
@@ -9189,15 +9206,16 @@ func TestDestroy_MCPHeld_SettledByCLIDestroy(t *testing.T) {
 			statePath := state.DefaultPath(w.dir)
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-mcp-to-cli",
-					VMID:         vmID,
-					VMName:       "mcp-cli-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					CreatedBy:    engSeed.Maker(),
-					Status:       "active",
-					CreatedAt:    time.Now(),
+					ID:              "dep-mcp-to-cli",
+					VMID:            vmID,
+					VMName:          "mcp-cli-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					CreatedBy:       engSeed.Maker(),
+					Status:          "active",
+					CreatedAt:       time.Now(),
 				}},
 			}
 			if tc.unresolvedLost {
@@ -9509,15 +9527,16 @@ func TestDestroy_MCPHeld_CLIFIPListErrorPreservesStateAndRecovers(t *testing.T) 
 			statePath := state.DefaultPath(w.dir)
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-cli-fip-list-err",
-					VMID:         vmID,
-					VMName:       "cli-fip-list-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					CreatedBy:    engSeed.Maker(),
-					Status:       "active",
-					CreatedAt:    time.Now(),
+					ID:              "dep-cli-fip-list-err",
+					VMID:            vmID,
+					VMName:          "cli-fip-list-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					CreatedBy:       engSeed.Maker(),
+					Status:          "active",
+					CreatedAt:       time.Now(),
 				}},
 			}
 			if err := state.Write(statePath, sf); err != nil {
@@ -9857,15 +9876,16 @@ func TestDestroy_MCPHeld_InterfaceBoundFIPUnknown_CLIAndMCPConsistency(t *testin
 				statePath := state.DefaultPath(w.dir)
 				sf := &state.File{
 					Deployments: []state.DeploymentRecord{{
-						ID:           "dep-iface-fip-unknown",
-						VMID:         vmID,
-						VMName:       "iface-fip-vm",
-						VMIP:         ipA,
-						FloatingIPID: fipA,
-						ProjectID:    pvProject,
-						CreatedBy:    engSeed.Maker(),
-						Status:       "active",
-						CreatedAt:    time.Now(),
+						ID:              "dep-iface-fip-unknown",
+						VMID:            vmID,
+						VMName:          "iface-fip-vm",
+						VMIP:            ipA,
+						FloatingIPID:    fipA,
+						FloatingIPOwned: true,
+						ProjectID:       pvProject,
+						CreatedBy:       engSeed.Maker(),
+						Status:          "active",
+						CreatedAt:       time.Now(),
 					}},
 				}
 				if err := state.Write(statePath, sf); err != nil {
@@ -10254,15 +10274,16 @@ func TestDestroy_PriorUnknownContradictoryFIPB_FailClosed_CLIAndMCP(t *testing.T
 				statePath := state.DefaultPath(w.dir)
 				sf := &state.File{
 					Deployments: []state.DeploymentRecord{{
-						ID:           "dep-contradictory-fip",
-						VMID:         vmID,
-						VMName:       "contradictory-vm",
-						VMIP:         ipA,
-						FloatingIPID: fipA,
-						ProjectID:    pvProject,
-						CreatedBy:    engSeed.Maker(),
-						Status:       "active",
-						CreatedAt:    time.Now(),
+						ID:              "dep-contradictory-fip",
+						VMID:            vmID,
+						VMName:          "contradictory-vm",
+						VMIP:            ipA,
+						FloatingIPID:    fipA,
+						FloatingIPOwned: true,
+						ProjectID:       pvProject,
+						CreatedBy:       engSeed.Maker(),
+						Status:          "active",
+						CreatedAt:       time.Now(),
 					}},
 				}
 				if err := state.Write(statePath, sf); err != nil {
@@ -10750,15 +10771,16 @@ func TestDestroy_MixedHeldRetainedIDsAndUnknown_PreservedOnListOnlyA_CLIAndMCP(t
 			statePath := state.DefaultPath(w.dir)
 			sf := &state.File{
 				Deployments: []state.DeploymentRecord{{
-					ID:           "dep-mixed-held",
-					VMID:         vmID,
-					VMName:       "mixed-held-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					CreatedBy:    engSeed.Maker(),
-					Status:       "destroying",
-					CreatedAt:    time.Now().Add(-5 * time.Minute),
+					ID:              "dep-mixed-held",
+					VMID:            vmID,
+					VMName:          "mixed-held-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					CreatedBy:       engSeed.Maker(),
+					Status:          "destroying",
+					CreatedAt:       time.Now().Add(-5 * time.Minute),
 				}},
 			}
 			if err := state.Write(statePath, sf); err != nil {
@@ -11045,15 +11067,16 @@ func TestDestroy_InterfaceBoundFIPA_PostDeleteFreeFIPBMatrix_CLIAndMCP(t *testin
 				statePath := state.DefaultPath(w.dir)
 				sf := &state.File{
 					Deployments: []state.DeploymentRecord{{
-						ID:           "dep-f02b-matrix",
-						VMID:         vmID,
-						VMName:       "f02b-vm",
-						VMIP:         ipA,
-						FloatingIPID: fipA,
-						ProjectID:    pvProject,
-						CreatedBy:    engSeed.Maker(),
-						Status:       "active",
-						CreatedAt:    time.Now(),
+						ID:              "dep-f02b-matrix",
+						VMID:            vmID,
+						VMName:          "f02b-vm",
+						VMIP:            ipA,
+						FloatingIPID:    fipA,
+						FloatingIPOwned: true,
+						ProjectID:       pvProject,
+						CreatedBy:       engSeed.Maker(),
+						Status:          "active",
+						CreatedAt:       time.Now(),
 					}},
 				}
 				if err := state.Write(statePath, sf); err != nil {
@@ -11603,15 +11626,16 @@ func TestDestroy_MixedRetainedFIPMatrix_CLI_MCP_Bound(t *testing.T) {
 				}
 				statePath := state.DefaultPath(w.dir)
 				rec := state.DeploymentRecord{
-					ID:           "dep-mixed-matrix",
-					VMID:         vmID,
-					VMName:       "mixed-vm",
-					VMIP:         ipA,
-					FloatingIPID: fipA,
-					ProjectID:    pvProject,
-					CreatedBy:    engSeed.Maker(),
-					Status:       "destroying",
-					CreatedAt:    time.Now().Add(-4 * time.Minute),
+					ID:              "dep-mixed-matrix",
+					VMID:            vmID,
+					VMName:          "mixed-vm",
+					VMIP:            ipA,
+					FloatingIPID:    fipA,
+					FloatingIPOwned: true,
+					ProjectID:       pvProject,
+					CreatedBy:       engSeed.Maker(),
+					Status:          "destroying",
+					CreatedAt:       time.Now().Add(-4 * time.Minute),
 				}
 				if err := state.Write(statePath, &state.File{Deployments: []state.DeploymentRecord{rec}}); err != nil {
 					t.Fatal(err)
@@ -11893,15 +11917,16 @@ func TestDestroy_ReleaseIPFalse_MixedAUnknown_ThenRetryReleaseA_CleanClose(t *te
 			}
 			statePath := state.DefaultPath(w.dir)
 			rec := state.DeploymentRecord{
-				ID:           "dep-relip-false-a-unk",
-				VMID:         vmID,
-				VMName:       "relip-vm",
-				VMIP:         ipA,
-				FloatingIPID: fipA,
-				ProjectID:    pvProject,
-				CreatedBy:    engSeed.Maker(),
-				Status:       "active",
-				CreatedAt:    time.Now(),
+				ID:              "dep-relip-false-a-unk",
+				VMID:            vmID,
+				VMName:          "relip-vm",
+				VMIP:            ipA,
+				FloatingIPID:    fipA,
+				FloatingIPOwned: true,
+				ProjectID:       pvProject,
+				CreatedBy:       engSeed.Maker(),
+				Status:          "active",
+				CreatedAt:       time.Now(),
 			}
 			if err := state.Write(statePath, &state.File{Deployments: []state.DeploymentRecord{rec}}); err != nil {
 				t.Fatal(err)

@@ -91,6 +91,21 @@ func TestAnswerReleasedFloatingIP_RequiresMatchingConfirmedID(t *testing.T) {
 	}
 }
 
+// Only the readback after release is lost. Earlier checks of the primary
+// address must see its full card before either DELETE is permitted.
+type lostReleaseReadbackCloud struct {
+	*provisionReceiptCloud
+	id string
+}
+
+func (c lostReleaseReadbackCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	f, err := c.provisionReceiptCloud.GetFloatingIP(ctx, id)
+	if id == c.id && floatingip.ServiceNotFound(err) {
+		return nil, clierrors.New(clierrors.CodeAPIUnreachable, "connection reset after DELETE A", "")
+	}
+	return f, err
+}
+
 // Regression matrix for targeted destroy (MCP) covering all five multi-FIP
 // reconciliation scenarios even when primary FloatingIPID A is already known.
 func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
@@ -125,15 +140,16 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 		}
 		sf := &state.File{Version: 1}
 		sf.UpsertDeployment(state.DeploymentRecord{
-			ID:           vmID,
-			VMID:         vmID,
-			VMName:       "multi-vm",
-			ProjectID:    projA,
-			VMIP:         ipA,
-			FloatingIPID: fipA,
-			Status:       "running",
-			CreatedAt:    time.Now(),
-			UpdatedAt:    time.Now(),
+			ID:              vmID,
+			VMID:            vmID,
+			VMName:          "multi-vm",
+			ProjectID:       projA,
+			VMIP:            ipA,
+			FloatingIPID:    fipA,
+			FloatingIPOwned: true,
+			Status:          "running",
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
 		})
 		if err := state.Write(state.DefaultPath(root), sf); err != nil {
 			t.Fatal(err)
@@ -204,7 +220,7 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 				},
 			},
 			fips: []*provision.FloatingIP{
-				{ID: fipA, Name: "fip-multi-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+				{ID: fipA, Name: "fip-multi-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 				{ID: fipB, Name: "user-iface-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 			},
 			wantClosed:         false,
@@ -310,17 +326,32 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 			},
 		}
 		fips := []*provision.FloatingIP{
-			{ID: fipA, Name: "fip-multi-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+			{ID: fipA, Name: "fip-multi-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 			{ID: fipB, Name: "user-iface-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 		}
 		r, cloud, root, opened := setup(t, vm, fips, nil, nil, nil)
 		dir := intent.Dir(root)
 
 		// Attempt 1: VM is deleted and A is actually deleted, but verifying GET A fails (lost response).
-		cloud.getFIPErr = clierrors.New(clierrors.CodeAPIUnreachable, "connection reset after DELETE A", "")
+		base := r.newEngine
+		r.newEngine = func(overrides map[string]any) (*engine.Engine, error) {
+			eng, err := base(overrides)
+			if err == nil {
+				eng.Cloud = lostReleaseReadbackCloud{cloud, fipA}
+			}
+			return eng, err
+		}
 		text1, err1 := r.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true})
+		r.newEngine = base
 		if err1 || answerStatus(text1) != "ok" || !answerCleanupPending(text1) {
 			t.Fatalf("attempt 1 want ok + cleanup_pending=true, got err=%v text=%s", err1, text1)
+		}
+		var got1 map[string]any
+		if err := json.Unmarshal([]byte(text1), &got1); err != nil {
+			t.Fatal(err)
+		}
+		if got1["floating_ip_id"] != fipA || got1["released_floating_ip_id"] != nil {
+			t.Fatalf("attempt 1 must leave the release of %s unconfirmed: %s", fipA, text1)
 		}
 		cloud.mu.Lock()
 		delAfter1 := slices.Clone(cloud.deletedFIPs)
@@ -340,7 +371,6 @@ func TestDestroyTargeted_AllRetainedFloatingIPScenarios(t *testing.T) {
 
 		// Between attempts: VM and A are gone (GET A -> 404); B remains detached in project.
 		cloud.mu.Lock()
-		cloud.getFIPErr = nil
 		cloud.fipsByProject[projA] = []*provision.FloatingIP{
 			{ID: fipB, Name: "user-iface-b", IPAddress: ipB, State: "available"},
 		}
@@ -727,7 +757,7 @@ func TestDestroy_HeldAndNormalRetriesPreserveRetainedBThroughDoctor(t *testing.T
 			AvailabilityZone:     &provision.ZoneRef{ID: "z", Name: "ru.AZ-1"},
 		}}
 		cloud.fipsByProject[projA] = []*provision.FloatingIP{
-			{ID: fipA, Name: "fip-qa-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+			{ID: fipA, Name: "fip-qa-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 			{ID: fipB, Name: "user-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 		}
 		cloud.ifacesByProject[projA] = []*provision.Interface{
@@ -739,7 +769,7 @@ func TestDestroy_HeldAndNormalRetriesPreserveRetainedBThroughDoctor(t *testing.T
 			DestroyPollTimeout:  200 * time.Millisecond,
 		})
 		sf := &state.File{Version: 1, Deployments: []state.DeploymentRecord{{
-			ID: "dep-1", ProjectID: projA, VMID: vmID, VMName: "qa-vm", VMIP: ipA, FloatingIPID: fipA, Status: "running", CreatedAt: time.Now(),
+			ID: "dep-1", ProjectID: projA, VMID: vmID, VMName: "qa-vm", VMIP: ipA, FloatingIPID: fipA, FloatingIPOwned: true, Status: "running", CreatedAt: time.Now(),
 		}}}
 		if err := state.Write(state.DefaultPath(root), sf); err != nil {
 			t.Fatal(err)
@@ -1045,7 +1075,7 @@ func TestDestroyTargeted_RepeatedDeleteWithRetainedFIP_NoUnknownGrowthOrLiveReen
 		},
 	}}
 	cloud.fipsByProject[projA] = []*provision.FloatingIP{
-		{ID: fipA, Name: "fip-repeat-retained-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `"}`)},
+		{ID: fipA, Name: "fip-repeat-retained-vm-1", IPAddress: ipA, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifA + `","vm_id":"` + vmID + `"}`)},
 		{ID: fipB, Name: "user-retained-b", IPAddress: ipB, State: "in_use", Interface: json.RawMessage(`{"id":"` + ifB + `"}`)},
 	}
 	cloud.ifacesByProject[projA] = []*provision.Interface{
@@ -1058,14 +1088,15 @@ func TestDestroyTargeted_RepeatedDeleteWithRetainedFIP_NoUnknownGrowthOrLiveReen
 		DestroyPollTimeout:  200 * time.Millisecond,
 	})
 	sf := &state.File{Version: 1, Deployments: []state.DeploymentRecord{{
-		ID:           "dep-repeat-retained",
-		ProjectID:    projA,
-		VMID:         vmID,
-		VMName:       "repeat-retained-vm",
-		VMIP:         ipA,
-		FloatingIPID: fipA,
-		Status:       "running",
-		CreatedAt:    time.Now(),
+		ID:              "dep-repeat-retained",
+		ProjectID:       projA,
+		VMID:            vmID,
+		VMName:          "repeat-retained-vm",
+		VMIP:            ipA,
+		FloatingIPID:    fipA,
+		FloatingIPOwned: true,
+		Status:          "running",
+		CreatedAt:       time.Now(),
 	}}}
 	if err := state.Write(state.DefaultPath(root), sf); err != nil {
 		t.Fatal(err)

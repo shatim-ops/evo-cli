@@ -77,6 +77,10 @@ func (c *cliDestroyUntrustedCloud) GetVM(context.Context, string) (*provision.VM
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 }
 
+func (*cliDestroyUntrustedCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+}
+
 func (c *cliDestroyUntrustedCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
 	c.fipDel++
 	c.releasedFIP = id
@@ -407,13 +411,14 @@ func TestDestroyUntrusted_CLIMCPAndHumanParity(t *testing.T) {
 					t.Helper()
 					sf := &state.File{Version: 1}
 					sf.UpsertDeployment(state.DeploymentRecord{
-						ID:           vmID,
-						VMID:         vmID,
-						VMName:       "web",
-						VMIP:         "203.0.113.5",
-						FloatingIPID: fipID,
-						ProjectID:    pvProject,
-						Status:       "running",
+						ID:              vmID,
+						VMID:            vmID,
+						VMName:          "web",
+						VMIP:            "203.0.113.5",
+						FloatingIPID:    fipID,
+						FloatingIPOwned: true,
+						ProjectID:       pvProject,
+						Status:          "running",
 					})
 					if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 						t.Fatal(err)

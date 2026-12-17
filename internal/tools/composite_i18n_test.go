@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -239,23 +238,21 @@ func TestUserKeys_RejectedReasonsRespectD6(t *testing.T) {
 		}
 	}
 
-	if runtime.GOOS != "windows" {
-		linkDir := t.TempDir()
-		linkKeyDir := filepath.Join(linkDir, ".evo")
-		if err := os.MkdirAll(linkKeyDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		target := filepath.Join(linkDir, "real_keys")
-		if err := os.WriteFile(target, []byte("ssh-ed25519 AAAA\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, filepath.Join(linkKeyDir, userKeysFile)); err == nil {
-			i18n.SetLang(i18n.RU)
-			k, rej, _ := loadUserKeyLines(linkDir)
-			got := fmt.Sprint(describeUserKeys(k, rej))
-			if !strings.Contains(got, "обычным файлом") || strings.Contains(got, "not a regular file") {
-				t.Errorf("RU symlink warning must be localized: %s", got)
-			}
+	linkDir := t.TempDir()
+	linkKeyDir := filepath.Join(linkDir, ".evo")
+	if err := os.MkdirAll(linkKeyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(linkDir, "real_keys")
+	if err := os.WriteFile(target, []byte("ssh-ed25519 AAAA\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(linkKeyDir, userKeysFile)); err == nil {
+		i18n.SetLang(i18n.RU)
+		k, rej, _ := loadUserKeyLines(linkDir)
+		got := fmt.Sprint(describeUserKeys(k, rej))
+		if !strings.Contains(got, "обычным файлом") || strings.Contains(got, "not a regular file") {
+			t.Errorf("RU symlink warning must be localized: %s", got)
 		}
 	}
 }
