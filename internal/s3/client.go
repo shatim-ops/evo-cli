@@ -847,6 +847,13 @@ func CheckBucketName(bucket string) error {
 			"Бакеты этих ключей — в выводе s3_buckets; в имени нет '/' и '\\'."))
 }
 
+// IsMissingBucket requires the service's structured error as well as a 404.
+// A missing key or an upstream routing failure says nothing about the bucket.
+func IsMissingBucket(err error) bool {
+	var resp minio.ErrorResponse
+	return errors.As(err, &resp) && resp.StatusCode == http.StatusNotFound && resp.Code == "NoSuchBucket"
+}
+
 // notFound gives a missing bucket or object its code: NOT_FOUND (exit 4),
 // not API_ERROR (release audit, L-15: s3_get of a missing object was rc 5).
 // Any other error is returned as it is.

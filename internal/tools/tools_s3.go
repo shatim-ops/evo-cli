@@ -290,7 +290,7 @@ func (s *Registry) planS3BucketDelete(ctx context.Context, args map[string]any) 
 	}
 	objs, err := cli.ListAllObjects(ctx, bucket, "")
 	if err != nil {
-		return answered(s.deleteFailed("s3_bucket_delete", bucket, err)), nil
+		return answered(s.bucketDeleteFailed(bucket, err)), nil
 	}
 	if len(objs) > 0 {
 		return nil, clierrors.New(clierrors.CodeUsage,
@@ -306,11 +306,22 @@ func (s *Registry) planS3BucketDelete(ctx context.Context, args map[string]any) 
 		},
 		Execute: func(ctx context.Context) (string, bool) {
 			if err := cli.RemoveBucket(ctx, bucket); err != nil {
-				return s.deleteFailed("s3_bucket_delete", bucket, err)
+				return s.bucketDeleteFailed(bucket, err)
 			}
 			return toJSON(map[string]any{"status": "deleted", "bucket": bucket}), false
 		},
 	}, nil
+}
+
+func (s *Registry) bucketDeleteFailed(bucket string, err error) (string, bool) {
+	if s3.IsMissingBucket(err) {
+		return s.deleteFailed("s3_bucket_delete", bucket, err)
+	}
+	if isGone(err) {
+		err = clierrors.Wrap(clierrors.CodeAPIError, i18n.T("S3 did not confirm that the bucket is missing.", "S3 не подтвердил отсутствие бакета."),
+			i18n.T("Check the bucket list before retrying.", "Перед повтором проверьте список бакетов."), err)
+	}
+	return errResult(err), true
 }
 
 // s3BucketPreview is the preview of s3_bucket_create. Storage is billed by
