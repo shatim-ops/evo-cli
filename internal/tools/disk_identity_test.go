@@ -10,7 +10,46 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+func TestDiskDeleteRequiresProofBeforeSettlingReceipt(t *testing.T) {
+	stackHome(t)
+	a := &diskReadAPI{list: []string{faultDisk}, card: map[string]any{"id": faultDisk, "state": "available"}}
+	writes := 0
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodDelete {
+			writes++
+			return nil, io.EOF
+		}
+		return a.RoundTrip(req)
+	})
+	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: tr}, "")
+	cloud.Backoff = time.Millisecond
+	r := raRegistry(t, tr, cloud, nil)
+	root, _ := r.stateDir()
+	dir := intent.Dir(root)
+	args := map[string]any{"disk_id": faultDisk, "confirmed": true}
+	_, raw, failed := callNamed(t, r, "disk_delete", args)
+	initial := intent.Pending(dir)
+	if !failed || writes == 0 || len(initial) != 1 {
+		t.Fatalf("lost response: pending=%d writes=%d: %s", len(initial), writes, raw)
+	}
+	sent := writes
+	a.card = map[string]any{"id": goneID, "state": "deleted"}
+	m, raw, failed := callNamed(t, r, "disk_delete", args)
+	if p := intent.Pending(dir); !failed || m["reason"] != "API_ERROR" || writes != sent || len(p) != 1 || p[0].ID != initial[0].ID {
+		t.Fatalf("mismatched card: pending=%d: %s", len(p), raw)
+	}
+	a.card["id"] = faultDisk
+	m, raw, failed = callNamed(t, r, "disk_delete", args)
+	if p := intent.Pending(dir); failed || m["status"] != "already_deleted" || writes != sent || len(p) != 0 {
+		t.Fatalf("matching card: pending=%d: %s", len(p), raw)
+	}
+}
 
 func TestDiskIdentityBeforeMutation(t *testing.T) {
 	for _, tool := range []string{"disk_attach", "disk_detach", "disk_resize", "disk_delete", "backup_create"} {
