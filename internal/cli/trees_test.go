@@ -263,6 +263,18 @@ func TestTreeArgs(t *testing.T) {
 	}
 }
 
+func TestCell_TruncatesAfterSanitizing(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"ёж\x1b[31mик\x1b[0m", "ёжик"},
+		{"ёж\u009b31mики", "ёжи…"},
+		{"ab\x1b[", "ab?["},
+	} {
+		if got := cell(tc.input, 4); got != tc.want {
+			t.Errorf("cell(%q, 4) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
 func TestRenderAnswer(t *testing.T) {
 	render := func(text string, cols []string) string {
 		var buf bytes.Buffer

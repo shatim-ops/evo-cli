@@ -101,10 +101,12 @@ func TestCreate_NeverTakesWhatWasThereBefore(t *testing.T) {
 		parts = append(parts, fmt.Sprintf("%q:[%s]", f, row))
 	}
 	sort.Strings(parts)
+	// The disk card identifies the requested source (contractID). The
+	// same-named backup in items belongs to another disk (takenBefore).
 	// The answer to the write is cut short: the create cannot read what it
 	// made, and lostCreate looks it up by name.
 	rt := &contractRT{kind: "200",
-		body:      "{" + strings.Join(parts, ",") + `,"total":1,"id":"` + takenBefore + `","name":"web","status":"ACTIVE","done":true}`,
+		body:      "{" + strings.Join(parts, ",") + `,"total":1,"id":"` + contractID + `","name":"web","status":"ACTIVE","done":true}`,
 		writeBody: `{"truncated`}
 	reg := contractReg(t, rt)
 	names := []string{}

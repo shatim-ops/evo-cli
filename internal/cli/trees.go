@@ -1505,7 +1505,9 @@ func cell(v any, max int) string {
 		b, _ := json.Marshal(x)
 		s = string(b)
 	}
-	s = strings.ReplaceAll(s, "\n", " ")
+	// Strip terminal sequences before counting runes so the cut cannot
+	// leave half a command or spend the cell's width on hidden text.
+	s = output.SanitizeCell(s)
 	if r := []rune(s); max > 0 && len(r) > max {
 		s = string(r[:max-1]) + "…"
 	}

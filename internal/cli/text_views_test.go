@@ -36,11 +36,17 @@ func TestRenderLogLines(t *testing.T) {
 		`{"timestamp":"2026-10-20T10:00:01Z","message":"` + long + `\u001b[31m"},{"reason":"Scaled"}],` +
 		`"truncated":true,"note":"Read 500 lines"}`)
 	want := "2026-10-20T10:00:00Z started on :8080\n" +
-		"2026-10-20T10:00:01Z " + long + "?[31m\n" +
+		"2026-10-20T10:00:01Z " + long + "\n" +
 		`{"reason":"Scaled"}` + "\n" +
 		"note: Read 500 lines\n"
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	// Strip complete CSI commands only. Keep literal text and neutralize
+	// the controls of an OSC command and an incomplete escape.
+	got = render(`{"logs":[{"message":"[31m\u001b[31mred\u009b0m\u001b]0;title\u0007\nend\u001b["}]}`)
+	if want := "[31mred?]0;title? end?[\n"; got != want {
+		t.Errorf("terminal controls: got %q, want %q", got, want)
 	}
 	if got := render(`{"logs":[]}`); got != "No log lines.\n" {
 		t.Errorf("empty: %q", got)
