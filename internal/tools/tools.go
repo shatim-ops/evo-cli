@@ -2004,8 +2004,8 @@ func (s *Registry) uniqueSavedPlanVMID(eng *engine.Engine) string {
 		if p == nil || p.ExpiresAt.IsZero() || now.After(p.ExpiresAt) {
 			continue
 		}
-		id := p.ContinuationVMID()
-		if !isUUID(id) {
+		id, _, ok := p.ConfirmedCreatedVM()
+		if !ok || !isUUID(id) {
 			continue
 		}
 		count++
@@ -2589,7 +2589,11 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 	}
 	if vm != nil {
 		status := provisionStatus(vm.Status)
-		answer["adopts"] = map[string]any{"vm_id": rec.VMID, "vm_status": status}
+		adopts := map[string]any{"vm_id": rec.VMID, "vm_status": status}
+		if fipID := strings.TrimSpace(rec.FloatingIPID); fipID != "" {
+			adopts["floating_ip_id"] = fipID
+		}
+		answer["adopts"] = adopts
 		answer["message"] = i18n.Tf("provision finishes VM %s (%s), which an earlier call of this name left creating in this folder: no second VM is created; it waits for the VM, then gives it its public IP and ports. preview has the VM and its monthly cost.",
 			"provision доделывает ВМ %s (%s), которую прошлый вызов с этим именем оставил создаваться в этом каталоге: второй ВМ не будет; он дождётся ВМ и даст ей внешний IP и порты. В preview — ВМ и её цена в месяц.", quoteCloud(rec.VMID), status)
 	}

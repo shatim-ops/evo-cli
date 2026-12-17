@@ -354,13 +354,16 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 	return state.Update(state.DefaultPath(stateDir), stateLockWait, func(sf *state.File) error {
 		now := time.Now()
 		vmIP := res.PublicIP
+		expectedVMIP := ""
 		if !res.FIPConfirmed {
 			vmIP = ""
+			expectedVMIP = strings.TrimSpace(plan.RecordedVMIP)
 		}
 		rec := state.DeploymentRecord{
 			ID:           res.VMID,
 			VMID:         res.VMID,
 			VMIP:         vmIP,
+			ExpectedVMIP: expectedVMIP,
 			VMName:       plan.VM.Name,
 			FloatingIPID: res.FloatingIPID,
 			CreatedBy:    maker,
@@ -424,6 +427,13 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			}
 			if rec.VMIP == "" && res.Status == "creating" && res.FloatingIPID == "" && !rec.FloatingIPUnconfirmed && !plan.Network.FloatingIP {
 				rec.VMIP = old.VMIP
+			}
+			if !res.FIPConfirmed {
+				if prevExpected := strings.TrimSpace(firstNonEmptyStr(old.ExpectedVMIP, old.VMIP)); prevExpected != "" {
+					rec.ExpectedVMIP = prevExpected
+				}
+			} else {
+				rec.ExpectedVMIP = ""
 			}
 			if rec.SecurityGroupID == "" {
 				rec.SecurityGroupID = old.SecurityGroupID
@@ -771,15 +781,25 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		if rerr != nil {
 			return s.deployApplyErr(rerr, shown.VMID), true
 		}
+		if !planExecutionParamsEqual(current, plan) {
+			return s.deployApplyErr(planChangedAfterPreviewError(cli), shown.VMID), true
+		}
 		if curConfirmedID, _, curHasConfirmed := current.ConfirmedCreatedVM(); curHasConfirmed && shown.VMID != curConfirmedID {
 			return s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, curConfirmedID, shown.VMID, cli), curConfirmedID), true
 		}
 		if preserveNoCreateFIP {
 			return "", false
 		}
+		previewExpectedIP := ""
+		if rec != nil && rec.VMID == continuedVMID {
+			previewExpectedIP = strings.TrimSpace(firstNonEmptyStr(rec.VMIP, rec.ExpectedVMIP))
+		} else if plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
+			previewExpectedIP = strings.TrimSpace(plan.Continuation.ExpectedVMIP)
+		}
 		if _, serr := s.persistPlanContinuationLocked(eng.StateDir, current, &deployplan.ContinuationBinding{
 			VMID:           shown.VMID,
 			FloatingIPID:   shown.FloatingIPID,
+			ExpectedVMIP:   previewExpectedIP,
 			AllowCreateFIP: shown.AllowCreateFIP,
 			CreatedByPlan:  createdByPlan,
 			Description:    createdDesc,
@@ -835,13 +855,43 @@ func continuationEqual(a, b *deployplan.ContinuationBinding) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.VMID != b.VMID || a.FloatingIPID != b.FloatingIPID || a.CreatedByPlan != b.CreatedByPlan || a.Description != b.Description {
+	if a.VMID != b.VMID || a.FloatingIPID != b.FloatingIPID || a.ExpectedVMIP != b.ExpectedVMIP || a.CreatedByPlan != b.CreatedByPlan || a.Description != b.Description {
 		return false
 	}
 	if (a.AllowCreateFIP == nil) != (b.AllowCreateFIP == nil) {
 		return false
 	}
 	return a.AllowCreateFIP == nil || *a.AllowCreateFIP == *b.AllowCreateFIP
+}
+
+func planChangedAfterPreviewError(cli bool) error {
+	changedHint := i18n.T("Run deploy_plan again and review the new plan.", "Выполните deploy_plan заново и проверьте новый план.")
+	if cli {
+		changedHint = i18n.T("Run evo deploy plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
+	}
+	return clierrors.New(clierrors.CodeConfigInvalid,
+		i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."),
+		changedHint)
+}
+
+// planExecutionParamsEqual reports whether two loaded plans agree on all
+// immutable execution parameters (everything except continuation/created-VM
+// provenance and runtime-only fields).
+func planExecutionParamsEqual(a, b *deployplan.Plan) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac := *a
+	bc := *b
+	ac.CreatedVM, bc.CreatedVM = nil, nil
+	ac.Continuation, bc.Continuation = nil, nil
+	ac.Owned, bc.Owned = nil, nil
+	ac.FloatingIPName, bc.FloatingIPName = "", ""
+	ac.LostFIPs, bc.LostFIPs = nil, nil
+	ac.RecordedFIPID, bc.RecordedFIPID = "", ""
+	ac.RecordedVMIP, bc.RecordedVMIP = "", ""
+	ac.DisallowCreateFIP, bc.DisallowCreateFIP = false, false
+	return reflect.DeepEqual(ac, bc)
 }
 
 func createdVMEqual(a, b *deployplan.CreatedVMBinding) bool {
@@ -932,6 +982,9 @@ func (s *Registry) persistPlanContinuationLocked(stateDir string, plan *deploypl
 		}
 	}
 	if plan.Continuation != nil && plan.Continuation.VMID == cb.VMID {
+		if cb.ExpectedVMIP == "" {
+			cb.ExpectedVMIP = plan.Continuation.ExpectedVMIP
+		}
 		if cb.Description == "" {
 			cb.Description = plan.Continuation.Description
 			if nextCreated != nil && nextCreated.VMID == cb.VMID && nextCreated.Description == "" {
@@ -1128,11 +1181,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			}
 		}
 		if !reflect.DeepEqual(current, plan) {
-			changedHint := i18n.T("Run deploy_plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
-			if cli {
-				changedHint = i18n.T("Run evo deploy plan again and review the new plan.", "Выполните evo deploy plan заново и проверьте новый план.")
-			}
-			return s.deployApplyErr(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The deployment plan changed after preview.", "План развёртывания изменился после предпросмотра."), changedHint), earlyVMID), true
+			return s.deployApplyErr(planChangedAfterPreviewError(cli), earlyVMID), true
 		}
 		plan = current
 		if _, err := checkDeployApplyState(eng.StateDir, true); err != nil {
@@ -1143,6 +1192,14 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		current, rerr := s.reloadPlanLocked(eng, planID, cli)
 		if rerr != nil {
 			return s.deployApplyErr(rerr, earlyVMID), true
+		}
+		if reqVM := stringArg(args, continuedVMArg); reqVM != "" {
+			if confirmedVMID, _, hasConfirmed := current.ConfirmedCreatedVM(); hasConfirmed && reqVM != confirmedVMID {
+				return s.deployApplyErr(planConfirmedVMConflictError(planID, confirmedVMID, reqVM, cli), confirmedVMID), true
+			}
+		}
+		if !planExecutionParamsEqual(current, plan) {
+			return s.deployApplyErr(planChangedAfterPreviewError(cli), earlyVMID), true
 		}
 		plan = current
 		if _, err := checkDeployApplyState(eng.StateDir, false); err != nil {
@@ -1236,7 +1293,12 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 		if rec.FloatingIPID != "" {
 			plan.RecordedFIPID = rec.FloatingIPID
 		}
-		if ip := strings.TrimSpace(rec.VMIP); ip != "" {
+		if ip := strings.TrimSpace(firstNonEmptyStr(rec.VMIP, rec.ExpectedVMIP)); ip != "" {
+			plan.RecordedVMIP = ip
+		}
+	}
+	if plan.RecordedVMIP == "" && plan.Continuation != nil {
+		if ip := strings.TrimSpace(plan.Continuation.ExpectedVMIP); ip != "" {
 			plan.RecordedVMIP = ip
 		}
 	}
@@ -1269,17 +1331,26 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 			if plan.RecordedFIPID == "" && rec.FloatingIPID != "" {
 				plan.RecordedFIPID = rec.FloatingIPID
 			}
-			if plan.RecordedVMIP == "" && strings.TrimSpace(rec.VMIP) != "" {
-				plan.RecordedVMIP = strings.TrimSpace(rec.VMIP)
+			if plan.RecordedVMIP == "" {
+				if ip := strings.TrimSpace(firstNonEmptyStr(rec.VMIP, rec.ExpectedVMIP)); ip != "" {
+					plan.RecordedVMIP = ip
+				}
 			}
 		} else {
 			// Do not borrow a recorded FIP or VMIP from a different VM record.
 			plan.RecordedFIPID = ""
 			plan.RecordedVMIP = ""
 		}
-	} else if plan.RecordedFIPID == "" && continuedID != "" && plan.Continuation != nil && plan.Continuation.VMID == continuedID {
-		if id := strings.TrimSpace(plan.Continuation.FloatingIPID); id != "" {
-			plan.RecordedFIPID = id
+	} else if continuedID != "" && plan.Continuation != nil && plan.Continuation.VMID == continuedID {
+		if plan.RecordedFIPID == "" {
+			if id := strings.TrimSpace(plan.Continuation.FloatingIPID); id != "" {
+				plan.RecordedFIPID = id
+			}
+		}
+		if plan.RecordedVMIP == "" {
+			if ip := strings.TrimSpace(plan.Continuation.ExpectedVMIP); ip != "" {
+				plan.RecordedVMIP = ip
+			}
 		}
 	}
 	var access provisionAccess
@@ -1296,12 +1367,16 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		nextBinding := &deployplan.ContinuationBinding{
 			VMID:          vmID,
 			FloatingIPID:  strings.TrimSpace(fipID),
+			ExpectedVMIP:  strings.TrimSpace(plan.RecordedVMIP),
 			CreatedByPlan: true,
 			Description:   firstNonEmptyStr(createdDesc, recordedAttempt),
 		}
 		if plan.Continuation != nil && plan.Continuation.VMID == vmID {
 			if nextBinding.FloatingIPID == "" {
 				nextBinding.FloatingIPID = plan.Continuation.FloatingIPID
+			}
+			if nextBinding.ExpectedVMIP == "" {
+				nextBinding.ExpectedVMIP = plan.Continuation.ExpectedVMIP
 			}
 			nextBinding.AllowCreateFIP = plan.Continuation.AllowCreateFIP
 			if nextBinding.Description == "" {
@@ -1505,6 +1580,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		if plan.Continuation != nil && plan.Continuation.VMID == targetVM {
 			nextCont.CreatedByPlan = plan.Continuation.CreatedByPlan
 			nextCont.Description = plan.Continuation.Description
+			nextCont.ExpectedVMIP = plan.Continuation.ExpectedVMIP
 		}
 		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == targetVM {
 			nextCont.CreatedByPlan = true

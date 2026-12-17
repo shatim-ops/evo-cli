@@ -1119,6 +1119,9 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 		}
 	}
 	if msg, ok := resp["message"].(string); ok && msg != "" {
+		if name == "destroy" {
+			msg = cliDestroyPreviewMessage(msg)
+		}
 		p.Lines = append(p.Lines, msg)
 	}
 	rest := map[string]any{}
@@ -1148,6 +1151,26 @@ func toolPreviewForView(name string, resp map[string]any, view string) confirm.P
 	}
 	p.Lines = append(p.Lines, argLines(rest)...)
 	return p
+}
+
+// cliDestroyPreviewMessage adapts MCP destroy preview prose for human-readable
+// CLI output so the internal MCP tool name "destroy" is not shown to CLI users.
+func cliDestroyPreviewMessage(msg string) string {
+	replacer := strings.NewReplacer(
+		"destroy permanently deletes the VM in target and all data on its disks (irreversible).",
+		"This permanently deletes the VM and all data on its disks (irreversible).",
+		"destroy безвозвратно удаляет ВМ из поля target и все данные на её дисках.",
+		"ВМ и все данные на её дисках будут удалены безвозвратно.",
+		"The VM in target is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below.",
+		"This VM is recorded locally but is no longer in the cloud: this cleans up its local record and releases what is listed below.",
+		"ВМ из поля target записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже.",
+		"Эта ВМ записана локально, но в облаке её уже нет: команда удалит её локальную запись и освободит перечисленное ниже.",
+		"destroy permanently deletes the current deployment VM and all its data (irreversible).",
+		"This permanently deletes the current deployment VM and all its data (irreversible).",
+		"destroy безвозвратно удаляет ВМ текущего развёртывания и все её данные.",
+		"ВМ текущего развёртывания и все её данные будут удалены безвозвратно.",
+	)
+	return replacer.Replace(msg)
 }
 
 // openLeftOf is the "open_to_internet_left" of a destroy preview resp, when it
@@ -1194,45 +1217,57 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 	if json.Unmarshal(b, &cp) != nil || cp.Resource == "" {
 		return confirm.Preview{}, false
 	}
-	p := engine.ShowCreatePreview(name, cp)
+	var adoptVMID, adoptVMStatus, adoptFIPID string
 	if name == "provision" {
 		if adopts, ok := resp["adopts"].(map[string]any); ok {
-			vmID, _ := adopts["vm_id"].(string)
-			vmStatus, _ := adopts["vm_status"].(string)
-			if vmID != "" {
-				safeID := engine.PreviewText(vmID)
-				p.Summary = i18n.Tf("continue existing VM %s", "продолжить настройку существующей ВМ %s", safeID)
-				p.JSONSummary = i18n.T("continue existing VM", "продолжить настройку существующей ВМ")
-				header := i18n.Tf("Will continue existing VM %s: no new VM or boot disk is created",
-					"Продолжение настройки существующей ВМ %s: новая ВМ и загрузочный диск не создаются", safeID)
-				if vmStatus != "" {
-					header = i18n.Tf("Will continue existing VM %s (%s): no new VM or boot disk is created",
-						"Продолжение настройки существующей ВМ %s (%s): новая ВМ и загрузочный диск не создаются",
-						safeID, engine.PreviewText(vmStatus))
-				}
-				actions := []string{
-					i18n.T("- wait for the existing VM to become ready", "- дождаться готовности существующей ВМ"),
-				}
-				if cp.PublicIP == nil || *cp.PublicIP {
-					actions = append(actions, i18n.T("- confirm or attach a floating IP if needed", "- подтвердить или привязать floating IP при необходимости"))
-				}
-				for _, prm := range cp.Params {
-					if prm.Key == "ports" && fmt.Sprint(prm.Value) != "" {
-						actions = append(actions, i18n.T("- open requested ports in the security group", "- открыть запрошенные порты в группе безопасности"))
-						break
-					}
-				}
-				restLines := p.Lines
-				if len(restLines) > 0 {
-					restLines = restLines[1:]
-				}
-				nextLines := make([]string, 0, 1+len(actions)+len(restLines))
-				nextLines = append(nextLines, header)
-				nextLines = append(nextLines, actions...)
-				nextLines = append(nextLines, restLines...)
-				p.Lines = nextLines
+			adoptVMID, _ = adopts["vm_id"].(string)
+			adoptVMStatus, _ = adopts["vm_status"].(string)
+			adoptFIPID, _ = adopts["floating_ip_id"].(string)
+			if adoptVMID != "" {
+				cp.AdoptContinuation = true
+				cp.AdoptFloatingIPID = adoptFIPID
 			}
 		}
+	}
+	p := engine.ShowCreatePreview(name, cp)
+	if name == "provision" && adoptVMID != "" {
+		safeID := engine.PreviewText(adoptVMID)
+		p.Summary = i18n.Tf("continue existing VM %s", "продолжить настройку существующей ВМ %s", safeID)
+		p.JSONSummary = i18n.T("continue existing VM", "продолжить настройку существующей ВМ")
+		header := i18n.Tf("Will continue existing VM %s: no new VM or boot disk is created",
+			"Продолжение настройки существующей ВМ %s: новая ВМ и загрузочный диск не создаются", safeID)
+		if adoptVMStatus != "" {
+			header = i18n.Tf("Will continue existing VM %s (%s): no new VM or boot disk is created",
+				"Продолжение настройки существующей ВМ %s (%s): новая ВМ и загрузочный диск не создаются",
+				safeID, engine.PreviewText(adoptVMStatus))
+		}
+		actions := []string{
+			i18n.T("- wait for the existing VM to become ready", "- дождаться готовности существующей ВМ"),
+		}
+		if cp.PublicIP == nil || *cp.PublicIP {
+			if strings.TrimSpace(adoptFIPID) != "" {
+				actions = append(actions, i18n.Tf("- confirm or attach recorded floating IP %s (without creating a second address)",
+					"- подтвердить или привязать сохранённый floating IP %s (без создания второго адреса)",
+					engine.PreviewText(adoptFIPID)))
+			} else {
+				actions = append(actions, i18n.T("- confirm or attach a floating IP if needed", "- подтвердить или привязать floating IP при необходимости"))
+			}
+		}
+		for _, prm := range cp.Params {
+			if prm.Key == "ports" && fmt.Sprint(prm.Value) != "" {
+				actions = append(actions, i18n.T("- open requested ports in the security group", "- открыть запрошенные порты в группе безопасности"))
+				break
+			}
+		}
+		restLines := p.Lines
+		if len(restLines) > 0 {
+			restLines = restLines[1:]
+		}
+		nextLines := make([]string, 0, 1+len(actions)+len(restLines))
+		nextLines = append(nextLines, header)
+		nextLines = append(nextLines, actions...)
+		nextLines = append(nextLines, restLines...)
+		p.Lines = nextLines
 	}
 	if name == "deploy" {
 		if upd, ok := resp["update"].(bool); ok {

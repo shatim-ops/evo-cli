@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -153,12 +154,13 @@ func (e *Engine) checkSavedPlanVMs(ctx context.Context, projectID string) error 
 		return nil
 	}
 	seen := make(map[string]bool, len(plans))
+	now := time.Now()
 	for _, p := range plans {
-		if p == nil {
+		if p == nil || p.ExpiresAt.IsZero() || now.After(p.ExpiresAt) {
 			continue
 		}
-		vmID := p.ContinuationVMID()
-		if !isUUID(vmID) || seen[vmID] {
+		vmID, _, ok := p.ConfirmedCreatedVM()
+		if !ok || !isUUID(vmID) || seen[vmID] {
 			continue
 		}
 		seen[vmID] = true

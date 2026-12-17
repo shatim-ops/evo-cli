@@ -379,6 +379,10 @@ func TestListAddons_ClientTimeoutAndInFlightCancelLocalized(t *testing.T) {
 	}
 }
 
+// TestCreateClusterAddon_FailedOperationSanitizedAndTypedAPIError verifies the
+// contract for failed CreateClusterAddon operations: the error keeps the
+// uncoded legacy ReasonGeneral/ExitGeneral classification while fully hiding
+// secret tokens, Bearer credentials, and raw JSON payloads in both EN and RU.
 func TestCreateClusterAddon_FailedOperationSanitizedAndTypedAPIError(t *testing.T) {
 	origLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(origLang) })

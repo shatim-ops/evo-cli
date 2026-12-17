@@ -746,3 +746,97 @@ func TestPersistPlanContinuationLocked_SaveFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestDeployApply_NormalModeRejectsPlanIDMismatchAndParameterMutation(t *testing.T) {
+	t.Run("plan_id_mismatch_refused_in_normal_mode", func(t *testing.T) {
+		faultToolsIsolate(t)
+		dir := t.TempDir()
+		const (
+			planA = "plan-1111111111aa"
+			planB = "plan-2222222222bb"
+		)
+		pa := withOwnerSSHKey(faultPlan())
+		pa.PlanID = planA
+		pa.VM.Name = "vm-plan-a"
+		pb := *pa
+		pb.PlanID = planB
+		pb.VM.Name = "vm-plan-b"
+		pb.VM.Flavor = deployplan.FlavorSpec{ID: "flav-b", Name: "high-8-16"}
+		pb.Network.FloatingIP = false
+
+		if err := deployplan.Save(dir, pa); err != nil {
+			t.Fatalf("save planA: %v", err)
+		}
+		if err := deployplan.Save(dir, &pb); err != nil {
+			t.Fatalf("save planB: %v", err)
+		}
+		// Overwrite planA's file with planB's payload (different internal plan_id).
+		bBytes, err := os.ReadFile(filepath.Join(config.DataDir(dir), "plans", planB+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(config.DataDir(dir), "plans", planA+".json"), bBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := deployplan.Load(dir, planA); err == nil {
+			t.Fatal("deployplan.Load succeeded despite mismatched internal plan_id")
+		} else if got := clierrors.Reason(err); got != clierrors.CodeStateCorrupted {
+			t.Fatalf("Load reason = %q, want %q (err=%v)", got, clierrors.CodeStateCorrupted, err)
+		}
+
+		cloud := &concurrentPlanCloud{CloudAPI: &faultCloud{}}
+		reg := newRegistryForDir(dir, cloud)
+		text, isErr := reg.handlers["deploy_apply"](context.Background(), map[string]any{
+			"plan_id":   planA,
+			"confirmed": true,
+		})
+		obj := faultJSON(t, text)
+		if !isErr || obj["reason"] != clierrors.CodeStateCorrupted {
+			t.Fatalf("deploy_apply mismatched plan_id = (isErr=%v, %s), want STATE_CORRUPTED", isErr, text)
+		}
+		if cloud.vmCreates != 0 || cloud.fipCreates != 0 {
+			t.Fatalf("unexpected cloud creates vm=%d fip=%d, want 0/0", cloud.vmCreates, cloud.fipCreates)
+		}
+	})
+
+	t.Run("parameter_mutation_between_read_and_lock_refused_in_normal_mode", func(t *testing.T) {
+		faultToolsIsolate(t)
+		dir := t.TempDir()
+		const planID = "plan-3333333333cc"
+		orig := withOwnerSSHKey(faultPlan())
+		orig.PlanID = planID
+		orig.VM.Name = "vm-approved"
+		if err := deployplan.Save(dir, orig); err != nil {
+			t.Fatalf("save orig: %v", err)
+		}
+
+		cloud := &concurrentPlanCloud{CloudAPI: &faultCloud{}}
+		reg := newRegistryForDir(dir, cloud)
+		args := map[string]any{"plan_id": planID, "confirmed": true}
+		planned, err := reg.planDeployApply(context.Background(), args)
+		if err != nil {
+			t.Fatalf("planDeployApply: %v", err)
+		}
+		if planned == nil || planned.Execute == nil {
+			t.Fatalf("planDeployApply returned no Execute func: %+v", planned)
+		}
+
+		// Mutate immutable plan parameters on disk before LockApply runs.
+		mutated := *orig
+		mutated.VM.Flavor = deployplan.FlavorSpec{ID: "flav-huge", Name: "gpu-64-256"}
+		mutated.VM.Disk.SizeGB = 500
+		if err := deployplan.Save(dir, &mutated); err != nil {
+			t.Fatalf("save mutated: %v", err)
+		}
+
+		text, isErr := planned.Execute(context.Background())
+		obj := faultJSON(t, text)
+		if !isErr || obj["reason"] != clierrors.CodeConfigInvalid {
+			t.Fatalf("deploy_apply mutated plan = (isErr=%v, %s), want CONFIG_INVALID", isErr, text)
+		}
+		if cloud.vmCreates != 0 || cloud.fipCreates != 0 {
+			t.Fatalf("unexpected cloud creates vm=%d fip=%d, want 0/0", cloud.vmCreates, cloud.fipCreates)
+		}
+	})
+}

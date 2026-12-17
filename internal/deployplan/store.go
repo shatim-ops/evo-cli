@@ -113,6 +113,7 @@ type CreatedVMBinding struct {
 type ContinuationBinding struct {
 	VMID           string `json:"vm_id,omitempty"`
 	FloatingIPID   string `json:"floating_ip_id,omitempty"`
+	ExpectedVMIP   string `json:"expected_vm_ip,omitempty"`
 	AllowCreateFIP *bool  `json:"allow_create_fip,omitempty"`
 	// CreatedByPlan records that this folder's evo created VMID for this plan
 	// (proven by CreateVM acceptance or a verified local deployment record of
@@ -319,6 +320,14 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, planCorrupt(planID, admits != nil, err)
 	}
+	if p.PlanID != planID {
+		if admits != nil {
+			return nil, planNotFound(planID, cli)
+		}
+		return nil, planCorrupt(planID, false, fmt.Errorf(
+			i18n.T("saved plan_id %q does not match requested %q", "сохранённый plan_id %q не совпадает с запрошенным %q"),
+			p.PlanID, planID))
+	}
 	if admits != nil {
 		p.ProjectID = projectscope.Canonical(p.ProjectID)
 	}
@@ -515,12 +524,14 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 		if p.PlanID != planID {
 			return nil, &PlanFileError{PlanID: planID, Corrupt: true}
 		}
-		contVMID := p.ContinuationVMID()
-		if contVMID == "" {
-			if (p.CreatedVM != nil && strings.TrimSpace(p.CreatedVM.VMID) != "") ||
-				(p.Continuation != nil && strings.TrimSpace(p.Continuation.VMID) != "") {
-				return nil, &PlanFileError{PlanID: planID, Corrupt: true}
-			}
+		if (p.CreatedVM != nil && strings.TrimSpace(p.CreatedVM.VMID) != "" && !projectscope.IsUUID(p.CreatedVM.VMID)) ||
+			(p.Continuation != nil && strings.TrimSpace(p.Continuation.VMID) != "" && !projectscope.IsUUID(p.Continuation.VMID)) {
+			return nil, &PlanFileError{PlanID: planID, Corrupt: true}
+		}
+		if _, _, confirmed := p.ConfirmedCreatedVM(); !confirmed {
+			continue
+		}
+		if p.ExpiresAt.IsZero() || time.Now().After(p.ExpiresAt) {
 			continue
 		}
 		if admits != nil {

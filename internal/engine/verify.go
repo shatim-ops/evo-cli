@@ -11,6 +11,7 @@ import (
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/verify"
 )
@@ -46,6 +47,21 @@ func (e *Engine) Verify(ctx context.Context) error {
 	if err := e.verifyVMPrimaryInterface(ctx, active, true); err != nil {
 		return err
 	}
+	if active.FloatingIPUnconfirmed {
+		return clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("floating IP for VM %s is not confirmed; refusing to probe ports",
+				"привязка floating IP для ВМ %s не подтверждена; проверка портов остановлена", vmDisplay(active.VMID)),
+			i18n.T("Re-run 'evo deploy' once the floating IP binding is confirmed (or inspect with 'evo vpc fips').",
+				"Повторите 'evo deploy', когда привязка floating IP подтвердится (или проверьте 'evo vpc fips')."))
+	}
+	targetIP, ok := provision.ConfirmedIPAddress(active.VMIP)
+	if !ok {
+		return clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("deployment %s has no valid confirmed public IP (%q); refusing to probe ports",
+				"у развёртывания %s нет валидного подтверждённого публичного IP (%q); проверка портов остановлена", quoteCloud(active.ID), active.VMIP),
+			i18n.T("Re-run 'evo deploy' to confirm or restore the VM's public IP before verifying.",
+				"Повторите 'evo deploy', чтобы подтвердить или восстановить публичный IP ВМ перед проверкой."))
+	}
 	if len(active.ExposedPorts) == 0 {
 		if e.Printer.IsJSON() {
 			return e.Printer.JSON([]verify.ProbeResult{})
@@ -58,7 +74,7 @@ func (e *Engine) Verify(ctx context.Context) error {
 	if probe == nil {
 		probe = verify.Check
 	}
-	results := probe(ctx, active.VMIP, active.ExposedPorts, e.timings().VerifyTimeout)
+	results := probe(ctx, targetIP, active.ExposedPorts, e.timings().VerifyTimeout)
 
 	unhealthy := 0
 	for _, r := range results {

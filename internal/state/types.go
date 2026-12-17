@@ -17,6 +17,7 @@ type DeploymentRecord struct {
 	ID                    string `json:"id"`
 	VMID                  string `json:"vm_id"`
 	VMIP                  string `json:"vm_ip"`
+	ExpectedVMIP          string `json:"expected_vm_ip,omitempty"`          // last expected public IP kept while VMIP is cleared on unconfirmed/partial FIP
 	FloatingIPID          string `json:"floating_ip_id,omitempty"`          // released by destroy
 	FloatingIPUnconfirmed bool   `json:"floating_ip_unconfirmed,omitempty"` // held/boot FIP binding not yet verified on this VM
 	// A legacy receipt that was ambiguous stays pending across empty lists.

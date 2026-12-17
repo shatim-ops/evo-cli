@@ -67,6 +67,10 @@ const (
 type CreatePreview struct {
 	// BootImage is the catalogue entry already read for this preview.
 	BootImage *provision.ImageDetail `json:"-"`
+	// AdoptContinuation marks a CLI continuation preview for an existing VM
+	// so public IP rendering does not promise creating a new floating IP.
+	AdoptContinuation bool   `json:"-"`
+	AdoptFloatingIPID string `json:"-"`
 	// PortRules is returned alongside the new-VM preview by compose deploy.
 	PortRules *sgrules.PortPreview `json:"-"`
 	// Resource is what is created: vm, disk, disk_resize, pg_cluster,
@@ -778,7 +782,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}
 		if p.PublicIP != nil {
-			lines = append(lines, publicIPLine(*p.PublicIP))
+			if p.AdoptContinuation {
+				lines = append(lines, continuationPublicIPLine(*p.PublicIP, p.AdoptFloatingIPID))
+			} else {
+				lines = append(lines, publicIPLine(*p.PublicIP))
+			}
 		}
 		source, group := sgrules.Anywhere, ""
 		for _, prm := range namedParams(p.Params) {

@@ -671,8 +671,16 @@ func TestDocs_DocumentedMCPToolsExistInRegistry(t *testing.T) {
 
 	root := filepath.Join("..", "..")
 	docPaths := []string{
+		filepath.Join(root, "README.md"),
+		filepath.Join(root, "docs", "internal", "standalone", "DECISIONS.md"),
+		filepath.Join(root, "docs", "RELEASING.md"),
 		filepath.Join(root, "changelog.d", "cli-error-language-and-vm-left-hints.md"),
 		filepath.Join(root, "docs", "release-notes", "v1.10.0.md"),
+	}
+	// Known MCP protocol status values that may appear as "MCP `<status>`" in
+	// architecture decisions (not tool names).
+	nonToolTokens := map[string]bool{
+		"confirmation_required": true,
 	}
 	re := regexp.MustCompile("MCP `([a-z][a-z0-9_]*)`")
 	for _, p := range docPaths {
@@ -686,6 +694,9 @@ func TestDocs_DocumentedMCPToolsExistInRegistry(t *testing.T) {
 		}
 		for _, m := range matches {
 			toolName := m[1]
+			if nonToolTokens[toolName] {
+				continue
+			}
 			if !available[toolName] {
 				t.Errorf("%s documents non-existent MCP tool %q (not in tools/list)", p, toolName)
 			}

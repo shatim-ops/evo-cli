@@ -9,12 +9,15 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/verify"
 )
@@ -144,5 +147,107 @@ func TestLogs_LoadsSSHKeyLazily(t *testing.T) {
 	}
 	if !loaded {
 		t.Error("SSH key not loaded before connecting")
+	}
+}
+
+// A failed deploy --force on a previously running VM clears VMIP and marks
+// FloatingIPUnconfirmed=true while leaving Status="running". A subsequent
+// Verify with exposed ports must fail before Probe (0 Probe calls), and
+// verify.Check itself must refuse empty/invalid IPs without dialing localhost.
+func TestVerify_FailedForceDeployRefusesProbeAndNeverDialsLocalhost(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-00000000ab11"
+		fipID   = "00000000-0000-4000-8000-00000000ab12"
+		ifaceID = "00000000-0000-4000-8000-00000000ab13"
+	)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer ln.Close()
+	var dialedLocalhost atomic.Int32
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			dialedLocalhost.Add(1)
+			_ = c.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	// Direct verify.Check guard: empty and invalid IPs must never dial :port.
+	for _, badIP := range []string{"", "   ", "not-an-ip"} {
+		res := verify.Check(context.Background(), badIP, []int{port}, 50*time.Millisecond)
+		if len(res) != 1 || res[0].Healthy || res[0].Error == "" {
+			t.Fatalf("verify.Check(%q) = %+v, want single unhealthy result with error", badIP, res)
+		}
+	}
+	if dialedLocalhost.Load() != 0 {
+		t.Fatalf("verify.Check dialed localhost %d times on empty/invalid IP", dialedLocalhost.Load())
+	}
+
+	cloud := &mockCloudAPI{
+		getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+			return &provision.VMDetail{
+				ID: vmID, Name: "evo-app", State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID: ifaceID, Primary: true, State: "created", IPAddress: "10.0.0.11",
+					FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: "127.0.0.2", State: "in_use"},
+				}},
+			}, nil
+		},
+		getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+			return &provision.FloatingIP{
+				ID: fipID, IPAddress: "127.0.0.2", State: "in_use",
+				VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+			}, nil
+		},
+	}
+	dep := newMockDeployer()
+	eng, dir := newTestEngine(t, cloud, dep)
+	opts := newDeployOpts(t, dir)
+	opts.Force = true
+	opts.Yes = true
+
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID:                    vmID,
+		VMID:                  vmID,
+		VMName:                "evo-app",
+		VMIP:                  "127.0.0.1",
+		FloatingIPID:          fipID,
+		ProjectID:             eng.Config.ProjectID,
+		SSHUser:               "ubuntu",
+		SSHHostKeyFingerprint: "SHA256:known",
+		Status:                "running",
+		ComposePath:           composePath(opts.ComposeFile),
+		ExposedPorts:          []int{port},
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eng.Deploy(context.Background(), opts); err == nil || clerrors.Reason(err) != clerrors.CodeAPIError {
+		t.Fatalf("deploy --force err = %v, want API_ERROR", err)
+	}
+
+	var probeCalls atomic.Int32
+	eng.Probe = func(context.Context, string, []int, time.Duration) []verify.ProbeResult {
+		probeCalls.Add(1)
+		return nil
+	}
+	verr := eng.Verify(context.Background())
+	if verr == nil || clerrors.Reason(verr) != clerrors.CodeAPIError {
+		t.Fatalf("Verify after failed deploy --force err = %v, want API_ERROR", verr)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("Verify called Probe %d times on unconfirmed/empty VMIP, want 0", probeCalls.Load())
+	}
+	if dialedLocalhost.Load() != 0 {
+		t.Fatalf("Verify dialed localhost %d times, want 0", dialedLocalhost.Load())
 	}
 }

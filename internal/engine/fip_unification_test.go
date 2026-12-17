@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/compose"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -687,6 +688,280 @@ func TestVerifyExistingVMFloatingIP_AvailableWithInterfaceFIPArgOrder(t *testing
 				if !strings.Contains(msg, want) {
 					t.Errorf("EN message %q missing expected order %q", msg, want)
 				}
+			}
+		})
+	}
+}
+
+func TestDownConfirmTracker_AllBranchesAndStateFlips(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-00000000d101"
+		fipID   = "00000000-0000-4000-8000-00000000d201"
+		ifaceID = "00000000-0000-4000-8000-00000000d301"
+		ip      = "203.0.113.201"
+	)
+	rawIface := json.RawMessage(`{"id":"` + ifaceID + `"}`)
+	rawVM := json.RawMessage(`{"id":"` + vmID + `"}`)
+
+	t.Run("late_reservation_active_with_embedded_down_then_error", func(t *testing.T) {
+		var created atomic.Bool
+		var fipPolls atomic.Int32
+		cloud := &mockCloudAPI{
+			createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+				created.Store(true)
+				return &provision.FloatingIP{
+					ID: fipID, IPAddress: ip, State: "active",
+					Interface: rawIface, VM: rawVM,
+				}, nil
+			},
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				var emb *provision.IfaceFloatingIP
+				if created.Load() {
+					embState := "down"
+					if fipPolls.Load() >= 1 {
+						embState = "error"
+					}
+					emb = &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: embState}
+				}
+				return &provision.VMDetail{
+					ID: vmID, Name: "evo-app", State: "running",
+					Interfaces: []provision.VMInterface{{
+						ID: ifaceID, Primary: true, State: "created", IPAddress: "10.0.0.20",
+						FloatingIP: emb,
+					}},
+				}, nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				fipPolls.Add(1)
+				return &provision.FloatingIP{
+					ID: fipID, IPAddress: ip, State: "error",
+					Interface: rawIface, VM: rawVM,
+				}, nil
+			},
+		}
+		timings := Timings{FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond, FIPRetryInterval: time.Millisecond, FIPLookupInterval: time.Millisecond}
+		gotIP, gotID, err := assignFloatingIP(context.Background(), cloud, timings, nil, vmID, "evo-fip", "proj-1", "az-1")
+		if err == nil || gotIP != "" || gotID != fipID {
+			t.Fatalf("assignFloatingIP = (%q, %q, %v), want error with empty IP and fipID=%s", gotIP, gotID, err, fipID)
+		}
+		if fipPolls.Load() < 1 {
+			t.Fatalf("expected follow-up GetFloatingIP poll after embedded down, got %d", fipPolls.Load())
+		}
+	})
+
+	t.Run("post_put_active_with_embedded_down_then_error", func(t *testing.T) {
+		var gets atomic.Int32
+		cloud := &attachHookCloud{
+			mockCloudAPI: &mockCloudAPI{
+				getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+					embState := "down"
+					if gets.Load() >= 1 {
+						embState = "error"
+					}
+					return &provision.VMDetail{
+						ID: vmID, Name: "evo-app", State: "running",
+						Interfaces: []provision.VMInterface{{
+							ID: ifaceID, Primary: true, State: "created", IPAddress: "10.0.0.20",
+							FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: embState},
+						}},
+					}, nil
+				},
+				getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+					gets.Add(1)
+					return &provision.FloatingIP{
+						ID: fipID, IPAddress: ip, State: "error",
+						Interface: rawIface, VM: rawVM,
+					}, nil
+				},
+			},
+			attachFn: func(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
+				return &provision.FloatingIP{
+					ID: fipID, IPAddress: "", State: "active",
+					Interface: rawIface, VM: rawVM,
+				}, nil
+			},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, &mockDeployer{})
+		eng.Cloud = cloud
+		eng.Timings = Timings{FIPPollInterval: time.Millisecond, FIPSettleTimeout: 20 * time.Millisecond}
+		gotIP, gotID, err := eng.attachToPrimary(context.Background(), &provision.FloatingIP{ID: fipID, Name: "fip-1", State: "available"}, vmID, "proj-1")
+		if err == nil || gotIP != "" || gotID != fipID {
+			t.Fatalf("attachToPrimary = (%q, %q, %v), want error with empty IP and fipID=%s", gotIP, gotID, err, fipID)
+		}
+		if gets.Load() < 1 {
+			t.Fatalf("expected control GetFloatingIP read after PUT embedded down, got %d", gets.Load())
+		}
+	})
+
+	t.Run("down_read_error_down_resets_streak_on_auth_refresh", func(t *testing.T) {
+		for _, mode := range []string{"verifyExistingVMFloatingIP", "verifyHeldFIPReadOnly"} {
+			t.Run(mode, func(t *testing.T) {
+				var fipCalls atomic.Int32
+				cloud := &mockCloudAPI{
+					getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+						return &provision.VMDetail{
+							ID: vmID, Name: "evo-app", State: "running",
+							Interfaces: []provision.VMInterface{{
+								ID: ifaceID, Primary: true, State: "created", IPAddress: "10.0.0.20",
+								FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: "down"},
+							}},
+						}, nil
+					},
+					getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+						n := fipCalls.Add(1)
+						// 2 clean down reads, then a retryable 401 auth error, then 2 down reads, then error:
+						// without reset on retryable error, read #4 would be counted as #3 and succeed prematurely!
+						if n == 3 {
+							return nil, clerrors.New(clerrors.CodeAuthExpired, "token expired", "")
+						}
+						if n >= 6 {
+							return &provision.FloatingIP{
+								ID: fipID, IPAddress: ip, State: "error",
+								Interface: rawIface, VM: rawVM,
+							}, nil
+						}
+						return &provision.FloatingIP{
+							ID: fipID, IPAddress: ip, State: "down",
+							Interface: rawIface, VM: rawVM,
+						}, nil
+					},
+				}
+				eng, _ := newTestEngine(t, cloud, &mockDeployer{})
+				eng.Timings = Timings{FIPPollInterval: time.Millisecond, FIPSettleTimeout: 30 * time.Millisecond}
+				var err error
+				if mode == "verifyExistingVMFloatingIP" {
+					rec := &state.DeploymentRecord{VMID: vmID, FloatingIPID: fipID, VMIP: ip, FloatingIPUnconfirmed: true}
+					err = eng.verifyExistingVMFloatingIP(context.Background(), rec, false)
+				} else {
+					err = eng.verifyHeldFIPReadOnly(context.Background(), fipID, vmID, ip)
+				}
+				if err == nil {
+					t.Fatalf("%s unexpectedly accepted non-consecutive down across auth-refresh read error (calls=%d)", mode, fipCalls.Load())
+				}
+				if fipCalls.Load() < 6 {
+					t.Fatalf("%s stopped too early at %d calls (expected >=6 to prove reset after call 3)", mode, fipCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("state_flip_same_id_and_ip_resets_streak", func(t *testing.T) {
+		var calls atomic.Int32
+		cloud := &mockCloudAPI{
+			getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+				emb := "active"
+				if calls.Load()%2 == 0 {
+					emb = "down"
+				}
+				return &provision.VMDetail{
+					ID: vmID, Name: "evo-app", State: "running",
+					Interfaces: []provision.VMInterface{{
+						ID: ifaceID, Primary: true, State: "created", IPAddress: "10.0.0.20",
+						FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: ip, State: emb},
+					}},
+				}, nil
+			},
+			getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
+				n := calls.Add(1)
+				st := "down"
+				if n%2 == 0 {
+					st = "active"
+				}
+				return &provision.FloatingIP{
+					ID: fipID, IPAddress: ip, State: st,
+					Interface: rawIface, VM: rawVM,
+				}, nil
+			},
+		}
+		eng, _ := newTestEngine(t, cloud, &mockDeployer{})
+		eng.Timings = Timings{FIPPollInterval: time.Millisecond, FIPSettleTimeout: 6 * time.Millisecond}
+		rec := &state.DeploymentRecord{VMID: vmID, FloatingIPID: fipID, VMIP: ip, FloatingIPUnconfirmed: true}
+		if err := eng.verifyExistingVMFloatingIP(context.Background(), rec, false); err == nil {
+			t.Fatalf("verifyExistingVMFloatingIP accepted flipping top/embedded down states (calls=%d)", calls.Load())
+		}
+	})
+}
+
+func TestLegacyInvalidRecordedVMIPRejectedBeforeTCPAndSSH(t *testing.T) {
+	const (
+		vmID    = "00000000-0000-4000-8000-00000000e501"
+		ifaceID = "00000000-0000-4000-8000-00000000e502"
+		badIP   = "not-an-ip-address"
+	)
+
+	cases := []struct {
+		name        string
+		fingerprint string
+		detail      *provision.VMDetail
+	}{
+		{
+			name:        "with_fingerprint_empty_interfaces",
+			fingerprint: "SHA256:existing-host-key",
+			detail:      &provision.VMDetail{ID: vmID, Name: "evo-app", State: "running"},
+		},
+		{
+			name:        "with_fingerprint_primary_without_fip",
+			fingerprint: "SHA256:existing-host-key",
+			detail: &provision.VMDetail{
+				ID: vmID, Name: "evo-app", State: "running",
+				Interfaces: []provision.VMInterface{{ID: ifaceID, Primary: true, State: "created", IPAddress: "10.0.0.10"}},
+			},
+		},
+		{
+			name:        "without_fingerprint_matching_invalid_direct_ip",
+			fingerprint: "",
+			detail: &provision.VMDetail{
+				ID: vmID, Name: "evo-app", State: "running",
+				Interfaces: []provision.VMInterface{{ID: ifaceID, Primary: true, Type: "direct_ip", State: "created", IPAddress: badIP}},
+			},
+		},
+		{
+			name:        "without_fingerprint_matching_invalid_embedded_fip",
+			fingerprint: "",
+			detail: &provision.VMDetail{
+				ID: vmID, Name: "evo-app", State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID: ifaceID, Primary: true, State: "created", IPAddress: "10.0.0.10",
+					FloatingIP: &provision.IfaceFloatingIP{IPAddress: badIP, State: "active"},
+				}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dials atomic.Int32
+			dep, connects, _ := newCountingMockDeployer()
+			cloud := &mockCloudAPI{
+				getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) { return tc.detail, nil },
+			}
+			eng, _ := newTestEngine(t, cloud, dep)
+			eng.SSHDial = func(context.Context, string) error {
+				dials.Add(1)
+				return nil
+			}
+			rec := &state.DeploymentRecord{
+				ID:                    vmID,
+				VMID:                  vmID,
+				VMName:                "evo-app",
+				VMIP:                  badIP,
+				FloatingIPID:          "",
+				SSHHostKeyFingerprint: tc.fingerprint,
+				Status:                "running",
+			}
+			err := eng.verifyExistingVMFloatingIP(context.Background(), rec, false)
+			if err == nil || clerrors.Reason(err) != clerrors.CodeAPIError {
+				t.Fatalf("verifyExistingVMFloatingIP(%s) = %v, want API_ERROR", tc.name, err)
+			}
+			if _, verr := eng.verifyVMIPOnDetail(context.Background(), tc.detail, vmID, badIP); verr == nil || clerrors.Reason(verr) != clerrors.CodeAPIError {
+				t.Fatalf("verifyVMIPOnDetail(%s) = %v, want API_ERROR", tc.name, verr)
+			}
+			probed, rerr := eng.ReachSSH(context.Background(), badIP)
+			if probed || rerr != nil || dials.Load() != 0 {
+				t.Fatalf("ReachSSH(%q) = (%v, %v, dials=%d), want (false, nil, 0)", badIP, probed, rerr, dials.Load())
+			}
+			if connects.Load() != 0 {
+				t.Fatal("SSH Connect must not be called for invalid VMIP")
 			}
 		})
 	}

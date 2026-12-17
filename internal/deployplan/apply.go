@@ -1383,8 +1383,8 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if f.BoundElsewhere(vmID, ifaceID) {
 			return verifyFIPCard(f, f.ID, plan.RecordedVMIP, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)
 		}
-		if validIP, ok := confirmedFIPAddress(f.IPAddress); ok && f.ConfirmedOnVM(f.ID, vmID, ifaceID) {
-			return fipOutcome{ip: validIP, id: f.ID, verified: true, note: okNote}
+		if _, ok := confirmedFIPAddress(f.IPAddress); ok && f.ConfirmedOnVM(f.ID, vmID, ifaceID) {
+			return verifyFIPCard(f, f.ID, plan.RecordedVMIP, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)
 		}
 		if st := f.EffectiveState(); st == "creating" || st == "attaching" {
 			return verifyFIPCard(f, f.ID, plan.RecordedVMIP, vmID, ifaceID, "", "", plan.PlanID, cli, okNote)

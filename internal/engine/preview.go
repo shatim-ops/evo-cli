@@ -207,6 +207,23 @@ func publicIPLine(public bool) string {
 	return previewLabel("public IP", "внешний IP") + i18n.T("a floating IP will be created and attached", "будет создан и привязан floating IP")
 }
 
+// continuationPublicIPLine describes the public IP step when continuing an
+// existing VM, without promising to create a new floating IP.
+func continuationPublicIPLine(public bool, recordedFIPID string) string {
+	if !public {
+		return previewLabel("public IP", "внешний IP") + i18n.T("none (private VM, no floating IP)", "нет (ВМ без floating IP)")
+	}
+	if id := strings.TrimSpace(recordedFIPID); id != "" {
+		return previewLabel("public IP", "внешний IP") + i18n.Tf(
+			"confirm or reuse recorded floating IP %s (no second address will be created)",
+			"подтвердить или использовать сохранённый floating IP %s (второй адрес не создаётся)",
+			PreviewText(id))
+	}
+	return previewLabel("public IP", "внешний IP") + i18n.T(
+		"confirm existing floating IP or attach one if needed",
+		"подтвердить существующий floating IP или привязать адрес при необходимости")
+}
+
 // vmCostLines is the price of a VM preview with its source: the
 // price-calculation API, or the rate card — then marked as an estimate,
 // with why the API gave no price when it was asked. Without the flavor size
