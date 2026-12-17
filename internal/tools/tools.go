@@ -4918,8 +4918,15 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// A complete local receipt can otherwise make the first VM read happen
 	// after DELETE. Check the listed target before offering or using consent.
 	// A 404 alone does not override the project list or prove deletion.
+	alreadyGone := target != nil && statusGone(target.Status)
 	if target != nil && !strings.EqualFold(target.Status, "deleting") {
-		if _, err := eng.CheckedVM(ctx, target.ID); err != nil {
+		card, err := eng.CheckedVM(ctx, target.ID)
+		if err == nil && alreadyGone && (card == nil || !statusGone(card.Status) || !card.MatchesProject(projectID)) {
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.T("The VM card does not confirm the deleted state in the project list.", "Карточка ВМ не подтверждает удаление, указанное в списке проекта."),
+				i18n.T("Check the VM again before cleanup.", "Перед уборкой ещё раз проверьте состояние ВМ."))
+		}
+		if err != nil {
 			if reason := clierrors.Reason(err); reason != clierrors.CodeVMNotFound && reason != clierrors.CodeNotFound {
 				return nil, err
 			}
@@ -4930,7 +4937,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// refusal comes before the question (L3, «Риск» 43). A record of
 	// another project is the project rule's below: it names the project.
 	if vmID != "" && (target != nil || !s.projectBound) {
-		if recorded, rec := recordedVM(statePath, vmID); recorded && (rec.ProjectID == "" || rec.ProjectID == projectID) {
+		if recorded, rec := recordedVM(statePath, vmID); recorded && (rec.ProjectID == "" || projectscope.SameExactID(rec.ProjectID, projectID)) {
 			if err := eng.VisibleToThisKey(ctx, rec); err != nil {
 				if s.projectBound && clierrors.Reason(err) != clierrors.CodeAPIError {
 					return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
@@ -4943,7 +4950,6 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// but this directory still records it. The cloud confirms it is gone
 	// (404), so the record, its FIP and port rules are cleaned up as after
 	// a delete; "no VM matching" left the record for status to show forever.
-	alreadyGone := false
 	// When the target VM is absent from the project list, require both a
 	// complete list envelope (enforced above via WithCompleteList) and valid
 	// unique row IDs before treating the target as absent.
@@ -4963,7 +4969,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		recProject := rec.ProjectID
 		// A record of another project: GET /vms/{id} carries no project, so
 		// its 404 does not prove the VM is gone (ревью Fable на #81).
-		if recorded && recProject != "" && recProject != projectID {
+		if recorded && recProject != "" && !projectscope.SameExactID(recProject, projectID) {
 			return nil, clierrors.New(clierrors.CodeConfigInvalid,
 				i18n.Tf("VM %s is recorded for another project than the active one; nothing was deleted and its record is kept", "ВМ %s записана для другого проекта, не для активного; ничего не удалено, запись сохранена", vmID),
 				i18n.T("Switch to the record's project ('evo project use <id>' or CLOUDRU_PROJECT_ID) and call destroy again.", "Переключитесь на проект записи ('evo project use <id>' или CLOUDRU_PROJECT_ID) и повторите destroy."))
@@ -4977,7 +4983,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if err != nil {
 					return answered(errAnswer(err, map[string]any{stateReadErrorField: true}), true), nil
 				}
-				if engine.RecordedCleanupProject(sf, &rec) != projectID {
+				if !projectscope.SameExactID(engine.RecordedCleanupProject(sf, &rec), projectID) {
 					return nil, clierrors.New(clierrors.CodeConfigInvalid,
 						i18n.T("The VM is not visible and its project cannot be verified from the saved record.", "ВМ не видна, и по сохранённой записи нельзя проверить её проект."),
 						i18n.T("Ask the person to check the original project and profile. The cleanup receipt is kept.", "Попросите пользователя сверить исходные проект и профиль. Квитанция уборки сохранена."))
@@ -5195,7 +5201,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		hasResolution, otherMaker := false, false
 		for _, d := range sf.Deployments {
 			if sameResourceID(d.VMID, target.ID) {
-				if d.ProjectID != "" && d.ProjectID != projectID {
+				if d.ProjectID != "" && !projectscope.SameExactID(d.ProjectID, projectID) {
 					if s.projectBound {
 						return nil, boundDeleteNotFound("destroy", firstNonEmptyStr(vmID, name))
 					}
@@ -5212,6 +5218,16 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				otherMaker = otherMaker || d.CreatedBy.Other(eng.Maker())
 				// A record of a VM evo did not make is not destroy's (D73).
 				if err := engine.AdoptedVM(d, target); err != nil {
+					var refusal *clierrors.CLIError
+					if callerOf(ctx) != nil && stderrors.As(err, &refusal) {
+						cmd := "evo vm delete <id>"
+						if id, ok := engine.ShellQuoteCLI(d.VMID); ok {
+							cmd = "evo vm delete " + id
+						}
+						hint := i18n.Tf("Ask the owner to check the VM in evo vm list. If the owner no longer needs it, they can remove it with %s.",
+							"Попросите владельца проверить ВМ через evo vm list. Если ВМ больше не нужна, владелец может удалить её командой %s.", cmd)
+						return nil, clierrors.New(refusal.Code, refusal.Message, hint)
+					}
 					return nil, err
 				}
 				recordedHere = true
