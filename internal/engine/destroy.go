@@ -377,7 +377,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 			// record is of another project than the active one: DELETE
 			// /vms/{id} carries no project, so a key that does not see that
 			// project gets a 404 for a VM that lives on, and "already deleted"
-			// would drop the record of a billed VM (ревью Fable, A2; status and
+			// would drop the record of a billed VM (status and
 			// the MCP destroy refuse the same way).
 			var cliErr *clerrors.CLIError
 			if stderrors.As(delErr, &cliErr) && cliErr.Code == clerrors.CodeVMNotFound && otherProject {
@@ -469,7 +469,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 				// stays attached and its app may still serve. The record stays
 				// "destroying" with the FIP and the rules; nothing is released
 				// and destroy does not answer "destroyed" — a re-run finishes
-				// once the VM is gone (release audit, A-005, L-11).
+				// once the VM is gone.
 				e.Printer.StepDone(i18n.Tf("VM deletion requested (not confirmed within %s)",
 					"Удаление ВМ запрошено (подтверждения за %s не было)", t.DestroyPollTimeout))
 				stateFile.UpsertDeployment(*active)

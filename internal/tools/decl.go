@@ -129,6 +129,12 @@ type Decl struct {
 	// positive owner identity (SameMaker) before settling earlier receipts of
 	// this tool, leaving legacy records without proof for manual review.
 	SettleRequiresProvenOwner bool
+	// DurableTeardown marks teardown tools (such as stack_destroy) that manage
+	// durable settlement of earlier receipts themselves after flushing state,
+	// so failed no-mutation retries discard their temporary receipt without
+	// overwriting an earlier terminal outcome and non-durable SettleRecords is
+	// skipped.
+	DurableTeardown bool
 
 	// Created: the tool is a create, and this is what names what it makes
 	// (created.go).
@@ -590,7 +596,7 @@ var decls = map[string]Decl{
 	"stack_apply": {IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"preview", "error", "details", "outputs"}}},
 	// The job's error and the details of its steps, as in stack_apply.
 	"stack_status":  {Untrusted: untrustedAnswer{fields: []string{"error", "details", "outputs"}}, SideEffects: "advances the running stack: its next steps create the resources approved in stack_apply; on a --read-only server only shows it", IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}},
-	"stack_destroy": {Destructive: true, SettleRequiresProvenOwner: true, IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"resources"}}},
+	"stack_destroy": {Destructive: true, SettleRequiresProvenOwner: true, DurableTeardown: true, IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"resources"}}},
 }
 
 // Shared reasons for Decl.NoCompletion on reference arguments that have no

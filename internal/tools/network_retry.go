@@ -47,13 +47,25 @@ func observedDNSRecord(ctx context.Context, r *Registry, in intent.Intent) (map[
 	return row, err == nil && (row == nil || stringArg(row, "id") != "")
 }
 
+type networkListErrKey struct{}
+
+type networkListErrSlot struct {
+	reason string
+}
+
 func networkListRows(ctx context.Context, r *Registry, tool string, args map[string]any) []map[string]any {
 	c := decls[tool].Created
 	list, _ := r.Lookup(c.list)
 	text, failed := list.Handler(ctx, args)
+	if failed {
+		if slot, ok := ctx.Value(networkListErrKey{}).(*networkListErrSlot); ok && slot != nil {
+			slot.reason = answerReason(text)
+		}
+		return nil
+	}
 	var result map[string]json.RawMessage
 	var rows []map[string]any
-	if failed || json.Unmarshal([]byte(text), &result) != nil || json.Unmarshal(result[c.field], &rows) != nil {
+	if json.Unmarshal([]byte(text), &result) != nil || json.Unmarshal(result[c.field], &rows) != nil {
 		return nil
 	}
 	return rows

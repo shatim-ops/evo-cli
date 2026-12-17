@@ -16,8 +16,15 @@ import (
 
 var uuid = regexp.MustCompile("^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$")
 
+// NilUUID is the all-zero placeholder UUID rejected as a cloud resource ID.
+const NilUUID = "00000000-0000-0000-0000-000000000000"
+
 // IsUUID reports whether id uses the standard hyphenated UUID syntax.
 func IsUUID(id string) bool { return uuid.MatchString(id) }
+
+// IsNonZeroUUID reports whether id uses standard hyphenated UUID syntax and is
+// not the all-zero nil UUID.
+func IsNonZeroUUID(id string) bool { return IsUUID(id) && !strings.EqualFold(id, NilUUID) }
 
 // Canonical trims an identifier and folds the case of UUIDs. Other identifiers
 // (including those of embedded factories) remain case sensitive.
@@ -45,9 +52,10 @@ func SameResourceID(a, b string) bool {
 	return ca != "" && ca == cb
 }
 
-// ValidResourceID trims raw and rejects empty/blank values, control characters
-// (including newlines and Unicode line/paragraph separators), and placeholder
-// tokens ("<nil>", "null", "nil", "undefined", "!!").
+// ValidResourceID trims leading/trailing ASCII spaces and rejects empty/blank
+// values, embedded whitespace, slashes, control characters (including newlines,
+// tabs, and Unicode line/paragraph separators), the all-zero nil UUID, and
+// placeholder tokens ("<nil>", "null", "nil", "undefined", "!!").
 func ValidResourceID(raw string) (string, bool) {
 	for _, r := range raw {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
@@ -58,11 +66,26 @@ func ValidResourceID(raw string) (string, bool) {
 	if s == "" {
 		return "", false
 	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || r == '/' || r == '\\' {
+			return "", false
+		}
+	}
 	switch strings.ToLower(s) {
-	case "<nil>", "null", "nil", "undefined", "!!":
+	case "<nil>", "null", "nil", "undefined", "!!", NilUUID:
 		return "", false
 	}
 	return s, true
+}
+
+// ValidStrictResourceID enforces ValidResourceID and additionally rejects any
+// leading or trailing whitespace so malformed list rows with padded IDs fail
+// closed in doctor and stack teardown.
+func ValidStrictResourceID(raw string) (string, bool) {
+	if raw == "" || raw != strings.TrimSpace(raw) {
+		return "", false
+	}
+	return ValidResourceID(raw)
 }
 
 // Policy holds the immutable set supplied at server creation. Its zero value

@@ -86,14 +86,68 @@ func isAmbiguousMatch(err error) bool {
 // Any malformed live row (nil, non-string status/state, missing/empty/non-string
 // name), a matching row without a valid id when requireID is true, or a second
 // live match fails reconciliation so ambiguous/incomplete lists never claim uniqueness.
+// intentRowRawStatus checks that optional status/state fields are valid
+// non-placeholder strings without restricting to the closed lifecycle enum
+// (used by lostCreate so arbitrary cloud status text is surfaced and marked
+// _untrusted).
+func intentRowRawStatus(item map[string]any) (string, bool) {
+	if item == nil {
+		return "", false
+	}
+	check := func(key string) (string, bool) {
+		raw, present := item[key]
+		if !present || raw == nil {
+			return "", true
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return "", false
+		}
+		if s == "" {
+			return "", true
+		}
+		clean := strings.TrimSpace(s)
+		if clean == "" {
+			return "", false
+		}
+		switch strings.ToLower(clean) {
+		case "<nil>", "null", "nil", "undefined", "!!":
+			return "", false
+		}
+		return s, true
+	}
+	statusStr, ok := check("status")
+	if !ok {
+		return "", false
+	}
+	stateStr, ok := check("state")
+	if !ok {
+		return "", false
+	}
+	return firstNonEmptyStr(statusStr, stateStr), true
+}
+
 func uniqueLiveMatch(items []map[string]any, name string, requireID bool) (map[string]any, error) {
+	return uniqueLiveMatchMode(items, name, requireID, true)
+}
+
+func uniqueLiveMatchMode(items []map[string]any, name string, requireID, strictStatus bool) (map[string]any, error) {
 	var match map[string]any
 	var missingID bool
+	seenIDs := make(map[string]bool, len(items))
 	for _, row := range items {
 		if row == nil {
 			return nil, pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))
 		}
-		st, stOK := intentRowStatus(row)
+		var (
+			st   string
+			stOK bool
+		)
+		if strictStatus {
+			st, stOK = intentRowStatus(row)
+		} else {
+			st, stOK = intentRowRawStatus(row)
+		}
 		if !stOK {
 			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
 		}
@@ -105,13 +159,19 @@ func uniqueLiveMatch(items []map[string]any, name string, requireID bool) (map[s
 		if !hasName || !nameOK || strings.TrimSpace(nameStr) == "" {
 			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
 		}
-		if nameStr != name {
-			continue
-		}
 		if requireID {
-			if _, ok := intentRowID(row); !ok {
+			if cleanID, ok := intentRowID(row); ok {
+				idKey := canonicalResourceIDKey(cleanID)
+				if seenIDs[idKey] {
+					return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list returned duplicate live resource IDs", "список вернул дублирующиеся ID действующих ресурсов"))}
+				}
+				seenIDs[idKey] = true
+			} else if nameStr == name {
 				missingID = true
 			}
+		}
+		if nameStr != name {
+			continue
 		}
 		if match != nil {
 			return nil, ambiguousMatchError{pager.Incomplete(i18n.T("the list does not identify a unique live resource for this target", "список не позволяет однозначно определить действующий ресурс для этой цели"))}
@@ -244,7 +304,7 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	var ok bool
 	if err == nil {
 		var match map[string]any
-		match, err = uniqueLiveMatch(items, name, c.arg == "")
+		match, err = uniqueLiveMatchMode(items, name, c.arg == "", false)
 		if isAmbiguousMatch(err) {
 			noteStepAmbiguous(ctx)
 		}

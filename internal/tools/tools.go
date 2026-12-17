@@ -4216,7 +4216,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		// An address found only on a VM this directory did not record is
 		// released only when a single bound floating IP UUID is proven evo's
 		// with no conflicting UUID on the same external IP; any user address
-		// or conflicting UUID pair stays kept (release QA, B-lifecycle 5).
+		// or conflicting UUID pair stays kept.
 		if addr != "" && !recordedHere && !explicitRelease && releaseIP {
 			fips, e := listFIPs()
 			if e != nil {

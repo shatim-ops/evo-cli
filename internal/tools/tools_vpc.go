@@ -46,7 +46,14 @@ func (s *Registry) handleVpcList(ctx context.Context, args map[string]any) (stri
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, m := range items {
-		out = append(out, map[string]any{"id": m["id"], "name": m["name"], "default": m["default"], "type": m["type"]})
+		row := map[string]any{"id": m["id"], "name": m["name"], "default": m["default"], "type": m["type"]}
+		if st, ok := m["status"]; ok {
+			row["status"] = st
+		}
+		if st, ok := m["state"]; ok {
+			row["state"] = st
+		}
+		out = append(out, row)
 	}
 	return toJSON(map[string]any{"vpcs": out}), false
 }

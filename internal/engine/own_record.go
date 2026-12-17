@@ -52,7 +52,7 @@ var ErrVMListUnconfirmed error = vmListUnconfirmedError{}
 // names it).
 func (e *Engine) checkedRecord(ctx context.Context, rec state.DeploymentRecord) (vm *provision.VM, vmGone, listContradictedGet bool, passed, err error) {
 	// A record another key made is read whatever its age: its 404 is no
-	// proof the VM is gone (L3, «Риск» 43). A record already in destroying
+	// proof the VM is gone. A record already in destroying
 	// status is also verified regardless of CreatedAt so retries confirm VM
 	// absence before sending another DELETE.
 	other := rec.CreatedBy.Other(e.Maker())

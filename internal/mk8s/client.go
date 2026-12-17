@@ -20,7 +20,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -317,30 +316,38 @@ func (c *Client) GetCluster(ctx context.Context, id string) (map[string]any, err
 }
 
 // parseCreateOperation decodes an async create operation response. Both HTTP
-// 200 and HTTP 202 are accepted; HTTP 202 requires a valid UUID operation ID
-// with done=false and no error payload (resourceId may be absent), while any
-// unsupported 202 shape returns an APIError (non-refusal) so callers preserve
-// unknown-outcome retry protection.
+// 200 and HTTP 202 are accepted; HTTP 202 requires a valid non-zero UUID
+// operation ID, an explicit JSON "done": false boolean (never omitted or null),
+// and no error payload. resourceId is validated separately from the operation
+// ID: an invalid resourceId is never persisted as a created resource ID, while
+// a valid UUID resourceId or omitted resourceId continues to be accepted.
 func (c *Client) parseCreateOperation(st int, data []byte) (*Operation, error) {
 	if st != http.StatusOK && st != http.StatusAccepted {
 		return nil, c.apiError(st, data)
 	}
-	var op Operation
-	if err := json.Unmarshal(data, &op); err != nil {
+	var wire struct {
+		Operation
+		Done *bool `json:"done"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		if st == http.StatusAccepted {
 			return nil, c.apiError(st, data)
 		}
 		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
 	}
+	op := wire.Operation
+	if wire.Done != nil {
+		op.Done = *wire.Done
+	}
 	if st == http.StatusAccepted {
-		id := strings.TrimSpace(op.ID)
 		errPayload := bytes.TrimSpace(op.Error)
 		hasErr := len(errPayload) > 0 && string(errPayload) != "null"
-		if !projectscope.IsUUID(id) || op.Done || hasErr {
+		if !projectscope.IsNonZeroUUID(op.ID) || wire.Done == nil || *wire.Done || hasErr {
 			return nil, c.apiError(st, data)
 		}
-		op.ID = id
-		op.ResourceID = strings.TrimSpace(op.ResourceID)
+		if op.ResourceID != "" && !projectscope.IsNonZeroUUID(op.ResourceID) {
+			op.ResourceID = ""
+		}
 	}
 	return &op, nil
 }

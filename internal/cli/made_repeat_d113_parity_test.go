@@ -18,6 +18,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/mcp"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
@@ -33,6 +34,9 @@ import (
 //   - done=true + complete list confirms absence -> file retired, new POST sent (2 POSTs)
 //   - direct list-by-id confirms absence (subnet_create) -> file retired, new POST sent (2 POSTs)
 func TestMadeRepeat_PastMaxAge_D113Matrix_CLIAndMCP(t *testing.T) {
+	prevBackoff := httpretry.DefaultBackoff
+	httpretry.DefaultBackoff = time.Millisecond
+	t.Cleanup(func() { httpretry.DefaultBackoff = prevBackoff })
 	const (
 		zoneID = "00000019-3333-4333-8333-000000000001"
 		opID   = "00000019-3333-4333-8333-000000000002"

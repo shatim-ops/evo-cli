@@ -372,7 +372,7 @@ func TestMadeEnded(t *testing.T) {
 	}
 	// A list that did not answer tells nothing of the resource: a done
 	// operation or NOT_FOUND operation past the grace does not end the create
-	// («Риск», 405, У1; D113).
+	// (D113).
 	if madeEnded(`{"id":"op-1","done":true}`, false, madeListGrace*2, true, false) {
 		t.Error("a done operation ends the create though the list was not read")
 	}

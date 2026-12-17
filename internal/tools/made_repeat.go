@@ -182,12 +182,82 @@ func madeKey(tool string, canon []byte, name, target string) string {
 	if cp := canonicalParent(target); cp != "" {
 		target = cp
 	}
+	return madeKeyRaw(tool, canon, name, target)
+}
+
+func madeKeyRaw(tool string, canon []byte, name, target string) string {
 	h := sha256.New()
 	for _, part := range [][]byte{[]byte(tool), canon, []byte(name), []byte(target)} {
 		h.Write(part)
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil)[:12]) + ".json"
+}
+
+// legacyMadeKeys returns distinct pre-canonicalization made/ keys (preserving
+// raw UUID casing and optional uppercase UUID variants for ID arguments) so
+// receipts written before UUID canonicalization remain discoverable after
+// upgrade while keeping opaque non-UUID arguments strictly case-sensitive.
+func (r *Registry) legacyMadeKeys(tool string, args map[string]any, name, target string, extra ...string) []string {
+	t, _ := r.Lookup(tool)
+	var keys []string
+	addKey := func(k string) {
+		if k != "" && !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	rawCanon := r.canonArgsRawUUIDs(tool, args, extra...)
+	addKey(madeKeyRaw(tool, rawCanon, name, target))
+	addKey(madeKey(tool, rawCanon, name, target))
+
+	// Collect UUID-valued ID arguments (and UUID parent target) so a receipt
+	// written with uppercase UUIDs before upgrade is still found if the caller
+	// repeats with lowercase UUIDs (or mixed combinations across up to 4 UUIDs).
+	cleanArgs := withoutConsent(args)
+	var uuidArgNames []string
+	for k, v := range cleanArgs {
+		if waitArgs[k] || t.CLI.SecretFiles[k] {
+			continue
+		}
+		if sv, ok := v.(string); ok && isToolIDArg(t.Decl, k) && projectscope.IsUUID(normalizeDeleteSelector(tool, k, sv)) {
+			uuidArgNames = append(uuidArgNames, k)
+		}
+	}
+	slices.Sort(uuidArgNames)
+	targetArg, targetVal, hasTargetUUID := strings.Cut(target, "=")
+	if !hasTargetUUID || !projectscope.IsUUID(strings.TrimSpace(targetVal)) {
+		hasTargetUUID = false
+	}
+	totalBits := len(uuidArgNames)
+	if hasTargetUUID {
+		totalBits++
+	}
+	if totalBits > 0 && totalBits <= 4 {
+		limit := 1 << totalBits
+		for mask := 0; mask < limit; mask++ {
+			variantArgs := maps.Clone(cleanArgs)
+			for i, k := range uuidArgNames {
+				sv := normalizeDeleteSelector(tool, k, cleanArgs[k].(string))
+				if (mask & (1 << i)) != 0 {
+					variantArgs[k] = strings.ToUpper(sv)
+				} else {
+					variantArgs[k] = strings.ToLower(sv)
+				}
+			}
+			variantTarget := target
+			if hasTargetUUID {
+				tv := strings.TrimSpace(targetVal)
+				if (mask & (1 << len(uuidArgNames))) != 0 {
+					variantTarget = targetArg + "=" + strings.ToUpper(tv)
+				} else {
+					variantTarget = targetArg + "=" + strings.ToLower(tv)
+				}
+			}
+			vc := r.canonArgsRawUUIDs(tool, variantArgs, extra...)
+			addKey(madeKeyRaw(tool, vc, name, variantTarget))
+		}
+	}
+	return keys
 }
 
 // hasDisallowedReceiptIDRune reports whether s contains any ASCII/Unicode
@@ -221,6 +291,21 @@ func madeReceiptID(tool, raw string) string {
 		}
 		return id
 	case "snat_create":
+		return raw
+	case "secret_create":
+		// Secret Manager secrets are keyed by path (which legitimately contains '/').
+		if raw == "" || hasDisallowedReceiptIDRune(raw) {
+			return ""
+		}
+		for _, r := range raw {
+			if unicode.IsSpace(r) {
+				return ""
+			}
+		}
+		switch strings.ToLower(raw) {
+		case "<nil>", "null", "nil", "undefined", "!!":
+			return ""
+		}
 		return raw
 	default:
 		if hasDisallowedReceiptIDRune(raw) {
@@ -352,10 +437,10 @@ func asyncCreateOperation(tool string) string {
 // or — past madeListGrace — a complete read by id lists none of it, the read of
 // the operation (op) does not find it, or the operation is done and the
 // list before the step was read (listRead) and does not show it: made,
-// then gone (A19-8, #2428). A list that did not answer or was incomplete tells
-// nothing of the resource: the file stays («Риск», conclusion 405, У1; D113).
+// then gone. A list that did not answer or was incomplete tells
+// nothing of the resource: the file stays (D113).
 // An operation not found sooner is one the platform does not show yet, not a
-// resource gone: it goes on, as a list that lags («Риск», conclusion 310, У1).
+// resource gone: it goes on, as a list that lags.
 // A read that fails otherwise tells nothing.
 func madeEnded(read string, isErr bool, age time.Duration, op, listRead bool) bool {
 	if isErr {
@@ -779,7 +864,8 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 		}
 	}
 	in := intent.Intent{Tool: mc.Tool, Name: mc.Name, Target: mc.Target, ProjectID: mc.ProjectID}
-	projectCtx := pager.WithStrictEmpty(withCallProject(ctx, mc.ProjectID))
+	listErrSlot := &networkListErrSlot{}
+	projectCtx := context.WithValue(pager.WithStrictEmpty(withCallProject(ctx, mc.ProjectID)), networkListErrKey{}, listErrSlot)
 	readStarted := clock.Now()
 	row, complete := everySendIsAChange[mc.Tool].observe(projectCtx, r, in)
 	id := stringArg(row, "id")
@@ -807,6 +893,10 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 		args["zone_id"] = strings.TrimPrefix(mc.Target, "zone_id=")
 	case "vpc_route_create":
 		args["vpc_id"] = strings.TrimPrefix(mc.Target, "vpc_id=")
+	case "snat_create":
+		if mc.Next == next && len(mc.NextArgs) > 0 {
+			args = withoutConsent(mc.NextArgs)
+		}
 	}
 	out := map[string]any{}
 	ref := map[string]any{"tool": mc.Tool, "started_at": mc.StartedAt.UTC().Format(time.RFC3339)}
@@ -854,6 +944,12 @@ func (r *Registry) acceptedNetworkStop(ctx context.Context, createArgs map[strin
 	out["status"] = "waiting"
 	out["message"] = i18n.T("The cloud accepted the earlier create (see repeat_of). Read its progress before making any change.",
 		"Облако приняло предыдущий запрос создания (см. repeat_of). Прежде чем продолжить, проверьте его результат.")
+	if mc.Tool == "snat_create" && listErrSlot.reason == clierrors.CodeNotFound {
+		out["note"] = i18n.Tf("Reading %s returned not found; whether the earlier resource exists is uncertain — check %s again before creating anew.",
+			"Чтение %s вернуло 404 (not found); существование ранее созданного ресурса не подтверждено — проверьте %s снова перед повторным созданием.",
+			next, next)
+		out["resource_status_error"] = clierrors.CodeNotFound
+	}
 	out["repeat_of"] = ref
 	nextStep(out, next, args)
 	return toJSON(out), nil, false
@@ -1471,10 +1567,36 @@ func (r *Registry) repeatOfMadeLocked(ctx context.Context, name string, args map
 	}
 	key := madeKey(name, canon, resource, madeTarget)
 	mc, file, raw, uncertain, readErr := r.findMade(ctx, subRoot, MadeDir(root), name, key, project, eng, entries)
-	if file == "" && !uncertain && readErr == nil && resolvedDefaultVPC {
-		legacyKey := madeKey(name, r.canonArgs(name, args), resource, target)
-		if legacyKey != key {
-			mc, file, raw, uncertain, readErr = r.findMade(ctx, subRoot, MadeDir(root), name, legacyKey, project, eng, entries)
+	if file == "" && !uncertain && readErr == nil {
+		present := make(map[string]struct{}, len(entries))
+		for _, entry := range entries {
+			present[entry.Name()] = struct{}{}
+		}
+		var fallbackKeys []string
+		addFallback := func(k string) {
+			if k != "" && k != key && !slices.Contains(fallbackKeys, k) {
+				fallbackKeys = append(fallbackKeys, k)
+			}
+		}
+		if resolvedDefaultVPC {
+			addFallback(madeKey(name, r.canonArgs(name, args), resource, target))
+		}
+		for _, k := range r.legacyMadeKeys(name, args, resource, target) {
+			addFallback(k)
+		}
+		for _, candKey := range fallbackKeys {
+			_, hasDirect := present[candKey]
+			hasScoped := false
+			if project != "" {
+				_, hasScoped = present[projectMadeKey(candKey, project)]
+			}
+			if !hasDirect && !hasScoped && (project != "" || r.projectBound) {
+				continue
+			}
+			mc, file, raw, uncertain, readErr = r.findMade(ctx, subRoot, MadeDir(root), name, candKey, project, eng, entries)
+			if file != "" || uncertain || readErr != nil {
+				break
+			}
 		}
 	}
 	if readErr != nil {

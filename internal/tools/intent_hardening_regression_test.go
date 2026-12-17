@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,13 +13,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/config"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/stack"
@@ -1236,5 +1240,429 @@ func TestStackDestroy_PreservesS3DeleteMarkerWarning(t *testing.T) {
 	againOut, againText, againErr := callNamed(t, r, "stack_destroy", map[string]any{"job_id": job.ID, "confirmed": true})
 	if againErr || againOut["status"] != "already_destroyed" || againOut["delete_marker"] != true {
 		t.Fatalf("already_destroyed lost delete_marker warning: err=%v text=%s", againErr, againText)
+	}
+}
+
+// Legacy made/ receipts saved with non-canonical (uppercase) UUID argument keys
+// must still be discovered after upgrading, and disk_create must canonicalize
+// UUID zone/disk_type arguments while keeping opaque non-UUID values case-sensitive.
+func TestMadeRepeat_LegacyKeyCompatibilityAndDiskUUIDArgs(t *testing.T) {
+	const (
+		subnetLower = "00000019-9500-4500-8500-0000000000ab"
+		subnetUpper = "00000019-9500-4500-8500-0000000000AB"
+		saID        = "00000019-9500-4500-8500-0000000000cd"
+		opID        = "00000019-9500-4500-8500-0000000000ef"
+		zoneLower   = "00000019-9500-4500-8500-0000000000aa"
+		zoneUpper   = "00000019-9500-4500-8500-0000000000AA"
+		dtLower     = "00000019-9500-4500-8500-0000000000bb"
+		dtUpper     = "00000019-9500-4500-8500-0000000000BB"
+		diskID      = "00000019-9500-4500-8500-0000000000dd"
+	)
+
+	t.Run("legacy_k8s_create_uppercase_subnet_key_discovered", func(t *testing.T) {
+		for _, repeatSubnet := range []string{subnetUpper, subnetLower} {
+			t.Run(repeatSubnet, func(t *testing.T) {
+				var posts, opGets atomic.Int32
+				api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					switch {
+					case req.Method == http.MethodGet && req.URL.Path == "/v3/clusters":
+						_, _ = io.WriteString(rec, `{"clusters":[]}`)
+					case req.Method == http.MethodGet && req.URL.Path == "/v3/operations/"+opID:
+						opGets.Add(1)
+						fmt.Fprintf(rec, `{"id":%q,"done":false}`, opID)
+					case req.Method == http.MethodPost && req.URL.Path == "/v3/clusters":
+						posts.Add(1)
+						fmt.Fprintf(rec, `{"id":%q,"done":false}`, opID)
+					default:
+						http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+					}
+					return rec.Result(), nil
+				})
+				r := waitingRegistry(t, api)
+				root, _ := r.stateDir()
+				eng, _ := r.newEngine(nil)
+
+				// Write a made receipt using the pre-canonicalization key format (uppercase UUIDs preserved).
+				oldArgs := map[string]any{
+					"name":          "legacy-k8s",
+					"subnet_id":     subnetUpper,
+					"cluster_sa_id": saID,
+					"zone":          "ru.AZ-1",
+					"confirmed":     true,
+				}
+				legacyCanon := r.canonArgsRawUUIDs("k8s_create", oldArgs)
+				legacyKey := madeKeyRaw("k8s_create", legacyCanon, "legacy-k8s", "")
+				mc := madeCall{
+					Tool:           "k8s_create",
+					Name:           "legacy-k8s",
+					ProjectID:      raProject,
+					Key:            eng.Maker(),
+					KeyFingerprint: makerFingerprint(eng),
+					OperationID:    opID,
+					Next:           "k8s_operation",
+					NextArgs:       map[string]any{"operation_id": opID},
+					StartedAt:      clock.Now(),
+				}
+				if !r.saveMade(MadeDir(root), legacyKey, mc, eng) {
+					t.Fatal("failed to persist legacy made receipt")
+				}
+
+				repeatArgs := map[string]any{
+					"name":          "legacy-k8s",
+					"subnet_id":     repeatSubnet,
+					"cluster_sa_id": saID,
+					"zone":          "ru.AZ-1",
+					"confirmed":     true,
+				}
+				m, text, isErr := callNamed(t, r, "k8s_create", repeatArgs)
+				if isErr || m["status"] != "waiting" || m["repeat_of"] == nil {
+					t.Fatalf("repeat want waiting+repeat_of, got err=%v text=%s", isErr, text)
+				}
+				if posts.Load() != 0 {
+					t.Fatalf("legacy made receipt missed: sent %d new POSTs", posts.Load())
+				}
+				if opGets.Load() != 1 {
+					t.Fatalf("expected 1 operation GET, got %d", opGets.Load())
+				}
+				entries, err := os.ReadDir(MadeDir(root))
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("expected 1 receipt preserved, got err=%v count=%d", err, len(entries))
+				}
+			})
+		}
+	})
+
+	t.Run("disk_create_uuid_zone_and_disk_type_canonicalized_while_opaque_case_preserved", func(t *testing.T) {
+		r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: raProject, KeyID: "k-1", Secret: "s"})
+		eng, _ := r.newEngine(nil)
+
+		lowerArgs := map[string]any{"name": "demo", "size_gb": float64(10), "zone": zoneLower, "disk_type": dtLower, "confirmed": true}
+		upperArgs := map[string]any{"name": "demo", "size_gb": float64(10), "zone": zoneUpper, "disk_type": dtUpper, "confirmed": true}
+		if !bytes.Equal(r.canonArgs("disk_create", lowerArgs), r.canonArgs("disk_create", upperArgs)) {
+			t.Fatalf("UUID zone/disk_type should share canonical args: %s vs %s", r.canonArgs("disk_create", lowerArgs), r.canonArgs("disk_create", upperArgs))
+		}
+		opaqueLower := map[string]any{"name": "demo", "size_gb": float64(10), "zone": "ru.az-1", "disk_type": "ssd-fast", "confirmed": true}
+		opaqueUpper := map[string]any{"name": "demo", "size_gb": float64(10), "zone": "RU.AZ-1", "disk_type": "SSD-FAST", "confirmed": true}
+		if bytes.Equal(r.canonArgs("disk_create", opaqueLower), r.canonArgs("disk_create", opaqueUpper)) {
+			t.Fatalf("opaque non-UUID zone/disk_type must preserve case sensitivity: %s", r.canonArgs("disk_create", opaqueLower))
+		}
+
+		for _, mode := range []string{"empty_list", "list_404"} {
+			t.Run(mode, func(t *testing.T) {
+				r2, root2 := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: raProject, KeyID: "k-1", Secret: "s"})
+				eng2, _ := r2.newEngine(nil)
+				rec := intent.Intent{
+					Tool: "disk_create", Name: "demo", ProjectID: raProject,
+					Key: eng2.Maker(), KeyFingerprint: makerFingerprint(eng2),
+					Canon: r2.canonArgs("disk_create", lowerArgs),
+				}
+				ans := fmt.Sprintf(`{"status":"creating","disk":{"id":%q},"next_tool":"disk_list","next_args":{"ids":[%q]}}`, diskID, diskID)
+				if !r2.rememberMade(rec, lowerArgs, ans, eng2) {
+					t.Fatal("rememberMade failed")
+				}
+				r2.Wrap("disk_list", func(Handler) Handler {
+					return func(context.Context, map[string]any) (string, bool) {
+						if mode == "list_404" {
+							return `{"status":"error","reason":"NOT_FOUND","error":"404"}`, true
+						}
+						return `{"disks":[],"count":0,"total":0}`, false
+					}
+				})
+				m, text, isErr := callNamed(t, r2, "disk_create", upperArgs)
+				if isErr || m["status"] != "waiting" || m["repeat_of"] == nil {
+					t.Fatalf("%s: repeat with uppercase zone/disk_type want waiting+repeat_of, got err=%v text=%s", mode, isErr, text)
+				}
+				if mode == "list_404" && m["resource_status_error"] != clierrors.CodeNotFound {
+					t.Fatalf("list_404 missing resource_status_error=NOT_FOUND: %s", text)
+				}
+				entries, err := os.ReadDir(MadeDir(root2))
+				if err != nil || len(entries) != 1 {
+					t.Fatalf("expected 1 receipt, got err=%v count=%d", err, len(entries))
+				}
+			})
+		}
+		_ = root
+		_ = eng
+	})
+}
+
+// Strict VM ID/state validation and global canonical ID uniqueness across all
+// live rows in stack_destroy (in both row orders), plus strict ID/status checks
+// in doctor for disk_create and vpc_create across two consecutive calls.
+func TestStrictIDStateAndDuplicateIDValidation_StackAndDoctor(t *testing.T) {
+	const (
+		proj    = "00000019-9600-4600-8600-000000000001"
+		vmLower = "00000019-9600-4600-8600-0000000000aa"
+		vmUpper = "00000019-9600-4600-8600-0000000000AA"
+		nilUUID = "00000000-0000-0000-0000-000000000000"
+	)
+
+	stackCases := []struct {
+		name    string
+		vmsJSON string
+	}{
+		{
+			name:    "dup_id_foreign_first",
+			vmsJSON: `{"vms":[{"id":"` + vmUpper + `","name":"other","state":"running","created_time":"2026-12-16T12:01:00Z"},{"id":"` + vmLower + `","name":"alpha","state":"running","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "dup_id_target_first",
+			vmsJSON: `{"vms":[{"id":"` + vmLower + `","name":"alpha","state":"running","created_time":"2026-12-16T12:01:00Z"},{"id":"` + vmUpper + `","name":"other","state":"running","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "invalid_state_question_marks",
+			vmsJSON: `{"vms":[{"id":"` + vmLower + `","name":"alpha","state":"???","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "invalid_state_xyz",
+			vmsJSON: `{"vms":[{"id":"` + vmLower + `","name":"alpha","state":"xyz","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "invalid_state_with_space",
+			vmsJSON: `{"vms":[{"id":"` + vmLower + `","name":"alpha","state":"bad status","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "invalid_id_with_space",
+			vmsJSON: `{"vms":[{"id":"bad id","name":"alpha","state":"running","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "invalid_id_with_slash",
+			vmsJSON: `{"vms":[{"id":"bad/id","name":"alpha","state":"running","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "padded_uuid_id",
+			vmsJSON: `{"vms":[{"id":" ` + vmLower + ` ","name":"alpha","state":"running","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+		{
+			name:    "nil_uuid_id",
+			vmsJSON: `{"vms":[{"id":"` + nilUUID + `","name":"alpha","state":"running","created_time":"2026-12-16T12:01:00Z"}]}`,
+		},
+	}
+
+	for i, tc := range stackCases {
+		t.Run("stack_destroy/"+tc.name, func(t *testing.T) {
+			stackHome(t)
+			r, _ := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: proj, KeyID: "k-1", Secret: "s"})
+			r.Wrap("vm_list", func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) { return tc.vmsJSON, false }
+			})
+			var deletes atomic.Int32
+			r.Wrap("destroy", func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) {
+					deletes.Add(1)
+					return `{"status":"deleted"}`, false
+				}
+			})
+			job := &stack.Job{
+				ID:        fmt.Sprintf("stk-00000096%02x", i),
+				ProjectID: proj,
+				Status:    "failed",
+				Outputs:   map[string]string{},
+				Steps: []*stack.Step{{
+					Key:            "vm:0",
+					Tool:           "provision",
+					Args:           map[string]any{"name": "alpha"},
+					Status:         "running",
+					StartedAt:      time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC),
+					UnknownOutcome: true,
+				}},
+			}
+			if err := job.Save(); err != nil {
+				t.Fatal(err)
+			}
+			out, text, isErr := callNamed(t, r, "stack_destroy", map[string]any{"job_id": job.ID, "confirmed": true})
+			if !isErr || out["status"] != "destroy_failed" {
+				t.Fatalf("%s: expected destroy_failed, got isErr=%v text=%s", tc.name, isErr, text)
+			}
+			if deletes.Load() != 0 {
+				t.Fatalf("%s: expected 0 DELETEs, got %d", tc.name, deletes.Load())
+			}
+			reloaded, err := stack.LoadJob(job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Steps[0].ResourceID != "" || reloaded.Outputs["vm:0"] != "" || !reloaded.Steps[0].AmbiguousOutcome {
+				t.Fatalf("%s: step must not adopt bad/duplicate ID: %+v outputs=%v", tc.name, reloaded.Steps[0], reloaded.Outputs)
+			}
+		})
+	}
+
+	doctorCases := []struct {
+		name     string
+		tool     string
+		listTool string
+		reply    string
+	}{
+		{"disk_bad_id", "disk_create", "disk_list", `{"disks":[{"id":"bad id","name":"alpha","state":"available"}]}`},
+		{"disk_slash_id", "disk_create", "disk_list", `{"disks":[{"id":"bad/id","name":"alpha","state":"available"}]}`},
+		{"disk_nil_uuid", "disk_create", "disk_list", `{"disks":[{"id":"` + nilUUID + `","name":"alpha","state":"available"}]}`},
+		{"disk_padded_uuid", "disk_create", "disk_list", `{"disks":[{"id":" ` + vmLower + ` ","name":"alpha","state":"available"}]}`},
+		{"disk_empty_state", "disk_create", "disk_list", `{"disks":[{"id":"` + vmLower + `","name":"alpha","state":""}]}`},
+		{"disk_null_state", "disk_create", "disk_list", `{"disks":[{"id":"` + vmLower + `","name":"alpha","state":null}]}`},
+		{"disk_unknown_state", "disk_create", "disk_list", `{"disks":[{"id":"` + vmLower + `","name":"alpha","state":"???"}]}`},
+		{"vpc_bad_id", "vpc_create", "vpc_list", `{"vpcs":[{"id":"bad id","name":"alpha"}]}`},
+		{"vpc_unknown_status", "vpc_create", "vpc_list", `{"vpcs":[{"id":"` + vmLower + `","name":"alpha","status":"???"}]}`},
+		{"vpc_empty_status", "vpc_create", "vpc_list", `{"vpcs":[{"id":"` + vmLower + `","name":"alpha","status":""}]}`},
+	}
+
+	for _, tc := range doctorCases {
+		t.Run("doctor/"+tc.name, func(t *testing.T) {
+			r, root := targetRegistryWith(t, &goneCloud{}, config.Config{ProjectID: proj, KeyID: "k-1", Secret: "s"})
+			r.Wrap(tc.listTool, func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) { return tc.reply, false }
+			})
+			eng, _ := r.newEngine(nil)
+			dir := intent.Dir(root)
+			if _, err := intent.Open(dir, intent.Intent{
+				Tool: tc.tool, Name: "alpha", ProjectID: proj,
+				Key: eng.Maker(), KeyFingerprint: makerFingerprint(eng),
+				PID: exitedPID(t), StartedAt: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC),
+				Sent: true, Ended: true, Counts: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for attempt := 1; attempt <= 2; attempt++ {
+				checks, _ := r.doctorRecords(context.Background(), root, eng, proj)
+				sawWarn := false
+				for _, chk := range checks {
+					if chk.Name == "pending operation" && chk.Status == CheckWarn {
+						sawWarn = true
+					}
+					if chk.Name == "pending operation" && chk.Status == CheckOK {
+						t.Fatalf("%s attempt %d: doctor must not mark damaged row OK: %+v", tc.name, attempt, chk)
+					}
+				}
+				if !sawWarn {
+					t.Fatalf("%s attempt %d: expected pending operation warn check, got %+v", tc.name, attempt, checks)
+				}
+				if left := intent.Pending(dir); len(left) != 1 {
+					t.Fatalf("%s attempt %d: receipt must stay open, left=%d", tc.name, attempt, len(left))
+				}
+			}
+		})
+	}
+}
+
+// HTTP 202 on k8s_create and k8s_add_nodepool must require explicit done=false
+// (rejecting omitted/null done with API_ERROR + open receipt) and must never
+// persist an invalid resourceId ("bad id") in the receipt or journal.
+func TestK8sHTTP202_StrictDoneAndInvalidResourceID(t *testing.T) {
+	const (
+		clusterID = "00000019-9700-4700-8700-000000000011"
+		opID      = "00000019-9700-4700-8700-000000000033"
+		subnetID  = "00000019-9700-4700-8700-000000000044"
+		sgID      = "00000019-9700-4700-8700-000000000055"
+		saID      = "00000019-9700-4700-8700-000000000056"
+		flavorID  = "00000019-9700-4700-8700-000000000066"
+		zoneUUID  = "00000019-9700-4700-8700-000000000077"
+	)
+
+	makeAPI := func(postBody string, posts, opGets *atomic.Int32) roundTripFunc {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/v3/clusters":
+				_, _ = io.WriteString(rec, `{"clusters":[]}`)
+			case req.Method == http.MethodGet && req.URL.Path == "/v3/clusters/"+clusterID:
+				fmt.Fprintf(rec, `{"id":%q,"name":"main","projectId":%q,"controlPlane":{"zones":[%q]}}`, clusterID, raProject, zoneUUID)
+			case req.Method == http.MethodGet && req.URL.Path == "/v3/nodePools":
+				_, _ = io.WriteString(rec, `{"nodePools":[]}`)
+			case req.Method == http.MethodGet && req.URL.Path == "/v3/productConfiguration":
+				fmt.Fprintf(rec, `{"defaultZone":%q,"defaultChannel":"RELEASE_CHANNEL_REGULAR","flavors":[{"flavorId":%q,"name":"mk8s-2-4","cpu":2,"ram":4}],"zones":[{"zoneId":%q,"name":"ru.AZ-1"}],"channels":[{"channel":"RELEASE_CHANNEL_REGULAR","availableVersions":["1.30"]}]}`, zoneUUID, flavorID, zoneUUID)
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/availability-zones":
+				fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"ru.AZ-1"}],"total":1}`, zoneUUID)
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/subnets":
+				fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"sub-1","availability_zone":{"id":%q,"name":"ru.AZ-1"}}],"total":1}`, subnetID, zoneUUID)
+			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/security-groups":
+				fmt.Fprintf(rec, `{"items":[{"id":%q,"name":"sg-1","availability_zone":{"id":%q,"name":"ru.AZ-1"}}],"total":1}`, sgID, zoneUUID)
+			case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "service-accounts"):
+				fmt.Fprintf(rec, `{"service_accounts":[{"id":%q,"name":"k8s-sa"}]}`, saID)
+			case req.Method == http.MethodPost && (req.URL.Path == "/v3/clusters" || req.URL.Path == "/v3/nodePools"):
+				posts.Add(1)
+				rec.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(rec, postBody)
+			case req.Method == http.MethodGet && req.URL.Path == "/v3/operations/"+opID:
+				opGets.Add(1)
+				fmt.Fprintf(rec, `{"id":%q,"done":false}`, opID)
+			default:
+				http.Error(rec, `{"message":"not found"}`, http.StatusNotFound)
+			}
+			return rec.Result(), nil
+		})
+	}
+
+	for _, tool := range []string{"k8s_create", "k8s_add_nodepool"} {
+		argsFor := func() map[string]any {
+			if tool == "k8s_create" {
+				return map[string]any{"name": "k8s-strict", "subnet_id": subnetID, "cluster_sa_id": saID, "zone": "ru.AZ-1", "confirmed": true}
+			}
+			return map[string]any{"cluster_id": clusterID, "name": "workers-strict", "confirmed": true}
+		}
+
+		for _, badCase := range []struct {
+			name string
+			body string
+		}{
+			{"done_missing", fmt.Sprintf(`{"id":%q}`, opID)},
+			{"done_null", fmt.Sprintf(`{"id":%q,"done":null}`, opID)},
+		} {
+			t.Run(tool+"/"+badCase.name, func(t *testing.T) {
+				var posts, opGets atomic.Int32
+				r := waitingRegistry(t, makeAPI(badCase.body, &posts, &opGets))
+				root, _ := r.stateDir()
+				m1, text1, isErr1 := callNamed(t, r, tool, argsFor())
+				if !isErr1 || m1["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("call 1 want API_ERROR, got err=%v text=%s", isErr1, text1)
+				}
+				if len(intent.Pending(intent.Dir(root))) != 1 {
+					t.Fatalf("expected 1 open intent, got %d", len(intent.Pending(intent.Dir(root))))
+				}
+				m2, text2, isErr2 := callNamed(t, r, tool, argsFor())
+				if !isErr2 || m2["status"] != "confirmation_required" || posts.Load() != 1 {
+					t.Fatalf("call 2 want confirmation_required with 1 POST, got posts=%d err=%v text=%s", posts.Load(), isErr2, text2)
+				}
+			})
+		}
+
+		t.Run(tool+"/bad_resource_id_not_persisted", func(t *testing.T) {
+			var posts, opGets atomic.Int32
+			body := fmt.Sprintf(`{"id":%q,"done":false,"resourceId":"bad id"}`, opID)
+			r := waitingRegistry(t, makeAPI(body, &posts, &opGets))
+			root, _ := r.stateDir()
+			m1, text1, isErr1 := callNamed(t, r, tool, argsFor())
+			if isErr1 || m1["status"] != "creating" || m1["operation_id"] != opID {
+				t.Fatalf("call 1 want creating+opID, got err=%v text=%s", isErr1, text1)
+			}
+			if strings.Contains(text1, "bad id") {
+				t.Fatalf("invalid resourceId leaked into response: %s", text1)
+			}
+			entries, err := os.ReadDir(MadeDir(root))
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("expected 1 made receipt, got err=%v count=%d", err, len(entries))
+			}
+			rawMade, err := os.ReadFile(filepath.Join(MadeDir(root), entries[0].Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawMade), "bad id") {
+				t.Fatalf("invalid resourceId was persisted into made receipt: %s", rawMade)
+			}
+			j, err := history.ReadAll(history.DirOf(intent.Dir(root)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range j.Lines {
+				if strings.Contains(line.ResourceID, "bad id") {
+					t.Fatalf("invalid resourceId was persisted into journal: %+v", line)
+				}
+			}
+			m2, text2, isErr2 := callNamed(t, r, tool, argsFor())
+			if isErr2 || m2["status"] != "waiting" || m2["repeat_of"] == nil || posts.Load() != 1 || opGets.Load() != 1 {
+				t.Fatalf("repeat want waiting+repeat_of with 1 POST and 1 op GET, got posts=%d opGets=%d err=%v text=%s", posts.Load(), opGets.Load(), isErr2, text2)
+			}
+		})
 	}
 }

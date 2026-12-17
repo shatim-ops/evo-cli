@@ -213,6 +213,22 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 				return answer
 			}
 		}
+		if decls[name].DurableTeardown && isErr {
+			writes, counted := httpretry.Writes(ctx)
+			noMutation := counted && writes == 0 && !rec.Sent && !callSent(ctx)
+			if noMutation {
+				if r.hasOpenDeleteReceipt(ctx, dir, rec, eng) {
+					intent.Discard(rec)
+					return answer
+				}
+				out.Result = history.Error
+				if out.Reason == "" {
+					out.Reason = clierrors.ReasonGeneral
+				}
+				intent.Close(rec, out)
+				return answer
+			}
+		}
 		if answerStatus(answer) == "confirmation_required" {
 			if n, counted := httpretry.Writes(ctx); !counted || n == 0 {
 				// Stopped at a re-preview before any cloud write: discard the
@@ -224,8 +240,7 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 		if callerErr(ctx) != nil || answerOutcomeUnknown(answer) || (rec.AcceptedID != "" && answerAcceptedPollTimeout(answer)) {
 			// No write went out — every client of evo counts its writes,
 			// and so do kubectl, helm and ssh (httpretry.NoteWrite): the
-			// call changed nothing, whatever cut it («Риск», conclusion
-			// 187, У2). A record already marked sent (for example once a VM
+			// call changed nothing, whatever cut it. A record already marked sent (for example once a VM
 			// create was accepted) must stay open.
 			if n, counted := httpretry.Writes(ctx); counted && n == 0 && !rec.Sent {
 				out.Result = history.Error
@@ -376,7 +391,11 @@ func (r *Registry) beginIntent(ctx context.Context, name string, args map[string
 			r.settleRetainedDestroy(ctx, dir, rec, releasedIDs, answerUnknownRetainedFIPCleared(answer), settledOf(out))
 			return answer
 		}
-		intent.Close(rec, out)
+		if decls[name].DurableTeardown && !isErr && answerReason(answer) == "" && (answerStatus(answer) == "destroyed" || answerStatus(answer) == "already_destroyed") {
+			_ = intent.CloseWithDurableJournal(rec, out)
+		} else {
+			intent.Close(rec, out)
+		}
 		if !isErr && answerReason(answer) == "" {
 			retireApproved()
 		}
@@ -1367,20 +1386,59 @@ func anyListedItemHasNonEmptyStatus(items []any) bool {
 	return false
 }
 
+var knownCloudStatuses = func() map[string]bool {
+	m := map[string]bool{
+		"deleted": true, "active": true, "ready": true, "created": true,
+		"creating": true, "deleting": true, "updating": true, "running": true,
+		"stopped": true, "started": true, "starting": true, "stopping": true,
+		"rebooting": true, "deploying": true, "deployed": true, "pending": true,
+		"failed": true, "failed_create": true, "failed_delete": true,
+		"error": true, "error_creating": true, "error_deleting": true,
+		"error_updating": true, "error_suspending": true, "error_resuming": true,
+		"available": true, "in_use": true, "in-use": true, "reserved": true,
+		"attaching": true, "detaching": true, "suspended": true, "suspending": true,
+		"resuming": true, "erased": true, "erasing": true, "rolling_back": true,
+		"provisioning": true, "scaling_up": true, "scaling_down": true,
+		"upgrading": true, "editing": true, "adding": true, "completed": true,
+		"new": true, "issued": true, "issuing": true, "pending_validation": true,
+		"validation_failed": true, "expired": true, "revoked": true,
+		"enabled": true, "disabled": true, "queued": true, "saving": true,
+		"building": true, "shutoff": true, "paused": true, "rescued": true, "ok": true,
+	}
+	for _, list := range [][]string{
+		vmStates, diskStates, fipStates, networkStates, backupStates,
+		k8sStatuses, dbaasStatuses, lbStatuses, tgStatuses, arStatuses,
+		routeStatuses, pgBackupStatuses,
+	} {
+		for _, s := range list {
+			m[strings.ToLower(s)] = true
+		}
+	}
+	return m
+}()
+
 // validCloudStatus validates a non-empty cloud lifecycle status/state value:
-// it rejects whitespace-only strings and known placeholders (<nil>, null, nil,
-// undefined, !!), while preserving raw cloud status text (which answers mark
-// in _untrusted).
+// it rejects empty/whitespace-padded strings, spaces, control characters,
+// placeholders (<nil>, null, nil, undefined, !!), and unrecognized status
+// tokens outside the known cloud lifecycle set, while preserving the original
+// raw status casing.
 func validCloudStatus(raw string) (string, bool) {
-	clean := strings.TrimSpace(raw)
-	if clean == "" {
+	if raw == "" {
 		return "", false
 	}
-	switch strings.ToLower(clean) {
-	case "<nil>", "null", "nil", "undefined", "!!":
+	if _, ok := projectscope.ValidStrictResourceID(raw); !ok {
 		return "", false
 	}
-	return raw, true
+	lower := strings.ToLower(raw)
+	if knownCloudStatuses[lower] {
+		return raw, true
+	}
+	for _, prefix := range []string{"state_", "status_", "object_status_", "nlb_status_", "target_group_status_", "route_status_", "backup_status_"} {
+		if trimmed, ok := strings.CutPrefix(lower, prefix); ok && knownCloudStatuses[trimmed] {
+			return raw, true
+		}
+	}
+	return "", false
 }
 
 // intentRowStatus validates optional status/state fields on a list row.
@@ -1466,7 +1524,7 @@ func intentRowID(item map[string]any) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return validCloudID(s)
+	return projectscope.ValidStrictResourceID(s)
 }
 
 func intentRowHasValidName(tool string, item map[string]any) bool {
@@ -1829,6 +1887,11 @@ func answerSettlesEarlier(tool, answer string, out history.Outcome) bool {
 	if out.CleanupPending {
 		return false
 	}
+	if decls[tool].DurableTeardown {
+		// Earlier teardown receipts are closed strictly by the tool's durable
+		// settlement path after flushing job state and journal durability.
+		return false
+	}
 	reason := answerReason(answer)
 	if _, isDelete := deleteOf(tool); isDelete {
 		if reason != "" {
@@ -1839,6 +1902,9 @@ func answerSettlesEarlier(tool, answer string, out history.Outcome) bool {
 			return false
 		}
 		return true
+	}
+	if _, isCreate := createdOf(tool); isCreate && (reason == clierrors.CodeUsage || out.Result == history.Error) {
+		return false
 	}
 	return !refusedTheCall[reason]
 }
@@ -2261,10 +2327,23 @@ func sameIntentTarget(tool, a, b string) bool {
 // calls that differ only in it are one call, as they were before the
 // print («Риск», conclusion 177, У4).
 func isToolIDArg(d Decl, arg string) bool {
-	if arg == "project_id" {
+	switch arg {
+	case "project_id", "zone", "availability_zone", "availability_zone_id",
+		"disk_type", "disk_type_id", "flavor", "flavor_id",
+		"security_group", "security_group_id", "subnet", "subnet_id",
+		"vpc", "vpc_id", "image", "image_id", "cluster", "cluster_id":
 		return true
 	}
-	return slices.ContainsFunc(d.IDArgs, func(a idArg) bool { return a.name == arg })
+	if strings.HasSuffix(arg, "_id") || strings.HasSuffix(arg, "_ids") {
+		return true
+	}
+	if slices.ContainsFunc(d.IDArgs, func(a idArg) bool { return a.name == arg }) {
+		return true
+	}
+	if slices.Contains(d.Place, arg) || slices.Contains(d.Choice, arg) {
+		return true
+	}
+	return slices.ContainsFunc(d.RefArgs, func(a nameRef) bool { return a.arg == arg })
 }
 
 func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) []byte {
@@ -2272,12 +2351,35 @@ func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) 
 	sig := make(map[string]any, len(args)+len(extra)/2)
 	for k, v := range args {
 		if k != "confirmed" && k != "preview_id" && !waitArgs[k] && !t.CLI.SecretFiles[k] {
-			if sv, ok := v.(string); ok {
-				sv = normalizeDeleteSelector(name, k, sv)
+			switch tv := v.(type) {
+			case string:
+				sv := normalizeDeleteSelector(name, k, tv)
 				if isToolIDArg(t.Decl, k) && projectscope.IsUUID(sv) {
 					sv = projectscope.CanonicalResourceIDKey(sv)
 				}
 				v = sv
+			case []string:
+				if isToolIDArg(t.Decl, k) {
+					cp := make([]string, len(tv))
+					for i, item := range tv {
+						if projectscope.IsUUID(item) {
+							item = projectscope.CanonicalResourceIDKey(item)
+						}
+						cp[i] = item
+					}
+					v = cp
+				}
+			case []any:
+				if isToolIDArg(t.Decl, k) {
+					cp := make([]any, len(tv))
+					for i, item := range tv {
+						if s, ok := item.(string); ok && projectscope.IsUUID(s) {
+							item = projectscope.CanonicalResourceIDKey(s)
+						}
+						cp[i] = item
+					}
+					v = cp
+				}
 			}
 			sig[k] = v
 		}
@@ -2292,6 +2394,32 @@ func (r *Registry) canonArgs(name string, args map[string]any, extra ...string) 
 			sv = projectscope.CanonicalResourceIDKey(sv)
 		}
 		sig[extraKey] = sv
+	}
+	canon, err := json.Marshal(sig)
+	if err != nil {
+		return []byte{}
+	}
+	return canon
+}
+
+func (r *Registry) canonArgsRawUUIDs(name string, args map[string]any, extra ...string) []byte {
+	t, _ := r.Lookup(name)
+	clean := withoutConsent(args)
+	sig := make(map[string]any, len(clean)+len(extra)/2)
+	for k, v := range clean {
+		if !waitArgs[k] && !t.CLI.SecretFiles[k] {
+			if sv, ok := v.(string); ok {
+				v = normalizeDeleteSelector(name, k, sv)
+			}
+			sig[k] = v
+		}
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		extraKey, extraVal := extra[i], extra[i+1]
+		if extraKey == "" || extraVal == "" {
+			continue
+		}
+		sig[extraKey] = normalizeDeleteSelector(name, extraKey, extraVal)
 	}
 	canon, err := json.Marshal(sig)
 	if err != nil {
@@ -2580,7 +2708,7 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 			if !networkTargetsOverlap(name, resource, target, in.Name, in.Target) {
 				continue
 			}
-		} else if in.Name != resource || in.Target != target {
+		} else if in.Name != resource || !sameOptionalIntentTarget(in.Target, target) {
 			if r.projectBound {
 				continue
 			}
@@ -2790,13 +2918,25 @@ func goingOnAnswer(name string, going []intent.Intent) string {
 // nothing: the command says when a person answered it (CutCallAnswered).
 // Until then every run finds the record and asks again (the interim delta
 // audit of 1.9, high; «Риск», conclusion 176, У1 and У2).
+func isMCPConsentSession(ctx context.Context) bool {
+	return strings.HasPrefix(consentSession(ctx), "mcp:")
+}
+
 func (r *Registry) closeAsked(ctx context.Context, mine []intent.Intent) {
 	if callerOf(ctx) != nil {
 		return
 	}
+	mcpSession := isMCPConsentSession(ctx)
 	for _, in := range mine {
 		if networkCreate(in.Tool) {
 			// A question leaves the evidence available to every process.
+			continue
+		}
+		if mcpSession && everySendIsAChange[in.Tool].made {
+			// In MCP sessions, issuing confirmation_required for a cut paid/named
+			// create must not retire the open receipt, otherwise a follow-up
+			// confirmed repeat would send a second paid create while the resource
+			// is still unlisted.
 			continue
 		}
 		// The person is asked; what the cut call did is still not
@@ -3270,8 +3410,7 @@ func (r *Registry) namedKept(ctx context.Context, name string, args map[string]a
 // arguments it names what it makes by (Decl.CreateName) the call gives — a
 // DNS zone by its name, else by its domain, the name the platform gives a
 // zone without one (#1989) — else name; and, for a call on an existing
-// resource, its first declared id argument (Decl.IDArgs) as «argument=id»
-// («Риск», conclusion 46, condition 2).
+// resource, its first declared id argument (Decl.IDArgs) as «argument=id».
 func intentResource(tool string, args map[string]any) (name, target string) {
 	arg := "name"
 	if c, ok := createdOf(tool); ok && c.arg != "" {

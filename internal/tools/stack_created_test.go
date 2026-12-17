@@ -138,6 +138,48 @@ func TestStack_DestroyOldOKOutput(t *testing.T) {
 				return `{"status":"error","reason":"API_ERROR","error":"503 backend unavailable"}`, true
 			},
 		},
+		{
+			name: "namesake_missing_zone",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_empty_zone",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_null_zone",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":null,"status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_missing_nat_type",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_empty_nat_type",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_null_nat_type",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":null,"availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "duplicate_live_id_different_names",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-00000000000a","name":"other","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"},{"id":"00000019-7777-4777-8777-00000000000A","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
 	} {
 		t.Run("unknown_never_destroyed/"+tc.name, func(t *testing.T) {
 			stackHome(t)

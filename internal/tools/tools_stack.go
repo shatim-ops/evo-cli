@@ -28,6 +28,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -180,6 +181,90 @@ func (s *Registry) pendingNetworkIntents(ctx context.Context, job *stack.Job, st
 		}
 	}
 	return matched, false
+}
+
+// hasOpenSentStackApply reports whether local intent storage still holds an
+// open sent stack_apply receipt for job (for example after a crash right after
+// a child step's POST completed, before job.json was updated).
+func (s *Registry) hasOpenSentStackApply(ctx context.Context, job *stack.Job) (hasOpen, blocked bool) {
+	if job == nil || s.newEngine == nil {
+		return false, false
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return false, false
+	}
+	project := projectscope.Canonical(job.ProjectID)
+	wantTarget := parentRef("job_id", job.ID)
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return false, true
+		}
+		for _, in := range records {
+			if in.Tool != "stack_apply" {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Held && !in.InFlight() && !in.Ended {
+				continue
+			}
+			if !sameCanonicalIntentTarget(in.Target, wantTarget) {
+				continue
+			}
+			return true, false
+		}
+	}
+	return false, false
+}
+
+// hasOpenSentStepIntent reports whether local intent storage holds an open
+// sent/ended create receipt matching step st (even when job.json has not yet
+// recorded Attempts, StartedAt, or Outputs for st).
+func (s *Registry) hasOpenSentStepIntent(ctx context.Context, job *stack.Job, st *stack.Step) (hasOpen, blocked bool) {
+	if st == nil || s.newEngine == nil {
+		return false, false
+	}
+	if networkCreate(st.Tool) {
+		pending, blk := s.pendingNetworkIntents(ctx, job, st)
+		return len(pending) > 0, blk
+	}
+	if _, isCreate := createdOf(st.Tool); !isCreate {
+		return false, false
+	}
+	root, ok := s.stateDir()
+	if !ok {
+		return false, false
+	}
+	project := s.stackStepProject(ctx, job, st)
+	name, target, err := s.resourceOf(ctx, st.Tool, st.Args)
+	if err != nil {
+		return false, true
+	}
+	if name == "" && target == "" {
+		return false, false
+	}
+	for _, dir := range intent.Dirs(root) {
+		records, err := intent.ReadRecords(dir, func(p string) bool {
+			return projectscope.Canonical(p) == project || (p == "" && !s.projectBound)
+		})
+		if err != nil {
+			return false, true
+		}
+		for _, in := range records {
+			if in.Tool != st.Tool {
+				continue
+			}
+			if in.Counts && !in.Sent && !in.Held && !in.InFlight() && !in.Ended {
+				continue
+			}
+			if in.Name == name && sameOptionalIntentTarget(in.Target, target) {
+				return true, false
+			}
+		}
+	}
+	return false, false
 }
 
 func (s *Registry) historyMakerMatches(l history.Line, eng *engine.Engine) bool {
@@ -543,17 +628,17 @@ func warnIntentCloseFailure(stepKey string, err error) {
 // confirmed (both on reaching "destroyed" and consistently on
 // "already_destroyed" in CLI and MCP). Never touches in-flight calls, other
 // jobs, other projects, or other owners, and is a no-op during --dry-run.
-func (s *Registry) settleDestroyedStackIntents(ctx context.Context, job *stack.Job) {
+func (s *Registry) settleDestroyedStackIntents(ctx context.Context, job *stack.Job) error {
 	if job == nil || !job.Destroyed() || isDryRun(ctx) {
-		return
+		return nil
 	}
 	root, ok := s.stateDir()
 	if !ok {
-		return
+		return nil
 	}
 	jobProj := projectscope.Canonical(job.ProjectID)
 	if jobProj == "" {
-		return
+		return nil
 	}
 	var eng *engine.Engine
 	if s.projectBound {
@@ -562,10 +647,10 @@ func (s *Registry) settleDestroyedStackIntents(ctx context.Context, job *stack.J
 		eng, _ = s.engineOfProjectCall(ctx, map[string]any{"project_id": jobProj})
 	}
 	if eng == nil {
-		return
+		return nil
 	}
 	if !s.admitRecordProject(jobProj) {
-		return
+		return nil
 	}
 	cur := pinnedMaker(ctx, eng)
 	fp := makerFingerprint(eng)
@@ -573,12 +658,13 @@ func (s *Registry) settleDestroyedStackIntents(ctx context.Context, job *stack.J
 	sameProject := s.sameRecordProject(jobProj)
 	records, err := intent.ReadRecords(dir, sameProject)
 	if err != nil {
-		return
+		return err
 	}
 	own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
 	wantTarget := parentRef("job_id", job.ID)
 	out := history.Outcome{Kind: "stack", ResourceID: job.ID, JobID: job.ID, Result: history.Deleted}
 	closedAny := false
+	var firstErr error
 	for _, in := range records {
 		if in.Tool != "stack_destroy" {
 			continue
@@ -599,13 +685,23 @@ func (s *Registry) settleDestroyedStackIntents(ctx context.Context, job *stack.J
 		if !in.SameMaker(cur, fp) || in.DifferentMaker(cur, fp) || in.Key.Other(cur) {
 			continue
 		}
-		if intent.CloseWithDurableJournal(in, out) == nil {
+		var closeErr error
+		_, termIDs, ambig, complete := s.recordedOwnOutcomesChecked(ctx, in.Dir, []intent.Intent{in})
+		if complete && !ambig[in.ID] && termIDs[in.ID] == job.ID {
+			closeErr = intent.RemoveSettled(in)
+		} else {
+			closeErr = intent.CloseWithDurableJournal(in, out)
+		}
+		if closeErr == nil {
 			closedAny = true
+		} else if firstErr == nil {
+			firstErr = closeErr
 		}
 	}
 	if closedAny {
 		forgetPending(ctx)
 	}
+	return firstErr
 }
 
 func (s *Registry) settleDestroyedNetworkIntents(ctx context.Context, job *stack.Job) {
@@ -716,6 +812,7 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 			return "", err
 		}
 		id := ""
+		seenIDs := make(map[string]bool, len(arr))
 		for _, it := range arr {
 			row, ok := it.(map[string]any)
 			if !ok || row == nil {
@@ -735,13 +832,33 @@ func (s *Registry) stackNamedResource(ctx context.Context, st *stack.Step, check
 			if !hasID {
 				return "", ambiguousMatchError{fmt.Errorf(i18n.T("%s returned a row without a valid id", "%s вернул строку без корректного id"), f.list)}
 			}
-			if !snatMatches(row, f.name, zone) {
+			idKey := canonicalResourceIDKey(cur)
+			if seenIDs[idKey] {
+				return "", ambiguousMatchError{errors.New(i18n.T("snat_list returned duplicate live gateway IDs", "snat_list вернул дублирующиеся ID действующих шлюзов"))}
+			}
+			seenIDs[idKey] = true
+			if stringArg(row, "name") != f.name {
+				continue
+			}
+			rowZone := gatewayZoneID(row)
+			if rowZone == "" {
+				return "", pager.Incomplete(i18n.T("snat_list returned a namesake gateway without availability_zone_id", "snat_list вернул одноимённый шлюз без availability_zone_id"))
+			}
+			if rowZone != zone {
+				continue
+			}
+			rawType, hasType := row["nat_type"]
+			kind, typeOK := rawType.(string)
+			if !hasType || rawType == nil || !typeOK || strings.TrimSpace(kind) == "" {
+				return "", pager.Incomplete(i18n.T("snat_list returned a namesake gateway without nat_type", "snat_list вернул одноимённый шлюз без nat_type"))
+			}
+			if kind != provision.NATTypePublicSNAT {
 				continue
 			}
 			if id != "" {
 				return "", ambiguousMatchError{errors.New(i18n.T("snat_list returned multiple gateways with this name and zone", "snat_list вернул несколько шлюзов с таким именем в этой зоне"))}
 			}
-			id = strings.TrimSpace(cur)
+			id = cur
 		}
 		return id, nil
 	}
@@ -880,7 +997,22 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 			}
 			return "", ""
 		}
-		if vm == nil || !isUUID(vm.ID) || (st.ResourceID != "" && !sameResourceID(vm.ID, st.ResourceID)) {
+		if vm == nil {
+			return "", ""
+		}
+		if !projectscope.IsNonZeroUUID(vm.ID) {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		if _, stOK := validCloudStatus(vm.Status); !stOK {
+			if st.ResourceID == "" {
+				st.AmbiguousOutcome = true
+			}
+			return "", ""
+		}
+		if st.ResourceID != "" && !sameResourceID(vm.ID, st.ResourceID) {
 			return "", ""
 		}
 		return vm.ID, provisionStatus(vm.Status)
@@ -903,6 +1035,7 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 		return "", ""
 	}
 	var matchID, matchState string
+	seenIDs := make(map[string]bool, len(arr))
 	for _, it := range arr {
 		m, ok := it.(map[string]any)
 		if !ok || m == nil {
@@ -936,7 +1069,14 @@ func (s *Registry) findStepResource(ctx context.Context, st *stack.Step) (id, st
 			}
 			return "", ""
 		}
-		vid = strings.TrimSpace(vid)
+		if st.ResourceID == "" {
+			idKey := canonicalResourceIDKey(vid)
+			if seenIDs[idKey] {
+				st.AmbiguousOutcome = true
+				return "", ""
+			}
+			seenIDs[idKey] = true
+		}
 		if st.ResourceID != "" {
 			if !sameResourceID(vid, st.ResourceID) {
 				continue
@@ -3027,7 +3167,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				return errResult(e), true
 			}
 			s.settleDestroyedNetworkIntents(ctx, job)
-			s.settleDestroyedStackIntents(ctx, job)
+			if e := stackStorageError(s.settleDestroyedStackIntents(ctx, job), s.projectBound); e != nil {
+				return errResult(e), true
+			}
 			return alreadyDestroyed(job), false
 		}
 		// Reconcile ids from the STEPS before teardown: a resource created but not yet
@@ -3037,15 +3179,36 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		var unresolved []string
 		unresolvedAmbiguous := map[string]bool{}
 		alreadyConfirmedDeleted := map[string]string{}
+		hasOpenApply, applyBlocked := s.hasOpenSentStackApply(ctx, job)
 		for _, st := range job.Steps {
 			if job.Outputs[st.Key] != "" {
 				continue
 			}
 			if st.ResourceID != "" {
+				validRID := true
+				if st.Tool == "provision" {
+					_, validRID = validCloudUUID(st.ResourceID)
+				} else if c, isCreate := createdOf(st.Tool); isCreate && c.arg == "" {
+					_, validRID = validCloudID(st.ResourceID)
+				}
+				if !validRID {
+					st.ResourceID = ""
+					st.UnknownOutcome = true
+					st.AmbiguousOutcome = true
+					st.Detail = ambiguousStepDetail()
+					unresolved = append(unresolved, st.Key)
+					unresolvedAmbiguous[st.Key] = true
+					continue
+				}
 				job.Outputs[st.Key] = st.ResourceID
 				st.UnknownOutcome = false
 				st.AmbiguousOutcome = false
-			} else if st.MayHaveCreated() {
+			} else {
+				hasStepIntent, stepBlocked := s.hasOpenSentStepIntent(ctx, job, st)
+				pendingApplyStep := (hasOpenApply || applyBlocked) && st.Status == "pending"
+				if !st.MayHaveCreated() && !hasStepIntent && !stepBlocked && !pendingApplyStep {
+					continue
+				}
 				if id, _ := s.findStepResource(ctx, st); id != "" {
 					job.Outputs[st.Key] = id
 					st.ResourceID = id
@@ -3072,7 +3235,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 					unresolvedAmbiguous[st.Key] = true
 				} else {
 					pending, pendingBlocked := s.pendingNetworkIntents(ctx, job, st)
-					if st.UnknownOutcome || res == networkStepUnresolved || pendingBlocked || len(pending) > 0 {
+					if st.UnknownOutcome || res == networkStepUnresolved || pendingBlocked || len(pending) > 0 || hasStepIntent || stepBlocked || pendingApplyStep {
 						st.UnknownOutcome = true
 						if st.IntentID == "" && !pendingBlocked && len(pending) == 1 {
 							st.IntentID = pending[0].ID
@@ -3348,6 +3511,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 			job.Status = "destroy_failed"
 		}
 		if e := stackStorageError(job.SaveDurable(), s.projectBound); e != nil {
+			job.Status = "destroy_failed"
 			failed = append(failed, "persist job: "+e.Error())
 		} else {
 			for _, st := range job.Steps {
@@ -3358,7 +3522,7 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				}
 			}
 			if job.Destroyed() {
-				s.settleDestroyedStackIntents(ctx, job)
+				_ = s.settleDestroyedStackIntents(ctx, job)
 			}
 		}
 		out := map[string]any{"status": job.Status, "deleted": deleted, "failed": failed}
@@ -3407,7 +3571,9 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 				return nil, e
 			}
 			s.settleDestroyedNetworkIntents(ctx, job)
-			s.settleDestroyedStackIntents(ctx, job)
+			if e := stackStorageError(s.settleDestroyedStackIntents(ctx, job), s.projectBound); e != nil {
+				return nil, e
+			}
 		}
 		return answered(alreadyDestroyed(job), false), nil
 	}
@@ -3437,16 +3603,19 @@ func (s *Registry) planStackDestroy(ctx context.Context, args map[string]any) (*
 		return &Plan{Execute: execute, Preview: out}, nil
 	}
 	var res []map[string]any
+	hasOpenApply, applyBlocked := s.hasOpenSentStackApply(ctx, job)
 	for _, st := range job.Steps {
 		rid := firstNonEmptyStr(job.Outputs[st.Key], st.ResourceID)
-		if rid == "" && !st.MayHaveCreated() {
+		hasStepIntent, stepBlocked := s.hasOpenSentStepIntent(ctx, job, st)
+		pendingApplyStep := (hasOpenApply || applyBlocked) && st.Status == "pending"
+		if rid == "" && !st.MayHaveCreated() && !hasStepIntent && !stepBlocked && !pendingApplyStep {
 			continue
 		}
 		row := map[string]any{"step": st.Key, "status": st.Status}
 		if rid != "" {
 			row["id"] = rid
 		}
-		if st.UnknownOutcome {
+		if st.UnknownOutcome || (rid == "" && (hasStepIntent || stepBlocked || pendingApplyStep)) {
 			row["unknown_outcome"] = true
 		}
 		if st.AmbiguousOutcome {
