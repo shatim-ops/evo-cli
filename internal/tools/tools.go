@@ -2725,6 +2725,11 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 			}
 		}
 	} else {
+		// Without a project there was no list to compare. Deploy reports
+		// missing credentials or project settings before any cloud write.
+		if eng.Config.ProjectID == "" {
+			return fallbackChoice(), "", false
+		}
 		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
 		currentAskSig = engine.LostFIPAskSig(fip.Ask)
 		currentChoice = fip.Choice()
