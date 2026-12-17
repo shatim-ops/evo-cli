@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // kubectl stopped at the limit of an MCP call (D69) answers what it printed
@@ -18,7 +19,7 @@ import (
 // a read before it is repeated — what kubectl sent goes on in the cluster.
 // Which is which is kubectlReadOnly's, the gate of consent's own rule.
 func TestKubectl_StoppedAtTheLimitSaysWhatHolds(t *testing.T) {
-	for _, tc := range []struct {
+	cases := []struct {
 		args   string
 		repeat bool
 	}{
@@ -29,16 +30,48 @@ func TestKubectl_StoppedAtTheLimitSaysWhatHolds(t *testing.T) {
 		// («1.7 — релиз» on PR 5 of D69).
 		{"rollout restart deployment/web -n app", false},
 		{"exec web -n app -- migrate", false},
-	} {
-		t.Run(tc.args, func(t *testing.T) {
+	}
+	// Start the next command as soon as the previous child has printed
+	// its first line. The five independent waits share wall time, but every
+	// command must still be stopped by its own real call deadline.
+	r := kubeWorld(t, `echo "${0##*/}: waiting"; echo ready >> "$KUBE_ARGS/ready"; exec sleep 600`)
+	r.SetCallBudget(3 * progressBudget)
+	type answer struct {
+		text   string
+		failed bool
+	}
+	results := make([]chan answer, len(cases))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for i, tc := range cases {
+		results[i] = make(chan answer, 1)
+		go func() {
 			args := map[string]any{"cluster_id": faultCluster, "args": tc.args, "confirmed": true}
-			// 3*progressBudget, not the budget of the slow world: the test
-			// reads how far kubectl got — the line it printed — and under a
-			// full -race run on macOS fork+exec does not start and print
-			// within 250 ms or 900 ms (#793's class).
-			r := kubeWorld(t, `echo "${0##*/}: waiting"; exec sleep 600`)
-			r.SetCallBudget(3 * progressBudget)
-			text, isErr := r.handlers["k8s_kubectl"](context.Background(), args)
+			text, failed := r.handlers["k8s_kubectl"](ctx, args)
+			results[i] <- answer{text, failed}
+		}()
+		limit := time.After(progressWatch)
+		for {
+			data, _ := os.ReadFile(filepath.Join(os.Getenv("KUBE_ARGS"), "ready"))
+			if strings.Count(string(data), "ready\n") > i {
+				break
+			}
+			select {
+			case <-limit:
+				t.Fatalf("no first line for %s", tc.args)
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}
+	for i, tc := range cases {
+		t.Run(tc.args, func(t *testing.T) {
+			var got answer
+			select {
+			case got = <-results[i]:
+			case <-time.After(progressWatch):
+				t.Fatal("kubectl outlived its budget")
+			}
+			text, isErr := got.text, got.failed
 			var m map[string]any
 			if err := json.Unmarshal([]byte(text), &m); err != nil || isErr {
 				t.Fatalf("answer (isError=%v): %s", isErr, text)
