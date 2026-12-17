@@ -551,6 +551,48 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 	return out, nil
 }
 
+// ExecutionDigest computes a canonical SHA-256 hex digest over all immutable
+// execution parameters of p (excluding continuation/created-VM provenance and
+// runtime-only fields). Any change to project_id, VM sizing/disk/image/name,
+// network/subnet/floating_ip, ports, SSH, metadata, or cost produces a
+// different digest.
+func ExecutionDigest(p *Plan) (string, error) {
+	if p == nil {
+		return "", nil
+	}
+	cp := *p
+	cp.ProjectID = projectscope.Canonical(cp.ProjectID)
+	if !cp.CreatedAt.IsZero() {
+		cp.CreatedAt = cp.CreatedAt.UTC()
+	}
+	if !cp.ExpiresAt.IsZero() {
+		cp.ExpiresAt = cp.ExpiresAt.UTC()
+	}
+	if len(cp.Warnings) == 0 {
+		cp.Warnings = nil
+	}
+	if len(cp.SourceParams.Ports) == 0 {
+		cp.SourceParams.Ports = nil
+	}
+	if len(cp.SourceParams.Meta) == 0 {
+		cp.SourceParams.Meta = nil
+	}
+	cp.CreatedVM = nil
+	cp.Continuation = nil
+	cp.Owned = nil
+	cp.FloatingIPName = ""
+	cp.LostFIPs = nil
+	cp.RecordedFIPID = ""
+	cp.RecordedVMIP = ""
+	cp.DisallowCreateFIP = false
+	data, err := json.Marshal(cp)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // Delete removes a plan file (best-effort; called after a successful apply).
 func Delete(stateDir, planID string) {
 	if !validPlanID(planID) {

@@ -373,18 +373,12 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 							quoteCloud(fipID), quoteCloud(vmID)),
 						"")), true
 				}
-				st := cur.EffectiveState()
-				boundToTarget := cur.BoundTo(vmID) || cur.BoundTo(ifaceID)
-				stateAcceptable := st == "in_use" || st == "active" || st == "down" || st == "attaching" || st == "creating"
-				if cur.Available() || !stateAcceptable || !boundToTarget {
+				if !cur.ConfirmedOnVM(fipID, vmID, ifaceID) {
 					return errResult(clierrors.New(clierrors.CodeAPIError,
 						i18n.Tf("attach floating IP %s: attachment to VM %s was not confirmed (state %s)",
 							"привязка floating IP %s: привязка к ВМ %s не подтверждена (состояние %s)",
-							quoteCloud(fipID), quoteCloud(vmID), quoteCloud(st)),
+							quoteCloud(fipID), quoteCloud(vmID), quoteCloud(cur.EffectiveState())),
 						"")), true
-				}
-				if strings.TrimSpace(cur.ID) == "" {
-					cur.ID = fipID
 				}
 				res = cur
 			} else {

@@ -300,6 +300,14 @@ func (s *Registry) handleDeployPlan(ctx context.Context, args map[string]any) (s
 		}
 		return errResult(err), true
 	}
+	if digest, derr := deployplan.ExecutionDigest(plan); derr == nil && digest != "" {
+		if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, digest); serr != nil {
+			if s.projectBound {
+				serr = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("Could not save the deployment plan.", "Не удалось сохранить план развёртывания."), i18n.T("Ask the server operator to check the plan storage and retry.", "Попросите оператора сервера проверить хранилище планов и повторите вызов."))
+			}
+			return errResult(serr), true
+		}
+	}
 	view["plan_id"] = plan.PlanID
 	view["expires_at"] = plan.ExpiresAt
 	return toJSON(view), false
@@ -429,7 +437,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 				rec.VMIP = old.VMIP
 			}
 			if !res.FIPConfirmed {
-				if prevExpected := strings.TrimSpace(firstNonEmptyStr(old.ExpectedVMIP, old.VMIP)); prevExpected != "" {
+				if prevExpected := old.ExpectedPublicIP(); prevExpected != "" {
 					rec.ExpectedVMIP = prevExpected
 				}
 			} else {
@@ -706,6 +714,10 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			return nil, errUserKeysChangedSincePlan(plan.PlanID, cli)
 		}
 	}
+	planDigest, derr := deployplan.ExecutionDigest(plan)
+	if derr != nil {
+		return nil, derr
+	}
 	var answer map[string]any
 	var target previewTarget
 	preserveNoCreateFIP := false
@@ -740,6 +752,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			VMID:           continuedVMID,
 			FloatingIPID:   recordedFIPID,
 			AllowCreateFIP: allowCreateFIPPtr(allowCreateFIP),
+			PlanDigest:     planDigest,
 		}
 	} else {
 		preview := engine.PlanPreview(plan)
@@ -755,10 +768,18 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			"expires_at": plan.ExpiresAt,
 			"preview":    preview,
 		}
+		target = previewTarget{
+			PlanDigest: planDigest,
+		}
 	}
 	previewSession, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 	persistPreview := func(shown previewTarget) (string, bool) {
 		if shown.VMID == "" {
+			if !callerYes(ctx) && !s.readOnly && shown.PlanDigest != "" {
+				if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, shown.PlanDigest); serr != nil {
+					return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), ""), true
+				}
+			}
 			return "", false
 		}
 		if hasConfirmedVM && shown.VMID != confirmedVMID {
@@ -787,12 +808,17 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		if curConfirmedID, _, curHasConfirmed := current.ConfirmedCreatedVM(); curHasConfirmed && shown.VMID != curConfirmedID {
 			return s.deployApplyErr(planConfirmedVMConflictError(plan.PlanID, curConfirmedID, shown.VMID, cli), curConfirmedID), true
 		}
+		if !callerYes(ctx) && shown.PlanDigest != "" {
+			if serr := savePersistedPlanPreview(eng.StateDir, plan.PlanID, shown.PlanDigest); serr != nil {
+				return s.deployApplyErr(s.planSaveError(plan.PlanID, serr), shown.VMID), true
+			}
+		}
 		if preserveNoCreateFIP {
 			return "", false
 		}
 		previewExpectedIP := ""
 		if rec != nil && rec.VMID == continuedVMID {
-			previewExpectedIP = strings.TrimSpace(firstNonEmptyStr(rec.VMIP, rec.ExpectedVMIP))
+			previewExpectedIP = rec.ExpectedPublicIP()
 		} else if plan.Continuation != nil && plan.Continuation.VMID == continuedVMID {
 			previewExpectedIP = strings.TrimSpace(plan.Continuation.ExpectedVMIP)
 		}
@@ -816,7 +842,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			if errText, errFlag := persistPreview(target); errText != "" {
 				return answered(errText, errFlag), nil
 			}
-			if target.VMID != "" {
+			if target.hasBinding() {
 				s.recordPreviewTarget(previewSession, previewKey, target)
 			} else {
 				s.clearPreviewTarget(previewKey)
@@ -1142,17 +1168,52 @@ func buildDeployApplyContinuationPreview(plan *deployplan.Plan, continuedVMID, r
 
 func deployApplyPreviewKey(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan) (session, key string) {
 	session = consentSession(ctx)
-	project := ""
 	planID := ""
 	if plan != nil {
-		project = projectscope.Canonical(plan.ProjectID)
 		planID = plan.PlanID
 	}
 	stateDir := ""
 	if eng != nil {
-		stateDir = eng.StateDir
+		stateDir = filepath.Clean(eng.StateDir)
 	}
-	return session, session + "\x00deploy_apply\x00" + project + "\x00" + stateDir + "\x00" + planID
+	return session, session + "\x00deploy_apply\x00" + stateDir + "\x00" + planID
+}
+
+func (s *Registry) planChangedUpdatedPreview(eng *engine.Engine, plan *deployplan.Plan, continuedVMID string, approvedKeys []string, cli bool) string {
+	warning := i18n.T(
+		"The saved deployment plan changed since the previous preview (parameters such as disk size, project, VM name, or network no longer match). No VM or floating IP was created. Review this updated preview and request a fresh preview before confirming.",
+		"Сохранённый план развёртывания изменился после предыдущего превью (параметры вроде размера диска, проекта, имени ВМ или сети больше не совпадают). ВМ и floating IP не создавались. Проверьте обновлённое превью и запросите новое превью перед подтверждением.",
+	)
+	var updated map[string]any
+	if continuedVMID != "" {
+		recordedFIPID := strings.TrimSpace(firstNonEmptyStr(plan.RecordedFIPID, plan.Network.AttachFIPID))
+		if rec := planRecordedDeployment(eng, plan); rec != nil && rec.VMID == continuedVMID && strings.TrimSpace(rec.FloatingIPID) != "" {
+			recordedFIPID = strings.TrimSpace(rec.FloatingIPID)
+		} else if plan.Continuation != nil && plan.Continuation.VMID == continuedVMID && strings.TrimSpace(plan.Continuation.FloatingIPID) != "" && recordedFIPID == "" {
+			recordedFIPID = strings.TrimSpace(plan.Continuation.FloatingIPID)
+		}
+		updated, _ = buildDeployApplyContinuationPreview(plan, continuedVMID, recordedFIPID, approvedKeys, cli, false)
+	} else {
+		preview := engine.PlanPreview(plan)
+		preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
+		if len(approvedKeys) > 0 {
+			preview.Add("user_ssh_public_keys", userKeyNames(approvedKeys))
+		}
+		updated = map[string]any{
+			"message":    warning,
+			"plan_id":    plan.PlanID,
+			"expires_at": plan.ExpiresAt,
+			"preview":    preview,
+		}
+	}
+	updated["status"] = "confirmation_required"
+	updated["reason"] = clierrors.CodeConfirmationRequired
+	updated["plan_changed_since_preview"] = true
+	updated["warning"] = warning
+	if continuedVMID != "" {
+		updated["message"] = warning
+	}
+	return toJSON(updated)
 }
 
 // applyWithPlanLock creates the VM of plan, with consent; approvedKeys are
@@ -1206,6 +1267,17 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			return s.deployApplyErr(err, earlyVMID), true
 		}
 	}
+	curDigest, derr := deployplan.ExecutionDigest(plan)
+	if derr != nil {
+		return s.deployApplyErr(derr, earlyVMID), true
+	}
+	memTarget, hasMemTarget := previewTargetFrom(ctx)
+	diskDigest, diskStatus := loadPersistedPlanPreview(eng.StateDir, planID)
+	if (hasMemTarget && memTarget.PlanDigest != "" && memTarget.PlanDigest != curDigest) ||
+		diskStatus == deployPinDiskCorrupt ||
+		(diskStatus == deployPinDiskFound && diskDigest != curDigest) {
+		return s.planChangedUpdatedPreview(eng, plan, earlyVMID, approvedKeys, cli), true
+	}
 	// Re-verify the actual plan and access delivery under the apply lock
 	// before requesting an IAM token or querying Compute.
 	delivery, _, localKey, err := deployPlanDelivery(ctx, eng, plan)
@@ -1234,7 +1306,6 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 		until = time.Now().Add(left)
 	}
 	populatePlanState(eng, plan)
-	memTarget, hasMemTarget := previewTargetFrom(ctx)
 	continuedID := stringArg(args, continuedVMArg)
 	if confirmedVMID, _, hasConfirmed := plan.ConfirmedCreatedVM(); hasConfirmed && continuedID != "" && continuedID != confirmedVMID {
 		return s.deployApplyErr(planConfirmedVMConflictError(planID, confirmedVMID, continuedID, cli), confirmedVMID), true
@@ -1293,7 +1364,7 @@ func populatePlanState(eng *engine.Engine, plan *deployplan.Plan) {
 		if rec.FloatingIPID != "" {
 			plan.RecordedFIPID = rec.FloatingIPID
 		}
-		if ip := strings.TrimSpace(firstNonEmptyStr(rec.VMIP, rec.ExpectedVMIP)); ip != "" {
+		if ip := rec.ExpectedPublicIP(); ip != "" {
 			plan.RecordedVMIP = ip
 		}
 	}
@@ -1332,7 +1403,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 				plan.RecordedFIPID = rec.FloatingIPID
 			}
 			if plan.RecordedVMIP == "" {
-				if ip := strings.TrimSpace(firstNonEmptyStr(rec.VMIP, rec.ExpectedVMIP)); ip != "" {
+				if ip := rec.ExpectedPublicIP(); ip != "" {
 					plan.RecordedVMIP = ip
 				}
 			}
@@ -1569,9 +1640,11 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		updated, _ := buildDeployApplyContinuationPreview(plan, targetVM, "", approvedKeys, cli, true)
 		updated["status"] = "confirmation_required"
 		updated["reason"] = clierrors.CodeConfirmationRequired
+		updatedDigest, _ := deployplan.ExecutionDigest(plan)
 		updatedTarget := previewTarget{
 			VMID:           targetVM,
 			AllowCreateFIP: allowCreateFIPPtr(true),
+			PlanDigest:     updatedDigest,
 		}
 		nextCont := &deployplan.ContinuationBinding{
 			VMID:           targetVM,
@@ -1690,6 +1763,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 	case "running":
 		if fipResolved {
 			deployplan.Delete(eng.StateDir, planID)
+			_ = deletePersistedPlanPreview(eng.StateDir, planID)
 			_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 			s.clearPreviewTarget(previewKey)
 		} else if perr := persistUnfinishedContinuation(res.VMID, res.FloatingIPID); perr != nil {
@@ -1720,6 +1794,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		return toJSON(out), false
 	case "error":
 		deployplan.Delete(eng.StateDir, planID)
+		_ = deletePersistedPlanPreview(eng.StateDir, planID)
 		_, previewKey := deployApplyPreviewKey(ctx, eng, plan)
 		s.clearPreviewTarget(previewKey)
 		return errAnswer(clierrors.New(clierrors.CodeVMProvisionFailed,

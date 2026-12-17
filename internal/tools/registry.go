@@ -166,6 +166,7 @@ type Registry struct {
 var (
 	registryInstanceSeq atomic.Uint64
 	deployPinDiskMu     sync.Mutex
+	planPreviewDiskMu   sync.Mutex
 )
 
 const deployPreviewTokenTTL = 30 * time.Minute
@@ -658,6 +659,143 @@ func isHexDeployToken(token string) bool {
 
 func cliDeployTokenFile(token string) string {
 	return "cli-" + token + ".json"
+}
+
+type persistedPlanPreview struct {
+	Digest string    `json:"digest"`
+	At     time.Time `json:"at"`
+}
+
+func planPreviewDiskLocation(stateDir string) (dir, name string, corrupt bool) {
+	dir, baseName, corrupt := deployPinDiskLocation(stateDir)
+	if corrupt || dir == "" || baseName == "" {
+		return dir, baseName, corrupt
+	}
+	return dir, "plan-" + baseName, false
+}
+
+func readPersistedPlanPreviewsLocked(path string) (map[string]persistedPlanPreview, bool) {
+	data, err := config.ReadFileNoFollow(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]persistedPlanPreview{}, false
+		}
+		return nil, true
+	}
+	var m map[string]persistedPlanPreview
+	if json.Unmarshal(data, &m) != nil || m == nil {
+		return nil, true
+	}
+	return m, false
+}
+
+func writePersistedPlanPreviewsLocked(path string, m map[string]persistedPlanPreview) error {
+	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
+	for k, v := range m {
+		if !v.At.IsZero() && v.At.Before(cutoff) {
+			delete(m, k)
+		}
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return config.WriteFileAtomic(path, data, 0o600)
+}
+
+func savePersistedPlanPreview(stateDir, planID, digest string) error {
+	if stateDir == "" || planID == "" || digest == "" {
+		return nil
+	}
+	dir, name, corrupt := planPreviewDiskLocation(stateDir)
+	if corrupt {
+		return errors.New(i18n.T("plan preview cache location is invalid", "некорректное расположение кэша превью плана"))
+	}
+	if dir == "" || name == "" {
+		return nil
+	}
+	path := filepath.Join(dir, name)
+	planPreviewDiskMu.Lock()
+	defer planPreviewDiskMu.Unlock()
+	m, readCorrupt := readPersistedPlanPreviewsLocked(path)
+	if readCorrupt {
+		m = map[string]persistedPlanPreview{}
+	}
+	m[planID] = persistedPlanPreview{
+		Digest: digest,
+		At:     time.Now().UTC(),
+	}
+	return writePersistedPlanPreviewsLocked(path, m)
+}
+
+func loadPersistedPlanPreview(stateDir, planID string) (string, deployPinDiskStatus) {
+	if stateDir == "" || planID == "" {
+		return "", deployPinDiskMissing
+	}
+	dir, name, corrupt := planPreviewDiskLocation(stateDir)
+	if corrupt {
+		return "", deployPinDiskCorrupt
+	}
+	if dir == "" || name == "" {
+		return "", deployPinDiskMissing
+	}
+	path := filepath.Join(dir, name)
+	planPreviewDiskMu.Lock()
+	defer planPreviewDiskMu.Unlock()
+	m, readCorrupt := readPersistedPlanPreviewsLocked(path)
+	if readCorrupt {
+		return "", deployPinDiskCorrupt
+	}
+	entry, ok := m[planID]
+	if !ok {
+		return "", deployPinDiskMissing
+	}
+	if entry.Digest == "" {
+		return "", deployPinDiskCorrupt
+	}
+	return entry.Digest, deployPinDiskFound
+}
+
+func deletePersistedPlanPreview(stateDir, planID string) error {
+	if stateDir == "" || planID == "" {
+		return nil
+	}
+	dir, name, corrupt := planPreviewDiskLocation(stateDir)
+	if corrupt {
+		return errors.New(i18n.T("plan preview cache location is invalid", "некорректное расположение кэша превью плана"))
+	}
+	if dir == "" || name == "" {
+		return nil
+	}
+	path := filepath.Join(dir, name)
+	planPreviewDiskMu.Lock()
+	defer planPreviewDiskMu.Unlock()
+	removeFile := func() error {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		defer root.Close()
+		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	m, readCorrupt := readPersistedPlanPreviewsLocked(path)
+	if readCorrupt {
+		return removeFile()
+	}
+	if _, ok := m[planID]; !ok {
+		return nil
+	}
+	delete(m, planID)
+	if len(m) == 0 {
+		return removeFile()
+	}
+	return writePersistedPlanPreviewsLocked(path, m)
 }
 
 func saveCLIDeployToken(stateDir, token string, entry persistedCLIDeployToken) error {

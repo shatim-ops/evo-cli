@@ -3869,13 +3869,18 @@ func TestDestroy_UnconfirmedFIP_EmptyOrMismatchedIPBlocksDelete(t *testing.T) {
 		fipID = "00000000-0000-4000-8000-00000000f511"
 	)
 	for _, tc := range []struct {
-		name   string
-		recIP  string
-		cardIP string
+		name          string
+		recIP         string
+		recExpectedIP string
+		cardIP        string
+		cardState     string
+		cardBoundToVM bool
 	}{
-		{"in_use_our_vm_empty_ip_and_empty_rec_vmip", "", ""},
-		{"in_use_our_vm_empty_ip_with_rec_vmip", "203.0.113.214", ""},
-		{"in_use_our_vm_mismatched_ip", "203.0.113.214", "203.0.113.215"},
+		{"in_use_our_vm_empty_ip_and_empty_rec_vmip", "", "", "", "in_use", true},
+		{"in_use_our_vm_empty_ip_with_rec_vmip", "203.0.113.214", "", "", "in_use", true},
+		{"in_use_our_vm_mismatched_ip", "203.0.113.214", "", "203.0.113.215", "in_use", true},
+		{"in_use_our_vm_mismatched_expected_vmip", "", "203.0.113.214", "203.0.113.215", "in_use", true},
+		{"available_mismatched_expected_vmip", "", "203.0.113.214", "203.0.113.215", "available", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var deleted atomic.Bool
@@ -3891,12 +3896,15 @@ func TestDestroy_UnconfirmedFIP_EmptyOrMismatchedIPBlocksDelete(t *testing.T) {
 					return nil
 				},
 				getFloatingIPFn: func(context.Context, string) (*provision.FloatingIP, error) {
-					return &provision.FloatingIP{
+					f := &provision.FloatingIP{
 						ID:        fipID,
 						IPAddress: tc.cardIP,
-						State:     "in_use",
-						VM:        json.RawMessage(`{"id":"` + vmID + `"}`),
-					}, nil
+						State:     tc.cardState,
+					}
+					if tc.cardBoundToVM {
+						f.VM = json.RawMessage(`{"id":"` + vmID + `"}`)
+					}
+					return f, nil
 				},
 			}
 			eng, dir := newTestEngine(t, cloud, newMockDeployer())
@@ -3907,6 +3915,7 @@ func TestDestroy_UnconfirmedFIP_EmptyOrMismatchedIPBlocksDelete(t *testing.T) {
 				VMID:                  vmID,
 				VMName:                "evo-app",
 				VMIP:                  tc.recIP,
+				ExpectedVMIP:          tc.recExpectedIP,
 				FloatingIPID:          fipID,
 				FloatingIPUnconfirmed: true,
 				ProjectID:             eng.Config.ProjectID,

@@ -1442,7 +1442,7 @@ func TestDeployApply_ContinuationPreview_RenamedVM_DoesNotSayCreateVM(t *testing
 								return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-attach","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 								// Renamed in the cloud after creation.
-								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-qa-renamed","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[]}`), nil
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"web-renamed","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[]}`), nil
 							case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips":
 								return consentJSON(http.StatusOK, `{"items":[]}`), nil
 							}
@@ -3417,9 +3417,49 @@ func TestFIPAttach_EmptyPUT204_ControlReadCLIAndMCP(t *testing.T) {
 		wantErr        bool
 	}{
 		{
-			name:           "confirmed_get_with_id",
+			name:           "confirmed_get_in_use",
 			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"in_use","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
 			wantErr:        false,
+		},
+		{
+			name:           "confirmed_get_active",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"active","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        false,
+		},
+		{
+			name:           "unconfirmed_get_creating",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"creating","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        true,
+		},
+		{
+			name:           "unconfirmed_get_attaching",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"attaching","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        true,
+		},
+		{
+			name:           "unconfirmed_get_single_down",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"down","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        true,
+		},
+		{
+			name:           "contradictory_get_error",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"error","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        true,
+		},
+		{
+			name:           "contradictory_get_unknown",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"unknown","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        true,
+		},
+		{
+			name:           "contradictory_get_empty_state",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        true,
+		},
+		{
+			name:           "contradictory_get_deleted",
+			postPutGetBody: `{"id":"` + fipUUID + `","name":"fip-web","ip_address":"203.0.113.88","state":"deleted","vm":{"id":"` + vmUUID + `"},"interface":{"id":"` + ifaceUUID + `"}}`,
+			wantErr:        true,
 		},
 		{
 			name:           "contradictory_get_omits_id",

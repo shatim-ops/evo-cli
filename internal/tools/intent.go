@@ -1693,7 +1693,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 				"и ещё %d, начатых раньше этих: evo doctor показывает все", folded))
 		} else {
 			// One text on both surfaces; over HTTP the server has no doctor
-			// (H10), and the default says so («Риск», conclusion 187).
+			// tool, so the default text points to evo doctor and stdio MCP.
 			notes = append(notes, i18n.Tf("and %d more, started before these: evo doctor (over MCP on stdio — the doctor tool) shows every one",
 				"и ещё %d, начатых раньше этих: evo doctor (по MCP по stdio — инструмент doctor) показывает все", folded))
 		}

@@ -3410,7 +3410,7 @@ func (e *Engine) verifyExistingVMFloatingIP(ctx context.Context, rec *state.Depl
 		return nil
 	}
 	expectedFIPID := strings.TrimSpace(rec.FloatingIPID)
-	wantIP := strings.TrimSpace(firstNonEmpty(rec.VMIP, rec.ExpectedVMIP))
+	wantIP := rec.ExpectedPublicIP()
 	if wantIP != "" {
 		validWant, ok := provision.ConfirmedIPAddress(wantIP)
 		if !ok {
@@ -4085,7 +4085,7 @@ func fipName(vmID string) string { return "fip-" + vmID }
 // A create of the address with no answer, or the question about one an
 // earlier run asked for (floatingip), is the error: the run stops there.
 func (e *Engine) recoverFloatingIP(ctx context.Context, rec *state.DeploymentRecord, sf *state.File, waitFirst bool) error {
-	wantIP := strings.TrimSpace(rec.ExpectedVMIP)
+	wantIP := rec.ExpectedPublicIP()
 	if wantIP != "" {
 		validWant, ok := provision.ConfirmedIPAddress(wantIP)
 		if !ok {

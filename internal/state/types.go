@@ -7,6 +7,7 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -112,6 +113,18 @@ type DeploymentRecord struct {
 type RuleScanReceipt struct {
 	ProjectID string `json:"project_id"`
 	StartedBy *Maker `json:"started_by,omitempty"`
+}
+
+// ExpectedPublicIP returns the known expected public IP for this deployment:
+// VMIP when set, otherwise ExpectedVMIP.
+func (d *DeploymentRecord) ExpectedPublicIP() string {
+	if d == nil {
+		return ""
+	}
+	if ip := strings.TrimSpace(d.VMIP); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(d.ExpectedVMIP)
 }
 
 // RecordedCleanupProject returns the project recorded at deploy or established

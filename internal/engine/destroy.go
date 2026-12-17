@@ -942,7 +942,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 				ownedOrFree = unconfirmedFIPDeletable(fip, rec, ifaceID)
 			}
 			if err != nil || fip == nil || fip.ID != fipID || DeletingState(fip.EffectiveState()) || fip.OnNATGateway() || !ownedOrFree {
-				return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
+				return unconfirmedFloatingIP(ctx, fipID, rec.ExpectedPublicIP())
 			}
 		}
 		err := e.Cloud.DeleteFloatingIP(httpretry.Once(ctx), fipID, projectID)
@@ -977,9 +977,9 @@ var errFloatingIPReleaseUnconfirmed = i18n.Err("floating IP release not confirme
 // safe to delete: either explicitly "available" with no bindings AND matching a
 // locally recorded non-deploy_apply IP, or positively bound to rec.VMID (and to
 // primaryIfaceID whenever f carries an interface ID) in a confirmed attached
-// state with a non-empty IPAddress (matching rec.VMIP when recorded) and
-// consistent owner references. Incomplete cards, detaching/deleting states,
-// mismatched interfaces, and unproven available cards are refused.
+// state with a non-empty IPAddress (matching rec.ExpectedPublicIP() when
+// recorded) and consistent owner references. Incomplete cards, detaching/deleting
+// states, mismatched interfaces, and unproven available cards are refused.
 func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecord, primaryIfaceID string) bool {
 	if f == nil || f.OnNATGateway() || rec == nil {
 		return false
@@ -988,13 +988,14 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecor
 	if st == "" || DeletingState(st) || strings.HasPrefix(st, "error") {
 		return false
 	}
+	wantIP := rec.ExpectedPublicIP()
 	if st == "available" {
 		if f.Bound() {
 			return false
 		}
 		return rec.Source != state.SourceDeployApply &&
-			strings.TrimSpace(rec.VMIP) != "" &&
-			strings.TrimSpace(f.IPAddress) == strings.TrimSpace(rec.VMIP)
+			wantIP != "" &&
+			strings.TrimSpace(f.IPAddress) == wantIP
 	}
 	if rec.VMID == "" || !f.BoundTo(rec.VMID) || !fipOwnerRefsConsistentWithVM(f, rec.VMID) {
 		return false
@@ -1009,7 +1010,7 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecor
 	if gotIP == "" {
 		return false
 	}
-	if wantIP := strings.TrimSpace(rec.VMIP); wantIP != "" && gotIP != wantIP {
+	if wantIP != "" && gotIP != wantIP {
 		return false
 	}
 	return isConfirmedFIPState(st)

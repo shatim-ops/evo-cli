@@ -161,7 +161,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 						return errText, errFlag
 					}
 				}
-				if p.PreviewTarget.VMID != "" {
+				if p.PreviewTarget.hasBinding() {
 					r.recordPreviewTarget(p.PreviewTargetSession, p.PreviewTargetKey, p.PreviewTarget)
 				} else {
 					r.clearPreviewTarget(p.PreviewTargetKey)
@@ -173,7 +173,7 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 			return errResult(errDeleteDeadline), true
 		}
 		if p.PreviewTargetKey != "" {
-			if bound, ok := r.lookupPreviewTarget(p.PreviewTargetKey); ok && bound.VMID != "" {
+			if bound, ok := r.lookupPreviewTarget(p.PreviewTargetKey); ok && bound.hasBinding() {
 				ctx = withPreviewTarget(ctx, bound)
 			}
 		}
@@ -658,6 +658,11 @@ type previewTarget struct {
 	VMID           string
 	FloatingIPID   string
 	AllowCreateFIP *bool
+	PlanDigest     string
+}
+
+func (t previewTarget) hasBinding() bool {
+	return t.VMID != "" || t.PlanDigest != ""
 }
 
 type previewTargetKey struct{}
@@ -668,7 +673,7 @@ func withPreviewTarget(ctx context.Context, target previewTarget) context.Contex
 
 func previewTargetFrom(ctx context.Context) (previewTarget, bool) {
 	v, ok := ctx.Value(previewTargetKey{}).(previewTarget)
-	if !ok || v.VMID == "" {
+	if !ok || !v.hasBinding() {
 		return previewTarget{}, false
 	}
 	return clonePreviewTarget(v), true
@@ -856,7 +861,7 @@ func (b *previewBindings) pruneTargetsLocked(now time.Time) {
 }
 
 func (r *Registry) recordPreviewTarget(session, key string, target previewTarget) {
-	if key == "" || target.VMID == "" {
+	if key == "" || !target.hasBinding() {
 		return
 	}
 	r.previews.mu.Lock()

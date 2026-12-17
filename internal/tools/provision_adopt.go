@@ -240,11 +240,10 @@ func continuedVMInvalidIDError(id string, cliFlag ...bool) error {
 }
 
 func continuedVMGoneError(tool, id string, cliFlag ...bool) error {
-	// The hint names no way round the question: a call without the
-	// argument and with the consent of the step would make the new VM
-	// unasked («Риск», conclusion 129, У1). And what the cut call left
-	// — a floating IP, the folder's record — is named with its way
-	// out (axis 3, У2), for the person to decide.
+	// The hint never bypasses fresh consent: omitting the VM ID while keeping
+	// confirmation would create a new VM without asking. Any leftover
+	// resources (floating IP, local folder record) are reported with their
+	// cleanup command so the person can decide.
 	cli := len(cliFlag) > 0 && cliFlag[0]
 	msg := i18n.Tf("the VM this call went on with (%s) is no longer there; no new VM was created", "ВМ, которую продолжал вызов (%s), больше нет; новая не создана", id)
 	if cli {

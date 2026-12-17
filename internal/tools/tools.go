@@ -2961,11 +2961,17 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 	// missing from the state is billed and destroy cannot find it.
 	// ports holds what sgrules.Open recorded (the group, the ports, the
 	// rules it created): destroy deletes those rules.
+	expectedVMIP := ""
+	if adoptRec != nil {
+		expectedVMIP = adoptRec.ExpectedPublicIP()
+	}
 	var ports state.DeploymentRecord
 	saveState := func(vmID, status, publicIP string, fipUnconfirmed bool) error {
 		return state.Update(statePath, stateLockWait, func(sf *state.File) error {
 			recordProject := projectID
 			var prevUnconfirmed bool
+			var prevExpectedIP string
+			var prevFIPID string
 			if old := sf.FindDeployment(vmID); old != nil {
 				if s.projectBound {
 					if !sameCallProject(ctx, old.ProjectID, projectID) {
@@ -2974,15 +2980,26 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					recordProject = old.ProjectID
 				}
 				prevUnconfirmed = old.FloatingIPUnconfirmed
+				prevExpectedIP = old.ExpectedPublicIP()
+				prevFIPID = old.FloatingIPID
 			}
-			// Keep FloatingIPUnconfirmed=true from the moment a FloatingIPID is
-			// recorded through cutShort, timeout, cancellation, and adoption,
-			// clearing it only after positive binding confirmation.
-			unconfirmed := fipID != "" && (fipUnconfirmed || (prevUnconfirmed && publicIP == ""))
+			if prevExpectedIP == "" {
+				prevExpectedIP = expectedVMIP
+			}
+			effectiveFIPID := firstNonEmptyStr(fipID, prevFIPID)
+			// Keep FloatingIPUnconfirmed=true from the moment a FloatingIPID or
+			// expected IP is recorded through cutShort, timeout, cancellation, and
+			// adoption, clearing it only after positive binding confirmation.
+			unconfirmed := (effectiveFIPID != "" || prevExpectedIP != "") && (fipUnconfirmed || (prevUnconfirmed && publicIP == ""))
+			savedExpectedIP := ""
+			if unconfirmed || publicIP == "" {
+				savedExpectedIP = prevExpectedIP
+			}
 			rec := state.DeploymentRecord{
 				ID:                    vmID,
 				VMID:                  vmID,
 				VMIP:                  publicIP,
+				ExpectedVMIP:          savedExpectedIP,
 				VMName:                vmName,
 				CreatedBy:             eng.Maker(),
 				Source:                state.SourceProvision,
@@ -2992,7 +3009,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				SSHUser:               sshUser,
 				SSHKeyFingerprint:     localKeyFingerprint,
 				Status:                status,
-				FloatingIPID:          fipID,
+				FloatingIPID:          effectiveFIPID,
 				FloatingIPUnconfirmed: unconfirmed,
 				SecurityGroupID:       ports.SecurityGroupID,
 				SecurityGroupPorts:    ports.SecurityGroupPorts,
@@ -3209,6 +3226,23 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 						return errAnswer(clierrors.New(reason, msg, ""), fields), true
 					}
 					publicIP, fipID, fipErr = ip, id, err
+				}
+				if fipErr == nil && !noPublicIP && expectedVMIP != "" {
+					validWant, ok := provision.ConfirmedIPAddress(expectedVMIP)
+					if !ok {
+						fipErr = clierrors.New(clierrors.CodeAPIError,
+							i18n.Tf("recorded public IP %q for VM %s is invalid",
+								"записанный публичный IP %q для ВМ %s некорректен", expectedVMIP, quoteCloud(vm.ID)),
+							"")
+						publicIP = ""
+					} else if publicIP != "" && strings.TrimSpace(publicIP) != validWant {
+						fipErr = clierrors.New(clierrors.CodeAPIError,
+							i18n.Tf("floating IP %[1]s reports public IP %[2]s instead of recorded %[3]s for VM %[4]s",
+								"floating IP %[1]s сообщает публичный IP %[2]s вместо записанного %[3]s для ВМ %[4]s",
+								quoteCloud(fipID), quoteCloud(publicIP), quoteCloud(validWant), quoteCloud(vm.ID)),
+							"")
+						publicIP = ""
+					}
 				}
 				if ctx.Err() != nil {
 					if fipErr != nil {
@@ -4162,6 +4196,9 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if d.VMIP != "" {
 					fipRec.VMIP = d.VMIP
 				}
+				if d.ExpectedVMIP != "" {
+					fipRec.ExpectedVMIP = d.ExpectedVMIP
+				}
 			}
 		}
 		matchedRecords = len(ids)
@@ -4248,13 +4285,13 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	keptNoAutoRelease := false
 	hasPriorIPDecision := eng.HasLegacyFloatingIPResolution(&fipRec)
 	deployApplyWithoutFIP := recordedHere && allDeployApply &&
-		fipRec.FloatingIPID == "" && fipRec.VMIP == "" &&
+		fipRec.FloatingIPID == "" && fipRec.ExpectedPublicIP() == "" &&
 		!hasPriorIPDecision && !fipRec.LegacyFloatingIPPending && len(trackedRequests) == 0
 	// The saved address, including its absence, is part of the receipt ID.
 	// Never backfill VMIP from the live VM card when FloatingIPUnconfirmed is
 	// set (it would bypass unconfirmedFIPDeletable on available FIPs) or for a
 	// deploy_apply record created without a floating IP (external_ip=false).
-	if fipRec.VMIP == "" && !hasPriorIPDecision && !fipRec.FloatingIPUnconfirmed {
+	if fipRec.ExpectedPublicIP() == "" && !hasPriorIPDecision && !fipRec.FloatingIPUnconfirmed {
 		addr := firstNonEmptyStr(target.FloatingIP, target.PublicIP)
 		if deployApplyWithoutFIP {
 			if addr != "" {
@@ -4265,7 +4302,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 		} else {
 			// An address found only on a VM this directory did not record is
 			// released when evo made it; one the user reserved stays unless
-			// release_ip=true was asked for (release QA, B-lifecycle 5).
+			// release_ip=true was asked for.
 			if addr != "" && !recordedHere && !explicitRelease && releaseIP {
 				evoMade := false
 				fips, e := eng.Cloud.ListFloatingIPs(ctx, projectID)
