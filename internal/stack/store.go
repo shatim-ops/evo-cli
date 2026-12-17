@@ -177,11 +177,11 @@ type Step struct {
 	// async handling
 	PollTool  string `json:"poll_tool,omitempty"`  // operation-poll tool for ReadyKind "op" (lb_operation/vpc_operation/…)
 	ReadyKind string `json:"ready_kind,omitempty"` // "" (sync) | "op" (poll operation) | "status" (poll a get tool for a ready status)
-	// ReadyKind "status": poll StatusTool({StatusArg: id}) until StatusField contains ReadyValue
+	// ReadyKind "status": poll StatusTool({StatusArg: id}) until StatusField matches ReadyValue
 	StatusTool  string `json:"status_tool,omitempty"`  // pg_get / k8s_get
 	StatusArg   string `json:"status_arg,omitempty"`   // id arg name: cluster_id
 	StatusField string `json:"status_field,omitempty"` // "status"
-	ReadyValue  string `json:"ready_value,omitempty"`  // "READY" / "RUNNING" (substring match)
+	ReadyValue  string `json:"ready_value,omitempty"`  // "READY" / "RUNNING" (exact service status)
 	// runtime
 	Status     string `json:"status"` // pending|running|waiting|done|error
 	OpID       string `json:"op_id,omitempty"`
@@ -403,7 +403,22 @@ func jobsDir() (string, error) {
 		return "", errors.New(i18n.T("no home directory (HOME is not set) for the stack jobs (~/.evo/stack-jobs)",
 			"нет домашнего каталога (HOME не задан) для заданий стека (~/.evo/stack-jobs)"))
 	}
-	return filepath.Join(config.DataDir(home), "stack-jobs"), nil
+	data := config.DataDir(home)
+	jobs := filepath.Join(data, "stack-jobs")
+	// Reject links before taking a lock or opening a job, including on reads.
+	for _, dir := range []string{data, jobs} {
+		st, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if !st.IsDir() {
+			return "", fmt.Errorf(i18n.T("%s must be a directory, not a link or file", "%s должен быть каталогом, а не ссылкой или файлом"), dir)
+		}
+	}
+	return jobs, nil
 }
 
 func newID() string {

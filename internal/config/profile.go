@@ -348,7 +348,7 @@ func readYAML(path string, v any) (exists bool, err error) {
 	if path == "" { // no config directory: no profiles
 		return false, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := ReadFileNoFollow(path)
 	if err != nil {
 		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 			// A file in the way of the path: ENOTDIR on Linux and macOS,
@@ -381,9 +381,10 @@ func readYAML(path string, v any) (exists bool, err error) {
 			i18n.T("Check the file permissions", "Проверьте права на файл"), err)
 	}
 	if err := yaml.Unmarshal(data, v); err != nil {
-		return true, clerrors.Wrap(clerrors.CodeConfigInvalid, i18n.Tf("parsing %s: %v", "разбор %s: %v", path, err),
+		// YAML conversion errors may contain a line of the file.
+		return true, clerrors.New(clerrors.CodeConfigInvalid, i18n.Tf("parsing %s: invalid YAML", "разбор %s: неверный формат YAML", path),
 			i18n.Tf("Fix the YAML syntax or recreate the profile with '%s configure'",
-				"Исправьте синтаксис YAML или создайте профиль заново: '%s configure'", AppName), err)
+				"Исправьте синтаксис YAML или создайте профиль заново: '%s configure'", AppName))
 	}
 	return true, nil
 }

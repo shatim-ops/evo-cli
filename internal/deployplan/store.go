@@ -334,11 +334,7 @@ func LoadFor(stateDir, planID string, admits func(string) bool, cliFlag ...bool)
 				"план %q не найден: plan_id выглядит как plan-0123456789ab (его выдаёт deploy_plan)", planID),
 			"")
 	}
-	read := os.ReadFile
-	if admits != nil {
-		read = config.ReadFileNoFollow
-	}
-	data, err := read(filepath.Join(plansPath(stateDir), planID+".json"))
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), planID+".json"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, planNotFound(planID, cli)
@@ -519,10 +515,6 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 		}
 		return nil, err
 	}
-	read := os.ReadFile
-	if admits != nil {
-		read = config.ReadFileNoFollow
-	}
 	var out []*Plan
 	for _, entry := range entries {
 		name := entry.Name()
@@ -533,7 +525,7 @@ func ListContinuationPlans(stateDir string, admits func(string) bool) ([]*Plan, 
 		if !validPlanID(planID) {
 			continue
 		}
-		data, rerr := read(filepath.Join(plansPath(stateDir), name))
+		data, rerr := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), name))
 		if rerr != nil {
 			if os.IsNotExist(rerr) {
 				continue
