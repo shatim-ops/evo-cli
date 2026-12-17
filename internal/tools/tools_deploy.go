@@ -433,6 +433,9 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 						rec.MarkFloatingIPNotOwned()
 					}
 				}
+			} else if rec.FloatingIPID == "" && sameVM && old.FloatingIPID != "" && old.FloatingIPOwned && !old.ExplicitForeignFloatingIP() {
+				rec.FloatingIPID = old.FloatingIPID
+				rec.FloatingIPOwned = true
 			} else if rec.FloatingIPID == "" && sameVM && old.FloatingIPID != "" && old.ExplicitForeignFloatingIP() && !old.FloatingIPOwned {
 				rec.FloatingIPID = old.FloatingIPID
 				rec.FloatingIPOwned = false
@@ -444,7 +447,7 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 			if rec.PendingFloatingIPID == "" && rec.VMIP == "" && samePlanVM {
 				rec.PendingFloatingIPID = old.PendingFloatingIPID
 			}
-			if !rec.FloatingIPConflict && rec.VMIP == "" && samePlanVM && old.FloatingIPConflict {
+			if !rec.FloatingIPConflict && rec.VMIP == "" && sameVM && old.FloatingIPConflict {
 				if (rec.FloatingIPID != "" && rec.FloatingIPID == old.FloatingIPID) ||
 					(rec.PendingFloatingIPID != "" && rec.PendingFloatingIPID == old.PendingFloatingIPID) {
 					rec.FloatingIPConflict = true
@@ -1286,6 +1289,7 @@ func recordedPlanFIPState(sf *state.File, plan *deployplan.Plan, vmID string) (f
 		return "", "", false, false, "", "", false
 	}
 	planProject := projectscope.Canonical(plan.ProjectID)
+	wantVM := projectscope.Canonical(vmID)
 	for _, d := range sf.ActiveDeployments() {
 		if d.PlanID != plan.PlanID {
 			continue
@@ -1293,7 +1297,7 @@ func recordedPlanFIPState(sf *state.File, plan *deployplan.Plan, vmID string) (f
 		if projectscope.Canonical(d.ProjectID) != planProject {
 			continue
 		}
-		if vmID != "" && d.VMID != vmID {
+		if wantVM != "" && projectscope.Canonical(d.VMID) != wantVM {
 			continue
 		}
 		if d.FloatingIPID != "" {
@@ -1301,6 +1305,26 @@ func recordedPlanFIPState(sf *state.File, plan *deployplan.Plan, vmID string) (f
 		}
 		if d.PendingFloatingIPID != "" {
 			return "", "", false, d.ExplicitForeignFloatingIP(), d.PendingFloatingIPID, d.VMID, d.FloatingIPConflict
+		}
+	}
+	// When adopting an existing VM under a new plan_id, recover its recorded
+	// evo-owned floating IP (or pending continuation ID) by (project, vm_id)
+	// so changing plan_id never drops the VM's billed FIP or skips consistency
+	// checks on GetFloatingIP(oldID).
+	if wantVM != "" {
+		for _, d := range sf.ActiveDeployments() {
+			if projectscope.Canonical(d.ProjectID) != planProject {
+				continue
+			}
+			if projectscope.Canonical(d.VMID) != wantVM {
+				continue
+			}
+			if d.FloatingIPID != "" && d.FloatingIPOwned && !d.ExplicitForeignFloatingIP() {
+				return d.FloatingIPID, d.VMID, true, false, d.PendingFloatingIPID, d.VMID, d.FloatingIPConflict
+			}
+			if d.PendingFloatingIPID != "" {
+				return "", "", false, d.ExplicitForeignFloatingIP(), d.PendingFloatingIPID, d.VMID, d.FloatingIPConflict
+			}
 		}
 	}
 	return "", "", false, false, "", "", false

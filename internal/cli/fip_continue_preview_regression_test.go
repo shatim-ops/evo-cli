@@ -779,7 +779,8 @@ func TestProvisionCLI_PinnedAdoptDisappearsBeforeExecute_NoPublicIP(t *testing.T
 			}
 			t.Cleanup(func() { toolEngine = base })
 
-			args := []string{"--json", "--yes", "vm", "create", "cli-vanish"}
+			args := []string{"--json", "--yes", "vm", "create", "cli-vanish",
+				"--meta", "public_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example"}
 			if noPublicIP {
 				args = append(args, "--no-public-ip")
 			}
@@ -1241,7 +1242,9 @@ func TestCLIJSON_PrivateProvisionAdoptPreview_HasAdoptingVMIDAndNoPublicIPPromis
 			}
 			t.Cleanup(func() { toolEngine = base })
 
-			code, out, errOut := runCLI(t, "", "vm", "create", "priv-adopt-cli", "--no-public-ip", "--dry-run", "--json")
+			code, out, errOut := runCLI(t, "", "vm", "create", "priv-adopt-cli",
+				"--meta", "public_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example",
+				"--no-public-ip", "--dry-run", "--json")
 			if code != 0 {
 				t.Fatalf("vm create --no-public-ip --dry-run --json exit=%d\nstdout=%s\nstderr=%s", code, out, errOut)
 			}
@@ -1267,7 +1270,9 @@ func TestCLIJSON_PrivateProvisionAdoptPreview_HasAdoptingVMIDAndNoPublicIPPromis
 			}
 
 			// Text dry-run must also reflect RU/EN continuation summary without promising a public IP.
-			codeTxt, outTxt, errTxt := runCLI(t, "", "vm", "create", "priv-adopt-cli", "--no-public-ip", "--dry-run")
+			codeTxt, outTxt, errTxt := runCLI(t, "", "vm", "create", "priv-adopt-cli",
+				"--meta", "public_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example",
+				"--no-public-ip", "--dry-run")
 			if codeTxt != 0 {
 				t.Fatalf("vm create --no-public-ip --dry-run (%s) exit=%d\nstdout=%s\nstderr=%s", lang, codeTxt, outTxt, errTxt)
 			}

@@ -108,6 +108,7 @@ func deploymentWorld(t *testing.T, bound bool) *stateWorld {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	t.Setenv(config.EnvConfigDir, filepath.Join(root, "config-canary"))
 	w := &stateWorld{t: t, dir: root, file: filepath.Join(root, "compose-canary.yml"), backends: map[string]*stateBackend{}}
 	if err := os.WriteFile(w.file, []byte("services:\n  web:\n    image: nginx\n"), 0600); err != nil {

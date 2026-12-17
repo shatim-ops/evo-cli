@@ -1249,9 +1249,10 @@ func (c *detachingConflictCloud) DeleteFloatingIP(ctx context.Context, id, proje
 }
 
 // When a second plan adopts the SAME stopped VM originally created by a
-// first plan, saving state for plan2 must NOT carry over plan1's FloatingIPID;
-// after restart, plan1's free FIP stays free with 0 AttachFloatingIP calls.
-func TestDeployApply_StoppedVMAdoptedBySecondPlan_DoesNotInheritOldFIPAfterRestart(t *testing.T) {
+// first plan, saving state for plan2 must preserve the VM's recorded evo-owned
+// FloatingIPID across plan_id change; after restart, plan2 reuses that free
+// FIP instead of creating a second paid address and orphaning the old one.
+func TestDeployApply_StoppedVMAdoptedBySecondPlan_PreservesOwnedFIPAfterRestart(t *testing.T) {
 	shortenDeployApplyWaits(t)
 
 	const vmID = "00000000-0000-4000-8000-000000000083"
@@ -1289,7 +1290,7 @@ func TestDeployApply_StoppedVMAdoptedBySecondPlan_DoesNotInheritOldFIPAfterResta
 	}
 
 	// Step 1: plan2 adopts the stopped VM -> returns stopped status, keeps plan2,
-	// and must NOT carry over oldFIPID into plan2's record.
+	// and preserves the VM's recorded evo-owned oldFIPID.
 	adoptText, adoptErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan2.PlanID, "confirmed": true})
 	if !adoptErr || !strings.Contains(adoptText, `"vm_status": "stopped"`) {
 		t.Fatalf("stopped VM adopt by plan2 = (err=%v, %s), want stopped error", adoptErr, adoptText)
@@ -1299,11 +1300,12 @@ func TestDeployApply_StoppedVMAdoptedBySecondPlan_DoesNotInheritOldFIPAfterResta
 		t.Fatal(err)
 	}
 	rec := sfAfterAdopt.FindDeployment(vmID)
-	if rec == nil || rec.PlanID != plan2.PlanID || rec.FloatingIPID != "" {
-		t.Fatalf("after stopped adopt by plan2: record = %+v, want PlanID=%q FloatingIPID=\"\"", rec, plan2.PlanID)
+	if rec == nil || rec.PlanID != plan2.PlanID || rec.FloatingIPID != oldFIPID || !rec.FloatingIPOwned {
+		t.Fatalf("after stopped adopt by plan2: record = %+v, want PlanID=%q FloatingIPID=%q FloatingIPOwned=true", rec, plan2.PlanID, oldFIPID)
 	}
 
-	// Step 2 (restart): VM is now running; apply plan2 again -> must NOT attach oldFIPID.
+	// Step 2 (restart): VM is now running; apply plan2 again -> must reuse oldFIPID
+	// with 0 second paid CreateFloatingIP calls.
 	base.mu.Lock()
 	base.vms[0].Status = "running"
 	base.mu.Unlock()
@@ -1312,10 +1314,25 @@ func TestDeployApply_StoppedVMAdoptedBySecondPlan_DoesNotInheritOldFIPAfterResta
 	if doneErr {
 		t.Fatalf("plan2 apply after restart failed: %s", doneText)
 	}
+	if cloud.fipCreateCnt != 0 {
+		t.Fatalf("CreateFloatingIP count = %d, want 0 (must reuse %q)", cloud.fipCreateCnt, oldFIPID)
+	}
+	reused := false
 	for _, id := range cloud.attachCalls {
 		if id == oldFIPID {
-			t.Fatalf("plan2 attached plan1's free FIP %q: %v", oldFIPID, cloud.attachCalls)
+			reused = true
 		}
+	}
+	if !reused {
+		t.Fatalf("plan2 did not attach recorded owned FIP %q: %v", oldFIPID, cloud.attachCalls)
+	}
+	sfAfterDone, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recDone := sfAfterDone.FindDeployment(vmID)
+	if recDone == nil || recDone.FloatingIPID != oldFIPID || !recDone.FloatingIPOwned {
+		t.Fatalf("after plan2 apply: record = %+v, want FloatingIPID=%q FloatingIPOwned=true", recDone, oldFIPID)
 	}
 }
 
@@ -1693,6 +1710,9 @@ func TestDeployApply_FIPActionChangedAfterVMRunning_SavePreviewError(t *testing.
 			if err := os.Chmod(plansDir, 0o500); err != nil {
 				setupErr = err
 			}
+			return
+		}
+		if usedDirBlocker {
 			return
 		}
 		raw, err := os.ReadFile(planPath)

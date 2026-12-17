@@ -324,3 +324,66 @@ func TestDocs_D134_MigrationCitesExactDecision(t *testing.T) {
 		t.Fatalf("mutant D134->D131 did not fail mentioning D134: err=%v", mutErr)
 	}
 }
+
+var (
+	d135WindowsPersonalPublic = regexp.MustCompile(`(?i)публичной\s+ВМ`)
+	d135WindowsOverbroad      = regexp.MustCompile(`(?i)на\s+Windows\s+создание\s+ВМ\s+с\s+генерируемым\s+паролем`)
+)
+
+func checkD135WindowsPublicVMScope(docs map[string]string) error {
+	for _, name := range []string{
+		"README.md",
+		"docs/release-notes/v1.10.0.md",
+		"changelog.d/preview-body-unnamed-tail.md",
+		"docs/RELEASING.md",
+		"docs/internal/standalone/DECISIONS.md",
+	} {
+		body := docs[name]
+		if !strings.Contains(body, "Windows") || !strings.Contains(body, "CONFIG_INVALID") {
+			return fmt.Errorf("%s: missing Windows CONFIG_INVALID description", name)
+		}
+		if d135WindowsOverbroad.MatchString(body) {
+			return fmt.Errorf("%s: overbroad Windows wording (must scope personal CLI refusal to public VM)", name)
+		}
+		if !d135WindowsPersonalPublic.MatchString(body) {
+			return fmt.Errorf("%s: Windows personal CLI CONFIG_INVALID description must specify «публичной ВМ» (consistent with D135)", name)
+		}
+	}
+	return nil
+}
+
+// TestDocs_D135_WindowsPublicVMScopeConsistent checks that user-facing docs
+// (README, release notes, changelog fragment) agree with D135 and RELEASING.md
+// that the Windows personal-CLI CONFIG_INVALID refusal applies specifically to
+// public VMs created with a generated password and no SSH key.
+func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
+	root := filepath.Join("..", "..")
+	paths := []string{
+		"README.md",
+		"docs/release-notes/v1.10.0.md",
+		"changelog.d/preview-body-unnamed-tail.md",
+		"docs/RELEASING.md",
+		"docs/internal/standalone/DECISIONS.md",
+	}
+	docs := make(map[string]string, len(paths))
+	for _, rel := range paths {
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs[rel] = string(b)
+	}
+	if err := checkD135WindowsPublicVMScope(docs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutant guard: broadening README wording back to "всех ВМ" must fail.
+	mutated := map[string]string{}
+	for k, v := range docs {
+		mutated[k] = v
+	}
+	mutated["README.md"] = strings.ReplaceAll(mutated["README.md"], "создание публичной ВМ с генерируемым паролем", "на Windows создание ВМ с генерируемым паролем")
+	if err := checkD135WindowsPublicVMScope(mutated); err == nil {
+		t.Fatal("mutant overbroad README wording unexpectedly passed")
+	}
+}

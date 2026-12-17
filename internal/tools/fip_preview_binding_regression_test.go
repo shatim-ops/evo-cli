@@ -124,8 +124,7 @@ func testDeployPlan(planID, vmName string, withPassword bool, ports []int) *depl
 	if withPassword {
 		p.MetaFields = []string{"linux_password"}
 	} else {
-		p.PublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest test@test"
-		p.MetaStatic = map[string]string{"public_key": p.PublicKey}
+		withOwnerSSHKey(p)
 	}
 	return p
 }
@@ -1338,9 +1337,10 @@ func TestProvision_PinnedAdoptDisappearsBeforeExecute_ZeroCreates(t *testing.T) 
 			}
 
 			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
-				"name":         vmName,
-				"no_public_ip": noPublicIP,
-				"confirmed":    true,
+				"name":           vmName,
+				"no_public_ip":   noPublicIP,
+				"image_metadata": map[string]any{"ssh_key": provisionOwnerKey},
+				"confirmed":      true,
 			})
 			m := decode(t, text)
 			if !isErr || m["reason"] != clierrors.CodeVMNotFound {
@@ -2142,8 +2142,9 @@ func TestProvision_PrivateAdoptPreview_HasAdoptingVMIDAndNoPublicIPPromise(t *te
 			}
 
 			text, isErr := r.handlers["provision"](context.Background(), map[string]any{
-				"name":         vmName,
-				"no_public_ip": true,
+				"name":           vmName,
+				"no_public_ip":   true,
+				"image_metadata": map[string]any{"ssh_key": provisionOwnerKey},
 			})
 			m := decode(t, text)
 			if !isErr || m["status"] != "confirmation_required" {

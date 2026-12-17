@@ -11,6 +11,7 @@ import (
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -37,6 +38,58 @@ type VMBindingResult struct {
 	ContradictoryIDs  []string
 }
 
+func sameCanonicalID(a, b string) bool {
+	ca := projectscope.Canonical(a)
+	return ca != "" && ca == projectscope.Canonical(b)
+}
+
+func containsCanonicalID(ids []string, target string) bool {
+	want := projectscope.Canonical(target)
+	if want == "" {
+		return false
+	}
+	for _, id := range ids {
+		if projectscope.Canonical(id) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateVMDetail verifies that a non-nil VMDetail with a non-empty ID
+// canonically matches targetVMID. A mismatch returns a fatal AmbiguousBindingError
+// with CodeAPIError so callers never consume interfaces belonging to another VM.
+func ValidateVMDetail(detail *provision.VMDetail, targetVMID string) error {
+	if detail == nil || detail.ID == "" || targetVMID == "" {
+		return nil
+	}
+	if sameCanonicalID(detail.ID, targetVMID) {
+		return nil
+	}
+	return &AmbiguousBindingError{
+		VMID:   targetVMID,
+		Detail: detail.ID,
+		err: clerrors.New(clerrors.CodeAPIError,
+			i18n.Tf("VM detail response returned ID %q instead of requested %q",
+				"ответ с данными ВМ вернул ID %q вместо запрошенного %q", detail.ID, targetVMID),
+			i18n.T("Check the VM interfaces and floating IPs before retrying.",
+				"Проверьте интерфейсы ВМ и список floating IP перед повтором.")),
+	}
+}
+
+// AttachInterfaceID returns the validated interface ID to use when attaching
+// or creating a new floating IP: the primary interface when marked, else the
+// first validated interface of the target VM.
+func (r VMBindingResult) AttachInterfaceID() string {
+	if r.PrimaryIfaceID != "" {
+		return r.PrimaryIfaceID
+	}
+	if len(r.IfaceIDs) > 0 {
+		return r.IfaceIDs[0]
+	}
+	return ""
+}
+
 // CheckTrackedIDs marks r as ambiguous and inconsistent when any of the
 // tracked floating IP IDs (recorded, attach, pending, or receipt IDs)
 // appeared with contradictory duplicate entries in the project's FIP list.
@@ -48,10 +101,10 @@ func (r *VMBindingResult) CheckTrackedIDs(ids ...string) {
 		if id == "" {
 			continue
 		}
-		if slices.Contains(r.ContradictoryIDs, id) {
+		if containsCanonicalID(r.ContradictoryIDs, id) {
 			r.Ambiguous = true
 			r.Inconsistent = true
-			if !slices.Contains(r.AmbiguousIDs, id) {
+			if !containsCanonicalID(r.AmbiguousIDs, id) {
 				r.AmbiguousIDs = append(r.AmbiguousIDs, id)
 			}
 		}
@@ -65,32 +118,54 @@ func (r VMBindingResult) IsSingleTrackedConflict(trackedIDs ...string) bool {
 		return false
 	}
 	id := r.AmbiguousIDs[0]
-	return id != "" && slices.Contains(trackedIDs, id)
+	return id != "" && containsCanonicalID(trackedIDs, id)
 }
 
-// CardSelfContradictsVM reports whether a single floating IP card claims
+// CardSelfContradictsVM reports whether a single floating IP card has
+// conflicting internal structural owner references (across vm, interface.vm,
+// interface.vm_id, nat_gateway, interface.nat_gateway, or interface IDs),
+// combines NAT gateway ownership with VM/interface ownership, or claims
 // attachment to vmID (or one of its interfaces in ifaceIDs) while
-// simultaneously naming a NAT gateway, a different VM ID, or — when
-// ifaceListComplete is true — an interface ID absent from ifaceIDs.
+// simultaneously naming a NAT gateway, an unidentified or different VM ID, or —
+// when ifaceListComplete is true — an interface ID absent from ifaceIDs.
 func CardSelfContradictsVM(f *provision.FloatingIP, vmID string, ifaceIDs []string, ifaceListComplete bool) bool {
 	if f == nil {
 		return false
 	}
-	boundVM := f.BoundVMID()
-	boundIface := f.BoundInterfaceID()
-	matchesVM := vmID != "" && boundVM == vmID
-	matchesIface := boundIface != "" && slices.Contains(ifaceIDs, boundIface)
+	refs := f.OwnerRefs()
+	if refs.Conflicting {
+		return true
+	}
+	if refs.NATGateway && (len(refs.VMIDs) > 0 || len(refs.IfaceIDs) > 0 || f.Bound()) {
+		return true
+	}
+	matchesVM := vmID != "" && containsCanonicalID(refs.VMIDs, vmID)
+	matchesIface := false
+	for _, id := range refs.IfaceIDs {
+		if containsCanonicalID(ifaceIDs, id) {
+			matchesIface = true
+			break
+		}
+	}
 	if !matchesVM && !matchesIface {
 		return false
 	}
-	if f.OnNATGateway() {
+	if refs.NATGateway || refs.HasUnidentifiedVM {
 		return true
 	}
-	if boundVM != "" && vmID != "" && boundVM != vmID {
-		return true
+	if vmID != "" {
+		for _, id := range refs.VMIDs {
+			if !sameCanonicalID(id, vmID) {
+				return true
+			}
+		}
 	}
-	if ifaceListComplete && matchesVM && boundIface != "" && !slices.Contains(ifaceIDs, boundIface) {
-		return true
+	if ifaceListComplete && matchesVM && len(refs.IfaceIDs) > 0 {
+		for _, id := range refs.IfaceIDs {
+			if !containsCanonicalID(ifaceIDs, id) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -101,20 +176,170 @@ func (r VMBindingResult) CardSelfContradicts(f *provision.FloatingIP, vmID strin
 	return CardSelfContradictsVM(f, vmID, r.IfaceIDs, r.IfaceListComplete)
 }
 
-func fipsContradict(a, b *provision.FloatingIP) bool {
-	if a == nil || b == nil {
+// CardBoundToTargetVM reports whether f is consistently bound to vmID or one
+// of its validated interfaces in ifaceIDs (including secondary interfaces),
+// without any self-contradiction or NAT gateway ownership.
+func CardBoundToTargetVM(f *provision.FloatingIP, vmID string, ifaceIDs []string, ifaceListComplete bool) bool {
+	if f == nil || f.OnNATGateway() || CardSelfContradictsVM(f, vmID, ifaceIDs, ifaceListComplete) {
 		return false
 	}
-	stA := strings.ToLower(strings.TrimSpace(a.EffectiveState()))
-	stB := strings.ToLower(strings.TrimSpace(b.EffectiveState()))
-	if stA != stB || a.Available() != b.Available() || a.Bound() != b.Bound() || a.OnNATGateway() != b.OnNATGateway() {
+	refs := f.OwnerRefs()
+	if refs.HasUnidentifiedVM {
+		return false
+	}
+	if vmID != "" {
+		for _, id := range refs.VMIDs {
+			if !sameCanonicalID(id, vmID) {
+				return false
+			}
+		}
+	}
+	if len(ifaceIDs) > 0 {
+		for _, id := range refs.IfaceIDs {
+			if !containsCanonicalID(ifaceIDs, id) {
+				return false
+			}
+		}
+	}
+	if vmID != "" && containsCanonicalID(refs.VMIDs, vmID) {
 		return true
 	}
-	if a.BoundVMID() != b.BoundVMID() || a.BoundInterfaceID() != b.BoundInterfaceID() {
+	for _, id := range refs.IfaceIDs {
+		if containsCanonicalID(ifaceIDs, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// CardBoundToTarget reports whether f is consistently bound to vmID or any
+// validated interface captured in r.
+func (r VMBindingResult) CardBoundToTarget(f *provision.FloatingIP, vmID string) bool {
+	return CardBoundToTargetVM(f, vmID, r.IfaceIDs, r.IfaceListComplete)
+}
+
+// CardBoundToOtherVM reports whether f is attached to a NAT gateway or to a
+// resource other than (vmID, ifaceIDs).
+func CardBoundToOtherVM(f *provision.FloatingIP, vmID string, ifaceIDs []string, ifaceListComplete bool) bool {
+	if f == nil {
+		return false
+	}
+	if f.OnNATGateway() {
 		return true
 	}
-	if a.IPAddress != "" && b.IPAddress != "" && a.IPAddress != b.IPAddress {
-		return true
+	if !f.Bound() {
+		return false
+	}
+	return !CardBoundToTargetVM(f, vmID, ifaceIDs, ifaceListComplete)
+}
+
+// CardBoundToOther reports whether f is attached to a NAT gateway or to a
+// resource other than vmID and the validated interfaces captured in r.
+func (r VMBindingResult) CardBoundToOther(f *provision.FloatingIP, vmID string) bool {
+	return CardBoundToOtherVM(f, vmID, r.IfaceIDs, r.IfaceListComplete)
+}
+
+// CardContradictionErr builds a fatal AmbiguousBindingError for a single
+// self-contradictory floating IP card.
+func CardContradictionErr(f *provision.FloatingIP, vmID string) error {
+	var ids []string
+	if f != nil {
+		if label := firstNonEmptyStr(f.ID, f.IPAddress, f.Name); label != "" {
+			ids = []string{label}
+		}
+	}
+	return (&VMBindingResult{
+		Conflict:     true,
+		Inconsistent: true,
+		Ambiguous:    true,
+		AmbiguousIDs: ids,
+	}).AmbiguousErr(vmID)
+}
+
+func canonicalIDSetEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, id := range a {
+		if !containsCanonicalID(b, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// cardsContradict checks order-independently whether duplicate floating IP
+// cards sharing one ID disagree on effective state, availability/binding/NAT
+// flags, structural owners, or non-empty IP addresses across all entries.
+func cardsContradict(cards []*provision.FloatingIP) bool {
+	if len(cards) < 2 {
+		return false
+	}
+	var (
+		hasBase      bool
+		baseState    string
+		baseAvail    bool
+		baseBound    bool
+		baseNAT      bool
+		baseUnidVM   bool
+		baseVMIDs    []string
+		baseIfaceIDs []string
+		nonEmptyIPs  []string
+		allVMIDs     []string
+		allIfaceIDs  []string
+	)
+	for _, c := range cards {
+		if c == nil {
+			continue
+		}
+		refs := c.OwnerRefs()
+		if refs.Conflicting {
+			return true
+		}
+		st := strings.ToLower(strings.TrimSpace(c.EffectiveState()))
+		avail := c.Available()
+		bound := c.Bound()
+		nat := c.OnNATGateway()
+		ip := strings.TrimSpace(c.IPAddress)
+		if ip != "" && !slices.Contains(nonEmptyIPs, ip) {
+			nonEmptyIPs = append(nonEmptyIPs, ip)
+			if len(nonEmptyIPs) > 1 {
+				return true
+			}
+		}
+		for _, id := range refs.VMIDs {
+			if !containsCanonicalID(allVMIDs, id) {
+				allVMIDs = append(allVMIDs, id)
+				if len(allVMIDs) > 1 {
+					return true
+				}
+			}
+		}
+		for _, id := range refs.IfaceIDs {
+			if !containsCanonicalID(allIfaceIDs, id) {
+				allIfaceIDs = append(allIfaceIDs, id)
+				if len(allIfaceIDs) > 1 {
+					return true
+				}
+			}
+		}
+		if !hasBase {
+			hasBase = true
+			baseState = st
+			baseAvail = avail
+			baseBound = bound
+			baseNAT = nat
+			baseUnidVM = refs.HasUnidentifiedVM
+			baseVMIDs = refs.VMIDs
+			baseIfaceIDs = refs.IfaceIDs
+			continue
+		}
+		if st != baseState || avail != baseAvail || bound != baseBound || nat != baseNAT || refs.HasUnidentifiedVM != baseUnidVM {
+			return true
+		}
+		if !canonicalIDSetEqual(refs.VMIDs, baseVMIDs) || !canonicalIDSetEqual(refs.IfaceIDs, baseIfaceIDs) {
+			return true
+		}
 	}
 	return false
 }
@@ -192,22 +417,36 @@ func firstNonEmptyStr(vals ...string) string {
 // bindings mark Ambiguous.
 func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.FloatingIP) VMBindingResult {
 	var res VMBindingResult
-	if detail != nil && (detail.ID == "" || vmID == "" || detail.ID == vmID) {
-		res.PrimaryIfaceID = detail.PrimaryInterfaceID()
-		if res.PrimaryIfaceID != "" {
-			res.IfaceIDs = append(res.IfaceIDs, res.PrimaryIfaceID)
+	addAmbiguousID := func(label string) {
+		if label != "" && !containsCanonicalID(res.AmbiguousIDs, label) {
+			res.AmbiguousIDs = append(res.AmbiguousIDs, label)
 		}
-		allHaveID := len(detail.Interfaces) > 0
-		for _, in := range detail.Interfaces {
-			if in.ID == "" {
-				allHaveID = false
-				continue
+	}
+	detailValid := false
+	if detail != nil {
+		if ValidateVMDetail(detail, vmID) != nil {
+			res.Conflict = true
+			res.Inconsistent = true
+			res.Ambiguous = true
+			addAmbiguousID(detail.ID)
+		} else {
+			detailValid = true
+			res.PrimaryIfaceID = detail.PrimaryInterfaceID()
+			if res.PrimaryIfaceID != "" {
+				res.IfaceIDs = append(res.IfaceIDs, res.PrimaryIfaceID)
 			}
-			if !slices.Contains(res.IfaceIDs, in.ID) {
-				res.IfaceIDs = append(res.IfaceIDs, in.ID)
+			allHaveID := len(detail.Interfaces) > 0
+			for _, in := range detail.Interfaces {
+				if in.ID == "" {
+					allHaveID = false
+					continue
+				}
+				if !containsCanonicalID(res.IfaceIDs, in.ID) {
+					res.IfaceIDs = append(res.IfaceIDs, in.ID)
+				}
 			}
+			res.IfaceListComplete = allHaveID
 		}
-		res.IfaceListComplete = allHaveID
 	}
 	matchIDs := res.MatchIDs(vmID)
 
@@ -219,33 +458,26 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 			continue
 		}
 		if f.ID != "" {
-			byIDAll[f.ID] = append(byIDAll[f.ID], f)
-			byID[f.ID] = f
+			canonID := projectscope.Canonical(f.ID)
+			byIDAll[canonID] = append(byIDAll[canonID], f)
+			byID[canonID] = f
 		}
 		if f.IPAddress != "" && !f.OnNATGateway() && stateUsableForVM(f.EffectiveState()) {
 			byIP[f.IPAddress] = append(byIP[f.IPAddress], f)
 		}
 	}
 	contradictory := make(map[string]bool)
-	for id, cards := range byIDAll {
-		for i := 1; i < len(cards); i++ {
-			if fipsContradict(cards[0], cards[i]) {
-				contradictory[id] = true
-				res.ContradictoryIDs = append(res.ContradictoryIDs, id)
-				break
-			}
-		}
-	}
-	addAmbiguousID := func(label string) {
-		if label != "" && !slices.Contains(res.AmbiguousIDs, label) {
-			res.AmbiguousIDs = append(res.AmbiguousIDs, label)
+	for canonID, cards := range byIDAll {
+		if cardsContradict(cards) {
+			contradictory[canonID] = true
+			res.ContradictoryIDs = append(res.ContradictoryIDs, cards[0].ID)
 		}
 	}
 
 	var candidates []VMAttachedFIP
 	addCandidate := func(c VMAttachedFIP) {
 		for i := range candidates {
-			sameID := c.ID != "" && candidates[i].ID != "" && c.ID == candidates[i].ID
+			sameID := c.ID != "" && candidates[i].ID != "" && sameCanonicalID(c.ID, candidates[i].ID)
 			sameIP := (c.ID == "" || candidates[i].ID == "") && c.IPAddress != "" && candidates[i].IPAddress != "" && c.IPAddress == candidates[i].IPAddress
 			if sameID || sameIP {
 				if candidates[i].ID == "" {
@@ -270,7 +502,7 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 		if f == nil {
 			continue
 		}
-		if f.ID != "" && contradictory[f.ID] && f.BoundToAny(matchIDs...) {
+		if f.ID != "" && contradictory[projectscope.Canonical(f.ID)] && f.BoundToAny(matchIDs...) {
 			res.Inconsistent = true
 			res.Ambiguous = true
 			addAmbiguousID(f.ID)
@@ -297,7 +529,7 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 		})
 	}
 
-	if detail != nil && (detail.ID == "" || vmID == "" || detail.ID == vmID) {
+	if detailValid {
 		for _, in := range detail.Interfaces {
 			if in.FloatingIP == nil || !stateUsableForVM(in.FloatingIP.EffectiveState()) {
 				continue
@@ -311,16 +543,18 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 				IPAddress: in.FloatingIP.IPAddress,
 			}
 			if cand.ID != "" {
-				if contradictory[cand.ID] {
+				canonCandID := projectscope.Canonical(cand.ID)
+				if contradictory[canonCandID] {
 					res.Inconsistent = true
 					res.Ambiguous = true
 					addAmbiguousID(cand.ID)
 					continue
 				}
-				if card := byID[cand.ID]; card != nil {
-					if card.OnNATGateway() || (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) || res.CardSelfContradicts(card, vmID) {
+				if card := byID[canonCandID]; card != nil {
+					selfContra := res.CardSelfContradicts(card, vmID)
+					if selfContra || card.OnNATGateway() || res.CardBoundToOther(card, vmID) {
 						res.Conflict = true
-						if res.CardSelfContradicts(card, vmID) {
+						if selfContra {
 							res.Inconsistent = true
 						}
 						res.Ambiguous = true
@@ -343,15 +577,16 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 				}
 				if len(matched) == 1 {
 					card := matched[0]
-					if card.ID != "" && contradictory[card.ID] {
+					if card.ID != "" && contradictory[projectscope.Canonical(card.ID)] {
 						res.Inconsistent = true
 						res.Ambiguous = true
 						addAmbiguousID(card.ID)
 						continue
 					}
-					if (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) || res.CardSelfContradicts(card, vmID) {
+					selfContra := res.CardSelfContradicts(card, vmID)
+					if selfContra || res.CardBoundToOther(card, vmID) {
 						res.Conflict = true
-						if res.CardSelfContradicts(card, vmID) {
+						if selfContra {
 							res.Inconsistent = true
 						}
 						res.Ambiguous = true

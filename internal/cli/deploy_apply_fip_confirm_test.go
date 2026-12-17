@@ -890,6 +890,9 @@ func TestDeployApplyCLI_SaveFIPPreviewError_NoUnusableConfirmCommand(t *testing.
 							}
 							return
 						}
+						if usedDirBlocker {
+							return
+						}
 						// Cross-platform fallback when chmod cannot block writes (Windows or root):
 						// replace the plan file with a non-empty directory after snapshotting it.
 						raw, err := os.ReadFile(planPath)

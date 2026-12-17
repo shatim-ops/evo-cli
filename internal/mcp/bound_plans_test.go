@@ -124,8 +124,10 @@ func TestSavedPlanProjectOnBothTransports(t *testing.T) {
 	for _, transport := range []string{"stdio", "SSE"} {
 		t.Run(transport, func(t *testing.T) {
 			dir := t.TempDir()
+			homeDir := t.TempDir()
 			t.Setenv("CLOUDRU_CONFIG_DIR", t.TempDir())
-			t.Setenv("HOME", t.TempDir())
+			t.Setenv("HOME", homeDir)
+			t.Setenv("USERPROFILE", homeDir)
 			clouds := map[string]*savedPlanCloud{primary: {}, second: {}}
 			var keys, ssh atomic.Int32
 			dial := deployplan.DialSSH

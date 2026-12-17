@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // VM represents a Cloud.ru virtual machine.
@@ -966,6 +967,135 @@ func boundIDFromRaw(raw json.RawMessage, altKeys ...string) string {
 	return ""
 }
 
+// FloatingIPOwnerRefs summarizes every structural owner reference carried on a
+// floating IP card across vm, interface, interface.vm, interface.vm_id,
+// nat_gateway, and interface.nat_gateway.
+type FloatingIPOwnerRefs struct {
+	VMIDs             []string
+	IfaceIDs          []string
+	NATGateway        bool
+	Conflicting       bool
+	HasUnidentifiedVM bool
+}
+
+func appendCanonicalID(ids *[]string, raw string) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return
+	}
+	want := projectscope.Canonical(id)
+	for _, existing := range *ids {
+		if projectscope.Canonical(existing) == want {
+			return
+		}
+	}
+	*ids = append(*ids, id)
+}
+
+func extractVMRefsFromRaw(raw json.RawMessage, dst *[]string) (unidentified, malformed bool) {
+	if isEmptyRaw(raw) {
+		return false, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		if strings.TrimSpace(s) != "" {
+			appendCanonicalID(dst, s)
+		}
+		return false, false
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) != nil {
+		return false, true
+	}
+	found := false
+	for _, k := range []string{"id", "vm_id"} {
+		v, ok := obj[k]
+		if !ok || isEmptyRaw(v) {
+			continue
+		}
+		var id string
+		if json.Unmarshal(v, &id) != nil || strings.TrimSpace(id) == "" {
+			malformed = true
+			continue
+		}
+		appendCanonicalID(dst, id)
+		found = true
+	}
+	if !found && !malformed {
+		unidentified = true
+	}
+	return unidentified, malformed
+}
+
+// OwnerRefs inspects all structural owner references on f (vm, interface,
+// interface.vm, interface.vm_id, nat_gateway, and interface.nat_gateway).
+// Conflicting is true when multiple distinct VM IDs or interface IDs appear on
+// the same card or when a non-empty structural reference is malformed.
+func (f FloatingIP) OwnerRefs() FloatingIPOwnerRefs {
+	var refs FloatingIPOwnerRefs
+	if !isEmptyRaw(f.NATGateway) {
+		refs.NATGateway = true
+	}
+	if unid, bad := extractVMRefsFromRaw(f.VM, &refs.VMIDs); unid || bad {
+		if unid {
+			refs.HasUnidentifiedVM = true
+		}
+		if bad {
+			refs.Conflicting = true
+		}
+	}
+	if !isEmptyRaw(f.Interface) {
+		trimmed := bytes.TrimSpace(f.Interface)
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			if strings.TrimSpace(s) != "" {
+				appendCanonicalID(&refs.IfaceIDs, s)
+			}
+		} else {
+			var obj map[string]json.RawMessage
+			if json.Unmarshal(trimmed, &obj) != nil {
+				refs.Conflicting = true
+			} else {
+				if natRaw, ok := obj["nat_gateway"]; ok && !isEmptyRaw(natRaw) {
+					refs.NATGateway = true
+				}
+				for _, k := range []string{"id", "interface_id"} {
+					v, ok := obj[k]
+					if !ok || isEmptyRaw(v) {
+						continue
+					}
+					var id string
+					if json.Unmarshal(v, &id) != nil || strings.TrimSpace(id) == "" {
+						refs.Conflicting = true
+						continue
+					}
+					appendCanonicalID(&refs.IfaceIDs, id)
+				}
+				if vmRaw, ok := obj["vm"]; ok {
+					if unid, bad := extractVMRefsFromRaw(vmRaw, &refs.VMIDs); unid || bad {
+						if unid {
+							refs.HasUnidentifiedVM = true
+						}
+						if bad {
+							refs.Conflicting = true
+						}
+					}
+				}
+				if vmIDRaw, ok := obj["vm_id"]; ok {
+					if unid, bad := extractVMRefsFromRaw(vmIDRaw, &refs.VMIDs); unid || bad {
+						refs.Conflicting = true
+					}
+				}
+			}
+		}
+	}
+	if len(refs.VMIDs) > 1 || len(refs.IfaceIDs) > 1 {
+		refs.Conflicting = true
+	}
+	return refs
+}
+
 // BoundVMID returns the VM ID explicitly referenced by f.VM (or nested
 // f.Interface.vm / f.Interface.vm_id), or "" when none is present.
 func (f FloatingIP) BoundVMID() string {
@@ -999,18 +1129,25 @@ func (f FloatingIP) BoundInterfaceID() string {
 	return boundIDFromRaw(f.Interface, "interface_id")
 }
 
-// BoundTo reports whether f explicitly references targetID as its bound VM ID
-// or interface ID in supported JSON shapes (bare string or object id field).
-// Text fields such as vm.name or interface.description never match.
+// BoundTo reports whether f explicitly references targetID as any of its
+// structural VM IDs or interface IDs in supported JSON shapes (bare string or
+// object id field). Text fields such as vm.name or interface.description never
+// match.
 func (f FloatingIP) BoundTo(targetID string) bool {
-	if targetID == "" {
+	want := projectscope.Canonical(targetID)
+	if want == "" {
 		return false
 	}
-	if vmID := f.BoundVMID(); vmID != "" && vmID == targetID {
-		return true
+	refs := f.OwnerRefs()
+	for _, id := range refs.VMIDs {
+		if projectscope.Canonical(id) == want {
+			return true
+		}
 	}
-	if ifaceID := f.BoundInterfaceID(); ifaceID != "" && ifaceID == targetID {
-		return true
+	for _, id := range refs.IfaceIDs {
+		if projectscope.Canonical(id) == want {
+			return true
+		}
 	}
 	return false
 }
@@ -1036,8 +1173,14 @@ func (f FloatingIP) Pending() bool {
 	return isEmptyRaw(f.VM) && isEmptyRaw(f.Interface) && (st == "creating" || st == "attaching")
 }
 
-// OnNATGateway reports an address bound to a SNAT gateway.
-func (f FloatingIP) OnNATGateway() bool { return !isEmptyRaw(f.NATGateway) }
+// OnNATGateway reports an address bound to a SNAT gateway (top-level or nested
+// inside interface.nat_gateway).
+func (f FloatingIP) OnNATGateway() bool {
+	if !isEmptyRaw(f.NATGateway) {
+		return true
+	}
+	return f.OwnerRefs().NATGateway
+}
 
 // Available reports whether this floating IP can be attached to a new VM.
 // Mirrors the Python reference: state=="available", or no interface/vm bound

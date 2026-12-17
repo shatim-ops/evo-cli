@@ -683,7 +683,7 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 				d, derr := e.Cloud.GetVMDetail(lctx, vmID)
 				if derr != nil {
 					detailErr = derr
-				} else if d != nil && (d.ID == "" || d.ID == vmID) {
+				} else if d != nil {
 					detail = d
 				}
 			}
