@@ -101,7 +101,14 @@ func testNetworkState(t *testing.T, tool, state, want string) {
 				return rec.Result(), nil
 			}
 			if tool == "fip_attach" {
-				return reply(map[string]any{"id": subnetOld, "name": "old", "ip_address": "192.0.2.40", "state": "in_use"})
+				return reply(map[string]any{
+					"id":         subnetOld,
+					"name":       "old",
+					"ip_address": "192.0.2.40",
+					"state":      "in_use",
+					"vm":         map[string]any{"id": subnetVPC},
+					"interface":  map[string]any{"id": subnetNew},
+				})
 			}
 			made = true
 			return reply(map[string]any{"id": subnetNew, "name": "old", "state": "created"})

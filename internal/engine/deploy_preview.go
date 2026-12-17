@@ -28,7 +28,7 @@ import (
 
 // errNoSize: the flavor is auto and the compose file cannot be read, so
 // there is nothing to size the VM by (deploy itself stops on the file).
-var errNoSize = errors.New("no compose file to size the VM by")
+var errNoSize = i18n.Err("no compose file to size the VM by", "нет compose-файла для подбора размера ВМ")
 
 // DeployPreview is the preview of the MCP deploy (spec REQ-7, owner's
 // decision Q6): the VM deploy creates in a directory that has no deployment
@@ -87,28 +87,73 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 	public := true
 	p := &CreatePreview{Resource: ResourceVM, Name: vmNameFor(projectName),
 		ProjectID: cfg.ProjectID, ProjectFrom: cfg.ProjectOrigin, PublicIP: &public}
-	// The name of the new VM another VM of the project has: refused on the
-	// preview, as Deploy refuses it before its question (FB170-2, D73).
-	// Without a key or a token nothing is read.
+	// Check unfinished saved plans (by direct GetVMDetail) and VM name collisions
+	// on the preview, as Deploy checks them before its question.
+	// Without a key or a token nothing is read unless a saved plan records a VM.
 	if cfg.KeyID != "" && cfg.Secret != "" && e.Auth != nil && e.Cloud != nil {
 		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 		if len(sf.PendingEngineDeployAttempts(cfg.ProjectID, p.Name)) > 0 {
 			match, rerr := e.resolvePendingDeployAttempt(lctx, sf, cfg.ProjectID, p.Name)
-			cancel()
 			if rerr != nil {
+				cancel()
 				return nil, rerr
 			}
 			if match != nil {
+				cancel()
 				return nil, nil
 			}
+			if perr := e.checkSavedPlanVMs(lctx, cfg.ProjectID); perr != nil {
+				cancel()
+				return nil, perr
+			}
+			cancel()
 		} else {
 			tok, terr := e.Auth.Token(lctx)
 			if terr == nil {
 				e.Cloud.SetToken(tok.Value)
+				if perr := e.checkSavedPlanVMs(lctx, cfg.ProjectID); perr != nil {
+					cancel()
+					return nil, perr
+				}
 				terr = e.deployNameFree(lctx, cfg.ProjectID, p.Name, sf)
 				if terr != nil && lctx.Err() == nil {
 					cancel()
 					return nil, terr
+				}
+			} else {
+				plans, perr := e.savedContinuationPlans(cfg.ProjectID)
+				if perr != nil {
+					cancel()
+					return nil, e.savedPlansReadError(perr)
+				}
+				if len(plans) > 0 {
+					cancel()
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					code := clerrors.Reason(terr)
+					if code == "" || code == clerrors.ReasonGeneral {
+						code = clerrors.CodeAPIError
+					}
+					vmID := plans[0].ContinuationVMID()
+					uniqueVM := vmID != ""
+					for _, pl := range plans[1:] {
+						if pl.ContinuationVMID() != vmID {
+							uniqueVM = false
+							break
+						}
+					}
+					ce := clerrors.Wrap(code,
+						i18n.Tf("cannot verify whether VM %s from unfinished plan %q still exists; no new VM was created",
+							"не удалось проверить, существует ли ещё ВМ %s из незавершённого плана %q; новая ВМ не создана",
+							quoteCloud(vmID), plans[0].PlanID),
+						i18n.T("Check authentication and inspect the existing VM before retrying deploy.",
+							"Проверьте аутентификацию и состояние существующей ВМ перед повтором deploy."),
+						terr)
+					if uniqueVM {
+						ce.Details = map[string]any{"vm_id": vmID}
+					}
+					return nil, ce
 				}
 			}
 			cancel()
@@ -339,7 +384,7 @@ func (e *Engine) InspectHeldFIP(ctx context.Context, fipID, vmID, fallbackIP str
 	case f.Available():
 		binding = "available"
 	case vmID != "":
-		owned, foreign, derr := e.fipOwnedByVM(lctx, f, vmID, true)
+		owned, foreign, derr := e.fipOwnedByVM(lctx, f, vmID, nil)
 		bindErr = derr
 		switch {
 		case foreign:

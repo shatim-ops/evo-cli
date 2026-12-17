@@ -6,7 +6,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -67,7 +66,7 @@ func previewLabel(en, ru string) string {
 
 // errDryRun stops provisionVM before the VM is created; Deploy turns it into
 // success.
-var errDryRun = errors.New("dry run")
+var errDryRun = i18n.Err("dry run", "предпросмотр")
 
 // confirmOptions wires confirm.Ask to the engine's printer: results to its
 // writer, previews and prompts to its error writer.
@@ -215,6 +214,23 @@ func publicIPLine(public bool, action string) string {
 	default:
 		return previewLabel("public IP", "внешний IP") + i18n.T("a floating IP will be created and attached", "будет создан и привязан floating IP")
 	}
+}
+
+// continuationPublicIPLine describes the public IP step when continuing an
+// existing VM, without promising to create a new floating IP.
+func continuationPublicIPLine(public bool, recordedFIPID string) string {
+	if !public {
+		return previewLabel("public IP", "внешний IP") + i18n.T("none (private VM, no floating IP)", "нет (ВМ без floating IP)")
+	}
+	if id := strings.TrimSpace(recordedFIPID); id != "" {
+		return previewLabel("public IP", "внешний IP") + i18n.Tf(
+			"confirm or reuse recorded floating IP %s (no second address will be created)",
+			"подтвердить или использовать сохранённый floating IP %s (второй адрес не создаётся)",
+			PreviewText(id))
+	}
+	return previewLabel("public IP", "внешний IP") + i18n.T(
+		"confirm existing floating IP or attach one if needed",
+		"подтвердить существующий floating IP или привязать адрес при необходимости")
 }
 
 // vmCostLines is the price of a VM preview with its source: the
@@ -497,6 +513,11 @@ func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending 
 	lines = append(lines, ProvenanceLine(prov))
 	fipID := firstNonEmpty(fip.ID, rec.FloatingIPID)
 	fipAddr := firstNonEmpty(fip.Address, rec.VMIP)
+	if fip.RecheckBinding && rec.NeedsFIPReleaseCheck() {
+		// Only the presentation is conditional. The original conflict
+		// still blocks release until a fresh check succeeds.
+		fip.Action = DestroyFIPRelease
+	}
 	switch fip.Action {
 	case DestroyFIPKeep, DestroyFIPConflict:
 		if fipAddr != "" || fipID != "" {
@@ -510,8 +531,18 @@ func destroyPreviewWithFIP(rec *state.DeploymentRecord, sf *state.File, pending 
 		}
 	case DestroyFIPRelease:
 		if fipAddr != "" || fipID != "" {
-			res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "release"})
-			lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(fipAddr, fipID)))
+			if rec.NeedsFIPReleaseCheck() {
+				note := i18n.T(
+					"binding unconfirmed — on delete, evo will re-verify ownership in the cloud: it will be released only if confirmed on this VM (or matching recorded IP), otherwise kept for manual review",
+					"привязка не подтверждена — при удалении evo перепроверит принадлежность адреса этой ВМ в облаке: освободит только если облако подтвердит привязку к этой ВМ (или записанный адрес), иначе сохранит для ручной проверки")
+				res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "release_if_confirmed", Note: note})
+				lines = append(lines, i18n.Tf("floating IP %s: %s", "floating IP %s: %s", fipLabel(fipAddr, fipID), note))
+			} else {
+				// The public address of a deployed VM is a floating IP; destroy
+				// releases it after the VM (by floating_ip_id, else by address).
+				res = append(res, destroyResource{Type: "floating_ip", ID: fipID, Address: fipAddr, Action: "release"})
+				lines = append(lines, i18n.Tf("release floating IP %s", "освободить floating IP %s", fipLabel(fipAddr, fipID)))
+			}
 		}
 	}
 	// The addresses asked for this VM with no answer (floatingip): evaluate

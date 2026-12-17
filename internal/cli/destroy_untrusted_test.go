@@ -77,6 +77,10 @@ func (c *cliDestroyUntrustedCloud) GetVM(context.Context, string) (*provision.VM
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
 }
 
+func (*cliDestroyUntrustedCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
+}
+
 func (c *cliDestroyUntrustedCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
 	c.fipDel++
 	c.releasedFIP = id

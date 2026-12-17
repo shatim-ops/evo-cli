@@ -66,11 +66,11 @@ func (c *listingCancelCloud) GetFloatingIP(ctx context.Context, id string) (*pro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	f := &provision.FloatingIP{ID: id, IPAddress: "203.0.113.9", State: "in_use"}
+	fip := &provision.FloatingIP{ID: id, IPAddress: "203.0.113.9", State: "in_use"}
 	if len(c.made) > 0 {
-		f.VM = json.RawMessage(`{"id":"` + c.made[0].ID + `"}`)
+		fip.VM = json.RawMessage(`{"id":"` + c.made[0].ID + `"}`)
 	}
-	return f, nil
+	return fip, nil
 }
 
 // AddSecurityGroupRule: запрос с отменённым контекстом не уходит, как у

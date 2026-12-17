@@ -115,23 +115,26 @@ func TestIntent_KilledAfterConsentIsNamed(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(intent.Dir(w.dir), left[0].ID+".json"), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	names := func(s string) bool { return strings.Contains(s, "disk_create") && strings.Contains(s, intentKillName) }
+	namesCLI := func(s string) bool {
+		return strings.Contains(s, "evo disk create") && !strings.Contains(s, "disk_create") && strings.Contains(s, intentKillName)
+	}
+	namesMCP := func(s string) bool { return strings.Contains(s, "disk_create") && strings.Contains(s, intentKillName) }
 
 	newProcess()
 	_, out, errOut := runCLI(t, "", "--json", "doctor")
-	if !strings.Contains(out+errOut, "pending operation") || !names(out+errOut) {
-		t.Errorf("evo doctor does not name the cut disk_create %s:\n%s%s", intentKillName, out, errOut)
+	if !strings.Contains(out+errOut, "pending operation") || !namesCLI(out+errOut) {
+		t.Errorf("evo doctor does not name the cut evo disk create %s:\n%s%s", intentKillName, out, errOut)
 	}
 	newProcess()
 	_, _, errOut = runCLI(t, "", "disk", "list")
-	if !names(errOut) {
-		t.Errorf("the next command does not name the cut disk_create %s on stderr:\n%s", intentKillName, errOut)
+	if !namesCLI(errOut) {
+		t.Errorf("the next command does not name the cut evo disk create %s on stderr:\n%s", intentKillName, errOut)
 	}
 	newProcess()
 	flagJSON, flagDryRun, flagYes = false, false, false
 	tl, _ := newRegistry().Lookup("disk_list")
 	text, _ := tl.Handler(context.Background(), map[string]any{})
-	if !strings.Contains(text, "pending_operations") || !names(text) {
+	if !strings.Contains(text, "pending_operations") || !namesMCP(text) {
 		t.Errorf("the first answer over MCP does not carry the cut disk_create %s: %.400s", intentKillName, text)
 	}
 

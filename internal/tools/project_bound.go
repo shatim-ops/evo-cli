@@ -228,7 +228,7 @@ func (r *Registry) admitCall(t Tool, next Handler) Handler {
 			planID = stringArg(args, "plan_id")
 		}
 		if planID != "" && (t.Name == "deploy_apply" || t.Name == "deploy_plan") {
-			plan, err := r.loadCallPlan(t.Name, planID, id)
+			plan, err := r.loadCallPlan(t.Name, planID, id, callerOf(ctx) != nil)
 			if err != nil {
 				return errResult(err), true
 			}
@@ -458,7 +458,7 @@ func (c *ownerCall) project(ctx context.Context) (string, error) {
 // ErrProjectNotAllowed marks the factory's refusal of a project outside
 // the server's (evo mcp --allow-project, checkAllowedProject): admit
 // answers it as notInProject, and any other error of the factory as it is.
-var ErrProjectNotAllowed = stderrors.New("project not allowed on this server")
+var ErrProjectNotAllowed = i18n.Err("project not allowed on this server", "проект не разрешён на этом сервере")
 
 // admit refuses a resource whose project is not allowed: the factory
 // decides, as for project_id (checkAllowedProject). Its refusal is answered

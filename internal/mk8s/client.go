@@ -20,7 +20,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strings"
 	"time"
+	"unicode"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -145,13 +148,51 @@ func mk8sTransportErr(ctx context.Context, path string, err error) error {
 	return nil
 }
 
-// apiError extracts a readable message from a gRPC-gateway error body.
-func (c *Client) apiError(status int, body []byte) error {
-	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+var (
+	mk8sANSICSIRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	mk8sANSIOSCRe = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+)
+
+// sanitizeMK8sControlChars strips ANSI escape sequences and control/format
+// characters (ESC, BEL, NUL, C0/C1, Cf) and normalizes line breaks and tabs
+// (CR, LF, tab, Unicode line/paragraph separators) to single spaces so decoded
+// CLI/JSON/MCP error strings never carry raw terminal control bytes.
+func sanitizeMK8sControlChars(s string) string {
+	if s == "" {
+		return s
+	}
+	s = mk8sANSIOSCRe.ReplaceAllString(s, "")
+	s = mk8sANSICSIRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || unicode.In(r, unicode.Zl, unicode.Zp):
+			return ' '
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(s)
+}
+
+// sanitizeErrorPayload extracts a readable, sanitized diagnostic message from a
+// gRPC-gateway Status JSON payload (HTTP error body or Operation.error),
+// masking secrets (Bearer, kubeconfig fields, password, secret, token, api_key,
+// private_key, access_key, secret_key) and stripping control characters (ESC,
+// BEL, CR/LF, etc.) before CLI/JSON/MCP error formatting.
+func (c *Client) sanitizeErrorPayload(body []byte) string {
+	raw := string(body)
+	if clierrors.ContainsActiveSecret(raw, c.token) {
+		return clierrors.RedactedBody()
+	}
+	clean := clierrors.SanitizeCloudBodyWithExtra(raw, c.token)
 	msg := clean
 	if !clierrors.IsOmittedBody(clean) {
 		var e struct {
-			Message string `json:"message"`
+			Message string          `json:"message"`
+			Detail  json.RawMessage `json:"detail"`
+			Error   json.RawMessage `json:"error"`
 			Details []struct {
 				FieldViolations []struct {
 					Field       string `json:"field"`
@@ -160,8 +201,19 @@ func (c *Client) apiError(status int, body []byte) error {
 			} `json:"details"`
 		}
 		if json.Unmarshal([]byte(clean), &e) == nil {
-			if e.Message != "" {
-				msg = e.Message
+			extracted := strings.TrimSpace(e.Message)
+			if extracted == "" {
+				extracted = extractMK8sJSONMessage(e.Detail)
+			}
+			if extracted == "" {
+				extracted = extractMK8sJSONMessage(e.Error)
+			}
+			if extracted != "" {
+				msg = extracted
+			} else if strings.Contains(clean, "[REDACTED]") {
+				// Valid JSON without a message/detail/error string that
+				// contained sensitive fields: omit the raw JSON fail-closed.
+				return clierrors.RedactedBody()
 			}
 			var viol []string
 			for _, d := range e.Details {
@@ -172,9 +224,42 @@ func (c *Client) apiError(status int, body []byte) error {
 			if len(viol) > 0 {
 				msg = fmt.Sprintf("%s (%v)", msg, viol)
 			}
+			// Re-sanitize after JSON unescaping (e.g. \u001b or escaped tokens).
+			msg = clierrors.SanitizeCloudBodyWithExtra(msg, c.token)
 		}
 	}
-	return clierrors.CloudWithExtra("mk8s", status, msg, c.token)
+	msg = sanitizeMK8sControlChars(msg)
+	if !clierrors.IsOmittedBody(msg) {
+		msg = clierrors.SanitizeCloudBodyWithExtra(msg, c.token)
+		msg = sanitizeMK8sControlChars(msg)
+	}
+	return msg
+}
+
+func extractMK8sJSONMessage(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		if m := strings.TrimSpace(obj.Message); m != "" {
+			return m
+		}
+		return strings.TrimSpace(obj.Detail)
+	}
+	return ""
+}
+
+// apiError extracts a readable message from a gRPC-gateway error body.
+func (c *Client) apiError(status int, body []byte) error {
+	return clierrors.CloudWithExtra("mk8s", status, c.sanitizeErrorPayload(body), c.token)
 }
 
 // --- Types ---
@@ -311,6 +396,7 @@ func (c *Client) GetCluster(ctx context.Context, id string) (map[string]any, err
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse cluster: %w", "разбор кластера: %w"), err)
 	}
+	SanitizeClusterObject(m, c.token)
 	return m, nil
 }
 

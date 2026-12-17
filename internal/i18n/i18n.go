@@ -91,6 +91,21 @@ func Tf(en, ru string, args ...any) string {
 	return fmt.Sprintf(T(en, ru), args...)
 }
 
+type localizedError struct {
+	en string
+	ru string
+}
+
+func (e *localizedError) Error() string {
+	return T(e.en, e.ru)
+}
+
+// Err creates a sentinel error whose text follows the active CLI language.
+// Each call allocates a distinct value so errors.Is matches by identity.
+func Err(en, ru string) error {
+	return &localizedError{en: en, ru: ru}
+}
+
 // Plural picks the Russian word form for n: one (1, 21: «проект»), few
 // (2–4, 22–24: «проекта») or many (0, 5–20, 25: «проектов»).
 func Plural(n int, one, few, many string) string {

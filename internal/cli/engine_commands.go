@@ -117,7 +117,7 @@ func engineCmd(cmd *cobra.Command, tool string) *cobra.Command {
 func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *tools.Caller) (string, error) {
 	t, ok := registryOf(cmd).Lookup(tool)
 	if !ok {
-		return "", fmt.Errorf("no tool %s", tool)
+		return "", fmt.Errorf(i18n.T("no tool %s", "инструмент %s недоступен"), tool)
 	}
 	if c == nil {
 		c = &tools.Caller{}
@@ -220,7 +220,7 @@ func withAnswerDetails(err error, text, tool string) error {
 	var keys []string
 	switch {
 	case tool == "deploy" && m["vm_id"] != nil:
-		keys = []string{"vm_id", "region"}
+		keys = []string{"vm_id", "region", "status"}
 	case tool == "destroy" && m["cleanup_pending"] == true:
 		keys = []string{"vm_id", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "cleanup_pending", "status"}
 	}

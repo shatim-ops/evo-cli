@@ -433,7 +433,7 @@ func TestVPC_FipAttachMissingInterfaces_CLIAndMCP(t *testing.T) {
 		otherNic = "33333333-3333-4333-8333-333333333339"
 	)
 
-	fipList := `{"items":[{"id":"` + fipID + `","name":"qa-fip","ip_address":"203.0.113.10","state":"available"}],"total":1}`
+	fipList := `{"items":[{"id":"` + fipID + `","name":"web-fip","ip_address":"203.0.113.10","state":"available"}],"total":1}`
 	vmList := `{"items":[{"id":"` + vmID + `","name":"web","state":"running"}],"total":1}`
 	vmCardOmitted := `{"id":"` + vmID + `","name":"web","state":"running"}`
 	vmCardEmpty := `{"id":"` + vmID + `","name":"web","state":"running","interfaces":[]}`
@@ -541,7 +541,7 @@ func TestVPC_FipAttachMissingInterfaces_CLIAndMCP(t *testing.T) {
 			switch {
 			case r.Method == http.MethodPut && r.URL.Path == "/api/v1/floating-ips/"+fipID:
 				puts.Add(1)
-				_, _ = io.WriteString(rec, `{"id":"`+fipID+`","name":"qa-fip","ip_address":"203.0.113.10","state":"in_use"}`)
+				_, _ = io.WriteString(rec, `{"id":"`+fipID+`","name":"web-fip","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"`+vmID+`"},"interface":{"id":"`+nicID+`"}}`)
 			case r.Method != http.MethodGet:
 				puts.Add(1)
 				http.Error(rec, `{"message":"unexpected write"}`, http.StatusMethodNotAllowed)

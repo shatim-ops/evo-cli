@@ -104,7 +104,7 @@ func (e *Engine) DestroyPreview(ctx context.Context) (confirm.Preview, bool, err
 		_, unchecked := e.retryRuleScans(ctx, sf, pending)
 		return pendingRulesPreview(sf, pending, unchecked), true, nil
 	case active == nil && len(sf.AllPendingEngineDeployAttempts()) > 0:
-		return confirm.Preview{}, false, pendingDeployAttemptsDestroyError()
+		return confirm.Preview{}, false, e.pendingDeployAttemptsDestroyError()
 	case active == nil:
 		return confirm.Preview{}, false, nil
 	}
@@ -154,7 +154,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 			return e.finishPendingRules(ctx, opts, statePath, stateFile, pending)
 		}
 		if len(stateFile.AllPendingEngineDeployAttempts()) > 0 {
-			return pendingDeployAttemptsDestroyError()
+			return e.pendingDeployAttemptsDestroyError()
 		}
 		if e.Printer.IsJSON() {
 			return e.Printer.JSON(noDeploymentAnswer())
@@ -265,6 +265,10 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		return err
 	}
 
+	var primaryIfaceID string
+	if active.VMID != "" && active.FloatingIPID != "" && active.NeedsFIPReleaseCheck() {
+		primaryIfaceID = e.PrimaryInterfaceIDForCleanup(ctx, active.VMID)
+	}
 	if active.VMID == "" {
 		// No ID to delete by: DELETE /vms/ with an empty ID is not a VM.
 		e.Printer.Warning(i18n.T("No VM ID in state; nothing to delete in the cloud", "В state нет ID ВМ; удалять в облаке нечего"))
@@ -359,7 +363,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 		// tells the release whether an earlier attempt may have sent its DELETE.
 		receipt := *active
 		receipt.Status = prevStatus
-		if receipt.VMIP == "" {
+		if receipt.VMIP == "" && !receipt.NeedsFIPReleaseCheck() {
 			receipt.VMIP = firstNonEmpty(preparedFIP.VMIP, observedVMIP(&receipt, vm))
 		}
 		keepExternal, keptWhy, provErr := e.CheckRecordedFIPProvenance(ctx, &receipt, false, lostFIPs...)
@@ -377,7 +381,7 @@ func (e *Engine) Destroy(ctx context.Context, opts DestroyOptions) error {
 					releaseCtx = WithBlockFIPDelete(ctx)
 				}
 			}
-			fipErr = e.releaseFloatingIP(releaseCtx, &receipt)
+			fipErr = e.releaseFloatingIP(releaseCtx, &receipt, primaryIfaceID)
 		}
 		if receipt.FloatingIPConflict && !active.FloatingIPConflict {
 			active.FloatingIPConflict = true
@@ -542,7 +546,7 @@ func (e *Engine) releaseLostAddresses(ctx context.Context, sf *state.File, rec *
 // ErrDeletionUnconfirmed is the cause of the error destroy returns when
 // Cloud.ru accepted the delete but the VM's disappearance was not confirmed:
 // the MCP tool answers it as partial.
-var ErrDeletionUnconfirmed = stderrors.New("VM deletion not confirmed")
+var ErrDeletionUnconfirmed = i18n.Err("VM deletion not confirmed", "удаление ВМ не подтверждено")
 
 func terminalVMConfirmationError(err error) bool {
 	// Compute represents a 429 with a CLI reason instead of a StatusError.
@@ -623,12 +627,17 @@ func noDeploymentAnswer() map[string]any {
 // something to destroy or the state cannot be read (the destroy meets it).
 // The MCP destroy answers it with no question, as the CLI does (owner's
 // decision 24.10, W5).
-func pendingDeployAttemptsDestroyError() error {
+func (e *Engine) pendingDeployAttemptsDestroyError() error {
+	hint := i18n.T("Check the VM list ('evo vm list') and 'evo cleanup receipts'. If the VM exists (including in error_creating), ask the person whether to delete it by VM UUID ('evo vm delete <vm_id>'). If no VM was created, close the receipt explicitly with 'evo cleanup resolve'.",
+		"Проверьте список ВМ ('evo vm list') и 'evo cleanup receipts'. Если ВМ существует (в том числе в состоянии error_creating), спросите человека, удалить ли её по UUID ('evo vm delete <vm_id>'). Если ВМ не создавалась, закройте квитанцию явно через 'evo cleanup resolve'.")
+	if e != nil && e.mcp {
+		hint = i18n.T("Check the VM list ('evo vm list' / vm_list) and 'evo cleanup receipts'. If the VM exists (including in error_creating), ask the person whether to delete it by VM UUID ('evo vm delete <vm_id>'; MCP: destroy with vm_id). If no VM was created, close the receipt explicitly with 'evo cleanup resolve'.",
+			"Проверьте список ВМ ('evo vm list' / vm_list) и 'evo cleanup receipts'. Если ВМ существует (в том числе в состоянии error_creating), спросите человека, удалить ли её по UUID ('evo vm delete <vm_id>'; в MCP: destroy с vm_id). Если ВМ не создавалась, закройте квитанцию явно через 'evo cleanup resolve'.")
+	}
 	return clerrors.New(clerrors.CodeUsage,
 		i18n.T("this directory has an unresolved deploy attempt receipt rather than an active deployment; untargeted destroy cannot choose a VM",
 			"в этом каталоге есть незакрытая квитанция попытки deploy, а не активное развёртывание; безадресный destroy не может выбрать ВМ"),
-		i18n.T("Check the VM list ('evo vm list' / vm_list) and 'evo cleanup receipts'. If the VM exists (including in error_creating), ask the person whether to delete it by VM UUID ('evo vm delete <vm_id>'; MCP: destroy with vm_id). If no VM was created, close the receipt explicitly with 'evo cleanup resolve'.",
-			"Проверьте список ВМ ('evo vm list' / vm_list) и 'evo cleanup receipts'. Если ВМ существует (в том числе в состоянии error_creating), спросите человека, удалить ли её по UUID ('evo vm delete <vm_id>'; в MCP: destroy с vm_id). Если ВМ не создавалась, закройте квитанцию явно через 'evo cleanup resolve'."))
+		hint)
 }
 
 func (e *Engine) NothingToDestroy() (map[string]any, bool) {
@@ -849,13 +858,16 @@ type DestroyLostFIPPreview struct {
 // floating IP, any associated lost-create floating IP receipts, and whether
 // the local deployment record will be retained for retry.
 type DestroyFIPPreviewDecision struct {
-	Action      DestroyFIPPreviewAction
-	ID          string
-	Address     string
-	Reason      string
-	RetainState bool
-	RetainWhy   string
-	Lost        []DestroyLostFIPPreview
+	Action  DestroyFIPPreviewAction
+	ID      string
+	Address string
+	Reason  string
+	// A live binding check failed for an unconfirmed receipt. The address
+	// stays blocked, but a later delete will check its binding again.
+	RecheckBinding bool
+	RetainState    bool
+	RetainWhy      string
+	Lost           []DestroyLostFIPPreview
 }
 
 // ObservedVMFloatingIP performs a read-only lookup for an existing floating or
@@ -1336,8 +1348,8 @@ func (e *Engine) previewDestroyPrimaryFIP(ctx context.Context, sf *state.File, r
 		}, &workRec
 	}
 	ownedOrFree := floatingip.ReleasableOrOf(workRec.VMID)(*fip)
-	if workRec.FloatingIPUnconfirmed {
-		ownedOrFree = unconfirmedFIPDeletable(fip, workRec.VMID)
+	if workRec.NeedsFIPReleaseCheck() {
+		ownedOrFree = unconfirmedFIPDeletable(fip, &workRec, e.PrimaryInterfaceIDForCleanup(pctx, workRec.VMID))
 	}
 	cardConflict, conflictReason := fipCardConflictsWithRecord(fip, &workRec)
 	if fip.OnNATGateway() || fipIsDeleting(fip) || !ownedOrFree || cardConflict {
@@ -1353,12 +1365,13 @@ func (e *Engine) previewDestroyPrimaryFIP(ctx context.Context, sf *state.File, r
 			reason = i18n.T("attached to another VM — automatic release is blocked", "привязан к другой ВМ — автоматическое освобождение заблокировано")
 		}
 		return DestroyFIPPreviewDecision{
-			Action:      DestroyFIPConflict,
-			ID:          workRec.FloatingIPID,
-			Address:     firstNonEmpty(workRec.VMIP, fip.IPAddress),
-			Reason:      reason,
-			RetainState: true,
-			RetainWhy:   i18n.T("floating IP cannot be released automatically; the record is kept for retry", "floating IP нельзя освободить автоматически; запись сохраняется для повтора"),
+			Action:         DestroyFIPConflict,
+			ID:             workRec.FloatingIPID,
+			Address:        firstNonEmpty(workRec.VMIP, fip.IPAddress),
+			Reason:         reason,
+			RecheckBinding: workRec.NeedsFIPReleaseCheck() && !fip.OnNATGateway() && !fipIsDeleting(fip),
+			RetainState:    true,
+			RetainWhy:      i18n.T("floating IP cannot be released automatically; the record is kept for retry", "floating IP нельзя освободить автоматически; запись сохраняется для повтора"),
 		}, &workRec
 	}
 	return DestroyFIPPreviewDecision{
@@ -1418,6 +1431,12 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 				"Не удалось подтвердить принадлежность floating IP перед освобождением. Адрес сохранён."),
 			"", errFloatingIPReleaseUnconfirmed)
 	}
+	// A plan may name an existing address without proving ownership or
+	// attachment. Keep that unresolved receipt for review on cleanup, even
+	// if the cloud now reports the address as available.
+	if rec.Source == state.SourceDeployApply && rec.NeedsFIPReleaseCheck() {
+		return false, "", unconfirmedFloatingIP(ctx, rec.FloatingIPID, rec.ExpectedPublicIP())
+	}
 	if card.OnNATGateway() {
 		return true, i18n.T("it belongs to a NAT gateway", "он принадлежит NAT-шлюзу"), nil
 	}
@@ -1438,6 +1457,14 @@ func (e *Engine) CheckRecordedFIPProvenance(ctx context.Context, rec *state.Depl
 				return false, "", nil
 			}
 		}
+	}
+	// Unconfirmed addresses with incomplete or conflicting evidence need
+	// a retry even when the receipt cannot prove who created the address.
+	if rec.FloatingIPUnconfirmed && (card.IPAddress == "" ||
+		rec.ExpectedVMIP != "" && card.IPAddress != rec.ExpectedVMIP ||
+		rec.VMIP != "" && card.IPAddress != rec.VMIP ||
+		!card.Available() && !isConfirmedFIPState(card.EffectiveState())) {
+		return false, "", unconfirmedFloatingIP(ctx, rec.FloatingIPID, rec.ExpectedPublicIP())
 	}
 	if card.Name != "" || requireProvenance {
 		return true, i18n.T("evo ownership is not confirmed", "принадлежность evo не подтверждена"), nil
@@ -1511,6 +1538,9 @@ func (e *Engine) RecordLegacyFloatingIP(ctx context.Context, rec *state.Deployme
 		return e.CheckRecordedFIPReceiptConflict(ctx, rec, lost...)
 	}
 	if rec.ExplicitForeignFloatingIP() || rec.VMID == "" && rec.VMIP == "" && !rec.LegacyFloatingIPPending {
+		return nil
+	}
+	if rec.Source == state.SourceDeployApply && rec.VMIP == "" && !rec.LegacyFloatingIPPending && len(lost) == 0 && len(rec.FloatingIPResolutions) == 0 {
 		return nil
 	}
 	fips, err := e.Cloud.ListFloatingIPs(ctx, e.projectOf(rec))
@@ -1640,7 +1670,27 @@ func nameOfLostRequest(rec *state.DeploymentRecord, lost []state.LostFloatingIP,
 	return false
 }
 
-// releaseFloatingIP releases only a recorded or verified ID.
+// PrimaryInterfaceIDForCleanup reads the VM's explicit single primary interface
+// ID while the VM still exists so unconfirmed floating IP cleanup can verify
+// interface ownership after VM deletion. Returns "" if unreadable or ambiguous.
+func (e *Engine) PrimaryInterfaceIDForCleanup(ctx context.Context, vmID string) string {
+	if e == nil || e.Cloud == nil || strings.TrimSpace(vmID) == "" {
+		return ""
+	}
+	detail, err := e.Cloud.GetVMDetail(ctx, vmID)
+	if err != nil || detail == nil || floatingip.ValidateVMDetail(detail, vmID) != nil {
+		return ""
+	}
+	if detail.PrimaryInterfaceCount() != 1 {
+		return ""
+	}
+	primary := detail.ExplicitPrimaryInterface()
+	if primary == nil {
+		return ""
+	}
+	return strings.TrimSpace(primary.ID)
+}
+
 type blockFIPDeleteKey struct{}
 
 // WithBlockFIPDelete marks ctx so releaseFloatingIP still runs all read-only
@@ -1656,7 +1706,8 @@ func blockFIPDelete(ctx context.Context) bool {
 	return v
 }
 
-func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRecord) error {
+// releaseFloatingIP releases only a recorded or verified ID.
+func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRecord, primaryIfaceID ...string) error {
 	projectID, fipID := e.projectOf(rec), rec.FloatingIPID
 	if fipID == "" {
 		return nil
@@ -1666,6 +1717,10 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			i18n.T("Conflicting evidence for the deployment's floating IP: automatic release is blocked and the receipt was kept.",
 				"Обнаружен конфликт для floating IP развёртывания: автоматическое освобождение заблокировано, квитанция сохранена."),
 			"", errFloatingIPReleaseUnconfirmed)
+	}
+	ifaceID := ""
+	if len(primaryIfaceID) > 0 {
+		ifaceID = strings.TrimSpace(primaryIfaceID[0])
 	}
 	t := e.timings()
 	var lastErr error
@@ -1679,12 +1734,12 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			return nil
 		}
 		ownedOrFree := fip != nil && floatingip.ReleasableOrOf(rec.VMID)(*fip)
-		if rec.FloatingIPUnconfirmed {
+		if rec.NeedsFIPReleaseCheck() {
 			// An unconfirmed floating IP requires a complete,
 			// self-consistent cloud card: explicitly "available" with no
 			// VM/interface/NAT references, or structurally bound to this
 			// exact VM.
-			ownedOrFree = unconfirmedFIPDeletable(fip, rec.VMID)
+			ownedOrFree = unconfirmedFIPDeletable(fip, rec, ifaceID)
 		}
 		var cardConflict bool
 		if rec.Status == "destroying" {
@@ -1699,7 +1754,7 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			return unconfirmedDeletingFloatingIP(ctx, fipID, rec.VMIP)
 		}
 		if err != nil || fip == nil || fip.ID != fipID || fip.OnNATGateway() || !ownedOrFree || cardConflict {
-			return unconfirmedFloatingIP(ctx, fipID, rec.VMIP)
+			return unconfirmedFloatingIP(ctx, fipID, rec.ExpectedPublicIP())
 		}
 		if blockFIPDelete(ctx) {
 			return clerrors.Wrap(clerrors.CodeConfirmationRequired,
@@ -1712,6 +1767,9 @@ func (e *Engine) releaseFloatingIP(ctx context.Context, rec *state.DeploymentRec
 			return e.confirmFloatingIPReleased(ctx, fipID, rec.VMIP, err != nil)
 		}
 		lastErr = err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if attempt == fipReleaseAttempts-1 {
 			break
 		}
@@ -1736,7 +1794,7 @@ func (floatingIPDeletingErr) Error() string {
 }
 
 var (
-	errFloatingIPReleaseUnconfirmed       = stderrors.New("floating IP release not confirmed")
+	errFloatingIPReleaseUnconfirmed       = i18n.Err("floating IP release not confirmed", "освобождение floating IP не подтверждено")
 	errFloatingIPDeleting           error = floatingIPDeletingErr{}
 )
 
@@ -1912,13 +1970,14 @@ func (e *Engine) readFloatingIPForCleanup(ctx context.Context, id string) (*prov
 // without mutating rec.VMIP beforehand (preserving legacy receipt identity and
 // ensuring preview and execution make identical legacy retention decisions),
 // then fills VMIP from vm — or from GetVM by ID when vm is nil or lacks both
-// FloatingIP and PublicIP — once FloatingIPID is known. Callers must verify VM
-// project membership before calling.
+// FloatingIP and PublicIP — once FloatingIPID is known. An unconfirmed binding
+// must never use a live VM address as local proof for an available floating IP.
+// Callers must verify VM project membership before calling.
 func (e *Engine) PrepareDestroyFIPRecord(ctx context.Context, rec *state.DeploymentRecord, vm *provision.VM, lost ...state.LostFloatingIP) (state.DeploymentRecord, error) {
 	work := *rec
 	work.FloatingIPResolutions = slices.Clone(rec.FloatingIPResolutions)
 	err := e.RecordLegacyFloatingIP(ctx, &work, vm, lost...)
-	if work.FloatingIPID != "" && work.VMIP == "" {
+	if work.FloatingIPID != "" && work.VMIP == "" && !work.NeedsFIPReleaseCheck() {
 		addr := observedVMIP(&work, vm)
 		if addr == "" && work.VMID != "" && e.Cloud != nil && (vm == nil || (vm.FloatingIP == "" && vm.PublicIP == "")) {
 			fetched, gerr := e.Cloud.GetVM(ctx, work.VMID)
@@ -2026,62 +2085,42 @@ func fipCardConflictsWithRecord(f *provision.FloatingIP, rec *state.DeploymentRe
 
 // unconfirmedFIPDeletable reports whether a floating IP whose binding was never
 // confirmed before SSH has a complete, self-consistent cloud card proving it is
-// safe to delete: either explicitly "available" with no VM, interface, or NAT
-// gateway binding, or positively bound to vmID with a valid attached state and
-// no contradictory foreign owner. Incomplete cards (such as only an ID with
-// empty state) are refused.
-func unconfirmedFIPDeletable(f *provision.FloatingIP, vmID string) bool {
-	if f == nil || f.OnNATGateway() || fipIsDeleting(f) {
+// safe to delete: either explicitly "available" with no bindings AND matching a
+// locally recorded non-deploy_apply IP, or positively bound to rec.VMID (and to
+// primaryIfaceID whenever f carries an interface ID) in a confirmed attached
+// state with a non-empty IPAddress (matching rec.ExpectedPublicIP() when
+// recorded) and consistent owner references. Incomplete cards, detaching/deleting
+// states, mismatched interfaces, and unproven available cards are refused.
+func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecord, primaryIfaceID string) bool {
+	if f == nil || f.OnNATGateway() || rec == nil {
 		return false
 	}
-	st := strings.ToLower(f.EffectiveState())
-	if st == "" || strings.HasPrefix(st, "error") {
+	st := f.EffectiveState()
+	if st == "" || DeletingState(st) || strings.HasPrefix(st, "error") {
+		return false
+	}
+	// VMIP and ExpectedVMIP are independent constraints when both are set.
+	gotIP := strings.TrimSpace(f.IPAddress)
+	if gotIP == "" || rec.ExpectedVMIP != "" && gotIP != strings.TrimSpace(rec.ExpectedVMIP) {
+		return false
+	}
+	wantIP := rec.ExpectedPublicIP()
+	if wantIP != "" && gotIP != wantIP {
 		return false
 	}
 	if st == "available" {
-		return !f.Bound()
+		return !f.Bound() && rec.Source != state.SourceDeployApply && wantIP != ""
 	}
-	if vmID == "" || !f.BoundTo(vmID) || !fipOwnerRefsConsistentWithVM(f, vmID) {
+	if rec.VMID == "" || !f.BoundTo(rec.VMID) || !fipOwnerRefsConsistentWithVM(f, rec.VMID) {
 		return false
 	}
-	return st == "in_use" || st == "active" || st == "down" || st == "detaching"
-}
-
-func isEmptyRawMsg(raw json.RawMessage) bool {
-	s := strings.TrimSpace(string(raw))
-	return s == "" || s == "null" || s == `""` || s == "{}" || s == "[]"
-}
-
-// ifaceRefsConsistentWithVM reports whether every owner reference carried
-// inside a floating IP's interface field is consistent with vmID (no foreign
-// or conflicting vm_id / vm reference, no unparseable non-empty vm reference,
-// and no NAT gateway reference).
-func ifaceRefsConsistentWithVM(raw json.RawMessage, vmID string) bool {
-	if isEmptyRawMsg(raw) {
-		return true
-	}
-	var str string
-	if json.Unmarshal(raw, &str) == nil {
-		return true
-	}
-	var obj struct {
-		VMID       string          `json:"vm_id"`
-		VM         json.RawMessage `json:"vm"`
-		NATGateway json.RawMessage `json:"nat_gateway"`
-	}
-	if json.Unmarshal(raw, &obj) != nil {
+	if f.BoundElsewhere(rec.VMID, primaryIfaceID) {
 		return false
 	}
-	if !isEmptyRawMsg(obj.NATGateway) {
+	if f.BoundInterfaceID() != "" && strings.TrimSpace(primaryIfaceID) == "" {
 		return false
 	}
-	if id := strings.TrimSpace(obj.VMID); id != "" && id != vmID {
-		return false
-	}
-	if !isEmptyRawMsg(obj.VM) && rawRefID(obj.VM) != vmID {
-		return false
-	}
-	return true
+	return isConfirmedFIPState(st)
 }
 
 // An accepted DELETE can leave the address billed. A definite GET 404 on

@@ -76,6 +76,7 @@ func (*vmCreateCloud) ListFloatingIPs(context.Context, string) ([]*provision.Flo
 func (c *vmCreateCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
 	fip := *c.fip
 	fip.State = "in_use"
+	fip.VM = json.RawMessage(`{"id":"` + vcVM + `"}`)
 	return &fip, nil
 }
 func (c *vmCreateCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
@@ -87,6 +88,14 @@ func (c *vmCreateCloud) CreateVM(_ context.Context, req provision.CreateVMReques
 }
 func (*vmCreateCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
 	return &provision.VM{ID: id, Status: "running"}, nil
+}
+func (c *vmCreateCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	iface := provision.VMInterface{ID: vcSubnet, IPAddress: "10.0.0.8", Primary: true, State: "created"}
+	if c.fip != nil {
+		iface.FloatingIPID = c.fip.ID
+		iface.FloatingIP = &provision.IfaceFloatingIP{ID: c.fip.ID, IPAddress: c.fip.IPAddress, State: "in_use"}
+	}
+	return &provision.VMDetail{ID: id, Name: "web", State: "running", Interfaces: []provision.VMInterface{iface}}, nil
 }
 func (*vmCreateCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	return []*provision.SGRule{{ID: "rule-old", Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22"}}, nil

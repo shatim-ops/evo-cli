@@ -31,6 +31,7 @@ type sgCloud struct {
 	rules     []*provision.SGRule
 	deleted   []string
 	vmDeletes int
+	onListVMs func()
 }
 
 // ListInterfaces: the world has no list of interfaces — the use of a group
@@ -41,6 +42,9 @@ func (*sgCloud) ListInterfaces(context.Context, string) ([]*provision.Interface,
 
 func (*sgCloud) SetToken(string) {}
 func (c *sgCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.onListVMs != nil {
+		c.onListVMs()
+	}
 	return []*provision.VM{c.vm}, nil
 }
 func (c *sgCloud) DeleteVMInProject(context.Context, string, string) error { c.vmDeletes++; return nil }
@@ -179,15 +183,17 @@ func TestListSecurityGroups_Rules(t *testing.T) {
 // The VM is up but the state cannot be written: the answer names the VM
 // and the plan stays, so a retry adopts the VM instead of losing it.
 func TestDeployApply_StateNotWritable_NamesVMAndKeepsPlan(t *testing.T) {
-	// The plan's own VM, made after it (D73): the state that would record
-	// it cannot be read.
+	// The plan's own VM, made after it (D73): the state becomes unwritable
+	// before recording the running VM, so the answer names the VM and keeps the plan.
 	cloud := &sgCloud{vm: &provision.VM{ID: "0000a1a1-0000-4000-8000-000000000001", Name: "wiki-1", Status: "running", CreatedAt: time.Now()}}
 	r, dir := sgRegistry(t, cloud)
-	if err := os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
+	var breakErr error
+	cloud.onListVMs = func() {
+		if err := os.MkdirAll(filepath.Dir(state.DefaultPath(dir)), 0o700); err != nil {
+			breakErr = err
+			return
+		}
+		breakErr = os.WriteFile(state.DefaultPath(dir), []byte("{not json"), 0o600)
 	}
 	t.Setenv("CLOUDRU_CONFIG_DIR", filepath.Join(t.TempDir(), "evo"))
 	plan := withOwnerSSHKey(&deployplan.Plan{PlanID: "plan-0123456789ab", CreatedAt: time.Now().Add(-time.Minute), ExpiresAt: time.Now().Add(time.Hour), Product: "wiki",
@@ -198,6 +204,9 @@ func TestDeployApply_StateNotWritable_NamesVMAndKeepsPlan(t *testing.T) {
 	}
 
 	text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+	if breakErr != nil {
+		t.Fatal(breakErr)
+	}
 	if !isErr || !strings.Contains(text, "0000a1a1-0000-4000-8000-000000000001") || !strings.Contains(text, "state") {
 		t.Fatalf("answer = %s (isErr %v), want an error naming vm-1 and the state", text, isErr)
 	}

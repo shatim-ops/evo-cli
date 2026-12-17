@@ -596,6 +596,9 @@ func (r *DeploymentRecord) UpToDate(hash string) bool {
 	if r.Status != "running" {
 		return false
 	}
+	if r.FloatingIPUnconfirmed || (r.FloatingIPID != "" && strings.TrimSpace(r.VMIP) == "") {
+		return false
+	}
 	done := r.DeployedHash
 	if done == "" && r.Source != SourceDeployApply {
 		done = r.ComposeHash

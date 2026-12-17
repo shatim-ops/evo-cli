@@ -104,6 +104,7 @@ var deleteAdviceOwn = map[string]string{
 	// Files of evo on this computer.
 	"internal/cli/configure.go\tnewConfigureDeleteCmd": "a profile of evo on disk",
 	"internal/cli/diag.go\tprintDiagStatus":            "the journal file of evo",
+	"internal/cli/tools.go\ttoolPreviewForView":        "confirmation preview summary for an explicit delete/destroy command, not advice to delete",
 	// The SSH key at evo's own path that evo did not write: the file is
 	// the threat (it may have come with the repository), not a resource.
 	"internal/cli/main.go\tensureKeyDir":        "a file at evo's key path that evo did not write",

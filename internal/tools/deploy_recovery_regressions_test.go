@@ -875,12 +875,26 @@ func (c *createConfirmMCPCloud) CreateVM(_ context.Context, req provision.Create
 func (c *createConfirmMCPCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
 	return &provision.VM{ID: id, Name: "evo-app", Status: "active", PublicIP: "203.0.113.55"}, nil
 }
+func (c *createConfirmMCPCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	fipID := "fip-existing"
+	if id == "vm-created" {
+		fipID = "fip-created"
+	}
+	return &provision.VMDetail{ID: id, Name: "evo-app", State: "active", Interfaces: []provision.VMInterface{{
+		ID: "iface-1", Primary: true, Type: "regular", State: "created",
+		FloatingIP: &provision.IfaceFloatingIP{ID: fipID, IPAddress: "203.0.113.55"},
+	}}}, nil
+}
 func (c *createConfirmMCPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
+	vmID := c.id
+	if id == "fip-created" {
+		vmID = "vm-created"
+	}
 	return &provision.FloatingIP{
 		ID:        id,
 		IPAddress: "203.0.113.55",
 		State:     "in_use",
-		VM:        json.RawMessage(`{"id":"vm-created"}`),
+		VM:        json.RawMessage(fmt.Sprintf(`{"id":%q}`, vmID)),
 	}, nil
 }
 func (c *createConfirmMCPCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {

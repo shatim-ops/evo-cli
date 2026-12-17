@@ -169,6 +169,9 @@ func shownInHumanForm(key, value, human, out string, answer any) bool {
 		}
 	case "billing_consumption currency", "billing_finops currency":
 		return value == "RUB" && strings.Contains(human, "₽")
+	case "deploy_plan next":
+		// Human CLI renders the equivalent CLI command instead of the MCP tool name.
+		return strings.Contains(oneLine, "evo deploy apply <plan_id>")
 	case "billing_finops runway_note":
 		// The Runway card row states the same note after its label.
 		note := strings.TrimPrefix(value, "runway ")

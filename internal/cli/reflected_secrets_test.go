@@ -1084,6 +1084,8 @@ func TestConfigureListProjects_AmbiguousJSONAndActiveTokenSurvival(t *testing.T)
 // and S3 on CLI text (EN/RU), CLI --json (EN/RU), and MCP (EN/RU), while an
 // ordinary UUID in X-Request-Id is preserved.
 func TestResponseRequestID_MaskingAcrossServicesAndSurfaces(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
 	prevRetry, prevUnit := minio.MaxRetry, minio.DefaultRetryUnit
 	minio.MaxRetry, minio.DefaultRetryUnit = 1, 0
 	t.Cleanup(func() { minio.MaxRetry, minio.DefaultRetryUnit = prevRetry, prevUnit })

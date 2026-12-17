@@ -48,6 +48,10 @@ func (*cancelCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskTyp
 	return nil, errors.New("no disk types in this fake")
 }
 
+func (*cancelCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	return &provision.VMDetail{ID: id}, nil
+}
+
 func (c *cancelCloud) CreateFloatingIP(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	if c.fipErr != nil {
 		return nil, c.fipErr

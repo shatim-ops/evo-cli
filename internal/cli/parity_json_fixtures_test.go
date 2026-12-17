@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -299,14 +298,14 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 			}
 			f.mu.Unlock()
 			if req.InterfaceID != "" {
-				return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
+				return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + req.InterfaceID + `"}}`)
 			}
 			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"available"}`)
 		case p == "/api/v1/floating-ips/"+parityVM && r.Method == http.MethodPut:
 			f.mu.Lock()
 			f.fipBound = true
 			f.mu.Unlock()
-			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use"}`)
+			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + parityNIC + `"}}`)
 		case knownFIP && r.Method == http.MethodDelete:
 			f.mu.Lock()
 			if f.releasedFIPs == nil {
@@ -549,9 +548,6 @@ func withJSONWorld(t *testing.T) (parityWorld, *jsonFake) {
 			return nil, err
 		}
 		pc := e.Cloud.(parityCloud)
-		if a, ok := pc.CloudAPI.(*provision.CloudRuAdapter); ok {
-			a.Backoff = time.Microsecond // the retries of a failing cloud (TestParity_ErrorReasonEqualsTool)
-		}
 		e.Cloud = jsonCloud{parityCloud: pc, fake: fake}
 		return e, nil
 	}

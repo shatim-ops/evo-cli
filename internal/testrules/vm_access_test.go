@@ -93,7 +93,13 @@ func (f accessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, err
 			}
 		}
-		result = provision.VM{ID: accessVM, Status: status}
+		result = provision.VMDetail{
+			ID:    accessVM,
+			State: status,
+			Interfaces: []provision.VMInterface{
+				{ID: "00000000-0000-4000-8000-000000000101", Primary: true, Type: "regular"},
+			},
+		}
 	default:
 		if req.Method != http.MethodGet && req.Method != http.MethodHead {
 			return nil, fmt.Errorf("unexpected write to %s", req.URL.Path)

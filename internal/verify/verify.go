@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
@@ -61,7 +63,24 @@ func Check(ctx context.Context, ip string, ports []int, timeout time.Duration) [
 	return results
 }
 
+func validProbeIP(raw string) (string, bool) {
+	ip := strings.TrimSpace(raw)
+	if ip == "" {
+		return "", false
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	return ip, true
+}
+
 func probe(ctx context.Context, ip string, port int, timeout time.Duration) ProbeResult {
+	validIP, ok := validProbeIP(ip)
+	if !ok {
+		return ProbeResult{Port: port, Error: fmt.Sprintf("invalid target IP %q", ip)}
+	}
+	ip = validIP
 	// Is anything listening? A closed port is unhealthy whatever it serves.
 	start := clock.Now()
 	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))

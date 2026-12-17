@@ -241,3 +241,119 @@ func transitCause(t *testing.T, cmd, status, reason string, err error) {
 		}
 	}
 }
+
+// Logs and Verify must refuse before opening SSH or probing ports when the
+// cloud VM card reports interfaces with an ambiguous primary flag
+// ([false, false], [true, true], or empty primary ID), while continuing as
+// before for a single explicit primary=true interface, empty interface list,
+// or unreadable VM detail.
+func TestLogsVerify_AmbiguousPrimaryInterface_RefusesBeforeSSHAndProbe(t *testing.T) {
+	const (
+		iface1 = "00000000-0000-4000-8000-00000000d101"
+		iface2 = "00000000-0000-4000-8000-00000000d102"
+	)
+
+	cases := []struct {
+		name       string
+		ifaces     []provision.VMInterface
+		detailErr  error
+		wantRefuse bool
+	}{
+		{
+			name: "none_primary",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: false, State: "created"},
+				{ID: iface2, Primary: false, State: "created"},
+			},
+			wantRefuse: true,
+		},
+		{
+			name: "double_primary",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: true, State: "created"},
+				{ID: iface2, Primary: true, State: "created"},
+			},
+			wantRefuse: true,
+		},
+		{
+			name: "empty_primary_id",
+			ifaces: []provision.VMInterface{
+				{ID: "  ", Primary: true, State: "created"},
+			},
+			wantRefuse: true,
+		},
+		{
+			name: "single_explicit_primary",
+			ifaces: []provision.VMInterface{
+				{ID: iface1, Primary: false, State: "created"},
+				{ID: iface2, Primary: true, State: "created"},
+			},
+			wantRefuse: false,
+		},
+		{
+			name:       "empty_interfaces_allowed",
+			ifaces:     nil,
+			wantRefuse: false,
+		},
+		{
+			name:       "detail_read_error_allowed",
+			detailErr:  clerrors.New(clerrors.CodeAPIUnreachable, "cannot reach Cloud.ru API", ""),
+			wantRefuse: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &mockCloudAPI{
+				getVMFn: func(_ context.Context, id string) (*provision.VM, error) {
+					return &provision.VM{ID: id, Status: "running"}, nil
+				},
+				getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+					if tc.detailErr != nil {
+						return nil, tc.detailErr
+					}
+					return &provision.VMDetail{
+						ID:         id,
+						State:      "running",
+						Interfaces: append([]provision.VMInterface(nil), tc.ifaces...),
+					}, nil
+				},
+			}
+
+			eng, dep, _ := stoppedEngine(t, cloud)
+			err := eng.Logs(context.Background(), LogsOptions{Tail: 10})
+			if tc.wantRefuse {
+				if clerrors.Reason(err) != clerrors.CodeAPIError {
+					t.Fatalf("Logs err=%v (reason=%s), want API_ERROR", err, clerrors.Reason(err))
+				}
+				if dep.connectCalls != 0 {
+					t.Fatalf("Logs opened SSH %d times on ambiguous primary", dep.connectCalls)
+				}
+			} else {
+				if clerrors.Reason(err) != clerrors.CodeSSHAuthFailed || dep.connectCalls != 1 {
+					t.Fatalf("Logs err=%v connects=%d, want SSH_AUTH_FAILED and 1 connect", err, dep.connectCalls)
+				}
+			}
+
+			eng, _, _ = stoppedEngine(t, cloud)
+			probed := false
+			eng.Probe = func(ctx context.Context, ip string, ports []int, d time.Duration) []verify.ProbeResult {
+				probed = true
+				return probeReturning(map[int]bool{80: true, 8080: true})(ctx, ip, ports, d)
+			}
+			err = eng.Verify(context.Background())
+			if tc.wantRefuse {
+				if clerrors.Reason(err) != clerrors.CodeAPIError {
+					t.Fatalf("Verify err=%v (reason=%s), want API_ERROR", err, clerrors.Reason(err))
+				}
+				if probed {
+					t.Fatalf("Verify probed ports on ambiguous primary")
+				}
+			} else {
+				if err != nil || !probed {
+					t.Fatalf("Verify err=%v probed=%v, want nil and probed=true", err, probed)
+				}
+			}
+		})
+	}
+}

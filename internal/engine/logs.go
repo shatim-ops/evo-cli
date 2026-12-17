@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -15,13 +16,16 @@ import (
 
 // LogsOptions holds parameters for the logs command.
 type LogsOptions struct {
-	Service string // specific service name (empty = all)
-	Tail    int    // number of lines (0 = all)
-	Follow  bool   // live tail
+	Service string    // specific service name (empty = all)
+	Tail    int       // number of lines (0 = all)
+	Follow  bool      // live tail
+	Until   time.Time // D69 call budget deadline for MCP (zero = unbounded)
 }
 
 // Logs retrieves container logs from the deployed VM.
 func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
+	e.until = opts.Until
+	defer func() { e.until = time.Time{} }()
 	// --tail -5 printed the whole log, as 0 does (QA 20.10, QA-14).
 	if opts.Tail < 0 {
 		return clerrors.New(clerrors.CodeUsage,
@@ -64,6 +68,9 @@ func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
 	// its way up is tried, and a failure names its state (inTransit).
 	transit, err := e.vmStopped(ctx, active, clerrors.CodeSSHTimeout)
 	if err != nil {
+		return err
+	}
+	if err := e.verifyVMPrimaryInterface(ctx, active, false); err != nil {
 		return err
 	}
 

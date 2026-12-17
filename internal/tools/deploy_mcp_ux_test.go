@@ -167,7 +167,7 @@ func TestAccessFileHint_TellsAgentNotToReadContents(t *testing.T) {
 
 			// 4. provisionNoPublicIP with access_file separates pure static
 			// instruction into access_file_note (outside cloud-interpolated message).
-			rawPartial := provisionNoPublicIP(map[string]any{"access_file": fakePath}, "vm-1", "fip-1", errors.New("attach failed"))
+			rawPartial := provisionNoPublicIP(false, map[string]any{"access_file": fakePath}, "vm-1", "fip-1", errors.New("attach failed"))
 			var partialObj map[string]any
 			if err := json.Unmarshal([]byte(rawPartial), &partialObj); err != nil {
 				t.Fatal(err)
@@ -399,6 +399,8 @@ func (c *deployAccessStatusCloud) GetVMDetail(_ context.Context, id string) (*pr
 		Interfaces: []provision.VMInterface{{
 			ID:        "iface-1",
 			IPAddress: "10.0.0.10",
+			Primary:   true,
+			State:     "created",
 		}},
 	}, nil
 }

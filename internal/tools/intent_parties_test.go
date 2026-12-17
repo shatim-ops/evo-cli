@@ -85,7 +85,13 @@ func (c *partiesCloud) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, 
 	if err := c.write(ctx, ifaceID); err != nil {
 		return nil, err
 	}
-	return &provision.FloatingIP{ID: fipID, IPAddress: "203.0.113.10", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        fipID,
+		IPAddress: "203.0.113.10",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"` + c.vm() + `"}`),
+		Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+	}, nil
 }
 func (c *partiesCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
 	id := faultID(partiesSG1)

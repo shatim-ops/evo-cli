@@ -115,6 +115,8 @@ var (
 // and a timeout, so a stalled Cloud.ru endpoint cannot hang the CLI forever.
 var httpClient = &http.Client{Timeout: 60 * time.Second, Transport: httpretry.UserAgent(nil)}
 
+var newComputeAdapter = provision.NewCloudRuAdapter
+
 // commandStarted is set once cobra has parsed flags and arguments and is
 // about to run a command. An error before that is a usage error.
 var commandStarted bool
@@ -171,7 +173,10 @@ func run(args []string) int {
 		<-ctx.Done()
 		stop()
 	}()
+	return runContext(ctx, args)
+}
 
+func runContext(ctx context.Context, args []string) int {
 	commandStarted = false
 	// --json is the machine's answer, as the JSON of a tool over MCP, and
 	// evo mcp answers in English (docs/auth.md): English whatever the
@@ -257,7 +262,7 @@ func run(args []string) int {
 	}
 	if ctx.Err() != nil && !stderrors.Is(err, context.Canceled) {
 		// The command was interrupted but reported it as something else.
-		err = fmt.Errorf("%w: %w", context.Canceled, err)
+		err = fmt.Errorf(i18n.T("%w: %w", "%w: %w"), context.Canceled, err)
 	}
 	if cmd == nil {
 		cmd = rootCmd
@@ -527,9 +532,9 @@ func newRootCmd() *cobra.Command {
 				if cwd != "" {
 					var notes []string
 					if flagDryRun {
-						notes = reg.PendingNotesReadOnly(cwd)
+						notes = reg.PendingNotesReadOnlyCLI(cwd)
 					} else {
-						notes = reg.PendingNotes(cwd)
+						notes = reg.PendingNotesCLI(cwd)
 					}
 					if len(notes) > 0 {
 						printWarnings(output.New(flagJSON, flagNoColor), notes)
@@ -635,7 +640,7 @@ func buildEngine(flagOverrides map[string]any) (*engine.Engine, error) {
 	}
 
 	auth := tokenProvider(cfg)
-	cloud := provision.NewCloudRuAdapter(httpClient, "")
+	cloud := newComputeAdapter(httpClient, "")
 	// Every compute request asks the provider for the token instead of
 	// using the one taken at the start: a long deploy outlived it (Fable
 	// on r3a). The provider renews it before it expires.

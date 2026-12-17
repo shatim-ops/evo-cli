@@ -891,6 +891,16 @@ func (c *cliEarlyPrivatePendingCloud) GetVM(_ context.Context, id string) (*prov
 	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
 }
 
+func (c *cliEarlyPrivatePendingCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	vm, err := c.GetVM(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &provision.VMDetail{ID: vm.ID, State: vm.Status, Interfaces: []provision.VMInterface{
+		{ID: parityNIC, Primary: true, Type: "regular", State: "created"},
+	}}, nil
+}
+
 func (c *cliEarlyPrivatePendingCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.vmCreates.Add(1)
 	return c.CloudAPI.CreateVM(ctx, req)

@@ -778,7 +778,15 @@ func withParityWorld(t *testing.T) parityWorld {
 	rt := &parityRT{addon: &addonAPI{}}
 	oldRT := httpretry.DefaultBase
 	httpretry.DefaultBase = rt
-	compute := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "")
+	// Both buildEngine and the shared compute client retry on this schedule.
+	newAdapter := newComputeAdapter
+	newComputeAdapter = func(client *http.Client, baseURL string) *provision.CloudRuAdapter {
+		a := newAdapter(client, baseURL)
+		a.Backoff = time.Microsecond
+		return a
+	}
+	t.Cleanup(func() { newComputeAdapter = newAdapter })
+	compute := newComputeAdapter(&http.Client{Transport: rt}, "")
 	compute.SetToken("fake-token")
 	old := toolEngine
 	toolEngine = func(o map[string]any) (*engine.Engine, error) {

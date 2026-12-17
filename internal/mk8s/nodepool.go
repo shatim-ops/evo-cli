@@ -88,7 +88,7 @@ func (c *Client) CreateNodePool(ctx context.Context, req CreateNodePoolReq) (*Op
 // clusterID is refused here.
 func (c *Client) ListNodePools(ctx context.Context, clusterID string) ([]map[string]any, error) {
 	if clusterID == "" {
-		return nil, errors.New("mk8s: node pools need a cluster ID")
+		return nil, errors.New(i18n.T("mk8s: node pools need a cluster ID", "mk8s: для списка пулов узлов требуется ID кластера"))
 	}
 	var out []map[string]any
 	// Only clusterId, no projectId: the request as the live API answered

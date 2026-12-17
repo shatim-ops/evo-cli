@@ -34,6 +34,7 @@ func TestDeploy_DryRunShowsComposeWarnings(t *testing.T) {
 			t.Fatal(err)
 		}
 		if existing {
+			cloud.lastFIPID, cloud.lastFIPIP, cloud.fipVM = "fip-1", "203.0.113.5", map[string]string{"fip-1": "vm-1"}
 			sf := &state.File{Version: 1}
 			sf.UpsertDeployment(state.DeploymentRecord{ID: "vm-1", VMID: "vm-1", VMIP: "203.0.113.5", Status: "running",
 				ComposeHash: "old", CreatedAt: time.Now(), UpdatedAt: time.Now()})

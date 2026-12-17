@@ -7,6 +7,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -146,9 +147,16 @@ func TestAssignFloatingIP_InterfaceStateFallback(t *testing.T) {
 		},
 	}
 	var gotIface string
+	var pollsBeforeCreate int32
 	cloud.createFloatingIPFn = func(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 		gotIface = req.InterfaceID
-		return &provision.FloatingIP{ID: "fip-1", IPAddress: "127.0.0.1", State: "in_use"}, nil
+		pollsBeforeCreate = polls.Load()
+		return &provision.FloatingIP{
+			ID:        "fip-1",
+			IPAddress: "127.0.0.1",
+			State:     "in_use",
+			Interface: json.RawMessage(`{"id":"` + req.InterfaceID + `"}`),
+		}, nil
 	}
 
 	ip, _, err := assignFloatingIP(context.Background(), cloud, fastTimings, nil, "vm-1", fipName("vm-1"), "proj", "az")
@@ -158,8 +166,11 @@ func TestAssignFloatingIP_InterfaceStateFallback(t *testing.T) {
 	if ip != "127.0.0.1" || gotIface != "iface-1" {
 		t.Errorf("ip=%q iface=%q", ip, gotIface)
 	}
-	if n := polls.Load(); n != ifaceFallbackAttempt+1 {
-		t.Errorf("GetVMDetail polls = %d, want %d", n, ifaceFallbackAttempt+1)
+	if pollsBeforeCreate != ifaceFallbackAttempt+1 {
+		t.Errorf("GetVMDetail polls before CreateFloatingIP = %d, want %d", pollsBeforeCreate, ifaceFallbackAttempt+1)
+	}
+	if n := polls.Load(); n != ifaceFallbackAttempt+2 {
+		t.Errorf("total GetVMDetail polls (fallback + post-reserve confirmation) = %d, want %d", n, ifaceFallbackAttempt+2)
 	}
 }
 

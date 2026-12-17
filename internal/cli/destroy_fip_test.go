@@ -22,6 +22,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -721,6 +722,73 @@ func destroyOver(t *testing.T, surface string, servers parityMCP) destroyWireAns
 	return a
 }
 
+func TestDestroy_ExpectedVMIPAcrossClients(t *testing.T) {
+	const boundIP = "203.0.113.10"
+	for _, surface := range []string{"CLI JSON", "CLI targeted", "stdio"} {
+		for _, flag := range []string{"true", "false", "absent"} {
+			for _, tc := range []struct {
+				name, vmIP, expected string
+				pending              bool
+			}{
+				{"mismatch", "", "203.0.113.11", true},
+				{"mismatch_with_vm_ip", boundIP, "203.0.113.11", true},
+				{"match", "", boundIP, false},
+				{"empty", boundIP, "", false},
+			} {
+				t.Run(surface+"/"+flag+"/"+tc.name, func(t *testing.T) {
+					w, fake := withJSONWorld(t)
+					path := state.DefaultPath(w.dir)
+					// The normal state writer omits an explicit false.
+					rec := map[string]any{
+						"id": "deployment", "vm_id": parityVM, "project_id": pvProject,
+						"status": "running", "floating_ip_id": parityRecordedFIP,
+						"vm_ip": tc.vmIP, "expected_vm_ip": tc.expected,
+					}
+					if flag != "absent" {
+						rec["floating_ip_unconfirmed"] = flag == "true"
+					}
+					if flag == "true" {
+						// An unconfirmed binding needs separate proof of ownership
+						// before a matching address can be released.
+						rec["floating_ip_owned"] = true
+					}
+					data, err := json.Marshal(map[string]any{"deployments": []any{rec}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := config.WriteFilePrivate(path, data); err != nil {
+						t.Fatal(err)
+					}
+
+					a := destroyOver(t, surface, parityServers(t))
+					writes := w.rt.takeWrites()
+					var deletes []string
+					for _, write := range writes {
+						if strings.HasPrefix(write, "DELETE compute.api.cloud.ru/api/v1/floating-ips/") {
+							deletes = append(deletes, write)
+						}
+					}
+					if a.failed || !fake.gone() || (a.body["cleanup_pending"] == true) != tc.pending {
+						t.Fatalf("want VM gone, cleanup_pending=%t, writes=%v, got %s", tc.pending, writes, a.text)
+					}
+					sf, err := state.Read(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					left := sf.FindDeployment("deployment")
+					if tc.pending {
+						if len(deletes) != 0 || left == nil || left.Status != "destroying" || left.FloatingIPID != parityRecordedFIP || left.ExpectedVMIP != tc.expected {
+							t.Fatalf("expected address kept for retry, deletes=%v, receipt=%+v", deletes, left)
+						}
+					} else if len(deletes) != 1 || !strings.HasSuffix(deletes[0], "/"+parityRecordedFIP) || left != nil {
+						t.Fatalf("expected recorded address released once, deletes=%v, receipt=%+v", deletes, left)
+					}
+				})
+			}
+		}
+	}
+}
+
 // The resource state is independent of the response: accepting DELETE does
 // not prove the VM or its open rule disappeared. An unrestricted MCP client
 // can retry its own tool; evidence about an old IP request is human work.
@@ -916,8 +984,8 @@ func (c *namedFIPDestroyCloud) GetFloatingIP(ctx context.Context, id string) (*p
 // End-to-end CLI destroy preview & execution parity: a deployment record with
 // FloatingIPUnconfirmed=true and FloatingIPOwned=false pointing to a foreign
 // floating IP must show keep (never release) in CLI --dry-run (text & JSON) and
-// perform 0 DeleteFloatingIP calls on --yes, whereas FloatingIPOwned=true shows
-// release in preview and performs 1 DeleteFloatingIP call on --yes.
+// perform 0 DeleteFloatingIP calls on --yes. For an owned address, the preview
+// makes release conditional until the binding is verified.
 func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.T) {
 	const (
 		vmID  = "22222222-2222-4222-8222-222222229a01"
@@ -928,6 +996,7 @@ func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.
 	for _, tc := range []struct {
 		name        string
 		owned       bool
+		unconfirmed bool
 		wantAction  string
 		wantText    string
 		forbidText  string
@@ -936,6 +1005,7 @@ func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.
 		{
 			name:        "unconfirmed_foreign_kept",
 			owned:       false,
+			unconfirmed: true,
 			wantAction:  "keep",
 			wantText:    "keep floating IP",
 			forbidText:  "release floating IP",
@@ -943,6 +1013,15 @@ func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.
 		},
 		{
 			name:        "owned_released",
+			owned:       true,
+			unconfirmed: true,
+			wantAction:  "release_if_confirmed",
+			wantText:    "binding unconfirmed",
+			forbidText:  "release floating IP",
+			wantFIPDels: 1,
+		},
+		{
+			name:        "owned_confirmed_released",
 			owned:       true,
 			wantAction:  "release",
 			wantText:    "release floating IP",
@@ -983,7 +1062,7 @@ func TestDestroyCLICommandPreviewParity_FloatingIPUnconfirmedVsOwned(t *testing.
 				VMIP:                  fipIP,
 				FloatingIPID:          fipID,
 				FloatingIPOwned:       tc.owned,
-				FloatingIPUnconfirmed: true,
+				FloatingIPUnconfirmed: tc.unconfirmed,
 				ProjectID:             pvProject,
 				Region:                "az-1",
 				ZoneName:              "ru.AZ-1",
@@ -1043,10 +1122,6 @@ func (c *parityDestroyCloud) GetVM(_ context.Context, id string) (*provision.VM,
 		return &cp, nil
 	}
 	return c.cliDestroyUntrustedCloud.GetVM(context.Background(), id)
-}
-
-func (*parityDestroyCloud) GetVMDetail(_ context.Context, _ string) (*provision.VMDetail, error) {
-	return nil, clerrors.New(clerrors.CodeVMNotFound, "not found", "")
 }
 
 func (*parityDestroyCloud) ListAvailabilityZones(context.Context) ([]*provision.AvailabilityZone, error) {

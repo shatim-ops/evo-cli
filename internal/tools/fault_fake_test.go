@@ -200,6 +200,7 @@ type faultFIP struct {
 	IP          string
 	State       string
 	VMID        string
+	IfaceID     string
 	deleted     bool
 	// settle and untilVM: see faultCloud.fipSettle. Until they run out
 	// reads show "creating"; State is the state once settled.
@@ -794,6 +795,9 @@ func (c *faultCloud) GetFloatingIP(_ context.Context, id string) (*provision.Flo
 			if f.VMID != "" {
 				fip.VM = json.RawMessage(`{"id":` + strconv.Quote(f.VMID) + `}`)
 			}
+			if f.IfaceID != "" {
+				fip.Interface = json.RawMessage(`{"id":` + strconv.Quote(f.IfaceID) + `}`)
+			}
 			return fip, nil
 		}
 	}
@@ -874,6 +878,7 @@ func (c *faultCloud) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, _ 
 				return nil, notNow("changed")
 			}
 			c.fips[i].State = "in_use"
+			c.fips[i].IfaceID = ifaceID
 			res := &provision.FloatingIP{ID: c.fips[i].ID, Name: c.fips[i].Name, IPAddress: c.fips[i].IP, State: "in_use"}
 			if ifaceID != "" {
 				res.Interface = json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`)

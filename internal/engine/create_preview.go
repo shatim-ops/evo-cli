@@ -69,6 +69,10 @@ type CreatePreview struct {
 	BootImage *provision.ImageDetail `json:"-"`
 	// BootFIP is the floating IP preview resolved alongside this create preview.
 	BootFIP BootFIPPreview `json:"-"`
+	// AdoptContinuation marks a CLI continuation preview for an existing VM
+	// so public IP rendering does not promise creating a new floating IP.
+	AdoptContinuation bool   `json:"-"`
+	AdoptFloatingIPID string `json:"-"`
 	// PortRules is returned alongside the new-VM preview by compose deploy.
 	PortRules *sgrules.PortPreview `json:"-"`
 	// Resource is what is created: vm, disk, disk_resize, pg_cluster,
@@ -714,15 +718,6 @@ func ShellQuoteCLI(s string) (string, bool) {
 	return "'" + s + "'", true
 }
 
-func vmGetTimeoutHint(id string) string {
-	if q, ok := ShellQuoteCLI(id); ok {
-		return i18n.Tf("Check the VM with evo vm get %s or in the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-			"Проверьте ВМ: evo vm get %s или консоль Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", q)
-	}
-	return i18n.Tf("VM ID %s contains characters unsafe for a shell command, so no copyable command is shown: find the VM in evo vm list or the Cloud.ru console; to wait longer, set CLOUDRU_TIMEOUT (seconds).",
-		"ID ВМ %s содержит небезопасные для команды символы, поэтому готовая команда не подставлена: найдите ВМ через evo vm list или в консоли Cloud.ru; чтобы ждать дольше, задайте CLOUDRU_TIMEOUT (в секундах).", strconv.Quote(id))
-}
-
 func contains(list []string, s string) bool {
 	for _, x := range list {
 		if x == s {
@@ -797,7 +792,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}
 		if p.PublicIP != nil {
-			lines = append(lines, publicIPLine(*p.PublicIP, p.FloatingIPAction))
+			if p.AdoptContinuation && p.FloatingIPAction == "" {
+				lines = append(lines, continuationPublicIPLine(*p.PublicIP, p.AdoptFloatingIPID))
+			} else {
+				lines = append(lines, publicIPLine(*p.PublicIP, p.FloatingIPAction))
+			}
 		}
 		source, group := sgrules.Anywhere, ""
 		for _, prm := range namedParams(p.Params) {
@@ -858,7 +857,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		lines = append(lines, previewLabel("not set", "не задано")+strings.Join(names, ", ")+
 			i18n.T(": the call will fail without it", ": без этого команда завершится ошибкой"))
 	}
-	lines = append(lines, createCostLines(p)...)
+	// On a deploy_apply continuation the CLI shows the incremental
+	// floating IP cost from the consent fields. The VM already exists.
+	if action != "deploy_apply" || !p.AdoptContinuation {
+		lines = append(lines, createCostLines(p)...)
+	}
 	if l := p.Quota.line(); l != "" {
 		lines = append(lines, l)
 	}

@@ -299,6 +299,11 @@ func destroyTargetLostPreviewSig(marks []state.LostFloatingIP) string {
 }
 
 func destroyTargetPreviewSig(marks []state.LostFloatingIP, primary engine.DestroyFIPPreviewDecision) string {
+	// A conditional release authorizes a fresh binding check for this ID.
+	// Execution still requires a matching owner before releasing it.
+	if primary.RecheckBinding {
+		primary.Action = engine.DestroyFIPRelease
+	}
 	return fmt.Sprintf("primary=%s|id=%q|%s", primary.Action, primary.ID, destroyTargetLostPreviewSig(marks))
 }
 
@@ -554,6 +559,11 @@ func resolveDeployApplyTargetVM(ctx context.Context, eng *engine.Engine, plan *d
 		planCheck.Owned = owned
 		for _, v := range vms {
 			if v != nil && v.Name == plan.VM.Name && deployplan.AdoptableVM(&planCheck, v) {
+				if v.Status == "creating" && !isUUID(v.ID) {
+					// A malformed ID cannot be a target for carried consent.
+					// Leave the create guard in place for the execution read.
+					return "", true
+				}
 				return v.ID, true
 			}
 		}
@@ -581,6 +591,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	sf, receiptProject := receiptSnapshot(ctx, eng, plan.ProjectID)
 	owned := folderVMs(eng)
 	hasLocalCandidate := continuedID != ""
+	hasContinuationRecord := false
 	var pendingAttempts []state.DeployAccessAttempt
 	if sf != nil {
 		pendingAttempts = sf.PendingDeployAttempts(plan.ProjectID, plan.PlanID)
@@ -588,6 +599,9 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 			hasLocalCandidate = true
 		}
 		for _, d := range sf.ActiveDeployments() {
+			if continuedID != "" && d.VMID == continuedID && d.PlanID == plan.PlanID && sameCallProject(ctx, d.ProjectID, plan.ProjectID) {
+				hasContinuationRecord = true
+			}
 			if (continuedID != "" && d.VMID == continuedID) || (d.VMName == plan.VM.Name && sameCallProject(ctx, d.ProjectID, plan.ProjectID)) {
 				hasLocalCandidate = true
 			}
@@ -653,9 +667,22 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		}
 	}
 	var recordedFIPID, pendingFIPID string
-	var recordedFIPConflict bool
+	var recordedFIPOwned, recordedFIPConflict bool
 	if targetVMID != "" && sf != nil {
-		recordedFIPID, _, _, _, pendingFIPID, _, recordedFIPConflict = recordedPlanFIPState(sf, plan, targetVMID)
+		recordedFIPID, _, recordedFIPOwned, _, pendingFIPID, _, recordedFIPConflict = recordedPlanFIPState(sf, plan, targetVMID)
+	}
+	continuing := targetVMID != "" && plan.Continuation != nil && plan.Continuation.VMID == targetVMID
+	if continuing && !hasContinuationRecord && recordedFIPID == "" && pendingFIPID == "" {
+		// The plan can outlive state.json, but a surviving deployment record
+		// with a cleared address requires a new preview before paid creation.
+		recordedFIPID = strings.TrimSpace(plan.Continuation.FloatingIPID)
+	}
+	if id := plan.Network.AttachFIPID; continuedID != "" && id != "" && pendingFIPID == "" &&
+		(recordedFIPID == "" || provision.SameFloatingIPID(id, recordedFIPID)) && !recordedFIPOwned && len(allMarks) == 0 {
+		// A continuation with an explicit external address pins both IDs.
+		// Apply checks the VM, list and card together, before ports or SSH,
+		// so a failed read retains the unconfirmed address for recovery.
+		return deployApplyFIPPlan{ID: id, Reused: true, OmitPreviewKey: true}
 	}
 	var fips []*provision.FloatingIP
 	var listErr error
@@ -702,6 +729,23 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 		} else if derr != nil {
 			detailErr = derr
 		}
+		if continuing && clierrors.Reason(detailErr) == clierrors.CodeVMNotFound {
+			return deployApplyFIPPlan{ID: recordedFIPID, OmitPreviewKey: true, Err: detailErr}
+		}
+		if !forExecute && clierrors.Reason(detailErr) == clierrors.CodeVMNotFound {
+			// A gone VM's free address is no longer an attached address.
+			// Keep the VM pin; a preview cannot authorize its replacement.
+			list, err := loadFIPs()
+			return deployApplyFIPPlan{Name: floatingip.FreeName(sf, list, receiptProject, base), Checked: err == nil, Err: err}
+		}
+		expectedID := firstNonEmptyStr(recordedFIPID, pendingFIPID, plan.Network.AttachFIPID)
+		primary := detail.ExplicitPrimaryInterface()
+		_, mismatch, missing := detail.PrimaryFloatingIPMismatch(expectedID, false)
+		if primary == nil || strings.TrimSpace(primary.ID) == "" || detail.ConflictingFloatingIPInterface() != nil || mismatch != "" || missing {
+			// Never read an address before identifying its interface. Apply
+			// reports a partial result with the original ID and recovery hint.
+			return deployApplyFIPPlan{ID: expectedID, Reused: expectedID != "", OmitPreviewKey: true}
+		}
 		boundList, boundListErr := loadFIPs()
 		if boundListErr != nil && provision.IsIncompleteList(boundListErr) {
 			return deployApplyFIPPlan{
@@ -724,6 +768,13 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 				Checked: false,
 				Err:     binding.AmbiguousErr(targetVMID),
 			}
+		}
+		if continuing && recordedFIPID != "" && !recordedFIPOwned && !recordedFIPConflict &&
+			provision.SameFloatingIPID(plan.Continuation.FloatingIPID, recordedFIPID) &&
+			plan.Network.AttachFIPID == "" && pendingFIPID == "" && binding.Attached == nil {
+			// The unfinished plan already identifies the single address to
+			// check. Its card must be read during Apply, before opening ports.
+			return deployApplyFIPPlan{ID: recordedFIPID, Reused: true, OmitPreviewKey: true}
 		}
 		if detail != nil {
 			// Validate all nested interface FIPs that omit state/status against
@@ -903,7 +954,7 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 // the mark is answered now (closeAsked does so for a cut call), so the call
 // with confirmed that follows reserves the address. A command of the CLI asks
 // the person itself and answers it when they do (CutCallAnswered).
-func addressQuestionReadOnly(tool string, ask *floatingip.AskError, answer map[string]any) string {
+func addressQuestionReadOnly(ctx context.Context, tool string, ask *floatingip.AskError, answer map[string]any) string {
 	m := ask.Mark.Stored()
 	price := pricing.FloatingIPMonthlyRub()
 	out := map[string]any{}
@@ -913,10 +964,24 @@ func addressQuestionReadOnly(tool string, ask *floatingip.AskError, answer map[s
 	out["status"] = "confirmation_required"
 	interrupted := map[string]any{"tool": tool, "read_tool": "list_floating_ips", "floating_ip": m.Name,
 		"started_at": m.RequestedAt.UTC().Format(time.RFC3339), "calls": 1, "floating_ip_monthly_rub": price}
+	toolLabel := tool
+	listLabel := "list_floating_ips"
+	if callerOf(ctx) != nil {
+		toolLabel = cliCommand(tool)
+		if tool == "deploy_apply" {
+			if planID, _ := answer["plan_id"].(string); planID != "" {
+				toolLabel = "evo deploy apply " + planID
+				if vmID, _ := answer["vm_id"].(string); isUUID(vmID) {
+					toolLabel += " --vm-id " + vmID
+				}
+			}
+		}
+		listLabel = "evo vpc fips"
+	}
 	message := i18n.Tf("Floating IP %s, which an earlier %s asked for %s, got no answer from the cloud, and %s could not identify the address of that request: the request may have been accepted, and the address billed. No second address was requested. A yes reserves another address, billed at about %s ₽ a month, beside the first one if that one comes: check %s for the name %s again first; whether to reserve another is the person's to answer — ask them and proceed with %s only on their explicit yes.",
 		"Floating IP %s, который запросил прошлый вызов %s %s, не получил ответа облака, и %s не позволяет установить адрес этого запроса: запрос мог быть принят, а адрес — тарифицироваться. Второй адрес не запрашивался. «Да» зарезервирует ещё один адрес, около %s ₽ в месяц, рядом с первым, если тот появится: сначала ещё раз проверьте %s по имени %s; резервировать ли другой адрес, решает человек — спросите его и продолжайте %s только с его «да».",
-		m.Name, tool, m.RequestedAt.Local().Format("02.01.2006 15:04"), "list_floating_ips",
-		fmt.Sprintf("%.2f", price), "list_floating_ips", m.Name, tool)
+		m.Name, toolLabel, m.RequestedAt.Local().Format("02.01.2006 15:04"), listLabel,
+		fmt.Sprintf("%.2f", price), listLabel, m.Name, toolLabel)
 	if was, _ := answer["message"].(string); was != "" {
 		message += " " + was
 	}
@@ -926,7 +991,7 @@ func addressQuestionReadOnly(tool string, ask *floatingip.AskError, answer map[s
 
 func (r *Registry) addressQuestion(ctx context.Context, tool string, eng *engine.Engine, ask *floatingip.AskError, answer map[string]any) string {
 	m := ask.Mark.Stored()
-	res := addressQuestionReadOnly(tool, ask, answer)
+	res := addressQuestionReadOnly(ctx, tool, ask, answer)
 	if callerOf(ctx) == nil {
 		_ = state.Update(state.DefaultPath(eng.StateDir), stateLockWait, func(f *state.File) error {
 			if r.projectBound {
