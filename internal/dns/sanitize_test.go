@@ -6,6 +6,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -109,4 +110,42 @@ func TestClient_AmbiguousJSONAndActiveTokenSurvival(t *testing.T) {
 			t.Errorf("expected [REDACTED] in %q", err.Error())
 		}
 	})
+}
+
+func TestAPIErrorReusesSanitizedCause(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	const token = "fixture-dns-active-32091"
+	c := &Client{token: token}
+	for _, body := range []string{
+		`{"message":"safe response"}`,
+		`{"detail":"safe response"}`,
+		`{"message":"` + token + `"}`,
+		`{"detail":"` + token + `"}`,
+		`{"message":"` + token + `","message":"safe"}`,
+	} {
+		err := c.apiError(422, []byte(body))
+		var cause *clierrors.CloudError
+		if !errors.As(err, &cause) || cause.Status != 422 || cause.Service != "dns" {
+			t.Fatal("lost DNS status")
+		}
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			i18n.SetLang(lang)
+			var next *clierrors.CloudError
+			if !errors.As(err, &next) || next != cause || strings.Contains(err.Error(), token) || strings.Contains(cause.Body, token) {
+				t.Fatal("unexpected cause or reflected credential")
+			}
+			if !strings.Contains(body, token) && !strings.Contains(err.Error(), "safe response") {
+				t.Fatal("lost non-sensitive detail")
+			}
+			if strings.Contains(err.Error(), "отклонил") != (lang == i18n.RU) {
+				t.Fatal("wrong output language")
+			}
+		}
+	}
+	const late = "fixture-dns-later-01942"
+	err := c.apiError(422, []byte(late))
+	clierrors.RegisterProcessSecret(late)
+	if strings.Contains(err.Error(), late) {
+		t.Fatal("newly registered secret was not masked at output")
+	}
 }

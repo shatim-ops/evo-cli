@@ -66,8 +66,13 @@ func Cloud(service string, status int, body string) error {
 // regardless of global registry eviction.
 func CloudWithExtra(service string, status int, body string, extraSecrets ...string) error {
 	clean := SanitizeCloudBodyWithExtra(body, extraSecrets...)
-	ce := &CloudError{Service: service, Status: status, Body: clean}
-	if code, hint, ok := matchCloudKnown(service, status, clean); ok {
+	return (&CloudError{Service: service, Status: status, Body: clean}).Classified()
+}
+
+// Classified maps an already sanitized response to a local error in the
+// current language. Error still masks newly registered secrets at output.
+func (ce *CloudError) Classified() error {
+	if code, hint, ok := matchCloudKnown(ce.Service, ce.Status, ce.Body); ok {
 		return Wrap(code, ce.Error(), hint, ce)
 	}
 	return ce

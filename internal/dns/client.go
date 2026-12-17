@@ -138,24 +138,32 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 type APIError struct {
 	Status  int
 	Message string
+	cause   *clierrors.CloudError
 }
 
-func (e *APIError) cloud() error  { return clierrors.Cloud("dns", e.Status, e.Message) }
+func (e *APIError) cloud() error {
+	// A response can be inspected many times through errors.As. Reuse its
+	// sanitized body, but render and classify it in the current language.
+	if c := e.cause; c != nil && c.Service == "dns" && c.Status == e.Status && c.Body == e.Message {
+		return c.Classified()
+	}
+	return clierrors.Cloud("dns", e.Status, e.Message)
+}
 func (e *APIError) Error() string { return e.cloud().Error() }
 func (e *APIError) Unwrap() error { return e.cloud() }
 
 func (c *Client) apiError(status int, body []byte) error {
 	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
-	msg := clean
+
 	if !clierrors.IsOmittedBody(clean) {
 		var e struct {
 			Message string `json:"message"`
 		}
 		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
-			msg = e.Message
+			clean = clierrors.SanitizeCloudBodyWithExtra(e.Message, c.token)
 		}
 	}
-	return &APIError{Status: status, Message: clierrors.SanitizeCloudBodyWithExtra(msg, c.token)}
+	return &APIError{Status: status, Message: clean, cause: &clierrors.CloudError{Service: "dns", Status: status, Body: clean}}
 }
 
 // getList reads every page of a list: the answer carries nextPageToken
