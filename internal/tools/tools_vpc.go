@@ -46,7 +46,14 @@ func (s *Registry) handleVpcList(ctx context.Context, args map[string]any) (stri
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, m := range items {
-		out = append(out, map[string]any{"id": m["id"], "name": m["name"], "default": m["default"], "type": m["type"]})
+		row := map[string]any{"id": m["id"], "name": m["name"], "default": m["default"], "type": m["type"]}
+		if st, ok := m["status"]; ok {
+			row["status"] = st
+		}
+		if st, ok := m["state"]; ok {
+			row["state"] = st
+		}
+		out = append(out, row)
 	}
 	return toJSON(map[string]any{"vpcs": out}), false
 }
@@ -134,7 +141,16 @@ func (s *Registry) planVpcDelete(ctx context.Context, args map[string]any) (*Pla
 	}
 	return s.deletePlan("vpc_delete", "vpc_delete deletes VPC %s (async). Its subnets/resources must be removed first.",
 		"vpc_delete удаляет VPC %s (асинхронно). Сначала нужно удалить его подсети и ресурсы.",
-		id, func() (map[string]any, error) { return cli.GetVPC(ctx, id) },
+		id, func() (map[string]any, error) {
+			row, err := cli.GetVPC(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if err := stackDeleteCheckOf(ctx).verifyCandidateCard(row, id, "vpc_delete"); err != nil {
+				return nil, err
+			}
+			return row, nil
+		},
 		func(ctx context.Context) (string, bool) {
 			op, err := cli.DeleteVPC(ctx, id)
 			if err != nil {
@@ -412,7 +428,11 @@ func (s *Registry) planVpcRouteDelete(ctx context.Context, args map[string]any) 
 	}
 	preview := map[string]any{"message": i18n.Tf("vpc_route_delete removes static route %s from VPC %s (async).",
 		"vpc_route_delete удаляет статический маршрут %s из VPC %s (асинхронно).", routeID, vpcID)}
-	p := &Plan{Preview: preview}
+	var provenNames []string
+	if prefix, err := netip.ParsePrefix(stringArg(route, "subnet")); err == nil {
+		provenNames = []string{prefix.Masked().String()}
+	}
+	p := &Plan{provenNames: provenNames, Preview: preview}
 	p.Execute = func(ctx context.Context) (string, bool) {
 		op, err := cli.DeleteRoute(ctx, vpcID, routeID)
 		if err != nil {

@@ -97,6 +97,7 @@ type mockCloudAPI struct {
 	getCalls     int
 	deletedFIPs  []string
 	releasedFIPs map[string]bool
+	deletedVMs   []string
 	fipVM        map[string]string
 	fipIP        map[string]string
 	listedFIPs   map[string]*provision.FloatingIP
@@ -167,10 +168,22 @@ func (m *mockCloudAPI) DeleteVMInProject(ctx context.Context, id, projectID stri
 }
 
 func (m *mockCloudAPI) DeleteVM(ctx context.Context, id string) error {
+	var err error
 	if m.deleteVMFn != nil {
-		return m.deleteVMFn(ctx, id)
+		err = m.deleteVMFn(ctx, id)
 	}
-	return nil
+	if err == nil {
+		m.mu.Lock()
+		m.deletedVMs = append(m.deletedVMs, id)
+		m.mu.Unlock()
+	}
+	return err
+}
+
+func (m *mockCloudAPI) isVMDeleted(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Contains(m.deletedVMs, id)
 }
 
 func (m *mockCloudAPI) ListFlavors(ctx context.Context) ([]*provision.Flavor, error) {

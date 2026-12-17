@@ -317,7 +317,7 @@ func TestDestroyPreview_LocalEscapesFIPIDAndKeptFor(t *testing.T) {
 				SecurityGroupPorts: []string{"443/tcp"},
 			})
 
-			pv := destroyPreviewWithFIP(&rec, sf, nil, nil, nil, nil, rec.ProjectID, originRecord, time.Now(), nil, DestroyFIPPreviewDecision{Action: DestroyFIPRelease, ID: rec.FloatingIPID, Address: rec.VMIP})
+			pv := destroyPreviewWithRetained(&rec, sf, nil, nil, nil, nil, rec.ProjectID, originRecord, time.Now(), nil, DestroyFIPPreviewDecision{Action: DestroyFIPRelease, ID: rec.FloatingIPID, Address: rec.VMIP}, RetainedFloatingIPCheck{}, PriorRetainedFIP{})
 			all := strings.Join(append([]string{pv.Summary}, pv.Lines...), "\n")
 			for _, raw := range []string{"\r", "\x1b", "\u202e"} {
 				if strings.Contains(all, raw) {

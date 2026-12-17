@@ -1925,9 +1925,9 @@ func TestDeployApply_SecondaryInterfaceConflict_DoesNotPoisonStateAndRecovers(t 
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms":
 				if !vmCreated {
-					return consentJSON(http.StatusOK, `{"items":[]}`), nil
+					return consentJSON(http.StatusOK, `{"total":0,"items":[]}`), nil
 				}
-				return consentJSON(http.StatusOK, `{"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
+				return consentJSON(http.StatusOK, `{"total":1,"items":[{"id":"`+vmUUID+`","name":"web-recovery","state":"running","availability_zone":{"id":"`+pvZone+`"}}]}`), nil
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1.1/vms":
 				vmCreated = true
 				return consentJSON(http.StatusCreated, `[{"id":"`+vmUUID+`","name":"web-recovery","availability_zone_id":"`+pvZone+`","state":"running"}]`), nil

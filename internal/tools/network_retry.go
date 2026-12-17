@@ -47,13 +47,25 @@ func observedDNSRecord(ctx context.Context, r *Registry, in intent.Intent) (map[
 	return row, err == nil && (row == nil || stringArg(row, "id") != "")
 }
 
+type networkListErrKey struct{}
+
+type networkListErrSlot struct {
+	reason string
+}
+
 func networkListRows(ctx context.Context, r *Registry, tool string, args map[string]any) []map[string]any {
 	c := decls[tool].Created
 	list, _ := r.Lookup(c.list)
 	text, failed := list.Handler(ctx, args)
+	if failed {
+		if slot, ok := ctx.Value(networkListErrKey{}).(*networkListErrSlot); ok && slot != nil {
+			slot.reason = answerReason(text)
+		}
+		return nil
+	}
 	var result map[string]json.RawMessage
 	var rows []map[string]any
-	if failed || json.Unmarshal([]byte(text), &result) != nil || json.Unmarshal(result[c.field], &rows) != nil {
+	if json.Unmarshal([]byte(text), &result) != nil || json.Unmarshal(result[c.field], &rows) != nil {
 		return nil
 	}
 	return rows
@@ -123,9 +135,8 @@ func networkTargetsOverlap(tool, name, target, oldName, oldTarget string) bool {
 	return name == oldName || oldName == ""
 }
 
-// settleObservedIntent persists durable gateway readiness evidence before
-// closing an observed intent. Used by both direct retry reconciliation and
-// doctor diagnostics so a closed SNAT intent never loses paid-retry protection.
+// settleObservedIntent publishes retry evidence before closing a recovered
+// create. A failed publication must leave the original intent open.
 func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[string]any, eng *engine.Engine) bool {
 	if in.Tool == "snat_create" {
 		project := projectscope.Canonical(in.ProjectID)
@@ -150,7 +161,36 @@ func (r *Registry) settleObservedIntent(in intent.Intent, id string, row map[str
 			return false
 		}
 	}
-	return intent.Close(in, settledOutcome(in, id)) == nil
+	out := settledOutcome(in, id)
+	if out.Result == history.Found {
+		if card := decls[in.Tool].RepeatCard; card != nil && (in.MadeFingerprint != "" || in.Print != "" && in.KeyFingerprint != "") {
+			root, ok := r.stateDir()
+			mc := madeFromIntent(in, id)
+			if !ok || mc.ID == "" || !r.admitRecordProject(in.ProjectID) || eng == nil || !in.SameMaker(eng.Maker(), makerFingerprint(eng)) {
+				return false
+			}
+			mc.Next, mc.NextArgs = card.listTool, listByIDArgs(mc.ID)
+			if in.MadeFingerprint == "" {
+				// An older intent has only a salted print. Keep it as an
+				// unversioned receipt for conservative matching by scope.
+				mc.ArgsVersion = 0
+				key := madeFingerprintKey(in.Print)
+				if key == "" || !r.saveMade(MadeDir(root), key, mc, eng) {
+					return false
+				}
+			} else if !r.publishMade(MadeDir(root), mc, eng, false) {
+				return false
+			}
+		}
+		return intent.CloseWithDurableJournal(in, out) == nil
+	}
+	if intent.Close(in, out) != nil {
+		return false
+	}
+	if out.Result == history.Deleted {
+		r.forgetObservedDelete(in, eng)
+	}
+	return true
 }
 
 func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active string) (id string, row map[string]any, complete bool) {
@@ -172,7 +212,7 @@ func (r *Registry) observeNetwork(ctx context.Context, in intent.Intent, active 
 	if row != nil && id == "" {
 		return "", nil, false
 	}
-	if in.AcceptedID != "" && id != "" && id != in.AcceptedID {
+	if in.AcceptedID != "" && id != "" && !sameResourceID(id, in.AcceptedID) {
 		return "", nil, false
 	}
 	return id, row, true
@@ -220,7 +260,23 @@ func openVisibilityDir(intentsDir string) (*os.Root, error) {
 	return intent.OpenPrivateSubdir(intentsRoot, filepath.Join(filepath.Clean(intentsDir), visName), visName)
 }
 
+var (
+	// madeSyncFile and madeSyncDir default to fsync on the temp file and
+	// directory when persisting made/ create receipts; tests may override them
+	// to inject EIO failures deterministically.
+	madeSyncFile = func(f *os.File) error { return f.Sync() }
+	madeSyncDir  = config.SyncDir
+)
+
 func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
+	return writeFileAtomicInRootSync(dir, "", name, data, false)
+}
+
+func writeFileAtomicDurableInRoot(dir *os.Root, dirPath, name string, data []byte) error {
+	return writeFileAtomicInRootSync(dir, dirPath, name, data, true)
+}
+
+func writeFileAtomicInRootSync(dir *os.Root, dirPath, name string, data []byte, durable bool) error {
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
 		return err
@@ -235,12 +291,34 @@ func writeFileAtomicInRoot(dir *os.Root, name string, data []byte) error {
 		f.Close()
 		return err
 	}
+	if durable {
+		syncFile := madeSyncFile
+		if syncFile == nil {
+			syncFile = func(f *os.File) error { return f.Sync() }
+		}
+		if err := syncFile(f); err != nil {
+			f.Close()
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return config.YieldingToReaders(func() error {
+	if err := config.YieldingToReaders(func() error {
 		return dir.Rename(tmpName, name)
-	})
+	}); err != nil {
+		return err
+	}
+	if durable && dirPath != "" {
+		syncDir := madeSyncDir
+		if syncDir == nil {
+			syncDir = config.SyncDir
+		}
+		if err := syncDir(dirPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // openExistingVisibilityDir opens an existing <state>/intents/visibility

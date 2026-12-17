@@ -113,3 +113,61 @@ func TestUpgradeNodePool_RequestAndResponse(t *testing.T) {
 		t.Errorf("unexpected body: %v", gotBody)
 	}
 }
+
+func TestCreateOperation_HTTP202StrictDoneAndResourceID(t *testing.T) {
+	const (
+		validOp  = "00000019-5500-4500-8500-000000000001"
+		validRes = "00000019-5500-4500-8500-000000000002"
+	)
+	cases := []struct {
+		name      string
+		body      string
+		wantErr   bool
+		wantOpID  string
+		wantResID string
+	}{
+		{name: "done_missing", body: `{"id":"` + validOp + `"}`, wantErr: true},
+		{name: "done_null", body: `{"id":"` + validOp + `","done":null}`, wantErr: true},
+		{name: "done_true", body: `{"id":"` + validOp + `","done":true}`, wantErr: true},
+		{name: "nil_uuid_op", body: `{"id":"00000000-0000-0000-0000-000000000000","done":false}`, wantErr: true},
+		{name: "padded_uuid_op", body: `{"id":" ` + validOp + ` ","done":false}`, wantErr: true},
+		{name: "bad_resource_id_stripped", body: `{"id":"` + validOp + `","done":false,"resourceId":"bad id"}`, wantErr: false, wantOpID: validOp, wantResID: ""},
+		{name: "slash_resource_id_stripped", body: `{"id":"` + validOp + `","done":false,"resourceId":"bad/id"}`, wantErr: false, wantOpID: validOp, wantResID: ""},
+		{name: "nil_uuid_resource_id_stripped", body: `{"id":"` + validOp + `","done":false,"resourceId":"00000000-0000-0000-0000-000000000000"}`, wantErr: false, wantOpID: validOp, wantResID: ""},
+		{name: "valid_without_resource_id", body: `{"id":"` + validOp + `","done":false}`, wantErr: false, wantOpID: validOp, wantResID: ""},
+		{name: "valid_with_resource_id", body: `{"id":"` + validOp + `","done":false,"resourceId":"` + validRes + `"}`, wantErr: false, wantOpID: validOp, wantResID: validRes},
+	}
+
+	for _, kind := range []string{"CreateCluster", "CreateNodePool"} {
+		for _, tc := range cases {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				cli, _ := newAddonAPI(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = io.WriteString(w, tc.body)
+				})
+				var (
+					op  *Operation
+					err error
+				)
+				if kind == "CreateCluster" {
+					op, err = cli.CreateCluster(context.Background(), CreateClusterReq{Name: "c-202"})
+				} else {
+					op, err = cli.CreateNodePool(context.Background(), CreateNodePoolReq{ClusterID: validRes, Name: "np-202"})
+				}
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("expected error for %s, got op=%+v", tc.body, op)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected error for %s: %v", tc.body, err)
+				}
+				if op.ID != tc.wantOpID || op.ResourceID != tc.wantResID || op.Done {
+					t.Fatalf("got op=%+v, want id=%q resourceId=%q done=false", op, tc.wantOpID, tc.wantResID)
+				}
+			})
+		}
+	}
+}

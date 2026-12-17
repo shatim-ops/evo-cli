@@ -8,6 +8,8 @@ import (
 	"context"
 	"iter"
 	"slices"
+
+	"github.com/shatim-ops/evo-cli/internal/intent"
 )
 
 // Decl is the declaration of a tool: what the registry, the server and the
@@ -112,10 +114,33 @@ type Decl struct {
 	// review and execution, returning a derived context and an idempotent
 	// release function deferred by the gate.
 	ReserveTarget func(ctx context.Context, r *Registry, t Tool, args map[string]any) (context.Context, func(), error)
+	// IntentScope optionally extracts extra scope identity attributes (such as
+	// visibility and linked VPC ID) from call arguments when opening an intent.
+	IntentScope func(args map[string]any) (visibility, linkedVPCID string)
+	// MatchListedRow optionally checks whether a listed resource row belongs to
+	// the open intent's scope. Returning valid=false fails closed on name-only
+	// settlement so ambiguous or malformed scope metadata keeps the receipt open.
+	MatchListedRow func(in intent.Intent, row map[string]any) (matches, valid bool)
+	// MatchDeletedScope optionally verifies that a deleted resource's scope
+	// metadata (visibility and linked VPC IDs) matches an open create intent
+	// before name-only delete settlement may close it.
+	MatchDeletedScope func(in intent.Intent, deletedVisibility string, deletedVPCIDs []string) bool
+	// SettleRequiresProvenOwner requires a proven non-empty project and
+	// positive owner identity (SameMaker) before settling earlier receipts of
+	// this tool, leaving legacy records without proof for manual review.
+	SettleRequiresProvenOwner bool
+	// DurableTeardown marks teardown tools (such as stack_destroy) that manage
+	// durable settlement of earlier receipts themselves after flushing state,
+	// so failed no-mutation retries discard their temporary receipt without
+	// overwriting an earlier terminal outcome and non-durable SettleRecords is
+	// skipped.
+	DurableTeardown bool
 
 	// Created: the tool is a create, and this is what names what it makes
 	// (created.go).
 	Created created
+	// RepeatCard keeps a completed create by ID and checks its card on repeat.
+	RepeatCard *ownerKind
 	// CreateName: the create names what it makes by these arguments, by
 	// this rule (create_names.go, D30).
 	CreateName createName
@@ -269,7 +294,7 @@ var decls = map[string]Decl{
 	// deploy: the output of docker compose up — its log over MCP, the last
 	// lines of a failure (#558).
 	"deploy": {Source: []string{"cidr"}, Choice: []string{"flavor"}, Group: "deploy", ExclusiveArgs: [][]string{{"image", "image_id"}}, Created: created{id: "vm_id", delete: "destroy"}, Nameless: "the VM is named by the project (.evo.yaml, the directory), checked by provision.ValidName", IDArgs: []idArg{{name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "project_id", why: whyProjectArg}}, Untrusted: untrustedAnswer{fields: []string{"log", "output", "ports_open_only_to_groups", "phase_state", "vm_ip", "vm_name", "floating_ip_name", "upload", "vm", "security_group", "subnet_id", "existing_id", "vm_state"}, workload: true}},
-	"provision": {Source: []string{"cidr"}, Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Group: "vm", Project: true, ExclusiveArgs: [][]string{{"image", "image_id"}}, Created: created{id: "vm_id", list: "vm_list", field: "vms", delete: "destroy"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "vm_id", why: whyContinued}, {name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "subnet_id", why: whyListed},
+	"provision": {Source: []string{"cidr"}, Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Group: "vm", Project: true, ExclusiveArgs: [][]string{{"image", "image_id"}}, ReserveTarget: provisionReserve, RetryReview: provisionRetryReview, Created: created{id: "vm_id", list: "vm_list", field: "vms", delete: "destroy"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "vm_id", why: whyContinued}, {name: "image", kind: kindImage}, {name: "image_id", kind: kindImage}, {name: "subnet_id", why: whyListed},
 		{name: "project_id", why: whyProjectArg}}, RefArgs: []nameRef{{"subnet_id", refSubnet}},
 		// The VM the cloud made: its address, the ssh command with it,
 		// the names of its flavor and zone (#2477), plus floating_ip_id,
@@ -304,7 +329,7 @@ var decls = map[string]Decl{
 	"vm_resize":            {Choice: []string{"flavor"}, Group: "vm", RequiredOneOf: [][]string{{"vm_id", "name"}}, Destructive: true, IDArgs: []idArg{{name: "vm_id", kind: kindVM, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "state", "details"}}},
 	"vm_list":              {Project: true, Untrusted: untrustedAnswer{fields: []string{"vms"}}},
 	"logs":                 {Group: "deploy", Untrusted: untrustedAnswer{fields: []string{"log"}, workload: true}},
-	"destroy":              {Group: "deploy", ExclusiveArgs: [][]string{{"vm_id", "name"}}, Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "port_rules", "resources", "open_to_internet_left", "candidates", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "provenance"}}},
+	"destroy":              {Group: "deploy", ExclusiveArgs: [][]string{{"vm_id", "name"}}, Destructive: true, Delete: deleteTarget{arg: "vm_id", what: "VM", whRU: "ВМ"}, IDArgs: []idArg{{name: "vm_id", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"name", "vm_status", "target", "deleted_vm", "floating_ip", "floating_ip_id", "released_floating_ip", "released_floating_ip_id", "port_rules", "resources", "open_to_internet_left", "candidates", "lost_floating_ips_released", "lost_floating_ips_not_found", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "provenance"}}},
 	"list_zones":           {Group: "vm", Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"marketplace_list":     {Group: "image", Untrusted: untrustedAnswer{fields: []string{"items"}}},
 	"list_images":          {Group: "image", Untrusted: untrustedAnswer{fields: []string{"images"}}},
@@ -350,7 +375,7 @@ var decls = map[string]Decl{
 	// them: text evo did not write.
 	"k8s_options": {Project: true, Untrusted: untrustedAnswer{fields: []string{"flavors", "zones", "defaults"}}},
 	"k8s_plan":    {Choice: []string{"flavor"}, Project: true, IDArgs: []idArg{{name: "subnet_id", why: whyListed}, {name: "cluster_sa_id", why: whyReference}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, Completes: map[string]completion{"cluster_sa_id": {list: "iam_service_accounts", field: "id"}}, NoCompletion: map[string]string{"flavor": "a control-plane flavor of k8s_options, not a VM flavor"}, Untrusted: untrustedAnswer{fields: []string{"flavor"}}},
-	"k8s_create":  {Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Project: true, Created: created{id: "cluster_id", list: "k8s_list", field: "clusters", delete: "k8s_delete"}, CreateName: createName{args: []string{"name"}, rule: "k8sNameRe: the mk8s specification"}, IDArgs: []idArg{{name: "subnet_id", why: whyListed}, {name: "cluster_sa_id", why: whyReference}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, Completes: map[string]completion{"cluster_sa_id": {list: "iam_service_accounts", field: "id"}}, NoCompletion: map[string]string{"flavor": "a control-plane flavor of k8s_options, not a VM flavor"}},
+	"k8s_create":  {Place: []string{"subnet_id"}, Choice: []string{"flavor"}, Project: true, Created: created{id: "cluster_id", list: "k8s_list", field: "clusters", op: "k8s_operation", delete: "k8s_delete"}, CreateName: createName{args: []string{"name"}, rule: "k8sNameRe: the mk8s specification"}, IDArgs: []idArg{{name: "subnet_id", why: whyListed}, {name: "cluster_sa_id", why: whyReference}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, Completes: map[string]completion{"cluster_sa_id": {list: "iam_service_accounts", field: "id"}}, NoCompletion: map[string]string{"flavor": "a control-plane flavor of k8s_options, not a VM flavor"}},
 	// The kubeconfig is the service's text as it gives it, comments and
 	// names included (Astra, #1803).
 	"k8s_kubeconfig": {SideEffects: "returns a kubeconfig; mints a token of the cluster", IDArgs: []idArg{{name: "cluster_id", kind: kindK8s}}, Untrusted: untrustedAnswer{fields: []string{"kubeconfig"}}},
@@ -387,10 +412,10 @@ var decls = map[string]Decl{
 		creatingUnseen: "no run has deleted a node pool still being created: probe Г-12",
 		// Probe Г-12 (docs/internal/briefs/k8s-nodepools.md).
 		failedUnseen: "no run has deleted a node pool in error: probe Г-12 (FB19I-7)"}, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, NoCompletion: map[string]string{"nodepool_id": noCompleteK8sNodePool}, Untrusted: untrustedAnswer{fields: []string{"preview", "target", "resource_status"}}},
-	"k8s_add_nodepool":   {Place: []string{"nodes_subnet_id", "security_group_id"}, Choice: []string{"flavor"}, Created: created{id: "nodepool_id", list: "k8s_nodepools", field: "node_pools", listArgs: []string{"cluster_id"}, delete: "k8s_nodepool_delete"}, CreateName: createName{args: []string{"name"}, what: "node pool", whRU: "группа узлов"}, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}, {name: "nodes_subnet_id", why: whyListed}, {name: "security_group_id", kind: kindSG}}, RefArgs: []nameRef{{"nodes_subnet_id", refSubnet}, {"security_group_id", refSecurityGroup}}, Completes: map[string]completion{"nodes_subnet_id": {list: "list_subnets", field: "id"}}, NoCompletion: map[string]string{"flavor": "a node flavor of k8s_options, not a VM flavor"}},
+	"k8s_add_nodepool":   {Place: []string{"nodes_subnet_id", "security_group_id"}, Choice: []string{"flavor"}, Created: created{id: "nodepool_id", list: "k8s_nodepools", field: "node_pools", listArgs: []string{"cluster_id"}, op: "k8s_operation", delete: "k8s_nodepool_delete"}, CreateName: createName{args: []string{"name"}, what: "node pool", whRU: "группа узлов"}, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}, {name: "nodes_subnet_id", why: whyListed}, {name: "security_group_id", kind: kindSG}}, RefArgs: []nameRef{{"nodes_subnet_id", refSubnet}, {"security_group_id", refSecurityGroup}}, Completes: map[string]completion{"nodes_subnet_id": {list: "list_subnets", field: "id"}}, NoCompletion: map[string]string{"flavor": "a node flavor of k8s_options, not a VM flavor"}},
 	"k8s_addons":         {Project: true, Untrusted: untrustedAnswer{fields: []string{"addons"}}},
 	"k8s_addon_versions": {Project: true},
-	"k8s_add_addon":      {Project: true, Destructive: true, Created: created{none: "an addon of a cluster, known by its name; it goes with the cluster"}, Nameless: "the addon is named by the catalogue (k8s_addons)", IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}},
+	"k8s_add_addon":      {Project: true, Destructive: true, Created: created{none: "an addon of a cluster, known by its name; it goes with the cluster", op: "k8s_operation"}, Nameless: "the addon is named by the catalogue (k8s_addons)", IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}},
 	"k8s_kubectl":        {PartialConsent: kubectlNeedsConsent, Destructive: true, IDArgs: []idArg{{name: "cluster_id", kind: kindK8s, target: true}}, Untrusted: untrustedAnswer{fields: []string{"output"}, workload: true}},
 	// kubectl apply prints what the cluster answers: admission webhooks
 	// and warnings a workload of the cluster writes.
@@ -417,7 +442,7 @@ var decls = map[string]Decl{
 	"backup_restore": {Place: []string{"disk_type"}, Created: created{id: "disk_id", list: "disk_list", field: "disks", delete: "disk_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "backup_id", kind: kindBackup, target: true}}, Untrusted: untrustedAnswer{fields: []string{"preview", "will_create", "disk", "name", "state"}}},
 	"disk_get":       {IDArgs: []idArg{{name: "disk_id", kind: kindDisk}}, Untrusted: untrustedAnswer{fields: []string{"id", "name", "state", "disk_type", "zone", "serial_id", "vms"}}},
 	"disk_list":      {Project: true, Completes: map[string]completion{"type": {list: "list_disk_types", field: "name"}}, Untrusted: untrustedAnswer{fields: []string{"disks"}}},
-	"disk_create":    {Place: []string{"disk_type", "attach_to"}, Project: true, Created: created{id: "disk.id", lost: "disk_id", list: "disk_list", field: "disks", delete: "disk_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "attach_to", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"disk", "attach", "disk_state", "next_args"}}},
+	"disk_create":    {Place: []string{"disk_type", "attach_to"}, Project: true, RepeatCard: kindDisk, Created: created{requireStatus: true, id: "disk.id", lost: "disk_id", list: "disk_list", field: "disks", delete: "disk_delete"}, CreateName: createName{args: []string{"name"}, rule: "provision.ValidName: the compute name pattern"}, IDArgs: []idArg{{name: "attach_to", why: whyListed}}, Untrusted: untrustedAnswer{fields: []string{"disk", "attach", "disk_state", "next_args"}}},
 	// The disk and the VM the preview of disk_attach and disk_detach names,
 	// as the cloud names them.
 	"disk_attach": {IDArgs: []idArg{{name: "disk_id", kind: kindDisk, target: true}, {name: "vm", why: whyListed, party: partyVM}}, Untrusted: untrustedAnswer{fields: []string{"will_attach", "attached_vms", "result", "disk_state"}}},
@@ -454,19 +479,19 @@ var decls = map[string]Decl{
 	"pg_list":             {Project: true, Untrusted: untrustedAnswer{fields: []string{"clusters"}}},
 	// Managed PostgreSQL, Kafka, Redis.
 	"pg_get":           {RequiredOneOf: [][]string{{"id", "cluster_id"}}, ArgAliases: [][]string{{"id", "cluster_id"}}, IDArgs: []idArg{{name: "id", kind: kindPG}, {name: "cluster_id", kind: kindPG}}, Untrusted: untrustedAnswer{whole: true, own: []string{"access"}}},
-	"pg_create":        {Place: []string{"subnet_id"}, Choice: []string{"specification_id"}, Project: true, Created: created{id: "cluster_id", list: "pg_list", field: "clusters", delete: "pg_delete"}, CreateName: createName{args: []string{"name"}, what: "PostgreSQL cluster", whRU: "кластер PostgreSQL"}, IDArgs: []idArg{{name: "specification_id", why: whyCatalogue}, {name: "subnet_id", kind: kindSubnet}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "description"}}, Untrusted: untrustedAnswer{fields: []string{"will_create", "created", "cluster_id"}}, Completes: map[string]completion{"specification_id": {list: "pg_specs", field: "id"}}},
+	"pg_create":        {Place: []string{"subnet_id"}, Choice: []string{"specification_id"}, Project: true, Created: created{id: "cluster_id", list: "pg_list", field: "clusters", op: "pg_operation", delete: "pg_delete"}, CreateName: createName{args: []string{"name"}, what: "PostgreSQL cluster", whRU: "кластер PostgreSQL"}, IDArgs: []idArg{{name: "specification_id", why: whyCatalogue}, {name: "subnet_id", kind: kindSubnet}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "description"}}, Untrusted: untrustedAnswer{fields: []string{"will_create", "created", "cluster_id"}}, Completes: map[string]completion{"specification_id": {list: "pg_specs", field: "id"}}},
 	"pg_delete":        {RequiredOneOf: [][]string{{"id", "cluster_id"}}, ArgAliases: [][]string{{"id", "cluster_id"}}, Delete: deleteTarget{arg: "id", what: "PostgreSQL cluster", whRU: "кластер PostgreSQL"}, IDArgs: []idArg{{name: "id", kind: kindPG, target: true}, {name: "cluster_id", kind: kindPG, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"pg_operation":     {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 	"kafka_list":       {Project: true, Untrusted: untrustedAnswer{fields: []string{"clusters"}}},
 	"kafka_get":        {IDArgs: []idArg{{name: "cluster_id", kind: kindKafka}}, Untrusted: untrustedAnswer{whole: true}},
 	"kafka_specs":      {IDArgs: []idArg{{name: "version_id", why: whyCatalogue}}, Untrusted: untrustedAnswer{fields: []string{"availability_zone", "resolved_version_name", "specifications"}}, Completes: map[string]completion{"version_id": {list: "kafka_versions", field: "id"}}},
-	"kafka_create":     {Place: []string{"subnet_id"}, Choice: []string{"specification_id"}, Project: true, Created: created{id: "cluster_id", list: "kafka_list", field: "clusters", delete: "kafka_delete"}, CreateName: createName{args: []string{"name"}, what: "Kafka cluster", whRU: "кластер Kafka"}, IDArgs: []idArg{{name: "specification_id", why: whyCatalogue}, {name: "version_id", why: whyCatalogue}, {name: "subnet_id", kind: kindSubnet}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "description"}}, Untrusted: untrustedAnswer{fields: []string{"will_create", "created", "cluster_id"}}, Completes: map[string]completion{"version_id": {list: "kafka_versions", field: "id"}, "specification_id": {list: "kafka_specs", field: "id"}}},
+	"kafka_create":     {Place: []string{"subnet_id"}, Choice: []string{"specification_id"}, Project: true, Created: created{id: "cluster_id", list: "kafka_list", field: "clusters", op: "kafka_operation", delete: "kafka_delete"}, CreateName: createName{args: []string{"name"}, what: "Kafka cluster", whRU: "кластер Kafka"}, IDArgs: []idArg{{name: "specification_id", why: whyCatalogue}, {name: "version_id", why: whyCatalogue}, {name: "subnet_id", kind: kindSubnet}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "description"}}, Untrusted: untrustedAnswer{fields: []string{"will_create", "created", "cluster_id"}}, Completes: map[string]completion{"version_id": {list: "kafka_versions", field: "id"}, "specification_id": {list: "kafka_specs", field: "id"}}},
 	"kafka_delete":     {Delete: deleteTarget{arg: "cluster_id", what: "Kafka cluster", whRU: "кластер Kafka"}, IDArgs: []idArg{{name: "cluster_id", kind: kindKafka, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target"}}},
 	"kafka_operation":  {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 	"redis_list":       {Project: true, Untrusted: untrustedAnswer{fields: []string{"clusters"}}},
 	"redis_get":        {IDArgs: []idArg{{name: "cluster_id", kind: kindRedis}}, Untrusted: untrustedAnswer{whole: true}},
 	"redis_specs":      {IDArgs: []idArg{{name: "version_id", why: whyCatalogue}}, Untrusted: untrustedAnswer{fields: []string{"availability_zone", "resolved_version_name", "specifications"}}, Completes: map[string]completion{"version_id": {list: "redis_versions", field: "id"}}},
-	"redis_create":     {Place: []string{"subnet_id"}, Choice: []string{"specification_id"}, Project: true, ValidateArgs: validateRedisCreateArgs, Created: created{id: "cluster_id", list: "redis_list", field: "clusters", delete: "redis_delete"}, CreateName: createName{args: []string{"name"}, what: "Redis cluster", whRU: "кластер Redis"}, IDArgs: []idArg{{name: "specification_id", why: whyCatalogue}, {name: "version_id", why: whyCatalogue}, {name: "subnet_id", kind: kindSubnet}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "description"}}, Untrusted: untrustedAnswer{fields: []string{"will_create", "created", "cluster_id", "existing_id", "resolved_version_id", "availability_zone", "available_specifications", "details", "http_status"}}, Completes: map[string]completion{"version_id": {list: "redis_versions", field: "id"}, "specification_id": {list: "redis_specs", field: "id"}}},
+	"redis_create":     {Place: []string{"subnet_id"}, Choice: []string{"specification_id"}, Project: true, ValidateArgs: validateRedisCreateArgs, Created: created{id: "cluster_id", list: "redis_list", field: "clusters", op: "redis_operation", delete: "redis_delete"}, CreateName: createName{args: []string{"name"}, what: "Redis cluster", whRU: "кластер Redis"}, IDArgs: []idArg{{name: "specification_id", why: whyCatalogue}, {name: "version_id", why: whyCatalogue}, {name: "subnet_id", kind: kindSubnet}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "description"}}, Untrusted: untrustedAnswer{fields: []string{"will_create", "created", "cluster_id", "existing_id", "resolved_version_id", "availability_zone", "available_specifications", "details", "http_status"}}, Completes: map[string]completion{"version_id": {list: "redis_versions", field: "id"}, "specification_id": {list: "redis_specs", field: "id"}}},
 	"redis_delete":     {Delete: deleteTarget{arg: "cluster_id", what: "Redis cluster", whRU: "кластер Redis"}, IDArgs: []idArg{{name: "cluster_id", kind: kindRedis, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target"}}},
 	"redis_operation":  {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: untrustedAnswer{fields: slices.Concat(opReadUntrusted.fields, []string{"done", "http_status"})}},
 	"pg_databases":     {IDArgs: []idArg{{name: "cluster_id", kind: kindPG}}, Untrusted: untrustedAnswer{fields: []string{"databases"}}},
@@ -480,39 +505,39 @@ var decls = map[string]Decl{
 	"pg_user_create":   {Created: created{arg: "name", list: "pg_users", field: "users", listArgs: []string{"cluster_id"}, delete: "pg_user_delete"}, CreateName: createName{args: []string{"name"}, what: "database user", whRU: "пользователь базы данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
 	"pg_user_delete":   {Delete: deleteTarget{arg: "name", parent: "cluster_id", what: "database user", whRU: "пользователь базы данных"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
 	"pg_backups":       {IDArgs: []idArg{{name: "cluster_id", kind: kindPG}}},
-	"pg_backup_create": {Created: created{id: "backup_id", list: "pg_backups", field: "backups", listArgs: []string{"cluster_id"}}, CreateName: createName{args: []string{"name"}, what: "backup", whRU: "резервная копия"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
+	"pg_backup_create": {Created: created{id: "backup_id", list: "pg_backups", field: "backups", listArgs: []string{"cluster_id"}, op: "pg_operation"}, CreateName: createName{args: []string{"name"}, what: "backup", whRU: "резервная копия"}, IDArgs: []idArg{{name: "cluster_id", kind: kindPG, target: true}}},
 	"lb_list":          {Project: true, IDArgs: []idArg{{name: "vpc_id", why: whyFilter}}},
 	// Network Load Balancer.
 	"lb_get":       {IDArgs: []idArg{{name: "id", kind: kindNLB}}, Untrusted: untrustedAnswer{whole: true}},
 	"lb_operation": {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 	"tg_list":      {Project: true, IDArgs: []idArg{{name: "vpc_id", why: whyFilter}}},
 	"tg_get":       {IDArgs: []idArg{{name: "id", kind: kindTG}}, Untrusted: untrustedAnswer{whole: true}},
-	"tg_create":    {Project: true, RequiredOneOf: [][]string{{"vm_id", "targets"}}, Created: created{id: "tg_id", list: "tg_list", field: "target_groups", delete: "tg_delete"}, CreateName: createName{args: []string{"name"}, what: "target group", whRU: "целевая группа"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM}, {name: "targets", kind: kindVM, ids: targetIDs}, {name: "interface_id", why: whyInParent}}, NoCompletion: map[string]string{"interface_id": "an interface of the target VM (vm_id), not any interface of the project"}, Untrusted: untrustedAnswer{fields: []string{"targets"}}},
+	"tg_create":    {Project: true, RequiredOneOf: [][]string{{"vm_id", "targets"}}, Created: created{id: "tg_id", list: "tg_list", field: "target_groups", op: "lb_operation", delete: "tg_delete"}, CreateName: createName{args: []string{"name"}, what: "target group", whRU: "целевая группа"}, IDArgs: []idArg{{name: "vm_id", kind: kindVM}, {name: "targets", kind: kindVM, ids: targetIDs}, {name: "interface_id", why: whyInParent}}, NoCompletion: map[string]string{"interface_id": "an interface of the target VM (vm_id), not any interface of the project"}, Untrusted: untrustedAnswer{fields: []string{"targets"}}},
 	"tg_delete": {Delete: deleteTarget{arg: "id", what: "target group", whRU: "группа целей",
 		statePrefix: "TARGET_GROUP_STATUS_", creatingUnseen: unseenBeforeProbe, failedUnseen: unseenBeforeProbe}, IDArgs: []idArg{{name: "id", kind: kindTG, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
-	"lb_create": {Place: []string{"subnet_id", "vpc_id"}, Project: true, Created: created{id: "lb_id", list: "lb_list", field: "load_balancers", delete: "lb_delete"}, CreateName: createName{args: []string{"name"}, what: "load balancer", whRU: "балансировщик"}, IDArgs: []idArg{{name: "target_group_id", kind: kindTG}, {name: "vpc_id", kind: kindVPC}, {name: "subnet_id", why: whyListed}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "target_port"}}},
+	"lb_create": {Place: []string{"subnet_id", "vpc_id"}, Project: true, Created: created{id: "lb_id", list: "lb_list", field: "load_balancers", op: "lb_operation", delete: "lb_delete"}, CreateName: createName{args: []string{"name"}, what: "load balancer", whRU: "балансировщик"}, IDArgs: []idArg{{name: "target_group_id", kind: kindTG}, {name: "vpc_id", kind: kindVPC}, {name: "subnet_id", why: whyListed}}, RefArgs: []nameRef{{"subnet_id", refSubnet}}, EchoedArgs: []echoedArg{{name: "target_port"}}},
 	"lb_delete": {Delete: deleteTarget{arg: "id", what: "load balancer", whRU: "балансировщик",
 		statePrefix: "NLB_STATUS_", creatingUnseen: unseenBeforeProbe, failedUnseen: unseenBeforeProbe}, IDArgs: []idArg{{name: "id", kind: kindNLB, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"vpc_list": {Project: true, Untrusted: untrustedAnswer{fields: []string{"vpcs"}}},
 	// VPC.
 	"vpc_get":       {IDArgs: []idArg{{name: "id", kind: kindVPC}}, Untrusted: untrustedAnswer{whole: true}},
-	"vpc_create":    {Project: true, Created: created{id: "vpc_id", list: "vpc_list", field: "vpcs", delete: "vpc_delete"}, CreateName: createName{args: []string{"name"}, what: "VPC", whRU: "VPC"}, EchoedArgs: []echoedArg{{name: "description"}}},
+	"vpc_create":    {Project: true, Created: created{requireStatus: true, id: "vpc_id", list: "vpc_list", field: "vpcs", op: "vpc_operation", delete: "vpc_delete"}, CreateName: createName{args: []string{"name"}, what: "VPC", whRU: "VPC"}, EchoedArgs: []echoedArg{{name: "description"}}},
 	"vpc_delete":    {Delete: deleteTarget{arg: "id", what: "VPC", whRU: "VPC"}, IDArgs: []idArg{{name: "id", kind: kindVPC, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	"vpc_operation": {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 	"vpc_routes":    {IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}},
-	"vpc_route_create": {Place: []string{"vpc_id"}, Project: true, RequiredOneOf: [][]string{{"next_hop_vip_id", "next_hop_vm_id", "next_hop_magic_router_id"}}, Created: created{id: "route_id", list: "vpc_routes", field: "routes", listArgs: []string{"vpc_id"}, delete: "vpc_route_delete"}, Nameless: "a route is known by its destination, named by no argument", IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "next_hop_vm_id", kind: kindVM}, {name: "next_hop_interface_id", why: whyInParent},
+	"vpc_route_create": {Place: []string{"vpc_id"}, Project: true, RequiredOneOf: [][]string{{"next_hop_vip_id", "next_hop_vm_id", "next_hop_magic_router_id"}}, Created: created{id: "route_id", list: "vpc_routes", field: "routes", listArgs: []string{"vpc_id"}, op: "vpc_operation", delete: "vpc_route_delete"}, Nameless: "a route is known by its destination, named by no argument", IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "next_hop_vm_id", kind: kindVM}, {name: "next_hop_interface_id", why: whyInParent},
 		{name: "next_hop_vip_id", why: whyReference}, {name: "next_hop_magic_router_id", why: whyReference}}, NoCompletion: map[string]string{"next_hop_interface_id": "an interface of the selected next-hop VM (next_hop_vm_id), not any interface of the project", "next_hop_magic_router_id": noCompleteNoList, "next_hop_vip_id": noCompleteNoList}, EchoedArgs: []echoedArg{{name: "description"}}},
 	"vpc_route_delete": {Place: []string{"vpc_id"}, Delete: deleteTarget{arg: "route_id", parent: "vpc_id", what: "route", whRU: "маршрут", statePrefix: "ROUTE_STATUS_"}, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC, target: true}, {name: "route_id", why: whyInParent}}, NoCompletion: map[string]string{"route_id": "vpc_routes requires vpc_id, which Tab has no value for"}},
 	"dns_zones":        {Project: true, Untrusted: untrustedAnswer{fields: []string{"zones"}}},
 	"dns_zone_get":     {IDArgs: []idArg{{name: "id", kind: kindDNSZone}}, Untrusted: untrustedAnswer{whole: true}},
 	// DNS.
-	"dns_zone_create":   {Place: []string{"vpc_id"}, Project: true, Created: created{id: "zone_id", list: "dns_zones", field: "zones", delete: "dns_zone_delete"}, CreateName: createName{args: []string{"name", "domain"}, what: "DNS zone", whRU: "DNS-зона"}, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}, EchoedArgs: []echoedArg{{name: "description"}}},
+	"dns_zone_create":   {Place: []string{"vpc_id"}, Project: true, Created: created{id: "zone_id", list: "dns_zones", field: "zones", op: "dns_operation", delete: "dns_zone_delete"}, CreateName: createName{args: []string{"name", "domain"}, what: "DNS zone", whRU: "DNS-зона"}, IntentScope: dnsZoneIntentScope, MatchListedRow: dnsZoneMatchListedRow, MatchDeletedScope: dnsZoneMatchDeletedScope, IDArgs: []idArg{{name: "vpc_id", kind: kindVPC}}, EchoedArgs: []echoedArg{{name: "description"}}},
 	"dns_zone_delete":   {Delete: deleteTarget{arg: "id", what: "DNS zone", whRU: "DNS-зона"}, IDArgs: []idArg{{name: "id", kind: kindDNSZone, target: true}}},
 	"dns_zone_unlink":   {Destructive: true, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}, {name: "vpc_id", why: whyInParent}}},
 	"dns_operation":     {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: opReadUntrusted},
 	"dns_records":       {IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone}}, Untrusted: untrustedAnswer{fields: []string{"records"}}},
 	"dns_record_get":    {IDArgs: []idArg{{name: "record_id", kind: kindDNSRecord}}, NoCompletion: map[string]string{"record_id": noCompleteDNSRecord}, Untrusted: untrustedAnswer{whole: true}},
-	"dns_record_create": {RequiredOneOf: [][]string{{"value", "values"}}, Created: created{id: "record_id", list: "dns_records", field: "records", listArgs: []string{"zone_id"}, delete: "dns_record_delete"}, CreateName: createName{args: []string{"name"}, what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}}},
+	"dns_record_create": {RequiredOneOf: [][]string{{"value", "values"}}, Created: created{id: "record_id", list: "dns_records", field: "records", listArgs: []string{"zone_id"}, op: "dns_operation", delete: "dns_record_delete"}, CreateName: createName{args: []string{"name"}, what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "zone_id", kind: kindDNSZone, target: true}}},
 	"dns_record_delete": {Delete: deleteTarget{arg: "record_id", what: "DNS record", whRU: "DNS-запись"}, IDArgs: []idArg{{name: "record_id", kind: kindDNSRecord, target: true}}, NoCompletion: map[string]string{"record_id": noCompleteDNSRecord}},
 	"secret_list":       {Project: true, Untrusted: untrustedAnswer{fields: []string{"secrets"}}},
 	"secret_get":        {Project: true, Untrusted: untrustedAnswer{whole: true}},
@@ -526,7 +551,7 @@ var decls = map[string]Decl{
 	// Artifact Registry: GET and DELETE /v1/registries/{id} take projectId
 	// (required by ar/openapi.yaml); the operations do not.
 	"ar_get":    {Project: true, IDArgs: []idArg{{name: "id", why: whyInProject}}, Untrusted: untrustedAnswer{whole: true}},
-	"ar_create": {Project: true, Created: created{id: "registry_id", list: "ar_list", field: "registries", delete: "ar_delete"}, CreateName: createName{args: []string{"name"}, what: "registry", whRU: "реестр"}},
+	"ar_create": {Project: true, Created: created{id: "registry_id", list: "ar_list", field: "registries", op: "ar_operation", delete: "ar_delete"}, CreateName: createName{args: []string{"name"}, what: "registry", whRU: "реестр"}},
 	"ar_delete": {Project: true, Delete: deleteTarget{arg: "id", what: "artifact registry", whRU: "реестр артефактов"}, IDArgs: []idArg{{name: "id", why: whyInProject}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "target", "message"}}},
 	// The error of an operation is the service's text, with the names of
 	// the project's resources in it (R-83): every *_operation marks it.
@@ -542,7 +567,7 @@ var decls = map[string]Decl{
 	"cert_list":           {Project: true, Untrusted: untrustedAnswer{fields: []string{"certificates"}}},
 	// Certificate Manager.
 	"cert_get":      {IDArgs: []idArg{{name: "id", kind: kindCert}}, Untrusted: untrustedAnswer{whole: true}},
-	"cert_issue_le": {Project: true, Created: created{id: "certificate_id", list: "cert_list", field: "certificates", delete: "cert_delete"}, CreateName: createName{args: []string{"name"}, what: "certificate", whRU: "сертификат"}, EchoedArgs: []echoedArg{{name: "description"}}},
+	"cert_issue_le": {Project: true, Created: created{id: "certificate_id", list: "cert_list", field: "certificates", op: "cert_operation", delete: "cert_delete"}, CreateName: createName{args: []string{"name"}, what: "certificate", whRU: "сертификат"}, EchoedArgs: []echoedArg{{name: "description"}}},
 	"cert_import":   {Project: true, Created: created{id: "certificate.id", lost: "certificate_id", list: "cert_list", field: "certificates", delete: "cert_delete"}, CreateName: createName{args: []string{"name"}, what: "certificate", whRU: "сертификат"}, EchoedArgs: []echoedArg{{name: "description"}, {name: "intermediate_certificate", summary: certChainSummary}}},
 	"cert_renew":    {ValidateArgs: validateCertRenewArgs, IDArgs: []idArg{{name: "certificate_id", kind: kindCert, target: true}}},
 	"cert_delete":   {Delete: deleteTarget{arg: "id", what: "certificate", whRU: "сертификат"}, IDArgs: []idArg{{name: "id", kind: kindCert, target: true}}},
@@ -573,7 +598,7 @@ var decls = map[string]Decl{
 	"stack_apply": {IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"preview", "error", "details", "outputs"}}},
 	// The job's error and the details of its steps, as in stack_apply.
 	"stack_status":  {Untrusted: untrustedAnswer{fields: []string{"error", "details", "outputs"}}, SideEffects: "advances the running stack: its next steps create the resources approved in stack_apply; on a --read-only server only shows it", IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}},
-	"stack_destroy": {Destructive: true, IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"resources"}}},
+	"stack_destroy": {Destructive: true, SettleRequiresProvenOwner: true, DurableTeardown: true, IDArgs: []idArg{{name: "job_id", why: whyLocal}}, NoCompletion: map[string]string{"job_id": noCompleteJob}, Untrusted: untrustedAnswer{fields: []string{"resources"}}},
 }
 
 // Shared reasons for Decl.NoCompletion on reference arguments that have no

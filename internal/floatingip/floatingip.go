@@ -290,23 +290,41 @@ func Lookup(ctx context.Context, cloud provision.CloudAPI, projectID, name strin
 }
 
 // Find is the address of the project with exactly that name that own
-// takes; nil when the list does not show exactly one match, or cannot be read.
+// takes; nil when the list does not show exactly one match, contains a row
+// without a usable ID, or cannot be read.
 func Find(ctx context.Context, cloud provision.CloudAPI, projectID, name string, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+	fips, err := listCompleteFloatingIPs(ctx, cloud, projectID)
 	if err != nil {
 		return nil
 	}
 	return uniqueAddress(fips, name, own)
 }
 
-// A single create cannot own two distinct IDs. Refuse an ambiguous list.
+func listCompleteFloatingIPs(ctx context.Context, cloud provision.CloudAPI, projectID string) ([]*provision.FloatingIP, error) {
+	fips, err := cloud.ListFloatingIPs(provision.WithCompleteList(ctx), projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range fips {
+		if f == nil || strings.TrimSpace(f.ID) == "" {
+			return nil, stderrors.New(i18n.T("floating IP list contained an entry without a valid ID", "список floating IP содержит запись без корректного ID"))
+		}
+	}
+	return fips, nil
+}
+
+// A single create cannot own two distinct IDs, and an unidentifiable row
+// makes the inventory incomplete. Refuse an ambiguous or incomplete list.
 func uniqueAddress(fips []*provision.FloatingIP, name string, own func(provision.FloatingIP) bool) *provision.FloatingIP {
 	var found *provision.FloatingIP
 	for _, f := range fips {
-		if f == nil || f.ID == "" || f.Name != name || (own != nil && !own(*f)) {
+		if f == nil || strings.TrimSpace(f.ID) == "" {
+			return nil
+		}
+		if f.Name != name || (own != nil && !own(*f)) {
 			continue
 		}
-		if found != nil && f.ID != found.ID {
+		if found != nil && !sameID(f.ID, found.ID) {
 			return nil
 		}
 		found = f
@@ -318,8 +336,15 @@ func uniqueAddress(fips []*provision.FloatingIP, name string, own func(provision
 // not created yet (К1 of conclusion 180).
 func Free(f provision.FloatingIP) bool { return !f.Bound() && !f.OnNATGateway() }
 
+// sameID compares two identifiers with canonical UUID case-folding while
+// preserving exact case-sensitive equality for non-UUID identifiers.
+func sameID(a, b string) bool {
+	return projectscope.SameResourceID(a, b)
+}
+
 // FreeOrOf takes an address bound to nothing or to the VM (or its
-// interface) of these ids: the one a create for that VM made.
+// interface) of these ids: the one a create for that VM made. A contradictory
+// binding (vm naming another VM or an unrecognized shape) is rejected.
 func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 	return func(f provision.FloatingIP) bool {
 		if f.OnNATGateway() {
@@ -328,12 +353,12 @@ func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 		if Free(f) {
 			return true
 		}
-		for _, id := range ids {
-			if f.BoundTo(id) {
-				return true
-			}
+		if vmID, st := f.BoundVM(); st == provision.RefUnknown {
+			return false
+		} else if st == provision.RefID && !containsCanonicalID(ids, vmID) {
+			return false
 		}
-		return false
+		return f.BoundToAny(ids...)
 	}
 }
 
@@ -343,19 +368,17 @@ func FreeOrOf(ids ...string) func(provision.FloatingIP) bool {
 func ReleasableOrOf(ids ...string) func(provision.FloatingIP) bool {
 	own := FreeOrOf(ids...)
 	return func(f provision.FloatingIP) bool {
-		if f.OnNATGateway() {
+		if !own(f) {
 			return false
 		}
-		for _, id := range ids {
-			if f.BoundTo(id) {
-				return true
-			}
+		if f.Bound() {
+			return true
 		}
 		switch strings.ToLower(f.EffectiveState()) {
 		case "in_use", "active":
 			return false
 		}
-		return own(f)
+		return true
 	}
 }
 
@@ -368,9 +391,9 @@ type requestKey struct {
 }
 
 func receiptKey(m state.LostFloatingIP) requestKey {
-	k := requestKey{project: m.ProjectID, name: m.Name, attempt: m.Attempt}
+	k := requestKey{project: projectscope.Canonical(m.ProjectID), name: m.Name, attempt: m.Attempt}
 	if m.Attempt == "" {
-		k.legacyVM, k.legacyName, k.legacyID, k.legacyTime = m.VMID, m.VMName, m.ID, m.RequestedAt.UTC()
+		k.legacyVM, k.legacyName, k.legacyID, k.legacyTime = projectscope.Canonical(m.VMID), m.VMName, projectscope.Canonical(m.ID), m.RequestedAt.UTC()
 		if m.CreatedBy != nil {
 			k.legacyMaker = *m.CreatedBy
 		}
@@ -411,7 +434,7 @@ func ForgetByID(sf *state.File, projectID, id string) {
 	}
 	want := projectscope.Canonical(projectID)
 	sf.LostFloatingIPs = slices.DeleteFunc(sf.LostFloatingIPs, func(m state.LostFloatingIP) bool {
-		return m.ID == id && (want == "" || projectscope.Canonical(m.ProjectID) == want)
+		return sameID(m.ID, id) && (want == "" || projectscope.Canonical(m.ProjectID) == want)
 	})
 	if len(sf.LostFloatingIPs) == 0 {
 		sf.LostFloatingIPs = nil
@@ -422,9 +445,9 @@ func ForgetByID(sf *state.File, projectID, id string) {
 // name: the mark stays (the first address may still come), and asks no
 // more.
 func Answer(sf *state.File, projectID, name string) {
-	want := projectscope.Canonical(projectID)
+	wantProject := projectscope.Canonical(projectID)
 	for i := range sf.LostFloatingIPs {
-		if m := &sf.LostFloatingIPs[i]; projectscope.Canonical(m.ProjectID) == want && m.Name == name && !m.Answered {
+		if m := &sf.LostFloatingIPs[i]; projectscope.Canonical(m.ProjectID) == wantProject && m.Name == name && !m.Answered {
 			m.Answered = true
 			return
 		}
@@ -437,16 +460,18 @@ func Of(sf *state.File, projectID, vmName, vmID string) []state.LostFloatingIP {
 	if sf == nil {
 		return nil
 	}
-	want := projectscope.Canonical(projectID)
+	wantProject := projectscope.Canonical(projectID)
+	wantVMID := projectscope.Canonical(vmID)
 	var out []state.LostFloatingIP
 	for _, m := range sf.LostFloatingIPs {
-		if projectscope.Canonical(m.ProjectID) != want {
+		if projectscope.Canonical(m.ProjectID) != wantProject {
 			continue
 		}
+		markVMID := projectscope.Canonical(m.VMID)
 		// By the name alone when one side has no id: a mark made before the
 		// VM, or a call that knows the VM by its name only (a plan).
-		byName := vmName != "" && m.VMName == vmName && (m.VMID == "" || vmID == "")
-		if (vmID != "" && m.VMID == vmID) || byName {
+		byName := vmName != "" && m.VMName == vmName && (markVMID == "" || wantVMID == "")
+		if (wantVMID != "" && markVMID == wantVMID) || byName {
 			out = append(out, m)
 		}
 	}
@@ -457,7 +482,7 @@ func Of(sf *state.File, projectID, vmName, vmID string) []state.LostFloatingIP {
 func ReceiptIDs(marks []state.LostFloatingIP) []string {
 	var ids []string
 	for _, mark := range marks {
-		if mark.ID != "" && !slices.Contains(ids, mark.ID) {
+		if strings.TrimSpace(mark.ID) != "" && !containsCanonicalID(ids, mark.ID) {
 			ids = append(ids, mark.ID)
 		}
 	}
@@ -471,11 +496,15 @@ func Settle(ctx context.Context, cloud provision.CloudAPI, sf *state.File, proje
 	if len(Of(sf, projectID, vmName, vmID)) == 0 {
 		return nil, nil
 	}
-	fips, err := cloud.ListFloatingIPs(ctx, projectID)
+	fips, err := listCompleteFloatingIPs(ctx, cloud, projectID)
 	if err != nil {
-		fips = nil // not read: a mark not found asks, as one not listed
+		fips = nil // not read or incomplete: an unanswered mark asks; answered marks fail closed
 	}
-	return SettleIn(fips, sf, projectID, vmName, vmID, own)
+	f, settleErr := SettleIn(fips, sf, projectID, vmName, vmID, own)
+	if settleErr != nil {
+		return nil, settleErr
+	}
+	return f, err
 }
 
 // SettleIn is Settle over an already-fetched floating IP list.
@@ -515,7 +544,7 @@ func SettleKeepIn(fips []*provision.FloatingIP, sf *state.File, projectID, vmNam
 	var ask *state.LostFloatingIP
 	for _, m := range marks {
 		if f := addressOfMark(fips, m, own); f != nil {
-			if m.ID == "" {
+			if strings.TrimSpace(m.ID) == "" {
 				m.ID = f.ID
 				Note(sf, m)
 			}
@@ -563,12 +592,12 @@ func PeekSettle(fips []*provision.FloatingIP, sf *state.File, projectID, vmName,
 // attempt marker must identify a single unique address of that name in fips
 // before checking own.
 func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	if m.Attempt == "" && m.ID == "" {
+	if m.Attempt == "" && strings.TrimSpace(m.ID) == "" {
 		return nil
 	}
-	if m.ID != "" {
+	if strings.TrimSpace(m.ID) != "" {
 		return uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
-			return f.ID == m.ID && (own == nil || own(f))
+			return sameID(f.ID, m.ID) && (own == nil || own(f))
 		})
 	}
 	found := uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
@@ -578,6 +607,12 @@ func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own fun
 		return nil
 	}
 	return found
+}
+
+// MatchMark returns the unique floating IP in fips that satisfies m and own
+// using the same receipt-matching rule as Settle and Release.
+func MatchMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
+	return addressOfMark(fips, m, own)
 }
 
 // ReceiptConflict reports whether receipts for projectID contradict target or
@@ -590,12 +625,6 @@ func addressOfMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own fun
 //
 // When ReceiptConflict returns true, automatic release must be blocked even if
 // target bears a canonical evo floating IP name.
-// MatchMark returns the unique floating IP in fips that satisfies m and own
-// using the same receipt-matching rule as Settle and Release.
-func MatchMark(fips []*provision.FloatingIP, m state.LostFloatingIP, own func(provision.FloatingIP) bool) *provision.FloatingIP {
-	return addressOfMark(fips, m, own)
-}
-
 func ReceiptConflict(fips []*provision.FloatingIP, target *provision.FloatingIP, receipts []state.LostFloatingIP, projectID string) bool {
 	if target == nil {
 		return false
@@ -610,8 +639,8 @@ func ReceiptConflict(fips []*provision.FloatingIP, target *provision.FloatingIP,
 		if !matchesName && !matchesAttempt {
 			continue
 		}
-		if m.ID != "" {
-			if target.ID != "" && target.ID != m.ID {
+		if strings.TrimSpace(m.ID) != "" {
+			if target.ID != "" && !sameID(target.ID, m.ID) {
 				return true
 			}
 			continue
@@ -622,7 +651,7 @@ func ReceiptConflict(fips []*provision.FloatingIP, target *provision.FloatingIP,
 		matched := uniqueAddress(fips, m.Name, func(f provision.FloatingIP) bool {
 			return f.Description == m.Attempt
 		})
-		if matched == nil || (target.ID != "" && matched.ID != target.ID) {
+		if matched == nil || (target.ID != "" && !sameID(matched.ID, target.ID)) {
 			return true
 		}
 	}
@@ -645,7 +674,7 @@ func ConfirmedByReceipt(fips []*provision.FloatingIP, target *provision.Floating
 		if want != "" && projectscope.Canonical(m.ProjectID) != want {
 			continue
 		}
-		if matched := addressOfMark(fips, m, own); matched != nil && matched.ID == target.ID {
+		if matched := addressOfMark(fips, m, own); matched != nil && sameID(matched.ID, target.ID) {
 			return true
 		}
 	}
@@ -717,13 +746,13 @@ func ApplyCommitted(f *state.File, before, after []state.LostFloatingIP) []state
 // every persisted field except the monotonic Conflict prohibition flag.
 func SameReceiptIdentity(a, b state.LostFloatingIP) bool {
 	return a.Name == b.Name &&
-		a.ProjectID == b.ProjectID &&
+		projectscope.Canonical(a.ProjectID) == projectscope.Canonical(b.ProjectID) &&
 		a.VMName == b.VMName &&
-		a.VMID == b.VMID &&
+		projectscope.Canonical(a.VMID) == projectscope.Canonical(b.VMID) &&
 		a.RequestedAt.Equal(b.RequestedAt) &&
 		a.Answered == b.Answered &&
 		a.Attempt == b.Attempt &&
-		a.ID == b.ID &&
+		projectscope.Canonical(a.ID) == projectscope.Canonical(b.ID) &&
 		sameMaker(a.CreatedBy, b.CreatedBy)
 }
 
@@ -756,12 +785,12 @@ func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File,
 	listed := false
 	ensureList := func() ([]*provision.FloatingIP, error) {
 		if !listed {
-			fips, listErr = cloud.ListFloatingIPs(ctx, projectID)
+			fips, listErr = listCompleteFloatingIPs(ctx, cloud, projectID)
 			listed = true
 		}
 		return fips, listErr
 	}
-	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return !m.Conflict && m.ID == "" }) {
+	if slices.ContainsFunc(marks, func(m state.LostFloatingIP) bool { return !m.Conflict && strings.TrimSpace(m.ID) == "" }) {
 		ensureList()
 	}
 	var keepCard *provision.FloatingIP
@@ -778,7 +807,7 @@ func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File,
 			return nil, keepErr
 		}
 		for _, f := range list {
-			if f != nil && f.ID == keep {
+			if f != nil && sameID(f.ID, keep) {
 				keepCard = f
 				return keepCard, nil
 			}
@@ -788,7 +817,7 @@ func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File,
 			keepErr = gerr
 			return nil, keepErr
 		}
-		if card != nil && card.ID == keep {
+		if card != nil && sameID(card.ID, keep) {
 			keepCard = card
 		}
 		return keepCard, nil
@@ -803,7 +832,7 @@ func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File,
 			)})
 			continue
 		}
-		if m.ID == "" {
+		if strings.TrimSpace(m.ID) == "" {
 			if listErr != nil {
 				continue
 			}
@@ -821,7 +850,7 @@ func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File,
 			}
 			if !FreeOrOf(vmID)(*f) {
 				card := f
-				if fresh, gerr := provision.ReadFloatingIPForCleanup(ctx, cloud, f.ID); gerr == nil && fresh != nil && fresh.ID == f.ID {
+				if fresh, gerr := provision.ReadFloatingIPForCleanup(ctx, cloud, f.ID); gerr == nil && fresh != nil && sameID(fresh.ID, f.ID) {
 					card = fresh
 				}
 				if isDeletingWithoutForeignOwner(card, vmID) {
@@ -843,7 +872,7 @@ func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File,
 				err = stderrors.Join(err, lerr)
 				continue
 			}
-			if keep != "" && keep != m.ID {
+			if keep != "" && !sameID(keep, m.ID) {
 				kc, kerr := ensureKeepCard()
 				if kerr != nil {
 					err = stderrors.Join(err, kerr)
@@ -855,13 +884,13 @@ func ReleaseMarks(ctx context.Context, cloud provision.CloudAPI, sf *state.File,
 				}
 			}
 			if slices.ContainsFunc(list, func(f *provision.FloatingIP) bool {
-				if f == nil || f.ID == "" || f.ID == m.ID {
+				if f == nil || f.ID == "" || sameID(f.ID, m.ID) {
 					return false
 				}
 				if m.Attempt != "" && f.Description == m.Attempt {
 					return true
 				}
-				return f.Name == m.Name && ((vmID != "" && f.BoundTo(vmID)) || (keep != "" && f.ID == keep))
+				return f.Name == m.Name && ((vmID != "" && f.BoundTo(vmID)) || (keep != "" && sameID(f.ID, keep)))
 			}) {
 				err = stderrors.Join(err, conflictError{msg: i18n.Tf("floating IP %q: cloud address ID conflicts with receipt ID %q; address and receipt were kept", "floating IP %q: ID адреса в облаке расходится с ID %q в квитанции; адрес и квитанция сохранены", m.Name, m.ID)})
 				continue
@@ -924,7 +953,7 @@ func isDeletingWithoutForeignOwner(f *provision.FloatingIP, vmID string) bool {
 	if f == nil || f.OnNATGateway() || !provision.DeletingState(f.EffectiveState()) {
 		return false
 	}
-	if boundVM := f.BoundVMID(); boundVM != "" && boundVM != vmID {
+	if boundVM := f.BoundVMID(); boundVM != "" && !sameID(boundVM, vmID) {
 		return false
 	}
 	return true
@@ -940,7 +969,7 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	if err != nil {
 		return err
 	}
-	if f == nil || f.ID != m.ID {
+	if f == nil || !sameID(f.ID, m.ID) {
 		return stderrors.New(i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name))
 	}
 	if isDeletingWithoutForeignOwner(f, vmID) {
@@ -949,7 +978,7 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	if f.OnNATGateway() || !ReleasableOrOf(vmID)(*f) {
 		return conflictError{msg: i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name)}
 	}
-	if m.ID != keep {
+	if !sameID(m.ID, keep) {
 		// If the reply is lost, the next destroy checks this receipt's ID first.
 		if err := cloud.DeleteFloatingIP(httpretry.Once(ctx), m.ID, m.ProjectID); err != nil && !NotFound(err) {
 			return err

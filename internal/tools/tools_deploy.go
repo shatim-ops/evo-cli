@@ -2460,9 +2460,9 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		makerOwner := eng.Maker().VMAccessOwner()
 		var matched *provision.VM
 		var matchedAttempt state.DeployAccessAttempt
-		if vms, verr := eng.Cloud.ListVMsInProject(ctx, plan.ProjectID); verr == nil {
+		if vms, verr := eng.Cloud.ListVMsInProject(provision.WithCompleteList(ctx), plan.ProjectID); verr == nil {
 			for _, a := range pendingAttempts {
-				found := provision.MatchCreatedVM(vms, plan.VM.Name, plan.CreatedAt, a.Description)
+				found := provision.MatchCreatedVM(vms, plan.ProjectID, plan.VM.Name, plan.CreatedAt, a.Description)
 				if found != nil && deployplan.ValidCreatedVMID(found.ID, plan) {
 					matched = found
 					matchedAttempt = a

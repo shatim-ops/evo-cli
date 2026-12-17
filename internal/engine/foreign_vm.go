@@ -37,7 +37,7 @@ func ForeignVMNamed(ctx context.Context, cloud provision.CloudAPI, projectID, na
 		return nil, fmt.Errorf(i18n.T("check the VM name is free: %w", "проверка, что имя ВМ свободно: %w"), err)
 	}
 	for _, vm := range vms {
-		if vm != nil && vm.Name == name && !own(vm.ID) {
+		if vm != nil && vm.MatchesProject(projectID) && vm.Name == name && !own(vm.ID) {
 			return vm, nil
 		}
 	}

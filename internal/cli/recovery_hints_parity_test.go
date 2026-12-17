@@ -162,7 +162,7 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 				case strings.HasSuffix(r.URL.Path, "/auth/token"):
 					return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
 				case r.URL.Path == "/api/v1/vms":
-					return jsonResp(http.StatusOK, `{"items":[{"id":"`+dirVMID+`","name":"dir-vm","state":"running"}]}`), nil
+					return jsonResp(http.StatusOK, `{"total":1,"items":[{"id":"`+dirVMID+`","name":"dir-vm","state":"running"}]}`), nil
 				case r.URL.Path == "/api/v1/vms/"+targetVMID:
 					return jsonResp(http.StatusInternalServerError, `{"message":"temporary outage"}`), nil
 				default:
@@ -332,7 +332,10 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 			case r.URL.Path == "/api/v1/floating-ips":
 				return jsonResp(http.StatusOK, `{"items":[]}`), nil
 			case r.URL.Path == "/api/v1/vms" && r.Method == http.MethodGet:
-				return jsonResp(http.StatusOK, `{"items":[`+listedJSON+`]}`), nil
+				if listedJSON == "" {
+					return jsonResp(http.StatusOK, `{"total":0,"items":[]}`), nil
+				}
+				return jsonResp(http.StatusOK, `{"total":1,"items":[`+listedJSON+`]}`), nil
 			case (r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms") && r.Method == http.MethodPost:
 				return jsonResp(http.StatusCreated, `[{"id":"`+invalidID+`","name":"web-mcp","state":"creating"}]`), nil
 			case r.URL.Path == "/api/v1/vms/"+invalidID:

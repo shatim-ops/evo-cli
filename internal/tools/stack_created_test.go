@@ -7,8 +7,11 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
 )
 
@@ -99,6 +102,137 @@ func TestStack_DestroyOldOKOutput(t *testing.T) {
 			}
 		})
 	}
+
+	// Unknown/ambiguous SNAT lookup outcomes (malformed neighbor row, incomplete
+	// list, duplicate gateway name, or API error) must NEVER turn into
+	// "already gone" or "destroyed": the job stays destroy_failed with 0 DELETEs.
+	namesake := func(zone, kind string) func() (string, bool) {
+		return func() (string, bool) {
+			return toJSON(map[string]any{"nat_gateways": []map[string]any{{
+				"id": "00000019-7777-4777-8777-000000000001", "name": "evo-n", "status": "ACTIVE",
+				"availability_zone_id": zone, "nat_type": kind,
+			}}}), false
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		snatResp func() (string, bool)
+	}{
+		{"nil_zone_uuid", namesake("00000000-0000-0000-0000-000000000000", provision.NATTypePublicSNAT)},
+		{"bad_zone", namesake("bad id", provision.NATTypePublicSNAT)},
+		{"padded_zone", namesake(zoneAZ1+" ", provision.NATTypePublicSNAT)},
+		{"padded_type", namesake(zoneAZ1, provision.NATTypePublicSNAT+" ")},
+		{"unknown_type_in_other_zone", namesake("00000019-7777-4777-8777-000000000002", "unknown")},
+		{
+			name: "malformed_neighbor_row",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"other","status":"ACTIVE"},{"name":"broken","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "neighbor_invalid_status",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"other","status":""}]}`, false
+			},
+		},
+		{
+			name: "duplicate_gateway_name",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"},{"id":"00000019-7777-4777-8777-000000000002","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "incomplete_list_missing_field",
+			snatResp: func() (string, bool) {
+				return `{"incomplete":true}`, false
+			},
+		},
+		{
+			name: "api_error_on_snat_list",
+			snatResp: func() (string, bool) {
+				return `{"status":"error","reason":"API_ERROR","error":"503 backend unavailable"}`, true
+			},
+		},
+		{
+			name: "namesake_missing_zone",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_empty_zone",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_null_zone",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":null,"status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_missing_nat_type",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_empty_nat_type",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":"","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "namesake_null_nat_type",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-000000000001","name":"evo-n","nat_type":null,"availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+		{
+			name: "duplicate_live_id_different_names",
+			snatResp: func() (string, bool) {
+				return `{"nat_gateways":[{"id":"00000019-7777-4777-8777-00000000000a","name":"other","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"},{"id":"00000019-7777-4777-8777-00000000000A","name":"evo-n","nat_type":"` + provision.NATTypePublicSNAT + `","availability_zone_id":"` + zoneAZ1 + `","status":"ACTIVE"}]}`, false
+			},
+		},
+	} {
+		t.Run("unknown_never_destroyed/"+tc.name, func(t *testing.T) {
+			stackHome(t)
+			a := &faultAPI{}
+			r := faultAPIRegistry(t, a)
+			deletes := 0
+			r.Wrap("snat_list", func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) { return tc.snatResp() }
+			})
+			r.Wrap("snat_delete", func(Handler) Handler {
+				return func(context.Context, map[string]any) (string, bool) {
+					deletes++
+					return `{"status":"deleted"}`, false
+				}
+			})
+			j := planJob(t, `{"name":"old","snat":{"name":"evo-n","zone":"ru.AZ-1"}}`)
+			j.Steps[0].Status = "done"
+			j.Outputs["snat"] = "ok"
+			if err := j.Save(); err != nil {
+				t.Fatal(err)
+			}
+			out, isErr := stackCall(t, r, "stack_destroy", map[string]any{"job_id": j.ID, "confirmed": true})
+			if !isErr || out["status"] != "destroy_failed" {
+				t.Fatalf("expected destroy_failed for %s, got isErr=%v out=%v", tc.name, isErr, out)
+			}
+			if deletes != 0 {
+				t.Fatalf("expected 0 snat_delete calls for %s, got %d", tc.name, deletes)
+			}
+			reloaded, err := stack.LoadJob(j.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reloaded.Destroyed() || reloaded.Status != "destroy_failed" || !reloaded.Steps[0].UnknownOutcome ||
+				reloaded.Steps[0].ResourceID != "" || reloaded.Outputs["snat"] != "ok" || out["unresolved"] == nil {
+				t.Fatalf("job %s was wrongly marked destroyed on %s", j.ID, tc.name)
+			}
+		})
+	}
 }
 
 // stack_destroy deletes the resource of each step through the delete tool
@@ -154,5 +288,55 @@ func TestStack_DestroyCallsDeleteByItsTarget(t *testing.T) {
 				t.Errorf("step %s: %s called with %q besides its target %q", st.Key, c.delete, k, dt.arg)
 			}
 		}
+	}
+}
+
+func TestStack_CandidateMismatchNamesResource(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	const id = "00000019-b700-4700-8700-0000000000ab"
+	row := map[string]any{"id": id, "name": "other", "state": "ACTIVE"}
+	for _, tc := range []struct{ tool, en, ru string }{
+		{"vpc_create", "the VPC does not match the listed candidate", "VPC не совпадает с кандидатом из списка"},
+		{"disk_create", "the disk does not match the listed candidate", "диск не совпадает с кандидатом из списка"},
+	} {
+		for _, lang := range []string{i18n.EN, i18n.RU} {
+			i18n.SetLang(lang)
+			check := stackDeleteCheck{candidateName: "expected"}
+			err := check.verifyCandidateCard(row, id, decls[tc.tool].Created.delete)
+			if err == nil || check.verified || check.err != err || !strings.Contains(err.Error(), i18n.T(tc.en, tc.ru)) {
+				t.Errorf("%s (%s): unexpected candidate verification: %+v, %v", tc.tool, lang, check, err)
+			}
+		}
+	}
+}
+
+func TestStack_VPCCandidateNeedsCardBeforeAdoption(t *testing.T) {
+	const ownVPCID = "00000019-b700-4700-8700-0000000000ab"
+	for _, phase := range []string{"pending", "waiting"} {
+		t.Run(phase, func(t *testing.T) {
+			stackHome(t)
+			r := newTestServer(t)
+			job := planJob(t, `{"name":"edge","vpc":{"name":"net"}}`)
+			st := job.Steps[0]
+			st.Status = phase
+			if phase == "waiting" {
+				st.OpID = "op-1"
+				r.handlers["vpc_operation"] = fakeOK(map[string]any{"done": true})
+			} else {
+				st.UnknownOutcome = true
+			}
+			row := map[string]any{"id": ownVPCID, "name": "net", "state": "ACTIVE"}
+			r.handlers["vpc_list"] = fakeOK(map[string]any{"vpcs": []any{row}})
+			r.handlers["vpc_get"] = fakeOK(map[string]any{"id": ownVPCID, "name": "net", "state": "???"})
+			r.advance(context.Background(), job)
+			if st.ResourceID != "" || job.Outputs[st.Key] != "" || st.Status == "done" || !st.UnknownOutcome || st.AmbiguousOutcome {
+				t.Fatalf("adopted without confirmation: %+v", st)
+			}
+			r.handlers["vpc_get"] = fakeOK(row)
+			r.advance(context.Background(), job)
+			if st.Status != "done" || job.Outputs[st.Key] != ownVPCID || st.ResourceID != ownVPCID || st.UnknownOutcome {
+				t.Fatalf("missing confirmed VPC: %+v", st)
+			}
+		})
 	}
 }

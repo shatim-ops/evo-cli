@@ -419,7 +419,7 @@ func verifyFloatingIPMissing(fipID string) func(*http.Request, *http.Response) e
 			return nil
 		}
 		strict, _ := req.Context().Value(cleanupIPReadKey{}).(bool)
-		if strict && !floatingIPMissingReply(body) {
+		if strict && !floatingIPMissingReply(body, fipID) {
 			return clierrors.New(clierrors.CodeAPIError, i18n.T("The service did not confirm this floating IP is absent.", "Сервис не подтвердил отсутствие этого плавающего IP."), hintUnexpectedFormat())
 		}
 		return nil
@@ -469,29 +469,143 @@ func floatingIPGoneReply(body []byte, wantID, wantProject string) bool {
 }
 
 // A complete 404 on GET of the recorded address must describe a missing
-// resource. A gateway route, a different resource code, or an ambiguous
-// body cannot settle a potentially billed address.
-func floatingIPMissingReply(body []byte) bool {
-	code, message, ok := computeRefusal(body)
+// resource. A gateway route, a different resource code, another resource ID,
+// a dependent object error, or an ambiguous body cannot settle a potentially
+// billed address.
+func floatingIPMissingReply(body []byte, requestedID string) bool {
+	code, message, fromDetail, ok := computeFloatingIPRefusal(body)
 	if !ok {
 		return false
 	}
-	// Code 5 with "Not Found" comes from the gateway. Only the service's
-	// resource-specific form of that numeric error can settle the address.
+	// Cloud.ru Compute gRPC-gateway returns numeric code 5 (NOT_FOUND) with
+	// "resource not found" for an absent resource, whereas an unmatched route
+	// returns code 5 with "Not Found". Only exact numeric 5 with unambiguous
+	// "resource not found" (and no conflicting detail) or explicit floating IP
+	// not-found text is accepted here.
 	if string(code) == "5" {
-		return message == "resource not found"
+		return (!fromDetail && message == "resource not found") || isFloatingIPNotFoundText(message, requestedID)
 	}
 	if code != nil {
-		var value string
-		if json.Unmarshal(code, &value) != nil || value != "floating_ip_not_found" {
-			return false
+		var strCode string
+		if json.Unmarshal(code, &strCode) == nil {
+			switch strings.ToLower(strings.TrimSpace(strCode)) {
+			case "floating_ip_not_found":
+				return message == "not found" || message == "resource not found" || message == "gone" || isFloatingIPNotFoundText(message, requestedID)
+			case "not_found":
+				return isFloatingIPNotFoundText(message, requestedID)
+			default:
+				return false
+			}
 		}
+		var numCode int
+		if json.Unmarshal(code, &numCode) == nil && numCode == http.StatusNotFound {
+			return isFloatingIPNotFoundText(message, requestedID)
+		}
+		return false
 	}
-	switch message {
-	case "floating ip not found", "floating ip with this id is not found", "floatingip with this id is not found", "gone":
+	// Preserve legacy unambiguous {"message":"gone"} confirmation without a
+	// conflicting code or detail field.
+	if !fromDetail && message == "gone" {
 		return true
 	}
-	return false
+	return isFloatingIPNotFoundText(message, requestedID)
+}
+
+func isFloatingIPNotFoundText(message, requestedID string) bool {
+	msg := strings.TrimSpace(strings.ToLower(message))
+	msg = strings.TrimRight(msg, ".!")
+	msg = strings.TrimSpace(msg)
+
+	var rest string
+	for _, prefix := range []string{"floating ip", "floating_ip", "floatingip"} {
+		if strings.HasPrefix(msg, prefix) {
+			tail := msg[len(prefix):]
+			if tail != "" && tail[0] == ' ' {
+				rest = strings.TrimSpace(tail)
+				break
+			}
+		}
+	}
+	if rest == "" {
+		return false
+	}
+	switch rest {
+	case "not found", "is not found", "was not found", "does not exist",
+		"with this id not found", "with this id is not found", "with this id was not found", "with this id does not exist":
+		return true
+	}
+
+	// Accept an explicit ID only when it matches the requested floating IP ID
+	// and is followed directly by a not-found predicate (rejecting dependent
+	// objects such as interfaces, subnets, ports, or attachments).
+	for _, idPrefix := range []string{"with id ", "with id=", "with id:", "id ", "id=", "id:"} {
+		if strings.HasPrefix(rest, idPrefix) {
+			rest = strings.TrimSpace(rest[len(idPrefix):])
+			break
+		}
+	}
+	var idPart string
+	for _, suffix := range []string{" is not found", " was not found", " not found", " does not exist"} {
+		if strings.HasSuffix(rest, suffix) {
+			idPart = strings.TrimSpace(strings.TrimSuffix(rest, suffix))
+			break
+		}
+	}
+	if idPart == "" {
+		return false
+	}
+	for _, pair := range [][2]string{{"'", "'"}, {`"`, `"`}, {"(", ")"}, {"[", "]"}} {
+		if strings.HasPrefix(idPart, pair[0]) && strings.HasSuffix(idPart, pair[1]) && len(idPart) >= 2 {
+			idPart = strings.TrimSpace(idPart[len(pair[0]) : len(idPart)-len(pair[1])])
+			break
+		}
+	}
+	wantID := strings.ToLower(strings.TrimSpace(requestedID))
+	return wantID != "" && idPart == wantID
+}
+
+// computeFloatingIPRefusal parses the error object once and extracts an
+// unambiguous refusal code and text (from "message" or FastAPI-style "detail")
+// while rejecting duplicate keys, gateway error_msg fields, and conflicting
+// message/detail texts.
+func computeFloatingIPRefusal(body []byte) (code json.RawMessage, message string, fromDetail bool, ok bool) {
+	fields, parsed := parseRefusalFields(body)
+	if !parsed {
+		return nil, "", false, false
+	}
+	rawMsg, hasMsg := fields["message"]
+	rawDet, hasDet := fields["detail"]
+	if !hasMsg && !hasDet {
+		return nil, "", false, false
+	}
+	var normMsg, normDet string
+	if hasMsg {
+		var msg string
+		if json.Unmarshal(rawMsg, &msg) != nil {
+			return nil, "", false, false
+		}
+		normMsg = strings.ToLower(strings.TrimSpace(msg))
+		if normMsg == "" {
+			return nil, "", false, false
+		}
+	}
+	if hasDet {
+		var det string
+		if json.Unmarshal(rawDet, &det) != nil {
+			return nil, "", false, false
+		}
+		normDet = strings.ToLower(strings.TrimSpace(det))
+		if normDet == "" {
+			return nil, "", false, false
+		}
+	}
+	if hasMsg && hasDet && normMsg != normDet {
+		return nil, "", false, false
+	}
+	if hasMsg {
+		return fields["code"], normMsg, false, true
+	}
+	return fields["code"], normDet, true, true
 }
 
 // maxErrorBody bounds how much of an error response is read into a message.

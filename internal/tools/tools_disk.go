@@ -66,6 +66,9 @@ func (s *Registry) listedVM(ctx context.Context, tool, ref, projectID string) (*
 	}
 	var found []*provision.VM
 	for _, v := range vms {
+		if v == nil || !v.MatchesProject(projectID) {
+			continue
+		}
 		if v.ID == ref || v.Name == ref {
 			found = append(found, v)
 		}
@@ -104,7 +107,12 @@ func (s *Registry) handleDiskList(ctx context.Context, args map[string]any) (str
 	for _, d := range disks {
 		row := map[string]any{
 			"id": d["id"], "name": d["name"], "size_gb": d["size"],
-			"state": d["state"], "bootable": d["bootable"],
+			"bootable": d["bootable"],
+		}
+		for _, key := range []string{"state", "status"} {
+			if st, ok := d[key]; ok {
+				row[key] = st
+			}
 		}
 		if dt, ok := d["disk_type"].(map[string]any); ok {
 			row["disk_type"] = dt["name"]
@@ -786,12 +794,16 @@ func (s *Registry) planDiskDelete(ctx context.Context, args map[string]any) (*Pl
 	}
 	preview := map[string]any{"message": i18n.Tf("disk_delete permanently destroys disk %s and its data.",
 		"disk_delete безвозвратно удаляет диск %s и его данные.", diskID)}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		if err := eng.Cloud.DeleteDisk(ctx, diskID, eng.Config.ProjectID); err != nil {
-			return s.deleteFailed("disk_delete", diskID, fmt.Errorf(i18n.T("delete disk: %w", "удаление диска: %w"), err))
-		}
-		return toJSON(map[string]any{"status": "deleted", "disk_id": diskID}), false
-	}}, nil
+	return &Plan{
+		provenProject: stringArg(disk, "project_id"),
+		provenNames:   nonEmptyStrings(stringArg(disk, "name")),
+		Preview:       preview,
+		Execute: func(ctx context.Context) (string, bool) {
+			if err := eng.Cloud.DeleteDisk(ctx, diskID, eng.Config.ProjectID); err != nil {
+				return s.deleteFailed("disk_delete", diskID, fmt.Errorf(i18n.T("delete disk: %w", "удаление диска: %w"), err))
+			}
+			return toJSON(map[string]any{"status": "deleted", "disk_id": diskID}), false
+		}}, nil
 }
 
 // diskAttachedError refuses the delete of a disk a VM still has (D59):
@@ -931,7 +943,7 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 			res["next"] = i18n.Tf("Disk %s is %s: the platform has not made it available yet. disk_list ids=[%s] shows its state.",
 				"Диск %s — %s: платформа ещё не сделала его доступным. Состояние показывает disk_list ids=[%s].", quoteCloud(id), word, id)
 		}
-		nextStep(res, "disk_list", map[string]any{"ids": []any{id}})
+		nextStep(res, "disk_list", listByIDArgs(id))
 	}
 	if cancelled {
 		return errAnswer(fmt.Errorf(i18n.T("%s: %w", "%s: %w"), i18n.Tf("disk %s: the wait was cancelled, the platform goes on making it",

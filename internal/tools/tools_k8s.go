@@ -449,16 +449,21 @@ func (s *Registry) planK8sCreate(ctx context.Context, args map[string]any) (*Pla
 			}
 			return lostCreate(ctx, "k8s_create", list, i18n.T("Kubernetes cluster", "кластер Kubernetes"), name, nil, "k8s_get cluster_id", err)
 		}
-		ruNote := fmt.Sprintf("Кластер %s создаётся (асинхронно, около 10 мин). ID кластера содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите его через evo k8s list или в консоли Cloud.ru, дождитесь статуса running и затем получите kubeconfig.", quoteCloud(op.ResourceID))
-		if q, ok := shellQuoteCLI(op.ResourceID); ok {
-			ruNote = fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", q)
-		}
 		out := map[string]any{
 			"status":       "creating",
-			"cluster_id":   op.ResourceID,
 			"operation_id": op.ID,
 			"name":         req.Name,
-			"note":         i18n.T("Cluster is provisioning (async, about 10 min). Poll k8s_get with this cluster_id until status is running, then k8s_kubeconfig.", ruNote),
+		}
+		if op.ResourceID != "" {
+			ruNote := fmt.Sprintf("Кластер %s создаётся (асинхронно, около 10 мин). ID кластера содержит небезопасные для команды символы, поэтому готовая команда не подставлена — найдите его через evo k8s list или в консоли Cloud.ru, дождитесь статуса running и затем получите kubeconfig.", quoteCloud(op.ResourceID))
+			if q, ok := shellQuoteCLI(op.ResourceID); ok {
+				ruNote = fmt.Sprintf("Кластер создаётся (асинхронно, около 10 мин). Проверяйте evo k8s get %[1]s, пока статус не станет running, затем — evo k8s kubeconfig %[1]s.", q)
+			}
+			out["cluster_id"] = op.ResourceID
+			out["note"] = i18n.T("Cluster is provisioning (async, about 10 min). Poll k8s_get with this cluster_id until status is running, then k8s_kubeconfig.", ruNote)
+		} else {
+			out["note"] = i18n.T("Cluster creation was accepted (async, about 10 min). Poll k8s_operation with this operation_id, then check k8s_list for the cluster_id.",
+				"Создание кластера принято (асинхронно, около 10 мин). Опрашивайте evo k8s operation с этим operation_id, затем получите cluster_id через evo k8s list.")
 		}
 		s.goingOn(ctx, out, "k8s_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
@@ -695,16 +700,18 @@ var scaleWait = opWaitMaxSeconds
 // poolClusterName writes into out the cluster of the pool card by its
 // name, cluster_name, next to its id — as a person knows it. A cluster
 // that is not read leaves out as it is: the id is there.
-func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) {
+func poolClusterName(ctx context.Context, cli *mk8s.Client, card, out map[string]any) string {
 	cid, _ := card["cluster_id"].(string)
 	if cid == "" {
-		return
+		return ""
 	}
 	if c, err := cli.GetCluster(ctx, cid); err == nil {
 		if name, _ := c["name"].(string); name != "" {
 			out["cluster_name"] = name
 		}
+		return firstNonEmptyStr(stringArg(c, "projectId"), stringArg(c, "project_id"))
 	}
+	return ""
 }
 
 // poolScale is the scale of a pool as its card reads: the count of a fixed
@@ -856,7 +863,7 @@ func (s *Registry) planK8sNodePoolScale(ctx context.Context, args map[string]any
 			will[k] = v
 		}
 	}
-	poolClusterName(ctx, cli, card, will)
+	_ = poolClusterName(ctx, cli, card, will)
 	preview := map[string]any{"preview": will}
 	var warnings []string
 	switch {
@@ -1031,11 +1038,14 @@ func (s *Registry) planK8sNodePoolDelete(ctx context.Context, args map[string]an
 	if n, fixed := poolScale(card); fixed {
 		will["nodes"] = n
 	}
-	poolClusterName(ctx, cli, card, will)
+	if proj := poolClusterName(ctx, cli, card, will); proj != "" {
+		p.provenProject = proj
+	}
 	// The other pools of the cluster: a pool that is going is not one the
 	// cluster keeps. A list that is not read refuses the call — the
 	// preview would not know what the cluster is left with.
 	cid, _ := card["cluster_id"].(string)
+	p.provenParent = parentRef("cluster_id", cid)
 	pools, err := cli.ListNodePools(ctx, cid)
 	if err != nil {
 		return nil, clierrors.Wrap(clierrors.CodeAPIError,
@@ -1190,10 +1200,11 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 	// the project's first subnet of any zone — the class of L-08 for worker
 	// nodes (release audit, L-08 follow-up).
 	zoneRef := stringArg(args, "zone")
+	clusterProject := ""
 	if zoneRef == "" {
 		// Not the product's default zone when the cluster's is unreadable:
 		// that is how the pool would land away from the control plane.
-		zid, zerr := clusterZoneID(ctx, cli, clusterID)
+		zid, cproj, zerr := clusterZoneID(ctx, cli, clusterID)
 		if zerr != nil {
 			return nil, fmt.Errorf(i18n.T("read the zone of cluster %s: %w (or pass zone)", "чтение зоны кластера %s: %w (или передайте zone)"), clusterID, zerr)
 		}
@@ -1202,7 +1213,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 				i18n.Tf("cluster %s does not report its zone (controlPlane.zones is empty)", "кластер %s не сообщает свою зону (controlPlane.zones пуст)", clusterID),
 				i18n.T("Pass zone: the availability zone of the cluster's control plane (k8s_get).", "Передайте --zone — зону доступности мастер-узлов кластера (evo k8s get <ID кластера>)."))
 		}
-		zoneRef = zid
+		zoneRef, clusterProject = zid, cproj
 	}
 	zone, err := s.k8sZone(ctx, pc, zoneRef)
 	if err != nil {
@@ -1257,7 +1268,7 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			"preview": preview,
 		}, nil
 	}
-	return &Plan{PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
+	return &Plan{provenProject: clusterProject, PreviewOf: preview, Execute: func(ctx context.Context) (string, bool) {
 		req := mk8s.CreateNodePoolReq{
 			ClusterID:            clusterID,
 			Name:                 name,
@@ -1274,10 +1285,13 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			return lostCreate(ctx, "k8s_add_nodepool", list, i18n.T("node pool", "группа узлов"), name, nil, "k8s_nodepools cluster_id="+clusterID, fmt.Errorf(i18n.T("create node pool: %w", "создание группы узлов: %w"), err))
 		}
 		out := map[string]any{
-			"status": "creating", "node_pool": name, "nodepool_id": op.ResourceID, "cluster_id": clusterID,
+			"status": "creating", "node_pool": name, "cluster_id": clusterID,
 			"operation_id": op.ID, "count": count, "flavor_id": flavor.FlavorID, "flavor": flavor.Name,
 			"note": i18n.T("Node pool is provisioning (async). Poll k8s_nodepools. NB: if Cloud.ru returns 503 'no healthy upstream' it's a transient backend outage — retry.",
 				fmt.Sprintf("Группа узлов создаётся (асинхронно). Проверяйте evo k8s nodepools %s. Если Cloud.ru отвечает 503 «no healthy upstream», это временный сбой сервиса — повторите.", clusterID)),
+		}
+		if op.ResourceID != "" {
+			out["nodepool_id"] = op.ResourceID
 		}
 		s.goingOn(ctx, out, "k8s_operation", op.ID, op.ResourceID, nil)
 		return toJSON(out), false
@@ -1463,18 +1477,19 @@ func (s *Registry) k8sVIPSubnet(ctx context.Context, pid, subnetID string, zone 
 // clusterZoneID is the zone ID of the cluster's control plane
 // (controlPlane.zones[0] of GET /v3/clusters/{id}), "" when the cluster
 // does not list one.
-func clusterZoneID(ctx context.Context, cli *mk8s.Client, clusterID string) (string, error) {
+func clusterZoneID(ctx context.Context, cli *mk8s.Client, clusterID string) (string, string, error) {
 	m, err := cli.GetCluster(ctx, clusterID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	project := firstNonEmptyStr(stringArg(m, "projectId"), stringArg(m, "project_id"))
 	cp, _ := m["controlPlane"].(map[string]any)
 	zones, _ := cp["zones"].([]any)
 	if len(zones) == 0 {
-		return "", nil
+		return "", project, nil
 	}
 	z, _ := zones[0].(string)
-	return z, nil
+	return z, project, nil
 }
 
 // k8sNodesSubnet is the subnet of a node pool: nodes_subnet_id as given

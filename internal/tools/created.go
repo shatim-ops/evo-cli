@@ -35,12 +35,17 @@ type created struct {
 	// takes too.
 	list, field string
 	listArgs    []string
+	// Recovery requires positive lifecycle evidence even if the whole list omits it.
+	requireStatus bool
 	// read is the tool that reads what the create makes — by its id, or
 	// the list of the resource that holds it (the rules of a group) —
 	// when its answer names that read as its next step: beside the list
 	// and an operation, the one step a file of made/ may run (A19-42,
 	// #2470).
 	read string
+	// op is the *_operation polling tool for an async create that may return
+	// an operation_id (including HTTP 202) before a resource ID is assigned.
+	op string
 	// delete is the tool that deletes it (Decl.Delete); "" for none.
 	delete string
 }

@@ -156,6 +156,10 @@ type DeployOptions struct {
 	// budget of an MCP call); zero, the CLI: none. Past it, Deploy returns
 	// *InProgress with what goes on, and the stages on the VM go on.
 	Until time.Time
+	// OnVMAccepted, when set, is called as soon as the VM ID of this deploy is
+	// known (before persisting deployment state on create, and after consent on
+	// update) so an intent receipt keeps the VM link even on SIGKILL.
+	OnVMAccepted func(ctx context.Context, vmID string) error
 	// MCP marks a call invoked via MCP (stdio/HTTP) so recovery hints name MCP
 	// tools instead of CLI commands.
 	MCP bool

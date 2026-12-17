@@ -1119,7 +1119,7 @@ func TestStackNetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing
 				return true
 			case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nat-gateways":
 				if exists.Load() {
-					_, _ = w.Write([]byte(`{"items":[{"id":"` + ownSNATID + `","name":"gw","nat_type":"public_snat","state":"created","availability_zone_id":"` + azID + `"}],"total":1}`))
+					_, _ = w.Write([]byte(`{"items":[{"id":"` + ownSNATID + `","name":"gw","nat_type":"` + provision.NATTypePublicSNAT + `","state":"created","availability_zone_id":"` + azID + `"}],"total":1}`))
 				} else {
 					_, _ = w.Write([]byte(`{"items":[],"total":0}`))
 				}
@@ -1127,7 +1127,7 @@ func TestStackNetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing
 			case req.Method == http.MethodPost && req.URL.Path == "/api/v1/nat-gateways":
 				posts.Add(1)
 				exists.Store(true)
-				_, _ = w.Write([]byte(`{"id":"` + ownSNATID + `","name":"gw","nat_type":"public_snat","state":"created","availability_zone_id":"` + azID + `"}`))
+				_, _ = w.Write([]byte(`{"id":"` + ownSNATID + `","name":"gw","nat_type":"` + provision.NATTypePublicSNAT + `","state":"created","availability_zone_id":"` + azID + `"}`))
 				return true
 			case req.Method == http.MethodDelete && req.URL.Path == "/api/v1/nat-gateways/"+ownSNATID:
 				deletes.Add(1)
@@ -1175,14 +1175,14 @@ func TestStackNetworkCreate408_UnresolvedIntentBlocksPrematureDestroy(t *testing
 			switch {
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs":
 				if visible.Load() {
-					_, _ = w.Write([]byte(`{"vpcs":[{"id":"` + ownVPCID + `","name":"main-vpc"}]}`))
+					_, _ = w.Write([]byte(`{"vpcs":[{"id":"` + ownVPCID + `","name":"main-vpc","state":"ACTIVE"}]}`))
 				} else {
 					_, _ = w.Write([]byte(`{"vpcs":[]}`))
 				}
 				return true
 			case req.Method == http.MethodGet && req.URL.Path == "/v1/vpcs/"+ownVPCID:
 				if visible.Load() {
-					_, _ = w.Write([]byte(`{"id":"` + ownVPCID + `","name":"main-vpc"}`))
+					_, _ = w.Write([]byte(`{"id":"` + ownVPCID + `","name":"main-vpc","state":"ACTIVE"}`))
 				} else {
 					http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
 				}

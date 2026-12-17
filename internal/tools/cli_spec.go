@@ -90,7 +90,7 @@ var cliSpecs = map[string]CLISpec{
 	"vm_stop":      {Group: "vm", Verb: "stop", Args: []string{"vm_id|name"}},
 	"vm_reboot":    {Group: "vm", Verb: "reboot", Args: []string{"vm_id|name"}},
 	"vm_resize":    {Group: "vm", Verb: "resize", Args: []string{"vm_id|name"}},
-	"provision":    {Group: "vm", Verb: "create", Args: []string{"name"}, Rename: map[string]string{"image_metadata": "meta", "ports": "port"}, Pairs: map[string]bool{"image_metadata": true}, Render: "vm-created"},
+	"provision":    {Group: "vm", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}, Rename: map[string]string{"image_metadata": "meta", "ports": "port"}, Pairs: map[string]bool{"image_metadata": true}, Render: "vm-created"},
 	"destroy":      {Group: "vm", Verb: "delete", Args: []string{"vm_id|name"}},
 	"list_zones":   {Group: "vm", Verb: "zones"},
 	"list_flavors": {Group: "vm", Verb: "flavors", Columns: []string{"name", "vcpus", "cpu_share", "ram_gb", "gpu", "spot", "est_monthly_rub", "free_tier", "zones"}},

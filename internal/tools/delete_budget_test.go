@@ -102,13 +102,14 @@ func destroyBudgetRegistry(t *testing.T, cloud provision.CloudAPI, budget time.D
 	dir := t.TempDir()
 	sf := &state.File{Version: 1}
 	sf.UpsertDeployment(state.DeploymentRecord{
-		ID:           destroyBudgetVMID,
-		VMID:         destroyBudgetVMID,
-		VMName:       "web",
-		VMIP:         "203.0.113.5",
-		FloatingIPID: "fip-1",
-		ProjectID:    "p",
-		Status:       "running",
+		ID:              destroyBudgetVMID,
+		VMID:            destroyBudgetVMID,
+		VMName:          "web",
+		VMIP:            "203.0.113.5",
+		FloatingIPID:    "fip-1",
+		FloatingIPOwned: true,
+		ProjectID:       "p",
+		Status:          "running",
 	})
 	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 		t.Fatal(err)

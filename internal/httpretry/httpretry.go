@@ -69,9 +69,8 @@ func NewBaseTransport() *http.Transport {
 // replaces it alone.
 var DefaultBase http.RoundTripper = NewBaseTransport()
 
-// DefaultBackoff is the first retry wait of a Transport whose Backoff is
-// zero. Production keeps 1 s; tests may shorten it so fake-cloud suites do
-// not sleep production intervals.
+// DefaultBackoff is the initial retry delay used by Transport when
+// Transport.Backoff is zero. Tests may shorten it to avoid multi-second waits.
 var DefaultBackoff = time.Second
 
 const (
@@ -649,9 +648,9 @@ func (t *Transport) roundTrip(req *http.Request, reads *readAttempts, retryStatu
 	backoff := t.Backoff
 	if backoff <= 0 {
 		backoff = DefaultBackoff
-	}
-	if backoff <= 0 {
-		backoff = time.Second
+		if backoff <= 0 {
+			backoff = time.Second
+		}
 	}
 	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
 	for attempt := 0; ; attempt++ {

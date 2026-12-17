@@ -48,6 +48,9 @@ func TestDestroy_UsesRecordedProject(t *testing.T) {
 		if projectID != projectA {
 			t.Fatalf("looked for VM in %q, want the recorded project", projectID)
 		}
+		if cloud.isVMDeleted(rec.VMID) {
+			return nil, nil
+		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}
 	var gotProject string
@@ -73,6 +76,9 @@ func TestDestroy_LooksUpFIPInRecordedProject(t *testing.T) {
 		if projectID != projectA {
 			t.Fatalf("looked for VM in %q, want the recorded project", projectID)
 		}
+		if cloud.isVMDeleted(rec.VMID) {
+			return nil, nil
+		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}
 	var listed string
@@ -97,6 +103,9 @@ func TestDestroy_OldRecordUsesConfiguredProject(t *testing.T) {
 	cloud.listVMsInProjectFn = func(_ context.Context, project string) ([]*provision.VM, error) {
 		if project != eng.Config.ProjectID {
 			t.Fatalf("unexpected project %q", project)
+		}
+		if cloud.isVMDeleted(rec.VMID) {
+			return nil, nil
 		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}
@@ -162,7 +171,7 @@ func TestPreviews_NameTheProject(t *testing.T) {
 
 	rec := runningRecord()
 	rec.ProjectID = projectA
-	p := destroyPreviewWithFIP(&rec, &state.File{}, nil, nil, nil, nil, projectA, originRecord, time.Time{}, nil, DestroyFIPPreviewDecision{Action: DestroyFIPRelease, ID: rec.FloatingIPID, Address: rec.VMIP})
+	p := destroyPreviewWithRetained(&rec, &state.File{}, nil, nil, nil, nil, projectA, originRecord, time.Time{}, nil, DestroyFIPPreviewDecision{Action: DestroyFIPRelease, ID: rec.FloatingIPID, Address: rec.VMIP}, RetainedFloatingIPCheck{}, PriorRetainedFIP{})
 	if want := "project:   " + projectA + " (where the deployment was created)"; len(p.Lines) == 0 || p.Lines[0] != want {
 		t.Errorf("destroy preview lines = %q, want %q first", p.Lines, want)
 	}

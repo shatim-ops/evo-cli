@@ -121,7 +121,7 @@ func TestPublishedRetryConfirmation(t *testing.T) {
 				ts := newServerFor(t, NewHTTPHandler(s, HTTPOptions{BearerToken: testToken}))
 				decodeBody(t, post(t, ts, req, nil), &got)
 			}
-			for _, name := range []string{"backup_restore", "vm_reboot", "k8s_add_nodepool", "history", "snat_create", "dns_record_create", "vpc_route_create"} {
+			for _, name := range []string{"backup_restore", "vm_reboot", "k8s_add_nodepool", "history", "snat_create", "dns_record_create", "vpc_route_create", "provision"} {
 				var listed bool
 				for _, tool := range got.Result.Tools {
 					if tool.Name != name {
@@ -129,8 +129,8 @@ func TestPublishedRetryConfirmation(t *testing.T) {
 					}
 					listed = true
 					prop, _ := tool.InputSchema["properties"].(map[string]any)["retry_confirmation"].(map[string]any)
-					network := name == "snat_create" || name == "dns_record_create" || name == "vpc_route_create"
-					if (prop != nil) != (network || bound && name != "history") || prop != nil && prop["type"] != "string" {
+					alwaysRetry := name == "snat_create" || name == "dns_record_create" || name == "vpc_route_create" || name == "provision"
+					if (prop != nil) != (alwaysRetry || bound && name != "history") || prop != nil && prop["type"] != "string" {
 						t.Errorf("%s bound=%t %s retry confirmation = %v", tr, bound, name, prop)
 					}
 				}

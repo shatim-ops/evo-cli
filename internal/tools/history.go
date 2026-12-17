@@ -44,7 +44,8 @@ import (
 //
 // A point whose outcome is not known (intent.End, intent.Hold) takes the
 // same reading and says unknown itself.
-func historyOutcome(name string, args map[string]any, answer string) history.Outcome {
+func historyOutcome(name string, args map[string]any, answer string, errFlag ...bool) history.Outcome {
+	isErr := len(errFlag) > 0 && errFlag[0]
 	var res map[string]any
 	_ = json.Unmarshal([]byte(answer), &res)
 	out := history.Outcome{OperationID: stringArg(res, "operation_id"), JobID: stringArg(res, "job_id"), Kind: resourceKind(name)}
@@ -98,11 +99,18 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 			out.Result, out.ResourceID, out.Reason = history.Error, "", clierrors.CodeConfirmationRequired
 			return out
 		}
+		if boolArg(res, "cleanup_pending", false) {
+			out.CleanupPending = true
+		}
 		switch status {
 		case "running", "done":
 			out.Result = history.Created
 		case "destroyed", "already_destroyed":
-			out.Result = history.Deleted
+			if out.CleanupPending {
+				out.Result = history.Unknown
+			} else {
+				out.Result = history.Deleted
+			}
 		default:
 			out.Result = history.Unknown
 		}
@@ -126,12 +134,24 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 	}
 	switch reason := answerReason(answer); {
 	case status == "confirmation_required":
-		// A preview or re-preview (for example after target or compose change)
-		// made nothing in the cloud; never classify it as a created resource.
-		out.Result, out.Reason = history.Error, clierrors.CodeConfirmationRequired
+		// A read-only consent preview or re-preview (for example after target or
+		// compose change) made nothing in the cloud; any existing resource ID
+		// echoed in the preview is not a new creation.
+		out.Result = history.Error
+		out.Reason = firstNonEmptyStr(reason, clierrors.CodeConfirmationRequired)
 	case name == "destroy" && (status == "partial" || boolArg(res, "cleanup_pending", false)):
 		out.CleanupPending = true
-		out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+		if reason == "" && boolArg(res, retainedFIPOnlyCleanupField, false) {
+			if status == "already_deleted" || boolArg(res, vmAlreadyDeletedField, false) {
+				out.Result, out.ResourceID = history.AlreadyDeleted, deleteID
+			} else if status == "ok" || status == "partial" {
+				out.Result, out.ResourceID = history.Deleted, deleteID
+			} else {
+				out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+			}
+		} else {
+			out.Result, out.ResourceID, out.Reason = history.Unknown, deleteID, reason
+		}
 	case reason != "" && answerOutcomeUnknown(answer):
 		// Cut after it sent — the network, a time limit, Ctrl-C: what it
 		// made may be there, named by its argument too («Риск», conclusion
@@ -144,15 +164,36 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 			break
 		}
 		out.Result, out.Reason = history.Error, reason
+	case isErr:
+		if id := madeByAnswer(); id != "" {
+			out.Result, out.Reason, out.ResourceID = history.Unknown, clierrors.ReasonGeneral, id
+			break
+		}
+		out.Result, out.Reason = history.Error, clierrors.ReasonGeneral
 	case status == "already_deleted":
 		out.Result = history.AlreadyDeleted
 		if isDelete {
 			out.ResourceID = deleteID
+			if boolArg(res, floatingIPRetainedField, false) {
+				out.CleanupPending = true
+			}
 		}
+	case isDelete && answerRulesOnlyDestroy(answer):
+		// Cleaning up leftover security group rules did not delete a VM;
+		// do not record VM deletion in the journal before intent.Close.
+		out.Result = history.Changed
+	case isDelete && boolArg(res, "delete_marker", false):
+		// Placing a delete marker in a versioned bucket leaves previous
+		// object versions retained and billed.
+		out.CleanupPending = true
+		out.Result = history.Changed
 	case isDelete:
 		// The id the delete takes: the same createdRef wrote in the line
 		// of the create, so the two meet (history.Live).
 		out.ResourceID = deleteID
+		if boolArg(res, floatingIPRetainedField, false) {
+			out.CleanupPending = true
+		}
 		// A delete that goes on — its status a doing («deleting»), or a
 		// next step to read — has not removed its resource yet.
 		if strings.HasSuffix(status, "ing") || stringArg(res, "next_tool") != "" {
@@ -162,9 +203,14 @@ func historyOutcome(name string, args map[string]any, answer string) history.Out
 		}
 	case isCreate:
 		id := made()
+		_, goesOn := sameToolNext(name, answer)
 		switch {
 		case id == "":
 			out.Result = history.Unknown
+		case goesOn:
+			// Intermediate progress of a multi-step create (e.g. deploying
+			// with next_tool=deploy) is not a terminal outcome yet.
+			out.Result, out.ResourceID = history.Unknown, id
 		case name == "deploy" && stringArg(res, "deploy_action") == "updated":
 			out.Result, out.ResourceID = history.Changed, id
 		case strings.HasPrefix(status, "already_") || networkCreate(name) && stringArg(res, "existing_id") == id || (name == "deploy" && stringArg(res, "deploy_action") == "unchanged"):

@@ -544,12 +544,12 @@ func resolveDeployApplyTargetVM(ctx context.Context, eng *engine.Engine, plan *d
 		}
 		eng.Cloud.SetToken(tok.Value)
 	}
-	vms, verr := eng.Cloud.ListVMsInProject(lctx, plan.ProjectID)
+	vms, verr := eng.Cloud.ListVMsInProject(provision.WithCompleteList(lctx), plan.ProjectID)
 	if verr != nil {
 		return "", false
 	}
 	for _, a := range pendingAttempts {
-		found := provision.MatchCreatedVM(vms, plan.VM.Name, plan.CreatedAt, a.Description)
+		found := provision.MatchCreatedVM(vms, plan.ProjectID, plan.VM.Name, plan.CreatedAt, a.Description)
 		if found != nil && deployplan.ValidCreatedVMID(found.ID, plan) {
 			return found.ID, true
 		}
@@ -636,11 +636,11 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 	if targetVMID == "" && (len(pendingAttempts) > 0 || forExecute || hasLocalCandidate || len(allMarks) > 0) {
 		// Read the project's VM list at most once under the caller-bounded
 		// context, then match pending deploy attempts and adoptable VMs in memory.
-		vms, verr := eng.Cloud.ListVMsInProject(lctx, plan.ProjectID)
+		vms, verr := eng.Cloud.ListVMsInProject(provision.WithCompleteList(lctx), plan.ProjectID)
 		if verr == nil {
 			vmListChecked = true
 			for _, a := range pendingAttempts {
-				found := provision.MatchCreatedVM(vms, plan.VM.Name, plan.CreatedAt, a.Description)
+				found := provision.MatchCreatedVM(vms, plan.ProjectID, plan.VM.Name, plan.CreatedAt, a.Description)
 				if found != nil && deployplan.ValidCreatedVMID(found.ID, plan) {
 					targetVMID = found.ID
 					break

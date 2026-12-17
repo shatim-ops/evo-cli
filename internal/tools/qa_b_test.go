@@ -7,6 +7,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -61,11 +63,12 @@ func TestQAB_RecordDeployment_KeepsFloatingIPOfOldRecord(t *testing.T) {
 // ВМ, которую этот каталог не записывал, с адресом на ней.
 type foreignVMCloud struct {
 	provision.CloudAPI
-	fipName     string
-	fipDesc     string
-	gone        bool
-	released    string
-	deleteCalls int
+	fipName        string
+	fipDesc        string
+	boundVM        bool
+	gone           bool
+	released       string
+	deleteFIPCalls int
 }
 
 // ListInterfaces: the VMs of this world have no interface listed, so the
@@ -80,7 +83,10 @@ func (*foreignVMCloud) SetToken(string) {}
 func (*foreignVMCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
 	return nil, nil
 }
-func (*foreignVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+func (c *foreignVMCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	if c.gone {
+		return nil, nil
+	}
 	return []*provision.VM{{ID: "0000a1a1-0000-4000-8000-000000000009", Name: "user-vm", FloatingIP: "198.51.100.7"}}, nil
 }
 func (c *foreignVMCloud) DeleteVMInProject(context.Context, string, string) error {
@@ -94,7 +100,22 @@ func (c *foreignVMCloud) GetVM(context.Context, string) (*provision.VM, error) {
 	return &provision.VM{ID: "0000a1a1-0000-4000-8000-000000000009"}, nil
 }
 func (c *foreignVMCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
-	return []*provision.FloatingIP{{ID: "fip-user", Name: c.fipName, Description: c.fipDesc, IPAddress: "198.51.100.7", State: "in_use"}}, nil
+	if c.released == "fip-user" {
+		return nil, nil
+	}
+	fip := &provision.FloatingIP{
+		ID:          "fip-user",
+		Name:        c.fipName,
+		Description: c.fipDesc,
+		IPAddress:   "198.51.100.7",
+		State:       "in_use",
+	}
+	if c.boundVM && !c.gone {
+		fip.VM = json.RawMessage(`{"id":"0000a1a1-0000-4000-8000-000000000009","name":"user-vm"}`)
+	} else if c.gone {
+		fip.State = "available"
+	}
+	return []*provision.FloatingIP{fip}, nil
 }
 func (c *foreignVMCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
 	if id == c.released {
@@ -103,15 +124,16 @@ func (c *foreignVMCloud) GetFloatingIP(_ context.Context, id string) (*provision
 	return &provision.FloatingIP{ID: id, Name: c.fipName, Description: c.fipDesc, IPAddress: "198.51.100.7"}, nil
 }
 func (c *foreignVMCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
-	c.deleteCalls++
+	c.deleteFIPCalls++
 	c.released = id
 	return nil
 }
 
 // №5: destroy vm_id чужой ВМ не удаляет адрес, зарезервированный
-// пользователем (включая имена с суффиксом -r<n> без записи ID и квитанции);
-// адрес evo (deploy_apply «<имя>-fip», запись с ID или подтверждённая квитанция)
-// — удаляет; явный release_ip=true — удаляет любой. Превью говорит о правиле.
+// пользователем; при подтверждённой привязке к целевой ВМ адрес evo
+// (deploy_apply «<имя>-fip») и явный release_ip=true освобождают адрес.
+// Без подтверждённой привязки адрес не удаляется (в т.ч. при release_ip=true),
+// квитанция сохраняется и ответ содержит cleanup_pending=true.
 func TestQAB_DestroyTargeted_ForeignVMFloatingIP(t *testing.T) {
 	const vmID = "0000a1a1-0000-4000-8000-000000000009"
 	for _, tc := range []struct {
@@ -147,7 +169,7 @@ func TestQAB_DestroyTargeted_ForeignVMFloatingIP(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cloud := &foreignVMCloud{fipName: tc.fipName, fipDesc: tc.fipDesc}
+			cloud := &foreignVMCloud{fipName: tc.fipName, fipDesc: tc.fipDesc, boundVM: true}
 			dir := t.TempDir()
 			if tc.recordFIPID != "" {
 				writeRecords(t, dir, state.DeploymentRecord{
@@ -176,12 +198,51 @@ func TestQAB_DestroyTargeted_ForeignVMFloatingIP(t *testing.T) {
 				args["release_ip"] = tc.release
 			}
 			text, isErr := r.handlers["destroy"](context.Background(), args)
-			if isErr || cloud.released != tc.want || cloud.deleteCalls != tc.wantCalls {
+			if isErr || cloud.released != tc.want || cloud.deleteFIPCalls != tc.wantCalls {
 				t.Errorf("%s release_ip=%v: освобождён %q (вызовов DeleteFloatingIP=%d), ждали %q (%d); ответ %s",
-					tc.fipName, tc.release, cloud.released, cloud.deleteCalls, tc.want, tc.wantCalls, text)
+					tc.fipName, tc.release, cloud.released, cloud.deleteFIPCalls, tc.want, tc.wantCalls, text)
 			}
 			if tc.want == "" && !strings.Contains(text, "kept") {
 				t.Errorf("ответ не говорит, что адрес оставлен: %s", text)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		fipName string
+		release any
+	}{
+		{"unconfirmed binding evo IP default", "user-vm-fip", nil},
+		{"unconfirmed binding static IP with release_ip=true", "my-static-ip", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cloud := &foreignVMCloud{fipName: tc.fipName, boundVM: false}
+			r := qaBRegistry(t, cloud, dir)
+			args := map[string]any{"vm_id": "0000a1a1-0000-4000-8000-000000000009", "confirmed": true}
+			if tc.release != nil {
+				args["release_ip"] = tc.release
+			}
+			text, isErr := r.handlers["destroy"](context.Background(), args)
+			if isErr {
+				t.Fatalf("destroy returned unexpected error: %s", text)
+			}
+			if cloud.deleteFIPCalls != 0 || cloud.released != "" {
+				t.Fatalf("unconfirmed binding must send 0 floating IP DELETEs, got calls=%d released=%q", cloud.deleteFIPCalls, cloud.released)
+			}
+			var resp struct {
+				CleanupPending bool `json:"cleanup_pending"`
+			}
+			if err := json.Unmarshal([]byte(text), &resp); err != nil {
+				t.Fatalf("decode destroy response JSON: %v\n%s", err, text)
+			}
+			if !resp.CleanupPending {
+				t.Fatalf("expected cleanup_pending=true when binding is unconfirmed, got response: %s", text)
+			}
+			pending := intent.Pending(intent.Dir(dir))
+			if len(pending) == 0 {
+				t.Fatalf("expected open destroy receipt preserved when binding is unconfirmed, got none")
 			}
 		})
 	}

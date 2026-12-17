@@ -2065,7 +2065,7 @@ func TestNextStep_LostCreatePrivateDNSZoneKeepsPrivateTypeInNextArgs(t *testing.
 			fmt.Fprintf(rec, `{"servers":[{"vpcId":%q}]}`, faultVPC)
 		case req.Method == http.MethodGet && req.URL.Path == "/v1/privateZones":
 			if posted {
-				fmt.Fprintf(rec, `{"zones":[{"id":%q,"name":"priv-zone","domain":"priv.example.com.","state":"CREATING"}]}`, zoneID)
+				fmt.Fprintf(rec, `{"zones":[{"id":%q,"name":"priv-zone","domain":"priv.example.com.","state":"CREATING","linkedVpcIds":[%q]}]}`, zoneID, faultVPC)
 			} else {
 				io.WriteString(rec, `{"zones":[]}`)
 			}

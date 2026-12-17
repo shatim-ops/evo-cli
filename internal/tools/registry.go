@@ -1865,10 +1865,39 @@ type callRecords struct {
 	read    bool
 
 	// open is the record the call opened (beginIntent), with hasOpen.
-	open            intent.Intent
-	hasOpen         bool
-	resolvedTarget  string
-	readOnlyPreview bool
+	open    intent.Intent
+	hasOpen bool
+	// held is the existing Held record this call continues (goesOn), with hasHeld.
+	// Updated in place when durability markers (such as FloatingIPRetained) are
+	// persisted before a retry write so cutSendOf never overwrites the file with
+	// a stale copy.
+	held    intent.Intent
+	hasHeld bool
+	// retireOnSend holds superseded open receipts approved by an explicit
+	// retry_confirmation decision; they close only once the approved retry
+	// completes without error (never on HTTP 4xx/5xx refusal or lost reply).
+	retireOnSend []intent.Intent
+	// provisionAdoptID binds a provision call to an existing VM UUID (from a
+	// held or observed receipt) so it may only adopt that VM or refuse, never
+	// fall back to CreateVM.
+	provisionAdoptID string
+	// releaseLock releases a per-target ReserveTarget lock as soon as the
+	// durable sent mark is persisted on disk.
+	releaseLock func()
+
+	// deletedProject, deletedNames, and deletedParent carry the cloud-verified
+	// canonical project ID, name(s), and optional parent ("arg=id") read by a
+	// delete planner before deletion, so settleCreatedByDelete and
+	// forgetDeletedMadeFor can match the resource's real project and close an
+	// earlier cut create receipt without altering the delete call's own
+	// intent/journal project scope.
+	deletedProject    string
+	deletedNames      []string
+	deletedParent     string
+	deletedVisibility string
+	deletedVPCIDs     []string
+	resolvedTarget    string
+	readOnlyPreview   bool
 
 	// resolved is what the call has resolved of the cloud by a read that
 	// more than one of its layers needs (onceACall).
@@ -1993,6 +2022,10 @@ func markSent(ctx context.Context, parties func() []string) (marked bool, err er
 		return false, err
 	}
 	c.open.Sent = true
+	if c.releaseLock != nil {
+		c.releaseLock()
+		c.releaseLock = nil
+	}
 	return true, nil
 }
 
@@ -2008,7 +2041,7 @@ type callRecordsKey struct{}
 // answer what earlier calls left.
 func (r *Registry) budgeted(name string, next Handler) Handler {
 	_, isDelete := deleteOf(name)
-	hardBudget := isDelete || decls[name].ReserveTarget != nil
+	hardBudget := isDelete || (decls[name].ReserveTarget != nil && decls[name].Irreversible)
 	return func(ctx context.Context, args map[string]any) (string, bool) {
 		if r.projectBound {
 			if raw, ok := args["project_id"].(string); ok && !r.argRefused(name, "project_id", raw) {
@@ -2058,7 +2091,7 @@ func staticToolTemplates() ([]Tool, map[string]int) {
 				// it outside properties, which declares actual consent gates.
 				t.InputSchema["patternProperties"] = map[string]any{"^confirmed$": true}
 			}
-			if networkCreate(t.Name) {
+			if networkCreate(t.Name) || (t.Decl.RetryReview != nil && !t.Decl.Irreversible) {
 				declareRetryConfirmation(*t)
 			}
 			if supportsPreviewToken(t.Name) {
@@ -2200,6 +2233,7 @@ func (r *Registry) buildUncheckedTool(t Tool, h Handler) Handler {
 		})
 		return plain(ctx, args)
 	}
+	next = withCallerDeadlineMessage(next)
 	if fn := t.Decl.ValidateArgs; fn != nil {
 		inner := next
 		next = func(ctx context.Context, args map[string]any) (string, bool) {

@@ -371,7 +371,7 @@ evo не освобождает её floating IP и не закрывает по
 
 Отказ одинаков у `evo destroy`, у `destroy` по `vm_id` или `name` и у шага
 ВМ `stack_destroy`. Проверьте ВМ (`evo vm get <id>`): если она ваша и больше
-не нужна, удалите её по id (`evo vm delete <id>`, MCP `vm_delete`) и
+не нужна, удалите её по id (`evo vm delete <id>`, MCP `destroy` с `vm_id`) и
 запустите `destroy` ещё раз — он увидит, что ВМ нет, освободит её floating
 IP, закроет открытые evo порты и уберёт запись. Если ВМ не ваша, не
 трогайте её.

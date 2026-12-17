@@ -92,6 +92,21 @@ type Plan struct {
 	// deleteDone records a successful terminal operation returned by DELETE.
 	// An asynchronous command can still return its usual operation handle.
 	deleteDone bool
+	// provenProject carries the canonical project ID proved from the cloud API
+	// by a by-ID planner without domain handlers calling into the intent layer
+	// directly. For creates (such as backup_restore or k8s_add_nodepool), the
+	// gate records it on the active intent; for deletes, the gate records it
+	// alongside provenNames/provenParent on the call context so settlement
+	// matches the resource's real project without altering the delete's own
+	// journal project scope.
+	provenProject string
+	// provenNames and provenParent carry the cloud-verified name(s) and
+	// optional parent ("arg=id") of the target read by a delete planner before
+	// deletion so the gate records them on the call context before execution.
+	provenNames      []string
+	provenParent     string
+	provenVisibility string
+	provenVPCIDs     []string
 	// answer is the whole answer of a call with nothing to consent to.
 	answer    string
 	answerErr bool
@@ -279,6 +294,25 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 		if context.Cause(ctx) == errDeleteDeadline {
 			return errResult(errDeleteDeadline), true
 		}
+		if _, isDelete := deleteOf(name); isDelete {
+			if p.provenProject != "" || len(p.provenNames) > 0 || p.provenParent != "" {
+				noteDeletedTarget(ctx, p.provenProject, p.provenNames, p.provenParent)
+			}
+			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+				noteDeletedTargetScope(ctx, p.provenVisibility, p.provenVPCIDs)
+			}
+		} else {
+			if p.provenProject != "" {
+				noteIntentProject(ctx, p.provenProject)
+			}
+			if p.provenVisibility != "" || len(p.provenVPCIDs) > 0 {
+				firstVPC := ""
+				if len(p.provenVPCIDs) > 0 {
+					firstVPC = p.provenVPCIDs[0]
+				}
+				noteIntentScope(ctx, p.provenVisibility, firstVPC)
+			}
+		}
 		if p.PreviewTargetKey != "" {
 			if bound, ok := r.lookupPreviewTarget(p.PreviewTargetKey); ok && bound.hasBinding() {
 				ctx = withPreviewTarget(ctx, bound)
@@ -301,12 +335,18 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 // the engine makes first; any other call gates here on confirmed —
 // without it, preview answers; with it, execute runs.
 func (r *Registry) engineGated(ctx context.Context, name string, args map[string]any,
-	live func(*Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
+	live func(context.Context, *Caller) (string, bool), preview, execute func() (string, bool)) (string, bool) {
 	if c := liveCaller(ctx); c != nil {
+		if _, counted := httpretry.Writes(ctx); !counted {
+			holder := ctx
+			ctx = httpretry.CountWrites(ctx, func() (bool, error) {
+				return markSent(holder, func() []string { return r.partiesOf(holder, name, args) })
+			})
+		}
 		// The engine asks at its own gate: the intent is written on the
 		// yes, before the engine writes anything (Caller.ask); a call with
 		// confirmed has it from intended already.
-		var end func(string) string
+		var end func(string, ...bool) string
 		prev := c.consent
 		prevPre := c.preConsent
 		c.preConsent = func() error {
@@ -337,12 +377,16 @@ func (r *Registry) engineGated(ctx context.Context, name string, args map[string
 			c.consent = prev
 			c.preConsent = prevPre
 		}()
-		text, isErr := live(c)
-		if isErr {
+		text, isErr := live(ctx, c)
+		if err := httpretry.WriteRefused(ctx); err != nil {
+			text, isErr = errResult(r.intentWriteError(name, err)), true
+		} else if isErr {
 			text = r.deleteUncertainAnswer(ctx, name, args, text)
 		}
 		if end != nil {
-			text = end(text)
+			text = end(text, isErr)
+		} else if !isErr && !c.DryRun {
+			r.settleUnchangedDeploy(ctx, name, args, text)
 		}
 		return text, isErr
 	}
@@ -446,9 +490,14 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		}
 		// Network steps also reserve their own target: another stack or
 		// a direct create can address it while the outer job is running.
+		// Nested destroy isolates its callRecords so it never mutates the
+		// outer stack_destroy intent receipt.
 		depth, _ := ctx.Value(journalDepthKey{}).(int)
 		if depth > 1 {
 			if !networkCreate(t.Name) {
+				if t.Name == "destroy" {
+					ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
+				}
 				return next(ctx, args)
 			}
 			ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
@@ -539,7 +588,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 				}
 			}
 			if !dryRun {
-				r.settleHeld(ctx, t.Name, args, text)
+				text = r.settleHeld(ctx, t.Name, args, text, isErr)
 				if !isErr {
 					text = r.settleConfirmedDelete(ctx, t.Name, args, text)
 				}
@@ -598,13 +647,23 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		// record would take the place of the first and move the start
 		// the limit of the repeats counts from («Риск», conclusion 177,
 		// У7).
-		var end func(string) string
+		var end func(string, ...bool) string
 		if held, goesOn := r.goesOn(ctx, t.Name, args); goesOn {
 			if madeLock != nil {
 				_ = madeLock.Close()
 				madeLock = nil
 			}
-			end = func(answer string) string { cutSendOf(ctx, held, answer); return answer }
+			if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil {
+				own.held, own.hasHeld = held, true
+			}
+			end = func(answer string, _ ...bool) string {
+				cur := held
+				if own, ok := ctx.Value(callRecordsKey{}).(*callRecords); ok && own != nil && own.hasHeld && own.held.ID == held.ID {
+					cur = own.held
+				}
+				cutSendOf(ctx, cur, answer)
+				return answer
+			}
 		} else {
 			var err error
 			intentCtx := ctx
@@ -628,7 +687,7 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		defer func() {
 			if !returned {
 				_ = end(toJSON(map[string]any{"status": "error", "reason": clierrors.ReasonInterrupted,
-					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}))
+					"error": i18n.T("the call stopped before it returned", "вызов остановился, не вернувшись")}), true)
 			}
 		}()
 		text, isErr := next(ctx, args)
@@ -641,10 +700,10 @@ func (r *Registry) intended(t Tool, next Handler) Handler {
 		} else if isErr {
 			text = r.deleteUncertainAnswer(ctx, t.Name, args, text)
 		}
-		text = end(text)
+		text = end(text, isErr)
 		// A held record the call names by another argument than its step
 		// (a name, where the record has the id).
-		r.settleHeld(ctx, t.Name, args, text)
+		text = r.settleHeld(ctx, t.Name, args, text, isErr)
 		return r.namedKept(ctx, t.Name, args, text), isErr
 	}
 }

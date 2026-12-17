@@ -26,17 +26,25 @@ type VM struct {
 	// arbitrary text written by another caller and is never exported.
 	CreationDescription string `json:"-"`
 	ID                  string `json:"id"`
+	ProjectID           string `json:"project_id,omitempty"`
 	Name                string `json:"name"`
 	Status              string `json:"state"` // running, stopped, error, creating
 	FlavorID            string `json:"flavor_id"`
 	// FlavorName is the name of the flavor the list gives with its id
 	// (flavor{id,name}).
-	FlavorName string    `json:"-"`
-	ImageID    string    `json:"image_id"`
-	Region     string    `json:"availability_zone_id"`
-	PublicIP   string    `json:"public_ip,omitempty"`
-	FloatingIP string    `json:"floating_ip,omitempty"`
-	CreatedAt  time.Time `json:"created_time"`
+	FlavorName string `json:"-"`
+	ImageID    string `json:"image_id"`
+	Region     string `json:"availability_zone_id"`
+	PublicIP   string `json:"public_ip,omitempty"`
+	FloatingIP string `json:"floating_ip,omitempty"`
+	// InterfaceIDs holds network interface IDs listed on the VM (interfaces[].id).
+	InterfaceIDs []string `json:"-"`
+	// InterfaceFloatingIPs holds all floating IPs listed on the VM's interfaces
+	// (interfaces[].floating_ip) in response order.
+	InterfaceFloatingIPs []IfaceFloatingIP `json:"-"`
+	// DirectIPs holds addresses from direct_ip interfaces in response order.
+	DirectIPs []string  `json:"-"`
+	CreatedAt time.Time `json:"created_time"`
 	// The /api/v1/vms list returns the zone nested, not as a flat id.
 	AvailabilityZone *ZoneRef `json:"availability_zone,omitempty"`
 }
@@ -75,11 +83,30 @@ func (v *VM) UnmarshalJSON(b []byte) error {
 		v.ImageID = r.Image.ID
 	}
 	for _, in := range r.Interfaces {
-		if v.FloatingIP == "" && !in.HasConflictingFloatingIPIDs() && in.FloatingIP != nil && in.FloatingIP.IPAddress != "" {
-			v.FloatingIP = in.FloatingIP.IPAddress
+		if id := strings.TrimSpace(in.ID); id != "" && !slices.Contains(v.InterfaceIDs, id) {
+			v.InterfaceIDs = append(v.InterfaceIDs, id)
 		}
-		if v.PublicIP == "" && in.Type == "direct_ip" && in.IPAddress != "" {
-			v.PublicIP = in.IPAddress
+		if in.FloatingIP != nil && !in.HasConflictingFloatingIPIDs() {
+			fip := IfaceFloatingIP{
+				ID:        in.ResolvedFloatingIPID(),
+				Name:      strings.TrimSpace(in.FloatingIP.Name),
+				IPAddress: strings.TrimSpace(in.FloatingIP.IPAddress),
+				State:     strings.TrimSpace(in.FloatingIP.State),
+			}
+			if fip.ID != "" || fip.IPAddress != "" {
+				v.InterfaceFloatingIPs = append(v.InterfaceFloatingIPs, fip)
+			}
+			if strings.TrimSpace(v.FloatingIP) == "" && fip.IPAddress != "" {
+				v.FloatingIP = fip.IPAddress
+			}
+		}
+		if in.Type == "direct_ip" {
+			if ip := strings.TrimSpace(in.IPAddress); ip != "" {
+				v.DirectIPs = append(v.DirectIPs, ip)
+				if strings.TrimSpace(v.PublicIP) == "" {
+					v.PublicIP = ip
+				}
+			}
 		}
 	}
 	return nil
@@ -111,6 +138,24 @@ func (v *VM) ZoneID() string {
 		return v.AvailabilityZone.ID
 	}
 	return ""
+}
+
+// MatchesProject reports whether the VM's explicitly reported project_id (if
+// any) matches projectID. When v.ProjectID is empty after trimming whitespace,
+// it returns true so mocks and responses that omit project_id keep working.
+func (v *VM) MatchesProject(projectID string) bool {
+	if v == nil {
+		return false
+	}
+	got := strings.TrimSpace(v.ProjectID)
+	if got == "" {
+		return true
+	}
+	want := strings.TrimSpace(projectID)
+	if want == "" {
+		return false
+	}
+	return projectscope.Canonical(got) == projectscope.Canonical(want)
 }
 
 // CreateVMRequest contains parameters for VM creation (v1.1 schema).
@@ -1146,14 +1191,12 @@ func (f FloatingIP) BoundInterfaceID() string {
 // as the structured VM ID or as the structured interface ID. Cards carrying
 // conflicting structured VM identifiers or malformed interface IDs never match.
 func (f FloatingIP) BoundTo(id string) bool {
-	refs := f.OwnerRefs()
-	return !refs.Conflicting && f.BoundToAny(id)
+	return f.BoundToAny(id)
 }
 
-// BoundToAny also detects a candidate on a conflicting card so callers
+// ReferencesAny also detects a candidate on a conflicting card so callers
 // can report the conflict rather than treating the address as absent.
-func (f FloatingIP) BoundToAny(ids ...string) bool {
-	refs := f.OwnerRefs()
+func (refs FloatingIPOwnerRefs) ReferencesAny(ids ...string) bool {
 	for _, id := range ids {
 		want := projectscope.Canonical(id)
 		if want == "" {
@@ -1177,9 +1220,7 @@ func (f FloatingIP) BoundToAny(ids ...string) bool {
 // to the same resource after trimming surrounding whitespace and folding valid
 // UUIDs to lowercase. Opaque non-UUID identifiers remain case-sensitive.
 func SameFloatingIPID(a, b string) bool {
-	ca := projectscope.Canonical(a)
-	cb := projectscope.Canonical(b)
-	return ca != "" && cb != "" && ca == cb
+	return projectscope.SameResourceID(a, b)
 }
 
 // HasResourceIdentity reports whether f carries a non-empty state and a
@@ -1198,7 +1239,7 @@ func (f FloatingIP) OwnerRefsConsistentWithVM(vmID string) bool {
 	}
 	if !isEmptyRaw(f.VM) {
 		id, ok := parseRawID(f.VM)
-		if !ok || id != vmID {
+		if !ok || !projectscope.SameResourceID(id, vmID) {
 			return false
 		}
 	}
@@ -1223,12 +1264,12 @@ func (f FloatingIP) OwnerRefsConsistentWithVM(vmID string) bool {
 			if obj.VMID != "" && strings.TrimSpace(obj.VMID) == "" {
 				return false
 			}
-			if id := strings.TrimSpace(obj.VMID); id != "" && id != vmID {
+			if id := strings.TrimSpace(obj.VMID); id != "" && !projectscope.SameResourceID(id, vmID) {
 				return false
 			}
 			if !isEmptyRaw(obj.VM) {
 				id, ok := parseRawID(obj.VM)
-				if !ok || id != vmID {
+				if !ok || !projectscope.SameResourceID(id, vmID) {
 					return false
 				}
 			}
@@ -1248,17 +1289,14 @@ func (f FloatingIP) BoundElsewhere(vmID, ifaceID string) bool {
 		if !f.OwnerRefsConsistentWithVM(vmID) {
 			return true
 		}
-	} else {
-		vmIDs := f.BoundVMIDs()
-		if len(vmIDs) > 1 {
-			return true
-		}
+	} else if f.HasConflictingVMIDs() {
+		return true
 	}
 	gotIface, ok := f.parseInterfaceID()
 	if !ok {
 		return true
 	}
-	if gotIface != "" && ifaceID != "" && gotIface != ifaceID {
+	if gotIface != "" && ifaceID != "" && !projectscope.SameResourceID(gotIface, ifaceID) {
 		return true
 	}
 	return false
@@ -1306,39 +1344,78 @@ func (f FloatingIP) ConfirmedOnVM(expectedFIPID, vmID, ifaceID string) bool {
 	if !ok {
 		return false
 	}
-	if gotVM != "" && gotVM != vmID {
+	if gotVM != "" && !projectscope.SameResourceID(gotVM, vmID) {
 		return false
 	}
-	if gotIface != "" && (ifaceID == "" || gotIface != ifaceID) {
+	if gotIface != "" && (ifaceID == "" || !projectscope.SameResourceID(gotIface, ifaceID)) {
 		return false
 	}
-	return (gotVM != "" && gotVM == vmID) || (ifaceID != "" && gotIface != "" && gotIface == ifaceID)
+	return projectscope.SameResourceID(gotVM, vmID) || projectscope.SameResourceID(gotIface, ifaceID)
 }
 
 func parseRawID(raw json.RawMessage) (string, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", false
+	id, state := ParseRawID(raw)
+	return id, state == RefID
+}
+
+// BoundVM combines the direct and nested VM references. Unknown or
+// conflicting owners must not authorize cleanup via an interface match.
+func (f FloatingIP) BoundVM() (string, RefState) {
+	refs := f.OwnerRefs()
+	if refs.Conflicting || refs.HasUnidentifiedVM {
+		return "", RefUnknown
 	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return "", false
-		}
-		s = strings.TrimSpace(s)
-		return s, s != ""
+	id, state := ParseRawID(f.VM)
+	if state == RefUnknown || isEmptyRaw(f.Interface) {
+		return id, state
 	}
-	if trimmed[0] == '{' {
-		var obj struct {
-			ID string `json:"id"`
+	if len(refs.VMIDs) == 1 {
+		id = refs.VMIDs[0]
+		if !f.OwnerRefsConsistentWithVM(id) {
+			return "", RefUnknown
 		}
-		if err := json.Unmarshal(trimmed, &obj); err != nil {
-			return "", false
-		}
-		id := strings.TrimSpace(obj.ID)
-		return id, id != ""
+		return id, RefID
 	}
-	return "", false
+	return "", RefEmpty
+}
+
+// BoundInterface parses f.Interface as an object {"id":...} or string ID,
+// returning its normalized ID and parse state.
+func (f FloatingIP) BoundInterface() (string, RefState) {
+	return ParseRawID(f.Interface)
+}
+
+// BoundNATGateway parses f.NATGateway as an object {"id":...} or string ID,
+// returning its normalized ID and parse state.
+func (f FloatingIP) BoundNATGateway() (string, RefState) {
+	return ParseRawID(f.NATGateway)
+}
+
+// BoundToAny reports whether f is bound by parsed VM or interface ID to any of
+// the given IDs.
+func (f FloatingIP) BoundToAny(ids ...string) bool {
+	vmID, vmSt := f.BoundVM()
+	ifID, ok := f.parseInterfaceID()
+	if vmSt == RefUnknown || !ok {
+		return false
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if (vmSt == RefID && projectscope.SameResourceID(vmID, id)) || projectscope.SameResourceID(ifID, id) {
+			return true
+		}
+	}
+	return false
+}
+
+// BoundToOtherVM reports whether f explicitly names a different VM than vmID.
+func (f FloatingIP) BoundToOtherVM(vmID string) bool {
+	vmID = strings.TrimSpace(vmID)
+	bound, st := f.BoundVM()
+	return vmID != "" && st == RefID && !projectscope.SameResourceID(bound, vmID)
 }
 
 // Bound reports an address the answer binds to a VM or its interface.

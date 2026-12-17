@@ -175,11 +175,26 @@ func New(factory EngineFactory, version string) *Server {
 	// The tools live in internal/tools, shared with the CLI; this package is
 	// only the transport.
 	for _, t := range s.reg.Tools() {
+		omitRepeatedLabels(t.InputSchema)
 		s.tools = append(s.tools, Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema,
 			Annotations: annotations(t)})
 		s.handlers[t.Name] = toolHandler(t.Handler)
 	}
 	return s
+}
+
+// Omit descriptions that just spell out the property name in tools/list.
+// The server owns its registry's schema maps, including later additions
+// for project-bound calls. CLI registries keep their help labels.
+func omitRepeatedLabels(schema map[string]any) {
+	props, _ := schema["properties"].(map[string]any)
+	for key, raw := range props {
+		prop, _ := raw.(map[string]any)
+		desc, _ := prop["description"].(string)
+		if strings.EqualFold(desc, strings.ReplaceAll(key, "_", " ")) {
+			delete(prop, "description")
+		}
+	}
 }
 
 // SetConfigNote sets what every tools/call answer carries as

@@ -2434,21 +2434,46 @@ func findVMByID(ctx context.Context, cloud provision.CloudAPI, projectID, vmID s
 	return nil, nil
 }
 
-// findVMByName looks the plan's VM up in its project. GET /vms without a
-// project_id returns no VMs (.github/review-context/cloudru-api.md), so the
-// adoption that a retry of deploy_apply promises never happened and the
-// retry created a second VM (QA H5).
+// findVMByName looks the plan's VM up in its project using a strict complete
+// list. Malformed live rows (missing ID or name) or multiple live VMs sharing
+// the same name return an error so deploy_apply never picks an arbitrary first
+// match or creates a duplicate.
 func findVMByName(ctx context.Context, cloud provision.CloudAPI, projectID, name string) (*provision.VM, error) {
-	vms, err := cloud.ListVMsInProject(ctx, projectID)
+	vms, err := cloud.ListVMsInProject(provision.WithCompleteList(ctx), projectID)
 	if err != nil {
 		return nil, err
 	}
+	var match *provision.VM
+	seenIDs := make(map[string]bool, len(vms))
 	for _, v := range vms {
+		if v == nil {
+			return nil, errors.New(i18n.T("incomplete VM list: nil entry", "неполный список ВМ: пустая запись"))
+		}
+		if !v.MatchesProject(projectID) {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(v.Status)) {
+		case "DELETED", "ERASED":
+			continue
+		}
+		cleanID, idOK := projectscope.ValidResourceID(v.ID)
+		_, nameOK := projectscope.ValidResourceID(v.Name)
+		if !idOK || !nameOK {
+			return nil, errors.New(i18n.T("incomplete VM list: a VM row is missing id or name", "неполный список ВМ: у строки ВМ отсутствует id или name"))
+		}
+		idKey := projectscope.CanonicalResourceIDKey(cleanID)
+		if seenIDs[idKey] {
+			return nil, errors.New(i18n.Tf("incomplete VM list: duplicate VM id %q in project %s", "неполный список ВМ: дублирующийся id ВМ %q в проекте %s", cleanID, projectID))
+		}
+		seenIDs[idKey] = true
 		if v.Name == name {
-			return v, nil
+			if match != nil {
+				return nil, errors.New(i18n.Tf("multiple VMs named %q exist in project %s; cannot uniquely identify the target", "найдено несколько ВМ с именем %q в проекте %s; невозможно однозначно определить цель", name, projectID))
+			}
+			match = v
 		}
 	}
-	return nil, nil
+	return match, nil
 }
 
 func sshString(login, ip string) string {

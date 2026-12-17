@@ -38,11 +38,6 @@ type VMBindingResult struct {
 	ContradictoryIDs  []string
 }
 
-func sameCanonicalID(a, b string) bool {
-	ca := projectscope.Canonical(a)
-	return ca != "" && ca == projectscope.Canonical(b)
-}
-
 func containsCanonicalID(ids []string, target string) bool {
 	want := projectscope.Canonical(target)
 	if want == "" {
@@ -69,7 +64,7 @@ func ValidateVMDetail(detail *provision.VMDetail, targetVMID string) error {
 // ValidateVMID checks the ID returned by either VM read before using the
 // response for a status check, consent or floating IP assignment.
 func ValidateVMID(id, targetVMID string) error {
-	if id == "" || targetVMID == "" || sameCanonicalID(id, targetVMID) {
+	if id == "" || targetVMID == "" || sameID(id, targetVMID) {
 		return nil
 	}
 	return &AmbiguousBindingError{
@@ -161,7 +156,7 @@ func CardSelfContradictsVM(f *provision.FloatingIP, vmID string, ifaceIDs []stri
 	}
 	if vmID != "" {
 		for _, id := range refs.VMIDs {
-			if !sameCanonicalID(id, vmID) {
+			if !sameID(id, vmID) {
 				return true
 			}
 		}
@@ -195,7 +190,7 @@ func CardBoundToTargetVM(f *provision.FloatingIP, vmID string, ifaceIDs []string
 	}
 	if vmID != "" {
 		for _, id := range refs.VMIDs {
-			if !sameCanonicalID(id, vmID) {
+			if !sameID(id, vmID) {
 				return false
 			}
 		}
@@ -273,8 +268,8 @@ func (r VMBindingResult) NestedCard(in provision.VMInterface, vmID string,
 	check := func(card *provision.FloatingIP) (*provision.FloatingIP, error) {
 		// Two different interfaces on this VM cannot both host the same IP.
 		ifaceID := card.BoundInterfaceID()
-		if (nested.ID != "" && !sameCanonicalID(card.ID, nested.ID)) || r.CardSelfContradicts(card, vmID) ||
-			(in.ID != "" && ifaceID != "" && !sameCanonicalID(ifaceID, in.ID) && r.CardBoundToTarget(card, vmID)) {
+		if (nested.ID != "" && !sameID(card.ID, nested.ID)) || r.CardSelfContradicts(card, vmID) ||
+			(in.ID != "" && ifaceID != "" && !sameID(ifaceID, in.ID) && r.CardBoundToTarget(card, vmID)) {
 			return nil, CardContradictionErr(card, vmID)
 		}
 		return card, nil
@@ -299,8 +294,8 @@ func (r VMBindingResult) NestedCard(in provision.VMInterface, vmID string,
 		if card == nil || card.ID == "" {
 			continue
 		}
-		if sameCanonicalID(card.ID, nested.ID) || (nested.ID == "" && nested.IPAddress != "" &&
-			card.IPAddress == nested.IPAddress && card.BoundToAny(vmID, in.ID)) {
+		if sameID(card.ID, nested.ID) || (nested.ID == "" && nested.IPAddress != "" &&
+			card.IPAddress == nested.IPAddress && card.OwnerRefs().ReferencesAny(vmID, in.ID)) {
 			return check(card)
 		}
 	}
@@ -552,9 +547,9 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 	var candidates []VMAttachedFIP
 	addCandidate := func(c VMAttachedFIP) {
 		for i := range candidates {
-			sameID := c.ID != "" && candidates[i].ID != "" && sameCanonicalID(c.ID, candidates[i].ID)
+			sameResource := sameID(c.ID, candidates[i].ID)
 			sameIP := (c.ID == "" || candidates[i].ID == "") && c.IPAddress != "" && candidates[i].IPAddress != "" && c.IPAddress == candidates[i].IPAddress
-			if sameID || sameIP {
+			if sameResource || sameIP {
 				if candidates[i].ID == "" {
 					candidates[i].ID = c.ID
 				}
@@ -577,16 +572,16 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 		if f == nil {
 			continue
 		}
-		if f.ID != "" && contradictory[projectscope.Canonical(f.ID)] && f.BoundToAny(matchIDs...) {
+		if !f.OwnerRefs().ReferencesAny(matchIDs...) {
+			continue
+		}
+		if f.ID != "" && contradictory[projectscope.Canonical(f.ID)] {
 			res.Inconsistent = true
 			res.Ambiguous = true
 			addAmbiguousID(f.ID)
 			continue
 		}
 		if !stateUsableForVM(f.EffectiveState()) {
-			continue
-		}
-		if !f.BoundToAny(matchIDs...) {
 			continue
 		}
 		if res.CardSelfContradicts(f, vmID) {

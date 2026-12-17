@@ -69,7 +69,7 @@ func TestProjectRecords_InFlightAtPublication(t *testing.T) {
 	release := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := openRecord(dir, Intent{ProjectID: "a", PID: os.Getpid(), Counts: true}, func(in Intent) error {
+		_, err := openRecord(dir, Intent{Tool: "disk_create", ProjectID: "a", PID: os.Getpid(), Counts: true}, func(in Intent) error {
 			err := write(in)
 			published <- in
 			<-release
@@ -88,7 +88,7 @@ func TestProjectRecords_InFlightAtPublication(t *testing.T) {
 		t.Fatalf("newly published unsent file was treated as abandoned: %+v", pending)
 	}
 	var failed Intent
-	if _, err := openRecord(dir, Intent{PID: os.Getpid()}, func(in Intent) error { failed = in; return os.ErrPermission }); err == nil || failed.OpenedHere() {
+	if _, err := openRecord(dir, Intent{Tool: "disk_create", PID: os.Getpid()}, func(in Intent) error { failed = in; return os.ErrPermission }); err == nil || failed.OpenedHere() {
 		t.Fatal("failed publication left an active record")
 	}
 }
