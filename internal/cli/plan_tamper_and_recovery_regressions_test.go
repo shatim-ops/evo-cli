@@ -27,9 +27,14 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 	"github.com/shatim-ops/evo-cli/internal/verify"
 )
+
+func isCreateVMRequest(r *http.Request) bool {
+	return r.Method == http.MethodPost && (r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms")
+}
 
 type tamperOnPromptReader struct {
 	once   sync.Once
@@ -102,7 +107,7 @@ func TestDeployApply_TamperedPlanAfterPreviewRejectedAcrossSurfaces(t *testing.T
 				w.rt.extra = func(r *http.Request) (*http.Response, error) {
 					if r.URL.Host == "compute.api.cloud.ru" {
 						switch {
-						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+						case isCreateVMRequest(r):
 							postVMs.Add(1)
 							return consentJSON(http.StatusOK, `{"id":"00000000-0000-4000-8000-00000000d901","name":"web-tampered","state":"running"}`), nil
 						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
@@ -197,6 +202,37 @@ func TestDeployApply_TamperedPlanAfterPreviewRejectedAcrossSurfaces(t *testing.T
 			})
 		}
 	}
+
+	t.Run("create_vm_counter_positive_control", func(t *testing.T) {
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+
+		var postVMs atomic.Int32
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "compute.api.cloud.ru" && isCreateVMRequest(r) {
+				postVMs.Add(1)
+				return consentJSON(http.StatusOK, `[{"id":"00000000-0000-4000-8000-00000000d900","name":"web-control","state":"running"}]`), nil
+			}
+			return world(r)
+		}
+
+		eng, err := toolEngine(map[string]any{})
+		if err != nil {
+			t.Fatalf("toolEngine: %v", err)
+		}
+		eng.Cloud.SetToken("test-token")
+		vm, err := eng.Cloud.CreateVM(context.Background(), provision.CreateVMRequest{
+			ProjectID: pvProject,
+			Name:      "web-control",
+		})
+		if err != nil || vm == nil || vm.ID != "00000000-0000-4000-8000-00000000d900" {
+			t.Fatalf("CreateVM positive control = (%+v, %v), want created VM", vm, err)
+		}
+		if postVMs.Load() != 1 {
+			t.Fatalf("CreateVM counter = %d, want 1", postVMs.Load())
+		}
+	})
 }
 
 func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing.T) {
@@ -223,6 +259,11 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 		"compute_503",
 		"compute_timeout",
 		"compute_404",
+		"vm_card_empty_object",
+		"vm_card_null",
+		"vm_card_missing_id",
+		"vm_card_missing_interfaces",
+		"vm_card_empty_interfaces",
 		"fip_503",
 		"fip_timeout",
 		"fip_404",
@@ -288,6 +329,16 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 								return nil, context.DeadlineExceeded
 							case "compute_404":
 								return consentJSON(http.StatusNotFound, `{"message":"vm not found"}`), nil
+							case "vm_card_empty_object":
+								return consentJSON(http.StatusOK, `{}`), nil
+							case "vm_card_null":
+								return consentJSON(http.StatusOK, `null`), nil
+							case "vm_card_missing_id":
+								return consentJSON(http.StatusOK, `{"name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceUUID+`","name":"eth0","primary":true,"state":"created","ip_address":"10.0.0.11","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+staleIP+`","state":"in_use"}}]}`), nil
+							case "vm_card_missing_interfaces":
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"}}`), nil
+							case "vm_card_empty_interfaces":
+								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[]}`), nil
 							case "fip_503", "fip_timeout", "fip_404":
 								// Return matching IP on VM card so the FIP read itself is exercised.
 								return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceUUID+`","name":"eth0","primary":true,"state":"created","ip_address":"10.0.0.11","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+staleIP+`","state":"in_use"}}]}`), nil
@@ -295,6 +346,9 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 							return consentJSON(http.StatusOK, `{"id":"`+vmUUID+`","name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceUUID+`","name":"eth0","primary":true,"state":"created","ip_address":"10.0.0.11","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+ip+`","state":"in_use"}}]}`), nil
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
 							switch vf {
+							case "vm_card_empty_object", "vm_card_null", "vm_card_missing_id", "vm_card_missing_interfaces", "vm_card_empty_interfaces":
+								// Return matching IP on FIP so only the VM card validation can reject verify.
+								return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","name":"fip-web","ip_address":"`+staleIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceUUID+`"}}`), nil
 							case "fip_503":
 								return consentJSON(http.StatusServiceUnavailable, `{"message":"fip unavailable"}`), nil
 							case "fip_timeout":
@@ -434,6 +488,117 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 			})
 		}
 	}
+
+	t.Run("positive_complete_vm_card_probes_once", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen loopback: %v", err)
+		}
+		defer ln.Close()
+		var dialed atomic.Int32
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				dialed.Add(1)
+				_ = c.Close()
+			}
+		}()
+		port := ln.Addr().(*net.TCPAddr).Port
+
+		w, _ := withJSONWorld(t)
+		unwrapJSONWorldCloud(t)
+		t.Setenv("EVO_LANG", i18n.EN)
+		i18n.SetLang(i18n.EN)
+
+		composeFile := w.dir + "/docker-compose.yml"
+		writeFile(t, composeFile, "services:\n  web:\n    image: nginx:1.27\n    ports:\n      - \""+strconv.Itoa(port)+":80\"\n")
+
+		world := w.rt.extra
+		w.rt.extra = func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == net.JoinHostPort(staleIP, strconv.Itoa(port)) {
+				return consentJSON(http.StatusOK, `{"status":"ok"}`), nil
+			}
+			if r.URL.Host == "iam.api.cloud.ru" && r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/token" {
+				return consentJSON(http.StatusOK, `{"access_token":"test-token","expires_in":3600}`), nil
+			}
+			if r.URL.Host == "compute.api.cloud.ru" {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
+					return consentJSON(http.StatusOK, `{"id":"`+strings.ToUpper(vmUUID)+`","name":"evo-app","state":"running","availability_zone":{"id":"`+pvZone+`"},"interfaces":[{"id":"`+ifaceUUID+`","name":"eth0","primary":true,"state":"created","ip_address":"10.0.0.11","floating_ip_id":"`+fipUUID+`","floating_ip":{"id":"`+fipUUID+`","ip_address":"`+staleIP+`","state":"in_use"}}]}`), nil
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/floating-ips/"+fipUUID:
+					return consentJSON(http.StatusOK, `{"id":"`+fipUUID+`","name":"fip-web","ip_address":"`+staleIP+`","state":"in_use","vm":{"id":"`+vmUUID+`"},"interface":{"id":"`+ifaceUUID+`"}}`), nil
+				}
+			}
+			return world(r)
+		}
+
+		now := time.Now().Add(-time.Minute)
+		sf := &state.File{Version: state.CurrentVersion}
+		sf.UpsertDeployment(state.DeploymentRecord{
+			ID:                    vmUUID,
+			VMID:                  vmUUID,
+			VMName:                "evo-app",
+			VMIP:                  staleIP,
+			FloatingIPID:          fipUUID,
+			ProjectID:             pvProject,
+			SecurityGroupID:       "sg-1",
+			SSHUser:               "user1",
+			SSHHostKeyFingerprint: "SHA256:known",
+			Status:                "running",
+			ComposePath:           composeFile,
+			ExposedPorts:          []int{port},
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		})
+		statePath := state.DefaultPath(w.dir)
+		if err := state.Write(statePath, sf); err != nil {
+			t.Fatal(err)
+		}
+		stateBeforeVerify, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatalf("read state before verify: %v", err)
+		}
+
+		eng, err := toolEngine(map[string]any{})
+		if err != nil {
+			t.Fatalf("toolEngine: %v", err)
+		}
+		var probeCalls atomic.Int32
+		eng.Probe = func(_ context.Context, _ string, ports []int, _ time.Duration) []verify.ProbeResult {
+			probeCalls.Add(1)
+			res := make([]verify.ProbeResult, len(ports))
+			for i, p := range ports {
+				res[i] = verify.ProbeResult{Port: p, Healthy: true, Protocol: "tcp"}
+			}
+			return res
+		}
+		if verr := eng.Verify(context.Background()); verr != nil {
+			t.Fatalf("eng.Verify positive control err = %v, want nil", verr)
+		}
+		if probeCalls.Load() != 1 {
+			t.Fatalf("eng.Verify positive control Probe calls = %d, want 1", probeCalls.Load())
+		}
+
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "verify", "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("CLI verify --json positive control want exit 0, got exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if dialed.Load() == 0 {
+			t.Fatalf("CLI verify positive control dialed loopback %d times, want >= 1", dialed.Load())
+		}
+
+		stateAfterVerify, err := os.ReadFile(statePath)
+		if err != nil {
+			t.Fatalf("read state after verify: %v", err)
+		}
+		if !bytes.Equal(stateBeforeVerify, stateAfterVerify) {
+			t.Fatalf("state.json mutated during positive verify:\nbefore=%s\nafter=%s", stateBeforeVerify, stateAfterVerify)
+		}
+	})
 }
 
 func TestProvision_WaitFalseRetriesPreserveExpectedVMIPAndRejectMismatch(t *testing.T) {
@@ -467,7 +632,7 @@ func TestProvision_WaitFalseRetriesPreserveExpectedVMIPAndRejectMismatch(t *test
 					st := vmState
 					mu.Unlock()
 					switch {
-					case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+					case isCreateVMRequest(r):
 						postVMs.Add(1)
 						return consentJSON(http.StatusInternalServerError, `{"error":"must not create duplicate VM"}`), nil
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
@@ -633,7 +798,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 				w.rt.extra = func(r *http.Request) (*http.Response, error) {
 					if r.URL.Host == "compute.api.cloud.ru" {
 						switch {
-						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+						case isCreateVMRequest(r):
 							postVMs.Add(1)
 							return consentJSON(http.StatusOK, `{"id":"00000000-0000-4000-8000-00000000d911","name":"web-pin","state":"running"}`), nil
 						case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
@@ -655,7 +820,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 					if err != nil {
 						t.Fatalf("expected durable per-plan preview pin at %s: %v", pinPath, err)
 					}
-					if info.Mode().Perm() != 0o600 {
+					if config.PermissionsEnforced() && info.Mode().Perm() != 0o600 {
 						t.Fatalf("preview pin mode = %04o, want 0600", info.Mode().Perm())
 					}
 					switch fault {
@@ -746,7 +911,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == "compute.api.cloud.ru" {
 				switch {
-				case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/vms" || r.URL.Path == "/api/v1.1/vms"):
+				case isCreateVMRequest(r):
 					postVMs.Add(1)
 					return consentJSON(http.StatusOK, `{"id":"00000000-0000-4000-8000-00000000d922","name":"evo-app","state":"running"}`), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
@@ -821,7 +986,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 		w.rt.extra = func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == "compute.api.cloud.ru" {
 				switch {
-				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/vms":
+				case isCreateVMRequest(r):
 					postVMs.Add(1)
 					return consentJSON(http.StatusOK, `{"id":"00000000-0000-4000-8000-00000000d933","name":"web-par","state":"running"}`), nil
 				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/floating-ips":
