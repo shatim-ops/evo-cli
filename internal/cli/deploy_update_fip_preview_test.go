@@ -32,7 +32,7 @@ func (c hostileFIPListCloud) ListFloatingIPs(context.Context, string) ([]*provis
 	return c.fips, nil
 }
 
-// MEDIUM 4: On a deploy update for a VM without a public IP whose cloud
+// On a deploy update for a VM without a public IP whose cloud
 // floating IP name contains a newline, the same update preview must:
 //   - render the escaped name (via PreviewText, no raw injected line) in human CLI;
 //   - include floating_ip_name and mark it in _untrusted in CLI --json;

@@ -920,6 +920,7 @@ const (
 type previewSigEntry struct {
 	key       string
 	sig       string
+	token     string
 	stateless bool
 	expiresAt time.Time
 	lastUsed  time.Time
@@ -929,6 +930,7 @@ type previewTokenEntry struct {
 	key            string
 	sig            string
 	nonce          string
+	statelessKey   string
 	statelessUntil time.Time
 	scopes         map[string]time.Time
 	expiresAt      time.Time
@@ -1217,6 +1219,7 @@ func (r *Registry) storePreviewSig(ctx context.Context, key, sig string, resetSt
 	r.previewSigs[fullKey] = previewSigEntry{
 		key:       key,
 		sig:       sig,
+		token:     token,
 		stateless: stateless,
 		expiresAt: exp,
 		lastUsed:  now,
@@ -1247,6 +1250,7 @@ func (r *Registry) storePreviewSig(ctx context.Context, key, sig string, resetSt
 		e.nonce = nonce
 	}
 	if stateless {
+		e.statelessKey = fullKey
 		e.statelessUntil = exp
 	} else {
 		if e.scopes == nil {
@@ -1320,6 +1324,7 @@ func (r *Registry) rememberPreviewToken(ctx context.Context, key, sig, token, no
 	r.previewSigs[fullKey] = previewSigEntry{
 		key:       key,
 		sig:       sig,
+		token:     token,
 		stateless: stateless,
 		expiresAt: exp,
 		lastUsed:  now,
@@ -1348,6 +1353,7 @@ func (r *Registry) rememberPreviewToken(ctx context.Context, key, sig, token, no
 		}
 	}
 	if stateless {
+		e.statelessKey = fullKey
 		e.statelessUntil = exp
 	} else {
 		if e.scopes == nil {
@@ -1472,11 +1478,12 @@ func (r *Registry) forgetPreviewToken(ctx context.Context, key, token string) {
 		stateless := isStatelessScope(scope)
 		tokKey := previewTokenMapKey(key, token)
 		r.previewMu.Lock()
-		var consumedSig string
+		var consumedStatelessKey string
 		if e, ok := r.previewTokens[tokKey]; ok {
-			consumedSig = e.sig
+			consumedStatelessKey = e.statelessKey
 			if stateless {
 				e.statelessUntil = time.Time{}
+				e.statelessKey = ""
 			} else {
 				delete(e.scopes, scope)
 			}
@@ -1487,9 +1494,11 @@ func (r *Registry) forgetPreviewToken(ctx context.Context, key, token string) {
 			}
 		}
 		if stateless {
-			if consumedSig != "" {
+			if consumedStatelessKey != "" {
+				delete(r.previewSigs, consumedStatelessKey)
+			} else {
 				for k, se := range r.previewSigs {
-					if se.stateless && se.key == key && se.sig == consumedSig {
+					if se.stateless && se.key == key && se.token == token {
 						delete(r.previewSigs, k)
 					}
 				}
@@ -1498,6 +1507,31 @@ func (r *Registry) forgetPreviewToken(ctx context.Context, key, token string) {
 			fullKey := scopedPreviewKey(ctx, key)
 			delete(r.previewSigs, fullKey)
 			delete(r.previewStale, fullKey)
+		}
+		r.previewMu.Unlock()
+		return
+	}
+	scope := clientScope(ctx)
+	if isStatelessScope(scope) {
+		r.previewMu.Lock()
+		var oldestKey string
+		var oldestTime time.Time
+		remaining := 0
+		for k, se := range r.previewSigs {
+			if !se.stateless || se.key != key {
+				continue
+			}
+			remaining++
+			if oldestKey == "" || se.lastUsed.Before(oldestTime) {
+				oldestKey, oldestTime = k, se.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			delete(r.previewSigs, oldestKey)
+			remaining--
+		}
+		if remaining == 0 {
+			delete(r.previewStale, statelessStaleKey(key))
 		}
 		r.previewMu.Unlock()
 		return

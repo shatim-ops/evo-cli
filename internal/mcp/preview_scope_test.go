@@ -40,7 +40,7 @@ func (c *interleavingFIPCloud) CreateFloatingIP(ctx context.Context, req provisi
 	return c.provisionCloud.CreateFloatingIP(ctx, req)
 }
 
-// MEDIUM 3: Two interleaving HTTP MCP sessions sharing one Registry keep their
+// Two interleaving HTTP MCP sessions sharing one Registry keep their
 // last preview signatures isolated: Client B previewing an updated floating IP
 // name must not overwrite Client A's remembered preview signature.
 func TestHTTP_InterleavingClientsPreviewSigIsolated(t *testing.T) {
@@ -395,4 +395,153 @@ func TestHTTP_StatelessClientsIsolatedAndExpiredPreviewReconfirms(t *testing.T) 
 			t.Fatalf("created FIPs = %v, want [%s]", created, nextName)
 		}
 	})
+
+	t.Run("stateless_identical_preview_confirm_preserves_peer_and_next_args", func(t *testing.T) {
+		cloud := &statelessUnnamedCloud{}
+		srv := provisionServer(t, cloud)
+		h := NewHTTPHandler(srv, HTTPOptions{BearerToken: testToken})
+		ts := httptest.NewServer(h)
+		t.Cleanup(func() {
+			h.Close()
+			ts.Close()
+		})
+
+		ownerMeta := map[string]any{"public_key": provisionOwnerKey}
+		baseFIP := provision.DefaultBootFIPName("evo-vm")
+		secondFIP := provision.DefaultBootFIPName("evo-vm-2")
+
+		// 1. Stateless Client A previews unnamed provision (wait=false) -> evo-vm + tokA.
+		prevA, rawA := callTool(t, ts, nil, 1, map[string]any{"wait": false, "image_metadata": ownerMeta})
+		tokA, _ := prevA["preview_token"].(string)
+		if prevA["status"] != "confirmation_required" || !strings.Contains(rawA, baseFIP) || tokA == "" {
+			t.Fatalf("stateless client A preview = %s, want confirmation_required with %q and preview_token", rawA, baseFIP)
+		}
+
+		// 2. Stateless Client B previews identical unnamed provision -> same (key, sig), distinct tokB.
+		prevB, rawB := callTool(t, ts, nil, 2, map[string]any{"wait": false, "image_metadata": ownerMeta})
+		tokB, _ := prevB["preview_token"].(string)
+		if prevB["status"] != "confirmation_required" || !strings.Contains(rawB, baseFIP) || tokB == "" || tokB == tokA {
+			t.Fatalf("stateless client B preview = %s, want confirmation_required with %q and distinct preview_token", rawB, baseFIP)
+		}
+
+		// 3. Client A confirms with tokA -> creates 1 VM (evo-vm) and 1 FIP, returns creating + next_args.
+		resA, rawResA := callTool(t, ts, nil, 3, map[string]any{"wait": false, "image_metadata": ownerMeta, "confirmed": true, "preview_token": tokA})
+		if resA["status"] != "creating" || resA["name"] != "evo-vm" {
+			t.Fatalf("stateless client A confirm = %s, want status=creating name=evo-vm", rawResA)
+		}
+		nextArgs, _ := resA["next_args"].(map[string]any)
+		if nextArgs == nil {
+			t.Fatalf("stateless client A creating response missing next_args: %s", rawResA)
+		}
+		cloud.mu.Lock()
+		vmAfterA, fipAfterA := cloud.vmCreates, cloud.fipCreates
+		cloud.mu.Unlock()
+		if vmAfterA != 1 || fipAfterA != 1 {
+			t.Fatalf("writes after client A = (vm=%d, fip=%d), want (1, 1)", vmAfterA, fipAfterA)
+		}
+
+		// 4. Client A's VM becomes active and Client A finishes it via next_args
+		// over stateless HTTP -> succeeds with 0 extra VM/FIP creates, and evo-vm
+		// is now a provisioned VM in the cloud list (so next unnamed is evo-vm-2).
+		cloud.setFirstVMActive()
+		finishA, rawFinishA := callTool(t, ts, nil, 4, nextArgs)
+		if finishA["status"] == "confirmation_required" || finishA["status"] == "error" {
+			t.Fatalf("stateless client A next_args failed: %s", rawFinishA)
+		}
+		cloud.mu.Lock()
+		vmAfterFinishA, fipAfterFinishA := cloud.vmCreates, cloud.fipCreates
+		cloud.mu.Unlock()
+		if vmAfterFinishA != 1 || fipAfterFinishA != 1 {
+			t.Fatalf("client A next_args caused extra writes: vm=%d fip=%d, want (1, 1)", vmAfterFinishA, fipAfterFinishA)
+		}
+
+		// 5. Client B confirms WITHOUT preview_token -> must get confirmation_required for evo-vm-2, 0 extra writes.
+		driftNoTok, rawDriftNoTok := callTool(t, ts, nil, 5, map[string]any{"wait": false, "image_metadata": ownerMeta, "confirmed": true})
+		if driftNoTok["status"] != "confirmation_required" || !strings.Contains(rawDriftNoTok, "evo-vm-2") || !strings.Contains(rawDriftNoTok, secondFIP) {
+			t.Fatalf("stateless client B untokenized confirm = %s, want confirmation_required for evo-vm-2/%s", rawDriftNoTok, secondFIP)
+		}
+
+		// 6. Client B confirms WITH its stale tokB -> must get confirmation_required for evo-vm-2, 0 extra writes.
+		driftTokB, rawDriftTokB := callTool(t, ts, nil, 6, map[string]any{"wait": false, "image_metadata": ownerMeta, "confirmed": true, "preview_token": tokB})
+		if driftTokB["status"] != "confirmation_required" || !strings.Contains(rawDriftTokB, "evo-vm-2") || !strings.Contains(rawDriftTokB, secondFIP) {
+			t.Fatalf("stateless client B stale tokB confirm = %s, want confirmation_required for evo-vm-2/%s", rawDriftTokB, secondFIP)
+		}
+
+		cloud.mu.Lock()
+		vmFinal, fipFinal := cloud.vmCreates, cloud.fipCreates
+		cloud.mu.Unlock()
+		if vmFinal != 1 || fipFinal != 1 {
+			t.Fatalf("client B stale confirms caused extra writes: vm=%d fip=%d, want (1, 1)", vmFinal, fipFinal)
+		}
+	})
+}
+
+type statelessUnnamedCloud struct {
+	provisionCloud
+	listMu sync.Mutex
+	vms    []*provision.VM
+	fips   []*provision.FloatingIP
+}
+
+func (c *statelessUnnamedCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	f, err := c.provisionCloud.CreateFloatingIP(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	f.Name = req.Name
+	c.listMu.Lock()
+	c.fips = append(c.fips, f)
+	c.listMu.Unlock()
+	return f, nil
+}
+
+func (c *statelessUnnamedCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+	c.listMu.Lock()
+	defer c.listMu.Unlock()
+	out := make([]*provision.FloatingIP, len(c.fips))
+	copy(out, c.fips)
+	return out, nil
+}
+
+func (c *statelessUnnamedCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+	vm, err := c.provisionCloud.CreateVM(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	vm.Name = req.Name
+	c.listMu.Lock()
+	c.vms = append(c.vms, &provision.VM{ID: vm.ID, Name: vm.Name, Status: "creating"})
+	c.listMu.Unlock()
+	return vm, nil
+}
+
+func (c *statelessUnnamedCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	c.listMu.Lock()
+	defer c.listMu.Unlock()
+	out := make([]*provision.VM, len(c.vms))
+	for i, v := range c.vms {
+		cp := *v
+		out[i] = &cp
+	}
+	return out, nil
+}
+
+func (c *statelessUnnamedCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
+	c.listMu.Lock()
+	defer c.listMu.Unlock()
+	for _, v := range c.vms {
+		if v.ID == id {
+			cp := *v
+			return &cp, nil
+		}
+	}
+	return &provision.VM{ID: id, Status: "active"}, nil
+}
+
+func (c *statelessUnnamedCloud) setFirstVMActive() {
+	c.listMu.Lock()
+	defer c.listMu.Unlock()
+	if len(c.vms) > 0 {
+		c.vms[0].Status = "active"
+	}
 }

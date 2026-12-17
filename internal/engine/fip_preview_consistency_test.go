@@ -267,3 +267,73 @@ func TestFloatingIPPreviewConsistency_FreeOwnAndForeign_RUAndEN(t *testing.T) {
 		})
 	}
 }
+
+type fipReadTimeoutCloud struct {
+	provision.CloudAPI
+	fip       *provision.FloatingIP
+	fipErr    error
+	detailErr error
+}
+
+func (c *fipReadTimeoutCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
+	if c.fipErr != nil {
+		return nil, c.fipErr
+	}
+	return c.fip, nil
+}
+
+func (c *fipReadTimeoutCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
+	if c.detailErr != nil {
+		return nil, c.detailErr
+	}
+	return &provision.VMDetail{}, nil
+}
+
+// When reading a recorded floating IP card or the VM interface fails/times out,
+// InspectVMFloatingIPWithBase must preserve the error and report Checked=false
+// without promising Reused=true or floating_ip_action="reuse".
+func TestInspectVMFloatingIP_ReadTimeoutMarksUnchecked(t *testing.T) {
+	const (
+		projectID = "00000000-0000-4000-8000-000000000001"
+		vmID      = "00000000-0000-4000-8000-0000000000a1"
+		fipID     = "00000000-0000-4000-8000-0000000000f1"
+		ifaceID   = "00000000-0000-4000-8000-0000000000b1"
+	)
+
+	t.Run("get_floating_ip_timeout", func(t *testing.T) {
+		eng := &Engine{Cloud: &fipReadTimeoutCloud{fipErr: context.DeadlineExceeded}}
+		got := eng.InspectVMFloatingIPWithBase(context.Background(), projectID, projectID, vmID, "web", fipID, "", nil)
+		if got.Checked {
+			t.Fatalf("Checked = true on GetFloatingIP timeout, want false (%+v)", got)
+		}
+		if got.Err == nil {
+			t.Fatalf("Err = nil on GetFloatingIP timeout, want non-nil (%+v)", got)
+		}
+		if got.Reused || got.PreviewAction() == "reuse" {
+			t.Fatalf("GetFloatingIP timeout promised reuse: %+v action=%q", got, got.PreviewAction())
+		}
+	})
+
+	t.Run("get_vm_detail_timeout", func(t *testing.T) {
+		eng := &Engine{Cloud: &fipReadTimeoutCloud{
+			fip: &provision.FloatingIP{
+				ID:        fipID,
+				Name:      "web-fip",
+				IPAddress: "203.0.113.55",
+				State:     "in_use",
+				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+			},
+			detailErr: context.DeadlineExceeded,
+		}}
+		got := eng.InspectVMFloatingIPWithBase(context.Background(), projectID, projectID, vmID, "web", fipID, "", nil)
+		if got.Checked {
+			t.Fatalf("Checked = true on GetVMDetail timeout, want false (%+v)", got)
+		}
+		if got.Err == nil {
+			t.Fatalf("Err = nil on GetVMDetail timeout, want non-nil (%+v)", got)
+		}
+		if got.Reused || got.PreviewAction() == "reuse" {
+			t.Fatalf("GetVMDetail timeout promised reuse: %+v action=%q", got, got.PreviewAction())
+		}
+	})
+}

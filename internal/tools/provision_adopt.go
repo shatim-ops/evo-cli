@@ -127,15 +127,22 @@ func provisionCreating(args map[string]any, vmID, vmName, vmStatus string, acces
 	repeat["confirmed"] = true
 	// The consent goes on for this VM and no other (continuedVM, D102).
 	repeat[continuedVMArg] = vmID
+	noPublicIP, _ := args["no_public_ip"].(bool)
+	nextText := i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
+		"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
+		vmName, vmID, warning)
+	if noPublicIP {
+		nextText = i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
+			"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
+			vmName, vmID, warning)
+	}
 	out := map[string]any{
 		"status":      "creating",
 		"vm_id":       vmID,
 		"vm_status":   vmStatus,
 		"name":        vmName,
 		"elapsed_sec": elapsedSec,
-		"next": i18n.Tf("The VM is still being created. Call provision again with next_args (name %s, confirmed=true, vm_id) from the same folder: it adopts this VM (no second one), waits and finishes it (public IP, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.%s",
-			"ВМ ещё создаётся. Повторите evo vm create %s с --vm-id %[2]s из той же папки: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.%[3]s",
-			vmName, vmID, warning),
+		"next":        nextText,
 	}
 	nextStep(out, "provision", repeat)
 	out["next"] = out["next"].(string) + access.note()

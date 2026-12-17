@@ -26,12 +26,63 @@ type VMAttachedFIP struct {
 // VMBindingResult summarizes floating IP bindings observed for a VM across
 // both VMDetail interfaces and the project's floating IP list.
 type VMBindingResult struct {
-	PrimaryIfaceID string
-	IfaceIDs       []string
-	Attached       *VMAttachedFIP
-	Ambiguous      bool
-	AmbiguousIDs   []string
-	Conflict       bool
+	PrimaryIfaceID   string
+	IfaceIDs         []string
+	Attached         *VMAttachedFIP
+	Ambiguous        bool
+	AmbiguousIDs     []string
+	Conflict         bool
+	Inconsistent     bool
+	ContradictoryIDs []string
+}
+
+// CheckTrackedIDs marks r as ambiguous and inconsistent when any of the
+// tracked floating IP IDs (recorded, attach, pending, or receipt IDs)
+// appeared with contradictory duplicate entries in the project's FIP list.
+func (r *VMBindingResult) CheckTrackedIDs(ids ...string) {
+	if r == nil || len(r.ContradictoryIDs) == 0 {
+		return
+	}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if slices.Contains(r.ContradictoryIDs, id) {
+			r.Ambiguous = true
+			r.Inconsistent = true
+			if !slices.Contains(r.AmbiguousIDs, id) {
+				r.AmbiguousIDs = append(r.AmbiguousIDs, id)
+			}
+		}
+	}
+}
+
+// CardSelfContradictsVM reports whether a single floating IP card claims
+// attachment to vmID (or one of its interfaces in matchIDs) while
+// simultaneously naming a NAT gateway or a different VM ID.
+func CardSelfContradictsVM(f *provision.FloatingIP, vmID string, matchIDs []string) bool {
+	if f == nil || !f.BoundToAny(matchIDs...) {
+		return false
+	}
+	return f.OnNATGateway() || (f.BoundVMID() != "" && vmID != "" && f.BoundVMID() != vmID)
+}
+
+func fipsContradict(a, b *provision.FloatingIP) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	stA := strings.ToLower(strings.TrimSpace(a.EffectiveState()))
+	stB := strings.ToLower(strings.TrimSpace(b.EffectiveState()))
+	if stA != stB || a.Available() != b.Available() || a.Bound() != b.Bound() || a.OnNATGateway() != b.OnNATGateway() {
+		return true
+	}
+	if a.BoundVMID() != b.BoundVMID() || a.BoundInterfaceID() != b.BoundInterfaceID() {
+		return true
+	}
+	if a.IPAddress != "" && b.IPAddress != "" && a.IPAddress != b.IPAddress {
+		return true
+	}
+	return false
 }
 
 // MatchIDs returns the VM UUID and all interface UUIDs belonging to the VM.
@@ -121,16 +172,33 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 	matchIDs := res.MatchIDs(vmID)
 
 	byID := make(map[string]*provision.FloatingIP, len(fips))
+	byIDAll := make(map[string][]*provision.FloatingIP, len(fips))
 	byIP := make(map[string][]*provision.FloatingIP, len(fips))
 	for _, f := range fips {
 		if f == nil {
 			continue
 		}
 		if f.ID != "" {
+			byIDAll[f.ID] = append(byIDAll[f.ID], f)
 			byID[f.ID] = f
 		}
 		if f.IPAddress != "" && !f.OnNATGateway() && stateUsableForVM(f.EffectiveState()) {
 			byIP[f.IPAddress] = append(byIP[f.IPAddress], f)
+		}
+	}
+	contradictory := make(map[string]bool)
+	for id, cards := range byIDAll {
+		for i := 1; i < len(cards); i++ {
+			if fipsContradict(cards[0], cards[i]) {
+				contradictory[id] = true
+				res.ContradictoryIDs = append(res.ContradictoryIDs, id)
+				break
+			}
+		}
+	}
+	addAmbiguousID := func(label string) {
+		if label != "" && !slices.Contains(res.AmbiguousIDs, label) {
+			res.AmbiguousIDs = append(res.AmbiguousIDs, label)
 		}
 	}
 
@@ -159,18 +227,26 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 	}
 
 	for _, f := range fips {
-		if f == nil || !stateUsableForVM(f.EffectiveState()) {
+		if f == nil {
+			continue
+		}
+		if f.ID != "" && contradictory[f.ID] && f.BoundToAny(matchIDs...) {
+			res.Inconsistent = true
+			res.Ambiguous = true
+			addAmbiguousID(f.ID)
+			continue
+		}
+		if !stateUsableForVM(f.EffectiveState()) {
 			continue
 		}
 		if !f.BoundToAny(matchIDs...) {
 			continue
 		}
-		if f.OnNATGateway() || (f.BoundVMID() != "" && vmID != "" && f.BoundVMID() != vmID) {
+		if CardSelfContradictsVM(f, vmID, matchIDs) {
 			res.Conflict = true
+			res.Inconsistent = true
 			res.Ambiguous = true
-			if label := firstNonEmptyStr(f.ID, f.IPAddress, f.Name); label != "" {
-				res.AmbiguousIDs = append(res.AmbiguousIDs, label)
-			}
+			addAmbiguousID(firstNonEmptyStr(f.ID, f.IPAddress, f.Name))
 			continue
 		}
 		addCandidate(VMAttachedFIP{
@@ -195,11 +271,20 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 				IPAddress: in.FloatingIP.IPAddress,
 			}
 			if cand.ID != "" {
+				if contradictory[cand.ID] {
+					res.Inconsistent = true
+					res.Ambiguous = true
+					addAmbiguousID(cand.ID)
+					continue
+				}
 				if card := byID[cand.ID]; card != nil {
 					if card.OnNATGateway() || (card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID) {
 						res.Conflict = true
+						if CardSelfContradictsVM(card, vmID, matchIDs) {
+							res.Inconsistent = true
+						}
 						res.Ambiguous = true
-						res.AmbiguousIDs = append(res.AmbiguousIDs, cand.ID)
+						addAmbiguousID(cand.ID)
 						continue
 					}
 					cand.Name = firstNonEmptyStr(cand.Name, card.Name)
@@ -209,18 +294,28 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 			} else if cand.IPAddress != "" {
 				matched := byIP[cand.IPAddress]
 				if len(matched) > 1 {
+					res.Inconsistent = true
 					res.Ambiguous = true
 					for _, card := range matched {
-						res.AmbiguousIDs = append(res.AmbiguousIDs, firstNonEmptyStr(card.ID, card.IPAddress))
+						addAmbiguousID(firstNonEmptyStr(card.ID, card.IPAddress))
 					}
 					continue
 				}
 				if len(matched) == 1 {
 					card := matched[0]
+					if card.ID != "" && contradictory[card.ID] {
+						res.Inconsistent = true
+						res.Ambiguous = true
+						addAmbiguousID(card.ID)
+						continue
+					}
 					if card.BoundVMID() != "" && vmID != "" && card.BoundVMID() != vmID {
 						res.Conflict = true
+						if CardSelfContradictsVM(card, vmID, matchIDs) {
+							res.Inconsistent = true
+						}
 						res.Ambiguous = true
-						res.AmbiguousIDs = append(res.AmbiguousIDs, firstNonEmptyStr(card.ID, card.IPAddress))
+						addAmbiguousID(firstNonEmptyStr(card.ID, card.IPAddress))
 						continue
 					}
 					cand.ID = card.ID
@@ -232,12 +327,13 @@ func ResolveVMBound(detail *provision.VMDetail, vmID string, fips []*provision.F
 		}
 	}
 
-	if res.Conflict || len(candidates) > 1 {
+	if res.Conflict || res.Inconsistent || len(candidates) > 1 {
 		res.Ambiguous = true
+		if len(candidates) > 1 {
+			res.Inconsistent = true
+		}
 		for _, c := range candidates {
-			if label := firstNonEmptyStr(c.ID, c.IPAddress, c.Name); label != "" && !slices.Contains(res.AmbiguousIDs, label) {
-				res.AmbiguousIDs = append(res.AmbiguousIDs, label)
-			}
+			addAmbiguousID(firstNonEmptyStr(c.ID, c.IPAddress, c.Name))
 		}
 		return res
 	}

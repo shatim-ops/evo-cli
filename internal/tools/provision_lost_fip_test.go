@@ -587,7 +587,7 @@ func TestProvision_UnnamedPreviewMatchesConfirmedAcrossSeconds(t *testing.T) {
 	}
 }
 
-// HIGH 2: deploy_apply picks the next free FIP name across receipts and
+// deploy_apply picks the next free FIP name across receipts and
 // occupied cloud addresses (skipping web-fip-r1 to web-fip-r2), and when an
 // unlisted 409 conflict happens after VM creation, keeps the saved plan and
 // returns an error so a retry adopts the VM and finishes the network step.
@@ -695,7 +695,7 @@ func TestDeployApply_OccupiedFallbackName_PicksNextFreeAndKeepsPlanOnLater409(t 
 	})
 }
 
-// MEDIUM 1: unnamed provision binds confirmation to the previewed VM/FIP names.
+// Unnamed provision binds confirmation to the previewed VM/FIP names.
 // If the previewed name is taken between preview and confirmed=true, the old
 // confirmation produces zero POSTs and returns an updated preview.
 func TestProvision_UnnamedConfirmBindsToPreviewedName(t *testing.T) {
@@ -752,7 +752,7 @@ func TestProvision_UnnamedConfirmBindsToPreviewedName(t *testing.T) {
 	}
 }
 
-// MEDIUM 2 (provision): continuing a recorded creating VM without a recorded
+// Provision: continuing a recorded creating VM without a recorded
 // floating IP includes floating_ip_name in preview matching the POST body.
 func TestProvision_ContinueCreatingVM_PreviewMatchesPostFloatingIPName(t *testing.T) {
 	c := findFaultCase(t, "provision")
@@ -803,7 +803,7 @@ func TestProvision_ContinueCreatingVM_PreviewMatchesPostFloatingIPName(t *testin
 	}
 }
 
-// MEDIUM 2 (deploy update): updating a recorded compose VM without a public IP
+// Deploy update: updating a recorded compose VM without a public IP
 // announces floating_ip_name in preview matching the name deploy sends.
 func TestDeploy_UpdateWithoutIP_PreviewShowsFloatingIPName(t *testing.T) {
 	dir := t.TempDir()
@@ -855,7 +855,7 @@ func TestDeploy_UpdateWithoutIP_PreviewShowsFloatingIPName(t *testing.T) {
 	}
 }
 
-// MEDIUM 3: deploy_apply preview and execution use the same target-VM,
+// deploy_apply preview and execution use the same target-VM,
 // interface, already-attached IP, AttachFIPID, and receipt rules.
 func TestDeployApply_PreviewMatchesApply_OldReceiptAttachedAndAttachFIPID(t *testing.T) {
 	t.Run("old_receipt_of_renamed_vm", func(t *testing.T) {
@@ -1013,7 +1013,7 @@ func TestDeployApply_PreviewMatchesApply_OldReceiptAttachedAndAttachFIPID(t *tes
 	})
 }
 
-// MEDIUM 4: unnamed provision skips a VM name held by a local creating record
+// Unnamed provision skips a VM name held by a local creating record
 // in another zone instead of picking the occupied name and failing with USAGE.
 type twoZoneProvisionCloud struct {
 	*faultCloud
@@ -1108,7 +1108,7 @@ func TestProvision_UnnamedSkipsCreatingVMInOtherZone(t *testing.T) {
 	}
 }
 
-// MEDIUM 5: first ListFloatingIPs times out during preview (marked unchecked),
+// First ListFloatingIPs times out during preview (marked unchecked),
 // second returns the base name occupied -> confirmed call re-asks with the
 // updated fallback name and sends zero POSTs.
 type flakyFIPListCloud struct {
@@ -1251,7 +1251,7 @@ func TestPreview_ListFloatingIPsTimeoutMarksUncheckedAndReconfirmsOnDrift(t *tes
 	})
 }
 
-// LOW 1: when Auth.Token fails during deploy_apply preview lookup, zero cloud
+// When Auth.Token fails during deploy_apply preview lookup, zero cloud
 // calls (including ListFloatingIPs) are made.
 type failingAuthProvider struct{}
 

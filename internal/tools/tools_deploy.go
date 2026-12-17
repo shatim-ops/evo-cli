@@ -648,8 +648,9 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	}
 	preview := engine.PlanPreview(plan)
 	var deployApplyAsk *floatingip.AskError
-	var previewKey, previewSig string
-	var previewDeferCheck bool
+	var previewKey, previewSig, previewAnchorSig string
+	var previewDeferCheck, previewRequireToken, previewChecked, savedApplied bool
+	var curFIP deployApplyFIPPlan
 	resumeVMID := stringArg(args, continuedVMArg)
 	if plan.Network.FloatingIP {
 		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, resumeVMID, false)
@@ -672,8 +673,10 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 					}
 					fip.Reused = saved.Reused
 					fip.Attached = saved.Attached || saved.FIPAction == "attached" || sigFIPAction(saved.Sig) == "attached"
+					fip.Foreign = saved.Foreign || saved.FIPAction == "foreign" || sigFIPAction(saved.Sig) == "foreign"
 					fip.OmitPreviewKey = saved.OmitPreviewKey || sigIsOmitPreviewKey(saved.Sig, saved.ID)
 					fip.Checked = true
+					savedApplied = true
 				}
 				if previewToken != "" && previewToken == saved.Token && validPreviewToken(saved.Token) &&
 					saved.Nonce != "" && saved.Token == previewTokenFor(previewKey, saved.Sig, saved.Nonce) {
@@ -682,6 +685,12 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 					s.rememberPreviewToken(ctx, previewKey, saved.Sig, saved.Token, saved.Nonce, saved.ExpiresAt)
 				} else if previewToken == "" && !c.Yes && !fip.Checked && !fip.OmitPreviewKey && saved.Name != "" {
 					applySaved()
+				} else if previewToken == "" && c.Yes && fip.Checked {
+					if saved.Sig != "" && saved.Sig != fip.sig() {
+						previewAnchorSig = saved.Sig
+					} else if saved.RequireToken {
+						previewRequireToken = true
+					}
 				}
 			}
 		}
@@ -713,6 +722,8 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			preview.Add("floating_ip_name_checked", false)
 		}
 		deployApplyAsk = fip.Ask
+		curFIP = fip
+		previewChecked = fip.Checked
 		previewSig = fip.sig()
 		previewDeferCheck = !fip.Checked
 	} else {
@@ -721,17 +732,21 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		previewKey = deployApplyPreviewKey(eng, plan)
 		previewToken := stringArg(args, "preview_token")
 		var tokenTargetVMID string
-		if c := callerOf(ctx); c != nil && previewToken != "" {
-			if saved, ok := deployplan.LoadFIPPreview(eng.StateDir, plan.PlanID, plan.ProjectID); ok {
-				if previewToken == saved.Token && validPreviewToken(saved.Token) &&
-					saved.Nonce != "" && saved.Token == previewTokenFor(previewKey, saved.Sig, saved.Nonce) {
-					savedVMID := firstNonEmptyStr(saved.TargetVMID, sigTargetVMID(saved.Sig))
+		var savedPrivate deployplan.FIPPreview
+		var hasSavedPrivate bool
+		if c := callerOf(ctx); c != nil {
+			savedPrivate, hasSavedPrivate = deployplan.LoadFIPPreview(eng.StateDir, plan.PlanID, plan.ProjectID)
+			if hasSavedPrivate && previewToken != "" {
+				if previewToken == savedPrivate.Token && validPreviewToken(savedPrivate.Token) &&
+					savedPrivate.Nonce != "" && savedPrivate.Token == previewTokenFor(previewKey, savedPrivate.Sig, savedPrivate.Nonce) {
+					savedVMID := firstNonEmptyStr(savedPrivate.TargetVMID, sigTargetVMID(savedPrivate.Sig))
 					tokenTargetVMID = savedVMID
 					if savedVMID != "" && (stringArg(args, continuedVMArg) == "" || stringArg(args, continuedVMArg) == savedVMID) {
 						resumeVMID = savedVMID
 					}
 					checked = true
-					s.rememberPreviewToken(ctx, previewKey, saved.Sig, saved.Token, saved.Nonce, saved.ExpiresAt)
+					savedApplied = true
+					s.rememberPreviewToken(ctx, previewKey, savedPrivate.Sig, savedPrivate.Token, savedPrivate.Nonce, savedPrivate.ExpiresAt)
 				}
 			}
 		}
@@ -756,8 +771,17 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 			}
 			resumeVMID = firstNonEmptyStr(resumeVMID, tokenTargetVMID)
 		}
-		previewSig = deployApplyFIPPlan{TargetVMID: resumeVMID, OmitPreviewKey: true}.sig()
+		curFIP = deployApplyFIPPlan{TargetVMID: resumeVMID, OmitPreviewKey: true}
+		previewChecked = checked
+		previewSig = curFIP.sig()
 		previewDeferCheck = !checked
+		if c := callerOf(ctx); c != nil && hasSavedPrivate && previewToken == "" && c.Yes && checked {
+			if savedPrivate.Sig != "" && savedPrivate.Sig != previewSig {
+				previewAnchorSig = savedPrivate.Sig
+			} else if savedPrivate.RequireToken {
+				previewRequireToken = true
+			}
+		}
 	}
 	preview.Add("ssh_public_key", describeVMKey(plan.PublicKey, !plan.CallerSSHKey && eng.SSHPubKey != "" && plan.PublicKey == eng.SSHPubKey))
 	if len(approvedKeys) > 0 {
@@ -786,12 +810,34 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 		previewChangedWarning = i18n.T("The target VM action changed since the previous preview. Review the updated preview and confirm again.",
 			"Действие для целевой ВМ изменилось после предыдущего превью. Проверьте обновлённое превью и подтвердите снова.")
 	}
+	if resumeVMID != "" && previewAnchorSig != "" && sigVMAction(previewAnchorSig) == "create" {
+		previewChangedWarning = vmActionChangeWarning(plan.Network.FloatingIP, plan.VM.Name, resumeVMID)
+	}
 	return &Plan{
 		Preview:               answer,
 		PreviewKey:            previewKey,
 		PreviewSig:            previewSig,
+		PreviewAnchorSig:      previewAnchorSig,
+		PreviewRequireToken:   previewRequireToken,
 		PreviewDeferCheck:     previewDeferCheck,
 		PreviewChangedWarning: previewChangedWarning,
+		OnPreviewIssued: func(ctx context.Context, tok string, previewChanged bool, out map[string]any) (string, bool) {
+			c := callerOf(ctx)
+			if c == nil || !previewChecked {
+				return "", false
+			}
+			if previewChanged {
+				if err := s.persistDeployApplyFIPPreviewWithRequire(ctx, eng, plan, curFIP, tok, true); err != nil {
+					return s.deployApplyFIPPreviewPersistError(plan, curFIP, resumeVMID, err), true
+				}
+				out["hint"] = deployApplyReconfirmCLIHint(plan.Network.FloatingIP, plan.PlanID, resumeVMID, curFIP.Name, tok)
+				return "", false
+			}
+			if !c.Yes && !c.DryRun && !savedApplied {
+				_ = s.persistDeployApplyFIPPreviewWithRequire(ctx, eng, plan, curFIP, tok, false)
+			}
+			return "", false
+		},
 		Execute: func(ctx context.Context) (string, bool) {
 			return s.applyWithPlanLock(ctx, args, eng, plan, approvedKeys, approvedFile, previewSig, previewDeferCheck)
 		},
@@ -938,7 +984,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			}
 			warning := fipSelectionChangeWarning(sigFIPName(expectedSig), fip.Name)
 			if sigVMAction(expectedSig) == "create" && resumeVMID != "" {
-				warning = vmActionChangeWarning(plan.VM.Name, resumeVMID)
+				warning = vmActionChangeWarning(plan.Network.FloatingIP, plan.VM.Name, resumeVMID)
 			}
 			out := map[string]any{
 				"status":     "confirmation_required",
@@ -983,7 +1029,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			out := map[string]any{
 				"status":     "confirmation_required",
 				"message":    deployApplyPreviewMessage(plan, resumeVMID),
-				"warning":    vmActionChangeWarning(plan.VM.Name, resumeVMID),
+				"warning":    vmActionChangeWarning(plan.Network.FloatingIP, plan.VM.Name, resumeVMID),
 				"plan_id":    plan.PlanID,
 				"expires_at": plan.ExpiresAt,
 				"preview":    updated,
@@ -1042,6 +1088,10 @@ func deployApplyPreviewKey(eng *engine.Engine, plan *deployplan.Plan) string {
 }
 
 func (s *Registry) persistDeployApplyFIPPreview(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, fip deployApplyFIPPlan, tok string) error {
+	return s.persistDeployApplyFIPPreviewWithRequire(ctx, eng, plan, fip, tok, true)
+}
+
+func (s *Registry) persistDeployApplyFIPPreviewWithRequire(ctx context.Context, eng *engine.Engine, plan *deployplan.Plan, fip deployApplyFIPPlan, tok string, requireToken bool) error {
 	if callerOf(ctx) == nil || tok == "" || eng == nil || plan == nil {
 		return nil
 	}
@@ -1061,6 +1111,8 @@ func (s *Registry) persistDeployApplyFIPPreview(ctx context.Context, eng *engine
 		FIPAction:      fip.fipAction(),
 		Reused:         fip.Reused,
 		Attached:       fip.Attached,
+		Foreign:        fip.Foreign,
+		RequireToken:   requireToken,
 		OmitPreviewKey: fip.OmitPreviewKey,
 		Token:          tok,
 		Nonce:          s.previewTokenNonce(deployApplyPreviewKey(eng, plan), tok),
@@ -1198,8 +1250,15 @@ func fipSelectionChangeWarning(prevName, nextName string) string {
 	)
 }
 
-func vmActionChangeWarning(vmName, vmID string) string {
+func vmActionChangeWarning(hasFIP bool, vmName, vmID string) string {
 	if vmID != "" {
+		if !hasFIP {
+			return i18n.Tf(
+				"An existing VM %s (%s) was found after the create preview; no VM or security group was modified. Review the updated preview and confirm again.",
+				"После превью создания найдена существующая ВМ %s (%s); ВМ и группа безопасности не изменялись. Проверьте обновлённое превью и подтвердите снова.",
+				quoteCloud(vmName), quoteCloud(vmID),
+			)
+		}
 		return i18n.Tf(
 			"An existing VM %s (%s) was found after the create preview; no VM, floating IP, or security group was modified. Review the updated preview and confirm again.",
 			"После превью создания найдена существующая ВМ %s (%s); ВМ, floating IP и группа безопасности не изменялись. Проверьте обновлённое превью и подтвердите снова.",
@@ -1258,10 +1317,40 @@ func recordedExplicitForeignFIPs(sf *state.File, plan *deployplan.Plan, vmID str
 	return out
 }
 
+func recordedProvenOwnedFIPs(sf *state.File, plan *deployplan.Plan, vmID string) []string {
+	if sf == nil || plan == nil {
+		return nil
+	}
+	planProject := projectscope.Canonical(plan.ProjectID)
+	var out []string
+	for _, d := range sf.ActiveDeployments() {
+		if d.FloatingIPID == "" || !d.FloatingIPOwned || d.ExplicitForeignFloatingIP() {
+			continue
+		}
+		if d.ProjectID != "" && planProject != "" && projectscope.Canonical(d.ProjectID) != planProject {
+			continue
+		}
+		if vmID != "" && d.VMID != "" && d.VMID != vmID {
+			continue
+		}
+		if vmID == "" && d.VMName != "" && plan.VM.Name != "" && d.VMName != plan.VM.Name {
+			continue
+		}
+		if !slices.Contains(out, d.FloatingIPID) {
+			out = append(out, d.FloatingIPID)
+		}
+	}
+	return out
+}
+
 func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip deployApplyFIPPlan, vmID string) {
+	plan.RequireFIPCreationProof = true
 	applyExpected := func() {
 		if fip.Attached {
 			plan.ExpectedFIPAction = "attached"
+			plan.ExpectedFIPID = fip.ID
+		} else if fip.Foreign {
+			plan.ExpectedFIPAction = "foreign"
 			plan.ExpectedFIPID = fip.ID
 		} else if fip.Reused {
 			plan.ExpectedFIPAction = "reuse"
@@ -1277,6 +1366,7 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 		plan.AllLostFIPs = slices.Clone(sf.LostFloatingIPs)
 		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.RecordedFIPExplicitForeign, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
 		plan.ExplicitForeignFIPs = recordedExplicitForeignFIPs(sf, plan, vmID)
+		plan.ProvenOwnedFIPs = recordedProvenOwnedFIPs(sf, plan, vmID)
 		if fip.Name != "" {
 			plan.FloatingIPName = fip.Name
 		} else {
@@ -1294,6 +1384,7 @@ func populatePlanStateWithFIP(eng *engine.Engine, plan *deployplan.Plan, fip dep
 		plan.AllLostFIPs = slices.Clone(sf.LostFloatingIPs)
 		plan.RecordedFIPID, plan.RecordedFIPVMID, plan.RecordedFIPOwned, plan.RecordedFIPExplicitForeign, plan.PendingFIPID, plan.PendingFIPVMID, plan.RecordedFIPConflict = recordedPlanFIPState(sf, plan, vmID)
 		plan.ExplicitForeignFIPs = recordedExplicitForeignFIPs(sf, plan, vmID)
+		plan.ProvenOwnedFIPs = recordedProvenOwnedFIPs(sf, plan, vmID)
 		if fip.Name != "" {
 			plan.FloatingIPName = fip.Name
 		} else {
@@ -1674,7 +1765,7 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		out := map[string]any{
 			"status":     "confirmation_required",
 			"message":    deployApplyPreviewMessage(plan, resumeVMID),
-			"warning":    vmActionChangeWarning(plan.VM.Name, resumeVMID),
+			"warning":    vmActionChangeWarning(plan.Network.FloatingIP, plan.VM.Name, resumeVMID),
 			"plan_id":    plan.PlanID,
 			"expires_at": plan.ExpiresAt,
 			"preview":    updated,
@@ -1883,12 +1974,18 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		}
 		deployplan.Delete(eng.StateDir, planID)
 	case "creating":
+		deployplan.ClearFIPPreview(eng.StateDir, planID)
 		// Cut by the call's budget or wait=false: not an error, the state
 		// so far and the plan to repeat, which finishes the VM (D69).
+		nextText := i18n.Tf("The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
+			"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.", planID, quoteCloud(res.VMID))
+		if !plan.Network.FloatingIP {
+			nextText = i18n.Tf("The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
+				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.", planID, quoteCloud(res.VMID))
+		}
 		out := access.fields(map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
 			"elapsed_sec": res.ElapsedSec,
-			"next": i18n.Tf("The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (public IP, SSH, ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
-				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (публичный IP, SSH, порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.", planID, quoteCloud(res.VMID))})
+			"next":        nextText})
 		// The consent goes on for this VM and no other (continuedVM, D102).
 		nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})
 		out["next"] = out["next"].(string) + access.note()

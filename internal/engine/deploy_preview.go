@@ -227,13 +227,15 @@ func (e *Engine) DeployPreviewWithCompose(ctx context.Context, cidr string, proj
 }
 
 // FIPChoice is the floating IP selection confirmed by the caller before a
-// write: whether an existing address is already attached, reused, or a new one
-// is created, its name, and (for existing addresses) its cloud ID.
+// write: whether an existing address is already attached, bound to another
+// resource (foreign), reused, or a new one is created, its name, and (for
+// existing addresses) its cloud ID.
 type FIPChoice struct {
 	Name     string
 	ID       string
 	Reused   bool
 	Attached bool
+	Foreign  bool
 }
 
 // Sig returns a stable comparison key for this floating IP selection.
@@ -241,6 +243,8 @@ func (c FIPChoice) Sig() string {
 	action := "create"
 	if c.Attached {
 		action = "attached"
+	} else if c.Foreign {
+		action = "foreign"
 	} else if c.Reused {
 		action = "reuse"
 	}
@@ -529,11 +533,14 @@ func (p BootFIPPreview) PreviewAction() string {
 
 // Choice returns the FIPChoice corresponding to this preview.
 func (p BootFIPPreview) Choice() FIPChoice {
-	return FIPChoice{Name: p.Name, ID: p.ID, Reused: p.Reused, Attached: p.Attached}
+	return FIPChoice{Name: p.Name, ID: p.ID, Reused: p.Reused, Attached: p.Attached, Foreign: p.Foreign}
 }
 
 // Sig returns the comparison signature for this floating IP preview.
 func (p BootFIPPreview) Sig() string {
+	if !p.Checked && p.Err != nil {
+		return fmt.Sprintf("action=unchecked|id=%q|name=%q", p.ID, p.Name)
+	}
 	return p.Choice().Sig()
 }
 
@@ -601,35 +608,51 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 		base = fipName(vmID)
 	}
 	if recordedFIPID != "" {
+		var lookupErr error
 		if projectID != "" && e.Cloud != nil {
 			lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
 			authed := e.Auth == nil
 			if e.Auth != nil {
-				if tok, err := e.Auth.Token(lctx); err == nil {
+				if tok, err := e.Auth.Token(lctx); err != nil {
+					lookupErr = err
+				} else {
 					e.Cloud.SetToken(tok.Value)
 					authed = true
 				}
 			}
 			if authed {
-				if f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID); err == nil && f != nil {
+				f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID)
+				if err != nil {
+					lookupErr = err
+				} else if f == nil {
+					lookupErr = clerrors.New(clerrors.CodeAPIError,
+						i18n.Tf("floating IP %q read returned no card", "чтение floating IP %q не вернуло карточку", recordedFIPID), "")
+				} else {
 					attached := false
 					foreign := false
+					var bindErr error
 					if f.OnNATGateway() {
 						foreign = true
 					} else if vmID != "" {
-						owned, isForeign, _ := e.fipOwnedByVM(lctx, f, vmID, false)
-						attached = owned && !isForeign
-						foreign = isForeign
+						owned, isForeign, derr := e.fipOwnedByVM(lctx, f, vmID, false)
+						bindErr = derr
+						if derr == nil {
+							attached = owned && !isForeign
+							foreign = isForeign
+						}
 					} else if f.Bound() {
 						foreign = true
 					}
 					cancel()
-					return BootFIPPreview{Name: f.Name, ID: f.ID, Checked: true, Reused: true, Attached: attached, Foreign: foreign}
+					if bindErr != nil {
+						return BootFIPPreview{Name: f.Name, ID: firstNonEmpty(f.ID, recordedFIPID), Checked: false, Reused: false, Err: bindErr}
+					}
+					return BootFIPPreview{Name: f.Name, ID: firstNonEmpty(f.ID, recordedFIPID), Checked: true, Reused: true, Attached: attached, Foreign: foreign}
 				}
 			}
 			cancel()
 		}
-		return BootFIPPreview{ID: recordedFIPID, Checked: true, Reused: true}
+		return BootFIPPreview{ID: recordedFIPID, Checked: false, Reused: false, Err: lookupErr}
 	}
 	var fips []*provision.FloatingIP
 	var detail *provision.VMDetail

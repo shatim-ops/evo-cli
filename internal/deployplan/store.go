@@ -141,6 +141,14 @@ type Plan struct {
 	// recorded for VMs in this project regardless of plan_id so a new plan
 	// adopting a VM never promotes an explicitly non-owned address to evo-owned.
 	ExplicitForeignFIPs []ExplicitForeignFIP `json:"-"`
+	// ProvenOwnedFIPs carries floating IP UUIDs previously created and recorded
+	// with floating_ip_owned=true for this VM in the same project, so ownership
+	// survives a plan_id change only for exact proven UUIDs (never by name).
+	ProvenOwnedFIPs []string `json:"-"`
+	// RequireFIPCreationProof requires positive creation proof (recorded owned
+	// UUID, ProvenOwnedFIPs, or a matching create receipt) before marking an
+	// already-attached floating IP as evo-owned. Always set by deploy_apply.
+	RequireFIPCreationProof bool `json:"-"`
 	// PendingFIPID tracks a floating IP ID for resuming an unfinished apply
 	// without granting automatic evo release provenance (e.g. an older plan's
 	// attach_fip_id or an attaching external address).
@@ -427,6 +435,8 @@ type FIPPreview struct {
 	FIPAction      string    `json:"fip_action,omitempty"`
 	Reused         bool      `json:"reused,omitempty"`
 	Attached       bool      `json:"attached,omitempty"`
+	Foreign        bool      `json:"foreign,omitempty"`
+	RequireToken   bool      `json:"require_token,omitempty"`
 	OmitPreviewKey bool      `json:"omit_preview_key,omitempty"`
 	Token          string    `json:"token"`
 	Nonce          string    `json:"nonce,omitempty"`
@@ -460,6 +470,25 @@ func SaveFIPPreview(stateDir string, p FIPPreview) error {
 	cp := p
 	plan.FIPPreview = &cp
 	return Save(stateDir, &plan)
+}
+
+// ClearFIPPreview removes any persisted FIPPreview from the saved plan file
+// once that preview has been consumed by a confirmed execution (for example,
+// when a plan creates a VM and stays on disk for a wait=false continuation).
+func ClearFIPPreview(stateDir, planID string) {
+	if !validPlanID(planID) {
+		return
+	}
+	data, err := config.ReadFileNoFollow(filepath.Join(plansPath(stateDir), planID+".json"))
+	if err != nil {
+		return
+	}
+	var plan Plan
+	if json.Unmarshal(data, &plan) != nil || plan.FIPPreview == nil {
+		return
+	}
+	plan.FIPPreview = nil
+	_ = Save(stateDir, &plan)
 }
 
 // LoadFIPPreview loads the scoped floating IP preview record embedded in

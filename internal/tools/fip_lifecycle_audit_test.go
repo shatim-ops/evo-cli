@@ -33,7 +33,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
-// HIGH 1: Resuming a creating VM that already has a user-owned floating IP
+// Resuming a creating VM that already has a user-owned floating IP
 // attached must use the IP without promoting its ID into FloatingIPID, so
 // default destroy does 0 DeleteFloatingIP calls; explicit release_ip=true and
 // confirmed evo-owned FIPs preview release and issue exactly 1 DeleteFloatingIP.
@@ -224,7 +224,7 @@ func (c *vmListWithFIPCloud) ListVMsInProject(ctx context.Context, projectID str
 	return vms, nil
 }
 
-// HIGH 2: destroy must never delete an address or forget a receipt when a known
+// destroy must never delete an address or forget a receipt when a known
 // receipt ID conflicts with the cloud FIP ID, or when an empty-ID receipt's
 // attempt marker matches multiple addresses (ambiguous marker).
 func TestDestroy_ReceiptProvenanceStrictIDAndAmbiguousMarker(t *testing.T) {
@@ -327,7 +327,7 @@ func TestDestroy_ReceiptProvenanceStrictIDAndAmbiguousMarker(t *testing.T) {
 	})
 }
 
-// HIGH 3: On a completely fresh state (no prior receipt, no local VM, no
+// On a completely fresh state (no prior receipt, no local VM, no
 // AttachFIPID) with an already occupied base FIP name in the cloud, preview
 // stays offline (floating_ip_name_checked=false) and a stale confirmation
 // checks cloud occupancy BEFORE CreateVM -> 0 CreateVM, 0 CreateFloatingIP,
@@ -471,7 +471,7 @@ func (c *pendingIPCloud) GetVMDetail(ctx context.Context, id string) (*provision
 	return d, nil
 }
 
-// HIGH 4: Sequence "ID returned -> IP still empty -> IP assigned & attached"
+// Sequence "ID returned -> IP still empty -> IP assigned & attached"
 // keeps the plan, VM ID, and FIP ID until IP and binding are confirmed, and
 // retries continue the same VM and FIP with exactly 1 CreateFloatingIP POST.
 func TestDeployApply_PendingFIPIDEmptyIP_KeepsPlanAndContinuesWithSinglePOST(t *testing.T) {
@@ -580,7 +580,7 @@ func (c *postConsentDriftCloud) CreateVM(ctx context.Context, req provision.Crea
 	return c.faultCloud.CreateVM(ctx, req)
 }
 
-// MEDIUM 2: If the cloud floating IP state changes specifically AFTER the
+// If the cloud floating IP state changes specifically AFTER the
 // consent check (between planProvision / deployFloatingIPChangedSincePreview
 // and CreateBootFIP), both provision and deploy stop BEFORE POST and return an
 // updated confirmation_required preview.
@@ -683,7 +683,7 @@ func TestFIPDriftAfterConsentCheck_StopsBeforePOST(t *testing.T) {
 	})
 }
 
-// MEDIUM 3: Preview signatures are isolated by client scope and project,
+// Preview signatures are isolated by client scope and project,
 // respect TTL and max size eviction, and do not block direct CLI --yes calls.
 func TestPreviewSig_ScopedTTLMaxAndDirectCLIYes(t *testing.T) {
 	t.Run("client_scope_ttl_and_max_eviction", func(t *testing.T) {
@@ -755,7 +755,7 @@ func TestPreviewSig_ScopedTTLMaxAndDirectCLIYes(t *testing.T) {
 	})
 }
 
-// MEDIUM 4 (Russian diagnostics): When deploy_apply's mandatory floating IP
+// Russian diagnostics: when deploy_apply's mandatory floating IP
 // step fails in RU mode (including on an adopted VM where res.Note has English
 // AdoptNote), the Russian error must not interpolate English res.Note.
 func TestDeployApply_MandatoryFIPFailure_RussianDiagnosticNoEnglishNote(t *testing.T) {
@@ -789,7 +789,7 @@ func TestDeployApply_MandatoryFIPFailure_RussianDiagnosticNoEnglishNote(t *testi
 	}
 }
 
-// MEDIUM 5: resolveDeployApplyFloatingIP respects caller ctx cancellation /
+// resolveDeployApplyFloatingIP respects caller ctx cancellation /
 // deadline (never blocks on context.Background()+30s) and reads ListVMsInProject
 // at most once even with multiple pending deploy attempts.
 type ctxCheckingVMListCloud struct {

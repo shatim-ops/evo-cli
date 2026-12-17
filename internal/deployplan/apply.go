@@ -1117,10 +1117,11 @@ func planHasExplicitForeignFIP(plan *Plan, vmID, fipID string) bool {
 
 // attachedFloatingIPOwnership classifies an already-attached floating IP on
 // vmID: it returns (fipID, false) only when evo provenance is positively
-// confirmed (matching this plan's proven evo-owned recorded FIP ID, confirmed
-// by a receipt, or bearing a canonical evo name without receipt contradiction).
-// Otherwise it returns ("", true) so the address stays external and destroy
-// keeps it by default.
+// confirmed (matching this plan's proven evo-owned recorded FIP ID, a proven
+// owned FIP UUID recorded for this VM in the same project, or confirmed by a
+// receipt without receipt contradiction). Name similarity alone is never
+// sufficient: otherwise it returns ("", true) so the address stays external
+// and destroy keeps it by default.
 func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 	getFIP func(string) (*provision.FloatingIP, error),
 	listFIPs func() ([]*provision.FloatingIP, error)) (ownedID string, external bool) {
@@ -1128,7 +1129,8 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 	if planHasExplicitForeignFIP(plan, vmID, id) {
 		return "", true
 	}
-	matchesRecorded := plan != nil && plan.RecordedFIPOwned && recorded != "" && id != "" && id == recorded
+	matchesRecorded := plan != nil && id != "" &&
+		((plan.RecordedFIPOwned && recorded != "" && id == recorded) || slices.Contains(plan.ProvenOwnedFIPs, id))
 	if matchesRecorded && len(plan.LostFIPs) == 0 {
 		return id, false
 	}
@@ -1179,13 +1181,17 @@ func attachedFloatingIPOwnership(plan *Plan, vmID, ifaceID, ip, id string,
 	if matchesRecorded {
 		return id, false
 	}
+	if f != nil && f.ID != "" && plan != nil &&
+		((plan.RecordedFIPOwned && recorded != "" && f.ID == recorded) || slices.Contains(plan.ProvenOwnedFIPs, f.ID)) {
+		return f.ID, false
+	}
 	if f == nil || f.ID == "" || f.OnNATGateway() {
 		return "", true
 	}
 	if floatingip.ConfirmedByReceipt(fips, f, plan.LostFIPs, plan.ProjectID, FloatingIPMatch(vmID, ifaceID)) {
 		return f.ID, false
 	}
-	if provision.IsEvoFIPOf(f.Name, vmID, plan.VM.Name) {
+	if plan != nil && !plan.RequireFIPCreationProof && plan.PlanID == "" && provision.IsEvoFIPOf(f.Name, vmID, plan.VM.Name) {
 		return f.ID, false
 	}
 	return "", true
@@ -1301,15 +1307,33 @@ func externalObsID(id string, ext bool) string {
 }
 
 func isSingleRecordedFIPConflict(binding floatingip.VMBindingResult, recordedID, attachID, pendingID string) bool {
-	if !binding.Conflict || len(binding.AmbiguousIDs) != 1 {
+	if binding.Inconsistent || !binding.Conflict || len(binding.AmbiguousIDs) != 1 {
 		return false
 	}
 	id := binding.AmbiguousIDs[0]
 	return id != "" && (id == recordedID || id == attachID || id == pendingID)
 }
 
+func trackedFIPIDs(plan *Plan, recordedID, pendingID string) []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	add(recordedID)
+	add(pendingID)
+	if plan != nil {
+		add(plan.Network.AttachFIPID)
+		for _, m := range plan.LostFIPs {
+			add(m.ID)
+		}
+	}
+	return ids
+}
+
 func expectsExistingFIP(action string) bool {
-	return action == "reuse" || action == "attached"
+	return action == "reuse" || action == "attached" || action == "foreign"
 }
 
 // fipBoundToOther reports whether f is attached to a NAT gateway or to a VM /
@@ -1494,17 +1518,26 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	}
 
 	detail, err := getDetail()
-	if err == nil && detail != nil {
+	trackedIDs := trackedFIPIDs(plan, recordedFIPID, pendingFIPID)
+	var initialBinding floatingip.VMBindingResult
+	{
 		var boundList []*provision.FloatingIP
-		if len(plan.LostFIPs) > 0 || opts.Adopted != nil {
+		needEarlyList := len(plan.LostFIPs) > 0 || opts.Adopted != nil || opts.RequireAdoptVMID != "" ||
+			recordedFIPID != "" || pendingFIPID != "" || plan.Network.AttachFIPID != "" || expectedReuseID != ""
+		if needEarlyList {
 			if listSnap, listSnapErr := cachedListFIPs(); listSnapErr == nil {
 				boundList = listSnap
 			}
 		}
-		if binding := floatingip.ResolveVMBound(detail, vmID, boundList); binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
-			ambErr := binding.AmbiguousErr(vmID)
+		initialBinding = floatingip.ResolveVMBound(detail, vmID, boundList)
+		initialBinding.CheckTrackedIDs(trackedIDs...)
+		if initialBinding.Ambiguous && !isSingleRecordedFIPConflict(initialBinding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+			ambErr := initialBinding.AmbiguousErr(vmID)
 			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 		}
+	}
+	matchIDs := initialBinding.MatchIDs(vmID)
+	if err == nil && detail != nil {
 		switch {
 		case recordedFIPID != "":
 			if dip, did, ifaceID := detailAttachedFIP(detail, recordedFIPID, vmID, cachedGetFIP, cachedListFIPs); dip != "" {
@@ -1567,14 +1600,17 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// Require confirmed IP and confirmed binding to this VM or its interface,
 	// and never promote an unproved attach_fip_id to an evo-owned FloatingIPID.
 	if plan.Network.AttachFIPID != "" {
-		if f, gerr := getFIP(plan.Network.AttachFIPID); gerr == nil && fipReadyForApply(f, plan.Network.AttachFIPID, vmID, ifaceID) {
-			ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
+		if f, gerr := cachedGetFIP(plan.Network.AttachFIPID); gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID && floatingip.CardSelfContradictsVM(f, vmID, matchIDs) {
+			ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(vmID)
+			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
+		} else if gerr == nil && fipReadyForApply(f, plan.Network.AttachFIPID, vmID, ifaceID) {
+			ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, cachedGetFIP, cachedListFIPs)
 			return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, observedFIPID: externalObsID(f.ID, ext), external: ext, note: i18n.T("public IP attached (existing floating IP)", "публичный IP подключён (существующий floating IP)")}
 		} else if gerr == nil && f != nil && f.ID == plan.Network.AttachFIPID && !f.OnNATGateway() {
-			if plan.ExpectedFIPAction == "attached" && f.Available() {
+			if (plan.ExpectedFIPAction == "attached" || plan.ExpectedFIPAction == "foreign") && f.Available() {
 				return fipActionChangedResult()
 			}
-			ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, f.ID, getFIP, listFIPs)
+			ownedID, contID, ext := pendingFIPOwnership(plan, vmID, ifaceID, f.ID, cachedGetFIP, cachedListFIPs)
 			msg := fipPendingNote()
 			return ensureFIPResult{fipID: ownedID, pendingFIPID: contID, external: ext, note: msg, localizedErr: msg}
 		} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
@@ -1610,16 +1646,20 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	// foreign-binding conflict across subsequent 404 reads until explicit
 	// reconciliation.
 	if recordedFIPID != "" {
-		f, gerr := getFIP(recordedFIPID)
+		f, gerr := cachedGetFIP(recordedFIPID)
 		if gerr == nil && f != nil && f.ID == recordedFIPID {
+			if floatingip.CardSelfContradictsVM(f, vmID, matchIDs) {
+				ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(vmID)
+				return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
+			}
 			if fipReadyForApply(f, recordedFIPID, vmID, ifaceID) {
-				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, cachedGetFIP, cachedListFIPs)
 				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, observedFIPID: externalObsID(f.ID, ext), external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
 			}
 			if fipBoundToOther(f, vmID, ifaceID) {
 				return fipConflictResult(plan, vmID, recordedFIPID, false, opts.OnFIPConflict)
 			}
-			if plan.ExpectedFIPAction == "attached" && f.Available() {
+			if (plan.ExpectedFIPAction == "attached" || plan.ExpectedFIPAction == "foreign") && f.Available() {
 				return fipActionChangedResult()
 			}
 			if plan.RecordedFIPOwned && f.IPAddress != "" && f.Available() && ifaceID != "" {
@@ -1668,16 +1708,20 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		trackID = expectedReuseID
 	}
 	if trackID != "" && trackID != plan.Network.AttachFIPID && trackID != recordedFIPID {
-		f, gerr := getFIP(trackID)
+		f, gerr := cachedGetFIP(trackID)
 		if gerr == nil && f != nil && f.ID == trackID {
+			if floatingip.CardSelfContradictsVM(f, vmID, matchIDs) {
+				ambErr := (&floatingip.VMBindingResult{Conflict: true, Inconsistent: true, Ambiguous: true, AmbiguousIDs: []string{f.ID}}).AmbiguousErr(vmID)
+				return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
+			}
 			if fipReadyForApply(f, trackID, vmID, ifaceID) {
-				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, getFIP, listFIPs)
+				ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, f.IPAddress, f.ID, cachedGetFIP, cachedListFIPs)
 				return ensureFIPResult{ip: f.IPAddress, fipID: ownedID, observedFIPID: externalObsID(f.ID, ext), external: ext, note: i18n.T("public IP attached (confirmed existing floating IP)", "публичный IP подключён (подтверждён существующий floating IP)")}
 			}
 			if trackID == pendingFIPID && fipBoundToOther(f, vmID, ifaceID) {
 				return fipConflictResult(plan, vmID, pendingFIPID, false, opts.OnFIPConflict)
 			}
-			if plan.ExpectedFIPAction == "attached" && f.Available() {
+			if (plan.ExpectedFIPAction == "attached" || plan.ExpectedFIPAction == "foreign") && f.Available() {
 				return fipActionChangedResult()
 			}
 			st := strings.ToLower(f.EffectiveState())
@@ -1720,7 +1764,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if listErr != nil {
 			fips = nil
 		}
-		if binding := floatingip.ResolveVMBound(detail, vmID, fips); binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
+		binding := floatingip.ResolveVMBound(detail, vmID, fips)
+		binding.CheckTrackedIDs(trackedIDs...)
+		if binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
 			ambErr := binding.AmbiguousErr(vmID)
 			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
 		}
@@ -1761,6 +1807,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		}
 		if listErr == nil {
 			binding := floatingip.ResolveVMBound(detail, vmID, fips)
+			binding.CheckTrackedIDs(trackedIDs...)
 			if binding.Ambiguous && !isSingleRecordedFIPConflict(binding, recordedFIPID, plan.Network.AttachFIPID, pendingFIPID) {
 				ambErr := binding.AmbiguousErr(vmID)
 				return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
@@ -1768,9 +1815,6 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			var anyBound *provision.FloatingIP
 			if binding.Attached != nil && binding.Attached.Card != nil {
 				anyBound = binding.Attached.Card
-				if anyBound.Name == name {
-					x = anyBound
-				}
 			} else {
 				for _, f := range fips {
 					if f == nil || f.ID == "" || f.OnNATGateway() {
@@ -1779,19 +1823,12 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 					if !f.BoundTo(vmID) && !f.BoundTo(ifaceID) {
 						continue
 					}
-					if f.Name == name {
-						if x != nil && f.ID != x.ID {
-							x = nil
-							break
-						}
-						x = f
-					}
 					if anyBound == nil {
 						anyBound = f
 					}
 				}
 			}
-			if x == nil && anyBound != nil {
+			if anyBound != nil {
 				if fipReadyForApply(anyBound, anyBound.ID, vmID, ifaceID) {
 					ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, anyBound.IPAddress, anyBound.ID, cachedGetFIP, cachedListFIPs)
 					return ensureFIPResult{ip: anyBound.IPAddress, fipID: ownedID, observedFIPID: externalObsID(anyBound.ID, ext), external: ext, note: i18n.T("public IP attached", "публичный IP подключён")}

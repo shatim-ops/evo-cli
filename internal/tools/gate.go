@@ -58,8 +58,13 @@ type Plan struct {
 	PreviewKey            string
 	PreviewSig            string
 	PreviewAnchorSig      string
+	PreviewRequireToken   bool
 	PreviewSigMatches     func(prior, current string) bool
 	PreviewChangedWarning string
+	// OnPreviewIssued, when non-nil, runs after the gate mints a preview_token
+	// for a confirmation_required answer (initial preview or previewChanged).
+	// Returning (_, true) forgets the minted token and returns errText instead.
+	OnPreviewIssued func(ctx context.Context, tok string, previewChanged bool, out map[string]any) (errText string, failed bool)
 	// PreviewDeferCheck, when true, tells the gate to keep remembering
 	// PreviewSig on unconfirmed previews, but defer comparing priorSig to
 	// Execute (used by deploy_apply when preview stays offline and Execute
@@ -172,6 +177,9 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 					previewChanged = true
 				}
 			}
+			if !previewChanged && previewToken == "" && directCLIYes && p.PreviewRequireToken {
+				previewChanged = true
+			}
 		}
 		if p.PreviewBinding != "" {
 			suppliedPreviewID, _ := args["preview_id"].(string)
@@ -220,9 +228,19 @@ func (r *Registry) gated(name string, plan Planner) Handler {
 					}
 					tok = r.resetPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
 				} else {
-					tok = r.rememberPreviewSig(ctx, p.PreviewKey, p.PreviewSig)
+					sigToStore := p.PreviewSig
+					if directCLIYes && p.PreviewAnchorSig != "" {
+						sigToStore = p.PreviewAnchorSig
+					}
+					tok = r.rememberPreviewSig(ctx, p.PreviewKey, sigToStore)
 				}
 				if tok != "" && supportsPreviewToken(name) {
+					if p.OnPreviewIssued != nil {
+						if errText, failed := p.OnPreviewIssued(ctx, tok, previewChanged, out); failed {
+							r.forgetPreviewToken(ctx, p.PreviewKey, tok)
+							return errText, true
+						}
+					}
 					out["preview_token"] = tok
 				}
 			}

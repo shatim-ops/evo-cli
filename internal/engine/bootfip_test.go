@@ -540,7 +540,7 @@ func TestDeploy_BootFIPConflict409_StopsBeforeVM(t *testing.T) {
 	}
 }
 
-// LOW 2: HTTP 409 on boot FIP reserve always stops before CreateVM; a body
+// HTTP 409 on boot FIP reserve always stops before CreateVM; a body
 // naming a name collision reports the taken name, while an unrecognized 409
 // reports an operation conflict without claiming the name is taken.
 func TestDeploy_BootFIPConflict409_DistinguishesNameAndOperationConflict(t *testing.T) {
@@ -629,7 +629,7 @@ func TestAssignFloatingIP_PostBootConflict409_SingleCreateCall(t *testing.T) {
 	}
 }
 
-// MEDIUM 5: when ListFloatingIPs fails during DeployPreview, the preview marks
+// When ListFloatingIPs fails during DeployPreview, the preview marks
 // floating_ip_name_checked=false instead of presenting an unchecked promise.
 func TestDeployPreview_ListFloatingIPsTimeoutMarksUnchecked(t *testing.T) {
 	cloud := &mockCloudAPI{
