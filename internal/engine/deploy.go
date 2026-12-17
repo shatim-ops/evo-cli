@@ -2971,7 +2971,7 @@ func (e *Engine) createBootFIP(ctx context.Context, projectID, azID, vmName stri
 	approvedLostAsk := consentHooks.approvedLostAsk
 	fips, fipErr := e.Cloud.ListFloatingIPs(ctx, projectID)
 	if fipErr != nil {
-		if provision.IsIncompleteList(fipErr) || isAuthLookupErr(fipErr) {
+		if provision.IsIncompleteList(fipErr) || isAuthLookupErr(fipErr) || clerrors.Reason(fipErr) == clerrors.CodeAPIError {
 			return nil, false, fipErr
 		}
 		if _, ask := floatingip.PeekSettle(nil, sf, projectID, vmName, "", floatingip.Free); ask != nil {

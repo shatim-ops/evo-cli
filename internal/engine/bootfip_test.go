@@ -4372,3 +4372,22 @@ func TestDeploy_ReusedEvoLeftBootFIP_NotDeletedOnCreateVMFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestDeployNewVMFloatingIPListErrorBeforeReserve(t *testing.T) {
+	listErr := clerrors.New(clerrors.CodeAPIError, "floating IP list failed", "")
+	cloud := &mockCloudAPI{
+		listFloatingIPsFn: func(context.Context, string) ([]*provision.FloatingIP, error) {
+			return nil, listErr
+		},
+		createFloatingIPFn: func(context.Context, provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+			t.Fatal("reserved a floating IP after list failure")
+			return nil, nil
+		},
+	}
+	eng, _ := newTestEngine(t, cloud, newMockDeployer())
+	ctx := WithExpectedFIP(t.Context(), FIPChoice{Name: provision.DefaultBootFIPName("web")})
+	_, _, err := eng.CreateBootFIP(ctx, eng.Config.ProjectID, eng.Config.Region, "web", &state.File{})
+	if !stderrors.Is(err, listErr) || clerrors.Reason(err) != clerrors.CodeAPIError {
+		t.Fatalf("expected the list API error, got %v", err)
+	}
+}

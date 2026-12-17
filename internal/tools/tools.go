@@ -2378,6 +2378,9 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 	var shownChoice *engine.FIPChoice
 	var fipSig string
 	if p != nil {
+		if c := liveCaller(ctx); c != nil && c.Yes && !c.DryRun && stringArg(args, "preview_token") != "" && clierrors.Reason(p.BootFIP.Err) == clierrors.CodeAPIError {
+			return "", nil, nil, p.BootFIP.Err
+		}
 		answer["port_rules"] = p.PortRules
 		answer["preview"] = p
 		if p.BootFIP.Name != "" || p.BootFIP.ID != "" {
@@ -2717,6 +2720,9 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		}
 	} else {
 		fip := plannedBootFloatingIP(ctx, eng, eng.Config.ProjectID, eng.DeployVMName())
+		if clierrors.Reason(fip.Err) == clierrors.CodeAPIError {
+			return nil, failed(ctx, fip.Err, nil), true
+		}
 		currentAskSig = engine.LostFIPAskSig(fip.Ask)
 		currentChoice = fip.Choice()
 		currentSig = "create|" + fip.Sig()

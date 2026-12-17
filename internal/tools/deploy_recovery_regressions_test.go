@@ -3407,3 +3407,32 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 		}
 	})
 }
+
+func TestDeployNewVMFloatingIPListErrorAtConfirmation(t *testing.T) {
+	// Fail either the consent check or the final lookup just before reserve.
+	for _, failAt := range []int{2, 3} {
+		t.Run(fmt.Sprintf("read_%d", failAt), func(t *testing.T) {
+			cloud := &recoveryFIPDriftCloud{faultCloud: &faultCloud{}, onListFIPsErr: func(call int) error {
+				if call == failAt {
+					return clierrors.New(clierrors.CodeAPIError, "floating IP list failed", "")
+				}
+				return nil
+			}}
+			r, _ := portRegistry(t, cloud, `["8080:80"]`)
+			ctx := WithDeployScope(t.Context(), "stdio")
+			preview, _ := r.handlers["deploy"](ctx, map[string]any{})
+			token, _ := decode(t, preview)["preview_token"].(string)
+			if token == "" {
+				t.Fatalf("missing preview token: %s", preview)
+			}
+			text, isErr := r.handlers["deploy"](ctx, map[string]any{"confirmed": true, "preview_token": token})
+			answer := decode(t, text)
+			if !isErr || answer["reason"] != clierrors.CodeAPIError || answer["preview_token"] != nil || answer["status"] == "confirmation_required" {
+				t.Errorf("expected API_ERROR without a new preview: %s", text)
+			}
+			if cloud.mutatingCallCount() != 0 {
+				t.Errorf("unexpected writes: %v", cloud.callLog())
+			}
+		})
+	}
+}
