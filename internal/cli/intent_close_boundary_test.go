@@ -132,7 +132,7 @@ func TestContract_ManualReviewPreservesHistoryAndGuards_D121(t *testing.T) {
 	if err = s.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Apply(load); err != nil {
+	if err = s.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 	previous := w.rt.extra

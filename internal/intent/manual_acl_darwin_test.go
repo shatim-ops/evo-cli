@@ -90,7 +90,7 @@ func TestManualDarwinExtendedACLRefused(t *testing.T) {
 			t.Fatalf("D121: plain 0600 receipt refused: %v", err)
 		}
 		defer s.Close()
-		if err := s.Apply(loadPlain); err != nil {
+		if err := s.Apply(t.Context(), loadPlain); err != nil {
 			t.Fatalf("D121: Apply refused plain 0600 receipt: %v", err)
 		}
 
@@ -135,7 +135,7 @@ func TestManualDarwinExtendedACLRefused(t *testing.T) {
 			t.Fatalf("D121: PreviewManual failed with plain 0700 decision dir: %v", err)
 		}
 		defer sPlain.Close()
-		if err := sPlain.Apply(load); err != nil {
+		if err := sPlain.Apply(t.Context(), load); err != nil {
 			t.Fatalf("D121: Apply failed with plain 0700 decision dir: %v", err)
 		}
 
@@ -146,7 +146,7 @@ func TestManualDarwinExtendedACLRefused(t *testing.T) {
 			t.Fatalf("D121: PreviewManual failed before decision dir check: %v", err)
 		}
 		defer sACL.Close()
-		if err := sACL.Apply(load); err == nil {
+		if err := sACL.Apply(t.Context(), load); err == nil {
 			t.Fatal("D121: Apply published decision into 0700 intent-decisions dir carrying a Darwin extended ACL")
 		}
 		if files, _ := filepath.Glob(filepath.Join(aclCfg, "intent-decisions", "*", "decision-*", "decision.json")); len(files) != 0 {

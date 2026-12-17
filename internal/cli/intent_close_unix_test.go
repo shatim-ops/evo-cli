@@ -8,6 +8,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -339,6 +340,19 @@ func TestIntentCloseUnixTerminal(t *testing.T) {
 func TestIntentCloseUnixSIGINT(t *testing.T) {
 	if os.Getenv("EVO_TEST_INTENT_CLOSE_CHILD") == "1" {
 		i18n.SetLang(i18n.EN)
+		// Terminal echo is not evidence that Go delivered SIGINT. If the ID
+		// wins the read, hold the final recheck until the actual signal arrives.
+		applyManualDecision = func(s *intent.ManualSnapshot, ctx context.Context, load func() (*intent.ManualSnapshot, error)) error {
+			checks := 0
+			return s.Apply(ctx, func() (*intent.ManualSnapshot, error) {
+				fresh, err := load()
+				checks++
+				if checks == 2 && err == nil {
+					<-ctx.Done()
+				}
+				return fresh, err
+			})
+		}
 		os.Exit(run([]string{"intent", "close", os.Getenv("EVO_TEST_INTENT_CLOSE_ID")}))
 	}
 
@@ -406,12 +420,12 @@ func TestIntentCloseUnixSIGINT(t *testing.T) {
 			var mu sync.Mutex
 			var buf bytes.Buffer
 			promptReady := make(chan struct{})
-			ctrlCEchoed := make(chan struct{})
+
 			readDone := make(chan struct{})
 			go func() {
 				defer close(readDone)
 				chunk := make([]byte, 4096)
-				promptClosed, ctrlCClosed := false, false
+				promptClosed := false
 				for {
 					n, rerr := master.Read(chunk)
 					if n > 0 {
@@ -423,10 +437,7 @@ func TestIntentCloseUnixSIGINT(t *testing.T) {
 							promptClosed = true
 							close(promptReady)
 						}
-						if !ctrlCClosed && strings.Contains(s, "^C") {
-							ctrlCClosed = true
-							close(ctrlCEchoed)
-						}
+
 					}
 					if rerr != nil {
 						return
@@ -449,11 +460,6 @@ func TestIntentCloseUnixSIGINT(t *testing.T) {
 					t.Fatal(err)
 				}
 				if tc.sendAfter {
-					select {
-					case <-ctrlCEchoed:
-					case <-readDone:
-					case <-time.After(200 * time.Millisecond):
-					}
 					_, _ = io.WriteString(master, rec.ID+"\n")
 				}
 			} else {

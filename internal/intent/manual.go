@@ -6,6 +6,7 @@ package intent
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -304,7 +305,7 @@ func (s *ManualSnapshot) Marked() (bool, error) {
 
 // Apply reopens the authorized scope under a lock shared by new decisions.
 // Replacements by older clients invalidate the anchor without any cooperation.
-func (s *ManualSnapshot) Apply(recheck func() (*ManualSnapshot, error)) error {
+func (s *ManualSnapshot) Apply(ctx context.Context, recheck func() (*ManualSnapshot, error)) error {
 	if err := ManualCloseSupported(); err != nil {
 		return err
 	}
@@ -398,6 +399,11 @@ func (s *ManualSnapshot) Apply(recheck func() (*ManualSnapshot, error)) error {
 		return err
 	}
 	final := filepath.Join(s.audit, "decision-"+filepath.Base(stage)[len(".prepare-"):])
+	// This check under the decision lock is the cancellation boundary.
+	// Once publication starts we must finish syncing the decision.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := publishManualDirectory(stage, final); err != nil {
 		return err
 	}
