@@ -2865,8 +2865,8 @@ func TestMCPDeploy_PendingRecoveryHeldFIPConsent(t *testing.T) {
 // MCP deploy with an unhandled lost_floating_ips receipt (answered=true,
 // answered=false, and omitted answered field):
 //   - unconfirmed MCP deploy preview must never mutate state.json (byte-for-byte identical);
-//   - A02-U (auto -> existing available FIP), A03-U (auto -> auto-r1), and
-//     A05-U (existing -> auto) must refuse the stale token with 0 cloud writes
+//   - switching between creation and reuse or changing the generated name
+//     must invalidate the token with 0 cloud writes
 //     (0 AttachFloatingIP/CreateFloatingIP/CreateVM), 0 premature local recovery,
 //     byte-for-byte unchanged state.json, and a fresh preview_token;
 //   - confirming an unchanged preview with answered=false/omitted succeeds and
@@ -2979,11 +2979,11 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 	}
 
 	for _, answeredMode := range []string{"true", "false", "omitted"} {
-		for _, scenario := range []string{"A02-U_auto_to_existing", "A03-U_auto_to_auto_r1", "A05-U_existing_to_auto"} {
+		for _, scenario := range []string{"auto_to_existing", "auto_to_next_free_name", "existing_to_auto"} {
 			for _, stage := range []string{"before_confirm", "right_before_post"} {
 				t.Run(answeredMode+"/"+scenario+"/"+stage, func(t *testing.T) {
 					var initFIPs []faultFIP
-					if scenario == "A05-U_existing_to_auto" {
+					if scenario == "existing_to_auto" {
 						initFIPs = []faultFIP{{
 							ID:          fipLostID,
 							Name:        baseFIP,
@@ -3016,7 +3016,7 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 					applyDrift := func() {
 						cloud.faultCloud.mu.Lock()
 						switch scenario {
-						case "A02-U_auto_to_existing":
+						case "auto_to_existing":
 							cloud.faultCloud.fips = []faultFIP{{
 								ID:          fipLostID,
 								Name:        baseFIP,
@@ -3024,7 +3024,7 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 								IP:          "203.0.113.154",
 								State:       "available",
 							}}
-						case "A03-U_auto_to_auto_r1":
+						case "auto_to_next_free_name":
 							nextName := provision.NextFIPName(baseFIP, 1)
 							cloud.faultCloud.fips = []faultFIP{{
 								ID:    "fip-occupied-r1",
@@ -3033,7 +3033,7 @@ func TestMCPDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 								State: "in_use",
 								VMID:  "vm-unrelated",
 							}}
-						case "A05-U_existing_to_auto":
+						case "existing_to_auto":
 							cloud.faultCloud.fips = nil
 						}
 						cloud.faultCloud.mu.Unlock()

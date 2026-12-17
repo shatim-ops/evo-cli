@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -531,7 +530,7 @@ func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
 					}
 					text, isErr := r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
 					m := decode(t, text)
-					if runtime.GOOS == "windows" {
+					if !config.VMAccessSupported() {
 						if !isErr || m["reason"] != clierrors.CodeConfigInvalid || cloud.createReq.Name != "" {
 							t.Fatalf("Windows must refuse password-file deploy_apply with CONFIG_INVALID and 0 creates: isErr=%v create=%q text=%s", isErr, cloud.createReq.Name, text)
 						}
@@ -669,7 +668,7 @@ func TestAccessFileExits_AlwaysCarryNote(t *testing.T) {
 					t.Fatalf("provision cancel succeeded, want error: %s", text)
 				}
 				m := decode(t, text)
-				if runtime.GOOS == "windows" {
+				if !config.VMAccessSupported() {
 					if m["reason"] != clierrors.CodeConfigInvalid || cloud.createReq.Name != "" {
 						t.Fatalf("Windows must refuse password-file provision with CONFIG_INVALID and 0 creates: create=%q text=%s", cloud.createReq.Name, text)
 					}
@@ -727,7 +726,7 @@ func TestUntrusted_ProvisionNoPublicIPAndDestroyResources(t *testing.T) {
 		}
 		r, _ := fastRegistry(t, cloud, provisionCfg)
 		args := map[string]any{"name": "web", "confirmed": true}
-		if runtime.GOOS == "windows" {
+		if !config.VMAccessSupported() {
 			// Verify fail-closed refusal without user-supplied password, then
 			// exercise the partial-answer _untrusted contract with an explicit password.
 			refText, refErr := r.handlers["provision"](context.Background(), args)
@@ -744,7 +743,7 @@ func TestUntrusted_ProvisionNoPublicIPAndDestroyResources(t *testing.T) {
 		if m["status"] != "partial" {
 			t.Fatalf("status = %v, want partial: %s", m["status"], text)
 		}
-		if runtime.GOOS != "windows" {
+		if config.VMAccessSupported() {
 			if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
 				t.Fatalf("missing access_file: %s", text)
 			}
@@ -1460,7 +1459,7 @@ func TestProvision_FipLeftAnswerMarksFloatingIPUntrusted(t *testing.T) {
 	}
 	r, _ := fastRegistry(t, cloud, provisionCfg)
 	args := map[string]any{"name": "web", "confirmed": true}
-	if runtime.GOOS == "windows" {
+	if !config.VMAccessSupported() {
 		refText, refErr := r.handlers["provision"](context.Background(), args)
 		if refM := decode(t, refText); !refErr || refM["reason"] != clierrors.CodeConfigInvalid || cloud.createReq.Name != "" {
 			t.Fatalf("Windows must refuse password-file provision with CONFIG_INVALID: err=%v text=%s", refErr, refText)
@@ -1475,7 +1474,7 @@ func TestProvision_FipLeftAnswerMarksFloatingIPUntrusted(t *testing.T) {
 	if m["floating_ip_id"] != cloud.fip.ID || m["floating_ip"] != cloud.fip.IPAddress {
 		t.Fatalf("fipLeftAnswer missing floating IP fields: floating_ip_id=%v floating_ip=%v\n%s", m["floating_ip_id"], m["floating_ip"], text)
 	}
-	if runtime.GOOS != "windows" {
+	if config.VMAccessSupported() {
 		if af, _ := m["access_file"].(string); !strings.HasPrefix(af, "vm-access/") {
 			t.Fatalf("fipLeftAnswer missing access_file: %s", text)
 		}
@@ -1486,7 +1485,7 @@ func TestProvision_FipLeftAnswerMarksFloatingIPUntrusted(t *testing.T) {
 			t.Errorf("provision fipLeftAnswer _untrusted = %v, missing %q: %s", marked, want, text)
 		}
 	}
-	if runtime.GOOS != "windows" {
+	if config.VMAccessSupported() {
 		assertTrustedAccessFileNote(t, "provision/fip_left", text, m, "give this path to the person", "do not read")
 	}
 }

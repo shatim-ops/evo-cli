@@ -591,7 +591,7 @@ func TestProvision_UnnamedPreviewMatchesConfirmedAcrossSeconds(t *testing.T) {
 // occupied cloud addresses (skipping web-fip-r1 to web-fip-r2), and when an
 // unlisted 409 conflict happens after VM creation, keeps the saved plan and
 // returns an error so a retry adopts the VM and finishes the network step.
-func TestDeployApply_OccupiedFallbackName_PicksNextFreeAndKeepsPlanOnLater409(t *testing.T) {
+func TestDeployApply_OccupiedFallbackName_PicksNextFreeAndKeepsPlanOnHTTPConflict(t *testing.T) {
 	t.Run("visible_collision_before_vm", func(t *testing.T) {
 		c := findFaultCase(t, "deploy_apply")
 		ctx, cancel := context.WithCancel(context.Background())

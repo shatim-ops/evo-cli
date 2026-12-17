@@ -403,14 +403,11 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 				oldRuleOwner, oldRuleProject = old.CreatedBy, old.ProjectID
 			}
 			rec.CreatedAt = old.CreatedAt
-			// A retry of the same plan/VM/project that could not read the VM's
-			// interface returns no floating IP: carry over the prior record only
-			// when VM ID, project (when both are recorded), and plan_id match so
-			// a foreign project or a new plan adopting a stopped VM never
-			// inherits an earlier plan's floating IP.
-			sameProject := old.ProjectID == "" || rec.ProjectID == "" ||
-				projectscope.Canonical(old.ProjectID) == projectscope.Canonical(rec.ProjectID)
-			sameVM := old.VMID != "" && old.VMID == rec.VMID && sameProject
+			// A new plan keeps IDs explicitly classified as owned or external.
+			// Only the original plan can inherit an unclassified ID or reuse
+			// its previous IP when the interface is unreadable.
+			sameProject := old.ProjectID != "" && projectscope.Canonical(old.ProjectID) == projectscope.Canonical(rec.ProjectID)
+			sameVM := old.VMID != "" && old.VMID == rec.VMID && (sameProject || old.ProjectID == "" || rec.ProjectID == "")
 			samePlanVM := sameVM && old.PlanID == rec.PlanID
 			if rec.FloatingIPExternal {
 				rec.FloatingIPID = ""
@@ -444,8 +441,14 @@ func recordDeploymentFor(admits func(string) bool, stateDir string, maker *state
 				rec.FloatingIPOwned = false
 				rec.MarkFloatingIPNotOwned()
 			}
-			if rec.PendingFloatingIPID == "" && rec.VMIP == "" && samePlanVM {
+			// A pending ID follows the VM across plans until a new binding
+			// is confirmed. It allows continuation, never automatic release.
+			if sameVM && (sameProject || samePlanVM) && rec.VMIP == "" && rec.PendingFloatingIPID == "" && old.PendingFloatingIPID != "" {
 				rec.PendingFloatingIPID = old.PendingFloatingIPID
+				if rec.FloatingIPID == "" && old.FloatingIPExternal {
+					rec.FloatingIPExternal = true
+					rec.MarkFloatingIPNotOwned()
+				}
 			}
 			if !rec.FloatingIPConflict && rec.VMIP == "" && sameVM && old.FloatingIPConflict {
 				if (rec.FloatingIPID != "" && rec.FloatingIPID == old.FloatingIPID) ||
@@ -660,7 +663,7 @@ func (s *Registry) previewDeployApply(ctx context.Context, args map[string]any, 
 	resumeVMID := stringArg(args, continuedVMArg)
 	if plan.Network.FloatingIP {
 		fip := resolveDeployApplyFloatingIP(ctx, eng, plan, resumeVMID, false)
-		if _, amb := floatingip.AsAmbiguousBinding(fip.Err); amb || provision.IsIncompleteList(fip.Err) {
+		if floatingip.InvalidBinding(fip.Err) {
 			return nil, fip.Err
 		}
 		resumeVMID = firstNonEmptyStr(fip.TargetVMID, resumeVMID)
@@ -945,7 +948,7 @@ func (s *Registry) applyWithPlanLock(ctx context.Context, args map[string]any, e
 			if vmID := firstNonEmptyStr(fip.TargetVMID, requiredVMID); vmID != "" {
 				fields["vm_id"] = vmID
 			}
-			if _, amb := floatingip.AsAmbiguousBinding(fip.Err); amb || provision.IsIncompleteList(fip.Err) {
+			if floatingip.InvalidBinding(fip.Err) {
 				return errAnswer(fip.Err, fields), true
 			}
 			code := clierrors.Reason(fip.Err)

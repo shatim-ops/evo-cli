@@ -899,7 +899,7 @@ func (c *failCreateVMCloud) DeleteFloatingIP(ctx context.Context, id, project st
 	return c.faultCloud.DeleteFloatingIP(ctx, id, project)
 }
 
-// D1 (MCP provision & deploy): A pre-existing free floating IP bearing the
+// In MCP provision and deploy, a pre-existing free floating IP bearing the
 // generated boot name (fip-qa-vm-1-boot / fip-evo-shop-boot) without evo's
 // create marker must NOT be hijacked or deleted on CreateVM failure. Preview
 // advances to the next free name, confirmed create allocates a new FIP with
@@ -1034,7 +1034,7 @@ func TestFIP_PreExistingFreeBootFIP_NotHijackedOrDeleted_ProvisionAndDeploy(t *t
 	})
 }
 
-// D2: MCP deploy_apply called directly with confirmed=true on a fresh plan
+// MCP deploy_apply called directly with confirmed=true on a fresh plan
 // (no prior preview in Registry memory) when the plan's base floating IP name
 // (plan-vm-fip) is already occupied by a free FIP must stop BEFORE POST /vms
 // (0 CreateVM, 0 CreateFloatingIP, 0 DeleteFloatingIP) and return an updated

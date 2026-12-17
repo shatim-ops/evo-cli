@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1336,6 +1335,79 @@ func TestDeployApply_StoppedVMAdoptedBySecondPlan_PreservesOwnedFIPAfterRestart(
 	}
 }
 
+func TestDeployApply_StoppedVMKeepsPendingExternalFIPAcrossPlans(t *testing.T) {
+	shortenDeployApplyWaits(t)
+	for _, tc := range []struct {
+		status, previousIP string
+		conflict           bool
+	}{
+		{"attaching", "", false},
+		{"creating", "", false},
+		{"attaching", "203.0.113.24", true},
+		{"creating", "203.0.113.24", false},
+	} {
+		t.Run(tc.status+"/"+tc.previousIP, func(t *testing.T) {
+			vmID, fipID := faultID(0x84), faultID(0x85)
+			plan := makeNamedPlan("resume-vm")
+			plan.PlanID = "plan-222222222222"
+			cloud := &faultCloud{
+				vms:  []faultVM{{ID: vmID, Name: plan.VM.Name, Status: "stopped", CreatedAt: time.Now()}},
+				fips: []faultFIP{{ID: fipID, Name: "reserved", State: tc.status}},
+			}
+			r, dir := faultToolsRegistry(t, cloud)
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			path := state.DefaultPath(dir)
+			sf := &state.File{Version: state.CurrentVersion}
+			sf.UpsertDeployment(state.DeploymentRecord{
+				ID: vmID, VMID: vmID, VMName: plan.VM.Name, VMIP: tc.previousIP, PlanID: "plan-111111111111",
+				ProjectID: faultProject, Region: faultZone, Source: state.SourceDeployApply,
+				PendingFloatingIPID: fipID, FloatingIPExternal: true, FloatingIPConflict: tc.conflict,
+				Status: "creating", CreatedAt: time.Now(),
+			})
+			if err := state.Write(path, sf); err != nil {
+				t.Fatal(err)
+			}
+			checkPending := func() {
+				t.Helper()
+				got, err := state.Read(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := got.FindDeployment(vmID)
+				if d == nil || d.PlanID != plan.PlanID || d.PendingFloatingIPID != fipID ||
+					d.FloatingIPConflict != tc.conflict || !d.FloatingIPExternal || d.FloatingIPOwned || d.FloatingIPID != "" || d.VMIP != "" {
+					t.Errorf("pending external floating IP lost or promoted: %+v", d)
+				}
+			}
+			apply := func(r *Registry) (string, bool) {
+				return r.handlers["deploy_apply"](context.Background(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+			}
+			if text, failed := apply(r); !failed || !strings.Contains(text, `"vm_status": "stopped"`) {
+				t.Fatalf("expected stopped VM, got %s", text)
+			}
+			checkPending()
+			cloud.mu.Lock()
+			cloud.vms[0].Status = "running"
+			cloud.mu.Unlock()
+			if text, failed := apply(faultToolsRegistryAt(t, cloud, dir)); !failed {
+				t.Errorf("expected pending address after restart, got %s", text)
+			}
+			checkPending()
+			restarted := faultToolsRegistryAt(t, cloud, dir)
+			if text, failed := restarted.handlers["destroy"](context.Background(), map[string]any{"vm_id": vmID, "confirmed": true}); failed {
+				t.Errorf("destroy: %s", text)
+			}
+			for _, call := range cloud.callLog() {
+				if call == "CreateFloatingIP" || call == "DeleteFloatingIP" || call == "AttachFloatingIP" {
+					t.Fatalf("unexpected %s for pending external address: %v", call, cloud.callLog())
+				}
+			}
+		})
+	}
+}
+
 // When ListFloatingIPs fails, both provision and deploy must stop
 // before the first paid CreateFloatingIP or CreateVM POST (0/0).
 func TestProvisionAndDeploy_ListFloatingIPsFailure_StopsBeforePaidPOST(t *testing.T) {
@@ -1702,38 +1774,15 @@ func TestDeployApply_FIPActionChangedAfterVMRunning_SavePreviewError(t *testing.
 
 	plansDir := filepath.Join(config.DataDir(dir), "plans")
 	planPath := filepath.Join(plansDir, plan.PlanID+".json")
-	var savedPlan []byte
-	var setupErr error
-	usedDirBlocker := false
 	cloud.onDisappear = func() {
-		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
-			if err := os.Chmod(plansDir, 0o500); err != nil {
-				setupErr = err
-			}
-			return
+		// Keep the plan intact while making its path unwritable on every OS.
+		if err := os.Rename(planPath, planPath+".saved"); err != nil {
+			t.Fatal(err)
 		}
-		if usedDirBlocker {
-			return
+		if err := os.Mkdir(planPath, 0o700); err != nil {
+			t.Fatal(err)
 		}
-		raw, err := os.ReadFile(planPath)
-		if err != nil {
-			setupErr = err
-			return
-		}
-		savedPlan = raw
-		if err := os.Remove(planPath); err != nil {
-			setupErr = err
-			return
-		}
-		if err := os.MkdirAll(filepath.Join(planPath, "block"), 0o700); err != nil {
-			setupErr = err
-			return
-		}
-		usedDirBlocker = true
 	}
-	t.Cleanup(func() {
-		_ = os.Chmod(plansDir, 0o700)
-	})
 
 	cliCtx := WithCaller(context.Background(), &Caller{Yes: true})
 	// Call 1 (preview): sees goneFIPID as reusable.
@@ -1745,18 +1794,11 @@ func TestDeployApply_FIPActionChangedAfterVMRunning_SavePreviewError(t *testing.
 	// Call 2 (confirmed): preflight sees goneFIPID, ensureFloatingIP gets 404
 	// and flips FIPActionChanged, then SaveFIPPreview fails.
 	ansText, isErr := r.handlers["deploy_apply"](cliCtx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
-	if usedDirBlocker {
-		if err := os.RemoveAll(planPath); err != nil {
-			t.Fatalf("cleanup remove dir blocker: %v", err)
-		}
-		if err := os.WriteFile(planPath, savedPlan, 0o600); err != nil {
-			t.Fatalf("cleanup restore plan: %v", err)
-		}
-	} else if err := os.Chmod(plansDir, 0o700); err != nil {
-		t.Fatalf("cleanup chmod plans dir: %v", err)
+	if err := os.Remove(planPath); err != nil {
+		t.Fatal(err)
 	}
-	if setupErr != nil {
-		t.Fatalf("failed to inject write fault: %v", setupErr)
+	if err := os.Rename(planPath+".saved", planPath); err != nil {
+		t.Fatal(err)
 	}
 	if !isErr {
 		t.Fatalf("expected error on SaveFIPPreview failure, got non-error: %s", ansText)

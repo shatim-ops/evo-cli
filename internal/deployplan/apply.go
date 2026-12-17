@@ -296,6 +296,11 @@ func ApplyWithOptions(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if err != nil {
 			return nil, err
 		}
+		if v != nil {
+			if err := floatingip.ValidateVMID(v.ID, opts.RequireAdoptVMID); err != nil {
+				return nil, err
+			}
+		}
 		if v == nil || v.ID != opts.RequireAdoptVMID {
 			return nil, ContinuedVMMissingError(opts.RequireAdoptVMID)
 		}
@@ -665,6 +670,9 @@ poll:
 			if e != nil {
 				continue
 			}
+			if err := floatingip.ValidateVMID(cur.ID, vm.ID); err != nil {
+				return &ApplyResult{VMID: vm.ID, Status: "creating"}, err
+			}
 			safeStatus := provision.SafeVMStatus(cur.Status)
 			vmStatus = safeStatus
 			if shown != nil {
@@ -797,9 +805,12 @@ poll:
 	// --- Open the product's ports in the security group (auto). Same code
 	// as the CLI deploy: the rules created are recorded for destroy. ---
 	var ports state.DeploymentRecord
-	opened := sgrules.Open(ctx, cloud, plan.ProjectID, plan.Network.SecurityGroupID, plan.Ports, nil, plan.PortsSource, vm.ID, &ports)
-	if show != nil && show.Ports != nil {
-		show.Ports(opened, &ports)
+	var opened sgrules.OpenResult
+	if !plan.Network.FloatingIP || ip != "" {
+		opened = sgrules.Open(ctx, cloud, plan.ProjectID, plan.Network.SecurityGroupID, plan.Ports, nil, plan.PortsSource, vm.ID, &ports)
+		if show != nil && show.Ports != nil {
+			show.Ports(opened, &ports)
+		}
 	}
 
 	return &ApplyResult{
@@ -924,66 +935,12 @@ func sshUnreachedNote(ip string, waited time.Duration, state portState) string {
 // reserved address.
 func quoteCloud(s string) string { return strconv.Quote(s) }
 
-func fipStateReady(st string) bool {
-	norm := strings.ToLower(strings.TrimSpace(st))
-	if provision.DeletingState(norm) || strings.HasPrefix(norm, "error") {
-		return false
-	}
-	switch norm {
-	case "creating", "attaching", "detaching", "available", "pending", "building", "updating", "provisioning", "deploying",
-		"deleted", "erased", "failed", "terminated", "removed", "destroyed":
-		return false
-	}
-	return true
-}
-
 func fipStateInProgress(st string) bool {
 	switch strings.ToLower(strings.TrimSpace(st)) {
 	case "creating", "attaching", "pending", "building", "updating", "provisioning", "deploying":
 		return true
 	}
 	return false
-}
-
-// detailFullFIPCard resolves the full cloud floating IP card corresponding to
-// an interface's nested floating IP via getFIP (when ID is present) or
-// listFIPs.
-func detailFullFIPCard(
-	in provision.VMInterface,
-	vmID string,
-	getFIP func(string) (*provision.FloatingIP, error),
-	listFIPs func() ([]*provision.FloatingIP, error),
-) *provision.FloatingIP {
-	if in.FloatingIP == nil {
-		return nil
-	}
-	var full *provision.FloatingIP
-	if in.FloatingIP.ID != "" && getFIP != nil {
-		if card, err := getFIP(in.FloatingIP.ID); err == nil && card != nil && card.ID == in.FloatingIP.ID {
-			full = card
-		}
-	}
-	if full == nil && listFIPs != nil {
-		if list, err := listFIPs(); err == nil {
-			for _, cand := range list {
-				if cand == nil || cand.ID == "" {
-					continue
-				}
-				if in.FloatingIP.ID != "" {
-					if cand.ID == in.FloatingIP.ID {
-						full = cand
-						break
-					}
-					continue
-				}
-				if in.FloatingIP.IPAddress != "" && cand.IPAddress == in.FloatingIP.IPAddress && (cand.BoundTo(vmID) || cand.BoundTo(in.ID)) {
-					full = cand
-					break
-				}
-			}
-		}
-	}
-	return full
 }
 
 // detailCheckNestedFIPs validates that detail matches vmID and verifies every
@@ -1007,8 +964,8 @@ func detailCheckNestedFIPs(
 		if in.FloatingIP == nil || in.FloatingIP.EffectiveState() != "" {
 			continue
 		}
-		if full := detailFullFIPCard(in, vmID, getFIP, listFIPs); full != nil && binding.CardSelfContradicts(full, vmID) {
-			return floatingip.CardContradictionErr(full, vmID)
+		if _, err := binding.NestedCard(in, vmID, getFIP, listFIPs); floatingip.InvalidBinding(err) {
+			return err
 		}
 	}
 	return nil
@@ -1032,13 +989,10 @@ func detailFIPCardReady(
 		return false
 	}
 	if st := in.FloatingIP.EffectiveState(); st != "" {
-		return fipStateReady(st)
+		return floatingip.ReadyState(st)
 	}
-	full := detailFullFIPCard(in, vmID, getFIP, listFIPs)
+	full, _ := binding.NestedCard(in, vmID, getFIP, listFIPs)
 	if full == nil || full.IPAddress != in.FloatingIP.IPAddress {
-		return false
-	}
-	if binding.CardSelfContradicts(full, vmID) {
 		return false
 	}
 	return fipReadyForApplyBinding(full, in.FloatingIP.ID, vmID, binding)
@@ -1105,8 +1059,8 @@ func detailPendingFIP(
 			continue
 		}
 		if st == "" {
-			if full := detailFullFIPCard(in, vmID, getFIP, listFIPs); full != nil && binding.CardSelfContradicts(full, vmID) {
-				return "", "", false, floatingip.CardContradictionErr(full, vmID)
+			if _, err := binding.NestedCard(in, vmID, getFIP, listFIPs); floatingip.InvalidBinding(err) {
+				return "", "", false, err
 			}
 		}
 		if detailFIPCardReady(in, binding, vmID, getFIP, listFIPs) {
@@ -1114,7 +1068,7 @@ func detailPendingFIP(
 		}
 		var conflicted bool
 		if st == "" {
-			if full := detailFullFIPCard(in, vmID, getFIP, listFIPs); full != nil && fipBoundToOtherBinding(full, vmID, binding) {
+			if full, _ := binding.NestedCard(in, vmID, getFIP, listFIPs); full != nil && fipBoundToOtherBinding(full, vmID, binding) {
 				conflicted = true
 			}
 		}
@@ -1148,7 +1102,10 @@ func planHasExplicitForeignFIP(plan *Plan, vmID, fipID string) bool {
 		return false
 	}
 	recorded := planRecordedFIPIDForVM(plan, vmID)
-	if plan.RecordedFIPExplicitForeign && recorded != "" && fipID == recorded {
+	if recorded == "" {
+		recorded = planPendingFIPIDForVM(plan, vmID)
+	}
+	if plan.RecordedFIPExplicitForeign && fipID == recorded {
 		return true
 	}
 	for _, e := range plan.ExplicitForeignFIPs {
@@ -1327,21 +1284,13 @@ func nonEmptyIDs(ids []string) []string {
 }
 
 func fipReadyForApplyBinding(f *provision.FloatingIP, expectedID, vmID string, binding floatingip.VMBindingResult) bool {
-	if f == nil || f.ID == "" || f.IPAddress == "" || f.OnNATGateway() || !fipStateReady(f.EffectiveState()) {
+	if f == nil || f.ID == "" || f.IPAddress == "" || f.OnNATGateway() || !floatingip.ReadyState(f.EffectiveState()) {
 		return false
 	}
 	if expectedID != "" && projectscope.Canonical(f.ID) != projectscope.Canonical(expectedID) {
 		return false
 	}
 	return binding.CardBoundToTarget(f, vmID)
-}
-
-func fipReadyForApply(f *provision.FloatingIP, expectedID, vmID string, ifaceIDs ...string) bool {
-	validIfaces := nonEmptyIDs(ifaceIDs)
-	return fipReadyForApplyBinding(f, expectedID, vmID, floatingip.VMBindingResult{
-		IfaceIDs:          validIfaces,
-		IfaceListComplete: len(validIfaces) > 0,
-	})
 }
 
 type ensureFIPResult struct {

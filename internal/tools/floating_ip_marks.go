@@ -726,33 +726,6 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 			}
 		}
 		if detail != nil {
-			findNestedFull := func(in provision.VMInterface) (*provision.FloatingIP, error) {
-				if in.FloatingIP == nil {
-					return nil, nil
-				}
-				if in.FloatingIP.ID != "" {
-					if card, gerr := cachedGetFIP(in.FloatingIP.ID); gerr == nil && card != nil && card.ID == in.FloatingIP.ID {
-						return card, nil
-					} else if gerr != nil && !floatingip.ServiceNotFound(gerr) {
-						return nil, gerr
-					}
-				}
-				for _, cand := range boundList {
-					if cand == nil || cand.ID == "" {
-						continue
-					}
-					if in.FloatingIP.ID != "" {
-						if cand.ID == in.FloatingIP.ID {
-							return cand, nil
-						}
-						continue
-					}
-					if in.FloatingIP.IPAddress != "" && cand.IPAddress == in.FloatingIP.IPAddress && (cand.BoundTo(targetVMID) || cand.BoundTo(in.ID)) {
-						return cand, nil
-					}
-				}
-				return nil, nil
-			}
 			// Validate all nested interface FIPs that omit state/status against
 			// their full cloud card BEFORE returning Attached=true.
 			nestedForeign := map[string]bool{}
@@ -760,17 +733,12 @@ func resolveDeployApplyFloatingIP(ctx context.Context, eng *engine.Engine, plan 
 				if in.FloatingIP == nil || in.FloatingIP.EffectiveState() != "" {
 					continue
 				}
-				full, ferr := findNestedFull(in)
+				full, ferr := binding.NestedCard(in, targetVMID, cachedGetFIP, loadFIPs)
 				if ferr != nil {
 					return deployApplyFIPPlan{ID: in.FloatingIP.ID, Name: in.FloatingIP.Name, OmitPreviewKey: true, Checked: false, Err: ferr}
 				}
-				if full != nil {
-					if binding.CardSelfContradicts(full, targetVMID) {
-						return deployApplyFIPPlan{ID: full.ID, Name: full.Name, Checked: false, Err: floatingip.CardContradictionErr(full, targetVMID)}
-					}
-					if binding.CardBoundToOther(full, targetVMID) {
-						nestedForeign[in.FloatingIP.ID] = true
-					}
+				if full != nil && binding.CardBoundToOther(full, targetVMID) {
+					nestedForeign[in.FloatingIP.ID] = true
 				}
 			}
 			for _, in := range detail.Interfaces {

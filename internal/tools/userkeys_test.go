@@ -11,12 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 )
@@ -108,7 +108,7 @@ func TestLoadUserKeys(t *testing.T) {
 // quote and a leading word that looks like a flag arrives byte for byte, and
 // a second run adds nothing.
 func TestUserKeysScript(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if !config.PermissionsEnforced() {
 		t.Skip("the script runs on the Linux VM; here it needs a POSIX sh")
 	}
 	sh, err := exec.LookPath("sh")

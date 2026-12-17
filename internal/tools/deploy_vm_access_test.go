@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -267,7 +266,7 @@ func TestDeployApply_LegacyPasswordPlanEmptyMetaStaticUsesPasswordFile(t *testin
 	if err := json.Unmarshal([]byte(text), &res); err != nil {
 		t.Fatalf("non-JSON response: %s", text)
 	}
-	if runtime.GOOS == "windows" {
+	if !config.VMAccessSupported() {
 		if !isErr || res["reason"] != "CONFIG_INVALID" || cloud.creates != 0 {
 			t.Fatalf("Windows should refuse password-file plan with CONFIG_INVALID and 0 creates: isErr=%v creates=%d res=%s", isErr, cloud.creates, text)
 		}
@@ -361,7 +360,7 @@ func TestDeployApply_PersonalCLIKeepsPasswordOnUnknownPOST(t *testing.T) {
 	})
 
 	t.Run("protected_local", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
+		if !config.VMAccessSupported() {
 			t.Skip("local password files require Unix permissions")
 		}
 		fc := &faultCloud{noDial: true}

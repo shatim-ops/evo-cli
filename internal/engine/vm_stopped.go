@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -64,7 +65,13 @@ func (e *Engine) vmStopped(ctx context.Context, rec *state.DeploymentRecord, cod
 	}
 	e.Cloud.SetToken(tok.Value)
 	vm, err := e.Cloud.GetVM(cctx, rec.VMID)
-	if err != nil || vm == nil || !VMStateCovered(vm.Status) {
+	if err != nil || vm == nil {
+		return "", nil
+	}
+	if err := floatingip.ValidateVMID(vm.ID, rec.VMID); err != nil {
+		return "", err
+	}
+	if !VMStateCovered(vm.Status) {
 		return "", nil
 	}
 	if vmTransitStates[vm.Status] {

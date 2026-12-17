@@ -2867,8 +2867,12 @@ func TestPreSSH_FIPInterfaceOwnershipRejectsDetachingAndForeignVMDetail(t *testi
 				}
 
 				if !tc.wantOK {
-					if err == nil || clerrors.Reason(err) != clerrors.CodeVMProvisionFailed {
-						t.Fatalf("%s err = %v, want VM_PROVISION_FAILED", op, err)
+					want := clerrors.CodeVMProvisionFailed
+					if op == "deploy" && tc.detailID != vmID {
+						want = clerrors.CodeAPIError
+					}
+					if err == nil || clerrors.Reason(err) != want {
+						t.Fatalf("%s err = %v, want %s", op, err, want)
 					}
 					if connects.Load() != 0 || uploads.Load() != 0 {
 						t.Fatalf("%s SSH activity = (connect:%d, upload:%d), want (0, 0)", op, connects.Load(), uploads.Load())
@@ -3304,4 +3308,38 @@ func TestDestroy_UnconfirmedFIPRequiresOwnershipProvenance(t *testing.T) {
 			t.Fatalf("DeleteFloatingIP calls = %d, want 1 for receipt-confirmed FIP", gotDeletes)
 		}
 	})
+}
+
+// A conflicting VM card is a definitive refusal even when the call budget
+// expires as the response arrives.
+func TestDeploy_WrongVMAtCallBound(t *testing.T) {
+	var received bool
+	cloud := &mockCloudAPI{getVMDetailFn: func(context.Context, string) (*provision.VMDetail, error) {
+		received = true
+		return &provision.VMDetail{ID: "another-vm"}, nil
+	}}
+	dep, connects, uploads := newCountingMockDeployer()
+	eng, dir := newTestEngine(t, cloud, dep)
+	opts := newDeployOpts(t, dir)
+	opts.Until = time.Now().Add(time.Hour)
+	eng.now = func() time.Time {
+		if received {
+			return opts.Until
+		}
+		return opts.Until.Add(-time.Hour)
+	}
+	sf := &state.File{Version: state.CurrentVersion}
+	sf.UpsertDeployment(state.DeploymentRecord{
+		ID: "target", VMID: "target", VMName: "evo-web", Status: "provisioned",
+		ProjectID: eng.Config.ProjectID, ComposePath: composePath(opts.ComposeFile),
+	})
+	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Deploy(context.Background(), opts); !received || clerrors.Reason(err) != clerrors.CodeAPIError {
+		t.Fatalf("received=%v, deploy error=%v, want API_ERROR", received, err)
+	}
+	if connects.Load() != 0 || uploads.Load() != 0 {
+		t.Fatal("SSH reached after VM identity mismatch")
+	}
 }

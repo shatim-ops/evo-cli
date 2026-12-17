@@ -72,6 +72,11 @@ func (e *Engine) atBound(ctx context.Context, err error) error {
 	if err == nil || e.decided || stderrors.As(err, &going) || isFatalSSHError(err) || ctx.Err() != nil || e.phase == "" || !e.past() {
 		return err
 	}
+	// A mismatched VM or conflicting binding is a definitive refusal,
+	// even if the call budget expired while reading the card.
+	if bindingErr, fatal := AsAmbiguousFIPBinding(err); fatal {
+		return bindingErr
+	}
 	return &InProgress{Phase: e.phase, Detail: errLine(err)}
 }
 

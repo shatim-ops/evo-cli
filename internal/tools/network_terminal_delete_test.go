@@ -16,11 +16,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
@@ -1581,7 +1581,7 @@ func TestDryRunStandaloneVpcRouteReceiptImmutable(t *testing.T) {
 					t.Fatalf("write deleting-gen blocker file: %v", err)
 				}
 			}
-			if tc.readonlyGenDir && runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			if tc.readonlyGenDir && config.PermissionsEnforced() && os.Geteuid() != 0 {
 				if err := os.Chmod(genDir, 0o500); err != nil {
 					t.Fatalf("chmod deleting-gen read-only: %v", err)
 				}

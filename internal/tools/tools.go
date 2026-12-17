@@ -2189,6 +2189,9 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		var lostFIPAsk string
 		if slices.Contains(u.Creates, "floating_ip") {
 			fip := plannedAdoptedFloatingIP(ctx, eng, u.ProjectID, rec.VMID, rec.VMName, rec.FloatingIPID)
+			if err, fatal := engine.AsAmbiguousFIPBinding(fip.Err); fatal {
+				return "", nil, nil, err
+			}
 			if fip.Name != "" {
 				answer["floating_ip_name"] = fip.Name
 			}
@@ -2205,6 +2208,9 @@ func (s *Registry) deployAnswerChoiceWithOptions(ctx context.Context, args map[s
 		} else {
 			if rec.FloatingIPID != "" {
 				snap := eng.InspectHeldFIP(ctx, rec.FloatingIPID, rec.VMID, rec.VMIP)
+				if err, fatal := engine.AsAmbiguousFIPBinding(snap.Err); fatal {
+					return "", nil, nil, err
+				}
 				if snap.Checked && snap.IPAddress != "" {
 					rec.VMIP = snap.IPAddress
 					answer["vm_ip"] = rec.VMIP
@@ -2382,6 +2388,9 @@ func (s *Registry) deployAddressAnswer(ctx context.Context, eng *engine.Engine, 
 
 func (s *Registry) deployAddressAskAnswer(ctx context.Context, args map[string]any, eng *engine.Engine, ask *floatingip.AskError, logText string) string {
 	fresh, err := s.deployAnswerWithOptions(ctx, args, eng, true)
+	if bindingErr, fatal := engine.AsAmbiguousFIPBinding(err); fatal {
+		return s.deployRefusal(eng, bindingErr, nil)
+	}
 	if err == nil {
 		var m map[string]any
 		if json.Unmarshal([]byte(fresh), &m) == nil && m != nil {
@@ -2608,6 +2617,7 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		} else {
 			if u.Deployment.FloatingIPID != "" {
 				snap := eng.InspectHeldFIP(ctx, u.Deployment.FloatingIPID, u.Deployment.VMID, u.Deployment.VMIP)
+				fipErr = snap.Err
 				if !snap.Checked {
 					reason := clierrors.Reason(snap.Err)
 					if reason == clierrors.CodeAuthRequired || reason == clierrors.CodeAuthFailed || reason == clierrors.CodeAuthExpired {
@@ -2627,6 +2637,9 @@ func (s *Registry) deployFloatingIPChangedSincePreview(ctx context.Context, args
 		fipChecked = fip.Checked
 		fipErr = fip.Err
 		hasChoice = true
+	}
+	if err, fatal := engine.AsAmbiguousFIPBinding(fipErr); fatal {
+		return nil, failed(ctx, err, nil), true
 	}
 	if currentSig == "" && currentAskSig == "" {
 		return nil, "", false
@@ -3009,6 +3022,9 @@ func (s *Registry) planProvision(ctx context.Context, args map[string]any) (*Pla
 				}
 				previewAnchorSig = fmt.Sprintf("vm=%s|action=adopt|adopt=%q|fip=%s|no_ip=%t", vmName, rec.VMID, savedChoice.Sig(), noPublicIP)
 			}
+		}
+		if floatingip.InvalidBinding(plannedFIP.Err) {
+			return nil, plannedFIP.Err
 		}
 		preview.SetFloatingIPAction(plannedFIP.PreviewAction())
 		if plannedFIP.Name != "" {
@@ -3737,8 +3753,13 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 		select {
 		case <-budget:
 			// The state now, not the one of the last tick (axis 2).
-			if updated, err := eng.Cloud.GetVM(endCtx, vm.ID); err == nil && updated.Status != "" {
-				vmStatus = provisionStatus(updated.Status)
+			if updated, err := eng.Cloud.GetVM(endCtx, vm.ID); err == nil && updated != nil {
+				if err := floatingip.ValidateVMID(updated.ID, vm.ID); err != nil {
+					return errAnswer(err, leftFields(map[string]any{})), true
+				}
+				if updated.Status != "" {
+					vmStatus = provisionStatus(updated.Status)
+				}
 			}
 			return cutShort()
 		case <-deadline:
@@ -3759,8 +3780,11 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 			wait.Show()
 		case <-ticker.C:
 			updated, err := eng.Cloud.GetVM(readCtx, vm.ID)
-			if err != nil {
+			if err != nil || updated == nil {
 				continue
+			}
+			if err := floatingip.ValidateVMID(updated.ID, vm.ID); err != nil {
+				return errAnswer(err, leftFields(map[string]any{})), true
 			}
 			if updated.Status == "active" || updated.Status == "running" {
 				vmStatus = provisionStatus(updated.Status)
@@ -3774,6 +3798,9 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				switch {
 				case bootFIP != nil:
 					ip, id, err := eng.WaitBootFIP(readCtx, bootFIP, vm.ID, projectID)
+					if floatingip.InvalidBinding(err) {
+						return errAnswer(err, leftFields(map[string]any{"floating_ip_id": fipID})), true
+					}
 					publicIP, fipID, fipErr = ip, firstNonEmptyStr(id, fipID), err
 				case !noPublicIP:
 					// The FIP made after boot is recorded too, so destroy
@@ -3806,7 +3833,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 					if _, changed := engine.AsFIPChoiceChanged(err); changed {
 						return fipChangedAnswer(vm.ID)
 					}
-					if _, amb := engine.AsAmbiguousFIPBinding(err); amb {
+					if floatingip.InvalidBinding(err) {
 						serr := saveState(vm.ID, "provisioned", "")
 						fields := leftFields(s.addressFields(err, werr))
 						msg := err.Error() + notInState(vm.ID, serr)
@@ -3860,7 +3887,7 @@ func (s *Registry) provisionVM(ctx context.Context, eng *engine.Engine, args map
 				var opened *sgrules.OpenResult
 				portsNote := ""
 				// sgIDs always holds the zone's group: provision refuses without one.
-				if len(tcpPorts)+len(udpPorts) > 0 {
+				if len(tcpPorts)+len(udpPorts) > 0 && fipErr == nil && (noPublicIP || publicIP != "") {
 					res := sgrules.Open(ctx, eng.Cloud, projectID, sgIDs[0], tcpPorts, udpPorts, stringArg(args, "cidr"), vm.ID, &ports)
 					opened = &res
 					portsNote = res.Note()

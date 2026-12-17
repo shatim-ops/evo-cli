@@ -255,20 +255,23 @@ func TestVMCreate_PostCreateLanguage_KnownHostsWarning(t *testing.T) {
 	}
 }
 
+// A directory at state.lock prevents updates while keeping state.json readable.
+func blockStateLock(t *testing.T, work string) {
+	t.Helper()
+	lockPath := filepath.Join(filepath.Dir(state.DefaultPath(work)), "state.lock")
+	if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestVMCreate_StateSaveFailure_NoContradiction verifies that when writing local
 // state fails after a VM is created in the cloud, evo vm create reports the
 // actual outcome without contradicting itself or what is on disk, across RU,
 // EN and --json.
 func TestVMCreate_StateSaveFailure_NoContradiction(t *testing.T) {
-	blockStateLock := func(t *testing.T, work string) {
-		t.Helper()
-		lockPath := filepath.Join(work, ".evo", "state.lock")
-		_ = os.Remove(lockPath)
-		if err := os.MkdirAll(lockPath, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	type scenario struct {
 		name            string
 		status          string

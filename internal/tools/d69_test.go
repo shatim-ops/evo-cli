@@ -11,11 +11,11 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -102,7 +102,7 @@ func TestD69_DeployApplyCancelledNamesVMPlanAndPassword(t *testing.T) {
 		}
 		text, isErr := r.handlers["deploy_apply"](ctx, map[string]any{"plan_id": plan.PlanID, "confirmed": true})
 		m := decode(t, text)
-		if runtime.GOOS == "windows" {
+		if !config.VMAccessSupported() {
 			if !isErr || m["reason"] != "CONFIG_INVALID" || cloud.creates != 0 {
 				t.Errorf("want CONFIG_INVALID before create on Windows: %s", text)
 			}

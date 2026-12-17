@@ -232,15 +232,17 @@ func Write(path string, f *File) error {
 		)
 	}
 	tmp := tmpFile.Name()
-	_, err = tmpFile.Write(data)
+	if config.PermissionsEnforced() {
+		err = tmpFile.Chmod(0o600)
+	}
+	if err == nil {
+		_, err = tmpFile.Write(data)
+	}
 	if err == nil {
 		err = tmpFile.Sync()
 	}
 	if cerr := tmpFile.Close(); err == nil {
 		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(tmp, 0o644) // CreateTemp makes it 0600
 	}
 	if err != nil {
 		_ = os.Remove(tmp)

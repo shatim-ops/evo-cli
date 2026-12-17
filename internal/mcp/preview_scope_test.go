@@ -538,6 +538,14 @@ func (c *statelessUnnamedCloud) GetVM(_ context.Context, id string) (*provision.
 	return &provision.VM{ID: id, Status: "active"}, nil
 }
 
+func (c *statelessUnnamedCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	vm, err := c.GetVM(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &provision.VMDetail{ID: vm.ID, Name: vm.Name, State: vm.Status}, nil
+}
+
 func (c *statelessUnnamedCloud) setFirstVMActive() {
 	c.listMu.Lock()
 	defer c.listMu.Unlock()

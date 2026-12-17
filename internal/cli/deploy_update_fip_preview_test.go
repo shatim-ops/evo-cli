@@ -157,7 +157,7 @@ func TestDeployUpdate_FloatingIPName_HumanJSONAndMCP(t *testing.T) {
 	})
 }
 
-type occupiedFIPAuditCloud struct {
+type occupiedFIPCloud struct {
 	provision.CloudAPI
 	mu          sync.Mutex
 	fips        []*provision.FloatingIP
@@ -168,13 +168,13 @@ type occupiedFIPAuditCloud struct {
 	failCreateV bool
 }
 
-func (c *occupiedFIPAuditCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
+func (c *occupiedFIPCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.fips), nil
 }
 
-func (c *occupiedFIPAuditCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+func (c *occupiedFIPCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.createFIPs = append(c.createFIPs, req.Name)
@@ -189,7 +189,7 @@ func (c *occupiedFIPAuditCloud) CreateFloatingIP(_ context.Context, req provisio
 	}, nil
 }
 
-func (c *occupiedFIPAuditCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
+func (c *occupiedFIPCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
 	c.mu.Lock()
 	c.createVMs++
 	fail := c.failCreateV
@@ -200,27 +200,27 @@ func (c *occupiedFIPAuditCloud) CreateVM(ctx context.Context, req provision.Crea
 	return c.CloudAPI.CreateVM(ctx, req)
 }
 
-func (c *occupiedFIPAuditCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
+func (c *occupiedFIPCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
 	c.mu.Lock()
 	c.deletedIDs = append(c.deletedIDs, id)
 	c.mu.Unlock()
 	return nil
 }
 
-// D1 & D2 CLI + MCP regression tests:
-//   - D1: CLI vm create --dry-run and --yes with pre-existing free fip-qa-vm-1-boot
-//     pick fip-qa-vm-1-boot1 and never delete the pre-existing fip-taken-1 on
+// Occupied floating IP names across CLI and MCP:
+//   - CLI vm create --dry-run and --yes with pre-existing free fip-qa-vm-1-boot
+//     pick the next free name and never delete the pre-existing fip-taken-1 on
 //     CreateVM rollback.
-//   - D2: CLI deploy apply --yes and MCP deploy_apply(confirmed=true) on a fresh
+//   - CLI deploy apply --yes and MCP deploy_apply(confirmed=true) on a fresh
 //     plan with occupied plan-vm-fip both stop before POST /vms (0 CreateVM,
 //     0 CreateFloatingIP, 0 DeleteFloatingIP) and announce plan-vm-fip-r1.
 func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
-	t.Run("D1_cli_vm_create_preexisting_free_fip_not_deleted", func(t *testing.T) {
+	t.Run("cli_vm_create_preexisting_free_fip_not_deleted", func(t *testing.T) {
 		_ = withParityWorld(t)
 		base := provision.DefaultBootFIPName("qa-vm-1")
 		wantNext := provision.NextFIPName(base, 1)
 
-		audit := &occupiedFIPAuditCloud{
+		cloud := &occupiedFIPCloud{
 			fips: []*provision.FloatingIP{{
 				ID:        "fip-taken-1",
 				Name:      base,
@@ -235,8 +235,8 @@ func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			audit.CloudAPI = e.Cloud
-			e.Cloud = audit
+			cloud.CloudAPI = e.Cloud
+			e.Cloud = cloud
 			return e, nil
 		}
 		t.Cleanup(func() { toolEngine = prevEngine })
@@ -255,11 +255,11 @@ func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
 		if code == 0 {
 			t.Fatalf("vm create --yes succeeded despite CreateVM failure: stdout=%q stderr=%q", out, errOut)
 		}
-		audit.mu.Lock()
-		createdNames := slices.Clone(audit.createFIPs)
-		createdIDs := slices.Clone(audit.createdIDs)
-		deletedIDs := slices.Clone(audit.deletedIDs)
-		audit.mu.Unlock()
+		cloud.mu.Lock()
+		createdNames := slices.Clone(cloud.createFIPs)
+		createdIDs := slices.Clone(cloud.createdIDs)
+		deletedIDs := slices.Clone(cloud.deletedIDs)
+		cloud.mu.Unlock()
 		if len(createdNames) != 1 || createdNames[0] != wantNext {
 			t.Fatalf("CreateFloatingIP names = %v, want [%q]", createdNames, wantNext)
 		}
@@ -273,12 +273,12 @@ func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
 		}
 	})
 
-	t.Run("D2_cli_and_mcp_deploy_apply_occupied_fip_parity", func(t *testing.T) {
+	t.Run("cli_and_mcp_deploy_apply_occupied_fip_parity", func(t *testing.T) {
 		_ = withParityWorld(t)
 		base := provision.FitName("plan-vm", "-fip")
 		wantNext := provision.NextFIPName(base, 1)
 
-		audit := &occupiedFIPAuditCloud{
+		cloud := &occupiedFIPCloud{
 			fips: []*provision.FloatingIP{{
 				ID:        "fip-plan-taken",
 				Name:      base,
@@ -292,8 +292,8 @@ func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			audit.CloudAPI = e.Cloud
-			e.Cloud = audit
+			cloud.CloudAPI = e.Cloud
+			e.Cloud = cloud
 			return e, nil
 		}
 		t.Cleanup(func() { toolEngine = prevEngine })
@@ -318,11 +318,11 @@ func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
 		if !strings.Contains(out+errOut, wantNext) {
 			t.Fatalf("CLI deploy apply --yes missing updated FIP %q: stdout=%q stderr=%q", wantNext, out, errOut)
 		}
-		audit.mu.Lock()
-		if audit.createVMs != 0 || len(audit.createFIPs) != 0 || len(audit.deletedIDs) != 0 {
-			t.Fatalf("CLI deploy apply --yes sent writes: createVMs=%d createFIPs=%v deletedIDs=%v", audit.createVMs, audit.createFIPs, audit.deletedIDs)
+		cloud.mu.Lock()
+		if cloud.createVMs != 0 || len(cloud.createFIPs) != 0 || len(cloud.deletedIDs) != 0 {
+			t.Fatalf("CLI deploy apply --yes sent writes: createVMs=%d createFIPs=%v deletedIDs=%v", cloud.createVMs, cloud.createFIPs, cloud.deletedIDs)
 		}
-		audit.mu.Unlock()
+		cloud.mu.Unlock()
 
 		// Fresh MCP stdio server calling deploy_apply(confirmed=true) directly
 		// (without prior preview in memory) must match CLI: 0 POST /vms, 0 POST FIP,
@@ -336,11 +336,11 @@ func TestFIP_CLIAndMCP_OccupiedBootAndPlanFIP(t *testing.T) {
 		if mcpAns["status"] != "confirmation_required" || !strings.Contains(string(b), wantNext) {
 			t.Fatalf("MCP deploy_apply(confirmed=true) did not return updated confirmation_required with %q: %s", wantNext, string(b))
 		}
-		audit.mu.Lock()
-		if audit.createVMs != 0 || len(audit.createFIPs) != 0 || len(audit.deletedIDs) != 0 {
-			t.Fatalf("MCP deploy_apply(confirmed=true) sent writes: createVMs=%d createFIPs=%v deletedIDs=%v", audit.createVMs, audit.createFIPs, audit.deletedIDs)
+		cloud.mu.Lock()
+		if cloud.createVMs != 0 || len(cloud.createFIPs) != 0 || len(cloud.deletedIDs) != 0 {
+			t.Fatalf("MCP deploy_apply(confirmed=true) sent writes: createVMs=%d createFIPs=%v deletedIDs=%v", cloud.createVMs, cloud.createFIPs, cloud.deletedIDs)
 		}
-		audit.mu.Unlock()
+		cloud.mu.Unlock()
 	})
 }
 
@@ -389,7 +389,7 @@ func TestPreviewBody_D135FloatingIPNameJSONPaths(t *testing.T) {
 	wantPlanBaseFIP := provision.FitName("json-plan-vm", "-fip")
 	wantPlanNextFIP := provision.NextFIPName(wantPlanBaseFIP, 1)
 
-	audit := &occupiedFIPAuditCloud{
+	cloud := &occupiedFIPCloud{
 		fips: []*provision.FloatingIP{{
 			ID:        "fip-json-plan-taken",
 			Name:      wantPlanBaseFIP,
@@ -403,8 +403,8 @@ func TestPreviewBody_D135FloatingIPNameJSONPaths(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		audit.CloudAPI = e.Cloud
-		e.Cloud = audit
+		cloud.CloudAPI = e.Cloud
+		e.Cloud = cloud
 		return e, nil
 	}
 	t.Cleanup(func() { toolEngine = prevEngine })

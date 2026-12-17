@@ -320,7 +320,11 @@ func (e *Engine) InspectHeldFIP(ctx context.Context, fipID, vmID, fallbackIP str
 	}
 	ip := f.IPAddress
 	if ip == "" && vmID != "" {
-		if resolved, rerr := e.confirmFIPAddressOnVM(lctx, vmID, fipID, fallbackIP, false); rerr == nil && resolved != "" {
+		resolved, rerr := e.confirmFIPAddressOnVM(lctx, vmID, fipID, fallbackIP, false)
+		if err, fatal := AsAmbiguousFIPBinding(rerr); fatal {
+			return HeldFIPSnapshot{ID: fipID, Err: err}
+		}
+		if rerr == nil && resolved != "" {
 			ip = resolved
 		}
 	}
@@ -417,6 +421,9 @@ func isAuthLookupErr(err error) bool {
 // choice and unresolved-receipt prompt (LostFIPAsk) match the consent captured
 // at preview time, refusing unchecked lists when a prior choice was pinned.
 func checkDeployFIPConsent(ctx context.Context, fip BootFIPPreview, approvedLostAsk string) error {
+	if err, fatal := AsAmbiguousFIPBinding(fip.Err); fatal {
+		return err
+	}
 	if !fip.Checked && isAuthLookupErr(fip.Err) {
 		return fip.Err
 	}
@@ -607,96 +614,56 @@ func (e *Engine) InspectVMFloatingIPWithBase(ctx context.Context, projectID, rec
 	if base == "" {
 		base = fipName(vmID)
 	}
-	if recordedFIPID != "" {
-		var lookupErr error
-		if projectID != "" && e.Cloud != nil {
-			lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
-			authed := e.Auth == nil
-			if e.Auth != nil {
-				if tok, err := e.Auth.Token(lctx); err != nil {
-					lookupErr = err
-				} else {
-					e.Cloud.SetToken(tok.Value)
-					authed = true
-				}
-			}
-			if authed {
-				f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID)
-				if err != nil {
-					lookupErr = err
-				} else if f == nil {
-					lookupErr = clerrors.New(clerrors.CodeAPIError,
-						i18n.Tf("floating IP %q read returned no card", "чтение floating IP %q не вернуло карточку", recordedFIPID), "")
-				} else {
-					attached := false
-					foreign := false
-					var bindErr error
-					if f.OnNATGateway() {
-						foreign = true
-					} else if vmID != "" {
-						owned, isForeign, derr := e.fipOwnedByVM(lctx, f, vmID, false)
-						bindErr = derr
-						if derr == nil {
-							attached = owned && !isForeign
-							foreign = isForeign
-						}
-					} else if f.Bound() {
-						foreign = true
-					}
-					cancel()
-					if bindErr != nil {
-						return BootFIPPreview{Name: f.Name, ID: firstNonEmpty(f.ID, recordedFIPID), Checked: false, Reused: false, Err: bindErr}
-					}
-					return BootFIPPreview{Name: f.Name, ID: firstNonEmpty(f.ID, recordedFIPID), Checked: true, Reused: true, Attached: attached, Foreign: foreign}
-				}
-			}
-			cancel()
-		}
-		return BootFIPPreview{ID: recordedFIPID, Checked: false, Reused: false, Err: lookupErr}
-	}
 	var fips []*provision.FloatingIP
 	var detail *provision.VMDetail
-	var detailErr error
+	var recorded *provision.FloatingIP
+	var detailErr, lookupErr error
+	lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
+	defer cancel()
 	checked := false
-	var lookupErr error
 	if projectID != "" && e.Cloud != nil {
-		lctx, cancel := context.WithTimeout(ctx, PreviewLookupTimeout)
-		authed := e.Auth == nil
 		if e.Auth != nil {
 			tok, err := e.Auth.Token(lctx)
 			if err != nil {
 				lookupErr = err
 			} else {
 				e.Cloud.SetToken(tok.Value)
-				authed = true
 			}
 		}
-		if authed {
-			list, err := e.Cloud.ListFloatingIPs(lctx, projectID)
-			if err != nil {
-				lookupErr = err
-			} else {
-				fips = list
-				checked = true
+		if lookupErr == nil {
+			fips, lookupErr = e.Cloud.ListFloatingIPs(lctx, projectID)
+			if provision.IsIncompleteList(lookupErr) {
+				return BootFIPPreview{Err: lookupErr}
 			}
+			checked = lookupErr == nil
 			if vmID != "" {
-				d, derr := e.Cloud.GetVMDetail(lctx, vmID)
-				if derr != nil {
-					detailErr = derr
-				} else if d != nil {
-					detail = d
+				detail, detailErr = e.Cloud.GetVMDetail(lctx, vmID)
+				if err := floatingip.ValidateVMDetail(detail, vmID); err != nil {
+					return BootFIPPreview{Err: err}
 				}
 			}
+			if recordedFIPID != "" {
+				f, err := e.Cloud.GetFloatingIP(lctx, recordedFIPID)
+				if err != nil {
+					return BootFIPPreview{ID: recordedFIPID, Err: err}
+				}
+				if f == nil || f.ID != recordedFIPID {
+					return BootFIPPreview{ID: recordedFIPID, Err: floatingip.CardContradictionErr(f, vmID)}
+				}
+				recorded = f
+			}
 		}
-		cancel()
 	}
-	binding := resolveVMBoundFIP(detail, vmID, fips)
-	if binding.Ambiguous {
-		return BootFIPPreview{
-			Name:    floatingip.FreeName(sf, fips, receiptProject, base),
-			Checked: false,
-			Err:     binding.AmbiguousErr(vmID),
+	binding, err := resolveVMBoundFIP(lctx, e.Cloud, detail, vmID, fips, recorded)
+	if err != nil {
+		return BootFIPPreview{Name: floatingip.FreeName(sf, fips, receiptProject, base), Err: err}
+	}
+	if recordedFIPID != "" {
+		if recorded == nil || detailErr != nil {
+			return BootFIPPreview{ID: recordedFIPID, Err: errors.Join(lookupErr, detailErr)}
 		}
+		return BootFIPPreview{Name: recorded.Name, ID: recorded.ID, Checked: true, Reused: true,
+			Attached: binding.CardBoundToTarget(recorded, vmID), Foreign: binding.CardBoundToOther(recorded, vmID)}
 	}
 	if vmID != "" && detailErr != nil {
 		checked = false

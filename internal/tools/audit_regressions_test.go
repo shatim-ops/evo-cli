@@ -14,7 +14,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -438,7 +437,7 @@ func TestQuotaClassification_PreservedOnSecretVMCreateRefusals(t *testing.T) {
 			t.Fatalf("deploy_apply leaked secret: %s", text)
 		}
 		m := decode(t, text)
-		if runtime.GOOS == "windows" {
+		if !config.VMAccessSupported() {
 			if m["reason"] != clierrors.CodeConfigInvalid {
 				t.Errorf("windows safe refusal reason = %v, want CONFIG_INVALID: %s", m["reason"], text)
 			}

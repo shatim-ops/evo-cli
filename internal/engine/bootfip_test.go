@@ -660,7 +660,7 @@ func TestDeployPreview_ListFloatingIPsTimeoutMarksUnchecked(t *testing.T) {
 	}
 }
 
-// D1: A pre-existing free floating IP in the project named fip-<vm>-boot
+// A pre-existing free floating IP in the project named fip-<vm>-boot
 // without evo's create marker must NOT be hijacked by leftBootFIPIn and must
 // NEVER be deleted on CreateVM rollback. Both DeployPreview and Deploy advance
 // to the next free name (fip-<vm>-boot1), and rollback deletes only the FIP
@@ -713,7 +713,7 @@ func TestDeploy_PreExistingFreeBootFIP_NotReusedNotDeletedOnRollback(t *testing.
 	}
 }
 
-// D1: Even when a free evo-marked leftover boot FIP is legitimately reused by
+// Even when a free evo-marked leftover boot FIP is legitimately reused by
 // leftBootFIPIn, rollback after a CreateVM failure must NOT delete it because
 // the current call did not create it (0 DeleteFloatingIP).
 func TestDeploy_ReusedEvoLeftBootFIP_NotDeletedOnCreateVMFailure(t *testing.T) {

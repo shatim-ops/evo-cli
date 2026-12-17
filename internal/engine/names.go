@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 
+	"github.com/shatim-ops/evo-cli/internal/floatingip"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
 )
@@ -19,6 +20,13 @@ import (
 // v1.0.1). Best effort and bounded by StatusRefreshTimeout: a name not
 // found stays empty and the ID is shown instead.
 func (e *Engine) withNames(ctx context.Context, rec state.DeploymentRecord, vm *provision.VM, fetchVM bool) state.DeploymentRecord {
+	named, _ := e.checkedNames(ctx, rec, vm, fetchVM)
+	return named
+}
+
+// checkedNames lets deploy stop on a conflicting VM identity even when
+// the lookup was only needed to fill in a legacy record's missing name.
+func (e *Engine) checkedNames(ctx context.Context, rec state.DeploymentRecord, vm *provision.VM, fetchVM bool) (state.DeploymentRecord, error) {
 	fromVM := func(vm *provision.VM) {
 		if vm == nil {
 			return
@@ -35,7 +43,7 @@ func (e *Engine) withNames(ctx context.Context, rec state.DeploymentRecord, vm *
 	needZone := rec.ZoneName == "" && rec.Region != ""
 	needFlavor := rec.FlavorName == "" && rec.VMFlavor != ""
 	if !needVM && !needZone && !needFlavor || e.Auth == nil || e.Cloud == nil {
-		return rec
+		return rec, nil
 	}
 	// GET /vms/{id} carries no project: a VM of another project answers
 	// 404 to this key (see CheckCloud). The lists are not per project.
@@ -46,11 +54,14 @@ func (e *Engine) withNames(ctx context.Context, rec state.DeploymentRecord, vm *
 	defer cancel()
 	tok, err := e.Auth.Token(cctx)
 	if err != nil {
-		return rec
+		return rec, nil
 	}
 	e.Cloud.SetToken(tok.Value)
 	if needVM {
-		if got, err := e.Cloud.GetVM(cctx, rec.VMID); err == nil {
+		if got, err := e.Cloud.GetVM(cctx, rec.VMID); err == nil && got != nil {
+			if err := floatingip.ValidateVMID(got.ID, rec.VMID); err != nil {
+				return rec, err
+			}
 			fromVM(got)
 		}
 	}
@@ -74,7 +85,7 @@ func (e *Engine) withNames(ctx context.Context, rec state.DeploymentRecord, vm *
 			}
 		}
 	}
-	return rec
+	return rec, nil
 }
 
 // named is "name (id)", or whichever of the two is known.

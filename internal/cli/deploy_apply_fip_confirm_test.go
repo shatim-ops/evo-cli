@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -833,35 +832,26 @@ func TestDeployApplyCLI_SaveFIPPreviewError_NoUnusableConfirmCommand(t *testing.
 				t.Fatal(err)
 			}
 
-			plansDir := filepath.Join(config.DataDir(world.dir), "plans")
-			planPath := filepath.Join(plansDir, plan.PlanID+".json")
+			planPath := filepath.Join(config.DataDir(world.dir), "plans", plan.PlanID+".json")
 			var faultMu sync.Mutex
-			var blockWrites bool
-			var savedPlanBytes []byte
+			var blockWrites, blocked bool
 			var faultSetupErr error
-			usedDirBlocker := false
 
 			restoreWritable := func(t *testing.T) {
 				t.Helper()
 				faultMu.Lock()
 				defer faultMu.Unlock()
-				if usedDirBlocker {
-					if err := os.RemoveAll(planPath); err != nil {
-						t.Fatalf("restore remove dir blocker: %v", err)
-					}
-					if err := os.WriteFile(planPath, savedPlanBytes, 0o600); err != nil {
-						t.Fatalf("restore plan file: %v", err)
-					}
-					usedDirBlocker = false
-					return
+				if !blocked {
+					t.Fatal("plan save was never blocked")
 				}
-				if err := os.Chmod(plansDir, 0o700); err != nil {
-					t.Fatalf("restore plans dir mode: %v", err)
+				if err := os.Remove(planPath); err != nil {
+					t.Fatalf("remove plan blocker: %v", err)
 				}
+				if err := os.Rename(planPath+".saved", planPath); err != nil {
+					t.Fatalf("restore plan file: %v", err)
+				}
+				blocked = false
 			}
-			t.Cleanup(func() {
-				_ = os.Chmod(plansDir, 0o700)
-			})
 
 			var mu sync.Mutex
 			occupied := []string{"qa-save-err-fip"}
@@ -881,35 +871,19 @@ func TestDeployApplyCLI_SaveFIPPreviewError_NoUnusableConfirmCommand(t *testing.
 					onListFIPs: func() {
 						faultMu.Lock()
 						defer faultMu.Unlock()
-						if !blockWrites {
+						if !blockWrites || blocked || faultSetupErr != nil {
 							return
 						}
-						if runtime.GOOS != "windows" && os.Geteuid() != 0 {
-							if err := os.Chmod(plansDir, 0o500); err != nil {
-								faultSetupErr = err
-							}
-							return
-						}
-						if usedDirBlocker {
-							return
-						}
-						// Cross-platform fallback when chmod cannot block writes (Windows or root):
-						// replace the plan file with a non-empty directory after snapshotting it.
-						raw, err := os.ReadFile(planPath)
-						if err != nil {
+						// Keep the plan intact and block replacement on every platform.
+						if err := os.Rename(planPath, planPath+".saved"); err != nil {
 							faultSetupErr = err
 							return
 						}
-						savedPlanBytes = raw
-						if err := os.Remove(planPath); err != nil {
+						if err := os.Mkdir(planPath, 0o700); err != nil {
 							faultSetupErr = err
 							return
 						}
-						if err := os.MkdirAll(filepath.Join(planPath, "block"), 0o700); err != nil {
-							faultSetupErr = err
-							return
-						}
-						usedDirBlocker = true
+						blocked = true
 					},
 					vmPosts:       &vmPosts,
 					fipPosts:      &fipPosts,
@@ -920,7 +894,7 @@ func TestDeployApplyCLI_SaveFIPPreviewError_NoUnusableConfirmCommand(t *testing.
 			}
 			t.Cleanup(func() { toolEngine = prevEngine })
 
-			// Step 1a: text mode — plans dir becomes unwritable during FIP occupancy check.
+			// Step 1a: text mode — plan replacement is blocked during FIP occupancy check.
 			blockWrites = true
 			newProcess()
 			code, out, errOut := runCLI(t, "", "deploy", "apply", plan.PlanID, "--yes")
@@ -987,7 +961,7 @@ func TestDeployApplyCLI_SaveFIPPreviewError_NoUnusableConfirmCommand(t *testing.
 				t.Fatalf("save-error JSON leaked unusable --confirm-preview or preview_token: %s", lastErrLine)
 			}
 
-			// Step 2: restore write permissions -> plan must still exist and have no stale preview.
+			// Step 2: restore the plan -> it must still exist and have no stale preview.
 			restoreWritable(t)
 			if _, ok := deployplan.LoadFIPPreview(world.dir, plan.PlanID, plan.ProjectID); ok {
 				t.Fatal("unexpected FIPPreview present after failed save")

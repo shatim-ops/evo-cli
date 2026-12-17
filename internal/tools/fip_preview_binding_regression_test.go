@@ -7,11 +7,9 @@ package tools
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -276,11 +274,11 @@ func (c *primaryIfaceBoundFIPCloud) AddSecurityGroupRule(ctx context.Context, pr
 // ambiguous multiple bindings must stop before any write.
 func TestProvisionResume_ExistingPrimaryIfaceFIPWithoutVMRef_NoNewFIPPost(t *testing.T) {
 	const (
-		vmName  = "resume-web"
-		ifaceID = "00000000-0000-4000-8000-000000000221"
-		fipID   = "00000000-0000-4000-8000-000000000331"
-		fipID2  = "00000000-0000-4000-8000-000000000332"
-		fipIP   = "203.0.113.55"
+		vmName     = "resume-web"
+		ifaceID    = "00000000-0000-4000-8000-000000000221"
+		fipID      = "00000000-0000-4000-8000-000000000331"
+		extraFIPID = "00000000-0000-4000-8000-000000000332"
+		fipIP      = "203.0.113.55"
 	)
 	vmID := faultID(0xc5)
 
@@ -382,7 +380,7 @@ func TestProvisionResume_ExistingPrimaryIfaceFIPWithoutVMRef_NoNewFIPPost(t *tes
 				Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
 			},
 			extraCard: &provision.FloatingIP{
-				ID:        fipID2,
+				ID:        extraFIPID,
 				Name:      "iface-fip-2",
 				IPAddress: "203.0.113.56",
 				State:     "in_use",
@@ -593,23 +591,11 @@ func (c *fip409RefusalCloud) AddSecurityGroupRule(ctx context.Context, projectID
 // receipt in local state fails (OnRefused returns an error), deploy_apply must
 // stop immediately with a persistence error and make 0 security group changes.
 func TestDeployApply_OnFIPReserveRefusedPersistError_StopsBeforeSG(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("chmod read-only state dir check requires Unix")
-	}
 	base := &faultCloud{noDial: true}
-	var dir string
-	var statePath string
 	cloud := &fip409RefusalCloud{faultCloud: base}
 	r, dir := faultToolsRegistryOver(t, cloud)
-	statePath = state.DefaultPath(dir)
-	stateDir := filepath.Dir(statePath)
-
-	// Make state directory read-only right when CreateFloatingIP is about to
-	// return HTTP 409, so OnFIPReserveStart succeeded but OnFIPReserveRefused fails.
-	cloud.onBefore409 = func() {
-		_ = os.Chmod(stateDir, 0o500)
-	}
-	t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
+	// The receipt has already been saved. Block only its removal on refusal.
+	cloud.onBefore409 = func() { blockStateLock(t, dir) }
 
 	plan := testDeployPlan("plan-409123456789", "sg-stop-vm", false, []int{80, 443})
 	if err := deployplan.Save(dir, plan); err != nil {
@@ -620,10 +606,16 @@ func TestDeployApply_OnFIPReserveRefusedPersistError_StopsBeforeSG(t *testing.T)
 		"plan_id":   plan.PlanID,
 		"confirmed": true,
 	})
-	_ = os.Chmod(stateDir, 0o700)
 
 	if !isErr {
 		t.Fatalf("expected error on OnRefused state persist failure, got ok: %s", ansText)
+	}
+	sf, err := state.Read(state.DefaultPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sf.LostFloatingIPs) != 1 || sf.LostFloatingIPs[0].Attempt == "" {
+		t.Fatal("expected the pre-create receipt to survive the failed update after HTTP 409")
 	}
 	if cloud.sgAddCalls.Load() != 0 {
 		t.Fatalf("AddSecurityGroupRule calls = %d, want 0 after OnRefused persist error (text=%s)", cloud.sgAddCalls.Load(), ansText)
@@ -632,6 +624,14 @@ func TestDeployApply_OnFIPReserveRefusedPersistError_StopsBeforeSG(t *testing.T)
 		if strings.Contains(call, "SecurityGroupRule") {
 			t.Fatalf("unexpected SG mutation after OnRefused persist error: %v", base.callLog())
 		}
+	}
+}
+
+func requireVMAccessRefusal(t *testing.T, cloud *disappearingTargetFIPCloud, result map[string]any, isErr bool) {
+	t.Helper()
+	if !isErr || result["reason"] != clierrors.CodeConfigInvalid || cloud.vmPosts.Load() != 0 || cloud.fipPosts.Load() != 0 {
+		t.Fatalf("expected CONFIG_INVALID before any creates: isErr=%v reason=%v vmPosts=%d fipPosts=%d",
+			isErr, result["reason"], cloud.vmPosts.Load(), cloud.fipPosts.Load())
 	}
 }
 
@@ -660,10 +660,7 @@ func TestDeployApply_PersonalCLI_LateFIPCollisionPreservesPassword(t *testing.T)
 	})
 	m1 := decode(t, text1)
 	if !config.VMAccessSupported() {
-		if !isErr1 || m1["reason"] != clierrors.CodeConfigInvalid || cloud.vmPosts.Load() != 0 || cloud.fipPosts.Load() != 0 {
-			t.Fatalf("unsupported platform must refuse password-only personal CLI before POST /vms: isErr=%v vmPosts=%d fipPosts=%d res=%s",
-				isErr1, cloud.vmPosts.Load(), cloud.fipPosts.Load(), text1)
-		}
+		requireVMAccessRefusal(t, cloud, m1, isErr1)
 		return
 	}
 	// On Unix: apply creates VM, then hits late FIP collision -> confirmation_required.
@@ -715,7 +712,7 @@ func TestDeployApply_PersonalCLI_LateFIPCollisionPreservesPassword(t *testing.T)
 	if err != nil {
 		t.Fatalf("stat access_file %s: %v", absPath, err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if config.PermissionsEnforced() && info.Mode().Perm() != 0o600 {
 		t.Fatalf("access_file mode = %04o, want 0600", info.Mode().Perm())
 	}
 	gotBytes, err := os.ReadFile(absPath)
@@ -812,9 +809,6 @@ func (c *persistErrStageCloud) CreateFloatingIP(ctx context.Context, req provisi
 // error hint must use CLI commands for CLI callers and MCP tool names for MCP
 // callers in both EN and RU.
 func TestDeployApply_PersistError_AccurateStateMessageAndSurfaceHint(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("chmod read-only state dir check requires Unix")
-	}
 	origLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(origLang) })
 
@@ -865,20 +859,12 @@ func TestDeployApply_PersistError_AccurateStateMessageAndSurfaceHint(t *testing.
 				base := &faultCloud{noDial: true}
 				cloud := &persistErrStageCloud{faultCloud: base}
 				r, dir := faultToolsRegistryOver(t, cloud)
-				stateDir := filepath.Dir(state.DefaultPath(dir))
+				blockUpdate := func() { blockStateLock(t, dir) }
 				if stage == "before_fip" {
-					// Make state dir read-only after VM is accepted/recorded (onAccepted)
-					// and right before Reserve's BeforeCreate hook runs.
-					cloud.onAfterVMDetail = func() {
-						_ = os.Chmod(stateDir, 0o500)
-					}
+					cloud.onAfterVMDetail = blockUpdate
 				} else {
-					// Make state dir read-only right after FIP POST returns (PersistAfterCreate).
-					cloud.onAfterFIPCreate = func() {
-						_ = os.Chmod(stateDir, 0o500)
-					}
+					cloud.onAfterFIPCreate = blockUpdate
 				}
-				t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
 
 				plan := testDeployPlan("plan-778899001122", "persist-msg-vm", false, nil)
 				if err := deployplan.Save(dir, plan); err != nil {
@@ -893,9 +879,22 @@ func TestDeployApply_PersistError_AccurateStateMessageAndSurfaceHint(t *testing.
 					"plan_id":   plan.PlanID,
 					"confirmed": true,
 				})
-				_ = os.Chmod(stateDir, 0o700)
 				if !isErr {
 					t.Fatalf("expected persistErr, got ok: %s", ansText)
+				}
+				sf, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(sf.Deployments) != 1 || sf.Deployments[0].VMID == "" || sf.Deployments[0].PlanID != plan.PlanID {
+					t.Fatal("the VM must already be recorded when the update fails")
+				}
+				wantCreates := 0
+				if stage == "after_fip" {
+					wantCreates = 1
+				}
+				if got := countCloudCalls(base, "CreateFloatingIP"); got != wantCreates {
+					t.Fatalf("CreateFloatingIP calls = %d, want %d", got, wantCreates)
 				}
 				ans := decode(t, ansText)
 				errMsg, _ := ans["error"].(string)
@@ -947,24 +946,19 @@ func TestDeployApply_PersistError_AccurateStateMessageAndSurfaceHint(t *testing.
 			t.Fatalf("unreadable state falsely claimed VM is not in state: %q", errMsg)
 		}
 	})
-
-	_ = errors.New
 }
 
-// In personal CLI mode with a password-only image and public IP, when local
-// vm-access storage cannot be verified (unsafe directory permissions), both
-// deploy_apply and provision must refuse with CONFIG_INVALID before POST /vms
-// (0 VM creates, 0 FIP creates).
+// Personal CLI must refuse a password-only public VM before POST /vms if
+// private storage is unsupported or the configuration directory is unsafe.
 func TestPersonalCLI_PasswordOnly_FailsClosedWhenVMAccessUnavailable(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("chmod 0755 permission check requires non-root Unix")
-	}
 	unsafeCfg := filepath.Join(t.TempDir(), "unsafe-evo-cfg")
 	if err := os.MkdirAll(unsafeCfg, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(unsafeCfg, 0o755); err != nil {
-		t.Fatal(err)
+	if config.PermissionsEnforced() {
+		if err := os.Chmod(unsafeCfg, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cloud := &disappearingTargetFIPCloud{
 		faultCloud: &faultCloud{noDial: true},
@@ -981,11 +975,7 @@ func TestPersonalCLI_PasswordOnly_FailsClosedWhenVMAccessUnavailable(t *testing.
 		"plan_id":   plan.PlanID,
 		"confirmed": true,
 	})
-	m := decode(t, text)
-	if !isErr || m["reason"] != clierrors.CodeConfigInvalid || cloud.vmPosts.Load() != 0 || cloud.fipPosts.Load() != 0 {
-		t.Fatalf("deploy_apply should fail closed before POST /vms: isErr=%v vmPosts=%d fipPosts=%d res=%s",
-			isErr, cloud.vmPosts.Load(), cloud.fipPosts.Load(), text)
-	}
+	requireVMAccessRefusal(t, cloud, decode(t, text), isErr)
 }
 
 type destroyRefreshFailFIPCloud struct {
@@ -1508,9 +1498,6 @@ func TestDeployApply_ExplicitForeignCanonicalFIP_PreservedThroughRepeatAndDestro
 // intermediate wait=false response keeps the local backup file and reports a
 // truthful note mentioning the backup file instead of "evo keeps it nowhere".
 func TestDeployApply_PersonalCLI_DirectSuccessClearsAccessBindingAndIntermediateNote(t *testing.T) {
-	if !config.VMAccessSupported() {
-		t.Skip("vm-access 0600 storage requires Unix permissions")
-	}
 	t.Run("direct_success_clears_binding", func(t *testing.T) {
 		cloud := &disappearingTargetFIPCloud{
 			faultCloud: &faultCloud{noDial: true},
@@ -1527,6 +1514,10 @@ func TestDeployApply_PersonalCLI_DirectSuccessClearsAccessBindingAndIntermediate
 			"confirmed": true,
 		})
 		m1 := decode(t, t1)
+		if !config.VMAccessSupported() {
+			requireVMAccessRefusal(t, cloud, m1, isErr1)
+			return
+		}
 		if isErr1 || m1["status"] != "running" {
 			t.Fatalf("direct apply = %v (isErr=%v), want running", m1, isErr1)
 		}
@@ -1571,6 +1562,10 @@ func TestDeployApply_PersonalCLI_DirectSuccessClearsAccessBindingAndIntermediate
 			"wait":      false,
 		})
 		m1 := decode(t, t1)
+		if !config.VMAccessSupported() {
+			requireVMAccessRefusal(t, cloud.disappearingTargetFIPCloud, m1, isErr1)
+			return
+		}
 		if isErr1 || m1["status"] != "creating" {
 			t.Fatalf("wait=false apply = %v (isErr=%v), want creating", m1, isErr1)
 		}

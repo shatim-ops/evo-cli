@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -85,7 +84,7 @@ func kubeBudget(tool string, args map[string]any) func(t *testing.T) (func(ctx c
 // (sh); each writes its arguments, one per line, to $KUBE_ARGS/<name>.
 func kubeWorld(t *testing.T, body string) *Registry {
 	t.Helper()
-	if runtime.GOOS == "windows" {
+	if !config.PermissionsEnforced() {
 		t.Skip("kubectl and helm of the world are shell scripts")
 	}
 	bin := t.TempDir()

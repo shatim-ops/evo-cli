@@ -60,18 +60,24 @@ func containsCanonicalID(ids []string, target string) bool {
 // canonically matches targetVMID. A mismatch returns a fatal AmbiguousBindingError
 // with CodeAPIError so callers never consume interfaces belonging to another VM.
 func ValidateVMDetail(detail *provision.VMDetail, targetVMID string) error {
-	if detail == nil || detail.ID == "" || targetVMID == "" {
+	if detail == nil {
 		return nil
 	}
-	if sameCanonicalID(detail.ID, targetVMID) {
+	return ValidateVMID(detail.ID, targetVMID)
+}
+
+// ValidateVMID checks the ID returned by either VM read before using the
+// response for a status check, consent or floating IP assignment.
+func ValidateVMID(id, targetVMID string) error {
+	if id == "" || targetVMID == "" || sameCanonicalID(id, targetVMID) {
 		return nil
 	}
 	return &AmbiguousBindingError{
 		VMID:   targetVMID,
-		Detail: detail.ID,
+		Detail: id,
 		err: clerrors.New(clerrors.CodeAPIError,
 			i18n.Tf("VM detail response returned ID %q instead of requested %q",
-				"ответ с данными ВМ вернул ID %q вместо запрошенного %q", detail.ID, targetVMID),
+				"ответ с данными ВМ вернул ID %q вместо запрошенного %q", id, targetVMID),
 			i18n.T("Check the VM interfaces and floating IPs before retrying.",
 				"Проверьте интерфейсы ВМ и список floating IP перед повтором.")),
 	}
@@ -239,6 +245,68 @@ func (r VMBindingResult) CardBoundToOther(f *provision.FloatingIP, vmID string) 
 	return CardBoundToOtherVM(f, vmID, r.IfaceIDs, r.IfaceListComplete)
 }
 
+// ReadyState rejects floating IP states in which the binding cannot be used.
+// A card without a state still needs independent evidence of attachment.
+func ReadyState(st string) bool {
+	norm := strings.ToLower(strings.TrimSpace(st))
+	if provision.DeletingState(norm) || strings.HasPrefix(norm, "error") {
+		return false
+	}
+	switch norm {
+	case "creating", "attaching", "detaching", "available", "pending", "building", "updating", "provisioning", "deploying",
+		"deleted", "erased", "failed", "terminated", "removed", "destroyed":
+		return false
+	}
+	return true
+}
+
+// NestedCard resolves an interface's abbreviated floating IP by ID. If
+// the card is absent, use the matching list entry. Without an ID both the
+// IP address and the binding must match.
+func (r VMBindingResult) NestedCard(in provision.VMInterface, vmID string,
+	get func(string) (*provision.FloatingIP, error),
+	list func() ([]*provision.FloatingIP, error)) (*provision.FloatingIP, error) {
+	nested := in.FloatingIP
+	if nested == nil {
+		return nil, nil
+	}
+	check := func(card *provision.FloatingIP) (*provision.FloatingIP, error) {
+		// Two different interfaces on this VM cannot both host the same IP.
+		ifaceID := card.BoundInterfaceID()
+		if (nested.ID != "" && !sameCanonicalID(card.ID, nested.ID)) || r.CardSelfContradicts(card, vmID) ||
+			(in.ID != "" && ifaceID != "" && !sameCanonicalID(ifaceID, in.ID) && r.CardBoundToTarget(card, vmID)) {
+			return nil, CardContradictionErr(card, vmID)
+		}
+		return card, nil
+	}
+	if nested.ID != "" && get != nil {
+		card, err := get(nested.ID)
+		if err != nil && !ServiceNotFound(err) {
+			return nil, err
+		}
+		if err == nil && card != nil {
+			return check(card)
+		}
+	}
+	if list == nil {
+		return nil, nil
+	}
+	cards, err := list()
+	if err != nil {
+		return nil, err
+	}
+	for _, card := range cards {
+		if card == nil || card.ID == "" {
+			continue
+		}
+		if sameCanonicalID(card.ID, nested.ID) || (nested.ID == "" && nested.IPAddress != "" &&
+			card.IPAddress == nested.IPAddress && card.BoundToAny(vmID, in.ID)) {
+			return check(card)
+		}
+	}
+	return nil, nil
+}
+
 // CardContradictionErr builds a fatal AmbiguousBindingError for a single
 // self-contradictory floating IP card.
 func CardContradictionErr(f *provision.FloatingIP, vmID string) error {
@@ -376,6 +444,13 @@ func (e *AmbiguousBindingError) Unwrap() error { return e.err }
 func AsAmbiguousBinding(err error) (*AmbiguousBindingError, bool) {
 	var target *AmbiguousBindingError
 	return target, stderrors.As(err, &target)
+}
+
+// InvalidBinding reports inconsistent cloud data that must stop both
+// preview and execution, even when a previous choice was confirmed.
+func InvalidBinding(err error) bool {
+	_, ambiguous := AsAmbiguousBinding(err)
+	return ambiguous || provision.IsIncompleteList(err)
 }
 
 // AmbiguousErr builds an AmbiguousBindingError for vmID using the conflicting

@@ -93,7 +93,19 @@ func TestEnsureFloatingIP_EscapesControlCharsIn409AndLostNotes(t *testing.T) {
 	}
 }
 
+func TestPendingExternalFIPRemainsExternalWhenAttached(t *testing.T) {
+	plan := &Plan{
+		PendingFIPID: "reserved", PendingFIPVMID: "vm", RecordedFIPExplicitForeign: true,
+		ProvenOwnedFIPs: []string{"reserved"},
+	}
+	id, external := attachedFloatingIPOwnership(plan, "vm", "nic", "203.0.113.8", "reserved", nil, nil)
+	if id != "" || !external {
+		t.Fatalf("explicit non-ownership must prevail over stale creation evidence: id=%q external=%v", id, external)
+	}
+}
+
 func TestFIPReadyForApply_RejectsDisplayNameMatchWithDifferentVMID(t *testing.T) {
+	binding := floatingip.VMBindingResult{IfaceIDs: []string{"iface-1"}, IfaceListComplete: true}
 	card := &provision.FloatingIP{
 		ID:        "fip-1",
 		IPAddress: "203.0.113.50",
@@ -101,8 +113,8 @@ func TestFIPReadyForApply_RejectsDisplayNameMatchWithDifferentVMID(t *testing.T)
 		VM:        []byte(`{"id":"vm-other","name":"vm-1","display_name":"vm-1"}`),
 		Interface: []byte(`{"id":"iface-other","name":"iface-1"}`),
 	}
-	if fipReadyForApply(card, "fip-1", "vm-1", "iface-1") {
-		t.Fatalf("fipReadyForApply returned true when vm.id belonged to another VM")
+	if fipReadyForApplyBinding(card, "fip-1", "vm-1", binding) {
+		t.Fatalf("fipReadyForApplyBinding returned true when vm.id belonged to another VM")
 	}
 	// Explicit vm.id mismatch must also fail even if interface matches.
 	mismatch := &provision.FloatingIP{
@@ -112,8 +124,8 @@ func TestFIPReadyForApply_RejectsDisplayNameMatchWithDifferentVMID(t *testing.T)
 		VM:        []byte(`{"id":"vm-other"}`),
 		Interface: []byte(`{"id":"iface-1"}`),
 	}
-	if fipReadyForApply(mismatch, "fip-1", "vm-1", "iface-1") {
-		t.Fatalf("fipReadyForApply returned true when vm.id mismatched target VM")
+	if fipReadyForApplyBinding(mismatch, "fip-1", "vm-1", binding) {
+		t.Fatalf("fipReadyForApplyBinding returned true when vm.id mismatched target VM")
 	}
 	// Real vm.id match succeeds.
 	matching := &provision.FloatingIP{
@@ -122,8 +134,8 @@ func TestFIPReadyForApply_RejectsDisplayNameMatchWithDifferentVMID(t *testing.T)
 		State:     "in_use",
 		VM:        []byte(`{"id":"vm-1","name":"web"}`),
 	}
-	if !fipReadyForApply(matching, "fip-1", "vm-1", "iface-1") {
-		t.Fatalf("fipReadyForApply returned false for matching vm.id")
+	if !fipReadyForApplyBinding(matching, "fip-1", "vm-1", binding) {
+		t.Fatalf("fipReadyForApplyBinding returned false for matching vm.id")
 	}
 }
 
@@ -168,6 +180,7 @@ func (c *nonReadyFIPCloud) CreateFloatingIP(context.Context, provision.CreateFlo
 }
 
 func TestFIPReadyForApplyAndEnsureFloatingIP_RejectsNonReadyAndDeletingStates(t *testing.T) {
+	binding := floatingip.VMBindingResult{IfaceIDs: []string{"iface-1"}, IfaceListComplete: true}
 	cases := []struct {
 		name   string
 		state  string
@@ -196,8 +209,8 @@ func TestFIPReadyForApplyAndEnsureFloatingIP_RejectsNonReadyAndDeletingStates(t 
 				VM:        []byte(`{"id":"vm-1"}`),
 				Interface: []byte(`{"id":"iface-1"}`),
 			}
-			if fipReadyForApply(card, "fip-1", "vm-1", "iface-1") {
-				t.Fatalf("fipReadyForApply returned true for state=%q status=%q", tc.state, tc.status)
+			if fipReadyForApplyBinding(card, "fip-1", "vm-1", binding) {
+				t.Fatalf("fipReadyForApplyBinding returned true for state=%q status=%q", tc.state, tc.status)
 			}
 
 			// Recorded FIP ID: must not return ready IP, must keep ID and send 0 CreateFloatingIP.

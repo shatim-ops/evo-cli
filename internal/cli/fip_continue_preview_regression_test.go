@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -371,7 +370,7 @@ func TestDeployApplyCLI_PersonalPassword_LateFIPCollisionPreservesAccess(t *test
 	if err != nil {
 		t.Fatalf("stat %s: %v", absPath, err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if config.PermissionsEnforced() && info.Mode().Perm() != 0o600 {
 		t.Fatalf("access_file mode = %04o, want 0600", info.Mode().Perm())
 	}
 	got, err := os.ReadFile(absPath)
@@ -576,9 +575,6 @@ func TestContinueVMPreview_TextAndJSON_RUAndEN(t *testing.T) {
 // ('evo vpc fips' and 'evo deploy apply <plan-id>') in error.hint in both EN
 // and RU, and must not falsely claim the VM is absent from state.
 func TestDeployApplyCLI_PersistErrHintAndMessage_RUAndEN(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("chmod read-only state dir check requires Unix")
-	}
 	origLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(origLang) })
 
@@ -630,15 +626,13 @@ func TestDeployApplyCLI_PersistErrHintAndMessage_RUAndEN(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				stateDir := filepath.Dir(state.DefaultPath(world.dir))
 				cloud := &cliLateCollisionCloud{
 					baseFIPName:   "hint-cli-vm-fip",
 					persistAtStep: "after_fip",
 					onAfterFIP: func() {
-						_ = os.Chmod(stateDir, 0o500)
+						blockStateLock(t, world.dir)
 					},
 				}
-				t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
 
 				base := toolEngine
 				toolEngine = func(over map[string]any) (*engine.Engine, error) {
@@ -652,13 +646,19 @@ func TestDeployApplyCLI_PersistErrHintAndMessage_RUAndEN(t *testing.T) {
 				}
 				t.Cleanup(func() { toolEngine = base })
 
+				args := []string{"deploy", "apply", plan.PlanID, "--yes"}
 				if jsonMode {
-					code, _, errOut := runCLI(t, "", "--json", "deploy", "apply", plan.PlanID, "--yes")
-					_ = os.Chmod(stateDir, 0o700)
-					if code == 0 {
-						t.Fatalf("expected persistErr exit != 0, got 0")
-					}
-					env := decodeCLIErrEnv(t, errOut)
+					args = append([]string{"--json"}, args...)
+				}
+				code, outText, errText := runCLI(t, "", args...)
+				if code == 0 {
+					t.Fatalf("expected persistErr exit != 0, got 0")
+				}
+				if got := cloud.fipPosts.Load(); got != 1 {
+					t.Fatalf("CreateFloatingIP calls = %d, want 1 before the update failure", got)
+				}
+				if jsonMode {
+					env := decodeCLIErrEnv(t, errText)
 					if strings.Contains(env.Error.Message, tc.falseClaim) || strings.Contains(env.Error.Message, "is not in the state either") {
 						t.Errorf("error.message falsely claimed VM absent: %q", env.Error.Message)
 					}
@@ -678,11 +678,6 @@ func TestDeployApplyCLI_PersistErrHintAndMessage_RUAndEN(t *testing.T) {
 					return
 				}
 
-				code, outText, errText := runCLI(t, "", "deploy", "apply", plan.PlanID, "--yes")
-				_ = os.Chmod(stateDir, 0o700)
-				if code == 0 {
-					t.Fatalf("expected persistErr exit != 0 in text mode, got 0")
-				}
 				combinedText := outText + errText
 				if strings.Contains(combinedText, tc.falseClaim) {
 					t.Errorf("text mode falsely claimed VM absent:\n%s", combinedText)

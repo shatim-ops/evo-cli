@@ -326,28 +326,18 @@ func TestDocs_D134_MigrationCitesExactDecision(t *testing.T) {
 }
 
 var (
-	d135WindowsPersonalPublic = regexp.MustCompile(`(?i)публичной\s+ВМ`)
+	// A single refusal must bind the Windows platform, public VM, password-only
+	// access and error code. Do not join unrelated sentences or table cells.
+	d135WindowsPersonalPublic = regexp.MustCompile(`Windows[^.!?\n|]*публичной\s+ВМ\s+(?:только\s+)?с\s+(?:генерируемым\s+)?паролем\s+\(?без\s+(?:публичного\s+)?SSH-ключа[^.!?\n|]*CONFIG_INVALID`)
 	d135WindowsOverbroad      = regexp.MustCompile(`(?i)на\s+Windows\s+создание\s+ВМ\s+с\s+генерируемым\s+паролем`)
 )
 
-func checkD135WindowsPublicVMScope(docs map[string]string) error {
-	for _, name := range []string{
-		"README.md",
-		"docs/release-notes/v1.10.0.md",
-		"changelog.d/preview-body-unnamed-tail.md",
-		"docs/RELEASING.md",
-		"docs/internal/standalone/DECISIONS.md",
-	} {
-		body := docs[name]
-		if !strings.Contains(body, "Windows") || !strings.Contains(body, "CONFIG_INVALID") {
-			return fmt.Errorf("%s: missing Windows CONFIG_INVALID description", name)
-		}
-		if d135WindowsOverbroad.MatchString(body) {
-			return fmt.Errorf("%s: overbroad Windows wording (must scope personal CLI refusal to public VM)", name)
-		}
-		if !d135WindowsPersonalPublic.MatchString(body) {
-			return fmt.Errorf("%s: Windows personal CLI CONFIG_INVALID description must specify «публичной ВМ» (consistent with D135)", name)
-		}
+func checkD135WindowsPublicVMScope(body string) error {
+	if d135WindowsOverbroad.MatchString(body) {
+		return fmt.Errorf("overbroad Windows wording (must scope personal CLI refusal to public VM)")
+	}
+	if !d135WindowsPersonalPublic.MatchString(body) {
+		return fmt.Errorf("D135 must tie Windows CONFIG_INVALID to a public VM with a password and no SSH key")
 	}
 	return nil
 }
@@ -365,25 +355,28 @@ func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 		"docs/RELEASING.md",
 		"docs/internal/standalone/DECISIONS.md",
 	}
-	docs := make(map[string]string, len(paths))
 	for _, rel := range paths {
 		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		docs[rel] = string(b)
-	}
-	if err := checkD135WindowsPublicVMScope(docs); err != nil {
-		t.Fatal(err)
-	}
-
-	// Mutant guard: broadening README wording back to "всех ВМ" must fail.
-	mutated := map[string]string{}
-	for k, v := range docs {
-		mutated[k] = v
-	}
-	mutated["README.md"] = strings.ReplaceAll(mutated["README.md"], "создание публичной ВМ с генерируемым паролем", "на Windows создание ВМ с генерируемым паролем")
-	if err := checkD135WindowsPublicVMScope(mutated); err == nil {
-		t.Fatal("mutant overbroad README wording unexpectedly passed")
+		body := string(b)
+		if err := checkD135WindowsPublicVMScope(body); err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		// The two reference tables use the shorter wording "(без SSH-ключа)".
+		withKey := strings.NewReplacer(
+			"без публичного SSH-ключа", "с публичным SSH-ключом",
+			"без SSH-ключа", "с SSH-ключом",
+		).Replace(body)
+		if withKey == body || checkD135WindowsPublicVMScope(withKey) == nil {
+			t.Fatalf("%s: refusal with an SSH key unexpectedly passed", rel)
+		}
+		if rel == "README.md" {
+			overbroad := strings.ReplaceAll(body, "создание публичной ВМ с генерируемым паролем", "на Windows создание ВМ с генерируемым паролем")
+			if overbroad == body || checkD135WindowsPublicVMScope(overbroad) == nil {
+				t.Fatal("overbroad README wording unexpectedly passed")
+			}
+		}
 	}
 }

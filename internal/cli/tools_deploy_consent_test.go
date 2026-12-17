@@ -1352,7 +1352,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 		mutate     func(t *testing.T, dir string, cloud *cliPendingRecoveryCloud)
 	}{
 		{
-			name:       "F1_held_fip_id_009_to_010_during_prompt",
+			name:       "held_fip_id_changes_during_prompt",
 			initHeldID: fip009,
 			initHeldIP: "203.0.113.9",
 			initFIPs: []*provision.FloatingIP{
@@ -1364,7 +1364,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F1_transition_none_to_auto_during_prompt",
+			name:       "receipt_none_to_auto_during_prompt",
 			initHeldID: fip009,
 			initHeldIP: "203.0.113.9",
 			initFIPs: []*provision.FloatingIP{
@@ -1376,7 +1376,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F1_transition_none_to_existing_during_prompt",
+			name:       "receipt_none_to_existing_during_prompt",
 			initHeldID: fip009,
 			initHeldIP: "203.0.113.9",
 			initFIPs: []*provision.FloatingIP{
@@ -1390,7 +1390,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F1_transition_auto_to_none_during_prompt",
+			name:       "receipt_auto_to_none_during_prompt",
 			initHeldID: "",
 			initHeldIP: "",
 			initFIPs:   nil,
@@ -1402,7 +1402,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F1_transition_existing_to_none_during_prompt",
+			name:       "receipt_existing_to_none_during_prompt",
 			initHeldID: "",
 			initHeldIP: "",
 			initFIPs: []*provision.FloatingIP{
@@ -1416,7 +1416,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F5_api_auto_to_existing_during_prompt",
+			name:       "api_auto_to_existing_during_prompt",
 			initHeldID: "",
 			initHeldIP: "",
 			initFIPs:   nil,
@@ -1427,7 +1427,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F5_api_auto_to_auto_r1_during_prompt",
+			name:       "api_auto_to_auto_r1_during_prompt",
 			initHeldID: "",
 			initHeldIP: "",
 			initFIPs:   nil,
@@ -1438,7 +1438,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F5_api_existing_to_auto_during_prompt",
+			name:       "api_existing_to_auto_during_prompt",
 			initHeldID: "",
 			initHeldIP: "",
 			initFIPs: []*provision.FloatingIP{
@@ -1449,7 +1449,7 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 			},
 		},
 		{
-			name:       "F5_api_existing_a_to_existing_b_during_prompt",
+			name:       "api_existing_a_to_existing_b_during_prompt",
 			initHeldID: "",
 			initHeldIP: "",
 			initFIPs: []*provision.FloatingIP{
@@ -1487,8 +1487,8 @@ func TestCLIDeploy_InteractivePromptReReadsPendingAndChecksFIPBeforeCommit(t *te
 // CLI token flow with an unhandled lost_floating_ips receipt (answered=true,
 // answered=false, and omitted answered field):
 //   - preview must be strictly read-only on state.json (byte-for-byte equal);
-//   - A02-U (auto -> existing available FIP), A03-U (auto -> auto-r1), and
-//     A05-U (existing -> auto) must refuse with exit 3, fresh preview_token,
+//   - switching between creation and reuse or changing the generated name
+//     must invalidate the token and return exit 3 with a fresh preview_token,
 //     0 cloud writes (0 AttachFloatingIP/CreateFloatingIP/CreateVM), 0 local
 //     recovery, and byte-for-byte unchanged state.json.
 func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T) {
@@ -1576,7 +1576,7 @@ func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 	}
 
 	for _, answeredMode := range []string{"true", "false", "omitted"} {
-		for _, scenario := range []string{"A02-U_auto_to_existing", "A03-U_auto_to_auto_r1", "A05-U_existing_to_auto"} {
+		for _, scenario := range []string{"auto_to_existing", "auto_to_next_free_name", "existing_to_auto"} {
 			t.Run(answeredMode+"/"+scenario, func(t *testing.T) {
 				w, _ := withJSONWorld(t)
 				composeFile := filepath.Join(w.dir, "docker-compose.yml")
@@ -1617,7 +1617,7 @@ func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 				}
 				cloud.vm.Name = e0.DeployVMName()
 
-				if scenario == "A05-U_existing_to_auto" {
+				if scenario == "existing_to_auto" {
 					cloud.setFIPs([]*provision.FloatingIP{{
 						ID:          fipLostID,
 						Name:        baseFIP,
@@ -1648,7 +1648,7 @@ func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 
 				// 2. Apply scenario drift between preview and confirm.
 				switch scenario {
-				case "A02-U_auto_to_existing":
+				case "auto_to_existing":
 					cloud.setFIPs([]*provision.FloatingIP{{
 						ID:          fipLostID,
 						Name:        baseFIP,
@@ -1656,7 +1656,7 @@ func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 						IPAddress:   "203.0.113.144",
 						State:       "available",
 					}})
-				case "A03-U_auto_to_auto_r1":
+				case "auto_to_next_free_name":
 					nextName := provision.NextFIPName(baseFIP, 1)
 					cloud.setFIPs([]*provision.FloatingIP{{
 						ID:        "fip-occupied-r1",
@@ -1665,7 +1665,7 @@ func TestCLIDeploy_UnhandledLostFloatingIPPreviewReadOnlyAndConsent(t *testing.T
 						State:     "in_use",
 						VM:        json.RawMessage(`{"id":"vm-unrelated"}`),
 					}})
-				case "A05-U_existing_to_auto":
+				case "existing_to_auto":
 					cloud.setFIPs(nil)
 				}
 

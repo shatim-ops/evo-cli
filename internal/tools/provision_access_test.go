@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -62,7 +61,7 @@ func TestProvisionRetainsOtherProjectsWhenVMIsGone(t *testing.T) {
 }
 
 func TestProvision_PrivateAccessOnEveryExit(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if !config.VMAccessSupported() {
 		t.Skip("local password files require Unix permissions")
 	}
 	for _, outcome := range []string{"ok", "cancel", "timeout", "creating", "error_creating"} {
@@ -225,7 +224,7 @@ func (c *vmAccessCloud) ListVMsInProject(context.Context, string) ([]*provision.
 }
 
 func TestProvision_AccessFileFollowsTheCreateOutcome(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if !config.VMAccessSupported() {
 		t.Skip("local password files require Unix permissions")
 	}
 	for _, tc := range []struct {
@@ -326,7 +325,7 @@ func TestProvision_PersonalPasswordWaitsForProofOfCreation(t *testing.T) {
 }
 
 func TestProvision_ContinuationDiscardsCloudEcho(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if !config.VMAccessSupported() {
 		t.Skip("local password files require Unix permissions")
 	}
 	for _, read := range []string{"error", "error by name", "name", "status"} {
@@ -479,7 +478,7 @@ func TestProvision_AccessMethodsBeforeConsent(t *testing.T) {
 }
 
 func TestProvision_NetworkResponsesKeepTheOwnerFile(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if !config.VMAccessSupported() {
 		t.Skip("local password files require Unix permissions")
 	}
 	for _, outcome := range []string{"partial", "lost", "echo"} {

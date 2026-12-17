@@ -781,7 +781,6 @@ type nestedNoStateConflictCloud struct {
 	*conflict404Cloud
 	includeNestedNoState bool
 	nestedOnlyAfterFIP   bool
-	onBeforeSGCall       func()
 	onBeforeGetFIP       func()
 	sgCalls              int
 }
@@ -799,22 +798,14 @@ func (c *nestedNoStateConflictCloud) GetFloatingIP(ctx context.Context, id strin
 func (c *nestedNoStateConflictCloud) ListSecurityGroupRules(ctx context.Context, sgID string) ([]*provision.SGRule, error) {
 	c.mu.Lock()
 	c.sgCalls++
-	hook := c.onBeforeSGCall
 	c.mu.Unlock()
-	if hook != nil {
-		hook()
-	}
 	return c.conflict404Cloud.ListSecurityGroupRules(ctx, sgID)
 }
 
 func (c *nestedNoStateConflictCloud) AddSecurityGroupRule(ctx context.Context, projectID, sgID string, rule provision.SGRule) (*provision.SGRule, error) {
 	c.mu.Lock()
 	c.sgCalls++
-	hook := c.onBeforeSGCall
 	c.mu.Unlock()
-	if hook != nil {
-		hook()
-	}
 	return c.conflict404Cloud.AddSecurityGroupRule(ctx, projectID, sgID, rule)
 }
 
@@ -987,22 +978,11 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 				}
 				r, dir := faultToolsRegistryOver(t, cloud)
 
-				var sawConflictBeforeSG bool
-				var sawFIPIDBeforeSG string
-				var sgHookRan bool
-				cloud.onBeforeSGCall = func() {
-					if sgHookRan {
-						return
-					}
-					sgHookRan = true
-					sfNow, rerr := state.Read(state.DefaultPath(dir))
-					if rerr != nil {
-						t.Errorf("read state before SG call: %v", rerr)
-						return
-					}
-					if len(sfNow.Deployments) == 1 {
-						sawFIPIDBeforeSG = sfNow.Deployments[0].FloatingIPID
-						sawConflictBeforeSG = sfNow.Deployments[0].FloatingIPConflict
+				// The conflicting read must be the last cloud operation.
+				callsAtConflict := -1
+				cloud.onBeforeGetFIP = func() {
+					if base.fipCreates > 0 && callsAtConflict < 0 {
+						callsAtConflict = len(fc.callLog())
 					}
 				}
 
@@ -1034,7 +1014,7 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 
 				// Step 1: creates VM and calls POST /floating-ips; immediate verification
 				// read sees full card conflict and must persist FloatingIPConflict=true
-				// BEFORE the next cloud operation (security groups).
+				// without proceeding to security groups.
 				text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{
 					"plan_id":   plan.PlanID,
 					"confirmed": true,
@@ -1042,8 +1022,8 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 				if !isErr1 {
 					t.Fatalf("step 1 unexpectedly succeeded: %s", text1)
 				}
-				if !sgHookRan || !sawConflictBeforeSG || sawFIPIDBeforeSG != origFIPID {
-					t.Fatalf("before SG call: sgHookRan=%v FloatingIPConflict=%v FloatingIPID=%q, want true, true, %q", sgHookRan, sawConflictBeforeSG, sawFIPIDBeforeSG, origFIPID)
+				if callsAtConflict != len(fc.callLog()) || cloud.sgCalls != 0 {
+					t.Fatalf("cloud calls at conflict = %d, final calls = %v, SG calls = %d", callsAtConflict, fc.callLog(), cloud.sgCalls)
 				}
 				var ans1 map[string]any
 				if err := json.Unmarshal([]byte(text1), &ans1); err != nil {
@@ -1116,6 +1096,9 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 						vmCreates++
 					}
 				}
+				if cloud.sgCalls != 0 {
+					t.Fatalf("SG calls after conflict and 404 = %d, want 0", cloud.sgCalls)
+				}
 				if vmCreates != 1 {
 					t.Fatalf("total CreateVM calls = %d, want 1 (calls=%v)", vmCreates, fc.callLog())
 				}
@@ -1148,7 +1131,7 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 			conflict404Cloud: base,
 		}
 		r, dir := faultToolsRegistryOver(t, cloud)
-		lockPath := filepath.Join(filepath.Dir(state.DefaultPath(dir)), "state.lock")
+		lockPath := stateLockPath(dir)
 		t.Cleanup(func() { _ = os.RemoveAll(lockPath) })
 
 		var blockedOnce bool
@@ -1158,8 +1141,7 @@ func TestDeployApply_FirstCallPostReserveConflict_Survives404(t *testing.T) {
 			base.mu.Unlock()
 			if created && !blockedOnce {
 				blockedOnce = true
-				_ = os.Remove(lockPath)
-				_ = os.MkdirAll(lockPath, 0o700)
+				blockStateLock(t, dir)
 			}
 		}
 
@@ -1329,28 +1311,33 @@ func (c *stateFailOnCreateFIPCloud) CreateFloatingIP(ctx context.Context, req pr
 	return fip, err
 }
 
+func stateLockPath(dir string) string {
+	return filepath.Join(filepath.Dir(state.DefaultPath(dir)), "state.lock")
+}
+
+// A directory at state.lock prevents updates while keeping state.json readable.
+func blockStateLock(t *testing.T, dir string) {
+	t.Helper()
+	lockPath := stateLockPath(dir)
+	if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func unblockStateLock(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.RemoveAll(stateLockPath(dir)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Pre-create state write failure must send 0 POST /floating-ips; post-create
 // OnCreated persistence failure followed by retry (even when the cloud omits
 // description) must never create a second paid FIP without explicit consent.
 func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
-	lockPathFor := func(dir string) string {
-		return filepath.Join(filepath.Dir(state.DefaultPath(dir)), "state.lock")
-	}
-	blockStateLock := func(t *testing.T, dir string) {
-		t.Helper()
-		lockPath := lockPathFor(dir)
-		_ = os.Remove(lockPath)
-		if err := os.MkdirAll(lockPath, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	unblockStateLock := func(t *testing.T, dir string) {
-		t.Helper()
-		if err := os.RemoveAll(lockPathFor(dir)); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	t.Run("provision_precreate_state_lock_failure_zero_post", func(t *testing.T) {
 		cloud := &crashBoundaryCloud{faultCloud: &faultCloud{}, stripDescription: true}
 		r, dir := faultToolsRegistryOver(t, cloud)
@@ -1378,9 +1365,7 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 		r, dir := faultToolsRegistryOver(t, cloud)
 		cloud.onBeforeCreateFIPReturn = func() {
 			// Simulate state.lock becoming unwritable right after POST 201.
-			lockPath := lockPathFor(dir)
-			_ = os.Remove(lockPath)
-			_ = os.MkdirAll(lockPath, 0o700)
+			blockStateLock(t, dir)
 		}
 
 		text1, isErr1 := r.handlers["provision"](context.Background(), map[string]any{
@@ -1607,9 +1592,7 @@ func TestFIPStateWriteFailure_ZeroPOSTBeforeAndSingleFIPAfter(t *testing.T) {
 
 		// Fail onFIPCreated right after POST /floating-ips succeeds.
 		cloud.onBeforeCreateFIPReturn = func() {
-			lockPath := lockPathFor(dir)
-			_ = os.Remove(lockPath)
-			_ = os.MkdirAll(lockPath, 0o700)
+			blockStateLock(t, dir)
 		}
 		text1, isErr1 := r.handlers["deploy_apply"](context.Background(), map[string]any{
 			"plan_id":   plan.PlanID,
