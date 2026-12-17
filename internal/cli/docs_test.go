@@ -122,7 +122,10 @@ func genCommandsDocIn(lang string) ([]byte, error) {
 			c.Long = "```text\n" + strings.TrimRight(c.Long, "\n") + "\n```"
 		}
 		var sec bytes.Buffer
-		if err := doc.GenMarkdownCustom(c, &sec, link); err != nil {
+		restore := hideLoginYes(c)
+		err := doc.GenMarkdownCustom(c, &sec, link)
+		restore()
+		if err != nil {
 			return nil, err
 		}
 		// A command that calls no tool says so under its heading, with the

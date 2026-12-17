@@ -170,10 +170,8 @@ func newLoginCmd() *cobra.Command {
 	// evo login takes no --yes (R-47): its help does not offer the global
 	// one (#1095 (о)); the flag is shown again for the other commands.
 	cmd.SetHelpFunc(func(c *cobra.Command, args []string) {
-		if f := c.InheritedFlags().Lookup("yes"); f != nil {
-			f.Hidden = true
-			defer func() { f.Hidden = false }()
-		}
+		restore := hideLoginYes(c)
+		defer restore()
 		c.Parent().HelpFunc()(c, args)
 	})
 	cmd.Flags().StringVar(&project, "project", "", login.TFlagProject())
@@ -181,6 +179,18 @@ func newLoginCmd() *cobra.Command {
 	cmd.Flags().StringVar(&ttl, "key-ttl", "", login.TFlagTTL())
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, login.TFlagNoBrowser())
 	return cmd
+}
+
+// hideLoginYes applies to terminal help and the generated command reference.
+func hideLoginYes(c *cobra.Command) func() {
+	if c.CommandPath() == "evo login" {
+		if f := c.InheritedFlags().Lookup("yes"); f != nil {
+			hidden := f.Hidden
+			f.Hidden = true
+			return func() { f.Hidden = hidden }
+		}
+	}
+	return func() {}
 }
 
 // loginPreselect is the project the consent page offers checked (R-48):
