@@ -945,6 +945,12 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 				ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
 			}
 		}
+		// VM creation rechecks the floating IP list after consent. A failed
+		// check must leave just the JSON error, with no stale preview token.
+		var notice strings.Builder
+		if human && t.Name == "provision" && ask.Yes && ask.JSON && !ask.PersonOnly {
+			ask.Err = &notice
+		}
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {
 			return "", err
@@ -959,6 +965,12 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 		confirmed["confirmed"] = true
 		text, isErr = t.Handler(ctx, confirmed)
+		if notice.Len() != 0 {
+			result := parseObject(text)
+			if !isErr || result["reason"] != clerrors.CodeAPIError || result["status"] != "error" || result["vm_id"] != nil {
+				fmt.Fprint(opts.Err, notice.String())
+			}
+		}
 	}
 	if isErr {
 		if flagJSON && t.Name == "deploy" {

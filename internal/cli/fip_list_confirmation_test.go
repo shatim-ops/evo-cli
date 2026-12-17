@@ -5,7 +5,9 @@
 package cli
 
 import (
+	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -151,6 +153,11 @@ func TestDeployUpdateFloatingIPListRecovery(t *testing.T) {
 }
 
 func TestProvisionFloatingIPList(t *testing.T) {
+	t.Run("cli_failed_initial_lookup", func(t *testing.T) {
+		w := withParityWorld(t)
+		stubFloatingIPList(t, w, provision.DefaultBootFIPName("app"), "http_500", -1, 0)
+		checkFIPListCLIError(t, "vm", "create", "app", "--yes")
+	})
 	for _, surface := range []string{"cli", "cli_prompt", "stdio"} {
 		for _, cause := range []string{"http_500", "conflicting_ids"} {
 			t.Run(surface+"/"+cause, func(t *testing.T) {
@@ -256,7 +263,9 @@ func checkFIPListCLIError(t *testing.T, args ...string) {
 	if _, after, prompted := strings.Cut(errOut, confirm.Prompt()); prompted {
 		errOut = after
 	}
-	// --yes writes the original confirmed preview to stderr before the error.
+	if args[0] == "vm" && slices.Contains(args, "--yes") && (!json.Valid([]byte(errOut)) || strings.Contains(errOut, "preview_token") || strings.Contains(errOut, `"confirmed"`)) {
+		t.Error("vm create should issue just one JSON error without a stale preview")
+	}
 	env, ok := errorEnvelope(errOut)
 	if !ok || code != clerrors.ExitAPI || env.Code != clerrors.ExitAPI || env.Reason != clerrors.CodeAPIError ||
 		strings.TrimSpace(out) != "" || env.Details["preview_token"] != nil || env.Details["warning"] != nil ||
