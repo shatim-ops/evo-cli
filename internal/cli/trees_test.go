@@ -16,9 +16,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -694,5 +696,44 @@ func TestRenderAnswer_KeyHoldingTheID(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "ru.AZ-1 (z1)") || strings.Contains(out, "region_name") {
 		t.Errorf("object:\n%s", out)
+	}
+}
+
+func TestSecurityGroups_TableShowsRuleIDs(t *testing.T) {
+	for _, lang := range []string{"ru", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			withJSONWorld(t)
+			beforeLang := i18n.Lang()
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(beforeLang) })
+			before := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := before(o)
+				if err != nil {
+					return nil, err
+				}
+				e.Cloud = &cliDestroyUntrustedCloud{sgID: parityVM, sgName: "web", rules: []*provision.SGRule{
+					{ID: pvImage, Direction: "ingress", IPProtocol: "tcp", PortRange: "443:443", RemoteIPPrefix: "192.0.2.0/24"},
+					{ID: pvFlavor, Direction: "egress", IPProtocol: "udp", PortRange: "53:53", RemoteSecurityGroup: &provision.SGRuleGroup{ID: pvZone}},
+				}}
+				return e, nil
+			}
+			t.Cleanup(func() { toolEngine = before })
+			header := map[string]string{"en": "RULE ID", "ru": "ID правила"}[lang]
+			code, out, errOut := runCLI(t, "", "vpc", "security-groups", "--rules")
+			if code != 0 {
+				t.Fatal(errOut)
+			}
+			for _, want := range []string{header, "web", parityVM, pvImage, pvFlavor, "443:443", "192.0.2.0/24", "53:53", pvZone} {
+				if !strings.Contains(out, want) {
+					t.Errorf("want %q in %q", want, out)
+				}
+			}
+			code, out, errOut = runCLI(t, "", "vpc", "security-groups")
+			if code != 0 || !strings.Contains(out, "web") || strings.Contains(out, header) || strings.Contains(out, pvImage) {
+				t.Fatalf("ordinary group table changed: %d %s%s", code, out, errOut)
+			}
+		})
 	}
 }

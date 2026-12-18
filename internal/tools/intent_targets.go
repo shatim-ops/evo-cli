@@ -15,6 +15,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -189,6 +190,24 @@ func CheckManualIntentScope(in intent.Intent, cfg config.Config) error {
 		return errors.New(i18n.T("This receipt protects a network create from being repeated. Verify its target with the original key.", "Эта квитанция защищает от повторного создания сетевого ресурса. Проверьте цель исходным ключом."))
 	}
 	d, ok := decls[in.Tool]
+	// VM deletion can retain an address after the call has ended. Its
+	// receipt carries the exact project, VM and retained addresses. Never
+	// suppress an ongoing operation or a still unidentified address.
+	if ok && d.Delete.arg == continuedVMArg && in.FloatingIPRetained && in.Ended && !in.Held &&
+		in.Sent && in.Counts && !in.RetainedFloatingIPUnknown && len(in.RetainedFloatingIPIDs) != 0 &&
+		projectscope.IsNonZeroUUID(in.ProjectID) && projectscope.SameExactID(in.ProjectID, cfg.ProjectID) &&
+		validManualIntentTarget(in) && projectscope.IsNonZeroUUID(strings.TrimPrefix(in.Target, d.Delete.arg+"=")) {
+		valid := true
+		for _, id := range in.RetainedFloatingIPIDs {
+			if !projectscope.IsNonZeroUUID(id) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return nil
+		}
+	}
 	eng := &engine.Engine{Config: cfg}
 	if !ok || !d.Project || cfg.ProjectID == "" || len(targetArgs(in.Tool)) != 0 || projectOfCall(eng, in, nil) != cfg.ProjectID || !validManualIntentTarget(in) {
 		return errors.New(i18n.T("Cannot establish the project's scope and exact target of this operation.", "Не удалось установить область проекта и точную цель этой операции."))
@@ -294,7 +313,8 @@ func manualReviewClosed(root string, in intent.Intent, eng *engine.Engine) bool 
 		return false
 	}
 	defer snap.Close()
-	if !sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(owner, eng.Config.ProjectID) != nil {
+	if snap.Record.Tool != in.Tool || CheckManualIntentScope(snap.Record, eng.Config) != nil ||
+		!sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(owner, eng.Config.ProjectID) != nil {
 		return false
 	}
 	closed, err := snap.Marked()
@@ -303,9 +323,13 @@ func manualReviewClosed(root string, in intent.Intent, eng *engine.Engine) bool 
 
 // manualClosedSummary reports only the count of receipts dismissed via local
 // manual review, without revealing receipt IDs, resource names, or targets.
-func manualClosedSummary(n int) string {
-	return i18n.Tf("closed manually: %d (cloud outcome unknown)",
+func manualClosedSummary(n int, retained bool) string {
+	summary := i18n.Tf("closed manually: %d (cloud outcome unknown)",
 		"закрыто вручную: %d (облачный исход неизвестен)", n)
+	if retained {
+		summary += i18n.T(". A retained floating IP may still be billed.", ". Сохранённый плавающий IP может по-прежнему тарифицироваться.")
+	}
+	return summary
 }
 
 func sameReceiptDirectory(a, b string) bool {
@@ -316,3 +340,38 @@ func sameReceiptDirectory(a, b string) bool {
 	y, err := os.Stat(b)
 	return err == nil && os.SameFile(x, y)
 }
+
+// DestroyReviewHint gives the CLI a command only for a receipt that would
+// pass the manual review checks with this owner and in this directory.
+func DestroyReviewHint(root string, eng *engine.Engine, in intent.Intent) string {
+	if eng == nil || decls[in.Tool].Delete.arg != continuedVMArg || !projectscope.SameExactID(in.ProjectID, eng.Config.ProjectID) ||
+		!in.SameMaker(eng.Maker(), makerFingerprint(eng)) || !sameReceiptDirectory(in.Dir, intent.Dir(root)) {
+		return ""
+	}
+	if in.Held {
+		return i18n.Tf("The destroy operation is still pending. Check 'evo vpc fips' and resume 'evo destroy' in the original directory. %q cannot close a running operation.",
+			"Операция с ВМ ещё выполняется. Проверьте «evo vpc fips» и продолжите «evo destroy» в исходном каталоге. Команда %q не закрывает выполняющуюся операцию.", manualReviewCommand("<id>"))
+	}
+	cfg := eng.Config
+	if !in.FloatingIPRetained || CheckManualIntentScope(in, cfg) != nil {
+		return ""
+	}
+	s, err := intent.PreviewManual(root, in.ID, cfg.Profile)
+	if err != nil {
+		return ""
+	}
+	defer s.Close()
+	if s.Record.Tool != in.Tool || CheckManualIntentScope(s.Record, cfg) != nil ||
+		!sameReceiptDirectory(in.Dir, s.Record.Dir) || s.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID) != nil {
+		return ""
+	}
+	if marked, err := s.Marked(); err != nil || marked {
+		return ""
+	}
+	// The receipt ID validated by PreviewManual is local hexadecimal text.
+	command := manualReviewCommand(s.Record.ID)
+	return i18n.Tf("Check the retained floating IP with 'evo vpc fips'. After verification, %q closes only the local review of destroy. The address may still be billed.",
+		"Проверьте сохранённый плавающий IP через «evo vpc fips». После проверки команда %q закроет только локальную квитанцию операции destroy. Адрес может по-прежнему тарифицироваться.", command)
+}
+
+func manualReviewCommand(id string) string { return "evo intent close " + id }

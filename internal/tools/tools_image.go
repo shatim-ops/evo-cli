@@ -13,6 +13,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -180,6 +181,23 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		img, err := eng.Cloud.CreateImage(ctx, req)
+		// Cloud-init and metadata defaults can carry credentials. Also mask
+		// credentials echoed in arbitrary nested fields of the receipt.
+		delete(img, "user_data_template")
+		delete(img, "userDataTemplate")
+		for _, field := range []string{"image_metadata", "imageMetadata"} {
+			rows, _ := img[field].([]any)
+			for _, row := range rows {
+				item, _ := row.(map[string]any)
+				delete(item, "default_value")
+				delete(item, "defaultValue")
+			}
+		}
+		extra := append([]string{req.UserDataTemplate}, httpretry.ActiveSecretsFromContext(ctx)...)
+		for _, field := range req.ImageMetadata {
+			extra = append(extra, field.DefaultValue)
+		}
+		img = clierrors.SanitizeCloudReceipt(img, extra...)
 		id, ok := validCloudUUID(stringArg(img, "id"))
 		if err != nil || !ok {
 			if err == nil {
@@ -188,10 +206,6 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 			return lostCreate(ctx, "image_create", list, i18n.T("image", "образ"), name, nil, "image_get id", fmt.Errorf(i18n.T("create image: %w", "создание образа: %w"), err))
 		}
 		img["id"] = id
-		// The template is the call's, a secret it may carry: the image the
-		// service answers goes out without it, as image_get shows it
-		// (secretsent).
-		delete(img, "user_data_template")
 		out := map[string]any{
 			"status": "building",
 			"image":  img,

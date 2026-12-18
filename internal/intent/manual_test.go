@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -822,5 +823,31 @@ func TestManualCancellationAtPublication(t *testing.T) {
 	}
 	if marked, err := s.Marked(); marked || err != nil {
 		t.Fatalf("marked=%t err=%v", marked, err)
+	}
+}
+
+func TestManualAnchorCrossDeviceLocalized(t *testing.T) {
+	orig := i18n.Lang()
+	defer i18n.SetLang(orig)
+	for _, tc := range []struct {
+		lang string
+		want []string
+	}{
+		{"en", []string{"working directory", "configuration directory", "same filesystem", "receipt is unchanged"}},
+		{"ru", []string{"рабочий каталог", "каталог конфигурации", "одной файловой системе", "квитанция сохранена"}},
+	} {
+		i18n.SetLang(tc.lang)
+		err := manualAnchorError(&os.LinkError{Op: "link", Old: "from", New: "to", Err: syscall.EXDEV})
+		if !errors.Is(err, syscall.EXDEV) {
+			t.Fatalf("missing EXDEV: %v", err)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(strings.ToLower(err.Error()), want) {
+				t.Errorf("missing %q in %v", want, err)
+			}
+		}
+		if err := manualAnchorError(os.ErrPermission); !errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), tc.want[2]) {
+			t.Errorf("unrelated error reported as cross-device failure: %v", err)
+		}
 	}
 }

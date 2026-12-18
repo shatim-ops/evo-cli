@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -142,11 +143,13 @@ func (s *Registry) planSnatCreate(ctx context.Context, args map[string]any) (*Pl
 		"nat_type":             provision.NATTypePublicSNAT,
 		"availability_zone_id": zoneID,
 	}
+	card := willPreview(engine.ResourceSNAT, name, zoneName, will, []string{"nat_type", "availability_zone_id"})
+	card.Zone = &deployplan.RefSpec{ID: zoneID, Name: zoneName}
 	preview := map[string]any{
 		"message": i18n.T("snat_create makes a billable SNAT gateway.",
 			"snat_create создаёт платный шлюз SNAT."),
 		"will_create": will,
-		"preview":     willPreview(engine.ResourceSNAT, name, zoneName, will, []string{"nat_type", "availability_zone_id"}),
+		"preview":     card,
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 

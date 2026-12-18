@@ -1278,6 +1278,9 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			UpdateConfiguration:  mk8s.NodePoolUpdateConfiguration{Strategy: mk8s.StrategyRollingUpdate},
 		}
 		op, err := cli.CreateNodePool(ctx, req)
+		if err == nil {
+			op.ID, _ = nonPlaceholderCloudID(op.ID)
+		}
 		if err != nil || op.ID == "" {
 			if err == nil {
 				err = noID("operation")
@@ -1290,10 +1293,18 @@ func (s *Registry) planK8sAddNodePool(ctx context.Context, args map[string]any) 
 			"note": i18n.T("Node pool is provisioning (async). Poll k8s_nodepools. NB: if Cloud.ru returns 503 'no healthy upstream' it's a transient backend outage — retry.",
 				fmt.Sprintf("Группа узлов создаётся (асинхронно). Проверяйте evo k8s nodepools %s. Если Cloud.ru отвечает 503 «no healthy upstream», это временный сбой сервиса — повторите.", clusterID)),
 		}
-		if op.ResourceID != "" {
-			out["nodepool_id"] = op.ResourceID
+		poolID, _ := validCloudID(op.ResourceID)
+		if poolID != "" {
+			out["nodepool_id"] = poolID
 		}
-		s.goingOn(ctx, out, "k8s_operation", op.ID, op.ResourceID, nil)
+		if _, ok := validCloudUUID(op.ID); ok {
+			s.goingOn(ctx, out, "k8s_operation", op.ID, poolID, nil)
+		} else {
+			// k8s_operation accepts UUIDs only. Keep the parent-scoped
+			// list as the receipt's read even before a pool ID is assigned.
+			nextStep(out, "k8s_nodepools", map[string]any{"cluster_id": clusterID})
+			s.goingOnResourceStatus(ctx, out, "", poolID, listedBy(list, poolID, name))
+		}
 		return toJSON(out), false
 	}}, nil
 }

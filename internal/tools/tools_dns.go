@@ -423,8 +423,15 @@ func (s *Registry) planDnsZoneDelete(ctx context.Context, args map[string]any) (
 // op (D66, D74): deleteOutcome, with the zone's links named after a refusal.
 func dnsZoneDeleted(ctx context.Context, args map[string]any, cli *dns.Client, vis, id string, op *dns.Operation) (string, bool) {
 	w := opWatch("dns_zone_delete", id, map[string]any{"id": id, "visibility": vis}, op.ID, "dns_operation", cli.GetOperation)
-	w.hintEN = "Check the zone with dns_zone_get. Remove VPC links with dns_zone_unlink (evo dns zone-unlink). Other links are shown in the console under Evolution DNS → the zone → Links."
-	w.hintRU = "Проверьте зону командой «evo dns zone-get». Для снятия связи с VPC используйте «evo dns zone-unlink» (dns_zone_unlink). Остальные связи видны в личном кабинете в разделе Evolution DNS → зона → Связи."
+	if w.next == "dns_zone_get" {
+		w.nextArgs["type"] = vis
+	}
+	get, unlink := "dns_zone_get", "dns_zone_unlink"
+	if callerOf(ctx) != nil {
+		get, unlink = "evo dns zone-get", "evo dns zone-unlink"
+	}
+	w.hintEN = fmt.Sprintf("Check the zone with %s. Remove VPC links with %s. Other links are shown in the console under Evolution DNS → the zone → Links.", get, unlink)
+	w.hintRU = fmt.Sprintf("Проверьте зону с помощью «%s». Для снятия связи с VPC используйте «%s». Остальные связи видны в личном кабинете в разделе Evolution DNS → зона → Связи.", get, unlink)
 	return deleteOutcome(ctx, args, w)
 }
 
@@ -455,11 +462,16 @@ func (s *Registry) dnsZoneLinked(ctx context.Context, zone map[string]any) error
 		}
 		linked = append(linked, qvid)
 	}
+	hint := i18n.T("For each VPC, call dns_zone_unlink with its vpc_id and the zone_id, then retry deletion.",
+		"Для каждой связи вызовите dns_zone_unlink с vpc_id и zone_id, затем повторите удаление зоны.")
+	if callerOf(ctx) != nil {
+		hint = i18n.T("Run evo dns zone-unlink <zone-id> --vpc-id <vpc-id> for each VPC, then retry deletion.",
+			"Снимите каждую связь командой «evo dns zone-unlink <zone-id> --vpc-id <vpc-id>», затем повторите удаление зоны.")
+	}
 	return clierrors.New(clierrors.CodeUsage,
 		i18n.Tf("DNS zone %v is linked to VPC %s: Cloud.ru does not delete a zone with links",
 			"зона DNS %v связана с VPC %s: Cloud.ru не удаляет зону со связями", quoteCloud(fmt.Sprint(zone["id"])), strings.Join(linked, ", ")),
-		i18n.T("For each VPC, call dns_zone_unlink (evo dns zone-unlink) with its vpc_id and the zone_id, then retry deletion.",
-			"Снимите каждую связь командой «evo dns zone-unlink» (dns_zone_unlink), указав ID зоны и ID связанной VPC, затем повторите удаление зоны."))
+		hint)
 }
 
 func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (*Plan, error) {
@@ -507,7 +519,7 @@ func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (
 		if err != nil {
 			return errAnswer(err, out), true
 		}
-		if op.ID == "" {
+		if op.ID, _ = nonPlaceholderCloudID(op.ID); op.ID == "" {
 			return errAnswer(noID("operation"), out), true
 		}
 		out["operation_id"] = op.ID
@@ -520,8 +532,12 @@ func (s *Registry) planDnsZoneUnlink(ctx context.Context, args map[string]any) (
 			out["message"] = i18n.T("VPC unlinked", "Приватная зона DNS: связь снята")
 		} else {
 			out["status"] = "unlinking"
-			out["message"] = i18n.T("Unlinking the VPC. Check progress with dns_operation (evo dns operation).",
-				"Идёт снятие связи с VPC. Ход операции покажет «evo dns operation» (dns_operation).")
+			read := "dns_operation"
+			if callerOf(ctx) != nil {
+				read = "evo dns operation"
+			}
+			out["message"] = i18n.Tf("Unlinking the VPC. Check progress with %s.",
+				"Идёт снятие связи с VPC. Ход операции покажет «%s».", read)
 			nextStep(out, "dns_operation", map[string]any{"operation_id": op.ID})
 		}
 		return toJSON(out), false
@@ -958,6 +974,11 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 			i18n.Tf("a %s record named %s already exists in this zone", "в этой зоне уже есть запись %s с именем %s", rtype, quoteCloud(name)),
 			i18n.T("Use dns_records to inspect the existing record.", "Посмотрите существующую запись через dns_records.")), map[string]any{"existing_id": row["id"]}), true), nil
 	}
+	record := strings.ToUpper(rtype)
+	article := "a"
+	if strings.ContainsAny(record[:1], "AEFHILMNORSX") {
+		article = "an"
+	}
 	vis := z.visibility
 	provenProject := ""
 	if z.client != nil {
@@ -968,8 +989,8 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 		Preview: map[string]any{
 			"project_id":   z.client.ProjectID(),
 			"project_from": engine.OriginResource,
-			"message": i18n.Tf("dns_record_create adds a %s-record %q → %v (ttl %d) in %s zone %s (async).",
-				"dns_record_create добавляет запись %s %q → %v (ttl %d) в зону (%s) %s (асинхронно).", rtype, name, vals, ttl, vis, zoneID),
+			"message": i18n.Tf("dns_record_create adds "+article+" %s record %q → %v (ttl %d) in %s zone %s (async).",
+				"dns_record_create добавляет запись %s %q → %v (ttl %d) в зону (%s) %s (асинхронно).", record, name, vals, ttl, vis, zoneID),
 			"will_create": map[string]any{"name": name, "type": rtype, "values": vals, "ttl": ttl},
 		},
 		Execute: func(ctx context.Context) (string, bool) {
@@ -1000,7 +1021,7 @@ func (s *Registry) planDnsRecordCreate(ctx context.Context, args map[string]any)
 				out["note"] = i18n.T("Async — poll dns_operation(operation_id).", "Асинхронно — опрашивайте evo dns operation <operation_id>.")
 				nextStep(out, "dns_operation", map[string]any{"operation_id": opID})
 			} else {
-				out["note"] = i18n.T("Async — check DNS records with dns_records(zone_id).", "Асинхронно — проверяйте записи через evo dns records.")
+				out["note"] = i18n.Tf("Async — check DNS records with %s.", "Асинхронно — проверяйте записи через %s.", networkReadHint(ctx, "dns_records", args))
 				nextStep(out, "dns_records", map[string]any{"zone_id": zoneID})
 			}
 			return toJSON(out), false
@@ -1029,6 +1050,13 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 			return answered(s.deleteFailed("dns_record_delete", id, err)), nil
 		}
 	}
+	for _, field := range []string{"status", "state"} {
+		if status := stringArg(rec, field); strings.EqualFold(strings.TrimSpace(status), "deleting") {
+			out := alreadyDeletingFields(id, map[string]any{"id": id, "name": stringArg(rec, "name"), "status": status})
+			nextStep(out, "dns_record_get", map[string]any{"record_id": id, "type": vis})
+			return answered(toJSON(out), false), nil
+		}
+	}
 	preview := map[string]any{"message": i18n.Tf("dns_record_delete deletes %s record %s (async).",
 		"dns_record_delete удаляет запись (%s) %s (асинхронно).", vis, id)}
 	var provenNames []string
@@ -1054,6 +1082,9 @@ func (s *Registry) planDnsRecordDelete(ctx context.Context, args map[string]any)
 				return result, err
 			}
 			watch := opWatch("dns_record_delete", id, map[string]any{"id": id}, op.ID, "dns_operation", read)
+			if watch.next == "dns_record_get" {
+				watch.nextArgs["type"] = vis
+			}
 			if msg, code, failed := opFailure(opToMap(op)["error"]); failed {
 				return deleteOperationRefused(ctx, watch, msg, code)
 			}

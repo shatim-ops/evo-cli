@@ -184,3 +184,88 @@ func TestDoctor_ManualReviewSummaryCount(t *testing.T) {
 		t.Fatalf("D121: expected both original receipts to remain on disk, got %d", len(records))
 	}
 }
+
+func TestRetainedDestroyReview_CLI(t *testing.T) {
+	w, _ := withJSONWorld(t)
+	t.Setenv("CLOUDRU_KEY_ID", "")
+	t.Setenv("CLOUDRU_SECRET", "")
+	t.Setenv("EVO_NO_UPDATE_CHECK", "1")
+	if err := config.SaveProfile("default", config.Profile{ProjectID: pvProject}, config.Credentials{KeyID: fakeKeyID, Secret: fakeSecret, Login: &config.LoginKey{ServiceAccountID: "receipt-account"}}); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := toolEngine(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := eng.Config
+	rec, err := intent.Open(intent.Dir(w.dir), intent.Intent{Tool: "destroy", Target: "vm_id=" + parityVM, ProjectID: cfg.ProjectID, StartedAt: time.Now(), Key: eng.Maker(), Surface: "cli", Sent: true, Counts: true, Ended: true, FloatingIPRetained: true, RetainedFloatingIPIDs: []string{receiptDisk}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range [][]string{{"doctor"}, {"cleanup", "receipts"}} {
+		for _, lang := range []string{"en", "ru"} {
+			t.Setenv("EVO_LANG", lang)
+			prev := i18n.Lang()
+			i18n.SetLang(lang)
+			newProcess()
+			code, out, stderr := runCLI(t, "", cmd...)
+			i18n.SetLang(prev)
+			if code != 0 || !strings.Contains(out+stderr, "evo intent close "+rec.ID) || !strings.Contains(out+stderr, "evo vpc fips") {
+				t.Fatalf("%s %v: exit %d %s %s", lang, cmd, code, out, stderr)
+			}
+		}
+	}
+	load := func() (*intent.ManualSnapshot, error) { return intent.PreviewManual(w.dir, rec.ID, cfg.Profile) }
+	s, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := tools.CheckManualIntentScope(s.Record, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(t.Context(), load); err != nil {
+		t.Fatal(err)
+	}
+	newProcess()
+	code, out, stderr := runCLI(t, "", "doctor", "--json")
+	if code != 0 || !strings.Contains(out, "closed manually: 1") || !strings.Contains(out, "may still be billed") || strings.Contains(out, rec.ID) || strings.Contains(out, receiptDisk) {
+		t.Fatalf("diagnostic review lost the billing reminder or exposed IDs: %d %s %s", code, out, stderr)
+	}
+	if left := intent.Pending(rec.Dir); len(left) != 1 || left[0].ID != rec.ID || !left[0].FloatingIPRetained || len(left[0].RetainedFloatingIPIDs) != 1 || left[0].RetainedFloatingIPIDs[0] != receiptDisk {
+		t.Fatalf("lost retained address evidence: %+v", left)
+	}
+
+	// A running operation needs a status check and is never eligible for
+	// local closure. Both diagnostics explain that distinction.
+	held := rec
+	held.Held, held.Ended = true, false
+	held, err = intent.Open(rec.Dir, held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range [][]string{{"doctor", "--json"}, {"cleanup", "receipts", "--json"}} {
+		newProcess()
+		code, out, stderr := runCLI(t, "", cmd...)
+		var payload struct {
+			Checks []tools.DoctorCheck `json:"checks"`
+			Hints  []string            `json:"hints"`
+		}
+		if err := json.Unmarshal([]byte(out), &payload); err != nil || code != 0 {
+			t.Fatalf("%v: %v, exit %d %s %s", cmd, err, code, out, stderr)
+		}
+		for _, ch := range payload.Checks {
+			if ch.Name == "pending operation" {
+				payload.Hints = append(payload.Hints, ch.Detail)
+			}
+		}
+		detail := strings.Join(payload.Hints, " ")
+		if !strings.Contains(detail, "evo intent close <id>") || !strings.Contains(detail, "cannot close") ||
+			!strings.Contains(detail, "evo destroy") || strings.Contains(detail, "evo intent close "+held.ID) {
+			t.Fatalf("%v unsafe guidance for a pending operation: %s", cmd, detail)
+		}
+	}
+}

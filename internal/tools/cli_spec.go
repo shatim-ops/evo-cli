@@ -111,7 +111,7 @@ var cliSpecs = map[string]CLISpec{
 	"disk_get":        {Group: "disk", Verb: "get", Args: []string{"disk_id"}},
 	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached_to"}},
 	"list_disk_types": {Group: "disk", Verb: "types"},
-	"disk_create":     {Group: "disk", Verb: "create", Args: []string{"name"}},
+	"disk_create":     {Group: "disk", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}},
 	"disk_attach":     {Group: "disk", Verb: "attach", Args: []string{"disk_id"}},
 	"disk_detach":     {Group: "disk", Verb: "detach", Args: []string{"disk_id"}},
 	"disk_resize":     {Group: "disk", Verb: "resize", Args: []string{"disk_id"}},

@@ -70,7 +70,7 @@ func deleteOutcome(ctx context.Context, args map[string]any, w deleteWatch) (str
 			cloudText(fields, k)
 		}
 	}
-	if waitOff(args) {
+	if waitOff(args) || w.read == nil {
 		return deleting(fields, w)
 	}
 	wait := deleteOutcomeWait
@@ -472,15 +472,28 @@ func deleteRefusal(ctx context.Context, w deleteWatch, msg, code any) error {
 // opWatch is a deleteWatch whose operation is read by get and later by the
 // *_operation tool opTool.
 func opWatch[T any](tool, ref string, ident map[string]any, opID, opTool string, get func(context.Context, string) (T, error)) deleteWatch {
-	return deleteWatch{tool: tool, ref: ref, ident: ident, opID: opID,
-		read: func(ctx context.Context) (map[string]any, error) {
-			op, err := get(ctx, opID)
+	if _, present := nonPlaceholderCloudID(opID); !present {
+		// The DELETE went out. Without an operation ID only a read of
+		// the original resource can show whether it is gone.
+		return deleteWatch{tool: tool, ref: ref, ident: ident,
+			next:     strings.TrimSuffix(tool, "_delete") + "_get",
+			nextArgs: map[string]any{decls[tool].Delete.arg: ref}}
+	}
+	w := deleteWatch{tool: tool, ref: ref, ident: ident, opID: opID, next: opTool}
+	// Preserve opaque values verbatim in the two marked response fields.
+	// Only a valid, normalized identifier may be polled automatically.
+	if clean, ok := validCloudID(opID); ok {
+		w.opID = clean
+		w.read = func(ctx context.Context) (map[string]any, error) {
+			op, err := get(ctx, clean)
 			if err != nil {
 				return nil, err
 			}
 			return opToMap(op), nil
-		},
-		next: opTool, nextArgs: map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds}}
+		}
+	}
+	w.nextArgs = map[string]any{"operation_id": w.opID, "wait_seconds": opWaitMaxSeconds}
+	return w
 }
 
 // goneWatch is a deleteWatch for a resource whose delete has no operation

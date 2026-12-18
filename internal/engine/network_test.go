@@ -55,7 +55,7 @@ func TestDeployGateWarnsAboutSSHWhenPreviewTokenFails(t *testing.T) {
 					{Direction: "egress", IPProtocol: "any", RemoteIPPrefix: "0.0.0.0/0"},
 				},
 			}}
-			ctx := context.WithValue(t.Context(), deployNetworkKey{}, network)
+			ctx := context.WithValue(t.Context(), deployNetworkKey{}, &network)
 			p := &CreatePreview{ProjectID: "p", VM: &deployplan.VMSpec{}}
 			if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil {
 				t.Fatalf("previewNetwork: %v", err)
@@ -88,14 +88,20 @@ func TestDeployGateWarnsAboutSSHWhenPreviewTokenFails(t *testing.T) {
 				{Direction: "egress", IPProtocol: "any", RemoteIPPrefix: "0.0.0.0/0"},
 			},
 		}}
-		ctx := context.WithValue(t.Context(), deployNetworkKey{}, network)
+		ctx := context.WithValue(t.Context(), deployNetworkKey{}, &network)
 		p := &CreatePreview{ProjectID: "p", VM: &deployplan.VMSpec{}}
 		if err := e.previewNetwork(ctx, p, nil, nil, ""); err != nil {
 			t.Fatalf("previewNetwork: %v", err)
 		}
-		var got map[string]string
+		var got map[string]any
 		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &got); err != nil {
 			t.Fatalf("invalid JSON warning %q: %v", out.String(), err)
+		}
+		if fields, _ := got["_untrusted"].([]any); len(fields) != 1 || fields[0] != "warning" {
+			t.Fatalf("JSON warning marker = %v, want [warning]", got["_untrusted"])
+		}
+		if !slices.Equal(p.Warnings, []string{provision.GroupNoSSHWarning("web")}) {
+			t.Fatalf("preview warnings after token failure = %v", p.Warnings)
 		}
 		if want := provision.GroupNoSSHWarning("web"); got["warning"] != want {
 			t.Fatalf("JSON warning = %q, want exact %q", got["warning"], want)

@@ -959,6 +959,12 @@ func handleError(p *output.Printer, err error) {
 		if warn, _ := details["warning"].(string); warn != "" {
 			p.Errorf("%s", warn)
 		}
+	} else if cliErr != nil && cliErr.Code == clerrors.CodeAPIError {
+		// A lost create may have succeeded. Keep the read-before-retry
+		// warning carried by the structured answer in human output too.
+		if warn, _ := details["warning"].(string); warn != "" && warn != message && warn != hint {
+			p.Warning(warn)
+		}
 	}
 	// --verbose: the underlying cause too (SSH exit status, HTTP error),
 	// which the message and hint summarise (QA r4 Q14).

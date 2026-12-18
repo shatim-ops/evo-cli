@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
@@ -334,6 +335,68 @@ func TestDiskCreate_CompletedReceipt_CLIAndMCP(t *testing.T) {
 			}
 			if f.posts.Load() != 2 {
 				t.Fatalf("POSTs=%d", f.posts.Load())
+			}
+		})
+	}
+}
+
+func TestDiskCreate_LostPostAndEmptyListRequiresNewDecision(t *testing.T) {
+	for _, surface := range []string{"cli", "mcp"} {
+		t.Run(surface, func(t *testing.T) {
+			f := newCreateReceiptWorld(t, surface, "disk", true)
+			f.createDisk(t, true, receiptZoneID, receiptTypeID)
+			if f.posts.Load() != 1 || len(intent.Pending(intent.Dir(f.root))) != 1 {
+				t.Fatal("lost create must leave one receipt after exactly one POST")
+			}
+			if surface == "cli" {
+				argv := []string{"disk", "create", "data", "--size-gb", "10", "--zone", receiptZoneID, "--disk-type", receiptTypeID}
+				for range 2 {
+					newProcess()
+					code, out, stderr := runCLI(t, "", append([]string{"--yes", "--json"}, argv...)...)
+					e, ok := errorEnvelope(stderr)
+					if code != 3 || !ok || e.Code != 3 || e.Reason != "CONFIRMATION_REQUIRED" || f.posts.Load() != 1 {
+						t.Fatalf("blind retry: exit %d POSTs=%d %s %s", code, f.posts.Load(), out, stderr)
+					}
+				}
+				oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+				t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+				confirm.StdinIsTTY = func() bool { return true }
+				confirm.Stdin = strings.NewReader("y\n")
+				newProcess()
+				if code, out, stderr := runCLI(t, "", argv...); code != 0 {
+					t.Fatalf("explicit approval: exit %d %s %s", code, out, stderr)
+				}
+			} else {
+				s := mcp.New(toolEngine, "fixture")
+				declareStateDir(s)
+				args := map[string]any{"name": "data", "size_gb": 10, "zone": receiptZoneID, "disk_type": receiptTypeID, "confirmed": true}
+				ask := func() string {
+					t.Helper()
+					m, raw, failed := callStdioMCPTool(t, s, "disk_create", args)
+					cut, _ := m["interrupted"].(map[string]any)
+					token, _ := cut["retry_confirmation"].(string)
+					if !failed || m["status"] != "confirmation_required" || m["reason"] != "CONFIRMATION_REQUIRED" || cut["read_tool"] != "disk_list" || token == "" || f.posts.Load() != 1 {
+						t.Fatalf("blind retry: POSTs=%d %s", f.posts.Load(), raw)
+					}
+					return token
+				}
+				token := ask()
+				ask()
+				args["retry_confirmation"] = token
+				args["size_gb"] = 11
+				if next := ask(); next == token {
+					t.Fatal("decision was not bound to the displayed disk size")
+				}
+				args["size_gb"] = 10
+				if m, raw, failed := callStdioMCPTool(t, s, "disk_create", args); failed || m["status"] != "created" {
+					t.Fatalf("approved retry: %s", raw)
+				}
+				if m, raw, failed := callStdioMCPTool(t, s, "disk_create", args); !failed || m["status"] != "confirmation_required" {
+					t.Fatalf("spent token accepted: %s", raw)
+				}
+			}
+			if f.posts.Load() != 2 || len(intent.Pending(intent.Dir(f.root))) != 0 {
+				t.Fatalf("expected one additional POST and no open receipts: POSTs=%d pending=%v", f.posts.Load(), intent.Pending(intent.Dir(f.root)))
 			}
 		})
 	}

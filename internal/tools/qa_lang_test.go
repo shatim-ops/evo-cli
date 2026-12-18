@@ -472,7 +472,7 @@ func TestQA11_RefusalWorlds(t *testing.T) {
 				})
 				wantDNS := "dns API 500: Request failed"
 				if lang == i18n.RU {
-					wantDNS = "Cloud.ru отклонил запрос (dns API 500). Ответ облака: «Request failed»"
+					wantDNS = "Ошибка DNS (dns API 500). Запрос мог выполниться. Ответ облака: «Request failed»"
 				}
 				if reqs := rt.take(); len(reqs) == 0 || contractWrites(reqs) != 0 || !strings.Contains(text, wantDNS) {
 					t.Fatalf("expected the preflight read and its verbatim service response: %v, %s", reqs, text)

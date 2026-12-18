@@ -19,10 +19,12 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -452,19 +454,31 @@ func TestLogin_ForAnAgent(t *testing.T) {
 // A second login replaces the key of the profile and deletes the previous
 // one by its id (R-25).
 func TestLogin_PreviousKeyRevokedByID(t *testing.T) {
-	w := newWorld(t, loginworld.Variant{})
-	first := login(t, w, &browser{}, Choice{}, nil, nil)
-	if first.err != nil {
-		t.Fatal(first.err)
-	}
-	prev := &Previous{ServiceAccountID: first.saved[0].ServiceAccountID, AccessKeyID: first.saved[0].AccessKeyID, KeyID: first.saved[0].KeyID}
-	second := login(t, w, &browser{}, Choice{}, prev, nil)
-	if second.err != nil || second.res.RevokedKeyID != prev.KeyID {
-		t.Fatalf("err %v; result %+v", second.err, second.res)
-	}
-	keys := w.Keys()
-	if len(keys) != 1 || keys[0].ID != second.saved[0].AccessKeyID {
-		t.Errorf("keys %+v, want only the new one", keys)
+	for _, gap := range []time.Duration{0, time.Second} {
+		t.Run(gap.String(), func(t *testing.T) {
+			// Crossing a second during the second consent may change the
+			// promised role term. Exercise both terms on a shared, fixed clock.
+			base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+			var elapsed atomic.Int64
+			old := clock.Now
+			clock.Now = func() time.Time { return base.Add(time.Duration(elapsed.Load())) }
+			t.Cleanup(func() { clock.Now = old })
+			w := newWorld(t, loginworld.Variant{Now: clock.Now})
+			first := login(t, w, &browser{}, Choice{}, nil, nil)
+			if first.err != nil {
+				t.Fatal(first.err)
+			}
+			prev := &Previous{ServiceAccountID: first.saved[0].ServiceAccountID, AccessKeyID: first.saved[0].AccessKeyID, KeyID: first.saved[0].KeyID}
+			elapsed.Store(int64(gap))
+			second := login(t, w, &browser{}, Choice{}, prev, nil)
+			if second.err != nil || second.res.RevokedKeyID != prev.KeyID {
+				t.Fatalf("err %v; result %+v", second.err, second.res)
+			}
+			keys := w.Keys()
+			if len(keys) != 1 || keys[0].ID != second.saved[0].AccessKeyID {
+				t.Errorf("keys %+v, want only the new one", keys)
+			}
+		})
 	}
 }
 

@@ -182,6 +182,18 @@ func provisionLockScope(project, vmName, contID string) string {
 // (or per-project unnamed target when name is omitted), holding the lock
 // until markSent durably records the send or the call exits.
 func provisionReserve(ctx context.Context, r *Registry, _ Tool, args map[string]any) (context.Context, func(), error) {
+	return reserveNamedCreate(ctx, r, args, func(project string) string {
+		return provisionLockScope(project, stringArg(args, "name"), stringArg(args, continuedVMArg))
+	}, "VM", "ВМ", "provision", "vm_list")
+}
+
+func diskReserve(ctx context.Context, r *Registry, t Tool, args map[string]any) (context.Context, func(), error) {
+	return reserveNamedCreate(ctx, r, args, func(project string) string {
+		return madeCreateLockScope(t.Name, project, stringArg(args, "name"))
+	}, "disk", "диска", t.Name, t.Decl.Created.list)
+}
+
+func reserveNamedCreate(ctx context.Context, r *Registry, args map[string]any, scope func(string) string, en, ru, tool, list string) (context.Context, func(), error) {
 	if !confirmAttempted(ctx) {
 		return ctx, nil, nil
 	}
@@ -199,22 +211,24 @@ func provisionReserve(ctx context.Context, r *Registry, _ Tool, args map[string]
 	if project == "" {
 		return ctx, nil, nil
 	}
-	scope := provisionLockScope(project, stringArg(args, "name"), stringArg(args, continuedVMArg))
-	lock, err := intent.LockCreate(ctx, intent.Dir(root), scope)
+	lock, err := intent.LockCreate(ctx, intent.Dir(root), scope(project))
 	if err != nil {
 		if stderrors.Is(err, context.DeadlineExceeded) {
 			return ctx, nil, clierrors.Wrap(clierrors.CodeAPIUnreachable,
-				i18n.T("Timed out waiting for the state directory lock for this VM creation.",
-					"Истекло время ожидания блокировки каталога состояния для создания ВМ."),
-				i18n.T("Another provision call for this target may still be running; check vm_list before retrying.",
-					"Возможно, параллельный вызов provision для этой цели ещё выполняется; проверьте vm_list перед повтором."), err)
+				i18n.Tf("Timed out waiting for the state directory lock for this %s creation.",
+					"Истекло время ожидания блокировки каталога состояния для создания %s.", i18n.T(en, ru)),
+				i18n.Tf("Another %s call for this target may still be running; check %s before retrying.",
+					"Возможно, параллельный вызов %s для этой цели ещё выполняется; проверьте %s перед повтором.", tool, list), err)
 		}
 		if stderrors.Is(err, context.Canceled) {
 			return ctx, nil, fmt.Errorf(i18n.T("canceled while waiting for the state directory lock: %w",
 				"вызов прерван во время ожидания блокировки каталога состояния: %w"), err)
 		}
+		if accessErr := r.checkWritableForConsent(ctx, tool); accessErr != nil {
+			return ctx, nil, accessErr
+		}
 		return ctx, nil, clierrors.Wrap(clierrors.CodeConfigInvalid,
-			i18n.T("Could not lock the state directory for this VM creation.", "Не удалось заблокировать каталог состояния для создания ВМ."),
+			i18n.Tf("Could not lock the state directory for this %s creation.", "Не удалось заблокировать каталог состояния для создания %s.", i18n.T(en, ru)),
 			i18n.T("Check access to the state directory before retrying.", "Проверьте доступ к каталогу состояния перед повтором."), err)
 	}
 	forgetPending(ctx)
@@ -358,18 +372,10 @@ func provisionObservedRefusal(ctx context.Context, eng *engine.Engine, vmName, i
 }
 
 func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string {
-	// A continuation targeting an existing VM by vm_id does not start a new
-	// VM create; only reject an unexpected retry token once project checks pass.
-	if stringArg(args, continuedVMArg) != "" {
-		if token != "" && r.provisionHasProject(ctx, args) {
-			return safeRetryStop(false)
-		}
-		return ""
-	}
 	vmName := stringArg(args, "name")
 	root, rooted := r.stateDir()
 	if !rooted {
-		if token != "" && r.provisionHasProject(ctx, args) {
+		if token != "" && r.createHasProject(ctx, args) {
 			return safeRetryStop(false)
 		}
 		return ""
@@ -386,6 +392,14 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 			i18n.T("Check permissions and integrity of the intents directory before retrying.",
 				"Проверьте права доступа и целостность каталога квитанций перед повтором."), readErr))
 	}
+	// A continuation targeting an existing VM by vm_id does not start a new
+	// VM create; only reject an unexpected retry token once project checks pass.
+	if stringArg(args, continuedVMArg) != "" {
+		if token != "" && r.createHasProject(ctx, args) {
+			return safeRetryStop(false)
+		}
+		return ""
+	}
 	var candidates []intent.Intent
 	for _, in := range records {
 		if in.Tool != t.Name || in.Name != vmName {
@@ -397,7 +411,7 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 		candidates = append(candidates, in)
 	}
 	if len(candidates) == 0 {
-		if token != "" && r.provisionHasProject(ctx, args) {
+		if token != "" && r.createHasProject(ctx, args) {
 			return safeRetryStop(false)
 		}
 		return ""
@@ -692,7 +706,7 @@ func reviewProvisionRetry(ctx context.Context, r *Registry, t Tool, args map[str
 	return toJSON(out)
 }
 
-func (r *Registry) provisionHasProject(ctx context.Context, args map[string]any) bool {
+func (r *Registry) createHasProject(ctx context.Context, args map[string]any) bool {
 	if callProject(ctx) != "" || stringArg(args, "project_id") != "" {
 		return true
 	}

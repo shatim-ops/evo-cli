@@ -347,8 +347,8 @@ func madeReceiptID(tool, raw string) string {
 // (the answer names its id) and whose operation goes on in the read of
 // another tool, its next step — or, with no step named, in the declared
 // list of the resource while the answer says creating or waiting: what a
-// repeat of the call reads instead of creating again. A PostgreSQL backup
-// can have a receipt for its operation before its backup ID is known.
+// repeat of the call reads instead of creating again. A backup or node
+// pool can be accepted before its resource ID is known.
 func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, ok bool) {
 	c, isCreate := createdOf(tool)
 	if !isCreate || answerReason(answer) != "" {
@@ -397,9 +397,9 @@ func madeGoesOn(tool, answer string) (id, next string, nextArgs map[string]any, 
 		strings.TrimSpace(stringArg(nextArgs, "name")) != "" {
 		return "", next, nextArgs, true
 	}
-	if id == "" && tool == "pg_backup_create" && next == "pg_backups" &&
-		strings.TrimSpace(stringArg(m, "status")) == "backing_up" &&
-		strings.TrimSpace(stringArg(nextArgs, "cluster_id")) != "" {
+	if id == "" && next == c.list && strings.TrimSpace(stringArg(nextArgs, "cluster_id")) != "" &&
+		(tool == "pg_backup_create" && stringArg(m, "status") == "backing_up" ||
+			tool == "k8s_add_nodepool" && stringArg(m, "status") == "creating") {
 		return "", next, nextArgs, true
 	}
 	if id == "" || next == tool {
@@ -1934,7 +1934,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if name == "pg_backup_create" && refField == "id" && !pgBackupID(ref, stringArg(args, "cluster_id"), stringArg(mc.NextArgs, "operation_id")) {
 		ref = ""
 	}
-	if ref == "" && (name == "cert_issue_le" || name == "pg_backup_create") && strings.TrimSpace(resource) != "" {
+	if ref == "" && (name == "cert_issue_le" || name == "pg_backup_create" || name == "k8s_add_nodepool") && strings.TrimSpace(resource) != "" {
 		ref, refField = strings.TrimSpace(resource), "name"
 	}
 	said := i18n.Tf("An earlier %s of %s was taken by the platform (see repeat_of) and its outcome is not known yet: no second create was sent; this is its progress.",
@@ -1965,11 +1965,17 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 	if name == "cert_issue_le" && nextTool == "cert_list" && strings.TrimSpace(stringArg(step, "name")) == "" && strings.TrimSpace(resource) != "" {
 		step = map[string]any{"name": strings.TrimSpace(resource)}
 	}
-	if name == "pg_backup_create" && nextTool == "pg_backups" && strings.TrimSpace(stringArg(step, "cluster_id")) == "" {
-		if c, ok := createdOf(name); ok {
-			if listArgs, ok := listArgsFromCall(c, args, mc.Target); ok {
-				step = listArgs
+	// A local backup receipt cannot authorize a project-bound server to
+	// poll an operation after restart. Follow the verified parent instead.
+	if name == "pg_backup_create" {
+		if r.projectBound && nextTool == "pg_operation" {
+			owner, known := r.ops.lookup("pg", stringArg(step, "operation_id"))
+			if !known || owner.conflict || owner.project != "" && !owner.matchesContext(ctx, eng, false) {
+				nextTool = "pg_backups"
 			}
+		}
+		if nextTool == "pg_backups" {
+			step = map[string]any{"cluster_id": stringArg(args, "cluster_id")}
 		}
 	}
 	if r.projectBound && (name == "cert_issue_le" || name == "dns_zone_create") && nextTool == asyncCreateOperation(name) {
@@ -2134,7 +2140,7 @@ func (r *Registry) answerMadeRepeat(ctx context.Context, name, resource string, 
 		out["reason"] = clierrors.CodeConfirmationRequired
 		out["message"] = i18n.Tf("An earlier %s of %s was taken by the platform (see repeat_of) and exceeded the wait window, but its outcome is still unknown: no second create was sent. Check %s and ask the person whether to create anew.",
 			"Предыдущий вызов %s для %s принят платформой (см. repeat_of) и превысил окно ожидания, но его исход всё ещё неизвестен: второе создание не отправлено. Проверьте %s и спросите человека, создавать ли заново.",
-			name, quoteCloud(resource), mc.Next)
+			name, quoteCloud(resource), nextTool)
 		isErr = true
 	} else if out["status"] == nil {
 		out["status"] = "waiting"

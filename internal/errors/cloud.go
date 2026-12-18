@@ -25,6 +25,12 @@ type CloudError struct {
 // Error renders the cloud response in the active CLI language.
 func (e *CloudError) Error() string {
 	body := SanitizeCloudBody(e.Body)
+	if e.Service == "dns" && e.Status >= 500 && e.Status < 600 {
+		if strings.TrimSpace(body) == "" {
+			return i18n.Tf("%s API %d: %s", "Ошибка DNS (%s API %d). Запрос мог выполниться.%s", e.Service, e.Status, i18n.T(body, ""))
+		}
+		return i18n.Tf("%s API %d: %s", "Ошибка DNS (%s API %d). Запрос мог выполниться. Ответ облака: «%s»", e.Service, e.Status, body)
+	}
 	if e.Status == http.StatusRequestTimeout {
 		if strings.TrimSpace(body) == "" {
 			return i18n.Tf(

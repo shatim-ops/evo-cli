@@ -176,6 +176,17 @@ func (c *Client) Get(ctx context.Context, id string) (map[string]any, error) {
 	return out, nil
 }
 
+// Operations can carry credentials even in a successful response. Keep
+// these reads separate from the explicitly requested PrivateKey result.
+func (c *Client) operation(ctx context.Context, data []byte, status int) (map[string]any, error) {
+	var out map[string]any
+	if err := c.decode(data, status, &out); err != nil {
+		return nil, err
+	}
+	extra := append([]string{c.token}, httpretry.ActiveSecretsFromContext(ctx)...)
+	return clierrors.SanitizeCloudReceipt(out, extra...), nil
+}
+
 // IssueLetsEncrypt starts issuing a Let's Encrypt certificate for dnsNames.
 // Returns the Operation (async — poll GetOperation until done). The domains must
 // have delegated zones in Evolution DNS (else ERROR_CODE_NOT_DELEGATED).
@@ -188,11 +199,7 @@ func (c *Client) IssueLetsEncrypt(ctx context.Context, name, description string,
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.operation(ctx, data, status)
 }
 
 // Import creates a user-managed imported certificate. serverCertificate and
@@ -216,11 +223,7 @@ func (c *Client) Renew(ctx context.Context, id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.operation(ctx, data, status)
 }
 
 // Delete removes a certificate. force deletes even if in use by other services.
@@ -340,9 +343,5 @@ func (c *Client) GetOperation(ctx context.Context, operationID string) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.operation(ctx, data, status)
 }

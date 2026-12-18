@@ -245,6 +245,9 @@ func TestNextStep_LostCreateEmptyPostIncludesNextStep(t *testing.T) {
 			t.Fatalf("ca_deploy lostCreate returned error: %s", text)
 		}
 		assertNextStepAnswer(t, r, "ca_deploy", m, text, "creating", "ca_get", "name", "web-app", false)
+		if m["id"] != "ca-1" || !slices.Contains(stringList(m["_untrusted"]), "id") {
+			t.Errorf("ca_deploy missing marked app id: %s", text)
+		}
 		if !slices.Contains(stringList(m["_untrusted"]), "resource_status") {
 			t.Errorf("ca_deploy _untrusted missing resource_status: %s", text)
 		}
@@ -921,6 +924,9 @@ func TestK8sAddNodePool_LostCreateRepeatUsesK8sNodepoolsWithClusterID(t *testing
 		t.Fatalf("first k8s_add_nodepool lostCreate failed: %s", text)
 	}
 	assertNextStepAnswer(t, r, "k8s_add_nodepool", m, text, "creating", "k8s_nodepool_get", "nodepool_id", npID, true)
+	if m["nodepool_id"] != npID || !slices.Contains(stringList(m["_untrusted"]), "nodepool_id") {
+		t.Errorf("k8s_add_nodepool missing marked pool id: %s", text)
+	}
 	if posts != 1 || madeFiles(t, r) != 1 {
 		t.Fatalf("after first k8s_add_nodepool: posts=%d madeFiles=%d, want 1 and 1", posts, madeFiles(t, r))
 	}

@@ -2424,6 +2424,9 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 							if err != nil {
 								return nil, err
 							}
+							// The matrix verifies interface selection, not the time taken
+							// by a scheduled read on a loaded runner.
+							e.Timings.VMPollTimeout = 5 * time.Second
 							if pc.nilDetail || pc.detailErr {
 								baseCloud := e.Cloud
 								e.Cloud = &vmDetailOverrideCloud{

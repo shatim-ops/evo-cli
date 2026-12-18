@@ -209,22 +209,42 @@ func TestCADeploy_EnvNotEchoedInHTTP200TerminalFailure(t *testing.T) {
 				"env":       map[string]any{"API_TOKEN": controlVal},
 				"confirmed": true,
 			}
-			check("mcp stdio", string(stdioRaw(t, srv.stdio, "ca_deploy", args)))
+			checkMCP := func(where string, raw []byte) {
+				t.Helper()
+				check(where, string(raw))
+				result, _ := parseObject(string(raw))["result"].(map[string]any)
+				fields := toolTextDetails(t, "ca_deploy", raw)
+				if result["isError"] != true || fields["reason"] != "API_ERROR" {
+					t.Fatalf("%s: expected isError and API_ERROR", where)
+				}
+			}
+			checkMCP("mcp stdio", stdioRaw(t, srv.stdio, "ca_deploy", args))
 			forgetRun(w)
-			h, _ := json.Marshal(httpDetails(t, srv.http, "ca_deploy", args))
-			check("mcp http", string(h))
+			checkMCP("mcp http", httpRaw(t, srv.http, "ca_deploy", args))
+			checkCLI := func(where string, jsonMode bool, code int, out, errOut string) {
+				t.Helper()
+				check(where, out+errOut)
+				if code != 5 {
+					t.Errorf("%s: exit %d, want 5", where, code)
+				}
+				if jsonMode {
+					if c, reason, _ := cliJSONError(t, errOut); c != 5 || reason != "API_ERROR" || out != "" {
+						t.Errorf("%s: expected only a JSON API_ERROR with code 5", where)
+					}
+				}
+			}
 
 			delete(args, "confirmed")
 			raw, _ := json.Marshal(args)
 			for _, extra := range [][]string{nil, {"--json"}} {
 				forgetRun(w)
-				_, out, errOut := runCLI(t, "", append([]string{"tools", "call", "ca_deploy", "--args-json", string(raw), "--yes"}, extra...)...)
-				check("cli tools call "+strings.Join(extra, " "), out+errOut)
+				code, out, errOut := runCLI(t, "", append([]string{"tools", "call", "ca_deploy", "--args-json", string(raw), "--yes"}, extra...)...)
+				checkCLI("cli tools call "+strings.Join(extra, " "), len(extra) > 0, code, out, errOut)
 			}
 			for _, extra := range [][]string{nil, {"--json"}} {
 				forgetRun(w)
-				_, out, errOut := runCLI(t, "", append([]string{"ca", "deploy", "secret-app", "--image", "nginx:1.27", "--env", "API_TOKEN=" + controlVal, "--yes"}, extra...)...)
-				check("cli ca deploy "+strings.Join(extra, " "), out+errOut)
+				code, out, errOut := runCLI(t, "", append([]string{"ca", "deploy", "secret-app", "--image", "nginx:1.27", "--env", "API_TOKEN=" + controlVal, "--yes"}, extra...)...)
+				checkCLI("cli ca deploy "+strings.Join(extra, " "), len(extra) > 0, code, out, errOut)
 			}
 			if echoes < 6 {
 				t.Fatalf("expected 6 POST requests across surfaces, got %d", echoes)

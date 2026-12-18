@@ -177,7 +177,9 @@ func progressOf(ctx context.Context) (*output.Printer, bool) {
 // (progressOf) as well: a wait of the engine says its state on both
 // surfaces (CLAUDE.md §6, axis 2).
 func logAndProgress(ctx context.Context, w io.Writer) *output.Printer {
-	if pp, watched := progressOf(ctx); watched {
+	// The buffer is plain text. Mirroring its raw bytes would corrupt a
+	// JSON stderr stream even when the progress printer suppresses steps.
+	if pp, watched := progressOf(ctx); watched && !pp.IsJSON() {
 		w = io.MultiWriter(w, pp.Writer())
 	}
 	return bufferPrinter(w)

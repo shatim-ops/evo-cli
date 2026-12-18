@@ -156,3 +156,30 @@ func TestCheckManualIntentScope_TargetValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestManualReview_RetainedVMDeleteRequiresExactScope(t *testing.T) {
+	cfg := config.Config{ProjectID: ownProject}
+	rec := intent.Intent{Tool: "destroy", Target: "vm_id=" + resMine, ProjectID: ownProject, Counts: true, Sent: true, Ended: true, FloatingIPRetained: true, RetainedFloatingIPIDs: []string{resOther}}
+	if err := CheckManualIntentScope(rec, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*intent.Intent){
+		"held":             func(in *intent.Intent) { in.Held = true },
+		"active":           func(in *intent.Intent) { in.Ended = false },
+		"unsent":           func(in *intent.Intent) { in.Sent = false },
+		"unknown address":  func(in *intent.Intent) { in.RetainedFloatingIPUnknown = true },
+		"no address":       func(in *intent.Intent) { in.RetainedFloatingIPIDs = nil },
+		"invalid address":  func(in *intent.Intent) { in.RetainedFloatingIPIDs = []string{resOther, "not-an-id"} },
+		"unknown vm":       func(in *intent.Intent) { in.Target = "vm_id=not-an-id" },
+		"ambiguous target": func(in *intent.Intent) { in.Name = "other-vm" },
+		"wrong project":    func(in *intent.Intent) { in.ProjectID = ownOther },
+		"no project":       func(in *intent.Intent) { in.ProjectID = "" },
+		"other delete":     func(in *intent.Intent) { in.Tool = "disk_delete" },
+	} {
+		in := rec
+		mutate(&in)
+		if CheckManualIntentScope(in, cfg) == nil {
+			t.Errorf("%s unexpectedly allowed", name)
+		}
+	}
+}

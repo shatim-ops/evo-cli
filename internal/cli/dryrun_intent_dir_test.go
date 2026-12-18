@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -57,17 +56,11 @@ func TestCLI_DryRunWorksWhenIntentDirUnwritable(t *testing.T) {
 			name: "intents directory is read-only",
 			setup: func(t *testing.T, root string) {
 				t.Helper()
-				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-					t.Skip("POSIX read-only dir check")
-				}
 				dir := intent.Dir(root)
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Chmod(dir, 0o500); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				readOnlyIntentDir(t, dir)
 			},
 		},
 	}
@@ -219,17 +212,11 @@ func TestCLI_NetworkDryRunNoFilesAndWorksWhenIntentDirUnwritable(t *testing.T) {
 				name: "intents_readonly",
 				setup: func(t *testing.T, root string) {
 					t.Helper()
-					if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-						t.Skip("POSIX read-only dir check")
-					}
 					dir := intent.Dir(root)
 					if err := os.MkdirAll(dir, 0o700); err != nil {
 						t.Fatal(err)
 					}
-					if err := os.Chmod(dir, 0o500); err != nil {
-						t.Fatal(err)
-					}
-					t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+					readOnlyIntentDir(t, dir)
 				},
 			},
 		} {
@@ -839,5 +826,24 @@ func TestCLI_NetworkCreateDryRunPreservesActiveCreateReceipts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Keep the platform fixtures in test-only files, with the same permission
+// and effective-access checks in both packages.
+func TestReadOnlyIntentFixturesMatch(t *testing.T) {
+	for _, platform := range []string{"", "_unix", "_windows"} {
+		file := "intent_readonly" + platform + "_test.go"
+		local, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := os.ReadFile(filepath.Join("..", "tools", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Replace(string(local), "package cli", "package tools", 1) != string(other) {
+			t.Errorf("%s differs between cli and tools", file)
+		}
 	}
 }

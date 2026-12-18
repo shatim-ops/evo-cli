@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -362,7 +363,7 @@ func (s *ManualSnapshot) Apply(ctx context.Context, recheck func() (*ManualSnaps
 	defer os.RemoveAll(stage)
 	anchor := filepath.Join(stage, "receipt")
 	if err := os.Link(s.source.Name(), anchor); err != nil {
-		return fmt.Errorf(i18n.T("cannot anchor this receipt in the local configuration directory: %w", "не удалось закрепить эту квитанцию в локальном каталоге настроек: %w"), err)
+		return manualAnchorError(err)
 	}
 	a, err := openManualReceipt(anchor)
 	if err != nil {
@@ -411,4 +412,12 @@ func (s *ManualSnapshot) Apply(ctx context.Context, recheck func() (*ManualSnaps
 		return err
 	}
 	return check()
+}
+
+func manualAnchorError(err error) error {
+	if errors.Is(err, syscall.EXDEV) {
+		return fmt.Errorf(i18n.T("The working directory and configuration directory must be on the same filesystem. The receipt is unchanged. %w",
+			"Рабочий каталог и каталог конфигурации должны находиться в одной файловой системе. Квитанция сохранена без изменений. %w"), err)
+	}
+	return fmt.Errorf(i18n.T("cannot anchor this receipt in the local configuration directory: %w", "не удалось закрепить эту квитанцию в локальном каталоге настроек: %w"), err)
 }

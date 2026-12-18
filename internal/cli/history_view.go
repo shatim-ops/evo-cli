@@ -267,6 +267,11 @@ func newIntentCmd() *cobra.Command {
 			if _, err := fmt.Fprint(out, i18n.T("This closes local review only. The cloud outcome is unknown. The resource may exist and incur charges. This does not authorize a retry. ", "Закрывается только локальный разбор. Облачный исход неизвестен. Ресурс может существовать и тарифицироваться. Повтор не разрешается. ")); err != nil {
 				return promptFail()
 			}
+			if in.FloatingIPRetained {
+				if _, err := fmt.Fprintf(out, i18n.T("Retained floating IPs %q will not be released and may still be billed. Check 'evo vpc fips'.\n", "Сохранённые плавающие IP %q останутся в проекте и могут тарифицироваться. Проверьте «evo vpc fips».\n"), in.RetainedFloatingIPIDs); err != nil {
+					return promptFail()
+				}
+			}
 			if err := prepareManualTerminalInput(os.Stdin); err != nil {
 				return refused()
 			}

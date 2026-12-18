@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/certmanager"
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -240,6 +241,19 @@ func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Pla
 		op, err := cli.Renew(ctx, id)
 		if err != nil {
 			return errResult(err), true
+		}
+		if _, code, failed := opFailure(op["error"]); failed || !isOpOKError(op["error"]) {
+			detail, platformCode := formatSafeOpFailureDetail(ctx, code)
+			fields := map[string]any{}
+			if platformCode != nil {
+				fields["platform_code"] = platformCode
+			}
+			if opID, ok := validCloudUUID(stringArg(op, "id")); ok {
+				fields["operation_id"] = opID
+			}
+			return errAnswer(clierrors.New(clierrors.CodeAPIError,
+				i18n.Tf("Cloud.ru could not renew the certificate: %s", "Cloud.ru не смог перевыпустить сертификат: %s", detail),
+				i18n.T("Check the certificate with cert_get.", "Проверьте сертификат через cert_get.")), fields), true
 		}
 		out := map[string]any{"status": "renewing", "operation": op}
 		if opID, ok := validCloudUUID(stringArg(op, "id")); ok {

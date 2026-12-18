@@ -6,13 +6,42 @@ package certmanager
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 )
+
+func TestOperationMasksCredentialsBeforeReturning(t *testing.T) {
+	const opID = "00000000-0000-4000-8000-000000000001"
+	c := New("fixture-client-value", "p", "")
+	ctx := httpretry.WithActiveSecrets(context.Background(), "fixture-request-value")
+	for _, description := range []string{
+		"fixture-client-value fixture-request-value fixture-password",
+		strings.Repeat("x", 70000) + " fixture-client-value",
+	} {
+		data, err := json.Marshal(map[string]any{
+			"id": opID, "done": true, "description": description,
+			"error": map[string]any{"code": 9, "password": "fixture-password"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := c.operation(ctx, data, http.StatusOK)
+		if err != nil || m["id"] != opID || m["done"] != true || m["error"] == nil {
+			t.Fatalf("lost operation identity or error: %v", err)
+		}
+		safe, err := json.Marshal(m)
+		if err != nil || strings.Contains(string(safe), "fixture-") {
+			t.Fatal("credential was not masked")
+		}
+	}
+}
 
 // L-17 (аудит релиза): API отказывает в списке версий без pageSize —
 // 400 «PageSize: value must be inside range [1, 1000]», хотя в swagger

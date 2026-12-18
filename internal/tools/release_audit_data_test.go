@@ -406,16 +406,25 @@ func TestDnsRecordCreate_TypeLowerCase(t *testing.T) {
 		}
 		return true
 	}})
-	for _, c := range []struct{ in, want string }{{"A", "a-record"}, {"Cname", "cname-record"}} {
-		m, text, _ := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "name": "www", "record_type": c.in, "value": "1.2.3.4"})
-		if m["status"] != "confirmation_required" || !strings.Contains(text, c.want) {
-			t.Errorf("%s: %s", c.in, text)
+	check := func(m map[string]any, text, input, phrase string) {
+		t.Helper()
+		created, _ := m["will_create"].(map[string]any)
+		if m["status"] != "confirmation_required" || created["type"] != strings.ToLower(input) ||
+			!strings.Contains(stringArg(m, "message"), phrase) {
+			t.Errorf("%s: %s", input, text)
 		}
 	}
-	// Мимо схемы (вызов из стека) — тоже в нижний регистр.
-	if text, _ := r.handlers["dns_record_create"](context.Background(), map[string]any{"zone_id": zoneID, "name": "www", "record_type": "AAAA", "value": "::1"}); !strings.Contains(text, "aaaa-record") {
-		t.Errorf("AAAA: %s", text)
+	for _, c := range []struct{ in, want string }{{"A", "adds an A record"}, {"Cname", "adds a CNAME record"}} {
+		m, text, _ := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "name": "www", "record_type": c.in, "value": "1.2.3.4"})
+		check(m, text, c.in, c.want)
 	}
+	// Мимо схемы (вызов из стека) — тоже в нижний регистр.
+	text, _ := r.handlers["dns_record_create"](context.Background(), map[string]any{"zone_id": zoneID, "name": "www", "record_type": "AAAA", "value": "::1"})
+	var preview map[string]any
+	if err := json.Unmarshal([]byte(text), &preview); err != nil {
+		t.Fatal(err)
+	}
+	check(preview, text, "AAAA", "adds an AAAA record")
 	for _, bad := range []string{"weird", "PTR"} {
 		if m, text, isErr := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "name": "www", "record_type": bad, "value": "x"}); !isErr || m["reason"] != "USAGE" {
 			t.Errorf("%s: %s", bad, text)

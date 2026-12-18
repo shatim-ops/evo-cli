@@ -259,7 +259,7 @@
 | `evo deploy list` | `list` | — | — | — | — | — |
 | `evo deploy plan` | `deploy_plan` | — | image_metadata→--meta, ports→--port | — | — | pairs:image_metadata |
 | `evo disk attach` | `disk_attach` | disk_id | — | — | confirmed | — |
-| `evo disk create` | `disk_create` | name | — | — | confirmed | — |
+| `evo disk create` | `disk_create` | name | — | retry_confirmation | confirmed | — |
 | `evo disk delete` | `disk_delete` | disk_id | — | — | confirmed | — |
 | `evo disk detach` | `disk_detach` | disk_id | — | — | confirmed | — |
 | `evo disk get` | `disk_get` | disk_id | — | — | — | — |

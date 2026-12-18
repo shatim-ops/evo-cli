@@ -2572,6 +2572,7 @@ var everySendIsAChange = map[string]changeRule{
 	// The creates billed at the price of a cluster (D107).
 	// The name is the one the plan of the tool makes the resource by:
 	// the same function, where the tool has a default of its own.
+	"disk_create":      paidCreate("disk_create", "", nameArg),
 	"pg_create":        paidCreate("pg_create", "", nameArg),
 	"kafka_create":     paidCreate("kafka_create", "", nameArg),
 	"redis_create":     paidCreate("redis_create", "", nameArg),
@@ -2786,6 +2787,11 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 			if _, listed, id, row := r.checkListedResourceObserved(ctx, in, in.ProjectID, recID); listed {
 				if recID == "" && id != "" && r.resourceClaimedByJournalFound(ctx, intentJournalScanDirs(in.Dir), in, id, in.ProjectID) {
 					mine = append(mine, in)
+					continue
+				}
+				if decls[name].RetryReview != nil && !confirmAttempted(ctx) {
+					// The preview will refuse a name that already exists.
+					// Leave the receipt for doctor to verify and close.
 					continue
 				}
 				if r.settleObservedIntent(in, id, row, eng) {
@@ -3931,6 +3937,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
+	retained := false
 	for _, in := range records {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
@@ -3941,6 +3948,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 			if !shown[k] {
 				delivered = append(delivered, k)
 				manuallyClosed++
+				retained = retained || in.FloatingIPRetained
 			}
 			continue
 		}
@@ -3994,7 +4002,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 		}
 	}
 	if manuallyClosed > 0 {
-		notes = append(notes, manualClosedSummary(manuallyClosed))
+		notes = append(notes, manualClosedSummary(manuallyClosed, retained))
 	}
 	return notes, leftOut, delivered
 }
@@ -4158,9 +4166,9 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 		return head + i18n.T(" — check the app by name with ca_get (evo ca get in the CLI)",
 			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)"), false
 	}
-	// Every call of the tool is one more change: the same call again does
-	// not settle the record, it changes the resource a second time.
-	if read := everySendIsAChange[in.Tool].read; read != "" {
+	// List-checkable creates with their own retry review explain both
+	// discovery and the fresh approval below. Other changes need a read.
+	if read := everySendIsAChange[in.Tool].read; read != "" && !(isCreate && decls[in.Tool].RetryReview != nil) {
 		return head + i18n.Tf(" — check the result with %s; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
 			" — проверьте результат через %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool), false
 	}

@@ -389,6 +389,31 @@ func SanitizeCloudBodyWithExtra(body string, extraSecrets ...string) string {
 	return sanitizeCloudBody(body, extraSecrets)
 }
 
+// SanitizeCloudReceipt masks secrets in an untyped operation or create
+// response, including copies of the same secret outside its original field.
+// When the sanitizer cannot safely return the body, retain only the safe
+// identity and completion signals. Never turn a hidden error into success.
+func SanitizeCloudReceipt(m map[string]any, extraSecrets ...string) map[string]any {
+	if data, err := json.Marshal(m); err == nil {
+		clean := SanitizeCloudBodyWithExtra(string(data), extraSecrets...)
+		var out map[string]any
+		if !IsOmittedBody(clean) && json.Unmarshal([]byte(clean), &out) == nil {
+			return out
+		}
+	}
+	out := map[string]any{}
+	if id, ok := m["id"].(string); ok && IsUUID(strings.TrimSpace(id)) && !EchoesActiveSecret(id, extraSecrets...) {
+		out["id"] = strings.TrimSpace(id)
+	}
+	if done, ok := m["done"].(bool); ok {
+		out["done"] = done
+	}
+	if m["error"] != nil {
+		out["error"] = bodyRedacted()
+	}
+	return out
+}
+
 // ContainsActiveSecret reports whether val contains an active secret (pinned,
 // ephemeral, environment, or caller-supplied) or its body-level prefix anchor.
 // Unlike EchoesActiveSecret, it does not trigger on generic credential patterns
@@ -678,7 +703,11 @@ func sanitizeJSONNode(v any, secrets secretSet, nestedDepth int) bool {
 					changed = true
 				}
 			default:
-				if sanitizeJSONNode(val, secrets, nestedDepth) {
+				if val != nil && (secretJSONKeySet[low] || low == "authorization" || low == "proxy-authorization") {
+					newVal = redactedPlaceholder
+					valChanged = true
+					changed = true
+				} else if sanitizeJSONNode(val, secrets, nestedDepth) {
 					changed = true
 				}
 			}

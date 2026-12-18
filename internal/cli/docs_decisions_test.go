@@ -394,3 +394,75 @@ func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
 		}
 	}
 }
+
+// A row must describe one change in full. An unrelated occurrence of the
+// same decision in another row does not document the affected command.
+func TestBreakingChangesAreInReleasing(t *testing.T) {
+	b, err := os.ReadFile("../../docs/RELEASING.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][]string{
+		{"D107", "disk_create", "CONFIRMATION_REQUIRED", "код 3", "retry_confirmation"},
+		{"D132", "stack_plan", "CONFIG_INVALID", "код выхода 2", "API_ERROR", "код выхода 5", "USAGE"},
+		{"D136", "ca_deploy", "API_ERROR", "код выхода 5"},
+		{"D137", "s3_get", "NOT_FOUND", "API_ERROR", "код выхода 5"},
+	} {
+		found := false
+		for row := range strings.SplitSeq(string(b), "\n") {
+			if strings.HasPrefix(row, "| 1.10.0 |") && containsMigrationTerms(row, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("RELEASING.md lacks a 1.10.0 row covering %q", want)
+		}
+	}
+}
+
+func containsMigrationTerms(text string, terms []string) bool {
+	for _, term := range terms {
+		if !strings.Contains(text, term) {
+			return false
+		}
+	}
+	return true
+}
+
+// Read the assembled changelog as well as fragments, so publishing the
+// release preserves the same check on each individual migration item.
+func TestChangelogMigrationContracts(t *testing.T) {
+	paths, err := filepath.Glob("../../changelog.d/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []string
+	for _, path := range append(paths, "../../CHANGELOG.md") {
+		if filepath.Base(path) == "README.md" {
+			continue
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range migrationItems(string(b)) {
+			items = append(items, item)
+		}
+	}
+	for _, want := range [][]string{
+		{"D107", "disk_create", "CONFIRMATION_REQUIRED", "код 3", "interrupted.retry_confirmation", "disk_list"},
+		{"D132", "stack_plan", "--allow-project", "CONFIG_INVALID", "код выхода 2", "vm list --project-id bad", "API_ERROR", "код выхода 5", "USAGE", "content_base64", "availability_zone_id"},
+	} {
+		found := false
+		for _, item := range items {
+			if containsMigrationTerms(item, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing migration item covering %q", want)
+		}
+	}
+}
