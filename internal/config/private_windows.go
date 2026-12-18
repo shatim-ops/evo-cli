@@ -128,61 +128,9 @@ func privateAttributes(dir bool) (*windows.SecurityAttributes, error) {
 // anchored to root's directory handle and without following symlinks or
 // reparse points.
 func CreatePrivateFileInRoot(root *os.Root, name string) (*os.File, error) {
-	if root == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:?`) || !filepath.IsLocal(name) {
-		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrInvalid}
-	}
-	sd, err := privateSecurityDescriptor(false)
+	handle, err := createPrivateInRoot(root, name, false)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: name, Err: err}
-	}
-	ntName, err := windows.NewNTUnicodeString(name)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: name, Err: err}
-	}
-	dirFile, err := root.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer dirFile.Close()
-	raw, err := dirFile.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
-	var (
-		handle    windows.Handle
-		createErr error
-	)
-	if err := raw.Control(func(fd uintptr) {
-		attrs := windows.OBJECT_ATTRIBUTES{
-			RootDirectory:      windows.Handle(fd),
-			ObjectName:         ntName,
-			Attributes:         windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
-			SecurityDescriptor: sd,
-		}
-		attrs.Length = uint32(unsafe.Sizeof(attrs))
-		createErr = windows.NtCreateFile(
-			&handle,
-			windows.FILE_GENERIC_WRITE|windows.STANDARD_RIGHTS_READ|windows.FILE_READ_ATTRIBUTES|windows.FILE_READ_EA|windows.SYNCHRONIZE,
-			&attrs,
-			&windows.IO_STATUS_BLOCK{},
-			nil,
-			windows.FILE_ATTRIBUTE_NORMAL,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-			windows.FILE_CREATE,
-			windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT,
-			0,
-			0,
-		)
-		runtime.KeepAlive(sd)
-		runtime.KeepAlive(ntName)
-	}); err != nil {
-		return nil, err
-	}
-	if createErr != nil {
-		if status, ok := createErr.(windows.NTStatus); ok {
-			createErr = status.Errno()
-		}
-		return nil, &os.PathError{Op: "open", Path: name, Err: createErr}
 	}
 	return os.NewFile(uintptr(handle), name), nil
 }
@@ -191,65 +139,63 @@ func CreatePrivateFileInRoot(root *os.Root, name string) (*os.File, error) {
 // with a protected owner-only DACL at creation time, anchored to root's
 // directory handle and without following symlinks or reparse points.
 func MkdirPrivateInRoot(root *os.Root, name string) error {
-	if root == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:?`) || !filepath.IsLocal(name) {
-		return &os.PathError{Op: "mkdir", Path: name, Err: os.ErrInvalid}
-	}
-	sd, err := privateSecurityDescriptor(true)
+	handle, err := createPrivateInRoot(root, name, true)
 	if err != nil {
 		return &os.PathError{Op: "mkdir", Path: name, Err: err}
+	}
+	return windows.CloseHandle(handle)
+}
+
+// Ask Windows for the exact right on the parent, even when the child gets
+// a private DACL. Neither open requests backup/restore privileges. A directory
+// handle opened for traversal alone says nothing about the right to add files.
+func createPrivateInRoot(root *os.Root, name string, dir bool) (windows.Handle, error) {
+	if root == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\:?`) || !filepath.IsLocal(name) {
+		return windows.InvalidHandle, os.ErrInvalid
+	}
+	add := uint32(windows.FILE_WRITE_DATA) // FILE_ADD_FILE
+	access := uint32(windows.FILE_GENERIC_WRITE | windows.FILE_READ_ATTRIBUTES | windows.FILE_READ_EA)
+	kind := uint32(windows.FILE_NON_DIRECTORY_FILE)
+	if dir {
+		add = windows.FILE_APPEND_DATA // FILE_ADD_SUBDIRECTORY
+		access = windows.FILE_GENERIC_READ
+		kind = windows.FILE_DIRECTORY_FILE
+	}
+	parent, err := reopenDirRoot(root, add, 0)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	defer windows.CloseHandle(parent)
+	sd, err := privateSecurityDescriptor(dir)
+	if err != nil {
+		return windows.InvalidHandle, err
 	}
 	ntName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
-		return &os.PathError{Op: "mkdir", Path: name, Err: err}
+		return windows.InvalidHandle, err
 	}
-	dirFile, err := root.Open(".")
+	attrs := windows.OBJECT_ATTRIBUTES{
+		RootDirectory:      parent,
+		ObjectName:         ntName,
+		Attributes:         windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
+		SecurityDescriptor: sd,
+	}
+	attrs.Length = uint32(unsafe.Sizeof(attrs))
+	var handle windows.Handle
+	err = windows.NtCreateFile(
+		&handle, access|windows.SYNCHRONIZE, &attrs, &windows.IO_STATUS_BLOCK{}, nil,
+		windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		windows.FILE_CREATE, kind|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0,
+	)
+	runtime.KeepAlive(sd)
+	runtime.KeepAlive(ntName)
 	if err != nil {
-		return err
-	}
-	defer dirFile.Close()
-	raw, err := dirFile.SyscallConn()
-	if err != nil {
-		return err
-	}
-	handle := windows.InvalidHandle
-	var createErr error
-	if err := raw.Control(func(fd uintptr) {
-		attrs := windows.OBJECT_ATTRIBUTES{
-			RootDirectory:      windows.Handle(fd),
-			ObjectName:         ntName,
-			Attributes:         windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
-			SecurityDescriptor: sd,
+		if status, ok := err.(windows.NTStatus); ok {
+			err = status.Errno()
 		}
-		attrs.Length = uint32(unsafe.Sizeof(attrs))
-		createErr = windows.NtCreateFile(
-			&handle,
-			windows.FILE_GENERIC_READ,
-			&attrs,
-			&windows.IO_STATUS_BLOCK{},
-			nil,
-			windows.FILE_ATTRIBUTE_NORMAL,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-			windows.FILE_CREATE,
-			windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
-			0,
-			0,
-		)
-		runtime.KeepAlive(sd)
-		runtime.KeepAlive(ntName)
-	}); err != nil {
-		if createErr == nil && handle != 0 && handle != windows.InvalidHandle {
-			_ = windows.CloseHandle(handle)
-		}
-		return err
+		return windows.InvalidHandle, err
 	}
-	if createErr != nil {
-		if status, ok := createErr.(windows.NTStatus); ok {
-			createErr = status.Errno()
-		}
-		return &os.PathError{Op: "mkdir", Path: name, Err: createErr}
-	}
-	_ = windows.CloseHandle(handle)
-	return nil
+	return handle, nil
 }
 
 // MkdirPrivate is os.MkdirAll(dir, 0o700): every directory it creates gets
@@ -356,28 +302,21 @@ var (
 	}
 )
 
-// RestrictDirRootToOwner enforces owner-only protection strictly on the
-// already-opened directory handle of root (never by re-resolving fullPath),
-// reopening the handle with WRITE_DAC|READ_CONTROL without following reparse
-// points, verifying the directory owner and effective DACL via
-// GetSecurityInfo, and applying the protected owner-only DACL via
-// SetSecurityInfo when needed.
-func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
-	if root == nil {
-		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
-	}
+// A relative open with an empty name reopens the same directory object
+// with the requested rights, without resolving the path again.
+func reopenDirRoot(root *os.Root, access, options uint32) (windows.Handle, error) {
 	dirFile, err := root.Open(".")
 	if err != nil {
-		return err
+		return windows.InvalidHandle, err
 	}
 	defer dirFile.Close()
 	raw, err := dirFile.SyscallConn()
 	if err != nil {
-		return err
+		return windows.InvalidHandle, err
 	}
 	ntName, err := windows.NewNTUnicodeString("")
 	if err != nil {
-		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
+		return windows.InvalidHandle, err
 	}
 	handle := windows.InvalidHandle
 	var openErr error
@@ -390,14 +329,14 @@ func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 		attrs.Length = uint32(unsafe.Sizeof(attrs))
 		openErr = windows.NtCreateFile(
 			&handle,
-			windows.WRITE_DAC|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			access|windows.SYNCHRONIZE,
 			&attrs,
 			&windows.IO_STATUS_BLOCK{},
 			nil,
 			0,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 			windows.FILE_OPEN,
-			windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+			windows.FILE_DIRECTORY_FILE|options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
 			0,
 			0,
 		)
@@ -406,13 +345,30 @@ func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
 		if openErr == nil && handle != 0 && handle != windows.InvalidHandle {
 			_ = windows.CloseHandle(handle)
 		}
-		return err
+		return windows.InvalidHandle, err
 	}
 	if openErr != nil {
 		if status, ok := openErr.(windows.NTStatus); ok {
 			openErr = status.Errno()
 		}
-		return &os.PathError{Op: "chmod", Path: fullPath, Err: openErr}
+		return windows.InvalidHandle, openErr
+	}
+	return handle, nil
+}
+
+// RestrictDirRootToOwner enforces owner-only protection strictly on the
+// already-opened directory handle of root (never by re-resolving fullPath),
+// reopening the handle with WRITE_DAC|READ_CONTROL without following reparse
+// points, verifying the directory owner and effective DACL via
+// GetSecurityInfo, and applying the protected owner-only DACL via
+// SetSecurityInfo when needed.
+func RestrictDirRootToOwner(root *os.Root, fullPath string) error {
+	if root == nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: os.ErrInvalid}
+	}
+	handle, err := reopenDirRoot(root, windows.WRITE_DAC|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN_FOR_BACKUP_INTENT)
+	if err != nil {
+		return &os.PathError{Op: "chmod", Path: fullPath, Err: err}
 	}
 	defer windows.CloseHandle(handle)
 

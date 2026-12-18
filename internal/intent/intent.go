@@ -1021,7 +1021,7 @@ type probeOps struct {
 func rootProbeOps(root *os.Root) probeOps {
 	return probeOps{
 		createFile: func(name string) (func() error, error) {
-			f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			f, err := config.CreatePrivateFileInRoot(root, name)
 			if err != nil {
 				return nil, err
 			}
@@ -1029,7 +1029,7 @@ func rootProbeOps(root *os.Root) probeOps {
 		},
 		removeEntry: root.Remove,
 		mkdir: func(name string) error {
-			return root.Mkdir(name, 0o700)
+			return config.MkdirPrivateInRoot(root, name)
 		},
 		openSubdir: func(name string) (probeOps, func() error, error) {
 			sub, err := root.OpenRoot(name)

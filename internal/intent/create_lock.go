@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -111,6 +112,15 @@ func OpenIntentsRoot(intentsDir string) (*os.Root, error) {
 	return OpenPrivateSubdir(dataRoot, intentsDir, intentsBase)
 }
 
+// New locks need the same permission to add a file as receipts. On Windows
+// Root.OpenFile requests backup semantics even for exclusive creation.
+func createLockFile(root *os.Root, name string) (*os.File, error) {
+	if runtime.GOOS == "windows" {
+		return config.CreatePrivateFileInRoot(root, name)
+	}
+	return root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+}
+
 // openOrCreateLockFile opens or creates a lock file inside root without calling
 // Root.OpenFile with O_CREATE and without O_EXCL. On Darwin (APFS/XNU),
 // concurrent openat(..., O_CREAT|O_NOFOLLOW) calls for a not-yet-existing path
@@ -128,7 +138,7 @@ func openOrCreateLockFile(root *os.Root, name string) (*os.File, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		f, err = root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		f, err = createLockFile(root, name)
 		if err == nil {
 			return f, nil
 		}
