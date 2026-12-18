@@ -5,11 +5,13 @@
 package tools
 
 import (
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -50,7 +52,12 @@ func TestAccessDenied_HintNamesTheCredentialOfTheService(t *testing.T) {
 	seen := map[string]bool{}
 	for _, lang := range []string{i18n.EN, i18n.RU} {
 		i18n.SetLang(lang)
+		seenMarketplace := false
 		walkAnswers(t, "403", nil, func(c langCall, m map[string]any) {
+			bothCatalogues := c.tool == "marketplace_list" && len(c.args) == 0
+			if bothCatalogues && (m["access_denied"] != true || m["http_status"] != float64(http.StatusForbidden) || m["reason"] != clerrors.CodeAuthFailed) {
+				t.Errorf("marketplace_list (%s): access_denied=%v http_status=%v reason=%v, want true, 403, AUTH_FAILED", lang, m["access_denied"], m["http_status"], m["reason"])
+			}
 			if m["access_denied"] != true {
 				return
 			}
@@ -63,12 +70,16 @@ func TestAccessDenied_HintNamesTheCredentialOfTheService(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			seen[g] = true
+			seenMarketplace = seenMarketplace || bothCatalogues
 			if !containsAny(hint, words) {
 				if _, ok := found[g]; !ok {
 					found[g] = c.tool + " (" + lang + "): " + clip(hint) + " — names none of " + strings.Join(words, ", ")
 				}
 			}
 		})
+		if !seenMarketplace {
+			t.Errorf("marketplace_list (%s): no access_denied with HTTP 403 when reading both catalogues", lang)
+		}
 	}
 	for g := range accessCredential {
 		if !seen[g] {

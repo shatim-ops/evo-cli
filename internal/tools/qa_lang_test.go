@@ -909,7 +909,14 @@ func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check fun
 					forgetContractRecordsIn(recordsDir)
 					dirty = false
 				}
-				text, failed, pan := contractCallIn("", tl, c.args, 150*time.Millisecond)
+				limit := 150 * time.Millisecond
+				if kind == "403" && c.tool == "marketplace_list" {
+					// Both parallel catalogue reads must reach the refusal.
+					// A deadline on one can pair its network hint with the
+					// other catalogue's 403 on a busy runner.
+					limit = refusalCallLimit
+				}
+				text, failed, pan := contractCallIn("", tl, c.args, limit)
 				if takesConsent(tl) {
 					dirty = true
 				}
