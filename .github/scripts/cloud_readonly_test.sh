@@ -45,6 +45,10 @@ done
 
 export PATH="$tmp/bin:$PATH" FAKE_DIR="$tmp/fake"
 fake_evo_install "$tmp/bin"
+mkdir -p "$FAKE_DIR"
+rc=0
+intent_smoke "$tmp/missing" || rc=$?
+[ "$rc" = 1 ] || fail 'отсутствие intent close должно быть ошибкой'
 fake_evo_run intent <<'SH'
 #!/usr/bin/env bash
 if [ "${3:-}" = --help ]; then echo 'evo intent close <id>'; exit 0; fi
@@ -234,6 +238,9 @@ run_cloud() {
 	local scenario=$1 actions=$2 expected=$3 rc=0
 	export FAKE_DIR="$tmp/$scenario"
 	cp -R "$world" "$FAKE_DIR"
+	if [ "$scenario" != no-intent ]; then
+		cp "$tmp/fake/intent.run" "$FAKE_DIR/"
+	fi
 	if [ "$scenario" = malformed ]; then
 		fake_evo_answer lb_delete 0 0 'PRIVATE_MARKER {'
 		echo 'PRIVATE_MARKER {' >"$FAKE_DIR/marketplace.json"
@@ -248,12 +255,16 @@ run_cloud() {
 }
 
 run_cloud healthy true 0
+grep -Fq '| intent close | ok |' "$summary" || fail 'пропущен intent close'
 grep -Fxq "$mask_line" "$log" || fail 'токен не зарегистрирован как маска Actions'
 if grep -Fvx "$mask_line" "$log" | grep -F sample-IAM >/dev/null ||
 	grep -Fq sample-IAM "$summary"; then fail 'токен Actions за пределами команды маскирования'; fi
 grep -Fq '| форма ответа: monitoring | ok |' "$summary" || fail 'пропущен monitoring'
 grep -Fq '| форма ответа: audit | ok |' "$summary" || fail 'пропущен audit'
 grep -Fxq dns_zone_get "$FAKE_DIR/rpc-calls" || fail 'карточка корректной зоны пропущена'
+
+run_cloud no-intent '' 1
+grep -Fq '| intent close | FAIL |' "$summary" || fail 'отсутствие intent close пропущено'
 
 run_cloud malformed '' 1
 grep -Fq '| lb_delete <нет такого> → already_deleted | FAIL |' "$summary" || fail 'нет итога повреждённого превью'

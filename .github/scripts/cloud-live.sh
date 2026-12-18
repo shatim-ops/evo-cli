@@ -564,11 +564,22 @@ lst_done() {
 		"$here/e2e_live_runs.sh" drop <"$tmp/l.scoped"
 	else "$here/e2e_live_runs.sh" keep <"$tmp/l.scoped"; fi
 }
+# Один проход может занять больше срока токена. Перед каждым чтением
+# с IAM отправляем маску в stdout шага, в файл пишем только список.
+sweep_list() {
+	case "$1" in
+	backup | pplan | tag)
+		iam_fresh || true
+		# Не повторять неудачное обновление под перенаправлениями lst_done.
+		[ -n "${TOKEN:-}" ] || return 1 ;;
+	esac
+	lst_done "$1" "$2" >"$3"
+}
 # sweep ПРЕФИКС [ВИДЫ] — удалять ресурсы ПРЕФИКС* до 20 мин (удаления
 # асинхронны: балансировщик, ВМ, VPC), затем остаток — провал по каждому.
 sweep() {
 	local p=$1 kinds=${2:-$KINDS} kind id name left t0 state status=0 sweep_view=eligible cleanup_error
-	local -A scope_errors=()
+	local -A scope_errors=() failed_deletes=()
 	local until=$(($(date +%s) + ${SWEEP_WAIT:-1200}))
 	case "$p" in evo-e2e-*) ;; *)
 		echo "::error::префикс не evo-e2e-*: такие ресурсы скрипт не трогает"
@@ -588,17 +599,16 @@ sweep() {
 	fi
 	while :; do
 		left=0
-		case " $kinds " in *" backup "* | *" pplan "* | *" tag "*) iam_fresh || true ;; esac
 		for kind in $kinds; do
 			[[ ${scope_errors[$kind]:-} != unknown ]] || continue
 			t0=$(date +%s)
-			lst_done "$kind" "$p" >"$tmp/l" || { scope_errors[$kind]=unknown; echo "$kind: список не прочитан"; continue; }
+			sweep_list "$kind" "$p" "$tmp/l" || { scope_errors[$kind]=unknown; echo "$kind: список не прочитан"; continue; }
 			[ $(($(date +%s) - t0)) -lt 60 ] || echo "$kind: список читался $(($(date +%s) - t0)) с"
 			while IFS=$'\t' read -r id name; do
 				if [[ $kind == route || $done_only == 1 ]]; then
 					# Перечитываем пару ID/имя в проекте и проверяем живые
 					# запуски без кэша непосредственно перед изменением.
-					if ! E2E_LIVE_TTL=0 lst_done "$kind" "$p" >"$tmp/recheck"; then
+					if ! E2E_LIVE_TTL=0 sweep_list "$kind" "$p" "$tmp/recheck"; then
 						scope_errors[$kind]=unknown; break
 					fi
 					if ! grep -Fxq -- "$id"$'\t'"$name" "$tmp/recheck"; then
@@ -614,9 +624,15 @@ sweep() {
 				cleanup_error=remaining
 				del "$kind" "$id" "$name"
 				echo "удаление $kind: код $rc"
-				if [ "$rc" != 0 ]; then
-					scope_errors[$kind]=$cleanup_error
-					[[ $cleanup_error != unknown ]] || break
+				# Исчезновение из списка не подтверждает наше удаление.
+				# Отказ снимает только успешный повтор для той же пары.
+				if [ "$rc" = 0 ]; then
+					unset 'failed_deletes[$kind:$id]'
+				elif [[ $cleanup_error == unknown ]]; then
+					scope_errors[$kind]=unknown
+					break
+				else
+					failed_deletes[$kind:$id]=$kind
 				fi
 			done <"$tmp/l"
 		done
@@ -626,12 +642,12 @@ sweep() {
 	done
 	sweep_view=all
 	for kind in $kinds; do
-		if ! lst_done "$kind" "$p" >"$tmp/l"; then
+		if ! sweep_list "$kind" "$p" "$tmp/l"; then
 			state=unknown
 			echo "::error::$kind: список не прочитан"
 			[[ ${PROJECT:-} ]] || echo 'нет PROJECT'
 		elif [[ -n ${scope_errors[$kind]:-} ]]; then state=${scope_errors[$kind]}
-		elif [ -s "$tmp/l" ]; then
+		elif [[ -s $tmp/l || " ${failed_deletes[*]} " == *" $kind "* ]]; then
 			state=remaining
 			if [[ $kind == vm ]] && grep -q -- '-console$' "$tmp/l"; then
 				echo "::error::осталась ВМ с открытой консолью — закрыть консоль можно только удалением ВМ"

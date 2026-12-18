@@ -247,7 +247,8 @@
                       "read-unknown:status": "спецификация и живое API (16.10.2026) отвечают Operation; поля ClusterAddon (status, clusterId, appVersion, name) код читает на случай ответа самим аддоном (CreateClusterAddon)", "read-unknown:clusterId": "см. status", "read-unknown:appVersion": "см. status", "read-unknown:name": "см. status"}},
         {"method": "GET", "path": "/v3/clusterAddons", "code": "internal/mk8s/addons.go:279", "query": ["projectId", "clusterId", "pageSize=100", "pageToken"], "paginates": true,
          "reads": ["clusterAddons", "items", "nextPageToken"],
-         "accepted": {"query-unknown:projectId": "см. POST /v3/clusterAddons", "read-unknown:items": "форма ответа не проверена вживую (кластера в тестовом проекте нет): код читает и clusterAddons, и items"}}
+         "accepted": {"query-unknown:projectId": "см. POST /v3/clusterAddons", "read-unknown:items": "форма ответа не проверена вживую (кластера в тестовом проекте нет): код читает и clusterAddons, и items",
+                      "field-new:clusterAddons[].history[]": "ListClusterAddons сохраняет объект аддона целиком. Для поиска установленного аддона по ID или имени история изменений не нужна."}}
       ]
     },
     {

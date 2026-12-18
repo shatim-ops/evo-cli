@@ -27,7 +27,7 @@ list)
 test)
 	shift
 	echo "$*" >>"$d/calls"
-	n=$(wc -l <"$d/calls")
+	n=$(awk 'END {print NR}' "$d/calls")
 	# Проходы Linux и macOS идут вместе, в любом порядке: ответ — по виду
 	# прохода (половина A internal/cli — -run, B — -skip, остальные
 	# пакеты — rest), а не по номеру вызова.
@@ -103,6 +103,31 @@ EVENT=pull_request case_ linux-pr Linux 0 "" "${together[@]}"
 fresh crash
 answer 2 1 <<<"$crash"
 case_ crash Windows 0 "$tools" "$rest" "$alone"
+
+# Первичный сбой Windows с вторичной ошибкой unsafe.Slice. В журнале
+# первой попытки остаётся весь исходный вывод, включая стек и FAIL пакета.
+windows_stack() {
+	printf 'fatal error: exception dispatched below goroutine stack bottom\nfatal error: unsafe.Slice: len out of range\nruntime.hexdumpWords(...)\nruntime.sigtrampgo(...)\nFAIL\t%s\t1.0s\nFAIL\n' "$1"
+}
+stack=$(windows_stack "$tools")
+fresh windows-stack
+answer 2 1 <<<"$stack"
+case_ windows-stack Windows 0 "$tools" "$rest" "$alone"
+[[ $(cat "$FAKE_DIR/out") == *"$stack"* ]] || { echo "FAIL windows-stack: вывод первой попытки неполный"; fail=1; }
+
+fresh linux-stack
+answer rest 1 <<<"$stack"
+case_ linux-stack Linux 1 "" "${together[@]}"
+
+fresh race
+answer 2 1 <<<"$stack"$'\nWARNING: DATA RACE'
+case_ race Windows 1 "" "$rest" "$alone"
+
+for pkg in config intent; do
+	fresh "$pkg-fail"
+	answer 1 1 <<<"$(windows_stack "$m/internal/$pkg")"
+	case_ "$pkg-fail" Windows 1 "" "$rest" "$alone"
+done
 
 # Сбой рантайма на Linux: тот же повтор.
 fresh crash-linux
