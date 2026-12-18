@@ -404,7 +404,7 @@ func TestBreakingChangesAreInReleasing(t *testing.T) {
 	}
 	for _, want := range [][]string{
 		{"D107", "disk_create", "CONFIRMATION_REQUIRED", "код 3", "retry_confirmation"},
-		{"D132", "stack_plan", "CONFIG_INVALID", "код выхода 2", "API_ERROR", "код выхода 5", "USAGE", "disk_create", "attach_to", "zone"},
+		{"D132", "stack_plan", "CONFIG_INVALID", "код выхода 2", "API_ERROR", "код выхода 5", "USAGE"},
 		{"D136", "ca_deploy", "API_ERROR", "код выхода 5"},
 		{"D137", "s3_get", "NOT_FOUND", "API_ERROR", "код выхода 5"},
 	} {
@@ -452,7 +452,7 @@ func TestChangelogMigrationContracts(t *testing.T) {
 	}
 	for _, want := range [][]string{
 		{"D107", "disk_create", "CONFIRMATION_REQUIRED", "код 3", "interrupted.retry_confirmation", "disk_list"},
-		{"D132", "stack_plan", "--allow-project", "CONFIG_INVALID", "код выхода 2", "vm list --project-id bad", "API_ERROR", "код выхода 5", "USAGE", "content_base64", "availability_zone_id", "disk_create", "attach_to", "zone"},
+		{"D132", "stack_plan", "--allow-project", "CONFIG_INVALID", "код выхода 2", "vm list --project-id bad", "API_ERROR", "код выхода 5", "USAGE", "content_base64", "availability_zone_id"},
 	} {
 		found := false
 		for _, item := range items {

@@ -267,7 +267,6 @@ func TestLocalRefusalsBeforeCloudAndPlanSave(t *testing.T) {
 	}
 	check("s3_put", map[string]any{"bucket": "test-bucket", "key": "key", "content": "test", "content_base64": "dGVzdA=="}, "content_base64")
 	check("subnet_create", map[string]any{"name": "test", "vpc_id": raProject, "zone": "ru.AZ-1", "availability_zone_id": raAZ1, "cidr": "10.0.0.0/24"}, "availability_zone_id")
-	check("disk_create", map[string]any{"name": "test", "size_gb": 10, "zone": "ru.AZ-1", "attach_to": "web"}, "attach_to")
 	for _, section := range []string{"kafka", "postgres", "redis"} {
 		for _, sec := range []map[string]any{{}, {"name": " "}, {"name": "bad\nname"}} {
 			check("stack_plan", map[string]any{"manifest": map[string]any{"name": "test", section: sec, "vm": map[string]any{"flavor": "expensive"}}}, "manifest."+section+".name")

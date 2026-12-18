@@ -16,11 +16,13 @@ import (
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -167,6 +169,20 @@ func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text str
 		fmt.Fprintln(w, a.Note)
 	}
 	return nil
+}
+
+// Review is separate from cleanup. Only suggest the exact command when the
+// local project, owner and immutable version pass the command's own checks.
+func destroyReviewHints(eng *engine.Engine) []string {
+	cfg := eng.Config
+	records := intent.PendingForReadOnly(intent.Dir(eng.StateDir), func(p string) bool { return projectscope.SameExactID(p, cfg.ProjectID) })
+	var hints []string
+	for _, in := range records {
+		if hint := tools.DestroyReviewHint(eng.StateDir, eng, in); hint != "" {
+			hints = append(hints, hint)
+		}
+	}
+	return hints
 }
 
 // manualCloseSupported is overridden in tests to exercise unsupported platforms

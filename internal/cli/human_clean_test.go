@@ -256,11 +256,8 @@ func TestHumanOutput_CloudTextIsClean(t *testing.T) {
 		run(c, key, c.args)
 		// Every optional argument set: a flag that prints more (--full)
 		// prints more of the cloud's text.
-		variants, _ := fullOptionalArgs(c.tool, c.args, map[string]bool{})
-		for _, args := range variants {
-			if full := commandArgs(c.tool, args); len(full) > len(c.args) && c.state == "" {
-				run(c, key+" (every optional argument)", full)
-			}
+		if full := commandArgs(c.tool, fullOptionalArgsOf(c)); len(full) > len(c.args) && c.state == "" {
+			run(c, key+" (every optional argument)", full)
 		}
 	}
 	for key, why := range found {
@@ -279,6 +276,11 @@ func TestHumanOutput_CloudTextIsClean(t *testing.T) {
 		t.Fatal(strings.Join(bad, "\n"))
 	}
 	w.rt.takeUnknown()
+}
+
+func fullOptionalArgsOf(c jsonCase) map[string]any {
+	full, _ := fullOptionalArgs(c.tool, c.args, map[string]bool{})
+	return full
 }
 
 // commandArgs are the arguments of args the command of tl takes: an

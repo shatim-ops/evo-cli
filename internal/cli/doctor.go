@@ -18,11 +18,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
-	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
-	"github.com/shatim-ops/evo-cli/internal/intent"
-	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 	"github.com/shatim-ops/evo-cli/internal/updatecheck"
 )
@@ -273,18 +270,4 @@ func statusText(s string) string {
 func destroyReviewHelp() string {
 	return i18n.T("Check retained addresses with 'evo vpc fips'. For a completed destroy with known address IDs, use 'evo intent close <id>' in a Unix terminal with the receipt ID from 'evo doctor'. This closes only the local review. The address may still be billed.",
 		"Проверьте сохранённые адреса через «evo vpc fips». Если destroy завершён и ID адресов известны, закройте локальный разбор в терминале Unix командой «evo intent close <id>» с ID квитанции из «evo doctor». Адрес может по-прежнему тарифицироваться.")
-}
-
-// Review is separate from cleanup. Only suggest the exact command when the
-// local project, owner and immutable version pass the command's own checks.
-func destroyReviewHints(eng *engine.Engine) []string {
-	cfg := eng.Config
-	records := intent.PendingForReadOnly(intent.Dir(eng.StateDir), func(p string) bool { return projectscope.SameExactID(p, cfg.ProjectID) })
-	var hints []string
-	for _, in := range records {
-		if hint := tools.DestroyReviewHint(eng.StateDir, eng, in); hint != "" {
-			hints = append(hints, hint)
-		}
-	}
-	return hints
 }

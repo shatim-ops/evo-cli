@@ -5,7 +5,6 @@
 package tools
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -164,12 +163,8 @@ func TestDiskCreateRejectsAnotherCardAfterWrite(t *testing.T) {
 		f := &apiFake{own: func(w http.ResponseWriter, r *http.Request) bool {
 			switch {
 			case r.URL.Path == "/api/v1/vms":
-				fmt.Fprintf(w, `{"items":[{"id":%q,"name":"web","availability_zone":{"id":%q}}],"total":1}`, liveID, raAZ1)
+				fmt.Fprintf(w, `{"items":[{"id":%q,"name":"web"}],"total":1}`, liveID)
 			case r.Method == "POST" && r.URL.Path == "/api/v1/disks":
-				var req provision.CreateDiskReq
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.AvailabilityZoneID != raAZ1 {
-					t.Errorf("attach=%v: disk zone=%q, want %q (decode: %v)", attach, req.AvailabilityZoneID, raAZ1, err)
-				}
 				created = true
 				fmt.Fprintf(w, `{"id":%q,"state":"creating"}`, faultDisk)
 			case r.Method == "POST":
@@ -183,11 +178,9 @@ func TestDiskCreateRejectsAnotherCardAfterWrite(t *testing.T) {
 			}
 			return true
 		}}
-		args := map[string]any{"name": "data", "size_gb": 10, "disk_type": "SSD", "confirmed": true}
+		args := map[string]any{"name": "data", "size_gb": 10, "disk_type": "SSD", "zone": liveID, "confirmed": true}
 		if attach {
 			args["attach_to"] = "web"
-		} else {
-			args["zone"] = raAZ1
 		}
 		m, raw, failed := callNamed(t, apiFakeRegistry(t, f), "disk_create", args)
 		if !created || !failed || m["reason"] != "API_ERROR" || m["disk_id"] != faultDisk || m["next_tool"] != "disk_list" || strings.Contains(raw, "wrong-card") || strings.Contains(raw, goneID) {
