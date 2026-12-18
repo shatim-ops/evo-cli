@@ -7,6 +7,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -76,5 +77,23 @@ func TestOpenNoFollow(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "none")); !os.IsNotExist(err) {
 		t.Errorf("a dangling link created its target: %v", err)
+	}
+}
+
+func TestSettingsNeverEchoMalformedFile(t *testing.T) {
+	t.Setenv(EnvConfigDir, t.TempDir())
+	const marker = "outside-document-value"
+	target := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(target, []byte(marker+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, SettingsPath()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{SettingsPath(), target} {
+		var cfg settingsFile
+		if _, err := readYAML(path, &cfg); err == nil || strings.Contains(err.Error(), "outside") {
+			t.Error("accepted invalid settings or echoed file content")
+		}
 	}
 }

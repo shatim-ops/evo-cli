@@ -170,6 +170,7 @@ var cardNotes = map[string][]string{
 		"Keep an image's `description` to the product, its pinned version and digest: legal text belongs in the Marketplace listing.",
 	},
 	"k8s": {
+		"A new cluster has no workers. Add a pool with `k8s_add_nodepool` before scheduling pods. A 503 'no healthy upstream' from the node pool service can be transient. Check `k8s_nodepools` before retrying.",
 		"A cluster reaches the internet only through a public SNAT gateway in the nodes' zone (`snat_create`): without one images and charts are not pulled, pods stay in ImagePullBackOff.",
 		"A chart needs nodes of its size: monitoring stacks want nodes of 8 GB or more.",
 		"An addon is ready when its pods are Running and Ready; the pods of a Job (e.g. cert-manager-startupapicheck) end Completed.",

@@ -59,7 +59,11 @@ func TestToolsList_DescriptionLimits(t *testing.T) {
 const maxToolsListBytes = 160 << 10
 
 func TestToolsList_SizeBudget(t *testing.T) {
-	tools := newTestServer(t).ListTools()
+	forEachListMode(t, checkToolsListSize)
+}
+
+func checkToolsListSize(t *testing.T, s *Server) {
+	tools := s.ListTools()
 	b, err := json.Marshal(tools)
 	if err != nil {
 		t.Fatal(err)

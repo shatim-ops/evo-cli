@@ -23,7 +23,7 @@ import (
 
 type backupHTTPWorld struct {
 	mu          sync.Mutex
-	diskIDLower string
+	diskCard    string
 	listHandler func() string
 	postStatus  int
 	postBody    string
@@ -35,7 +35,7 @@ func (w *backupHTTPWorld) RoundTrip(r *http.Request) (*http.Response, error) {
 	rec.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/disks/"):
-		_, _ = rec.WriteString(`{"id":"` + w.diskIDLower + `","name":"data","size":10,"state":"available","project_id":"` + pvProject + `","availability_zone":{"name":"ru.AZ-1"}}`)
+		_, _ = rec.WriteString(w.diskCard)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/backups":
 		w.mu.Lock()
 		fn := w.listHandler
@@ -70,7 +70,7 @@ func withBackupHTTPWorld(t *testing.T, diskIDLower string) (parityWorld, *backup
 	pw := withParityWorld(t)
 	t.Setenv("CLOUDRU_KEY_ID", "00000000000000000000000000000000")
 	t.Setenv("CLOUDRU_SECRET", "00000000000000000000000000000000")
-	bw := &backupHTTPWorld{diskIDLower: diskIDLower}
+	bw := &backupHTTPWorld{diskCard: `{"id":"` + diskIDLower + `","name":"data","size":10,"state":"available","project_id":"` + pvProject + `","availability_zone":{"name":"ru.AZ-1"}}`}
 	oldBase := httpretry.DefaultBase
 	httpretry.DefaultBase = bw
 	t.Cleanup(func() { httpretry.DefaultBase = oldBase })
@@ -88,6 +88,49 @@ func withBackupHTTPWorld(t *testing.T, diskIDLower string) (parityWorld, *backup
 	}
 	t.Cleanup(func() { toolEngine = prevEngine })
 	return pw, bw
+}
+
+func TestBackupCreate_CLIMCP_RequiresDiskIdentity(t *testing.T) {
+	const diskID = "33333333-3333-4333-8333-333333333333"
+	const message = "The disk card did not identify the requested disk."
+	defer i18n.SetLang(i18n.Lang())
+	t.Setenv("EVO_LANG", i18n.EN)
+	i18n.SetLang(i18n.EN)
+	for _, tc := range []struct{ name, field string }{
+		{"missing", ""},
+		{"empty", `"id":"",`},
+		{"blank", `"id":"   ",`},
+		{"other", `"id":"99999999-9999-4999-8999-999999999999",`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, w := withBackupHTTPWorld(t, diskID)
+			w.diskCard = `{` + tc.field + `"name":"data","size":10,"state":"available","project_id":"` + pvProject + `"}`
+			for _, flags := range [][]string{{"--json"}, {"--json", "--dry-run"}, {"--json", "--yes"}} {
+				newProcess()
+				args := append(flags, "backup", "create", "mycopy", "--disk-id", diskID, "--wait=false")
+				code, stdout, stderr := runCLI(t, "", args...)
+				if code != clerrors.ExitAPI || stdout != "" {
+					t.Errorf("CLI %v: exit=%d stdout=%q stderr=%q", flags, code, stdout, stderr)
+					continue
+				}
+				if c, reason, msg := cliJSONError(t, stderr); c != clerrors.ExitAPI || reason != clerrors.CodeAPIError || msg != message {
+					t.Errorf("CLI %v: %s", flags, stderr)
+				}
+			}
+			for _, confirmed := range []bool{false, true} {
+				ans := callStdioTool(t, "backup_create", map[string]any{
+					"disk_id": diskID, "name": "mycopy", "confirmed": confirmed, "wait": false,
+				})
+				got := parseObject(ans.text)
+				if !ans.isErr || got["reason"] != clerrors.CodeAPIError || got["error"] != message || got["status"] != "error" {
+					t.Errorf("MCP confirmed=%v: isErr=%v text=%s", confirmed, ans.isErr, ans.text)
+				}
+			}
+			if n := w.posts.Load(); n != 0 {
+				t.Errorf("POST /api/v1/backups count = %d, want 0", n)
+			}
+		})
+	}
 }
 
 func TestBackupCreate_CLIMCP_IncompleteSourceAndPost408NoDuplicatePost(t *testing.T) {

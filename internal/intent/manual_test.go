@@ -8,6 +8,7 @@ package intent
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -53,7 +54,7 @@ func TestManualExactVersion(t *testing.T) {
 	if err = config.WriteFileAtomic(path, b, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Apply(load); err == nil {
+	if err = s.Apply(t.Context(), load); err == nil {
 		t.Fatal("applied a stale preview to identical bytes in a new inode")
 	}
 	current, err := load()
@@ -61,10 +62,10 @@ func TestManualExactVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer current.Close()
-	if err = current.Apply(load); err != nil {
+	if err = current.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
-	if err = current.Apply(load); err != nil {
+	if err = current.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 	match, err := current.Marked()
@@ -93,7 +94,7 @@ func TestManualExactVersion(t *testing.T) {
 	if yes, err := fresh.Marked(); err != nil || yes {
 		t.Fatal("replacement was hidden", yes, err)
 	}
-	if err = fresh.Apply(load); err != nil {
+	if err = fresh.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 	dirs, _ = filepath.Glob(filepath.Join(current.audit, "decision-*"))
@@ -110,7 +111,7 @@ func TestManualFailureKeepsReceipt(t *testing.T) {
 	}
 	defer s.Close()
 	stages := 0
-	err = s.Apply(func() (*ManualSnapshot, error) {
+	err = s.Apply(t.Context(), func() (*ManualSnapshot, error) {
 		stages++
 		if stages == 2 {
 			return nil, errors.New("changed before publication")
@@ -131,7 +132,7 @@ func TestManualFailureKeepsReceipt(t *testing.T) {
 	if yes, err := s.Marked(); err != nil || yes {
 		t.Fatal(yes, err)
 	}
-	if err = s.Apply(load); err != nil {
+	if err = s.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 	files, _ := filepath.Glob(filepath.Join(s.audit, "decision-*", "decision.json"))
@@ -144,7 +145,7 @@ func TestManualFailureKeepsReceipt(t *testing.T) {
 	if yes, err := s.Marked(); err == nil || yes {
 		t.Fatal("broken audit accepted")
 	}
-	if err = s.Apply(load); err == nil {
+	if err = s.Apply(t.Context(), load); err == nil {
 		t.Fatal("silently repaired broken evidence")
 	}
 	if _, err = os.Stat(recordPath(rec.Dir, rec.ID)); err != nil {
@@ -162,7 +163,7 @@ func TestManualConcurrentProcesses(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer s.Close()
-		if err = s.Apply(load); err != nil {
+		if err = s.Apply(t.Context(), load); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -206,7 +207,7 @@ func TestManualReplacementAfterPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	checks := 0
-	err = s.Apply(func() (*ManualSnapshot, error) {
+	err = s.Apply(t.Context(), func() (*ManualSnapshot, error) {
 		checks++
 		if checks == 3 {
 			if e := config.WriteFileAtomic(path, data, 0600); e != nil {
@@ -239,7 +240,7 @@ func TestManualScopeAndUnreadableAnchor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if err = s.Apply(load); err != nil {
+	if err = s.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 	otherProfile, err := PreviewManual(root, rec.ID, "another")
@@ -299,7 +300,7 @@ func TestManualPublicationErrorKeepsOriginal(t *testing.T) {
 	if err = os.WriteFile(filepath.Dir(s.audit), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Apply(load); err == nil {
+	if err = s.Apply(t.Context(), load); err == nil {
 		t.Fatal("applied without a writable audit directory")
 	}
 	if p := Pending(rec.Dir); len(p) != 1 || p[0].ID != rec.ID {
@@ -460,7 +461,7 @@ func TestManualLegacyLivePIDRefused(t *testing.T) {
 			if err := s.Eligible(ManualOwner{Key: key}, "project"); err == nil {
 				t.Fatalf("Eligible accepted unfinished legacy receipt with live PID %d", tc.pid)
 			}
-			if err := s.Apply(load); err == nil {
+			if err := s.Apply(t.Context(), load); err == nil {
 				t.Fatalf("Apply accepted unfinished legacy receipt with live PID %d", tc.pid)
 			}
 			if files, _ := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); len(files) != 0 {
@@ -502,7 +503,7 @@ func TestManualLegacyLivePIDRefused(t *testing.T) {
 		if err := s.Eligible(ManualOwner{Key: key}, "project"); err != nil {
 			t.Fatalf("Eligible refused dead legacy PID: %v", err)
 		}
-		if err := s.Apply(load); err != nil {
+		if err := s.Apply(t.Context(), load); err != nil {
 			t.Fatalf("Apply refused dead legacy PID: %v", err)
 		}
 	})
@@ -568,7 +569,7 @@ func TestManualUnsafeReceiptPermissions(t *testing.T) {
 		if err := os.Chmod(recordPath(rec.Dir, rec.ID), 0o664); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.Apply(load); err == nil {
+		if err := s.Apply(t.Context(), load); err == nil {
 			t.Fatal("Apply published decision after receipt became group-writable")
 		}
 		if files, _ := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); len(files) != 0 {
@@ -671,10 +672,10 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 			}
 			// Apply must enforce the active owner lock invariant directly even when
 			// recheck only reopens the snapshot without calling Eligible.
-			if err := s.Apply(previewOnly); err == nil {
+			if err := s.Apply(t.Context(), previewOnly); err == nil {
 				t.Fatal("D121: Apply(previewOnly) published decision while owner lock was held")
 			}
-			if err := s.Apply(load); err == nil {
+			if err := s.Apply(t.Context(), load); err == nil {
 				t.Fatal("Apply accepted unfinished receipt with held owner lock")
 			}
 			if files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); err != nil || len(files) != 0 {
@@ -695,7 +696,7 @@ func TestManualActiveOwnerLockRefused(t *testing.T) {
 			if err := s.Eligible(ManualOwner{Key: key}, "project"); err != nil {
 				t.Fatalf("Eligible refused receipt after owner lock release: %v", err)
 			}
-			if err := s.Apply(previewOnly); err != nil {
+			if err := s.Apply(t.Context(), previewOnly); err != nil {
 				t.Fatalf("Apply(previewOnly) refused receipt after owner lock release: %v", err)
 			}
 			if files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json")); err != nil || len(files) != 1 {
@@ -715,7 +716,7 @@ func TestD121_ManualDecisionJSONContract(t *testing.T) {
 	if err := s.Eligible(ManualOwner{Key: rec.Key}, "project"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Apply(load); err != nil {
+	if err := s.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 	files, err := filepath.Glob(filepath.Join(config.Dir(), "intent-decisions", "*", "decision-*", "decision.json"))
@@ -795,5 +796,31 @@ func TestManualMissingReceiptLocalized(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestManualCancellationAtPublication(t *testing.T) {
+	_, _, load := manualFixture(t)
+	s, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checks := 0
+	err = s.Apply(ctx, func() (*ManualSnapshot, error) {
+		fresh, err := load()
+		checks++
+		if checks == 2 {
+			cancel()
+		}
+		return fresh, err
+	})
+	if !errors.Is(err, context.Canceled) || checks != 2 {
+		t.Fatalf("checks=%d err=%v", checks, err)
+	}
+	if marked, err := s.Marked(); marked || err != nil {
+		t.Fatalf("marked=%t err=%v", marked, err)
 	}
 }

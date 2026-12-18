@@ -52,7 +52,7 @@ func (c *provisionRecoveryCloud) GetFloatingIP(context.Context, string) (*provis
 }
 
 func (c *provisionRecoveryCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: vcSubnet, Primary: true}}}, nil
+	return &provision.VMDetail{ID: c.vmID, Interfaces: []provision.VMInterface{{ID: vcSubnet, Primary: true}}}, nil
 }
 
 func (c *provisionRecoveryCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
@@ -430,7 +430,7 @@ func TestDeploy_ErrorCreating_CLIAndMCP_HintsAndQuoting(t *testing.T) {
 
 					case "mcp":
 						i18n.SetLang(i18n.EN)
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						pRaw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": false})
 						pReply, _ := roDecode(t, pRaw)
 						tok, _ := parseObject(pReply.text)["preview_token"].(string)
@@ -587,7 +587,7 @@ func TestProvision_MCP_ErrorCreating_BillingInFinalResult(t *testing.T) {
 			}
 
 			i18n.SetLang(i18n.EN)
-			raw := stdioRaw(t, parityServers(t).stdio, "provision", map[string]any{
+			raw := stdioRaw(t, newParityServer(), "provision", map[string]any{
 				"name":           "web-1",
 				"image":          "Ubuntu-24.04",
 				"confirmed":      true,
@@ -778,7 +778,7 @@ func TestDeploy_FIPAttach500_CLIAndMCP_StopsBeforeSSH(t *testing.T) {
 
 					case "mcp":
 						i18n.SetLang(i18n.EN)
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						pRaw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": false})
 						pReply, _ := roDecode(t, pRaw)
 						tok, _ := parseObject(pReply.text)["preview_token"].(string)
@@ -1021,7 +1021,7 @@ func TestDeployApply_UnconfirmedFIP_CLIExit5AndMCPPartialZeroSSH(t *testing.T) {
 						}
 					case "mcp":
 						i18n.SetLang(i18n.EN)
-						raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+						raw := stdioRaw(t, newParityServer(), "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 						reply, _ := roDecode(t, raw)
 						fields := parseObject(reply.text)
 						gotFIPID, hasFIPID := fields["floating_ip_id"]
@@ -1179,7 +1179,7 @@ func TestK8sErrors_CLIAndMCP_SanitizeSecretsAndControlChars(t *testing.T) {
 
 							case "mcp":
 								i18n.SetLang(i18n.EN)
-								raw := stdioRaw(t, parityServers(t).stdio, op.mcpTool, op.mcpArgs)
+								raw := stdioRaw(t, newParityServer(), op.mcpTool, op.mcpArgs)
 								reply, _ := roDecode(t, raw)
 								if !reply.isErr {
 									t.Fatalf("expected MCP error, got %s", raw)
@@ -1263,7 +1263,7 @@ func TestDeployApply_CLIAndMCP_MissingPlanAndFIPReconfirmationSurfaceNames(t *te
 							}
 						case "mcp":
 							i18n.SetLang(i18n.EN)
-							raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": tc.planID, "confirmed": true})
+							raw := stdioRaw(t, newParityServer(), "deploy_apply", map[string]any{"plan_id": tc.planID, "confirmed": true})
 							reply, _ := roDecode(t, raw)
 							if !reply.isErr || !strings.Contains(reply.text, "deploy_plan") {
 								t.Fatalf("mcp missing deploy_plan in %s", reply.text)
@@ -1357,7 +1357,7 @@ func TestDeployApply_CLIAndMCP_MissingPlanAndFIPReconfirmationSurfaceNames(t *te
 
 				case "mcp":
 					i18n.SetLang(i18n.EN)
-					raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": activePlan})
+					raw := stdioRaw(t, newParityServer(), "deploy_apply", map[string]any{"plan_id": activePlan})
 					reply, _ := roDecode(t, raw)
 					fields := parseObject(reply.text)
 					msg, _ := fields["message"].(string)
@@ -1527,7 +1527,7 @@ func TestDeployApply_ContinuationPreview_RenamedVM_DoesNotSayCreateVM(t *testing
 						if mode.passVMID {
 							mcpArgs["vm_id"] = vmUUID
 						}
-						raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", mcpArgs)
+						raw := stdioRaw(t, newParityServer(), "deploy_apply", mcpArgs)
 						reply, _ := roDecode(t, raw)
 						fields := parseObject(reply.text)
 						if fields["status"] != "confirmation_required" || fields["vm_id"] != vmUUID || fields["continue_existing_vm"] != true {
@@ -1639,7 +1639,7 @@ func TestDeployApply_StoppedVM_PreservesRecordedFIP_AndBlocksSwappedRunningFIP(t
 					return env.Reason, env.Details
 				}
 				i18n.SetLang(i18n.EN)
-				raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
+				raw := stdioRaw(t, newParityServer(), "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 				reply, _ := roDecode(t, raw)
 				if !reply.isErr {
 					t.Fatalf("step (%s): expected MCP error, got %s", vmState, reply.text)
@@ -1868,7 +1868,7 @@ func TestDeployApply_ContinuationPreview_VMIPWithoutFloatingIPID_ShowsFIPCost(t 
 				}
 			case "mcp":
 				i18n.SetLang(i18n.EN)
-				raw := stdioRaw(t, parityServers(t).stdio, "deploy_apply", map[string]any{"plan_id": planID})
+				raw := stdioRaw(t, newParityServer(), "deploy_apply", map[string]any{"plan_id": planID})
 				reply, _ := roDecode(t, raw)
 				fields := parseObject(reply.text)
 				creates, _ := fields["creates"].([]any)
@@ -2161,7 +2161,7 @@ func TestDeployApply_PersistentContinuationBinding_AllTransports(t *testing.T) {
 					t.Fatalf("%s step 3 got %+v, want VM_NOT_FOUND", channel, got)
 				}
 			case "mcp-stdio-restart":
-				restarted := parityServers(t).stdio
+				restarted := newParityServer()
 				raw := stdioRaw(t, restarted, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 				reply, _ := roDecode(t, raw)
 				got := parseObject(reply.text)
@@ -2251,14 +2251,14 @@ func TestDeployApply_PersistentContinuationBinding_AllTransports(t *testing.T) {
 
 			if surface == "mcp-restart-control" {
 				i18n.SetLang(i18n.EN)
-				s1 := parityServers(t).stdio
+				s1 := newParityServer()
 				rawPrev := stdioRaw(t, s1, "deploy_apply", map[string]any{"plan_id": planID})
 				prevReply, _ := roDecode(t, rawPrev)
 				if parseObject(prevReply.text)["continue_existing_vm"] != true {
 					t.Fatalf("expected continuation preview, got %s", prevReply.text)
 				}
 				// Fresh server instance simulates restart.
-				s2 := parityServers(t).stdio
+				s2 := newParityServer()
 				rawConf := stdioRaw(t, s2, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 				confReply, _ := roDecode(t, rawConf)
 				res := parseObject(confReply.text)
@@ -2621,7 +2621,7 @@ func TestK8s_HTTP400SecretMaskingAllChannels(t *testing.T) {
 
 					case "mcp", "mcp-read-only":
 						i18n.SetLang(i18n.EN)
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						if channel == "mcp-read-only" {
 							srv.SetReadOnly()
 						}
@@ -2759,7 +2759,7 @@ func TestDeployApply_RepeatedPreviewAfterStateClearPreservesContinuation(t *test
 			}
 
 			i18n.SetLang(i18n.EN)
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 
 			// Step 1: initial continuation preview via CLI or MCP.
 			if initialSurface == "after-cli-preview" {
@@ -2929,7 +2929,7 @@ func TestDeploy_EarlyConflict_CLIAndMCPTopLevelVMID(t *testing.T) {
 	}
 
 	// MCP deploy (both unconfirmed preview and confirmed apply)
-	srv := parityServers(t).stdio
+	srv := newParityServer()
 	for _, confirmed := range []bool{false, true} {
 		raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
 		reply, _ := roDecode(t, raw)
@@ -3054,7 +3054,7 @@ func TestConsecutiveConfirmedRetriesPreserveExpectedVMIPMismatch(t *testing.T) {
 						}
 					} else {
 						// Fresh MCP server per attempt simulates process/registry restart.
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 						reply, _ := roDecode(t, raw)
 						got := parseObject(reply.text)
@@ -3159,7 +3159,7 @@ func TestConsecutiveConfirmedRetriesPreserveExpectedVMIPMismatch(t *testing.T) {
 							t.Fatalf("CLI deploy attempt %d: envelope=%+v (ok=%v), want API_ERROR", attempt, env, ok)
 						}
 					} else {
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true})
 						reply, _ := roDecode(t, raw)
 						got := parseObject(reply.text)
@@ -3184,7 +3184,7 @@ func TestConsecutiveConfirmedRetriesPreserveExpectedVMIPMismatch(t *testing.T) {
 				// (as left by a partial deploy), a restarted MCP server must still
 				// refuse confirmed deploy with API_ERROR and 0 probes.
 				if surface == "cli" {
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true})
 					reply, _ := roDecode(t, raw)
 					got := parseObject(reply.text)
@@ -3257,7 +3257,7 @@ func TestSavedPlanDuplicateGuard_PreviewOnlyAndExpiredDoNotBlockDeploy(t *testin
 		}
 
 		// Show continuation preview for existingVM and decline applying.
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planPreview, "vm_id": existingVM, "confirmed": false})
 		reply, _ := roDecode(t, raw)
 		got := parseObject(reply.text)
@@ -3586,7 +3586,7 @@ func TestFIPAttach_PUT200AndPUT204_ConfirmedOnVMCLIAndMCP(t *testing.T) {
 							}
 						}
 					} else {
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						raw := stdioRaw(t, srv, "fip_attach", map[string]any{"fip": fipUUID, "vm": vmUUID, "confirmed": true})
 						reply, _ := roDecode(t, raw)
 						got := parseObject(reply.text)

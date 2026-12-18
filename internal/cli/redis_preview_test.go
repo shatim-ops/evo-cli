@@ -68,7 +68,7 @@ func TestRedisCreate_DryRunAcrossSurfaces(t *testing.T) {
 		})
 	}
 	i18n.SetLang(i18n.EN)
-	mcp := stdioDetails(t, parityServers(t).stdio, "redis_create", map[string]any{"name": "cache", "cpu": 2, "ram": 4})
+	mcp := stdioDetails(t, newParityServer(), "redis_create", map[string]any{"name": "cache", "cpu": 2, "ram": 4})
 	preview := mcp["preview"].(map[string]any)
 	will := mcp["will_create"].(map[string]any)
 	classes := preview["price_classes"].([]any)

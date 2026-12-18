@@ -158,3 +158,38 @@ func TestD119_MCPDocsWaitExampleMatchesStdioApproval(t *testing.T) {
 		t.Fatalf("docs/mcp.md wait approval example drifted from stdio waitApprovalNote:\ngot:  %q\nwant: %q", docApproval, waitApprovalNote)
 	}
 }
+
+func TestApprovalForPendingCreateAndSubnet(t *testing.T) {
+	for _, tc := range []struct{ tool, payload, want string }{
+		{"pg_create", `{"status":"confirmation_required","repeat_of":{"id":"a"},"next_tool":"pg_list"}`, "Do not retry"},
+		{"subnet_delete", `{"status":"confirmation_required","target":{"id":"a"}}`, "subnet_id=target.id"},
+	} {
+		s := newTestServer(t)
+		s.handlers[tc.tool] = func(context.Context, map[string]any) (string, bool) { return tc.payload, true }
+		params := `{"name":"` + tc.tool + `","arguments":{}}`
+		rpc := roundTrip(t, s, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}`)
+		m, failed := decodeToolResult(t, rpc)
+		check := func(m map[string]any, failed bool) {
+			t.Helper()
+			note, _ := m["approval"].(string)
+			if !failed || !strings.Contains(note, tc.want) || tc.tool == "pg_create" && strings.Contains(note, "confirmed=true") {
+				t.Errorf("%s: %q", tc.tool, note)
+			}
+		}
+		check(m, failed)
+		handler := s.handlers[tc.tool]
+		h := NewHTTPHandler(s, HTTPOptions{})
+		s.handlers[tc.tool] = handler
+		resp, _ := h.dispatch(t.Context(), h.newSession(), &rpcRequest{JSONRPC: "2.0", Method: "tools/call", ID: json.RawMessage("1"), Params: json.RawMessage(params)})
+		h.Close()
+		data, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result map[string]any
+		if err := json.Unmarshal(data, &result); err != nil {
+			t.Fatal(err)
+		}
+		check(decodeToolResult(t, result))
+	}
+}

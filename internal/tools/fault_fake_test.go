@@ -1163,7 +1163,9 @@ func (c *faultCloud) GetDisk(context.Context, string) (map[string]any, error) {
 	if err := c.gate("GetDisk"); err != nil {
 		return nil, err
 	}
-	return map[string]any{}, nil
+	// The source disk exists before the create. Its ID is independent
+	// of the lookup argument, so a wrong request cannot validate itself.
+	return map[string]any{"id": faultDisk}, nil
 }
 func (c *faultCloud) CreateDisk(ctx context.Context, _ provision.CreateDiskReq) (map[string]any, error) {
 	// The write goes out, as the client of evo counts it

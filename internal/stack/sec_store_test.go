@@ -218,3 +218,37 @@ func TestFindResourcefulJobs_PreservesRawResourceIDInJSON(t *testing.T) {
 		t.Fatalf("decoded resources = %q, want %q", decoded[0].Resources, want)
 	}
 }
+
+func TestJobDirectoryLinksRefusedBeforeLock(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		j := secJob(t)
+		if err := j.Save(); err != nil {
+			t.Fatal(err)
+		}
+		dir := mustJobsDir(t)
+		link := dir
+		if parent {
+			link = filepath.Dir(dir)
+		}
+		target := link + "-external"
+		if err := os.Rename(link, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadJob(j.ID); err == nil {
+			t.Error("read a job through a parent link")
+		}
+		if unlock, err := LockJob(j.ID, 0); err == nil {
+			unlock()
+			t.Error("locked a job through a parent link")
+		}
+		if parent {
+			target = filepath.Join(target, "stack-jobs")
+		}
+		if _, err := os.Lstat(filepath.Join(target, j.ID+".lock")); !os.IsNotExist(err) {
+			t.Errorf("external lock: %v", err)
+		}
+	}
+}

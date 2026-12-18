@@ -93,7 +93,7 @@ func TestStatus_NotFoundInCloud(t *testing.T) {
 	}
 }
 
-// Any other failure (5xx, network, no key) does not fail status: the local
+// An unavailable service (5xx, network, no key) does not fail status: the local
 // state is shown with the reason the cloud was not checked.
 func TestStatus_CloudErrorKeepsLocalState(t *testing.T) {
 	cloud := &mockCloudAPI{getVMFn: func(context.Context, string) (*provision.VM, error) {
@@ -158,6 +158,30 @@ func TestStatus_NoRefresh(t *testing.T) {
 	}
 }
 
+func TestStatus_VMIdentityErrorKeepsLocalFields(t *testing.T) {
+	for _, id := range []string{"vm-2", "", "   "} {
+		cloud := &mockCloudAPI{getVMFn: func(context.Context, string) (*provision.VM, error) {
+			return &provision.VM{ID: id, Name: "foreign", Status: "stopped"}, nil
+		}}
+		eng, out, _, stateBytes := statusEngine(t, cloud, output.ModeJSON)
+		before := stateBytes()
+		err := eng.Status(t.Context(), StatusOptions{})
+		ce, ok := errors.AsType[*clerrors.CLIError](err)
+		if !ok || ce.Code != clerrors.CodeAPIError || !provision.IsVMIDMismatch(err) || out.Len() != 0 {
+			t.Fatalf("id=%q: want terminal API_ERROR, got error %v and stdout %q", id, err, out)
+		}
+		got := ce.Details
+		if got["vm_id"] != "vm-1" || got["local_status"] != "running" ||
+			got["cloud_checked"] != false || got["cloud_reason"] != clerrors.CodeAPIError ||
+			got["cloud_state"] != nil || got["vm_name"] != nil {
+			t.Errorf("id=%q: wrong local or cloud fields: %v", id, got)
+		}
+		if cloud.getCalls != 1 || !bytes.Equal(before, stateBytes()) {
+			t.Errorf("id=%q: expected one read and unchanged state", id)
+		}
+	}
+}
+
 // --json: the record as before plus the cloud_* fields.
 func TestStatus_JSONCloudFields(t *testing.T) {
 	for _, tt := range []struct {
@@ -174,14 +198,6 @@ func TestStatus_JSONCloudFields(t *testing.T) {
 					t.Errorf("%v", got)
 				}
 			}},
-		{"different VM", func(context.Context, string) (*provision.VM, error) {
-			return &provision.VM{ID: "vm-2", Name: "foreign", Status: "stopped"}, nil
-		}, StatusOptions{}, func(t *testing.T, got map[string]any) {
-			if got["cloud_checked"] != false || got["cloud_reason"] != clerrors.CodeAPIError ||
-				got["cloud_state"] != nil || got["vm_name"] != nil {
-				t.Errorf("%v", got)
-			}
-		}},
 		{"404", func(context.Context, string) (*provision.VM, error) {
 			return nil, clerrors.New(clerrors.CodeVMNotFound, "resource not found", "")
 		}, StatusOptions{}, func(t *testing.T, got map[string]any) {

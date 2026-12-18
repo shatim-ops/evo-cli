@@ -1018,3 +1018,75 @@ func TestDestroy_AllowProjectHeldContinuationChecksGetVMProject(t *testing.T) {
 		}
 	})
 }
+
+type deletedTargetCloud struct {
+	targetCloud
+	deletes int
+}
+
+func (c *deletedTargetCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, error) {
+	return []*provision.VM{{ID: "0000a1a1-0000-4000-8000-000000000001", Name: "web", Status: "deleted"}}, nil
+}
+
+func (c *deletedTargetCloud) DeleteVMInProject(context.Context, string, string) error {
+	c.deletes++
+	return clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+}
+
+func TestDestroyTargeted_DeletedListRowReconcilesIPWithoutDelete(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		c := &deletedTargetCloud{targetCloud: targetCloud{vmGone: gone, vmStatus: "DELETED"}}
+		r, _ := targetRegistry(t, c)
+		_, text, failed := callNamed(t, r, "destroy", map[string]any{"vm_id": "0000a1a1-0000-4000-8000-000000000001", "confirmed": true})
+		if failed || c.deletes != 0 || c.releasedFIP != "fip-1" {
+			t.Errorf("card gone=%v: deletes=%d released=%q: %s", gone, c.deletes, c.releasedFIP, text)
+		}
+	}
+}
+
+type unidentifiedTargetCloud struct{ deletedTargetCloud }
+
+func (*unidentifiedTargetCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	return &provision.VM{Status: "deleted"}, nil
+}
+
+func TestDestroyTargeted_DeletedCardRequiresVMIdentity(t *testing.T) {
+	const id = "0000a1a1-0000-4000-8000-000000000001"
+	for _, confirmed := range []bool{false, true} {
+		c := &unidentifiedTargetCloud{}
+		r, dir := targetRegistry(t, c)
+		m, raw, failed := callNamed(t, r, "destroy", map[string]any{"vm_id": id, "confirmed": confirmed})
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil || sf.FindDeployment(id) == nil || !failed || m["reason"] != "API_ERROR" || c.deletes != 0 || c.fipTries != 0 {
+			t.Errorf("confirmed=%v state err=%v deletes=%d releases=%d: %s", confirmed, err, c.deletes, c.fipTries, raw)
+		}
+	}
+}
+
+func TestDestroyTargeted_ProjectUUIDCase(t *testing.T) {
+	const project = "abcdefab-0000-4000-8000-000000000001"
+	c := &targetCloud{}
+	r, dir := targetRegistryWith(t, c, config.Config{ProjectID: project, KeyID: "k", Secret: "s"})
+	const id = "0000a1a1-0000-4000-8000-000000000001"
+	writeRecords(t, dir, state.DeploymentRecord{ID: id, VMID: id, ProjectID: strings.ToUpper(project), Status: "running"})
+	_, text, failed := callNamed(t, r, "destroy", map[string]any{"vm_id": id, "confirmed": true})
+	if failed || !c.vmGone {
+		t.Errorf("delete=%v: %s", c.vmGone, text)
+	}
+}
+
+func TestDestroyTargeted_AdoptedCLIHint(t *testing.T) {
+	defer i18n.SetLang(i18n.Lang())
+	const id = "0000a1a1-0000-4000-8000-000000000001"
+	for _, lang := range []string{"en", "ru"} {
+		i18n.SetLang(lang)
+		created := time.Now().Add(-24 * time.Hour)
+		r, dir := sgRegistry(t, &sgCloud{vm: &provision.VM{ID: id, Name: "web", CreatedAt: created, Status: "running"}})
+		writeRecords(t, dir, state.DeploymentRecord{ID: id, VMID: id, VMName: "web", Status: "running", CreatedAt: time.Now()})
+		text, failed := r.handlers["destroy"](WithCaller(t.Context(), &Caller{Yes: true}), map[string]any{"vm_id": id})
+		var m map[string]any
+		if json.Unmarshal([]byte(text), &m) != nil || !failed || m["reason"] != "USAGE" || !strings.Contains(text, "evo vm delete") || strings.Contains(text, "vm_delete") || strings.Contains(text, "destroy") {
+			t.Errorf("%s: %s", lang, text)
+		}
+	}
+}

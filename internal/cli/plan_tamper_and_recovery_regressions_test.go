@@ -165,7 +165,7 @@ func TestDeployApply_TamperedPlanAfterPreviewRejectedAcrossSurfaces(t *testing.T
 					}
 
 				case "mcp_same_session":
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					rawPrev := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": false})
 					prevReply, _ := roDecode(t, rawPrev)
 					prevObj := parseObject(prevReply.text)
@@ -181,7 +181,7 @@ func TestDeployApply_TamperedPlanAfterPreviewRejectedAcrossSurfaces(t *testing.T
 					}
 
 				case "mcp_after_restart":
-					srv1 := parityServers(t).stdio
+					srv1 := newParityServer()
 					rawPrev := stdioRaw(t, srv1, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": false})
 					prevReply, _ := roDecode(t, rawPrev)
 					prevObj := parseObject(prevReply.text)
@@ -189,7 +189,7 @@ func TestDeployApply_TamperedPlanAfterPreviewRejectedAcrossSurfaces(t *testing.T
 						t.Fatalf("MCP server 1 preview want confirmation_required, got isErr=%v %s", prevReply.isErr, prevReply.text)
 					}
 					tamperPlan()
-					srv2 := parityServers(t).stdio
+					srv2 := newParityServer()
 					rawConf := stdioRaw(t, srv2, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 					confReply, _ := roDecode(t, rawConf)
 					confObj := parseObject(confReply.text)
@@ -477,7 +477,7 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 					t.Fatal(err)
 				}
 
-				srv := parityServers(t).stdio
+				srv := newParityServer()
 				deployArgs := map[string]any{"force": true, "confirmed": true}
 				switch tc.tokenMode {
 				case "invalid":
@@ -582,6 +582,9 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 				const attempts = 1 + httpretry.MaxRetries
 				wantVM, wantFIP, wantIAM := int32(2), int32(0), int32(0)
 				switch fault {
+				case "vm_card_empty_object", "vm_card_null", "vm_card_missing_id":
+					// The power-state read must stop verification before the binding check.
+					wantVM = 1
 				case "compute_503", "compute_timeout":
 					wantVM = 2 * attempts
 				case "fip_503", "fip_timeout":
@@ -717,6 +720,17 @@ func TestProvision_WaitFalseRetriesPreserveExpectedVMIPAndRejectMismatch(t *test
 		t.Run(surface, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			unwrapJSONWorldCloud(t)
+			// Give the VM poll time to observe the mismatched IP even if
+			// the runner pauses between ticks. Keep the fast poll interval.
+			base := toolEngine
+			toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+				e, err := base(opts)
+				if err == nil {
+					e.Timings.VMPollTimeout = 5 * time.Second
+				}
+				return e, err
+			}
+			t.Cleanup(func() { toolEngine = base })
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
 
@@ -786,7 +800,7 @@ func TestProvision_WaitFalseRetriesPreserveExpectedVMIPAndRejectMismatch(t *test
 				t.Fatal(err)
 			}
 
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 
 			// 3 consecutive confirmed wait=false retries must preserve ExpectedVMIP and FloatingIPUnconfirmed.
 			for attempt := 1; attempt <= 3; attempt++ {
@@ -963,7 +977,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 					}
 
 				case "mcp_same_session":
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					rawPrev := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": false})
 					prevReply, _ := roDecode(t, rawPrev)
 					if !prevReply.isErr || parseObject(prevReply.text)["status"] != "confirmation_required" {
@@ -978,14 +992,14 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 					}
 
 				case "mcp_after_restart":
-					srv1 := parityServers(t).stdio
+					srv1 := newParityServer()
 					rawPrev := stdioRaw(t, srv1, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": false})
 					prevReply, _ := roDecode(t, rawPrev)
 					if !prevReply.isErr || parseObject(prevReply.text)["status"] != "confirmation_required" {
 						t.Fatalf("MCP server 1 preview want confirmation_required, got isErr=%v %s", prevReply.isErr, prevReply.text)
 					}
 					breakPin()
-					srv2 := parityServers(t).stdio
+					srv2 := newParityServer()
 					rawConf := stdioRaw(t, srv2, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 					confReply, _ := roDecode(t, rawConf)
 					confObj := parseObject(confReply.text)
@@ -1028,7 +1042,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 			return world(r)
 		}
 
-		srv1 := parityServers(t).stdio
+		srv1 := newParityServer()
 		rawPrev := stdioRaw(t, srv1, "deploy", map[string]any{"confirmed": false})
 		prevReply, _ := roDecode(t, rawPrev)
 		prevObj := parseObject(prevReply.text)
@@ -1038,7 +1052,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 		}
 
 		// After MCP server restart, passing the prior preview_token must require fresh consent.
-		srv2 := parityServers(t).stdio
+		srv2 := newParityServer()
 		rawConf := stdioRaw(t, srv2, "deploy", map[string]any{"confirmed": true, "preview_token": tok})
 		confReply, _ := roDecode(t, rawConf)
 		confObj := parseObject(confReply.text)
@@ -1180,7 +1194,7 @@ func TestDeployApply_DurablePerPlanPreviewPin_MissingCorruptAndConcurrent(t *tes
 		if err := deployplan.Save(w.dir, &mutated); err != nil {
 			t.Fatalf("save mutated plan: %v", err)
 		}
-		srvFresh := parityServers(t).stdio
+		srvFresh := newParityServer()
 		rawConf := stdioRaw(t, srvFresh, "deploy_apply", map[string]any{"plan_id": planIDs[2], "confirmed": true})
 		confReply, _ := roDecode(t, rawConf)
 		confObj := parseObject(confReply.text)

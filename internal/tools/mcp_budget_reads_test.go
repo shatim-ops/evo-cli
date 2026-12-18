@@ -9,12 +9,15 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // readsPastBudget is how long past its budget a call of these tests may
@@ -27,6 +30,7 @@ const readsPastBudget = 2 * time.Second
 type hangingReadsCloud struct {
 	*faultCloud
 	created atomic.Bool
+	hung    atomic.Int32
 }
 
 func (c *hangingReadsCloud) CreateVM(ctx context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
@@ -37,6 +41,7 @@ func (c *hangingReadsCloud) CreateVM(ctx context.Context, req provision.CreateVM
 
 func (c *hangingReadsCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
 	if c.created.Load() {
+		c.hung.Add(1)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -136,4 +141,48 @@ func callWithin(t *testing.T, call func(context.Context) (string, bool), d time.
 		t.Fatalf("the call did not answer within %v: its reads of the cloud outlive the budget", d)
 		return nil, ""
 	}
+}
+
+func TestDeployApplyMCP_InterruptedReadKeepsPlanForRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		faultToolsIsolate(t)
+		c := &hangingReadsCloud{faultCloud: &faultCloud{slow: true, noDial: true}}
+		dir := t.TempDir()
+		plan := withOwnerSSHKey(faultPlan())
+		plan.Network.FloatingIP = false
+		if err := deployplan.Save(dir, plan); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args map[string]any) map[string]any {
+			r := budgetComputeRegistry(t, c, dir, engine.Timings{VMPollInterval: 10 * time.Millisecond})
+			r.SetCallBudget(worldBudget)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			text, failed := r.handlers["deploy_apply"](ctx, args)
+			if ctx.Err() != nil || failed {
+				t.Fatalf("caller context %v, response %s", ctx.Err(), text)
+			}
+			return parseAnswer(t, text)
+		}
+		m := run(map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+		id, _ := m["vm_id"].(string)
+		args, ok := m["next_args"].(map[string]any)
+		if m["status"] != "creating" || id == "" || !ok || args["plan_id"] != plan.PlanID || c.hung.Load() != 1 {
+			t.Fatalf("reads %d, response %v", c.hung.Load(), m)
+		}
+		file, err := state.Read(state.DefaultPath(dir))
+		if err != nil || file.FindDeployment(id) == nil {
+			t.Fatalf("VM was not saved: %v", err)
+		}
+		if _, err := deployplan.Load(dir, plan.PlanID); err != nil {
+			t.Fatal(err)
+		}
+		// After the restart any new CreateVM would rearm the blocked read.
+		c.created.Store(false)
+		c.setVMState(id, "running")
+		again := run(args)
+		if c.created.Load() || again["vm_id"] != id || again["status"] != "running" || len(c.liveVMs()) != 1 || len(c.liveFIPs()) != 0 {
+			t.Fatalf("continuation: %v, calls %v", again, c.callLog())
+		}
+	})
 }

@@ -66,7 +66,11 @@ func (a *CloudRuAdapter) GetSubnet(ctx context.Context, id string) (map[string]a
 // (the subnet's id names it); projectID is the interface's, as the other
 // deletes'.
 func (a *CloudRuAdapter) DeleteSubnet(ctx context.Context, id, _ string) error {
-	resp, err := a.doWithRetry(ctx, http.MethodDelete, fmt.Sprintf("/api/v1/subnets/%s", seg(id)), nil)
+	// A lost answer may hide an accepted deletion. Keep retries on
+	// explicit refusals (401 and 429), but never replay after a drop.
+	policy := computeRetry
+	policy.DropMethods = nil
+	resp, err := a.computeRequestWithPolicy(ctx, http.MethodDelete, fmt.Sprintf("/api/v1/subnets/%s", seg(id)), nil, nil, policy)
 	if err != nil {
 		return err
 	}

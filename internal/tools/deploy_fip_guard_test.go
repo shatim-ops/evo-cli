@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
@@ -503,6 +504,8 @@ func TestMCPDeploy_ReconciledPendingAttemptPreviewZeroTCP22AndReadOnly(t *testin
 
 type mcpBudgetFIPCloud struct {
 	*faultCloud
+	beforeFIP         func(context.Context) error
+	vmReads, fipReads atomic.Int32
 	fipState          string
 	embeddedState     string
 	useCustomEmbed    bool
@@ -571,6 +574,7 @@ func (c *mcpBudgetFIPCloud) GetVMDetail(_ context.Context, id string) (*provisio
 	if c.vmDeleted.Load() {
 		return nil, clierrors.New(clierrors.CodeVMNotFound, "gone", "")
 	}
+	c.vmReads.Add(1)
 	embedState := c.fipState
 	if c.useCustomEmbed {
 		embedState = c.embeddedState
@@ -589,7 +593,13 @@ func (c *mcpBudgetFIPCloud) GetVMDetail(_ context.Context, id string) (*provisio
 	}, nil
 }
 
-func (c *mcpBudgetFIPCloud) GetFloatingIP(_ context.Context, _ string) (*provision.FloatingIP, error) {
+func (c *mcpBudgetFIPCloud) GetFloatingIP(ctx context.Context, _ string) (*provision.FloatingIP, error) {
+	if c.beforeFIP != nil {
+		if err := c.beforeFIP(ctx); err != nil {
+			return nil, err
+		}
+	}
+	c.fipReads.Add(1)
 	if c.inDestroy.Load() {
 		c.destroyGets.Add(1)
 	}
@@ -604,12 +614,16 @@ func (c *mcpBudgetFIPCloud) GetFloatingIP(_ context.Context, _ string) (*provisi
 
 type countingMCPDeployer struct {
 	faultDeployer
+	beforeSSH  func()
 	connects   atomic.Int32
 	uploads    atomic.Int32
 	connectErr error
 }
 
 func (d *countingMCPDeployer) Connect(ctx context.Context, host string, port int, user string, keyPEM []byte, hostKeyFP string) error {
+	if d.beforeSSH != nil {
+		d.beforeSSH()
+	}
 	d.connects.Add(1)
 	if d.connectErr != nil {
 		return d.connectErr
@@ -638,6 +652,17 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 		scaledBudget = 450 * time.Millisecond // 45s / 100
 	)
 
+	// Keep the full sequence and scaled timeouts. Only the polling and
+	// stage timers advance time here, not a loaded runner or a slow disk.
+	run := func(name string, check func(*testing.T)) {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, check) })
+	}
+	checkReads := func(t *testing.T, c *mcpBudgetFIPCloud) {
+		t.Helper()
+		if c.fipReads.Load() < 3 || c.vmReads.Load() < 3 {
+			t.Errorf("need three clean VM and IP observations, got %d and %d", c.vmReads.Load(), c.fipReads.Load())
+		}
+	}
 	runCaseWithOpts := func(t *testing.T, fipState string, useCustomEmbed bool, embeddedState string, vmIP string, unconfirmed bool) (*Registry, map[string]any, bool, *mcpBudgetFIPCloud, *countingMCPDeployer, string) {
 		t.Helper()
 		faultToolsIsolate(t)
@@ -653,7 +678,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 			ifaceID:        ifaceID,
 			ip:             ip,
 		}
-		dep := &countingMCPDeployer{}
+		dep := &countingMCPDeployer{beforeSSH: func() { checkReads(t, cloud) }}
 		timings := faultToolsTimings()
 		timings.FIPPollInterval = scaledPoll
 		timings.FIPSettleTimeout = scaledSettle
@@ -715,7 +740,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 		return ans, isErr, cloud, dep, dir
 	}
 
-	t.Run("steady_detaching_returns_definitive_api_error_partial", func(t *testing.T) {
+	run("steady_detaching_returns_definitive_api_error_partial", func(t *testing.T) {
 		ans, isErr, cloud, dep, dir := runCase(t, "detaching", "")
 		if !isErr || ans["reason"] != clierrors.CodeAPIError || ans["status"] != "partial" {
 			t.Fatalf("steady detaching MCP answer = %v (isErr=%v), want isErr=true reason=API_ERROR status=partial (not deploying loop)", ans, isErr)
@@ -734,9 +759,9 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("steady_confirmed_down_reaches_ssh_and_succeeds", func(t *testing.T) {
+	run("steady_confirmed_down_reaches_ssh_and_succeeds", func(t *testing.T) {
 		ans, isErr, cloud, dep, dir := runCase(t, "down", ip)
-		if isErr {
+		if isErr || ans["status"] != "ok" {
 			t.Fatalf("steady confirmed down MCP answer failed: %v", ans)
 		}
 		if dep.connects.Load() == 0 || dep.uploads.Load() == 0 {
@@ -760,9 +785,9 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 		if startVMIP != "" {
 			label = "populated_vm_ip"
 		}
-		t.Run("steady_confirmed_down_empty_embedded_state/"+label, func(t *testing.T) {
+		run("steady_confirmed_down_empty_embedded_state/"+label, func(t *testing.T) {
 			_, ans, isErr, cloud, dep, dir := runCaseWithOpts(t, "down", true, "", startVMIP, true)
-			if isErr {
+			if isErr || ans["status"] != "ok" {
 				t.Fatalf("steady confirmed down with empty embedded state failed: %v", ans)
 			}
 			if ans["status"] == "deploying" {
@@ -784,7 +809,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 			}
 		})
 
-		t.Run("steady_confirmed_down_clears_unconfirmed_at_ssh_step/"+label, func(t *testing.T) {
+		run("steady_confirmed_down_clears_unconfirmed_at_ssh_step/"+label, func(t *testing.T) {
 			faultToolsIsolate(t)
 			dir := t.TempDir()
 			compose := writeTestCompose(t)
@@ -799,6 +824,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 				ip:             ip,
 			}
 			dep := &countingMCPDeployer{
+				beforeSSH:  func() { checkReads(t, cloud) },
 				connectErr: clierrors.New(clierrors.CodeSSHAuthFailed, "auth refused", ""),
 			}
 			timings := faultToolsTimings()
@@ -869,7 +895,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 	}
 
 	for _, mode := range []string{"fresh", "adopt_same_vm"} {
-		t.Run("provision_steady_confirmed_down_within_call_budget/"+mode, func(t *testing.T) {
+		run("provision_steady_confirmed_down_within_call_budget/"+mode, func(t *testing.T) {
 			faultToolsIsolate(t)
 			dir := t.TempDir()
 			cloud := &mcpBudgetFIPCloud{
@@ -945,6 +971,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 			if ans["status"] != "ok" {
 				t.Fatalf("provision with steady confirmed down = %v, want status=ok (no infinite creating loop)", ans)
 			}
+			checkReads(t, cloud)
 			wantVMID := cloud.vmID
 			if ans["vm_id"] != wantVMID || ans["vm_ip"] != ip {
 				t.Fatalf("provision answer = %v, want vm_id=%s vm_ip=%s", ans, wantVMID, ip)
@@ -969,7 +996,7 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 		})
 	}
 
-	t.Run("existing_provisioned_trusted_detaching_marks_unconfirmed_and_blocks_destroy", func(t *testing.T) {
+	run("existing_provisioned_trusted_detaching_marks_unconfirmed_and_blocks_destroy", func(t *testing.T) {
 		r, ans, isErr, cloud, dep, dir := runCaseWithOpts(t, "detaching", false, "", ip, false)
 		if !isErr || ans["reason"] != clierrors.CodeAPIError || ans["status"] != "partial" {
 			t.Fatalf("detaching MCP answer = %v (isErr=%v), want isErr=true reason=API_ERROR status=partial", ans, isErr)
@@ -1000,6 +1027,35 @@ func TestMCPDeploy_SteadyDetachingAndSteadyDownWithinCallBudget(t *testing.T) {
 		}
 		if dAns["cleanup_pending"] != true {
 			t.Fatalf("destroy answer = %s, want cleanup_pending=true", dText)
+		}
+	})
+	// An actual blocked request must still be cut by the real call budget.
+	// Start the clock after setup and keep an independent outer deadline.
+	t.Run("blocked_card_read", func(t *testing.T) {
+		r := New(nil)
+		r.SetCallBudget(scaledBudget)
+		var started atomic.Bool
+		c := &mcpBudgetFIPCloud{faultCloud: &faultCloud{}, vmID: vmID, fipID: fipID, ifaceID: ifaceID, ip: ip, fipState: "down"}
+		dep := &countingMCPDeployer{}
+		e := engine.Engine{Cloud: c, Deployer: dep, Auth: staticToken{}, Timings: faultToolsTimings(), Printer: output.NewWithWriter(&bytes.Buffer{}, output.ModeText, false)}
+		rec := &state.DeploymentRecord{VMID: vmID, FloatingIPID: fipID, FloatingIPUnconfirmed: true}
+		watch, stop := context.WithTimeout(t.Context(), scaledBudget+readsPastBudget)
+		defer stop()
+		call := r.withCallStart(watch)
+		until := call.Value(callUntilKey{}).(time.Time)
+		c.beforeFIP = func(ctx context.Context) error {
+			started.Store(true)
+			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(until) {
+				t.Errorf("card read deadline %v, want %v", deadline, until)
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		ctx, cancel := callEndCtx(call)
+		defer cancel()
+		err := e.VerifyDeployFloatingIP(ctx, rec)
+		if !started.Load() || !errors.Is(err, context.DeadlineExceeded) || watch.Err() != nil || dep.connects.Load() != 0 || dep.uploads.Load() != 0 {
+			t.Fatalf("read started %v, result %v, caller %v, SSH %d/%d", started.Load(), err, watch.Err(), dep.connects.Load(), dep.uploads.Load())
 		}
 	})
 }

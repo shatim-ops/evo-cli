@@ -118,6 +118,28 @@ func (s *Registry) handleLbOperation(ctx context.Context, args map[string]any) (
 	return s.operation(ctx, "lb_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
 }
 
+// Both NLB create methods can return a completed operation immediately.
+// Retain the operation and resource IDs if the service reports failure.
+func (s *Registry) nlbCreateResult(ctx context.Context, op *nlb.Operation, out map[string]any, field string) (string, bool) {
+	out["operation_id"] = op.ID
+	if id, ok := validCloudID(op.ResourceID); ok {
+		out[field] = id
+	}
+	if op.Done && op.Error != nil {
+		if _, _, failed := opFailure(opToMap(op)["error"]); failed {
+			fields := map[string]any{"operation_id": op.ID, "done": true}
+			if id, ok := out[field]; ok {
+				fields[field] = id
+			}
+			return errAnswer(clierrors.New(clierrors.CodeAPIError,
+				i18n.T("The load balancer service reported a failed create operation.", "Сервис балансировки нагрузки сообщил об ошибке создания."),
+				i18n.T("Check the operation before retrying.", "Проверьте операцию перед повторной попыткой.")), fields), true
+		}
+	}
+	s.goingOn(ctx, out, "lb_operation", op.ID, stringArg(out, field), nil)
+	return toJSON(out), false
+}
+
 // --- Target groups ---
 
 func (s *Registry) handleTgList(ctx context.Context, args map[string]any) (string, bool) {
@@ -243,7 +265,7 @@ func (s *Registry) planTgCreate(ctx context.Context, args map[string]any) (*Plan
 	ifaceTypes := map[string]any{}
 	for i, sp := range specs {
 		vmid, _ := sp["id"].(string)
-		det, e := eng.Cloud.GetVMDetail(ctx, vmid)
+		det, e := vmDetailForChange(ctx, eng, vmid)
 		if e != nil {
 			return nil, fmt.Errorf(i18n.T("resolve interface for vm %s: %w", "разрешение интерфейса ВМ %s: %w"), quoteCloud(vmid), e)
 		}
@@ -282,13 +304,9 @@ func (s *Registry) planTgCreate(ctx context.Context, args map[string]any) (*Plan
 			}
 			return lostCreate(ctx, "tg_create", list, i18n.T("target group", "целевая группа"), name, nil, "tg_list", fmt.Errorf(i18n.T("create target group: %w", "создание целевой группы: %w"), err))
 		}
-		out := map[string]any{"status": "creating", "operation_id": op.ID, "note": i18n.T("Async — poll lb_operation(operation_id) until done=true; then tg_list for the id.",
+		out := map[string]any{"status": "creating", "note": i18n.T("Async — poll lb_operation(operation_id) until done=true; then tg_list for the id.",
 			"Асинхронно — опрашивайте evo lb operation <operation_id> до done=true; затем id покажет evo tg list.")}
-		if op.ResourceID != "" {
-			out["tg_id"] = op.ResourceID
-		}
-		s.goingOn(ctx, out, "lb_operation", op.ID, op.ResourceID, nil)
-		return toJSON(out), false
+		return s.nlbCreateResult(ctx, op, out, "tg_id")
 	}}, nil
 }
 
@@ -446,15 +464,11 @@ func (s *Registry) planLbCreate(ctx context.Context, args map[string]any) (*Plan
 			}
 			return lostCreate(ctx, "lb_create", list, i18n.T("load balancer", "балансировщик"), name, willCreate, "lb_get id", fmt.Errorf(i18n.T("create load balancer: %w", "создание балансировщика: %w"), err))
 		}
-		out := map[string]any{"status": "creating", "operation_id": op.ID, "created": willCreate, "note": i18n.T("Async — poll lb_operation(operation_id) until done=true; then lb_get for the external IP + status RUNNING.",
+		out := map[string]any{"status": "creating", "created": willCreate, "note": i18n.T("Async — poll lb_operation(operation_id) until done=true; then lb_get for the external IP + status RUNNING.",
 			"Асинхронно — опрашивайте evo lb operation <operation_id> до done=true; затем внешний IP и статус RUNNING покажет evo lb get.")}
 		// The balancer's id is in the create's answer: named at once (fault
 		// matrix, process audit 1.2.1; as pg_create, N-07).
-		if op.ResourceID != "" {
-			out["lb_id"] = op.ResourceID
-		}
-		s.goingOn(ctx, out, "lb_operation", op.ID, op.ResourceID, nil)
-		return toJSON(out), false
+		return s.nlbCreateResult(ctx, op, out, "lb_id")
 	}}, nil
 }
 

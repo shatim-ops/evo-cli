@@ -251,3 +251,38 @@ func FuzzBuildToolArgs(f *testing.F) {
 		}
 	})
 }
+
+func TestBuildToolArgs_PreviewToken(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "args.json")
+	const data = `{"preview_token":"opaque"}`
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"deploy_apply", "provision"} {
+		tl := lookup(t, name)
+		for _, src := range []struct {
+			file, raw string
+			pairs     []string
+		}{
+			{file, "", nil}, {"", data, nil}, {"", "", []string{"preview_token=opaque"}},
+		} {
+			if name == "deploy_apply" {
+				src.pairs = append(src.pairs, "plan_id=plan-0123456789ab")
+			}
+			args, err := buildToolArgs(tl, src.file, src.raw, src.pairs)
+			if err != nil || args["preview_token"] != "opaque" {
+				t.Errorf("%s: token not accepted: %v", name, err)
+			}
+		}
+	}
+	for _, raw := range []string{`{"preview_token":42}`, `{"preview_token_suffix":"x"}`, `{"confirmed":true}`} {
+		if _, err := buildToolArgs(lookup(t, "provision"), "", raw, nil); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	setupCLI(t)
+	code, _, stderr := runCLI(t, "", "tools", "call", "provision", "--arg", "preview_token=first", "--confirm-preview", "second", "--json", "--yes")
+	if code != 1 || !strings.Contains(stderr, "--confirm-preview") || !strings.Contains(stderr, "preview_token") {
+		t.Errorf("conflicting sources: exit %d: %s", code, stderr)
+	}
+}

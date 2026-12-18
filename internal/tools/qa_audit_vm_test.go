@@ -60,7 +60,7 @@ func (*fipAttachFailsCloud) GetFloatingIP(context.Context, string) (*provision.F
 	return &provision.FloatingIP{ID: "fip-boot", IPAddress: "203.0.113.9", State: "available"}, nil
 }
 func (*fipAttachFailsCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true}}}, nil
+	return &provision.VMDetail{ID: "vm-made", Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true}}}, nil
 }
 func (*fipAttachFailsCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
 	return nil, &provision.StatusError{Status: 422, Body: "interface_can_not_be_changed"}

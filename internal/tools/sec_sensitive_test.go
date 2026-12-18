@@ -88,6 +88,9 @@ func TestUntrustedOutputNote(t *testing.T) {
 		if has := strings.HasSuffix(tl.Description, " "+untrustedOutputNote); has != tl.UntrustedOutput {
 			t.Errorf("%s: note=%v, UntrustedOutput=%v", tl.Name, has, tl.UntrustedOutput)
 		}
+		if has := strings.HasSuffix(tl.DescriptionRU, " "+untrustedOutputNoteRU); has != tl.UntrustedOutput {
+			t.Errorf("%s: Russian warning=%v, UntrustedOutput=%v", tl.Name, has, tl.UntrustedOutput)
+		}
 		if n := strings.Count(tl.Description, untrustedOutputNote); n > 1 {
 			t.Errorf("%s: the note %d times", tl.Name, n)
 		}

@@ -171,6 +171,7 @@ func renderHistory(p *output.Printer, w io.Writer, reg *tools.Registry, text str
 
 // manualCloseSupported is overridden in tests to exercise unsupported platforms
 // without skipping the real Windows implementation on Windows.
+var applyManualDecision = (*intent.ManualSnapshot).Apply
 var manualCloseSupported = intent.ManualCloseSupported
 
 // manualPromptWriter returns the writer for the mandatory preview, warning, and
@@ -292,7 +293,7 @@ func newIntentCmd() *cobra.Command {
 					"",
 				)
 			}
-			if err := s.Apply(load); err != nil {
+			if err := applyManualDecision(s, cmd.Context(), load); err != nil {
 				return err
 			}
 			fmt.Fprintln(os.Stderr, i18n.T("Local review closed. The cloud outcome is unknown.", "Локальный разбор закрыт. Облачный исход неизвестен."))

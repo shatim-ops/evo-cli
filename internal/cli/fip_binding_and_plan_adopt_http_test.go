@@ -162,6 +162,7 @@ func (rt *httpBindingRoundTripper) assertZeroMutations(t *testing.T, label strin
 
 func installHTTPRoundTripper(t *testing.T, rt http.RoundTripper) {
 	t.Helper()
+	stoppedClock(t)
 	adapter := provision.NewCloudRuAdapter(&http.Client{Transport: rt}, "https://compute.fixture.invalid")
 	base := toolEngine
 	toolEngine = func(over map[string]any) (*engine.Engine, error) {

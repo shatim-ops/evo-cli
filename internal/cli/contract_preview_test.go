@@ -672,22 +672,25 @@ type parityMCP struct {
 	http, export *httptest.Server
 }
 
-func parityServers(t *testing.T) parityMCP {
-	t.Helper()
+// newParityServer builds a fresh stdio server with its own registry and
+// consent state. Only HTTP tests need a listener and sessions.
+func newParityServer() *mcp.Server {
 	factory := func(o map[string]any) (*engine.Engine, error) {
 		if o == nil {
 			o = map[string]any{}
 		}
 		return toolEngine(o)
 	}
-	newServer := func() *mcp.Server {
-		s := mcp.New(factory, "test")
-		declareStateDir(s)
-		return s
-	}
+	s := mcp.New(factory, "test")
+	declareStateDir(s)
+	return s
+}
+
+func parityServers(t *testing.T) parityMCP {
+	t.Helper()
 	serve := func(opts mcp.HTTPOptions) *httptest.Server {
 		opts.BearerToken = "parity-token"
-		h := mcp.NewHTTPHandler(newServer(), opts)
+		h := mcp.NewHTTPHandler(newParityServer(), opts)
 		ts := httptest.NewServer(h)
 		t.Cleanup(func() {
 			h.Close()
@@ -695,7 +698,7 @@ func parityServers(t *testing.T) parityMCP {
 		})
 		return ts
 	}
-	return parityMCP{stdio: newServer(), http: serve(mcp.HTTPOptions{}),
+	return parityMCP{stdio: newParityServer(), http: serve(mcp.HTTPOptions{}),
 		export: serve(mcp.HTTPOptions{AllowSecretExport: true})}
 }
 

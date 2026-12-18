@@ -164,11 +164,9 @@ func hasWriteFlag(e ast.Expr) bool {
 // file», is declared here with its reason.
 var readsBeforeWrite = map[string]directWrite{
 	"internal/auth/cache.go\tFileCache.Load":            {1, "the token cache: parsed as JSON with this key's key_id, else a miss; what Store writes is a new token, not what was read"},
-	"internal/cli/agent.go\treadUserFile":               {1, "a client's file in the home directory: Lstat refuses a symlink and a non-regular file before the read"},
 	"internal/cli/tools.go\tbuildToolArgs":              {1, "--args-file the person names: input, parsed as JSON arguments, not a file of evo written back"},
 	"internal/cli/trees.go\treadArgFile":                {1, "a file argument the person names: input of the command, not a file of evo written back"},
 	"internal/cli/trees.go\tsecretRef.readRaw":          {1, "a secret file the person names (--password-file and the like): input, not a file of evo written back"},
-	"internal/config/profile.go\treadYAML":              {1, "settings and credentials in the configuration directory of the home, not of a project: parsed into the profile structure, a target that is not one is an error"},
 	"internal/state/state.go\tRead":                     {1, "checkPlace refuses a symlink and a non-regular file by Lstat before the read; parsed as JSON of the state, else STATE_CORRUPTED"},
 	"internal/cli/main.go\treadKeyFile":                 {1, "the SSH key: Lstat «a regular file», then os.SameFile of the file opened — OpenNoFollow's check, with the error of the key"},
 	"internal/config/profile.go\tMigrateLegacyDir":      {1, "the legacy directory in the home directory: Lstat refuses a non-regular file; copied to another file of the new directory"},
@@ -190,10 +188,9 @@ type fileOp struct {
 // os.ReadFile and wrote it back with WriteFileAtomic — a symlink to a
 // private key committed to a repository made the key a file of the
 // project. A read by path that a function of its package reaches together
-// with a write (readUserFile and agentChange.write; readYAML and
-// SaveProfile) goes through the helper or is declared with its reason; a
-// new one fails the build, and so does a line whose place is gone. A read
-// and a write in different packages are not seen.
+// with a write (readYAML and SaveProfile) goes through the helper or is
+// declared with its reason. A new one fails the build, and so does a line
+// whose place is gone. A read and a write in different packages are not seen.
 func TestWrites_NoReadThroughALinkBeforeAWrite(t *testing.T) {
 	root := filepath.Join("..", "..")
 	// package directory → function name → what it does

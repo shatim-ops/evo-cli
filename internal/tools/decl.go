@@ -403,7 +403,7 @@ var decls = map[string]Decl{
 	"k8s_nodepool_scale": {Destructive: true, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}}, NoCompletion: map[string]string{"nodepool_id": noCompleteK8sNodePool}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "details"}}},
 	// Irreversible node-pool version upgrade; cloud names, versions,
 	// statuses, phases and operation_id are untrusted data.
-	"k8s_nodepool_upgrade": {Destructive: true, Irreversible: true, ValidateArgs: validateK8sNodePoolUpgradeArgs, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}, {name: "preview_id", why: "one-use consent token bound to the current session and transition preview, not a cloud resource"}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project", "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "cluster_id", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
+	"k8s_nodepool_upgrade": {Destructive: true, Irreversible: true, ValidateArgs: validateK8sNodePoolUpgradeArgs, ReserveTarget: k8sUpgradeReserve, RetryReview: k8sUpgradeReview, IDArgs: []idArg{{name: "nodepool_id", kind: kindK8sNodePool, target: true}, {name: "preview_id", why: "one-use consent token bound to the current session and transition preview, not a cloud resource"}}, NoCompletion: map[string]string{"nodepool_id": "node pools are listed per cluster (cluster_id), not across the project", "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"}, Untrusted: untrustedAnswer{fields: []string{"preview", "name", "nodepool_id", "cluster_id", "cluster_name", "operation_id", "version", "from_version", "state", "phase", "details", "available_versions"}, workload: true}},
 	// The cluster of the pool by its name, in the preview of the delete;
 	// the name of the pool, in the target (FB19I-9); its status in a
 	// refusal.
@@ -469,7 +469,7 @@ var decls = map[string]Decl{
 	"agent_skill":          {Group: "auth", AlwaysListed: "the card of a group is read by the agent that works with that group, whichever groups the server serves"},
 	// The roles of the key, as IAM names them: anyone who may create a
 	// custom role in the organization names it (A0-2).
-	"whoami":              {Group: "auth", Untrusted: untrustedAnswer{fields: []string{"roles", "roles_note", "key_term_note"}}},
+	"whoami":              {Group: "auth", Untrusted: untrustedAnswer{fields: []string{"roles", "roles_note", "key_term_note", "key_expires_at"}}},
 	"doctor":              {Group: "auth", Untrusted: untrustedAnswer{fields: []string{"checks"}}},
 	"history":             {Group: "auth", AlwaysListed: "what evo changed is the inventory of every group: the cleanup of any group reads it, whichever groups the server serves", IDArgs: []idArg{{name: "project_id", why: whyProjectArg}}, Untrusted: untrustedAnswer{fields: []string{"lines", "live", "would_close"}, workload: true}},
 	"release_floating_ip": {Group: "vpc", RequiredOneOf: [][]string{{"id", "ip_address"}}, TrimSelectors: []string{"id", "ip_address"}, Destructive: true, Delete: deleteTarget{arg: "id", what: "floating IP", whRU: "floating IP"}, IDArgs: []idArg{{name: "id", kind: kindFIP, target: true}}, Untrusted: untrustedAnswer{fields: []string{"resource_status", "id", "ip_address", "released", "target", "message"}}},
@@ -544,7 +544,7 @@ var decls = map[string]Decl{
 	"secret_value":      {Project: true, Sensitive: true},
 	// Secret Manager: the create carries projectId.
 	// An existing path is refused: D49.
-	"secret_create":      {Choice: []string{"kms_key_id"}, Project: true, Created: created{arg: "path", lost: "secret_id", list: "secret_list", field: "secrets", delete: "secret_delete"}, CreateName: createName{args: []string{"path"}, what: "secret", whRU: "секрет"}, IDArgs: []idArg{{name: "kms_key_id", why: whyReference}}, NoCompletion: map[string]string{"path": "the path of a new secret: an existing one is refused", "kms_key_id": noCompleteNoList}},
+	"secret_create":      {Untrusted: untrustedAnswer{fields: []string{"secret"}}, Choice: []string{"kms_key_id"}, Project: true, Created: created{arg: "path", lost: "secret_id", list: "secret_list", field: "secrets", delete: "secret_delete"}, CreateName: createName{args: []string{"path"}, what: "secret", whRU: "секрет"}, IDArgs: []idArg{{name: "kms_key_id", why: whyReference}}, NoCompletion: map[string]string{"path": "the path of a new secret: an existing one is refused", "kms_key_id": noCompleteNoList}},
 	"secret_add_version": {Project: true, Created: created{none: "a version of a secret that is already there; it goes with the secret"}, Nameless: "a version of a secret that is there", Untrusted: untrustedAnswer{fields: []string{"version"}}},
 	"secret_delete":      {Project: true, Delete: deleteTarget{arg: "path", what: "secret", whRU: "секрет"}},
 	"ar_list":            {Project: true, Untrusted: untrustedAnswer{fields: []string{"registries"}}},
@@ -576,6 +576,7 @@ var decls = map[string]Decl{
 	// The body of the service as it has it; key_format is evo's (#2378).
 	"cert_private_key": {Sensitive: true, IDArgs: []idArg{{name: "certificate_id", kind: kindCert, target: true}, {name: "version_id", why: whyInParent}}, NoCompletion: map[string]string{"version_id": "cert_versions requires certificate_id, which Tab has no value for"}, Untrusted: untrustedAnswer{whole: true, own: []string{"key_format"}}},
 	"cert_operation":   {IDArgs: []idArg{{name: "operation_id", kind: kindOperation}}, NoCompletion: map[string]string{"operation_id": noCompleteOperation}, Untrusted: untrustedAnswer{fields: []string{"error"}, whole: true, own: opOwnFields}},
+	"s3_buckets":       {Untrusted: untrustedAnswer{fields: []string{"buckets"}}},
 	// The keys of a bucket: whoever wrote an object named it (Astra, #1804).
 	"s3_ls": {Untrusted: untrustedAnswer{fields: []string{"objects"}}},
 	// An object of S3: anyone with write access to the bucket wrote it, and

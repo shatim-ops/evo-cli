@@ -159,10 +159,24 @@ func IsVMIDMismatch(err error) bool {
 	return ok
 }
 
-// ValidateVMID checks both forms of the Compute VM response. A partial
-// response can omit the ID, but must never identify a different VM.
+// MissingVMID treats an unidentified card as a terminal mismatch, including
+// during a polling loop.
+func MissingVMID(requested string) error {
+	return &VMIDMismatchError{
+		Requested: requested,
+		err: clierrors.New(clierrors.CodeAPIError,
+			i18n.T("The VM card did not identify the requested VM.", "В карточке ВМ нет запрошенного ID."),
+			hintUnexpectedFormat()),
+	}
+}
+
+// ValidateVMID requires both forms of the Compute VM response to identify
+// the requested VM before any field on the card can be used.
 func ValidateVMID(id, requested string) error {
-	if id == "" || projectscope.SameResourceID(id, requested) {
+	if strings.TrimSpace(id) == "" {
+		return MissingVMID(requested)
+	}
+	if projectscope.SameExactID(id, requested) {
 		return nil
 	}
 	return &VMIDMismatchError{
@@ -758,6 +772,10 @@ func (a *CloudRuAdapter) doWithRetry(ctx context.Context, method, path string, b
 
 // verifyMissing is set by callers that use a 404 as proof of absence.
 func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string, body []byte, verifyMissing func(*http.Request, *http.Response) error) (*http.Response, error) {
+	return a.computeRequestWithPolicy(ctx, method, path, body, verifyMissing, computeRetry)
+}
+
+func (a *CloudRuAdapter) computeRequestWithPolicy(ctx context.Context, method, path string, body []byte, verifyMissing func(*http.Request, *http.Response) error, policy httpretry.Policy) (*http.Response, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -777,7 +795,7 @@ func (a *CloudRuAdapter) computeRequest(ctx context.Context, method, path string
 	}
 
 	client := *a.client
-	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: computeRetry}
+	client.Transport = &httpretry.Transport{Base: a.client.Transport, Backoff: a.firstBackoff(), Policy: policy}
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {

@@ -8,8 +8,10 @@ import (
 	"context"
 	stderrors "errors"
 	"io"
+	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -180,6 +182,21 @@ func TestBearerTokenWarning(t *testing.T) {
 		// the length.
 		if c.warn && (!strings.Contains(w, "32") || !strings.Contains(w, "MCP_BEARER_TOKEN") || !strings.Contains(w, "guess")) {
 			t.Errorf("len %d: %q", len(c.token), w)
+		}
+	}
+}
+
+func TestMCPRejectsDryRun(t *testing.T) {
+	setupCLI(t)
+	var requests atomic.Int64
+	installHTTPRoundTripper(t, cfgRTFunc(func(*http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return nil, stderrors.New("unexpected request")
+	}))
+	for _, args := range [][]string{{"mcp", "--dry-run"}, {"--dry-run", "mcp", "--http", "127.0.0.1:0", "--read-only", "--json"}} {
+		code, out, diag := runCLI(t, "", args...)
+		if code != 1 || out != "" || !strings.Contains(diag, "--read-only") || !strings.Contains(diag, "--dry-run") || hasCyrillic(diag) || requests.Load() != 0 || args[0] == "--dry-run" && !strings.Contains(diag, "USAGE") {
+			t.Errorf("%v: exit %d, requests %d, output %q, diagnostic %q", args, code, requests.Load(), out, diag)
 		}
 	}
 }

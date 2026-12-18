@@ -249,7 +249,7 @@ func TestDeploy_NoExplicitPrimaryAndAuthFailure_CLIAndMCP(t *testing.T) {
 			}
 
 			// MCP deploy (preview and confirmed)
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			var previewToken string
 			for _, confirmed := range []bool{false, true} {
 				resetState()
@@ -396,7 +396,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 
 			// Step 1: create VM with wait=false -> returns status=creating, saves plan.Continuation.
 			i18n.SetLang(i18n.EN)
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, "wait": false})
 			reply, _ := roDecode(t, raw)
 			first := parseObject(reply.text)
@@ -557,7 +557,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 		}
 
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 		reply, _ := roDecode(t, raw)
 		got := parseObject(reply.text)
@@ -630,7 +630,7 @@ func TestDeployApply_ContinueOwnVMAfterStateDeleted_CLIAndMCP(t *testing.T) {
 		}
 
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		// Even if a caller first calls preview with the foreign vm_id, preview must
 		// NOT grant CreatedByPlan; confirmed apply must still refuse with USAGE.
 		_ = stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": foreignVM, "confirmed": false})
@@ -746,7 +746,7 @@ func TestDeploy_SavedPlanEmptyListBlocksDuplicate_CLIAndMCP(t *testing.T) {
 			}
 
 			// MCP deploy (preview and confirmed) must both refuse with top-level vm_id in _untrusted.
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			for _, confirmed := range []bool{false, true} {
 				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
 				reply, _ := roDecode(t, raw)
@@ -823,7 +823,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			t.Fatal(err)
 		}
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		raw := stdioRaw(t, srv, "deploy", map[string]any{"compose_file": "missing-compose.yml", "confirmed": true})
 		assertEarlyVMID(t, "deploy compose_not_found", raw, clerrors.CodeComposeNotFound, vmUUID)
 	})
@@ -849,7 +849,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			return world(r)
 		}
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 		assertEarlyVMID(t, "deploy_apply list 403", raw, clerrors.CodeAuthFailed, vmUUID)
 	})
@@ -875,7 +875,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			return world(r)
 		}
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
 		assertEarlyVMID(t, "deploy_apply empty list", raw, clerrors.CodeVMNotFound, vmUUID)
 	})
@@ -894,7 +894,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			return world(r)
 		}
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		for _, confirmed := range []bool{false, true} {
 			raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": vmUUID, "confirmed": confirmed})
 			assertEarlyVMID(t, "deploy_apply explicit vm_id card 403", raw, clerrors.CodeAuthFailed, vmUUID)
@@ -920,7 +920,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			return world(r)
 		}
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": vmUUID, "confirmed": true})
 		assertEarlyVMID(t, "deploy_apply explicit vm_id list 403", raw, clerrors.CodeAuthFailed, vmUUID)
 	})
@@ -944,7 +944,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 			return world(r)
 		}
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 
 		// 6a: foreign VM with same name (no explicit vm_id).
 		rawForeign := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true})
@@ -1094,7 +1094,7 @@ func TestDeployAndDeployApply_EarlyErrorsTopLevelVMID_MCPAndAllowProject(t *test
 		t.Cleanup(func() { toolEngine = prevEngine })
 
 		i18n.SetLang(i18n.EN)
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		for _, confirmed := range []bool{false, true} {
 			raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
 			assertEarlyVMID(t, "deploy without state + IAM 401", raw, clerrors.CodeAuthFailed, vmUUID)
@@ -1238,7 +1238,7 @@ func TestDeployApply_ConfirmedOwnVMCannotBeOverwrittenByPreview(t *testing.T) {
 
 	// 1. MCP preview with a different UUID B must be rejected with USAGE and leave disk intact.
 	i18n.SetLang(i18n.EN)
-	srv := parityServers(t).stdio
+	srv := newParityServer()
 	raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "vm_id": vmB, "confirmed": false})
 	reply, _ := roDecode(t, raw)
 	got := parseObject(reply.text)
@@ -1385,7 +1385,7 @@ func TestDeploy_UnreadableOrCorruptPlanFileBlocksDuplicate_CLIAndMCP(t *testing.
 			}
 
 			// 2. Standard MCP deploy (preview and confirmed) must refuse with STATE_CORRUPTED.
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			for _, confirmed := range []bool{false, true} {
 				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": confirmed})
 				reply, _ := roDecode(t, raw)
@@ -1573,7 +1573,7 @@ func TestDeployApply_PlanFileErrors_ClassificationAndParity(t *testing.T) {
 					}
 
 					// 2. Standard MCP deploy_apply (confirmed=false and confirmed=true)
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					for _, confirmed := range []bool{false, true} {
 						args := map[string]any{"plan_id": planID, "confirmed": confirmed}
 						if withVMID {
@@ -1658,7 +1658,7 @@ func TestDeployApply_PlanFileErrors_ClassificationAndParity(t *testing.T) {
 			return world(r)
 		}
 
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		// Missing plan file -> NOT_FOUND on CLI and MCP
 		newProcess()
 		code, stdout, stderr := runCLI(t, "", "deploy", "apply", planID, "--yes", "--json")
@@ -1873,7 +1873,7 @@ func TestDeploy_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 				}
 
 				// 2. MCP deploy (preview when VMIP is set + confirmed always)
-				srv := parityServers(t).stdio
+				srv := newParityServer()
 				mcpCalls := []bool{true}
 				if st.vmIP != "" {
 					mcpCalls = []bool{false, true}
@@ -2090,7 +2090,7 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 			bc.breakState(t, state.DefaultPath(dir))
 
 			// 1. Standard MCP deploy_apply: preview, wait=true, wait=false, and explicit vm_id.
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			mcpCases := []map[string]any{
 				{"plan_id": planID, "confirmed": false},
 				{"plan_id": planID, "confirmed": true, "wait": true},
@@ -2189,7 +2189,7 @@ func TestDeployApply_CorruptOrUnreadableState_RefusesBeforeIAMAndCompute(t *test
 			w, c := setupWorld(t)
 			saveTestDeployPlan(t, w.dir, planID, time.Now().Add(time.Hour))
 			resetState(w.dir)
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			raw := stdioRaw(t, srv, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, "wait": false})
 			reply, _ := roDecode(t, raw)
 			got := parseObject(reply.text)
@@ -2400,6 +2400,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 						var mu sync.Mutex
 						vmExists := false
 						vmState := "running"
+						seedReads := 0
 						inVMDetail := false
 						tcp22, sshConnects, fipCreates, sgRuleLists, sgRuleCreates, detailCalls := 0, 0, 0, 0, 0, 0
 						var createdForIfaces []string
@@ -2488,6 +2489,9 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 								case r.Method == http.MethodGet && r.URL.Path == "/api/v1/vms/"+vmUUID:
 									mu.Lock()
 									st := vmState
+									if st == "creating" {
+										seedReads++
+									}
 									failDetail := pc.detailErr && inVMDetail
 									if st == "running" && !pc.detailErr && !pc.nilDetail {
 										detailCalls++
@@ -2532,7 +2536,7 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 							return world(r)
 						}
 
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						if flow == "continue" {
 							// First call creates the VM with wait=false while still creating,
 							// recording state.json and plan continuation; then VM becomes running.
@@ -2551,7 +2555,11 @@ func TestDeployApply_PrimaryInterfaceInvariantMatrix_CLIAndMCP(t *testing.T) {
 							}
 							mu.Lock()
 							vmState = "running"
+							reads := seedReads
 							mu.Unlock()
+							if reads != 0 {
+								t.Fatalf("wait=false read the creating VM %d times", reads)
+							}
 						}
 
 						switch caller {
@@ -2916,7 +2924,7 @@ func TestDeployApply_PublicRecordedFIP_UnavailablePrimary_CLIAndMCP(t *testing.T
 					return world(r)
 				}
 
-				srv := parityServers(t).stdio
+				srv := newParityServer()
 				switch caller {
 				case "mcp_wait_true", "mcp_wait_false":
 					raw := stdioRaw(t, srv, "deploy_apply", map[string]any{
@@ -3158,7 +3166,7 @@ func TestLogsAndVerify_AmbiguousPrimaryInterface_CLIAndMCP(t *testing.T) {
 			}
 
 			// 1. MCP logs
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			raw := stdioRaw(t, srv, "logs", map[string]any{"tail": 10})
 			reply, _ := roDecode(t, raw)
 			if !tc.wantOK {
@@ -3421,7 +3429,7 @@ func TestDeployApply_PrimaryVsFIPConflictOrdering_CLIAndMCP(t *testing.T) {
 						return world(r)
 					}
 
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					switch caller {
 					case "mcp_wait_true", "mcp_wait_false":
 						raw := stdioRaw(t, srv, "deploy_apply", map[string]any{
@@ -3707,7 +3715,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 				return world(r)
 			}
 
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			runOnce := func() (cliCode int, cliOut, cliErr string, mcpReply roAnswer, mcpObj map[string]any) {
 				if sc.caller == "cli" {
 					args := []string{"deploy", "apply", planID}
@@ -3866,7 +3874,7 @@ func TestDeployApply_ContinuationFirstCardRead500_PartialAndRecovery_CLIAndMCP(t
 			return world(r)
 		}
 
-		srv := parityServers(t).stdio
+		srv := newParityServer()
 		raw := stdioRaw(t, srv, "deploy_apply", map[string]any{
 			"plan_id":   planID,
 			"vm_id":     vmUUID,
@@ -4038,7 +4046,7 @@ func TestDeployApplyThenDestroy_UnconfirmedFIPBlocksDelete_CLIAndMCP(t *testing.
 					return world(r)
 				}
 
-				srv := parityServers(t).stdio
+				srv := newParityServer()
 				runApply := func(step string) {
 					if surface == "cli" {
 						newProcess()
@@ -4274,7 +4282,7 @@ func TestTargetedDestroy_UnconfirmedFIPAfterDeployAndProvisionBlocksDelete_CLIAn
 					return world(r)
 				}
 
-				srv := parityServers(t).stdio
+				srv := newParityServer()
 				// 1. Trigger API_ERROR/partial leaving FloatingIPUnconfirmed=true and VMIP="".
 				if origin == "deploy" {
 					if surface == "cli" {
@@ -4479,7 +4487,7 @@ func TestTargetedDestroy_DeployApplyExternalIPFalseKeepsExternalFIP_CLIAndMCP(t 
 					return world(r)
 				}
 
-				srv := parityServers(t).stdio
+				srv := newParityServer()
 
 				// 1. deploy_apply(wait=false) with external_ip=false -> 0 POST FIP.
 				if surface == "cli" {
@@ -4729,7 +4737,7 @@ func TestProvision_FIPConfirmationErrorsUnifiedAPIError_CLIAndMCP(t *testing.T) 
 						t.Fatalf("%s/cli_json leaked vm_list: %s", scenario, stderr)
 					}
 				case "mcp":
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-fip-check", "image": imageID, "confirmed": true})
 					reply, _ := roDecode(t, raw)
 					obj := parseObject(reply.text)
@@ -4950,7 +4958,7 @@ func TestTargetedDestroyPreview_UnconfirmedFIPHonestPreview_CLIAndMCP(t *testing
 							return world(r)
 						}
 
-						srv := parityServers(t).stdio
+						srv := newParityServer()
 						// 1. Produce partial record with FloatingIPUnconfirmed=true and VMIP="".
 						if origin == "deploy" {
 							newProcess()
@@ -5195,7 +5203,7 @@ func TestProvision_VMFailedWithBootFIP_HonestWording_CLIAndMCP(t *testing.T) {
 					}
 					fullText = stdout + "\n" + stderr
 				case "mcp":
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					raw := stdioRaw(t, srv, "provision", map[string]any{"name": "web-fail", "image": imageID, "confirmed": true})
 					reply, _ := roDecode(t, raw)
 					obj := parseObject(reply.text)
@@ -5379,7 +5387,7 @@ func TestCLI_PendingOperationNoticeUsesCLICommandsAndNoDoubleDot(t *testing.T) {
 			}
 
 			// 4. MCP surface preserves MCP tool names ("vm_list", "provision").
-			srv := parityServers(t).stdio
+			srv := newParityServer()
 			rawMCP := stdioRaw(t, srv, "vm_list", map[string]any{})
 			replyMCP, _ := roDecode(t, rawMCP)
 			if !strings.Contains(replyMCP.text, "pending_operations") ||
@@ -5603,7 +5611,7 @@ func TestDeploy_NeutralNoPublicIPWordingOnVerificationCause_CLIAndMCP(t *testing
 				setupWorld(t)
 				t.Setenv("EVO_LANG", i18n.EN)
 				i18n.SetLang(i18n.EN)
-				srv := parityServers(t).stdio
+				srv := newParityServer()
 				raw := stdioRaw(t, srv, "deploy", map[string]any{"confirmed": true})
 				reply, _ := roDecode(t, raw)
 				got := parseObject(reply.text)

@@ -50,6 +50,9 @@ func TestWhoami_KeyTerm(t *testing.T) {
 	} {
 		w := &rolesWorld{perms: `[]`, keys: c.keys}
 		m := whoami(t, rolesRegistry(t, w, rolesProject, subToken{"sa-1"}))
+		if !strings.Contains(toJSON(m["_untrusted"]), `"key_expires_at"`) {
+			t.Errorf("%s: key expiry is missing from _untrusted", name)
+		}
 		if m["key_expires_at"] != c.want || (m["key_expires_soon"] == true) != c.soon {
 			t.Errorf("%s: key_expires_at %v, soon %v; want %s, %v", name, m["key_expires_at"], m["key_expires_soon"], c.want, c.soon)
 		}

@@ -54,7 +54,7 @@ func TestD13_TargetedDestroyPortRulesInHumanPreview(t *testing.T) {
 	}
 	want := []string{`delete rule "rule-80" (port 80) in security group "` + sg + `"`,
 		`keep port 443 in security group "` + sg + `" (still needed by deployment "other")`}
-	server := parityServers(t).stdio
+	server := newParityServer()
 	deploy := stdioDetails(t, server, "deploy", map[string]any{})
 	ports, ok := deploy["port_rules"].(map[string]any)
 	if !ok || ports["status"] == nil || ports["source"] == nil || ports["rules"] == nil || ports["lines"] == nil {
@@ -117,7 +117,7 @@ func TestD6_D13_D14_DeployPortPlanAcrossCLIAndMCP(t *testing.T) {
 		return e, err
 	}
 	t.Cleanup(func() { toolEngine = original })
-	mcp := stdioDetails(t, parityServers(t).stdio, "deploy", map[string]any{})
+	mcp := stdioDetails(t, newParityServer(), "deploy", map[string]any{})
 	p, ok := mcp["port_rules"].(map[string]any)
 	want := []any{map[string]any{"port": "80/tcp", "action": "reuse", "destroy_action": "keep"}, map[string]any{"port": "443/tcp", "action": "create"}}
 	if !ok || reads.Load() != 1 || !reflect.DeepEqual(p["rules"], want) || p["status"] != "checked" || p["source"] != "0.0.0.0/0" ||

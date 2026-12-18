@@ -109,7 +109,7 @@ func kubeWorld(t *testing.T, body string) *Registry {
 // budgetComputeRegistry is the compute fault world with the production
 // intervals of engine.Timings: in the slow world a wait ends only by the
 // call's budget, never by the world's short timeouts.
-func budgetComputeRegistry(t *testing.T, cloud *faultCloud, dir string, timings engine.Timings) *Registry {
+func budgetComputeRegistry(t *testing.T, cloud provision.CloudAPI, dir string, timings engine.Timings) *Registry {
 	t.Helper()
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer

@@ -263,6 +263,25 @@ func TestTreeArgs(t *testing.T) {
 	}
 }
 
+func TestCell_TruncatesAfterSanitizing(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"ёж\x1b[31mик\x1b[0m", "ёжик"},
+		{"ёж\u009b31mики", "ёжи…"},
+		{"ab\x1b[", "ab"},
+		{"ab\x1b[31", "ab"},
+		{"ab\x1b", "ab"},
+		{"ёж\x1b]0;title\x07ики", "ёжи…"},
+	} {
+		if got := cell(tc.input, 4); got != tc.want {
+			t.Errorf("cell(%q, 4) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+	values := []any{map[string]any{"name": "first\x1b]0;cut"}, map[string]any{"id": "second\x1b]0;cut"}, "third"}
+	if got := cell(values, 40); got != "first,second,third" {
+		t.Errorf("an unterminated command crossed a value boundary: %q", got)
+	}
+}
+
 func TestRenderAnswer(t *testing.T) {
 	render := func(text string, cols []string) string {
 		var buf bytes.Buffer

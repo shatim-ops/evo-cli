@@ -53,7 +53,16 @@ func TestProgress_Sanitized(t *testing.T) {
 	var buf bytes.Buffer
 	p := NewWithWriter(&buf, ModeText, false)
 	p.Progress("state \x1b[2Jx\n")
-	if got := buf.String(); got != "\r    state ?[2Jx " {
+	if got := buf.String(); got != "\r    state x " {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestProgressRemovesOnlyCompleteCSI(t *testing.T) {
+	var buf bytes.Buffer
+	p := NewWithWriter(&buf, ModeText, false)
+	p.Progress("a\x1b[31mb\x1b[0m\x1b[")
+	if got := buf.String(); got != "\r    ab?[" {
 		t.Errorf("%q", got)
 	}
 }

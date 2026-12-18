@@ -896,8 +896,18 @@ func withApprovalNoteFor(tool string, args map[string]any, text string) string {
 	}
 	note := approvalNote
 	switch {
+	case obj["repeat_of"] != nil && obj["preview"] == nil:
+		note = "Stop here. Do not retry the write or ask for approval. The previous request may have succeeded. Wait and use the suggested read to check its outcome."
 	case isWaitOrUnverifiedStop(obj):
 		note = waitApprovalNote
+	case tool == "k8s_upgrade" || tool == "k8s_nodepool_upgrade":
+		if id, _ := obj["preview_id"].(string); id != "" {
+			note = approvalNote + " Include the returned one-use preview_id in the same session."
+		} else {
+			note = "Stop here. Establish an MCP session and request a new preview to obtain a one-use preview_id. Ask for explicit approval only after showing that preview."
+		}
+	case tool == "subnet_delete" && hasPreviewTargetID(obj):
+		note = approvalNote + " Use subnet_id=target.id from this preview and omit name."
 	case tool == "deploy" && hasPreviewToken(obj):
 		note = approvalNoteDeployPreview
 	case isUntargetedDestroy(tool, args) && hasPreviewVMTarget(obj):

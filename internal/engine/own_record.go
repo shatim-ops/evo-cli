@@ -380,7 +380,7 @@ func (e *Engine) CheckDestroyReceipt(sf *state.File, rec *state.DeploymentRecord
 	if project == "" {
 		return clerrors.ProjectRequired()
 	}
-	if recorded, consistent := rec.RecordedCleanupProject(); !consistent || recorded != "" && recorded != project {
+	if recorded, consistent := rec.RecordedCleanupProject(); !consistent || recorded != "" && !projectscope.SameExactID(recorded, project) {
 		return clerrors.New(clerrors.CodeConfigInvalid,
 			i18n.T("Cleanup records belong to different projects.", "Записи уборки относятся к разным проектам."),
 			i18n.T("Ask the person to select each original project and run destroy for its VM ID.", "Попросите пользователя выбрать исходный проект каждой записи и повторить удаление по ID её ВМ."))
@@ -400,7 +400,7 @@ func (e *Engine) CheckDestroyReceipt(sf *state.File, rec *state.DeploymentRecord
 	}
 	if scan := rec.PendingRuleScan; scan != nil {
 		same, _ := scan.StartedBy.MatchRuleOwner(maker)
-		if scan.ProjectID == "" || scan.ProjectID != project || (scan.StartedBy != nil && !same) {
+		if !projectscope.SameExactID(scan.ProjectID, project) || (scan.StartedBy != nil && !same) {
 			return destroyScopeError(rec, project)
 		}
 	}

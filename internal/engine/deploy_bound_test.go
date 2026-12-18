@@ -478,3 +478,68 @@ func TestDeploy_NoStageStartsInTheLastSecondsOfTheBound(t *testing.T) {
 		t.Errorf("a stage started in the margin of the bound: others %v, compose-up starts %d", stages.others, stages.starts)
 	}
 }
+
+func TestDeploy_BoundInterruptsVMCardRead(t *testing.T) {
+	err := boundedUntilHeld(t, func(bound time.Duration, held *atomic.Bool) error {
+		var until time.Time
+		cloud := &mockCloudAPI{getVMFn: func(ctx context.Context, id string) (*provision.VM, error) {
+			held.Store(true)
+			if deadline, ok := ctx.Deadline(); !ok || deadline.After(until) {
+				t.Errorf("VM read deadline %v exceeds call limit %v", deadline, until)
+				return nil, context.DeadlineExceeded
+			}
+			return nil, untilCtx(ctx)
+		}}
+		eng, dir := newTestEngine(t, cloud, newMockDeployer())
+		eng.Timings.VMPollTimeout = time.Hour
+		eng.Timings.VMPollInterval = time.Hour
+		opts := newDeployOpts(t, dir)
+		until = time.Now().Add(bound)
+		opts.Until = until
+		err := deployBounded(t, eng, opts)
+		if a := readActive(t, dir); a == nil || a.Status != "creating" || a.VMID == "" {
+			t.Fatalf("VM was not saved: %+v", a)
+		}
+		return err
+	})
+	var progress *InProgress
+	if !stderrors.As(err, &progress) || progress.Phase != "vm" {
+		t.Fatalf("expected VM in progress: %v", err)
+	}
+}
+
+func TestInspectHeldFIP_ReadDeadline(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name       string
+		call, user time.Duration
+	}{
+		{"call", 5 * time.Second, 3 * time.Minute},
+		{"caller", 3 * time.Minute, 5 * time.Second},
+		{"expired", -time.Minute, 3 * time.Minute},
+		{"lookup", 3 * time.Hour, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			call, user := now.Add(tc.call), now.Add(tc.user)
+			reads := 0
+			e := Engine{until: call, Cloud: &mockCloudAPI{getFloatingIPFn: func(ctx context.Context, id string) (*provision.FloatingIP, error) {
+				reads++
+				d, ok := ctx.Deadline()
+				if !ok || d.After(call) || d.After(user) || d.After(time.Now().Add(PreviewLookupTimeout)) {
+					t.Errorf("floating IP read deadline %v exceeds a limit", d)
+				}
+				return &provision.FloatingIP{ID: id, IPAddress: "192.0.2.1", State: "available"}, nil
+			}}}
+			ctx, cancel := context.WithDeadline(t.Context(), user)
+			defer cancel()
+			h := e.InspectHeldFIP(ctx, "floating-ip", "vm", "")
+			if tc.call <= 0 {
+				if reads != 0 || !stderrors.Is(h.Err, context.DeadlineExceeded) {
+					t.Fatalf("expired call: reads %d, err %v", reads, h.Err)
+				}
+			} else if reads != 1 || h.Err != nil {
+				t.Fatalf("reads %d, err %v", reads, h.Err)
+			}
+		})
+	}
+}

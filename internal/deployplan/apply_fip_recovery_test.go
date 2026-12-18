@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
@@ -165,7 +166,7 @@ func (c *zoneCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, 
 	return []*provision.VM{c.vm}, nil
 }
 func (c *zoneCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{}, nil
+	return &provision.VMDetail{ID: c.vm.ID}, nil
 }
 
 func TestApply_AdoptChecksZoneAndState(t *testing.T) {
@@ -240,7 +241,7 @@ type stoppedFIPCloud struct {
 }
 
 func (c *stoppedFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true,
+	return &provision.VMDetail{ID: c.vm.ID, Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true,
 		FloatingIP: &provision.IfaceFloatingIP{ID: "fip-9", IPAddress: "203.0.113.9"}}}}, nil
 }
 func (c *stoppedFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
@@ -721,9 +722,9 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 						t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.fatalErr.Error())
 					}
 
-					ip, id, _, _ := attachedFloatingIP(context.Background(), c, plan, vmID, nil)
-					if ip != "" || id != recorded {
-						t.Fatalf("attachedFloatingIP=(%q, %q), want (\"\", %q)", ip, id, recorded)
+					addr := attachedFloatingIP(context.Background(), c, plan, vmID, nil)
+					if addr.fatalErr != nil || addr.ip != "" || addr.fipID != recorded {
+						t.Fatalf("attachedFloatingIP=%+v, want empty IP, preserved ID %q and no error", addr, recorded)
 					}
 				})
 			}
@@ -1299,12 +1300,45 @@ type detailIDOverrideCloud struct {
 	detailID string
 }
 
-func (c *detailIDOverrideCloud) GetVMDetail(_ context.Context, _ string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{
-		ID:         c.detailID,
-		State:      "running",
-		Interfaces: c.ifaces,
-	}, nil
+func (c *detailIDOverrideCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	detail, err := c.explicitPrimaryCreateCloud.GetVMDetail(ctx, id)
+	if detail != nil {
+		detail.ID = c.detailID
+	}
+	return detail, err
+}
+
+func TestApply_StoppedVMIdentityBeforeFloatingIP(t *testing.T) {
+	for _, tc := range []struct {
+		name, id string
+		readErr  error
+		reject   bool
+	}{
+		{"adapter", "", provision.MissingVMID(testMadeVMID), true},
+		{"empty", "", nil, true},
+		{"blank", "   ", nil, true},
+		{"different", testLostVMID, nil, true},
+		{"unreachable", "", context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &detailIDOverrideCloud{detailID: tc.id}
+			c.vmID, c.vmStatus, c.detailErr = testMadeVMID, "stopped", tc.readErr
+			c.ifaces = []provision.VMInterface{{ID: "if-1", Primary: true,
+				FloatingIP: &provision.IfaceFloatingIP{ID: "fip-9", IPAddress: "203.0.113.9"}}}
+			plan := &Plan{ProjectID: "p-1", Owned: []string{c.vmID}, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
+			res, err := ApplyWithTimeout(t.Context(), c, plan, 0, time.Time{}, nil)
+			if tc.reject {
+				if res != nil || !provision.IsVMIDMismatch(err) || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Errorf("want VM identity error, got result %+v, error %v", res, err)
+				}
+			} else if err != nil || res == nil || res.Status != "stopped" || res.PublicIP != "" || res.FIPConfirmed {
+				t.Errorf("want stopped VM without confirmed address, got result %+v, error %v", res, err)
+			}
+			if c.getDetailCalls != 1 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.fipCreates != 0 {
+				t.Errorf("VM reads=%d, floating IP reads=%v lists=%d creates=%d", c.getDetailCalls, c.getFIPIDs, c.listFIPsCalled, c.fipCreates)
+			}
+		})
+	}
 }
 
 // deploy_apply must reject mismatched non-empty detail.ID, embedded
@@ -1427,6 +1461,58 @@ func TestApply_RejectsDetailIDMismatchNestedDetachingAndInterfaceNAT(t *testing.
 			if dials != 0 {
 				t.Fatalf("DialSSH called %d times, want 0", dials)
 			}
+		})
+	}
+}
+
+type applyReadCloud struct {
+	adoptCreatingCloud
+	read func(context.Context, string) (*provision.VM, error)
+}
+
+func (c *applyReadCloud) GetVM(ctx context.Context, id string) (*provision.VM, error) {
+	c.polls++
+	return c.read(ctx, id)
+}
+
+func TestApply_VMReadDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		call, poll, user time.Duration
+		status           string
+	}{
+		{"call", 2 * time.Second, 3 * time.Second, 4 * time.Second, "creating"},
+		{"poll", 3 * time.Second, 2 * time.Second, 4 * time.Second, "timeout"},
+		{"caller", 4 * time.Second, 3 * time.Second, 2 * time.Second, "interrupted"},
+		{"ready_at_deadline", 2 * time.Second, 3 * time.Second, 4 * time.Second, "running"},
+		{"both_expired", -time.Second, -time.Second, 4 * time.Second, "creating"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.user)
+				defer cancel()
+				c := &applyReadCloud{read: func(ctx context.Context, id string) (*provision.VM, error) {
+					if d, ok := ctx.Deadline(); !ok || !d.Equal(start.Add(min(tc.call, tc.poll, tc.user))) {
+						t.Errorf("GET deadline = %v", d)
+					}
+					<-ctx.Done()
+					if tc.status == "running" {
+						return &provision.VM{ID: id, Status: "running"}, nil
+					}
+					return nil, ctx.Err()
+				}}
+				vm := &provision.VM{ID: "vm-old", Status: "creating"}
+				p := &Plan{ProjectID: "p-1", Owned: ownedOld, VM: VMSpec{Name: "x"}}
+				res, err := finishApply(ctx, c, p, vm, start, tc.poll, ApplyOptions{PollInterval: time.Second}, start.Add(tc.call), nil, "")
+				wantReads := 1
+				if tc.call < 0 {
+					wantReads = 0
+				}
+				if c.polls != wantReads || res == nil || res.Status != tc.status || res.VMID != vm.ID || !errors.Is(err, ctx.Err()) {
+					t.Fatalf("VM reads %d, result %+v, err %v, want %d reads and %s", c.polls, res, err, wantReads, tc.status)
+				}
+			})
 		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"unicode"
@@ -248,6 +249,11 @@ func sanitizeRow(row []string) []string {
 // line with a name from the cloud).
 func SanitizeCell(s string) string { return sanitizeCell(s) }
 
+// SanitizeTerminalText keeps the visible text of a log entry or table
+// value, even if a terminal command was cut off at the end of the field.
+// Apply it before measuring or truncating the value.
+func SanitizeTerminalText(s string) string { return sanitizeText(s, terminalCommands) }
+
 // sanitizeLines is sanitizeCell for each line of s: the line breaks of a
 // text of several lines stay, everything else is cleaned as a cell is. A
 // line after the first always starts indented — a service's refusal quoted
@@ -266,14 +272,35 @@ func sanitizeLines(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// sanitizeCell makes a table cell safe for a terminal. Cells carry names
+const (
+	// CSI has parameter bytes, intermediate bytes and a final command byte.
+	csiPrefix = `(?:\x1b\[|\x{9b})[0-?]*[ -/]*`
+	// OSC runs to the first BEL or ST. If neither appears on this line,
+	// discard the remainder of the line only.
+	oscChar = `[^\r\n\x{2028}\x{2029}]`
+	ansiOSC = `(?:\x1b\]|\x{9d})(?:` + oscChar + `*?(?:\x07|\x1b\\|\x{9c})|` + oscChar + `*)`
+)
+
+var (
+	ansiCSI          = regexp.MustCompile(csiPrefix + `[@-~]`)
+	terminalCommands = regexp.MustCompile(ansiOSC + `|` + csiPrefix + `[@-~]?|\x1b`)
+)
+
+// In diagnostics and progress messages only complete CSI commands are
+// removed. Other controls remain visible as placeholders.
+func sanitizeCell(s string) string { return sanitizeText(s, ansiCSI) }
+
+// sanitizeText makes a table cell safe for a terminal. Cells carry names
 // and descriptions from the cloud: an escape sequence could repaint or
 // clear the screen, a tab or a line break would break the columns.
 // A line or paragraph separator (Zl, Zp) breaks a line as a line break
 // does, and a format character (Cf: a bidi override, a zero-width space)
 // changes what the text reads as: the same class the preview escapes
 // (#1882; Astra, #1950). Invalid UTF-8 becomes U+FFFD.
-func sanitizeCell(s string) string {
+func sanitizeText(s string, commands *regexp.Regexp) string {
+	if strings.ContainsAny(s, "\x1b\u009b\u009d") {
+		s = commands.ReplaceAllString(s, "")
+	}
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r == '\t' || r == '\n' || r == '\r' || unicode.In(r, unicode.Zl, unicode.Zp):

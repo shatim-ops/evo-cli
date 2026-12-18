@@ -68,7 +68,7 @@ func TestDeployFailureIdentity(t *testing.T) {
 					}
 					fields = env.Details
 				} else {
-					srv := parityServers(t).stdio
+					srv := newParityServer()
 					prevRaw := stdioRaw(t, srv, "deploy", map[string]any{})
 					prevReply, _ := roDecode(t, prevRaw)
 					prevObj := parseObject(prevReply.text)

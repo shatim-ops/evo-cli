@@ -1481,11 +1481,11 @@ func cell(v any, max int) string {
 			case map[string]any:
 				if max > 0 {
 					if n, ok := o["name"].(string); ok && n != "" {
-						parts = append(parts, n)
+						parts = append(parts, cell(n, 0))
 						continue
 					}
 					if id, ok := o["id"].(string); ok && id != "" {
-						parts = append(parts, id)
+						parts = append(parts, cell(id, 0))
 						continue
 					}
 				}
@@ -1505,7 +1505,9 @@ func cell(v any, max int) string {
 		b, _ := json.Marshal(x)
 		s = string(b)
 	}
-	s = strings.ReplaceAll(s, "\n", " ")
+	// Strip terminal sequences before counting runes so the cut cannot
+	// leave half a command or spend the cell's width on hidden text.
+	s = output.SanitizeTerminalText(s)
 	if r := []rune(s); max > 0 && len(r) > max {
 		s = string(r[:max-1]) + "…"
 	}

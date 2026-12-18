@@ -31,3 +31,27 @@ func TestSave_SymlinkIsNotFollowed(t *testing.T) {
 		t.Errorf("the plan went through the link: %q", b)
 	}
 }
+
+func TestLoadRefusesLinkedPlan(t *testing.T) {
+	root := t.TempDir()
+	const id = "plan-0123456789ab"
+	dir, err := plansDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "external")
+	if err := os.WriteFile(target, []byte(`{"plan_id":"plan-0123456789ab","expires_at":"2099-12-01T00:00:00Z"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dir, id+".json")); err != nil {
+		t.Fatal(err)
+	}
+	for _, cli := range []bool{false, true} {
+		if _, err := Load(root, id, cli); err == nil {
+			t.Errorf("followed plan link, CLI=%t", cli)
+		}
+	}
+	if _, err := ListContinuationPlans(root, nil); err == nil {
+		t.Fatal("ignored linked plan during duplicate check")
+	}
+}

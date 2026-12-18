@@ -504,6 +504,31 @@ func TestD6_VMHistoryModifiedTimeOrder(t *testing.T) {
 	}
 }
 
+func TestVMHistoryRender_VisibleActionWidth(t *testing.T) {
+	for _, tc := range []struct{ action, want string }{
+		{"\x1b]0;pwn\x07resize_after_osc_bel_long_action_name_over_forty_runes_here", "resize_after_osc_bel_long_action_name_o…"},
+		{"\x1b]8;;https://evil\x1b\\link_action_over_forty_runes_1234567890123456789", "link_action_over_forty_runes_1234567890…"},
+		{"длинное_\x1b]0;текст\x07действие_с_кириллицей_и_дополнительным_текстом", "длинное_действие_с_кириллицей_и_дополни…"},
+		{"start_vm_truncated_esc_\x1b[3", "start_vm_truncated_esc_"},
+		{"bare_esc_at_end_\x1b", "bare_esc_at_end_"},
+		{"action\x1b]0;unfinished", "action"},
+	} {
+		body, err := json.Marshal(vmHistoryAnswer{Count: 1, Tasks: []vmHistoryTask{{
+			ID: "task", State: "done", Action: tc.action, CreatedTime: "now",
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		if err := renderVMHistory(output.NewWithWriter(&b, output.ModePlain, false), &b, string(body)); err != nil {
+			t.Fatal(err)
+		}
+		if want := "\ntask done " + tc.want + " now"; !strings.HasSuffix(historyTableText(b.String()), want) {
+			t.Errorf("action %q: want row %q, got %q", tc.action, want, b.String())
+		}
+	}
+}
+
 // D6/D14: long cloud cells (>40 runes) in vm history must truncate to 40 runes
 // in human CLI tables (both complete and partial) while preserving ANSI/control
 // sanitization and full untruncated values in CLI --json and MCP.

@@ -16,6 +16,14 @@ import (
 // existing directory is left as it is.
 func MkdirPrivate(dir string) error { return os.MkdirAll(dir, 0o700) }
 
+// MkdirPrivateInRoot creates one private child directory directly inside root.
+func MkdirPrivateInRoot(root *os.Root, name string) error {
+	if root == nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || !filepath.IsLocal(name) {
+		return &os.PathError{Op: "mkdir", Path: name, Err: os.ErrInvalid}
+	}
+	return root.Mkdir(name, 0o700)
+}
+
 // CreatePrivateFileInRoot exclusively creates a new owner-only regular file
 // named name directly inside root without following symlinks.
 func CreatePrivateFileInRoot(root *os.Root, name string) (*os.File, error) {

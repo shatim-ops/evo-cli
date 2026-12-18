@@ -61,7 +61,7 @@ func TestPendingNotes_ManualReviewSummaryCount(t *testing.T) {
 	if err := snap.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
 		t.Fatal(err)
 	}
-	if err := snap.Apply(load); err != nil {
+	if err := snap.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 
@@ -165,7 +165,7 @@ func TestPendingNotes_ManualReviewSummaryCount_StaticKey(t *testing.T) {
 	if err := snap.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID); err != nil {
 		t.Fatalf("static-key receipt must be eligible: %v", err)
 	}
-	if err := snap.Apply(load); err != nil {
+	if err := snap.Apply(t.Context(), load); err != nil {
 		t.Fatal(err)
 	}
 

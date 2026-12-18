@@ -1552,7 +1552,7 @@ func TestCADeploy_HTTP500EmptyListRestartSendsOnePost(t *testing.T) {
 		if err := CheckManualIntentScope(snap.Record, cfg); err != nil {
 			t.Fatalf("CheckManualIntentScope: %v", err)
 		}
-		if err := snap.Apply(load); err != nil {
+		if err := snap.Apply(t.Context(), load); err != nil {
 			t.Fatalf("Apply manual decision: %v", err)
 		}
 		if marked, err := snap.Marked(); err != nil || !marked {

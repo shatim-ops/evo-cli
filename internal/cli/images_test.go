@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -371,4 +373,122 @@ func (imageCloud) PriceCalculation(context.Context, string, provision.PriceCalcu
 // ListDiskTypes: превью ВМ ищет UUID типа диска для расчёта цены.
 func (imageCloud) ListDiskTypes(context.Context, string) ([]*provision.DiskType, error) {
 	return []*provision.DiskType{{ID: "00000000-0000-0000-0000-0000000000e6", Name: "SSD"}}, nil
+}
+
+type privateImageCatalogue struct {
+	imageCloud
+	privateReads atomic.Int64
+	fail         bool
+}
+
+func (c *privateImageCatalogue) ListImagesInProject(_ context.Context, id string) ([]*provision.Image, error) {
+	c.privateReads.Add(1)
+	if id != pvProject {
+		return nil, fmt.Errorf("unexpected project")
+	}
+	if c.fail {
+		return nil, clerrors.Cloud("compute", 500, "unavailable")
+	}
+	return nil, nil
+}
+
+func TestImageListProjectMatrix(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, project string
+		warn, fail          bool
+		wantReads           int64
+	}{
+		{"missing", "private", "", true, false, 0},
+		{"empty", "private", pvProject, false, false, 1},
+		{"failed", "private", pvProject, false, true, 1},
+		{"default", "", "", false, false, 0},
+		{"public", "public", "", false, false, 0},
+		{"marketplace", "marketplace", "", false, false, 0},
+		{"mixed", "", pvProject, false, false, 1},
+		{"shared", "public", pvProject, false, false, 0},
+		{"market", "marketplace", pvProject, false, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			russian(t)
+			setupCLI(t)
+			c := &privateImageCatalogue{imageCloud: withImageCloud(t), fail: tc.fail}
+			t.Setenv("CLOUDRU_PROJECT_ID", tc.project)
+			create := toolEngine
+			toolEngine = func(o map[string]any) (*engine.Engine, error) {
+				e, err := create(o)
+				if err == nil {
+					e.Cloud = c
+				}
+				return e, err
+			}
+			args := map[string]any{}
+			human := []string{"image", "list"}
+			call := []string{"tools", "call", "image_list", "--json"}
+			if tc.kind != "" {
+				args["type"] = tc.kind
+				human = append(human, "--type", tc.kind)
+				call = append(call, "--arg", "type="+tc.kind)
+			}
+			code, out, diag := runCLI(t, "", human...)
+			wantCode := 0
+			if tc.fail {
+				wantCode = 5
+			}
+			if code != wantCode {
+				t.Fatalf("text exit=%d, %s", code, diag)
+			}
+			if tc.warn && (!strings.Contains(out+diag, "проект не задан") || !strings.Contains(out+diag, "не запрашивался") || strings.Contains(out+diag, "Образы не найдены")) {
+				t.Errorf("text: %q", out+diag)
+			}
+			if tc.name == "empty" && !strings.Contains(out+diag, "Образы не найдены") {
+				t.Error("real empty list must be reported")
+			}
+			check := func(surface string, m map[string]any) {
+				t.Helper()
+				if tc.fail {
+					if m["reason"] != "API_ERROR" {
+						t.Errorf("%s: reason %v", surface, m["reason"])
+					}
+					return
+				}
+				warning, _ := m["warning"].(string)
+				if tc.warn != (warning != "") || tc.warn && !strings.Contains(warning, "Private images were not queried because no project is configured") {
+					t.Errorf("%s: warning %q", surface, warning)
+				}
+				if tc.kind == "private" && (m["shown"] != float64(0) || m["total"] != float64(0)) {
+					t.Errorf("%s: private count %v", surface, m["shown"])
+				}
+				if tc.warn && !strings.Contains(fmt.Sprint(m["_untrusted"]), "warning") {
+					t.Errorf("%s: unmarked warning", surface)
+				}
+				if !strings.Contains(fmt.Sprint(m["_untrusted"]), "images") {
+					t.Errorf("%s: unmarked images", surface)
+				}
+			}
+			for _, cmd := range [][]string{append(human, "--json"), call} {
+				code, out, diag := runCLI(t, "", cmd...)
+				if code != wantCode {
+					t.Fatalf("%v: exit %d %s", cmd, code, diag)
+				}
+				var obj map[string]any
+				if tc.fail {
+					out = diag
+				}
+				if err := json.Unmarshal([]byte(out), &obj); err != nil {
+					t.Fatalf("%v: %v", cmd, err)
+				}
+				if tc.fail {
+					obj, _ = obj["error"].(map[string]any)
+				}
+				check(cmd[0], obj)
+			}
+			i18n.SetLang(i18n.EN)
+			servers := parityServers(t)
+			check("stdio", stdioDetails(t, servers.stdio, "image_list", args))
+			check("http", httpDetails(t, servers.http, "image_list", args))
+			if got := c.privateReads.Load(); got != 5*tc.wantReads {
+				t.Errorf("private requests=%d, want %d", got, 5*tc.wantReads)
+			}
+		})
+	}
 }

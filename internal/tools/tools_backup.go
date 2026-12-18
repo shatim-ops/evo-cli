@@ -368,7 +368,7 @@ type backupSourceInfo struct {
 
 func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any) (*backupSourceInfo, error) {
 	if id := stringArg(args, "disk_id"); id != "" {
-		d, err := eng.Cloud.GetDisk(ctx, id)
+		d, err := checkedDisk(ctx, eng.Cloud, id)
 		if err != nil {
 			return nil, err
 		}
@@ -388,7 +388,7 @@ func backupSourceOf(ctx context.Context, eng *engine.Engine, args map[string]any
 		return src, nil
 	}
 	id := stringArg(args, "vm_id")
-	vm, err := eng.Cloud.GetVMDetail(ctx, id)
+	vm, err := vmDetailForChange(ctx, eng, id)
 	if err != nil {
 		return nil, err
 	}

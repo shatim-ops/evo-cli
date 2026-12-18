@@ -29,6 +29,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/journal"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/product"
@@ -706,7 +707,12 @@ func loadOrGenerateSSHKey(projectDir string) (privPEM []byte, pubKey string, err
 		if err := checkPrivateKeyMode(privPath, privMode); err != nil {
 			return nil, "", err
 		}
-		return privPEM, string(pubBytes), nil
+		// The file name alone does not establish the public key algorithm.
+		pub := string(pubBytes)
+		if err := images.ValidateUserAuthorizedKeysContent(".evo/id_ed25519.pub", pub); err != nil {
+			return nil, "", err
+		}
+		return privPEM, pub, nil
 	}
 
 	// Generate new key pair.

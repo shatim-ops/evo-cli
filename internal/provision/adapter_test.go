@@ -133,12 +133,15 @@ func TestGetVMResponseID(t *testing.T) {
 		name, requested, body string
 		reject                bool
 	}{
+		{"matching", id, `{"id":"` + id + `"}`, false},
 		{"different", id, `{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}`, true},
 		{"uuid case", id, `{"id":"AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"}`, false},
 		{"opaque case", "vm-a", `{"id":"VM-A"}`, true},
 		{"blank", id, `{"id":" "}`, true},
-		{"empty", id, `{"id":""}`, false},
-		{"omitted", id, `{"state":"running"}`, false},
+		{"padded", id, `{"id":" ` + id + ` "}`, true},
+		{"empty", id, `{"id":""}`, true},
+		{"omitted", id, `{"state":"running"}`, true},
+		{"null", id, `{"id":null}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
@@ -151,8 +154,8 @@ func TestGetVMResponseID(t *testing.T) {
 			check := func(method string, present bool, err error) {
 				t.Helper()
 				if tc.reject {
-					if present || clierrors.Reason(err) != clierrors.CodeAPIError {
-						t.Errorf("%s: present=%v, error=%v, want no VM and API_ERROR", method, present, err)
+					if present || !IsVMIDMismatch(err) || clierrors.Reason(err) != clierrors.CodeAPIError {
+						t.Errorf("%s: present=%v, error=%v, want no VM and a terminal API_ERROR", method, present, err)
 					}
 				} else if !present || err != nil {
 					t.Errorf("%s: present=%v, error=%v, want VM", method, present, err)

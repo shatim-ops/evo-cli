@@ -2005,7 +2005,13 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 
 	// Poll until active.
 	t := e.timings()
-	pollDeadline := time.After(t.VMPollTimeout)
+	pollEnd := time.Now().Add(t.VMPollTimeout)
+	callEndsFirst := !e.until.IsZero() && !e.until.After(pollEnd)
+	if callEndsFirst {
+		pollEnd = e.until
+	}
+	pollCtx, cancelPoll := context.WithDeadline(ctx, pollEnd)
+	defer cancelPoll()
 	pollTick, stopPoll := newPollTicker(t.VMPollInterval)
 	defer stopPoll()
 	// A new VM takes minutes, sometimes more than ten (ru.AZ-1, 15.10.2026):
@@ -2065,25 +2071,33 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	var vmPollRefusals refusals
 	// The bound of the deploy (D69): the VM is in the state as creating;
 	// the next deploy takes it and goes on.
-	var bound <-chan time.Time
-	if !e.until.IsZero() {
-		bound = time.After(time.Until(e.until))
-	}
 	vmState := "creating"
 	for {
 		select {
 		case sig := <-sigCh:
 			return interrupted(sig.String())
-		case <-bound:
-			return rec, &InProgress{Phase: "vm", Detail: vmState}
-		case <-pollDeadline:
+		case <-pollCtx.Done():
+			// Both the signal above and cancellation of the caller must
+			// reach the interrupt handler before considering the budget.
+			if ctx.Err() != nil {
+				return interrupted("interrupt")
+			}
+			if callEndsFirst {
+				return rec, &InProgress{Phase: "vm", Detail: vmState}
+			}
 			return rec, e.deployVMTimeoutError(vm.ID, t.VMPollTimeout)
 		case <-wait.C():
 			wait.Show()
 		case <-pollTick:
-			updated, err := e.CheckedVM(ctx, vm.ID)
+			if pollCtx.Err() != nil || time.Until(pollEnd) <= 0 {
+				continue
+			}
+			updated, err := e.CheckedVM(pollCtx, vm.ID)
 			if provision.IsVMIDMismatch(err) {
 				return rec, err
+			}
+			if err != nil && pollCtx.Err() != nil {
+				continue
 			}
 			keyRefused := vmPollRefusals.keyRefused(err)
 			if err != nil {
@@ -2214,12 +2228,6 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 				// the bound comes (FB171-4).
 				return rec, e.writeDecided(statePath, stateFile, e.deployVMFailedError(vm.ID, updated.Status))
 			}
-		case <-ctx.Done():
-			// The CLI cancels ctx on the same SIGINT/SIGTERM that sigCh
-			// receives, and select picks a ready case at random. Both cases
-			// must lead to the same handling, or the VM may be left running
-			// without a word.
-			return interrupted("interrupt")
 		}
 	}
 }

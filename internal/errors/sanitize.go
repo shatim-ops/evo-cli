@@ -292,6 +292,9 @@ var (
 	// JWT-like tokens (3-segment eyJ... or truncated 2-segment eyJ....eyJ...).
 	jwtLikeRe = regexp.MustCompile(`\beyJ[A-Za-z0-9_+/=-]{4,}\.(?:eyJ[A-Za-z0-9_+/=-]{4,}(?:\.[A-Za-z0-9_+/=-]*)?|[A-Za-z0-9_+/=-]{4,}\.[A-Za-z0-9_+/=-]+)`)
 
+	// Match boundaries only: private key data can be multiline or truncated.
+	privateKeyBoundaryRe = regexp.MustCompile(`-----(?:BEGIN|END) (?:[[:alnum:]]+[ -])*PRIVATE KEY(?:[ -][[:alnum:]]+)*-----`)
+
 	// Known secret key-value pairs in JSON and text.
 	secretJSONRe          = regexp.MustCompile(`(?i)("(?:` + secretJSONKeys + `)"\s*:\s*")((?:\\.|[^"\\])*)(")`)
 	secretJSONEscapedRe   = regexp.MustCompile(`(?i)(\\"(?:` + secretJSONKeys + `)\\"\s*:\s*\\")([^\\"]*)(\\")`)
@@ -1885,6 +1888,30 @@ func (c *spanCoverage) apply(s string) string {
 	return string(buf)
 }
 
+// addPrivateKeySpans scans boundaries once, without searching the remaining
+// text afresh for each BEGIN. Only the matching END closes the masked range.
+func (c *spanCoverage) addPrivateKeySpans(v textView) bool {
+	if !strings.Contains(v.decoded, "-----BEGIN ") {
+		return true
+	}
+	var start int
+	var end string
+	for _, loc := range privateKeyBoundaryRe.FindAllStringIndex(v.decoded, -1) {
+		marker := v.decoded[loc[0]:loc[1]]
+		if end == "" {
+			if label, ok := strings.CutPrefix(marker, "-----BEGIN "); ok {
+				start, end = loc[0], "-----END "+label
+			}
+		} else if marker == end {
+			if !c.add(v.origRange(start, loc[1])) {
+				return false
+			}
+			end = ""
+		}
+	}
+	return end == "" || c.add(v.origRange(start, len(v.decoded)))
+}
+
 func maskSecretSpans(s string, secrets secretSet) string {
 	views := buildTextViews(s)
 	anchorGroups := secrets.anchorGroups
@@ -1919,6 +1946,9 @@ func maskSecretSpans(s string, secrets secretSet) string {
 	}
 
 	for _, v := range views {
+		if !cov.addPrivateKeySpans(v) {
+			return bodyRedacted()
+		}
 		for _, g := range anchorGroups {
 			anchor := g.anchor
 			anchorLen := len(anchor)

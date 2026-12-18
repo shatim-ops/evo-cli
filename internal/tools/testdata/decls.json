@@ -612,7 +612,7 @@
       "nodepool_id why=\"\" target=true ids=false kind={what:\"node pool\" byName:false list:\"k8s_nodepools\" check:true project:true card:true}",
       "preview_id why=\"one-use consent token bound to the current session and transition preview, not a cloud resource\" target=false ids=false"
     ],
-    "untrusted": "{fields:[preview name cluster_id cluster_name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
+    "untrusted": "{fields:[preview name nodepool_id cluster_id cluster_name operation_id version from_version state phase details available_versions] whole:false own:[] workload:true deep:false}",
     "no_completion": {
       "nodepool_id": "node pools are listed per cluster (cluster_id), not across the project",
       "preview_id": "one-use consent token returned by confirmation_required, not a listable cloud resource"
@@ -1097,6 +1097,9 @@
   "s3_bucket_delete": {
     "delete": "{arg:bucket parent: what:bucket whRU:бакет statePrefix: creatingUnseen: failedUnseen:}"
   },
+  "s3_buckets": {
+    "untrusted": "{fields:[buckets] whole:false own:[] workload:false deep:false}"
+  },
   "s3_get": {
     "untrusted": "{fields:[content content_base64 key] whole:false own:[] workload:true deep:false}",
     "no_completion": {
@@ -1134,6 +1137,7 @@
     "id_args": [
       "kms_key_id why=\"a reference inside a request on a checked resource or a create in the call's project, which the service resolves within that project; evo has no lookup of its project\" target=false ids=false"
     ],
+    "untrusted": "{fields:[secret] whole:false own:[] workload:false deep:false}",
     "no_completion": {
       "kms_key_id": "no tool lists this resource",
       "path": "the path of a new secret: an existing one is refused"
@@ -1471,6 +1475,6 @@
   },
   "whoami": {
     "group": "auth",
-    "untrusted": "{fields:[roles roles_note key_term_note] whole:false own:[] workload:false deep:false}"
+    "untrusted": "{fields:[roles roles_note key_term_note key_expires_at] whole:false own:[] workload:false deep:false}"
   }
 }

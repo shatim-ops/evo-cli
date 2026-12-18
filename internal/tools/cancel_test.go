@@ -18,6 +18,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/stack"
@@ -257,7 +258,11 @@ func TestCancel_StackStepInterruptedReconcilesByName(t *testing.T) {
 	j := planJob(t, `{"name":"i","postgres":{"name":"p"}}`)
 	ctx, cancel := context.WithCancel(context.Background())
 	creates := 0
-	r.handlers["pg_create"] = func(context.Context, map[string]any) (string, bool) {
+	r.handlers["pg_create"] = func(ctx context.Context, _ map[string]any) (string, bool) {
+		// Record the send exactly where the HTTP transport would.
+		if err := httpretry.NoteWrite(ctx); err != nil {
+			t.Fatal(err)
+		}
 		creates++
 		cancel()
 		return errResult(context.Canceled), true
@@ -270,8 +275,12 @@ func TestCancel_StackStepInterruptedReconcilesByName(t *testing.T) {
 		}
 		return toJSON(map[string]any{"clusters": []any{map[string]any{"name": "p", "id": "pg-1"}}}), false
 	}
-	r.handlers["pg_get"] = fakeOK(map[string]any{"status": "CREATING"})
+	r.handlers["pg_get"] = fakeOK(map[string]any{"id": "pg-1", "name": "p", "status": "CREATING"})
 	r.gated("stack_apply", r.planStackApply)(ctx, map[string]any{"job_id": j.ID, "confirmed": true})
+	saved, err := stack.LoadJob(j.ID)
+	if err != nil || !saved.Steps[0].WriteSent || !saved.Steps[0].UnknownOutcome {
+		t.Fatal("sent create was not retained for reconciliation")
+	}
 	r.gated("stack_apply", r.planStackApply)(context.Background(), map[string]any{"job_id": j.ID, "confirmed": true})
 	job, _ := stack.LoadJob(j.ID)
 	if creates != 1 || job.Steps[0].ResourceID != "pg-1" || job.Steps[0].Status != "waiting" {

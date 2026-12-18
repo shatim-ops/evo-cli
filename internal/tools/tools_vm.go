@@ -197,7 +197,7 @@ func vmCardNetwork(ctx context.Context, eng *engine.Engine, vmID string, det *pr
 		return missing
 	}
 
-	// Scope the lookup to the request even if a partial card omits its ID.
+	// Scope the lookup to the UUID used for the verified card.
 	listed, err := vmInterfaces(ctx, eng, vmID, !diagnose)
 	if err != nil {
 		missing = append(missing, notChecked("interfaces", err))
@@ -579,6 +579,24 @@ const vmSettleTimeout = 30 * time.Second
 // the 1.9 plan): the bound is the one evo holds a new disk to.
 const vmPowerTimeout = 5 * time.Minute
 
+// A change also requires a card from CloudAPI implementations that can
+// return nil without an error.
+func vmForChange(ctx context.Context, eng *engine.Engine, id string) (*provision.VM, error) {
+	vm, err := eng.CheckedVM(ctx, id)
+	if err == nil && vm == nil {
+		return nil, provision.MissingVMID(id)
+	}
+	return vm, err
+}
+
+func vmDetailForChange(ctx context.Context, eng *engine.Engine, id string) (*provision.VMDetail, error) {
+	vm, err := eng.CheckedVMDetail(ctx, id)
+	if err == nil && vm == nil {
+		return nil, provision.MissingVMID(id)
+	}
+	return vm, err
+}
+
 // planVMPower is the planner of a power tool (gate.go; D99, П1–П6): it
 // reads the VM before the question and answers by its state — the change
 // is made already (a repeat: success with no question and no write), it
@@ -609,7 +627,7 @@ func (s *Registry) planVMPower(tool string) Planner {
 			}
 			id = found.ID
 		}
-		vm, err := eng.CheckedVMDetail(ctx, id)
+		vm, err := vmDetailForChange(ctx, eng, id)
 		if err != nil {
 			return nil, err
 		}
@@ -716,7 +734,7 @@ func (s *Registry) vmPowerRefused(ctx context.Context, eng *engine.Engine, tool 
 	if ctx.Err() != nil {
 		return errResult(cause), true
 	}
-	now, err := eng.CheckedVMDetail(ctx, vm.ID)
+	now, err := vmDetailForChange(ctx, eng, vm.ID)
 	if err != nil {
 		if terminalVMReadError(err) {
 			return errResult(err), true
@@ -899,7 +917,7 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 		return toJSON(ans), false
 	}
 	// The VM as it is after the transition: its address may have changed.
-	if now, err := eng.CheckedVMDetail(ctx, vm.ID); provision.IsVMIDMismatch(err) {
+	if now, err := vmDetailForChange(ctx, eng, vm.ID); provision.IsVMIDMismatch(err) {
 		return errResult(err), true
 	} else if err == nil {
 		vm = now
@@ -926,7 +944,7 @@ func (s *Registry) waitVM(ctx context.Context, eng *engine.Engine, vm *provision
 	done func(state string) (bool, error)) (last string, timedOut time.Duration, atLimit bool, reads waitReads, err error) {
 	return waitState(ctx, eng, limit,
 		func(ctx context.Context) (string, bool, error) {
-			d, err := eng.CheckedVMDetail(ctx, vm.ID)
+			d, err := vmDetailForChange(ctx, eng, vm.ID)
 			switch {
 			case terminalVMReadError(err):
 				// The VM was deleted while the call waited: not found, not
@@ -1028,7 +1046,7 @@ func (s *Registry) planVMResize() Planner {
 			}
 			id = found.ID
 		}
-		vm, err := eng.CheckedVMDetail(ctx, id)
+		vm, err := vmDetailForChange(ctx, eng, id)
 		if err != nil {
 			return nil, err
 		}
@@ -1267,7 +1285,7 @@ func (s *Registry) vmResizeRefused(ctx context.Context, eng *engine.Engine, vm *
 	if ctx.Err() != nil {
 		return errResult(cause), true
 	}
-	now, err := eng.CheckedVMDetail(ctx, vm.ID)
+	now, err := vmDetailForChange(ctx, eng, vm.ID)
 	if err != nil {
 		if terminalVMReadError(err) {
 			return errResult(err), true
@@ -1419,7 +1437,7 @@ func (s *Registry) waitVMDetail(ctx context.Context, eng *engine.Engine, vm *pro
 	cur := vm
 	_, timedOut, atLimit, reads, err = waitState(ctx, eng, limit,
 		func(ctx context.Context) (string, bool, error) {
-			d, err := eng.CheckedVMDetail(ctx, vm.ID)
+			d, err := vmDetailForChange(ctx, eng, vm.ID)
 			switch {
 			case terminalVMReadError(err):
 				return "", false, err

@@ -840,10 +840,34 @@ func walkLang(t *testing.T, lang, kind string, edit func(*config.Config)) (bad m
 	return bad, n, left
 }
 
+type langCounts struct {
+	planned, executed, checked, plain, invalid int
+}
+
+func (n *langCounts) decode(tool, text string, failed bool, pan string) (map[string]any, string) {
+	n.executed++
+	if pan != "" {
+		n.invalid++
+		return nil, "handler panic"
+	}
+	// Only successful logs return workload text, even when it resembles JSON.
+	if tool == "logs" && !failed {
+		n.plain++
+		return nil, ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(text), &m) != nil || m == nil {
+		n.invalid++
+		return nil, "expected a JSON object"
+	}
+	n.checked++
+	return m, ""
+}
+
 // walkAnswers calls every tool of a registry whose cloud answers every
 // request as kind (contractRT), its configuration edited by edit, with each
 // of its langArgSets, and hands each JSON object answer to check (called
-// from several goroutines). It returns the number of calls.
+// from several goroutines). It returns the number of JSON objects checked.
 func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check func(c langCall, m map[string]any)) int {
 	rt := &contractRT{kind: kind}
 	world := newContractWorld(t, rt)
@@ -859,6 +883,18 @@ func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check fun
 			calls = append(calls, langCall{tl.Name, a})
 		}
 	}
+	label := i18n.Lang() + "/" + kind
+	if edit != nil {
+		label += "/custom"
+	}
+	totals := map[string]*langCounts{}
+	for _, c := range calls {
+		if totals[c.tool] == nil {
+			totals[c.tool] = &langCounts{}
+		}
+		totals[c.tool].planned++
+	}
+	var countsMu sync.Mutex
 	ch := make(chan langCall)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -873,18 +909,19 @@ func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check fun
 					forgetContractRecordsIn(recordsDir)
 					dirty = false
 				}
-				text, _, pan := contractCallIn("", tl, c.args, 150*time.Millisecond)
+				text, failed, pan := contractCallIn("", tl, c.args, 150*time.Millisecond)
 				if takesConsent(tl) {
 					dirty = true
 				}
-				if pan != "" {
-					continue
+				countsMu.Lock()
+				m, problem := totals[c.tool].decode(c.tool, text, failed, pan)
+				countsMu.Unlock()
+				if problem != "" {
+					t.Errorf("%s/%s: %s", label, c.tool, problem)
 				}
-				var m map[string]any
-				if json.Unmarshal([]byte(text), &m) != nil {
-					continue
+				if m != nil {
+					check(c, m)
 				}
-				check(c, m)
 			}
 		}()
 	}
@@ -893,7 +930,17 @@ func walkAnswers(t *testing.T, kind string, edit func(*config.Config), check fun
 	}
 	close(ch)
 	wg.Wait()
-	return len(calls)
+	var checked, executed, plain int
+	for tool, n := range totals {
+		if n.planned != n.executed || n.invalid != 0 || n.checked+n.plain != n.executed || n.checked == 0 {
+			t.Errorf("%s/%s: %+v", label, tool, *n)
+		}
+		checked += n.checked
+		executed += n.executed
+		plain += n.plain
+	}
+	t.Logf("%s: planned=%d executed=%d checked=%d plain=%d", label, len(calls), executed, checked, plain)
+	return checked
 }
 
 func TestQA11_ToolErrorsSpeakCLILanguage(t *testing.T) {
@@ -950,4 +997,28 @@ func TestQA11_BothArgumentsOfAPair(t *testing.T) {
 		{"vm_get", map[string]any{"vm_id": qaID1, "name": qaID1}, "not both"},
 		{"image_get", map[string]any{"image": "Ubuntu-24.04", "image_id": qaID1}, "pass image or image_id, not both"},
 	})
+}
+
+func TestLanguageAnswerCounts(t *testing.T) {
+	var counts langCounts
+	for _, tc := range []struct {
+		tool, text, pan string
+		failed, invalid bool
+	}{
+		{"vm_get", `{}`, "", false, false},
+		{"vm_get", `{"reason":"USAGE"}`, "", true, false},
+		{"logs", "line", "", false, false},
+		{"logs", "line", "", true, true},
+		{"vm_get", "line", "", false, true},
+		{"vm_get", "null", "", false, true},
+		{"vm_get", "", "panic", false, true},
+	} {
+		_, problem := counts.decode(tc.tool, tc.text, tc.failed, tc.pan)
+		if (problem != "") != tc.invalid || strings.Contains(problem, "line") {
+			t.Errorf("%s: invalid=%t problem=%q", tc.tool, tc.invalid, problem)
+		}
+	}
+	if counts.executed != 7 || counts.checked != 2 || counts.plain != 1 || counts.invalid != 4 {
+		t.Fatalf("answer counts: %+v", counts)
+	}
 }

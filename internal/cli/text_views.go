@@ -41,17 +41,17 @@ var logTimeKeys = []string{"timestamp", "lastTimestamp", "firstTimestamp"}
 func renderLogLines(_ *output.Printer, w io.Writer, text string) error {
 	var a logLinesAnswer
 	if err := json.Unmarshal([]byte(text), &a); err != nil || (a.Logs == nil && a.Note == "") {
-		fmt.Fprintln(w, text)
+		fmt.Fprintln(w, output.SanitizeTerminalText(text))
 		return nil
 	}
 	if len(a.Logs) == 0 && a.Note == "" {
 		fmt.Fprintln(w, i18n.T("No log lines.", "Строк журнала нет."))
 	}
 	for _, e := range a.Logs {
-		fmt.Fprintln(w, output.SanitizeCell(logLine(e)))
+		fmt.Fprintln(w, logLine(e))
 	}
 	if a.Note != "" {
-		fmt.Fprintln(w, i18n.T("note: ", "Примечание: ")+output.SanitizeCell(a.Note))
+		fmt.Fprintln(w, i18n.T("note: ", "Примечание: ")+output.SanitizeTerminalText(a.Note))
 	}
 	return nil
 }
@@ -62,11 +62,13 @@ func logLine(e map[string]any) string {
 	msg, ok := e["message"].(string)
 	if !ok {
 		b, _ := json.Marshal(e)
-		return string(b)
+		return output.SanitizeTerminalText(string(b))
 	}
+	// A truncated command in the timestamp cannot swallow the message.
+	msg = output.SanitizeTerminalText(msg)
 	for _, k := range logTimeKeys {
 		if t, ok := e[k].(string); ok && t != "" {
-			return t + " " + msg
+			return output.SanitizeTerminalText(t) + " " + msg
 		}
 	}
 	return msg
