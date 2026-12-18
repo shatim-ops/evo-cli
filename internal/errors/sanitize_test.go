@@ -231,6 +231,64 @@ func TestSanitizeCloudBody_TruncatedDetailInput(t *testing.T) {
 	}
 }
 
+func TestSanitizeCloudBody_PrivateKeyPEM(t *testing.T) {
+	isolateProcessSecrets(t)
+	for _, label := range []string{
+		"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY",
+		"DSA PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK",
+	} {
+		t.Run(label, func(t *testing.T) {
+			in := "invalid -----BEGIN " + label + "-----\r\nsynthetic\r\nkey-data\r\n-----END " + label + "----- rejected"
+			if got := SanitizeCloudBody(in); got != "invalid [REDACTED] rejected" {
+				t.Errorf("unexpected sanitized body: %q", got)
+			}
+		})
+	}
+
+	const (
+		cert = "-----BEGIN CERTIFICATE-----\npublic-data\n-----END CERTIFICATE-----"
+		open = "-----BEGIN PRIVATE KEY-----\nsynthetic-data\n"
+		key  = open + "-----END PRIVATE KEY-----"
+	)
+	for _, tc := range []struct{ name, in, want string }{
+		{"truncated", "refused " + open, "refused [REDACTED]"},
+		{"wrong end", open + "-----END RSA PRIVATE KEY-----\nmore-data", "[REDACTED]"},
+		{"chain", key + "\n" + cert + "\n" + key, "[REDACTED]\n" + cert + "\n[REDACTED]"},
+		{"assignment", "private_key=" + key + " rejected", "private_key=[REDACTED] rejected"},
+		{"url", url.QueryEscape(key), "[REDACTED]"},
+		{"json", `{"message":"refused -----BEGIN EC PRIVATE KEY-----\nsynthetic\n-----END EC PRIVATE KEY-----"}`, `{"message":"refused [REDACTED]"}`},
+		{"certificate", cert, cert},
+		{"prose", "expected an RSA PRIVATE KEY", "expected an RSA PRIVATE KEY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SanitizeCloudBody(tc.in); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeCloudBody_PrivateKeyPEMBudget(t *testing.T) {
+	isolateProcessSecrets(t)
+	for _, header := range []string{"-----BEGIN RSA PRIVATE KEY---- ", "-----BEGIN RSA PRIVATE KEY-----\n"} {
+		body := strings.Repeat(header, maxSanitizeBodyBytes/len(header)+1)[:maxSanitizeBodyBytes]
+		want := body
+		if strings.HasSuffix(header, "-----\n") {
+			want = redactedPlaceholder
+		}
+		done := make(chan string, 1)
+		go func() { done <- SanitizeCloudBody(body) }()
+		select {
+		case got := <-done:
+			if got != want {
+				t.Fatalf("unexpected sanitization of repeated %q", header)
+			}
+		case <-time.After(5 * time.Second): // wall-clock: guard against rescanning the 64 KiB response for each header
+			t.Fatalf("sanitizing 64 KiB of repeated %q took over 5 s", header)
+		}
+	}
+}
+
 func TestSanitizeCloudBody_PreservesNonSecretErrorsVerbatim(t *testing.T) {
 	cases := []string{
 		"",

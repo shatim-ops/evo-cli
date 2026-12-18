@@ -419,6 +419,7 @@ func (c agentClient) scopeFor(scope string) (agentScope, error) {
 
 // agentTarget is a file the setup writes, and how evo's part goes in.
 type agentTarget struct {
+	root *os.Root
 	path string
 	// shadowed is a paired base file in the same directory (e.g. opencode.json
 	// beside opencode.jsonc) whose active evo entry is consulted when path has
@@ -543,7 +544,12 @@ func runAgentSetup(cmd *cobra.Command, o agentSetupOptions) error {
 	if o.skill {
 		rules = cmd.Root()
 	}
-	targets, err := c.targets(scope, entry, rules, srv.readOnly, srv.toolsets)
+	root, err := c.files()[scope].base.openAgentRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	targets, err := c.targets(root, scope, entry, rules, srv.readOnly, srv.toolsets)
 	if err != nil {
 		return err
 	}
@@ -786,12 +792,13 @@ func applyAgentChanges(cmd *cobra.Command, printer *output.Printer, c agentClien
 // agent for a read-only server — and, where the rules are a skill of their
 // own, the cards of the groups the agent sees (toolsets; nil: every group)
 // in cards/ next to it (#515, layer B).
-func (c agentClient) targets(scope agentScope, e agentconf.Entry, rules *cobra.Command, readOnly bool, toolsets []string) ([]agentTarget, error) {
-	path, shadowed, altGuard, err := c.files()[scope].paths()
+func (c agentClient) targets(root *os.Root, scope agentScope, e agentconf.Entry, rules *cobra.Command, readOnly bool, toolsets []string) ([]agentTarget, error) {
+	path, shadowed, altGuard, err := c.files()[scope].paths(root)
 	if err != nil {
 		return nil, err
 	}
 	first := agentTarget{
+		root:     root,
 		path:     path,
 		shadowed: shadowed,
 		altGuard: altGuard,
@@ -830,7 +837,7 @@ func (c agentClient) targets(scope agentScope, e agentconf.Entry, rules *cobra.C
 			return agentconf.Whole(old, []byte(agentSkill(rules, readOnly))), nil
 		}
 	}
-	out = append(out, agentTarget{path: path, mode: 0o644, merge: merge, generated: true})
+	out = append(out, agentTarget{root: root, path: path, mode: 0o644, merge: merge, generated: true})
 	if !sf.whole {
 		return out, nil
 	}
@@ -842,7 +849,7 @@ func (c agentClient) targets(scope agentScope, e agentconf.Entry, rules *cobra.C
 		if !ok {
 			continue
 		}
-		out = append(out, agentTarget{path: filepath.Join(filepath.Dir(path), "cards", g+".md"), mode: 0o644, generated: true,
+		out = append(out, agentTarget{root: root, path: filepath.Join(filepath.Dir(path), "cards", g+".md"), mode: 0o644, generated: true,
 			merge: func(old []byte) (agentconf.Result, error) { return agentconf.Whole(old, []byte(card)), nil }})
 	}
 	return out, nil
@@ -852,7 +859,14 @@ func (c agentClient) targets(scope agentScope, e agentconf.Entry, rules *cobra.C
 // mark (Notepad, PowerShell's Out-File) is not part of the format: the
 // merge reads past it, and it stays in front of the file.
 func readChange(t agentTarget) (agentChange, error) {
-	old, perm, exists, err := readUserFile(t.path)
+	dir, err := openAgentDir(t.root, t.path, false)
+	if err != nil {
+		return agentChange{}, agentFileError(t.path, err)
+	}
+	if dir != nil {
+		defer dir.Close()
+	}
+	old, perm, exists, err := readUserFile(dir, t.path)
 	if err != nil {
 		return agentChange{}, agentFileError(t.path, err)
 	}
@@ -873,7 +887,7 @@ func readChange(t agentTarget) (agentChange, error) {
 		return err
 	}
 	if t.shadowed != "" && t.mergePaired != nil {
-		sOld, sPerm, sExists, err := readUserFile(t.shadowed)
+		sOld, sPerm, sExists, err := readUserFile(dir, t.shadowed)
 		if err != nil {
 			return agentChange{}, agentFileError(t.shadowed, err)
 		}
@@ -936,30 +950,6 @@ func readChange(t agentTarget) (agentChange, error) {
 	return agentChange{agentTarget: t, old: old, exists: exists, perm: perm, result: r}, nil
 }
 
-// readUserFile reads a file of the user's that evo is about to edit: its
-// contents, mode (0 for a new one) and whether it is there. A symbolic
-// link is refused: rename would replace the link, and writing through it
-// would edit a file somewhere else (a link may come with a repository).
-func readUserFile(path string) ([]byte, fs.FileMode, bool, error) {
-	st, err := os.Lstat(path)
-	switch {
-	case stderrors.Is(err, fs.ErrNotExist):
-		return nil, 0, false, nil
-	case err != nil:
-		return nil, 0, false, err
-	case st.Mode()&fs.ModeSymlink != 0:
-		return nil, 0, false, clerrors.New(clerrors.CodeConfigInvalid,
-			i18n.Tf("%s is a symbolic link; evo does not write through it", "%s — символическая ссылка; evo не пишет через неё", path),
-			i18n.T("Add the entry to the file it points to by hand: --print shows it.",
-				"Добавьте запись в файл, на который она указывает, вручную: --print её покажет."))
-	case !st.Mode().IsRegular():
-		return nil, 0, false, clerrors.New(clerrors.CodeConfigInvalid,
-			i18n.Tf("%s is not a regular file", "%s — не обычный файл", path), "")
-	}
-	data, err := os.ReadFile(path)
-	return data, st.Mode().Perm(), true, err
-}
-
 func (ch agentChange) diff() []string {
 	return ch.diffTo(ch.result.Data)
 }
@@ -1010,7 +1000,12 @@ func (ch agentChange) done() string {
 // since it was read: a client may rewrite its file (Claude Code keeps
 // ~/.claude.json up to date) while the person reads the diff.
 func (ch agentChange) write() error {
-	now, _, exists, err := readUserFile(ch.path)
+	dir, err := openAgentDir(ch.root, ch.path, true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	now, _, exists, err := readUserFile(dir, ch.path)
 	if err != nil {
 		return err
 	}
@@ -1020,7 +1015,7 @@ func (ch agentChange) write() error {
 	}
 	writePerm := ch.perm
 	if ch.shadowed != "" {
-		sNow, sPerm, sExists, err := readUserFile(ch.shadowed)
+		sNow, sPerm, sExists, err := readUserFile(dir, ch.shadowed)
 		if err != nil {
 			return agentFileError(ch.shadowed, err)
 		}
@@ -1033,12 +1028,14 @@ func (ch agentChange) write() error {
 		}
 	}
 	if ch.altGuard != "" {
-		if _, err := os.Lstat(ch.altGuard); !stderrors.Is(err, fs.ErrNotExist) {
+		if _, err := agentFileInfo(dir, ch.altGuard); err != nil && !stderrors.Is(err, fs.ErrNotExist) {
+			return agentFileError(ch.altGuard, err)
+		} else if err == nil {
 			return fmt.Errorf(i18n.T("%s changed while evo waited for the answer, nothing was written to %s: run the command again",
 				"%s изменился, пока evo ждал ответа, в %s ничего не записано: повторите команду"), ch.altGuard, ch.path)
 		}
 	}
-	return config.WriteFileAtomic(ch.path, ch.result.Data, writePerm)
+	return writeAgentFile(dir, ch.path, ch.result.Data, writePerm)
 }
 
 // pathEvoWarning is the warning about the evo the client starts from its

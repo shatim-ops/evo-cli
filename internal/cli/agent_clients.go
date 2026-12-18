@@ -5,6 +5,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -97,7 +98,16 @@ type clientFile struct {
 }
 
 func (f clientFile) path() (string, error) {
-	path, _, _, err := f.paths()
+	var root *os.Root
+	if f.alt != "" {
+		var err error
+		root, err = f.base.openAgentRoot()
+		if err != nil {
+			return "", err
+		}
+		defer root.Close()
+	}
+	path, _, _, err := f.paths(root)
 	return path, err
 }
 
@@ -105,7 +115,7 @@ func (f clientFile) path() (string, error) {
 // paired base file rel whenever alt is chosen (whether rel already exists or
 // may appear while waiting for confirmation), and altGuard when rel is chosen
 // so write can detect if alt appeared while waiting.
-func (f clientFile) paths() (path, shadowed, altGuard string, err error) {
+func (f clientFile) paths(root *os.Root) (path, shadowed, altGuard string, err error) {
 	dir, err := f.base.dir()
 	if err != nil {
 		return "", "", "", err
@@ -113,8 +123,17 @@ func (f clientFile) paths() (path, shadowed, altGuard string, err error) {
 	rel := filepath.Join(dir, filepath.FromSlash(f.rel))
 	if f.alt != "" {
 		alt := filepath.Join(dir, filepath.FromSlash(f.alt))
-		if _, err := os.Lstat(alt); err == nil {
-			return alt, rel, "", nil
+		parent, err := openAgentDir(root, alt, false)
+		if err != nil {
+			return "", "", "", agentFileError(alt, err)
+		}
+		if parent != nil {
+			defer parent.Close()
+			if _, err := parent.Lstat(filepath.Base(alt)); err == nil {
+				return alt, rel, "", nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", "", "", agentFileError(alt, err)
+			}
 		}
 		return rel, "", alt, nil
 	}

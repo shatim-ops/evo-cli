@@ -28,6 +28,7 @@ func TestComputeRequest_MasksReflectedSecretsAcrossStatuses(t *testing.T) {
 	const (
 		bearerMarker = "compute-bearer-marker-987654321"
 		secretMarker = "compute-secret-marker-123456789"
+		pemMarker    = "synthetic-pem-data"
 	)
 	t.Setenv("CLOUDRU_SECRET", secretMarker)
 
@@ -40,6 +41,14 @@ func TestComputeRequest_MasksReflectedSecretsAcrossStatuses(t *testing.T) {
 		wantSub    []string
 		wantHintNE bool
 	}{
+		{
+			name:     "400 with unregistered private key",
+			status:   http.StatusBadRequest,
+			body:     "invalid -----BEGIN RSA PRIVATE KEY-----\n" + pemMarker + "\n-----END RSA PRIVATE KEY----- rejected",
+			wantCode: clierrors.CodeAPIError,
+			wantExit: clierrors.ExitAPI,
+			wantSub:  []string{"400", "invalid [REDACTED] rejected"},
+		},
 		{
 			name:       "403 with bearer and secret",
 			status:     http.StatusForbidden,
@@ -116,7 +125,7 @@ func TestComputeRequest_MasksReflectedSecretsAcrossStatuses(t *testing.T) {
 			}
 
 			allText := err.Error() + "\n" + ce.Hint + "\n" + se.Body + "\n" + se.Error()
-			for _, bad := range []string{bearerMarker, secretMarker} {
+			for _, bad := range []string{bearerMarker, secretMarker, pemMarker} {
 				if strings.Contains(allText, bad) {
 					t.Errorf("leaked secret marker %q in:\n%s", bad, allText)
 				}
