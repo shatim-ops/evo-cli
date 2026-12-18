@@ -653,7 +653,7 @@ func (c treeCmd) show(p *output.Printer, w io.Writer, text string) error {
 		}
 		return c.render(p, w, text)
 	}
-	view := tableView{Columns: c.Columns, Headers: c.headers}
+	view := tableView{Tool: c.Tool, Columns: c.Columns, Headers: c.headers}
 	if c.Tool == "redis_operation" && view.ru() {
 		view.Fields = redisOperationFieldsRU
 	}
@@ -1036,6 +1036,7 @@ func helpHint(cmd *cobra.Command) string {
 // Russian its titles, да/нет and the notes under a list are Russian; --json
 // and MCP keep the tool's answer.
 type tableView struct {
+	Tool    string
 	Columns []string
 	// Headers are the Russian column titles by key (treeHeadersRU).
 	Headers map[string]string
@@ -1104,6 +1105,19 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	// sanitized (output.SanitizeCell).
 	if m, ok := v.(map[string]any); ok {
 		delete(m, "_untrusted")
+		if view.Tool == "dns_record_delete" && m["next_tool"] == "dns_record_get" {
+			args, _ := m["next_args"].(map[string]any)
+			id, _ := args["record_id"].(string)
+			if uuidPattern.MatchString(id) {
+				command := fmt.Sprintf("evo dns record-get %q", id)
+				if vis, _ := args["type"].(string); vis == "public" || vis == "private" {
+					command += " --type " + vis
+				}
+				m[i18n.T("Check later", "Проверить позже")] = command
+				delete(m, "next_tool")
+				delete(m, "next_args")
+			}
+		}
 	}
 	selection, empty := selectionLine(v)
 	if selection != "" {

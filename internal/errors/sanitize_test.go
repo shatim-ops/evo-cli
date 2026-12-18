@@ -1287,3 +1287,41 @@ func TestSanitizeCloudBody_GenericSecretAssignmentsAndNestedJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestSanitizeCloudRecord_PublicCertificate(t *testing.T) {
+	isolateProcessSecrets(t)
+	const cert = "-----BEGIN CERTIFICATE-----\nY2VydA==\n-----END CERTIFICATE-----"
+	type version struct {
+		Certificate string `json:"certificate"`
+		Note        string `json:"note"`
+	}
+	clean, ok := SanitizeCloudRecord(version{
+		Certificate: cert,
+		Note:        "Bearer fixture-bearer client_secret=fixture-client https://example.invalid/?password=fixture-pass&token=fixture-token\n-----BEGIN PRIVATE KEY-----\nfixture-pem\n-----END PRIVATE KEY-----\nfixture-active",
+	}, "fixture-active")
+	if !ok || clean.Certificate != cert || strings.Contains(clean.Note, "fixture-") || !strings.Contains(clean.Note, "[REDACTED]") {
+		t.Errorf("unexpected sanitized certificate: %#v (ok=%t)", clean, ok)
+	}
+	if v, ok := SanitizeCloudRecord(version{Certificate: cert, Note: strings.Repeat("x", maxSanitizeBodyBytes)}); ok || v != (version{}) {
+		t.Fatal("an oversized record must fail closed")
+	}
+}
+
+func TestSanitizeCloudReceipt_PreservesFailureOnOverflow(t *testing.T) {
+	isolateProcessSecrets(t)
+	const id = "00000000-0000-4000-8000-000000000221"
+	m := map[string]any{"id": id, "done": true, "description": strings.Repeat("x", maxSanitizeBodyBytes)}
+	for _, tc := range []struct {
+		errors any
+		failed bool
+	}{
+		{nil, false}, {"", false}, {"  ", false}, {map[string]any{}, false}, {[]any{}, false},
+		{"failed", true}, {map[string]any{"code": 0}, true}, {[]any{nil}, true}, {42, true},
+	} {
+		m["errors"] = tc.errors
+		clean := SanitizeCloudReceipt(m)
+		if clean["id"] != id || clean["done"] != true || clean["description"] != nil || (clean["errors"] != nil) != tc.failed || tc.failed && clean["errors"] != bodyRedacted() {
+			t.Errorf("errors=%#v: unexpected fallback %#v", tc.errors, clean)
+		}
+	}
+}

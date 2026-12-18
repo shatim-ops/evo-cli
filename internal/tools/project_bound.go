@@ -887,7 +887,7 @@ var (
 			}
 			return nil, clierrors.New(clierrors.CodeNotFound,
 				i18n.Tf("DNS record %s is found in neither the public nor the private API", "DNS-запись %s не найдена ни в публичном, ни в приватном API", quoteCloud(id)),
-				i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
+				dnsRecordListHint(ctx))
 		},
 		check: func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error {
 			// Visibility and parent discovery can share their GET here.

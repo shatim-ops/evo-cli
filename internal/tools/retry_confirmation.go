@@ -206,7 +206,7 @@ func (r *Registry) retryByID(ctx context.Context, t Tool, args map[string]any, t
 		return "", false
 	}
 	if going := r.callsGoingOn(ctx, t.Name, args); len(going) > 0 {
-		return goingOnAnswer(t.Name, going), true
+		return goingOnAnswer(ctx, t.Name, going), true
 	}
 	for _, in := range r.cutCalls(ctx, t.Name, args) {
 		sources = append(sources, in.Dir+"\x00"+in.ID)
@@ -273,7 +273,7 @@ func diskRetryReview(ctx context.Context, r *Registry, t Tool, args map[string]a
 // to this key, project, exact arguments and the set of unresolved sends.
 func reviewDiskRetry(ctx context.Context, r *Registry, t Tool, args map[string]any, token string, confirmed bool, preview Handler) string {
 	if going := r.callsGoingOn(ctx, t.Name, args); len(going) > 0 {
-		return goingOnAnswer(t.Name, going)
+		return goingOnAnswer(ctx, t.Name, going)
 	}
 	mine := r.cutCalls(ctx, t.Name, args)
 	if len(mine) == 0 {
@@ -313,7 +313,7 @@ func reviewDiskRetry(ctx context.Context, r *Registry, t Tool, args map[string]a
 		out["interrupted"] = map[string]any{"read_tool": t.Decl.Created.list, "blocked": true}
 		return toJSON(out)
 	}
-	warning, interrupted := cutCallWarning(t.Name, mine)
+	warning, interrupted := cutCallWarning(ctx, t.Name, mine)
 	interrupted["retry_confirmation"] = r.retries.issue(binding)
 	if callerOf(ctx) == nil {
 		warning += i18n.T(" Pass retry_confirmation only with that approval.", " Передавайте retry_confirmation только после этого согласия.")

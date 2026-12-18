@@ -173,3 +173,25 @@ func TestImageGet_ByNameCompactAndFull(t *testing.T) {
 func (catalogCloud) PriceCalculation(context.Context, string, provision.PriceCalculationRequest) (*provision.PriceCalculation, error) {
 	return nil, errNoPriceAPI
 }
+
+func TestImageList_RedactionBudgetPerRow(t *testing.T) {
+	const token = "eyJmb28iOiJiYXIifQ.eyJ0ZXN0IjoxfQ.fixture-signature"
+	zn := zoneNamer{ctx: t.Context()}
+	zone := zn.short(provision.ImageAvailZone{AvailabilityZoneName: token})
+	if strings.Contains(zone, "fixture-signature") {
+		t.Fatal("abbreviating the zone exposed a credential")
+	}
+	rows := make([]imageRow, 128)
+	for i := range rows {
+		rows[i] = imageRow{ID: catImg1, Name: "ubuntu", DisplayName: strings.Repeat("x", 550) + " Bearer fixture-credential", ZonesReady: []string{"AZ-1"}}
+	}
+	public, err := publicImageRows(t.Context(), rows)
+	if err != nil || len(public) != len(rows) {
+		t.Fatalf("got %d rows: %v", len(public), err)
+	}
+	for i, row := range public {
+		if row.ID != catImg1 || row.Name != "ubuntu" || !strings.HasSuffix(row.DisplayName, "Bearer [REDACTED]") || !strings.HasSuffix(rows[i].DisplayName, "fixture-credential") {
+			t.Fatalf("row %d not sanitized independently", i)
+		}
+	}
+}

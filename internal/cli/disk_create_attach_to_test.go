@@ -18,6 +18,44 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
+func TestDiskCreate_ZoneAndAttachToRefusedBeforeCloud(t *testing.T) {
+	setupCLI(t)
+	saveProfile(t, "default", pvProject)
+	var requests atomic.Int32
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		return contractRT{status: http.StatusBadRequest, body: `{"message":"unexpected request"}`}.RoundTrip(r)
+	})
+	oldClient, oldBase := httpClient, httpretry.DefaultBase
+	httpClient, httpretry.DefaultBase = &http.Client{Transport: rt}, rt
+	t.Cleanup(func() { httpClient, httpretry.DefaultBase = oldClient, oldBase })
+
+	for _, mode := range []string{"--dry-run", "--yes"} {
+		newProcess()
+		code, stdout, stderr := runCLI(t, "", "disk", "create", "d1", "--size-gb", "10",
+			"--zone", pvZone, "--attach-to", parityVM, mode, "--json")
+		e, ok := errorEnvelope(stderr)
+		if code != 1 || !ok || e.Code != 1 || e.Reason != clerrors.CodeUsage || stdout != "" ||
+			!strings.Contains(e.Message, "zone") || !strings.Contains(e.Message, "attach_to") {
+			t.Errorf("%s: exit=%d, stdout=%s stderr=%s", mode, code, stdout, stderr)
+		}
+	}
+	for _, wire := range []string{"stdio", "http"} {
+		for _, confirmed := range []bool{false, true} {
+			args := map[string]any{"name": "d1", "size_gb": 10, "zone": pvZone, "attach_to": parityVM, "confirmed": confirmed}
+			m, text, failed := callParityMCP(t, wire, "disk_create", args)
+			msg, _ := m["error"].(string)
+			if !failed || m["reason"] != clerrors.CodeUsage || m["status"] != "error" ||
+				!strings.Contains(msg, "zone") || !strings.Contains(msg, "attach_to") {
+				t.Errorf("MCP %s confirmed=%t: %s", wire, confirmed, text)
+			}
+		}
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("conflicting selectors sent %d HTTP requests, want 0", n)
+	}
+}
+
 // Explicit empty or whitespace attach_to on disk_create must return USAGE
 // (exit 1) with zero HTTP calls across CLI (RU/EN/--json/text, with and
 // without --yes), evo tools call, and MCP stdio, while omitting attach_to

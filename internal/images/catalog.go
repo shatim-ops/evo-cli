@@ -439,19 +439,27 @@ func CandidateLine(img *provision.Image) string {
 	return line
 }
 
-func ambiguous(ref string, cands []*provision.Image) error {
+func ambiguous(ctx context.Context, ref string, cands []*provision.Image) error {
 	sortImages(cands)
 	lines := []string{i18n.Tf("image %q is ambiguous: %d matches", "образ %q неоднозначен: совпадений — %d", ref, len(cands))}
+	// Use a single public view for the error message and structured
+	// candidates. Candidate(id) still resolves against the original list.
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	shown := make([]*provision.Image, 0, min(len(cands), MaxCandidates))
 	for i, img := range cands {
 		if i == MaxCandidates {
 			lines = append(lines, i18n.Tf("  … and %d more", "  … и ещё %d", len(cands)-MaxCandidates))
 			break
 		}
-		lines = append(lines, "  "+CandidateLine(img))
-	}
-	shown := cands
-	if len(shown) > MaxCandidates {
-		shown = shown[:MaxCandidates]
+		candidate, ok := clierrors.SanitizeCloudRecord(provision.Image{
+			ID: img.ID, Name: img.Name, DisplayName: img.DisplayName, Type: img.Type,
+		}, extra...)
+		if !ok {
+			candidate.Name = clierrors.RedactedBody()
+		}
+		candidate.NotInProject = img.NotInProject
+		shown = append(shown, &candidate)
+		lines = append(lines, "  "+CandidateLine(&candidate))
 	}
 	return &AmbiguousError{Ref: ref, Candidates: shown, all: cands, err: clierrors.New(clierrors.CodeUsage,
 		strings.Join(lines, "\n"),
@@ -477,6 +485,14 @@ func searchWord(ref string) string {
 	return ref
 }
 
+// CommandRef avoids sending an empty or redacted name back to the API.
+func CommandRef(name, id string) string {
+	if strings.TrimSpace(name) == "" || strings.Contains(name, "[REDACTED]") {
+		return id
+	}
+	return name
+}
+
 // ShellQuote quotes s for a command line shown to a person, when it needs it.
 func ShellQuote(s string) string { return shellQuote(s) }
 
@@ -484,11 +500,11 @@ func ShellQuote(s string) string { return shellQuote(s) }
 // each with the placeholder value: one place for the tool's answer and the
 // CLI card.
 func MetaFlags(fields []string, value string) string {
-	out := ""
+	var out strings.Builder
 	for _, f := range fields {
-		out += " --meta " + shellQuote(f) + "=" + value
+		out.WriteString(" --meta " + shellQuote(f) + "=" + value)
 	}
-	return out
+	return out.String()
 }
 
 // shellQuote leaves a word of plain characters as it is and single-quotes
@@ -606,7 +622,7 @@ func (c Catalog) resolve(ctx context.Context, ref string, strictVisibility bool)
 					}
 				}
 			}
-			return nil, nil, ambiguous(ref, hit)
+			return nil, nil, ambiguous(ctx, ref, hit)
 		}
 	}
 	if len(matched) == 0 {
@@ -635,7 +651,7 @@ func (c Catalog) resolve(ctx context.Context, ref string, strictVisibility bool)
 	if len(cands) == 1 {
 		return checkVisibility(cands[0])
 	}
-	return nil, nil, ambiguous(ref, cands)
+	return nil, nil, ambiguous(ctx, ref, cands)
 }
 
 func (c Catalog) byID(ctx context.Context, id string) (*provision.ImageDetail, error) {

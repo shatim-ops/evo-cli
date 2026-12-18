@@ -146,18 +146,13 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 	used := map[string]bool{}
 	found := map[string]string{}
 	var bad []string
-	for _, c := range cases {
-		if !c.tool.Mutating || done[c.tool.Name] || c.state != "" {
-			continue
-		}
-		done[c.tool.Name] = true
-		full, set := fullOptionalArgs(c.tool, c.args, used)
+	check := func(c jsonCase, full map[string]any, set []string) {
 		if c.tool.Name == "subnet_create" {
 			// The first case uses zone. Exercise the other selector here.
 			delete(full, "zone")
 		}
 		if len(set) == 0 {
-			continue
+			return
 		}
 		tl, _ := reg.Lookup(c.tool.Name)
 		needsRetryToken := slices.Contains(set, "retry_confirmation")
@@ -225,7 +220,7 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 		answer, writes := call(true, false)
 		if len(writes) == 0 {
 			bad = append(bad, fmt.Sprintf("%s: the call with every optional argument writes nothing — a value of optionalArgs, or a line of optionalLeftOut: %s", c.tool.Name, clipLine(answer)))
-			continue
+			return
 		}
 		// The preview alone: an argument is not named by being given.
 		named := namedValues(preview, nil)
@@ -243,6 +238,16 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 					found[c.tool.Name+" "+a] = value
 				}
 			}
+		}
+	}
+	for _, c := range cases {
+		if !c.tool.Mutating || done[c.tool.Name] || c.state != "" {
+			continue
+		}
+		done[c.tool.Name] = true
+		variants, set := fullOptionalArgs(c.tool, c.args, used)
+		for _, full := range variants {
+			check(c, full, set)
 		}
 	}
 	for tool, args := range optionalArgs {
@@ -288,10 +293,9 @@ func summarized(values map[string]bool) bool {
 // sizeLines is the summary of a text by its size and lines.
 var sizeLines = regexp.MustCompile(`^\d+ bytes, \d+ lines`)
 
-// fullOptionalArgs is base with every optional argument of tl set, and the
-// names of those set; used records the lines of optionalArgs and
-// optionalLeftOut it took.
-func fullOptionalArgs(tl tools.Tool, base map[string]any, used map[string]bool) (map[string]any, []string) {
+// fullOptionalArgs returns variants that together exercise each optional
+// argument. used records the entries of optionalArgs and optionalLeftOut.
+func fullOptionalArgs(tl tools.Tool, base map[string]any, used map[string]bool) ([]map[string]any, []string) {
 	full := copyArgs(base)
 	var set []string
 	for k, raw := range schemaProps(tl) {
@@ -316,5 +320,12 @@ func fullOptionalArgs(tl tools.Tool, base map[string]any, used map[string]bool) 
 		set = append(set, k)
 	}
 	sort.Strings(set)
-	return full, set
+	if tl.Name == "disk_create" {
+		// Check both placement options through to the write.
+		byZone := copyArgs(full)
+		delete(byZone, "attach_to")
+		delete(full, "zone")
+		return []map[string]any{byZone, full}, set
+	}
+	return []map[string]any{full}, set
 }

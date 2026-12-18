@@ -193,10 +193,15 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 				delete(item, "defaultValue")
 			}
 		}
-		extra := append([]string{req.UserDataTemplate}, httpretry.ActiveSecretsFromContext(ctx)...)
+		// A public default can be part of a name, a UUID or even the JSON
+		// syntax. Only declared secrets should mask echoes elsewhere.
+		var extra []string
 		for _, field := range req.ImageMetadata {
-			extra = append(extra, field.DefaultValue)
+			if field.Sensitive && field.DefaultValue != "" {
+				extra = append(extra, field.DefaultValue)
+			}
 		}
+		extra = append(extra, httpretry.ActiveSecretsFromContext(ctx)...)
 		img = clierrors.SanitizeCloudReceipt(img, extra...)
 		id, ok := validCloudUUID(stringArg(img, "id"))
 		if err != nil || !ok {

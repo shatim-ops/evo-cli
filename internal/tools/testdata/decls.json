@@ -279,6 +279,12 @@
   },
   "disk_create": {
     "project": true,
+    "exclusive_args": [
+      [
+        "zone",
+        "attach_to"
+      ]
+    ],
     "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.diskRetryReview",
     "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.diskReserve",
     "created": "{id:disk.id lost:disk_id arg: none: list:disk_list field:disks listArgs:[] requireStatus:true read: op: delete:disk_delete}",

@@ -87,6 +87,9 @@ func (s *Registry) planCertIssueLE(ctx context.Context, args map[string]any) (*P
 		if err != nil {
 			return lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), err))
 		}
+		if failure := certWriteFailure(ctx, op, ""); failure != "" {
+			return failure, true
+		}
 		if _, ok := validCloudID(rawOpID); !ok {
 			text, isErr := lostCreate(ctx, "cert_issue_le", list, i18n.T("certificate", "сертификат"), name, nil, "cert_get id", fmt.Errorf(i18n.T("issue certificate: %w", "выпуск сертификата: %w"), noID("operation")))
 			if isErr {
@@ -195,7 +198,7 @@ func pemArg(args map[string]any, key string) string {
 // offline, so the check is the confirmed call's. list is for lostCreate.
 func certNameTaken(ctx context.Context, cli *certmanager.Client, name string) (list func(context.Context) ([]map[string]any, error), taken string) {
 	list = func(ctx context.Context) ([]map[string]any, error) {
-		return namedResources(cli.List(ctx, certmanager.ListOptions{Name: name}))
+		return namedResources(cli.List(ctx, certmanager.ListOptions{Name: name, CheckNames: true}))
 	}
 	existing, err := list(ctx)
 	if err != nil {
@@ -224,6 +227,44 @@ func validateCertRenewArgs(args map[string]any) error {
 	return err
 }
 
+func certListHint(ctx context.Context) string {
+	if caller := callerOf(ctx); caller != nil && !caller.JSON {
+		return i18n.T("Check the certificate list with 'evo cert list'.", "Проверьте список сертификатов командой 'evo cert list'.")
+	}
+	return i18n.T("Check the certificate list with cert_list.", "Проверьте список сертификатов через cert_list.")
+}
+
+// certWriteFailure checks both Certificate Manager failure formats before
+// interpreting an operation ID. A plural errors payload can arrive without
+// an ID or completion flag. Its messages must not enter the error text.
+// renewID is the validated certificate ID for renewal, empty for issuance.
+func certWriteFailure(ctx context.Context, op map[string]any, renewID string) string {
+	_, code, failed := opFailure(op["error"])
+	if !failed && isOpOKError(op["error"]) && !clierrors.HasCloudErrors(op["errors"]) {
+		return ""
+	}
+	detail, platformCode := formatSafeOpFailureDetail(ctx, code)
+	fields := map[string]any{}
+	if platformCode != nil {
+		fields["platform_code"] = platformCode
+	}
+	if opID, ok := validCloudUUID(stringArg(op, "id")); ok {
+		fields["operation_id"] = opID
+	}
+	if renewID == "" {
+		return errAnswer(clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("Cloud.ru could not issue the certificate: %s", "Cloud.ru не смог выпустить сертификат: %s", detail),
+			certListHint(ctx)), fields)
+	}
+	hint := i18n.T("Check the certificate with cert_get.", "Проверьте сертификат через cert_get.")
+	if caller := callerOf(ctx); caller != nil && !caller.JSON {
+		hint = i18n.Tf("Check the certificate with 'evo cert get %q'.", "Проверьте сертификат командой 'evo cert get %q'.", renewID)
+	}
+	return errAnswer(clierrors.New(clierrors.CodeAPIError,
+		i18n.Tf("Cloud.ru could not renew the certificate: %s", "Cloud.ru не смог перевыпустить сертификат: %s", detail),
+		hint), fields)
+}
+
 func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Plan, error) {
 	id, err := certRenewID(args)
 	if err != nil {
@@ -242,18 +283,8 @@ func (s *Registry) planCertRenew(ctx context.Context, args map[string]any) (*Pla
 		if err != nil {
 			return errResult(err), true
 		}
-		if _, code, failed := opFailure(op["error"]); failed || !isOpOKError(op["error"]) {
-			detail, platformCode := formatSafeOpFailureDetail(ctx, code)
-			fields := map[string]any{}
-			if platformCode != nil {
-				fields["platform_code"] = platformCode
-			}
-			if opID, ok := validCloudUUID(stringArg(op, "id")); ok {
-				fields["operation_id"] = opID
-			}
-			return errAnswer(clierrors.New(clierrors.CodeAPIError,
-				i18n.Tf("Cloud.ru could not renew the certificate: %s", "Cloud.ru не смог перевыпустить сертификат: %s", detail),
-				i18n.T("Check the certificate with cert_get.", "Проверьте сертификат через cert_get.")), fields), true
+		if failure := certWriteFailure(ctx, op, id); failure != "" {
+			return failure, true
 		}
 		out := map[string]any{"status": "renewing", "operation": op}
 		if opID, ok := validCloudUUID(stringArg(op, "id")); ok {
@@ -414,5 +445,18 @@ func (s *Registry) handleCertOperation(ctx context.Context, args map[string]any)
 	if err != nil {
 		return errResult(err), true
 	}
-	return s.operation(ctx, "cert_operation", args, func(ctx context.Context) (any, error) { return cli.GetOperation(ctx, id) })
+	return s.operation(ctx, "cert_operation", args, func(ctx context.Context) (any, error) {
+		op, err := cli.GetOperation(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		// The operation's singular error is part of the polling result.
+		// The API's plural errors envelope instead rejects this read.
+		if clierrors.HasCloudErrors(op["errors"]) {
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.T("Cloud.ru reported errors for the certificate operation.", "Cloud.ru сообщил об ошибках операции с сертификатом."),
+				certListHint(ctx))
+		}
+		return op, nil
+	})
 }

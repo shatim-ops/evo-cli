@@ -390,6 +390,9 @@ func contractArgs(tl Tool) map[string]any {
 	// Keep the default call eligible for an actual request. The conflict
 	// cases are exercised separately before any HTTP request.
 	switch tl.Name {
+	case "disk_create":
+		// Keep resolving the target VM, which determines the zone.
+		delete(args, "zone")
 	case "s3_put":
 		delete(args, "content_base64")
 	case "subnet_create":

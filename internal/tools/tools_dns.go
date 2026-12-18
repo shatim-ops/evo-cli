@@ -100,10 +100,17 @@ func dnsRecordGone(err error) bool {
 // dnsRecordNotFound is the refusal of a record the API answered it has no
 // record for (dnsRecordGone), in the terms of evo: NOT_FOUND, which the
 // delete reads as already_deleted (D26).
-func dnsRecordNotFound(vis, recordID string) error {
+func dnsRecordNotFound(ctx context.Context, vis, recordID string) error {
 	return clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("DNS record %s is not in the %s API", "DNS-записи %s нет в API %s зон", recordID, vis),
-		i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
+		dnsRecordListHint(ctx))
+}
+
+func dnsRecordListHint(ctx context.Context) string {
+	if callerOf(ctx) != nil {
+		return i18n.Tf("See evo dns %s <zone-id> for the record IDs.", "ID записей — в выводе evo dns %s <zone-id>.", dnsRecordsVerb)
+	}
+	return i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id).")
 }
 
 func readDNSRecord(ctx context.Context, cli *dns.Client, vis, id string) (map[string]any, error) {
@@ -116,7 +123,7 @@ func readDNSRecord(ctx context.Context, cli *dns.Client, vis, id string) (map[st
 func dnsGetRecord(ctx context.Context, cli *dns.Client, vis, recordID string) (map[string]any, error) {
 	m, err := readDNSRecord(ctx, cli, vis, recordID)
 	if dnsRecordGone(err) {
-		return nil, dnsRecordNotFound(vis, recordID)
+		return nil, dnsRecordNotFound(ctx, vis, recordID)
 	}
 	return m, err
 }
@@ -132,7 +139,7 @@ func dnsDeleteRecord(ctx context.Context, cli *dns.Client, vis, recordID string)
 		return op, err
 	}
 	if _, readErr := cli.GetRecord(ctx, vis, recordID); dnsRecordGone(readErr) {
-		return nil, dnsRecordNotFound(vis, recordID)
+		return nil, dnsRecordNotFound(ctx, vis, recordID)
 	}
 	return nil, err
 }
@@ -164,7 +171,7 @@ func dnsRecordLookup(ctx context.Context, cli *dns.Client, args map[string]any, 
 	}
 	return "", nil, clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("DNS record %s is found in neither the public nor the private API", "DNS-запись %s не найдена ни в публичном, ни в приватном API", recordID),
-		i18n.T("See dns_records (zone_id) for the record ids.", "ID записей — в выводе dns_records (zone_id)."))
+		dnsRecordListHint(ctx))
 }
 
 // --- Zones ---

@@ -145,6 +145,15 @@ func callerOf(ctx context.Context) *Caller {
 	return c
 }
 
+// commandForCaller names an action in human CLI output. JSON previews
+// and machine fields such as interrupted.read_tool keep the tool name.
+func commandForCaller(ctx context.Context, tool string) string {
+	if c := callerOf(ctx); c != nil && !c.JSON {
+		return cliCommand(tool)
+	}
+	return tool
+}
+
 // silent is the progress printer of a call nobody watches: it shows
 // nothing.
 var silent = output.NewWithWriter(io.Discard, output.ModeJSON, false)

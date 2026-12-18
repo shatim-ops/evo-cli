@@ -389,21 +389,51 @@ func SanitizeCloudBodyWithExtra(body string, extraSecrets ...string) string {
 	return sanitizeCloudBody(body, extraSecrets)
 }
 
+// SanitizeCloudRecord applies the body limits and masking rules to one
+// record at a time. A large catalogue must not exhaust a single record's
+// budget. On failure the caller gets a zero value, never the original data.
+func SanitizeCloudRecord[T any](record T, extraSecrets ...string) (T, bool) {
+	var zero T
+	data, err := json.Marshal(record)
+	if err != nil {
+		return zero, false
+	}
+	clean := SanitizeCloudBodyWithExtra(string(data), extraSecrets...)
+	var out T
+	if IsOmittedBody(clean) || json.Unmarshal([]byte(clean), &out) != nil {
+		return zero, false
+	}
+	return out, true
+}
+
+// HasCloudErrors distinguishes an empty JSON errors field from a refusal.
+// Unknown non-null shapes cannot establish success.
+func HasCloudErrors(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []any:
+		return len(v) != 0
+	case map[string]any:
+		return len(v) != 0
+	default:
+		return true
+	}
+}
+
 // SanitizeCloudReceipt masks secrets in an untyped operation or create
 // response, including copies of the same secret outside its original field.
 // When the sanitizer cannot safely return the body, retain only the safe
 // identity and completion signals. Never turn a hidden error into success.
 func SanitizeCloudReceipt(m map[string]any, extraSecrets ...string) map[string]any {
-	if data, err := json.Marshal(m); err == nil {
-		clean := SanitizeCloudBodyWithExtra(string(data), extraSecrets...)
-		var out map[string]any
-		if !IsOmittedBody(clean) && json.Unmarshal([]byte(clean), &out) == nil {
-			return out
-		}
+	if out, ok := SanitizeCloudRecord(m, extraSecrets...); ok {
+		return out
 	}
 	out := map[string]any{}
-	if id, ok := m["id"].(string); ok && IsUUID(strings.TrimSpace(id)) && !EchoesActiveSecret(id, extraSecrets...) {
-		out["id"] = strings.TrimSpace(id)
+	if id := safeReceiptID(m["id"], extraSecrets...); id != "" {
+		out["id"] = id
 	}
 	if done, ok := m["done"].(bool); ok {
 		out["done"] = done
@@ -411,7 +441,21 @@ func SanitizeCloudReceipt(m map[string]any, extraSecrets ...string) map[string]a
 	if m["error"] != nil {
 		out["error"] = bodyRedacted()
 	}
+	if HasCloudErrors(m["errors"]) {
+		out["errors"] = bodyRedacted()
+	}
 	return out
+}
+
+// A receipt omitted from the output may still identify a real resource.
+// Only a UUID that does not reflect an active credential is safe to keep.
+func safeReceiptID(value any, extraSecrets ...string) string {
+	raw, _ := value.(string)
+	id := strings.TrimSpace(raw)
+	if !IsUUID(id) || EchoesActiveSecret(raw, extraSecrets...) {
+		return ""
+	}
+	return id
 }
 
 // ContainsActiveSecret reports whether val contains an active secret (pinned,

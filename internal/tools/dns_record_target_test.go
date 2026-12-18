@@ -28,9 +28,9 @@ func TestDNSRecordNameInNotices(t *testing.T) {
 	r := &Registry{}
 	in := intent.Intent{Tool: "dns_record_create", Name: "www\x00a"}
 	mine := []intent.Intent{in}
-	cut, _ := cutCallWarning(in.Tool, mine)
+	cut, _ := cutCallWarning(t.Context(), in.Tool, mine)
 	var going struct{ Message string }
-	if err := json.Unmarshal([]byte(goingOnAnswer(in.Tool, mine)), &going); err != nil {
+	if err := json.Unmarshal([]byte(goingOnAnswer(t.Context(), in.Tool, mine)), &going); err != nil {
 		t.Fatal(err)
 	}
 	pendingNote, _ := r.pendingNote(in, nil)
