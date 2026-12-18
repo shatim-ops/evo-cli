@@ -65,9 +65,8 @@ intent_smoke() (
 	mkdir -p "$dir"/{profile,.evo/intents}
 	cd "$dir" || exit 1
 	export CLOUDRU_CONFIG_DIR="$PWD/profile"
-	if ! evo intent close --help >help 2>/dev/null || ! grep -Fq 'intent close <id>' help; then
-		return 77
-	fi
+	# В Windows код неизвестной команды совпадает с ожидаемым отказом.
+	evo intent close --help >help 2>/dev/null && grep -Fq 'intent close <id>' help || return 1
 	case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) want=2 ;; esac
 	printf '{"id":"%s","tool":"redis_create","surface":"cli","sent":true,"ended":true}\n' "$id" >receipt
 	cp receipt ".evo/intents/$id.json"

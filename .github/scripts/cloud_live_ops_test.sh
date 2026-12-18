@@ -513,6 +513,49 @@ GITHUB_REPOSITORY=o/r GH_TOKEN=t E2E_LIVE_TTL=0 "$here/cloud-live.sh" sweep evo-
 want "общая уборка рядом с живым запуском: код" "$rc" 0
 want "общая уборка: удалена только группа завершённого запуска" "$(grep -c '^DELETE /security-groups/' "$FAKE_DIR/calls") $(grep -c '^DELETE /security-groups/sgdone$' "$FAKE_DIR/calls")" "1 1"
 
+# Отказ снимает только успешный повтор DELETE той же копии. В последнем
+# сценарии одна копия исчезает без подтверждения, другая удалена повтором.
+for scenario in retry vanished mixed; do
+	world
+	fake_evo_answer list_security_groups 0 0 '{"security_groups":[]}'
+	first='{"id":"a","name":"evo-e2e-ops-r7a1-a"}'
+	case "$scenario" in
+	retry) expected='clean' expected_rc=0 deletes='a a' ;;
+	vanished) expected='remaining' expected_rc=1 deletes='a' ;;
+	mixed) expected='remaining' expected_rc=1 deletes='a b a' ;;
+	esac
+	{
+		if [[ $scenario == mixed ]]; then
+			echo "GET! /backups[?]* 200 {\"items\":[$first,{\"id\":\"b\",\"name\":\"evo-e2e-ops-r7a1-b\"}],\"total\":2}"
+		else
+			echo "GET! /backups[?]* 200 {\"items\":[$first],\"total\":1}"
+		fi
+		[[ $scenario == vanished ]] || echo "GET! /backups[?]* 200 {\"items\":[$first],\"total\":1}"
+		echo 'DELETE! /backups/a 409'
+		echo 'DELETE /backups/b 409'
+		echo 'DELETE /backups/a 204'
+	} >"$FAKE_DIR/http"
+	rc=0
+	SWEEP_PAUSE=0 "$here/cloud-live.sh" sweep "evo-e2e-ops-$RUN" ops >"$tmp/out" 2>&1 || rc=$?
+	want "уборка $scenario: код" "$rc" "$expected_rc"
+	want "уборка $scenario: итог" "$(grep '^backup: ' "$tmp/out")" "backup: $expected"
+	want "уборка $scenario: DELETE" "$(sed -n 's|^DELETE /backups/||p' "$FAKE_DIR/calls" | paste -sd ' ' -)" "$deletes"
+done
+
+# Каждое чтение длится больше 10 минут. Даже в последней сверке маска
+# должна попасть в stdout шага перед каждым чтением с новым токеном.
+world
+if ! bash -c 'source /dev/stdin' "$here/cloud-live.sh" sweep >"$tmp/out" <<'SWEEP_MASK'
+source <(sed '/^case "\$area" in$/,$d' "$0")
+lst_done() {
+	[[ $((SECONDS - TOKEN_AT)) -lt 600 ]] || return 1
+	SECONDS=$((SECONDS + 601))
+}
+sweep "evo-e2e-ops-$RUN" "backup tag"
+SWEEP_MASK
+then echo "FAIL: обновление токена перед последней сверкой"; fail=1; fi
+want "маски токенов уборки в stdout" "$(grep -cx '::add-mask::tok' "$tmp/out")" 4
+
 # Г-10: ВМ → карточка → остановка и её повтор → запуск и его повтор →
 # перезагрузка и повтор сразу → set-power по id, которого нет → flavor на
 # шаг вверх: на запущенной отказ не по квоте, остановка, смена, возврат.

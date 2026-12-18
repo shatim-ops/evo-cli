@@ -74,13 +74,18 @@ type workflow struct {
 
 func readWorkflows(t *testing.T) map[string]workflow {
 	t.Helper()
-	files, err := filepath.Glob(filepath.Join("..", "..", ".github", "workflows", "*.yml"))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no workflows: %v", err)
+	dir := filepath.Join("..", "..", ".github", "workflows")
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
 	out := map[string]workflow{}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
+	for _, file := range files {
+		f := file.Name()
+		if file.IsDir() || (filepath.Ext(f) != ".yml" && filepath.Ext(f) != ".yaml") {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,7 +93,10 @@ func readWorkflows(t *testing.T) map[string]workflow {
 		if err := yaml.Unmarshal(b, &w); err != nil {
 			t.Fatalf("%s: %v", f, err)
 		}
-		out[filepath.Base(f)] = w
+		out[f] = w
+	}
+	if len(out) == 0 {
+		t.Fatal("no workflows")
 	}
 	return out
 }
@@ -1205,27 +1213,31 @@ func TestWorkflows_CloudE2EStderrRedacted(t *testing.T) {
 // Credentials and cloud error text may appear on either stream of configure.
 // Each workflow that configures a profile uses the same fixed result publisher.
 func TestWorkflows_ConfigurePublishedSafely(t *testing.T) {
-	ws := readWorkflows(t)
-	for _, file := range []string{"cloud-e2e.yml", "cloud-readonly-os.yml", "api-probe.yml"} {
-		configures := 0
-		for job, j := range ws[file].Jobs {
+	direct := regexp.MustCompile(`(?i)\bevo(\.exe)?["']?\s+([^;&|<>]*\s+)?["']?configure\b`)
+	configures := map[string]int{}
+	for file, w := range readWorkflows(t) {
+		for job, j := range w.Jobs {
 			for _, step := range j.Steps {
-				for _, line := range strings.Split(step.Run, "\n") {
+				for _, line := range strings.Split(strings.ReplaceAll(step.Run, "\\\n", ""), "\n") {
 					line = strings.TrimSpace(line)
 					if strings.HasPrefix(line, "#") {
 						continue
 					}
-					if strings.Contains(line, "evo configure ") {
+					if direct.MatchString(line) {
 						t.Errorf("%s/%s invokes configure directly", file, job)
 					}
 					if strings.TrimSuffix(line, " 2>&1") == ".github/scripts/configure_safe.sh" {
-						configures++
+						configures[file]++
 					}
 				}
 			}
 		}
-		if configures == 0 {
-			t.Errorf("%s has no safe configure step", file)
+	}
+	for file, minCalls := range map[string]int{
+		"cloud-e2e.yml": 1, "cloud-readonly-os.yml": 1, "api-probe.yml": 1, "stand.yml": 2,
+	} {
+		if configures[file] < minCalls {
+			t.Errorf("%s has %d safe configure calls, want at least %d", file, configures[file], minCalls)
 		}
 	}
 }

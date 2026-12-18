@@ -264,13 +264,11 @@ if printf '%s\n' "$init" "$notify_init" "$list_req" \
 else
 	bad "stdio: tools/list --read-only"
 fi
-case_code=0
-intent_smoke "$tmp/intent" || case_code=$?
-case $case_code in
-0) ok "intent close" "отказ в неинтерактивном режиме" ;;
-77) skip "intent close" "команда отсутствует в сборке" ;;
-*) bad "intent close" "код отказа или квитанция изменились" ;;
-esac
+if intent_smoke "$tmp/intent"; then
+	ok "intent close" "отказ в неинтерактивном режиме"
+else
+	bad "intent close" "команда недоступна, код отказа или квитанция изменились"
+fi
 
 echo "== MCP по HTTP"
 # D45 (1.3.1): токен короче 32 символов на адресе, который видит сеть, —

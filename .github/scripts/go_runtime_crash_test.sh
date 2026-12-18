@@ -1,24 +1,20 @@
 #!/usr/bin/env bash
-# Проверка go_runtime_crash.sh (job ci): сигнатуры сбоя рантайма Go из
-# случаев CI 22–28.10 узнаются и называют упавший пакет; падение теста,
-# паника теста и стек через internal/config — не сбой рантайма.
-set -uo pipefail
+# По образцам вывода go test проверяем и сигнатуру, и решение о повторе.
+set -euo pipefail
 here=$(dirname "$0")
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-fail=0
 tools=github.com/shatim-ops/evo-cli/internal/tools
 check() { # ИМЯ ждём(crash|none) ждём-подстроку; лог — на stdin
-	local got rc
+	local got rc=0
 	cat >"$dir/$1.log"
-	got=$(bash "$here/go_runtime_crash.sh" "$dir/$1.log")
-	rc=$?
+	got=$(RUNNER_OS=Windows bash "$here/go_runtime_crash.sh" "$dir/$1.log") || rc=$?
 	case "$2" in
 	crash) [ "$rc" = 0 ] && [[ "$got" == *"$3"* ]] && [[ "$got" != *$'\r'* ]] && return ;;
 	none) [ "$rc" = 1 ] && [ -z "$got" ] && return ;;
 	esac
 	printf 'FAIL %s: код %s, «%s»; ждём %s «%s»\n' "$1" "$rc" "$got" "$2" "$3"
-	fail=1
+	return 1
 }
 printf 'ok  \tgithub.com/x/agentconf\t0.1s\r\nruntime: marked free object in span\r\nfatal error: found pointer to free object\r\n\r\ngoroutine 5 gp=0x1 m=3 [running]:\r\nruntime.bgsweep(0x0)\r\nFAIL\t%s\t21.3s\r\nFAIL\r\n' "$tools" |
 	check free-object crash "found pointer to free object | $tools"
@@ -32,5 +28,29 @@ printf 'panic: runtime error: index out of range [3] with length 3\n\ngoroutine 
 	check test-panic none ""
 printf 'fatal error: unexpected signal during runtime execution\ngithub.com/shatim-ops/evo-cli/internal/config.privateACL(...)\n\tD:/a/evo-cli/internal/config/private_windows.go:42\nFAIL\tgithub.com/shatim-ops/evo-cli/internal/config\t1.0s\n' |
 	check config-stack none ""
-[ "$fail" = 0 ] && echo "go_runtime_crash: ok"
-exit "$fail"
+
+bottom='fatal error: exception dispatched below goroutine stack bottom'
+slice='fatal error: unsafe.Slice: len out of range'
+printf '%s\r\nruntime.sigtrampgo(0x1, 0x0)\r\nFAIL\t%s\t1.0s\r\n' "$bottom" "$tools" |
+	check sigtramp crash "$bottom | $tools"
+printf '%s\n%s\nruntime.hexdumpWords(0x1, 0x2, 0x3)\nFAIL\t%s\t1.0s\n' "$bottom" "$slice" "$tools" |
+	check hexdump crash "$bottom | $tools"
+printf '%s\nFAIL\t%s\t1.0s\n' "$slice" "$tools" |
+	check slice-only none ""
+printf '%s\nruntime.sigtrampgo(...)\nFAIL\t%s\t1.0s\n' "$slice" "$tools" |
+	check missing-primary none ""
+printf '%s\n%s\nFAIL\t%s\t1.0s\n' "$bottom" "$slice" "$tools" |
+	check missing-frame none ""
+printf '%s\nFAIL\t%s\t1.0s\nruntime.sigtrampgo(...)\nFAIL\tother\t1.0s\n' "$bottom" "$tools" |
+	check unrelated-frame none ""
+printf '%s\nruntime.sigtrampgo(...)\nFAIL\t%s\t1.0s\nFAIL\tother\t[build failed]\n' "$bottom" "$tools" |
+	check unrelated-failure none ""
+printf 'fatal error: fault\nFAIL\t-run\t1.0s\n' |
+	check flag-as-package none ""
+for other in '    --- FAIL: TestSomething/sub (0.01s)' 'WARNING: DATA RACE' 'github.com/x/internal/intent.Read(...)'; do
+	printf '%s\nruntime.sigtrampgo(...)\n%s\nFAIL\t%s\t1.0s\n' "$bottom" "$other" "$tools" |
+		check mixed none ""
+done
+printf 'fatal error: fault\nWARNING: DATA RACE\nFAIL\t%s\t1.0s\n' "$tools" |
+	check legacy-race none ""
+echo "go_runtime_crash: ok"
