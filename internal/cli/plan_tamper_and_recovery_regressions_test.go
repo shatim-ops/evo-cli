@@ -717,6 +717,17 @@ func TestProvision_WaitFalseRetriesPreserveExpectedVMIPAndRejectMismatch(t *test
 		t.Run(surface, func(t *testing.T) {
 			w, _ := withJSONWorld(t)
 			unwrapJSONWorldCloud(t)
+			// Give the VM poll time to observe the mismatched IP even if
+			// the runner pauses between ticks. Keep the fast poll interval.
+			base := toolEngine
+			toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+				e, err := base(opts)
+				if err == nil {
+					e.Timings.VMPollTimeout = 5 * time.Second
+				}
+				return e, err
+			}
+			t.Cleanup(func() { toolEngine = base })
 			t.Setenv("EVO_LANG", i18n.EN)
 			i18n.SetLang(i18n.EN)
 
