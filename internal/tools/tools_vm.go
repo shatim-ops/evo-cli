@@ -197,7 +197,7 @@ func vmCardNetwork(ctx context.Context, eng *engine.Engine, vmID string, det *pr
 		return missing
 	}
 
-	// Scope the lookup to the request even if a partial card omits its ID.
+	// Scope the lookup to the UUID used for the verified card.
 	listed, err := vmInterfaces(ctx, eng, vmID, !diagnose)
 	if err != nil {
 		missing = append(missing, notChecked("interfaces", err))
@@ -579,11 +579,11 @@ const vmSettleTimeout = 30 * time.Second
 // the 1.9 plan): the bound is the one evo holds a new disk to.
 const vmPowerTimeout = 5 * time.Minute
 
-// A partial card is sufficient for some views, but a change must
-// establish the target VM's identity on every read, including retries.
+// A change also requires a card from CloudAPI implementations that can
+// return nil without an error.
 func vmForChange(ctx context.Context, eng *engine.Engine, id string) (*provision.VM, error) {
 	vm, err := eng.CheckedVM(ctx, id)
-	if err == nil && (vm == nil || vm.ID == "") {
+	if err == nil && vm == nil {
 		return nil, provision.MissingVMID(id)
 	}
 	return vm, err
@@ -591,7 +591,7 @@ func vmForChange(ctx context.Context, eng *engine.Engine, id string) (*provision
 
 func vmDetailForChange(ctx context.Context, eng *engine.Engine, id string) (*provision.VMDetail, error) {
 	vm, err := eng.CheckedVMDetail(ctx, id)
-	if err == nil && (vm == nil || vm.ID == "") {
+	if err == nil && vm == nil {
 		return nil, provision.MissingVMID(id)
 	}
 	return vm, err

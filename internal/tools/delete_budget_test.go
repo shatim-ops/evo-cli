@@ -192,6 +192,30 @@ func TestDestroy_SlowGetVMAfterAcceptedDeleteKeepsHeldReceipt(t *testing.T) {
 	})
 }
 
+func TestDestroy_VMIdentityOnLastReadAfterDelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cloud := &destroyBudgetCloud{}
+		cloud.onGet = func(ctx context.Context) (*provision.VM, error) {
+			if cloud.getCalls == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &provision.VM{Status: "deleted"}, nil
+		}
+		r, dir := destroyBudgetRegistry(t, cloud, MCPCallBudget)
+		t.Chdir(dir)
+		text, isErr := r.handlers["destroy"](t.Context(), map[string]any{"vm_id": destroyBudgetVMID, "confirmed": true})
+		ans := parseAnswer(t, text)
+		if !isErr || ans["reason"] != clierrors.CodeAPIError || ans["status"] != "partial" ||
+			ans["cleanup_pending"] != true || ans["vm_status"] != nil || ans["floating_ip_id"] != "fip-1" {
+			t.Errorf("want identity error with pending cleanup, got %s", text)
+		}
+		if cloud.deleteCalls != 1 || cloud.getCalls != 2 || cloud.releasedFIP != "" {
+			t.Errorf("delete calls=%d, polls=%d, released=%q", cloud.deleteCalls, cloud.getCalls, cloud.releasedFIP)
+		}
+	})
+}
+
 func TestDestroy_ReportsLastObservedVMStatusWhenLaterReadsTimeOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cloud := &destroyBudgetCloud{targetCloud: targetCloud{vmStatus: "running"}}

@@ -95,7 +95,7 @@ func registerTools() []Tool {
 		},
 		{
 			Name:        "status",
-			Description: "Current deployment from the local state: VM id, public IP, flavor, region, health, ports. Read-only. Also asks the cloud for the VM's live state (one GET, at most 8 s): cloud_checked, cloud_state, not_found_in_cloud=true (the VM was deleted outside evo: destroy cleans up the record), or cloud_error with cloud_reason (why the cloud was not checked; the local state is still returned). vm_name, zone_name and flavor_name come from the cloud's answer.",
+			Description: "Current deployment from the local state: VM id, public IP, flavor, region, health, ports. Read-only. One GET (up to 8 s) adds cloud_checked, cloud_state, vm_name, zone_name and flavor_name. On 404, not_found_in_cloud=true and destroy cleans up the record. A missing or mismatched VM ID returns API_ERROR. Other refresh failures keep the local record with cloud_error and cloud_reason.",
 			InputSchema: objSchema(map[string]any{
 				"refresh": boolPropTrue("Ask the cloud for the VM's live state (default: true). false: local state only, no API call."),
 			}),
@@ -4428,6 +4428,9 @@ func (s *Registry) handleStatus(ctx context.Context, args map[string]any) (strin
 	var buf bytes.Buffer
 	eng.Printer = output.NewWithWriter(&buf, output.ModeJSON, false)
 	if err := eng.Status(ctx, engine.StatusOptions{NoRefresh: !boolArg(args, "refresh", true)}); err != nil {
+		if ce, ok := stderrors.AsType[*clierrors.CLIError](err); ok && provision.IsVMIDMismatch(err) {
+			return failed(ctx, err, ce.Details), true
+		}
 		return failed(ctx, err, nil), true
 	}
 	return strings.TrimSuffix(buf.String(), "\n"), false
@@ -6136,7 +6139,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
 					// being deleted, the repeat waits for it again.
-					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, beforeDeleteRetained, args), false
+					return destroyDeleting(ctx, eng, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, beforeDeleteRetained, args)
 				}
 				// The delete was accepted, but the VM is still listed: its
 				// floating IP stays attached and its ports may still serve.
@@ -7409,25 +7412,9 @@ func (s *Registry) destroyUnconfirmedWithMessage(ctx context.Context, statePath,
 // is being deleted, its floating IP and record stay (markDestroying), and
 // the next step is the same call, which waits for it and then releases the
 // rest.
-func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, retained engine.PriorRetainedFIP, args map[string]any) string {
+func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, retained engine.PriorRetainedFIP, args map[string]any) (string, bool) {
 	_, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig)
-	// The preview predates DELETE. Prefer a state observed since acceptance.
-	if vmStatus == "" && ctx.Err() == nil {
-		readCtx, cancel := callCtx(ctx)
-		defer cancel()
-		if readCtx.Err() == nil {
-			if vm, err := eng.CheckedVM(readCtx, target.ID); err == nil && vm != nil {
-				vmStatus = vm.Status
-			}
-		}
-	}
-	if vmStatus != "" {
-		vmStatus = provision.SafeVMStatus(vmStatus)
-	}
-	next := i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")
-	out := map[string]any{"status": "deleting", "vm_id": target.ID, "name": target.Name, "vm_status": firstNonEmptyStr(vmStatus, "deleting"), "cleanup_pending": true,
-		"next": next}
-
+	out := map[string]any{"vm_id": target.ID, "name": target.Name, "cleanup_pending": true}
 	if fipRec.FloatingIPID != "" {
 		out["floating_ip_id"] = fipRec.FloatingIPID
 	}
@@ -7438,6 +7425,24 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 	if stateErr != nil {
 		out["warning"] = i18n.Tf("the local state was not updated: %v", "локальное состояние не обновлено: %v", stateErr)
 	}
+	// The preview predates DELETE. Prefer a state observed since acceptance.
+	if vmStatus == "" && ctx.Err() == nil {
+		readCtx, cancel := callCtx(ctx)
+		defer cancel()
+		if readCtx.Err() == nil {
+			if vm, err := eng.CheckedVM(readCtx, target.ID); provision.IsVMIDMismatch(err) {
+				out["status"] = "partial"
+				return errAnswer(err, out), true
+			} else if err == nil && vm != nil {
+				vmStatus = vm.Status
+			}
+		}
+	}
+	if vmStatus != "" {
+		vmStatus = provision.SafeVMStatus(vmStatus)
+	}
+	next := i18n.Tf("Cloud.ru is deleting VM %q. The VM is billed until it is gone.", "Cloud.ru удаляет ВМ %q. Пока ВМ существует, она оплачивается.", target.ID) + " " + i18n.T("Use the same destroy call in next_args to continue waiting.", "Продолжите ожидание тем же вызовом destroy с параметрами из next_args.")
+	out["status"], out["vm_status"], out["next"] = "deleting", firstNonEmptyStr(vmStatus, "deleting"), next
 	// The call found the VM deleting already: a repeat. A VM can stay in
 	// DELETING (OPS-18), and repeating would go on for ever while it is
 	// billed: the way out of DeleteWayOut, the one for every delete.
@@ -7450,7 +7455,7 @@ func destroyDeleting(ctx context.Context, eng *engine.Engine, statePath, project
 		repeat["release_ip"] = v
 	}
 	nextStep(out, "destroy", repeat)
-	return toJSON(out)
+	return toJSON(out), false
 }
 
 func checkpointDestroyLostApproval(path, projectID, vmID string, releaseIP bool, sig string) error {

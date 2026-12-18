@@ -52,7 +52,7 @@ func (c *provisionRecoveryCloud) GetFloatingIP(context.Context, string) (*provis
 }
 
 func (c *provisionRecoveryCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: vcSubnet, Primary: true}}}, nil
+	return &provision.VMDetail{ID: c.vmID, Interfaces: []provision.VMInterface{{ID: vcSubnet, Primary: true}}}, nil
 }
 
 func (c *provisionRecoveryCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {

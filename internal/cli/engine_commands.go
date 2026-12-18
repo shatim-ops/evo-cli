@@ -446,8 +446,9 @@ func newStatusCmd() *cobra.Command {
 state from one request to Cloud.ru (at most 8 s). A VM deleted outside evo
 (in the console) shows as not found in the cloud: 'evo destroy' removes its
 record. If the cloud cannot be asked (no key, network, API error), status
-still shows the local state and says why the cloud was not checked. status
-never changes the state.
+still shows the local state and says why the cloud was not checked. If the
+VM card lacks the requested ID, status returns API_ERROR. The local state
+is never changed.
 
 --no-refresh: the local state only, no request. With --json the answer adds
 cloud_checked, cloud_state, not_found_in_cloud, cloud_error and cloud_reason.`,
@@ -456,7 +457,8 @@ cloud_checked, cloud_state, not_found_in_cloud, cloud_error and cloud_reason.`,
 консоли), показывается как не найденная в облаке: 'evo destroy' уберёт её
 запись. Если облако спросить не удалось (нет ключа, сети, ошибка API),
 status всё равно показывает локальное состояние и пишет, почему облако не
-проверено. state команда не меняет.
+проверено. Если в карточке ВМ нет запрошенного ID, status возвращает
+API_ERROR. Команда не меняет локальную запись.
 
 --no-refresh — только локальный state, без запроса. С --json в ответе
 добавляются cloud_checked, cloud_state, not_found_in_cloud, cloud_error и

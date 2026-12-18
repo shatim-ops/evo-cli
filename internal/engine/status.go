@@ -74,14 +74,14 @@ func OtherActiveVMs(sf *state.File) []string {
 // the result, never returned: the local state is still worth showing.
 // Read-only — the state file is not touched.
 func (e *Engine) CheckCloud(ctx context.Context, rec *state.DeploymentRecord) CloudCheck {
-	c, _ := e.checkCloud(ctx, rec)
+	c, _, _ := e.checkCloud(ctx, rec)
 	return c
 }
 
-// checkCloud is CheckCloud that also returns the VM the cloud gave (nil
-// when none): status takes its name from it.
-func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (CloudCheck, *provision.VM) {
-	notChecked := func(err error) (CloudCheck, *provision.VM) {
+// checkCloud also returns the verified card for its name. A card that
+// fails identity verification is fatal even though refresh is optional.
+func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (CloudCheck, *provision.VM, error) {
+	notChecked := func(err error) (CloudCheck, *provision.VM, error) {
 		c := CloudCheck{Error: err.Error(), Reason: clerrors.CodeAPIError}
 		var ce *clerrors.CLIError
 		if stderrors.As(err, &ce) {
@@ -92,7 +92,10 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 				c.Reason = ce.Code
 			}
 		}
-		return c, nil
+		if provision.IsVMIDMismatch(err) {
+			return c, nil, err
+		}
+		return c, nil, nil
 	}
 	if rec.VMID == "" {
 		return notChecked(fmt.Errorf("%s", i18n.T("no VM ID in state", "в state нет ID ВМ")))
@@ -112,7 +115,7 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	timedOut := func(err error) error {
-		if stderrors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		if !provision.IsVMIDMismatch(err) && stderrors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return fmt.Errorf(i18n.T("no answer within %s", "нет ответа за %s"), timeout)
 		}
 		return err
@@ -132,14 +135,14 @@ func (e *Engine) checkCloud(ctx context.Context, rec *state.DeploymentRecord) (C
 			if nv := e.NotVisibleToThisKey(*rec); nv != nil {
 				return notChecked(nv)
 			}
-			return CloudCheck{Checked: true, NotFound: true}, nil
+			return CloudCheck{Checked: true, NotFound: true}, nil, nil
 		}
 		return notChecked(timedOut(err))
 	}
 	if vm == nil {
 		return notChecked(fmt.Errorf("%s", i18n.T("empty answer", "пустой ответ")))
 	}
-	return CloudCheck{Checked: true, State: vm.Status}, vm
+	return CloudCheck{Checked: true, State: vm.Status}, vm, nil
 }
 
 // Status displays the current deployment status: the local record and,
@@ -165,7 +168,16 @@ func (e *Engine) Status(ctx context.Context, opts StatusOptions) error {
 	shown := *active
 	if !opts.NoRefresh {
 		var vm *provision.VM
-		check, vm = e.checkCloud(ctx, active)
+		check, vm, err = e.checkCloud(ctx, active)
+		if err != nil {
+			failure := clerrors.Wrap(clerrors.CodeAPIError, check.Error,
+				i18n.T("Use evo status --no-refresh to see the local record.", "Посмотреть локальную запись можно через evo status --no-refresh."), err)
+			failure.Details = map[string]any{
+				"vm_id": active.VMID, "local_status": active.Status,
+				"cloud_checked": false, "cloud_reason": check.Reason, "cloud_error": check.Error,
+			}
+			return failure
+		}
 		// Names for the UUIDs of the record: the VM's from the GET just
 		// made, the zone's and flavor's from their lists — only when the
 		// cloud answered, so a status without network is not slowed twice.

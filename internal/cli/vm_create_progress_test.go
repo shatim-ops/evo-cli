@@ -167,7 +167,7 @@ func (c unattachedIPCloud) GetFloatingIP(context.Context, string) (*provision.Fl
 	return c.fip, nil
 }
 func (c unattachedIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: vcSubnet, Primary: true}}}, nil
+	return &provision.VMDetail{ID: vcVM, Interfaces: []provision.VMInterface{{ID: vcSubnet, Primary: true}}}, nil
 }
 func (c unattachedIPCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
 	return nil, &provision.StatusError{Status: 422, Body: "fixture denied"}

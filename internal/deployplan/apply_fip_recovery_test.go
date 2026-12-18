@@ -166,7 +166,7 @@ func (c *zoneCloud) ListVMsInProject(context.Context, string) ([]*provision.VM, 
 	return []*provision.VM{c.vm}, nil
 }
 func (c *zoneCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{}, nil
+	return &provision.VMDetail{ID: c.vm.ID}, nil
 }
 
 func TestApply_AdoptChecksZoneAndState(t *testing.T) {
@@ -241,7 +241,7 @@ type stoppedFIPCloud struct {
 }
 
 func (c *stoppedFIPCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true,
+	return &provision.VMDetail{ID: c.vm.ID, Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true,
 		FloatingIP: &provision.IfaceFloatingIP{ID: "fip-9", IPAddress: "203.0.113.9"}}}}, nil
 }
 func (c *stoppedFIPCloud) GetFloatingIP(_ context.Context, id string) (*provision.FloatingIP, error) {
@@ -722,9 +722,9 @@ func TestEnsureFloatingIP_RequiresUnambiguousExplicitPrimary(t *testing.T) {
 						t.Fatalf("RU err=%q, want localized primary interface diagnostic", gotRU.fatalErr.Error())
 					}
 
-					ip, id, _, _ := attachedFloatingIP(context.Background(), c, plan, vmID, nil)
-					if ip != "" || id != recorded {
-						t.Fatalf("attachedFloatingIP=(%q, %q), want (\"\", %q)", ip, id, recorded)
+					addr := attachedFloatingIP(context.Background(), c, plan, vmID, nil)
+					if addr.fatalErr != nil || addr.ip != "" || addr.fipID != recorded {
+						t.Fatalf("attachedFloatingIP=%+v, want empty IP, preserved ID %q and no error", addr, recorded)
 					}
 				})
 			}
@@ -1300,12 +1300,45 @@ type detailIDOverrideCloud struct {
 	detailID string
 }
 
-func (c *detailIDOverrideCloud) GetVMDetail(_ context.Context, _ string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{
-		ID:         c.detailID,
-		State:      "running",
-		Interfaces: c.ifaces,
-	}, nil
+func (c *detailIDOverrideCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	detail, err := c.explicitPrimaryCreateCloud.GetVMDetail(ctx, id)
+	if detail != nil {
+		detail.ID = c.detailID
+	}
+	return detail, err
+}
+
+func TestApply_StoppedVMIdentityBeforeFloatingIP(t *testing.T) {
+	for _, tc := range []struct {
+		name, id string
+		readErr  error
+		reject   bool
+	}{
+		{"adapter", "", provision.MissingVMID(testMadeVMID), true},
+		{"empty", "", nil, true},
+		{"blank", "   ", nil, true},
+		{"different", testLostVMID, nil, true},
+		{"unreachable", "", context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &detailIDOverrideCloud{detailID: tc.id}
+			c.vmID, c.vmStatus, c.detailErr = testMadeVMID, "stopped", tc.readErr
+			c.ifaces = []provision.VMInterface{{ID: "if-1", Primary: true,
+				FloatingIP: &provision.IfaceFloatingIP{ID: "fip-9", IPAddress: "203.0.113.9"}}}
+			plan := &Plan{ProjectID: "p-1", Owned: []string{c.vmID}, VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true}}
+			res, err := ApplyWithTimeout(t.Context(), c, plan, 0, time.Time{}, nil)
+			if tc.reject {
+				if res != nil || !provision.IsVMIDMismatch(err) || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Errorf("want VM identity error, got result %+v, error %v", res, err)
+				}
+			} else if err != nil || res == nil || res.Status != "stopped" || res.PublicIP != "" || res.FIPConfirmed {
+				t.Errorf("want stopped VM without confirmed address, got result %+v, error %v", res, err)
+			}
+			if c.getDetailCalls != 1 || len(c.getFIPIDs) != 0 || c.listFIPsCalled != 0 || c.fipCreates != 0 {
+				t.Errorf("VM reads=%d, floating IP reads=%v lists=%d creates=%d", c.getDetailCalls, c.getFIPIDs, c.listFIPsCalled, c.fipCreates)
+			}
+		})
+	}
 }
 
 // deploy_apply must reject mismatched non-empty detail.ID, embedded

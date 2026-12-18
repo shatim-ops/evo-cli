@@ -91,19 +91,21 @@ func (w diagCard) GetVMDetail(context.Context, string) (*provision.VMDetail, err
 }
 
 func TestVMGet_RejectsWrongCardBeforeInterfaceLookup(t *testing.T) {
-	w := newDiagWorld(t)
-	reg, _ := sgRegistryOver(t, diagCard{w, faultID(0x99)})
-	for _, light := range []bool{false, true} {
-		m, raw, failed := callNamed(t, reg, "vm_get", map[string]any{"vm_id": w.vmID, "light": light})
-		if !failed || m["status"] != "error" || m["reason"] != clierrors.CodeAPIError || len(w.narrowed) != 0 {
-			t.Errorf("light=%v, interface queries=%v, want API_ERROR before lookup, got %s", light, w.narrowed, raw)
+	for _, id := range []string{"", "   ", faultID(0x99)} {
+		w := newDiagWorld(t)
+		reg, _ := sgRegistryOver(t, diagCard{w, id})
+		for _, light := range []bool{false, true} {
+			m, raw, failed := callNamed(t, reg, "vm_get", map[string]any{"vm_id": w.vmID, "light": light})
+			if !failed || m["status"] != "error" || m["reason"] != clierrors.CodeAPIError || len(w.narrowed) != 0 {
+				t.Errorf("id=%q, light=%v, interface queries=%v, want API_ERROR before lookup, got %s", id, light, w.narrowed, raw)
+			}
 		}
 	}
 }
 
-func TestVMGet_EmptyIDKeepsInterfaceLookupScoped(t *testing.T) {
+func TestVMGet_MatchingIDKeepsInterfaceLookupScoped(t *testing.T) {
 	w := newDiagWorld(t)
-	reg, _ := sgRegistryOver(t, diagCard{w, ""})
+	reg, _ := sgRegistryOver(t, diagCard{w, w.vmID})
 	_, raw, failed := callNamed(t, reg, "vm_get", map[string]any{"vm_id": w.vmID})
 	if failed || len(w.narrowed) != 1 || w.narrowed[0] != w.vmID {
 		t.Errorf("interface queries=%v, want only %q, got %s", w.narrowed, w.vmID, raw)

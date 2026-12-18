@@ -182,7 +182,7 @@ func (c *vmAccessCloud) GetFloatingIP(ctx context.Context, id string) (*provisio
 }
 
 func (c *vmAccessCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true, State: "created"}}}, nil
+	return &provision.VMDetail{ID: c.vmID(), Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true, State: "created"}}}, nil
 }
 
 func (c *vmAccessCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {

@@ -582,6 +582,9 @@ func TestVerify_AfterMCPDeployIPMismatch_ZeroProbeAcrossPreviewTokens(t *testing
 				const attempts = 1 + httpretry.MaxRetries
 				wantVM, wantFIP, wantIAM := int32(2), int32(0), int32(0)
 				switch fault {
+				case "vm_card_empty_object", "vm_card_null", "vm_card_missing_id":
+					// The power-state read must stop verification before the binding check.
+					wantVM = 1
 				case "compute_503", "compute_timeout":
 					wantVM = 2 * attempts
 				case "fip_503", "fip_timeout":

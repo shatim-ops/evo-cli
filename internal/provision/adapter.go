@@ -159,8 +159,8 @@ func IsVMIDMismatch(err error) bool {
 	return ok
 }
 
-// MissingVMID treats an unidentified card as a terminal mismatch when
-// the caller needs proof of identity, including during a polling loop.
+// MissingVMID treats an unidentified card as a terminal mismatch, including
+// during a polling loop.
 func MissingVMID(requested string) error {
 	return &VMIDMismatchError{
 		Requested: requested,
@@ -170,10 +170,13 @@ func MissingVMID(requested string) error {
 	}
 }
 
-// ValidateVMID checks both forms of the Compute VM response. A partial
-// response can omit the ID, but must never identify a different VM.
+// ValidateVMID requires both forms of the Compute VM response to identify
+// the requested VM before any field on the card can be used.
 func ValidateVMID(id, requested string) error {
-	if id == "" || projectscope.SameResourceID(id, requested) {
+	if strings.TrimSpace(id) == "" {
+		return MissingVMID(requested)
+	}
+	if projectscope.SameExactID(id, requested) {
 		return nil
 	}
 	return &VMIDMismatchError{
