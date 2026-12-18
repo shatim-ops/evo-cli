@@ -325,7 +325,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 		// The disk as it is after the attach, not as the create answered it
 		// (creating; C2, Ц-14).
 		if d, err := eng.Cloud.GetDisk(ctx, diskID); err == nil {
-			if err := validateDiskCard(d, diskID, callProject(ctx), false); err != nil {
+			if err := validateDiskCard(d, diskID, callProject(ctx)); err != nil {
 				return diskRecheckFailed(res, diskID, err)
 			}
 			res["disk"] = d
@@ -924,12 +924,14 @@ func diskCreated(ctx context.Context, eng *engine.Engine, res, disk map[string]a
 			// else the create's answer, with its id (axis 3) and the
 			// state the wait saw.
 			d, e := eng.Cloud.GetDisk(ctx, id)
-			if e == nil {
-				if err := validateDiskCard(d, id, callProject(ctx), false); err != nil {
+			// An empty optional read adds nothing to the confirmed list
+			// result. Never use a non-empty card without proving its ID.
+			if e == nil && len(d) != 0 {
+				if err := validateDiskCard(d, id, callProject(ctx)); err != nil {
 					return diskRecheckFailed(res, id, err)
 				}
 			}
-			if e == nil && stringArg(d, "id") != "" && strings.EqualFold(diskState(d), "available") {
+			if e == nil && strings.EqualFold(diskState(d), "available") {
 				res["disk"] = d
 			} else {
 				was := maps.Clone(disk)

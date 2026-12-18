@@ -388,6 +388,41 @@ func TestResolve_MissingProjectFile(t *testing.T) {
 	}
 }
 
+func TestResolve_ProjectFileSymlink(t *testing.T) {
+	isolate(t)
+	captureWarnings(t)
+	const marker = "canary"
+	for _, name := range []string{ProjectFileName, LegacyProjectFileName} {
+		for _, tc := range []struct{ kind, content string }{
+			{"foreign-project", "project_id: " + marker + "\n"},
+			{"scalar", marker + "\n"},
+			{"dangling", ""},
+		} {
+			t.Run(name+"/"+tc.kind, func(t *testing.T) {
+				dir := t.TempDir()
+				target := filepath.Join(t.TempDir(), "other")
+				if tc.content != "" {
+					writeFile(t, target, tc.content)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+				cfg, _, err := ResolveWithSources(Options{ProjectFile: ProjectFile(dir)})
+				var ce *clerrors.CLIError
+				if !asCLI(err, &ce) || ce.Code != clerrors.CodeConfigInvalid {
+					t.Fatalf("want CONFIG_INVALID for the link itself, got %v", err)
+				}
+				if cfg.ProjectID != "" || strings.Contains(ce.Message+ce.Hint, marker) {
+					t.Error("project configuration used or disclosed the target")
+				}
+				if !strings.Contains(ce.Message, name+" is not a regular file") {
+					t.Errorf("refusal does not identify the link: %s", ce.Message)
+				}
+			})
+		}
+	}
+}
+
 func TestSaveProfile_FileModes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix file modes are not enforced on Windows")

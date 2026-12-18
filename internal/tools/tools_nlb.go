@@ -265,7 +265,7 @@ func (s *Registry) planTgCreate(ctx context.Context, args map[string]any) (*Plan
 	ifaceTypes := map[string]any{}
 	for i, sp := range specs {
 		vmid, _ := sp["id"].(string)
-		det, e := eng.Cloud.GetVMDetail(ctx, vmid)
+		det, e := vmDetailForChange(ctx, eng, vmid)
 		if e != nil {
 			return nil, fmt.Errorf(i18n.T("resolve interface for vm %s: %w", "разрешение интерфейса ВМ %s: %w"), quoteCloud(vmid), e)
 		}

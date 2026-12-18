@@ -29,28 +29,21 @@ func (s *Registry) handleDiskGet(ctx context.Context, args map[string]any) (stri
 	if err != nil {
 		return errResult(err), true
 	}
-	raw, err := eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, firstNonEmptyStr(expectedProject, eng.Config.ProjectID)), id)
+	raw, err := checkedDisk(provision.WithExpectedProject(ctx, firstNonEmptyStr(expectedProject, eng.Config.ProjectID)), eng.Cloud, id)
 	if err != nil {
-		return errResult(err), true
-	}
-	if err := validateDiskCard(raw, id, expectedProject, true); err != nil {
 		return errResult(err), true
 	}
 	return toJSON(projectDiskCard(raw, id)), false
 }
 
 func diskCardMatches(card map[string]any, id, expectedProject string) bool {
-	return validateDiskCard(card, id, expectedProject, true) == nil
+	return validateDiskCard(card, id, expectedProject) == nil
 }
 
-// Older mutation endpoints can omit id. A reported ID must always agree,
-// and a read used as proof of identity must include it.
-func validateDiskCard(card map[string]any, id, expectedProject string, requireID bool) error {
+// A successful GET alone cannot establish which disk the card describes.
+func validateDiskCard(card map[string]any, id, expectedProject string) error {
 	if !diskProjectMatches(card, expectedProject) {
 		return notInProject(kindDisk, id)
-	}
-	if !requireID && (card["id"] == nil || card["id"] == "") {
-		return nil
 	}
 	if !projectscope.SameExactID(stringArg(card, "id"), id) {
 		return clierrors.New(clierrors.CodeAPIError, i18n.T("The disk card did not identify the requested disk.", "В карточке диска нет запрошенного ID."), "")
@@ -161,7 +154,7 @@ func checkedDisk(ctx context.Context, cloud provision.CloudAPI, id string) (map[
 	if err != nil {
 		return nil, err
 	}
-	if err := validateDiskCard(card, id, callProject(ctx), false); err != nil {
+	if err := validateDiskCard(card, id, callProject(ctx)); err != nil {
 		return nil, err
 	}
 	return card, nil

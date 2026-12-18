@@ -159,6 +159,17 @@ func IsVMIDMismatch(err error) bool {
 	return ok
 }
 
+// MissingVMID treats an unidentified card as a terminal mismatch when
+// the caller needs proof of identity, including during a polling loop.
+func MissingVMID(requested string) error {
+	return &VMIDMismatchError{
+		Requested: requested,
+		err: clierrors.New(clierrors.CodeAPIError,
+			i18n.T("The VM card did not identify the requested VM.", "В карточке ВМ нет запрошенного ID."),
+			hintUnexpectedFormat()),
+	}
+}
+
 // ValidateVMID checks both forms of the Compute VM response. A partial
 // response can omit the ID, but must never identify a different VM.
 func ValidateVMID(id, requested string) error {

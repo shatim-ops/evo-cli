@@ -258,7 +258,7 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 		return nil, err
 	}
 	vmID := vm.ID
-	detail, err := eng.Cloud.GetVMDetail(ctx, vmID)
+	detail, err := vmDetailForChange(ctx, eng, vmID)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("get vm detail: %w", "данные ВМ: %w"), err)
 	}

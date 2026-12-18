@@ -46,6 +46,25 @@ func TestTable_SanitizesCells(t *testing.T) {
 	}
 }
 
+func TestSanitizeTerminalText(t *testing.T) {
+	const controls = "[31m\x1b[31mred\u009b0m\x1b]0;title\x07\nend\x1b["
+	// Diagnostic cells still mark stray controls, including partial CSI.
+	if got := SanitizeCell(controls); got != "[31mred?]0;title? end?[" {
+		t.Errorf("diagnostic cell: %q", got)
+	}
+	for _, tc := range []struct{ input, want string }{
+		{controls, "[31mred end"},
+		{"\x1b]8;;https://evil\x1b\\ссылка\x1b]8;;\x1b\\!", "ссылка!"},
+		{"до\u009d0;title\u009cпосле\u009b31", "допосле"},
+		{"a\x1b]0;cut\rb\x1b]0;cut\nc\x1b]0;cut\u2028d\x1b]0;cut\u2029e", "a b c d e"},
+		{"[31m\x1b\t\x07\u202e\x00\xff", "[31m ???\ufffd"},
+	} {
+		if got := SanitizeTerminalText(tc.input); got != tc.want {
+			t.Errorf("SanitizeTerminalText(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
 // С --json предупреждения не пропадают и не ломают stderr: строка JSON
 // {"warning": "..."}. Раньше Warning в режиме JSON молчал — «Could not open
 // ports …» и «VM … left running» после deploy --json терялись.

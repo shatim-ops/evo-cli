@@ -533,21 +533,15 @@ var secretKeys = []string{"api_key", "key_id", "secret", "s3"}
 
 // applyProjectFile merges ./.evo.yaml.
 func applyProjectFile(cfg *Config, path string, origins map[string]string) error {
-	// The file comes with the project: a FIFO there would block every
-	// command run in the directory.
-	if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
-		return clerrors.New(clerrors.CodeConfigInvalid,
-			i18n.Tf("%s is not a regular file", "%s — не обычный файл", path),
-			i18n.T("Remove it (it may have come with the repository) and run the command again",
-				"Удалите его (он мог прийти вместе с репозиторием) и повторите команду"))
-	}
-	data, err := os.ReadFile(path)
+	// A project can bring a symlink to an unrelated file. Never let the
+	// YAML decoder read its target, even to report a parse error.
+	data, err := ReadFileNoFollow(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return clerrors.Wrap(clerrors.CodeConfigInvalid, i18n.T("reading config file: ", "чтение файла настроек: ")+err.Error(),
-			i18n.T("Check the permissions of ", "Проверьте права на ")+path, err)
+			i18n.Tf("Check that %s is a readable regular file", "Проверьте, что %s — обычный файл, доступный для чтения", path), err)
 	}
 	var fileCfg Config
 	if err := yaml.Unmarshal(data, &fileCfg); err != nil {

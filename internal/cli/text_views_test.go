@@ -42,11 +42,21 @@ func TestRenderLogLines(t *testing.T) {
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	// Strip complete CSI commands only. Keep literal text and neutralize
-	// the controls of an OSC command and an incomplete escape.
+	// Literal [31m stays. Neither commands nor their fragments are visible.
 	got = render(`{"logs":[{"message":"[31m\u001b[31mred\u009b0m\u001b]0;title\u0007\nend\u001b["}]}`)
-	if want := "[31mred?]0;title? end?[\n"; got != want {
+	if want := "[31mred end\n"; got != want {
 		t.Errorf("terminal controls: got %q, want %q", got, want)
+	}
+	got = render(`{"logs":[
+		{"message":"\u001b]0;pwn\u0007title attack"},
+		{"message":"\u001b]8;;https://evil\u001b\\click here\u001b]8;;\u001b\\"},
+		{"message":"truncated csi \u001b[3"},
+		{"message":"bare esc \u001b end"},
+		{"timestamp":"time\u001b]0;cut","message":"keep me"},
+		{"message":"до\u001b]0;unfinished\nпосле\u001b"}
+	],"note":"read\u001b[31"}`)
+	if want := "title attack\nclick here\ntruncated csi \nbare esc  end\ntime keep me\nдо после\nnote: read\n"; got != want {
+		t.Errorf("log lines: got %q, want %q", got, want)
 	}
 	if got := render(`{"logs":[]}`); got != "No log lines.\n" {
 		t.Errorf("empty: %q", got)
@@ -56,6 +66,9 @@ func TestRenderLogLines(t *testing.T) {
 	}
 	if got := render(`{"other":1}`); got != `{"other":1}`+"\n" {
 		t.Errorf("not a log: %q", got)
+	}
+	if got := render("bad input\x1b]0;cut"); got != "bad input\n" {
+		t.Errorf("malformed log: %q", got)
 	}
 }
 

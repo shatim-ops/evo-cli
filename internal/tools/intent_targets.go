@@ -62,7 +62,7 @@ func vmSettled(tool string) func(ctx context.Context, r *Registry, args map[stri
 		if err != nil {
 			return outcomeAsk, err
 		}
-		vm, err := eng.Cloud.GetVMDetail(ctx, id)
+		vm, err := vmDetailForChange(ctx, eng, id)
 		switch {
 		case err != nil:
 			return outcomeAsk, err

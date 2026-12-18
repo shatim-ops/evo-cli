@@ -1044,6 +1044,25 @@ func TestDestroyTargeted_DeletedListRowReconcilesIPWithoutDelete(t *testing.T) {
 	}
 }
 
+type unidentifiedTargetCloud struct{ deletedTargetCloud }
+
+func (*unidentifiedTargetCloud) GetVM(context.Context, string) (*provision.VM, error) {
+	return &provision.VM{Status: "deleted"}, nil
+}
+
+func TestDestroyTargeted_DeletedCardRequiresVMIdentity(t *testing.T) {
+	const id = "0000a1a1-0000-4000-8000-000000000001"
+	for _, confirmed := range []bool{false, true} {
+		c := &unidentifiedTargetCloud{}
+		r, dir := targetRegistry(t, c)
+		m, raw, failed := callNamed(t, r, "destroy", map[string]any{"vm_id": id, "confirmed": confirmed})
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil || sf.FindDeployment(id) == nil || !failed || m["reason"] != "API_ERROR" || c.deletes != 0 || c.fipTries != 0 {
+			t.Errorf("confirmed=%v state err=%v deletes=%d releases=%d: %s", confirmed, err, c.deletes, c.fipTries, raw)
+		}
+	}
+}
+
 func TestDestroyTargeted_ProjectUUIDCase(t *testing.T) {
 	const project = "abcdefab-0000-4000-8000-000000000001"
 	c := &targetCloud{}

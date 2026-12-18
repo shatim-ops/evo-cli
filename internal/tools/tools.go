@@ -4921,8 +4921,8 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// A 404 alone does not override the project list or prove deletion.
 	alreadyGone := target != nil && statusGone(target.Status)
 	if target != nil && !strings.EqualFold(target.Status, "deleting") {
-		card, err := eng.CheckedVM(ctx, target.ID)
-		if err == nil && alreadyGone && (card == nil || !statusGone(card.Status) || !card.MatchesProject(projectID)) {
+		card, err := vmForChange(ctx, eng, target.ID)
+		if err == nil && alreadyGone && (!statusGone(card.Status) || !card.MatchesProject(projectID)) {
 			return nil, clierrors.New(clierrors.CodeAPIError,
 				i18n.T("The VM card does not confirm the deleted state in the project list.", "Карточка ВМ не подтверждает удаление, указанное в списке проекта."),
 				i18n.T("Check the VM again before cleanup.", "Перед уборкой ещё раз проверьте состояние ВМ."))
@@ -5120,7 +5120,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				if err := eng.CheckDeployAttemptOwner(a); err != nil {
 					return nil, err
 				}
-				liveVM, gerr := eng.CheckedVM(ctx, vmID)
+				liveVM, gerr := vmForChange(ctx, eng, vmID)
 				var ce *clierrors.CLIError
 				switch {
 				case stderrors.As(gerr, &ce) && ce.Code == clierrors.CodeVMNotFound:
@@ -5130,7 +5130,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return nil, fmt.Errorf(i18n.T(
 						"VM %s is not in this project's VM list, and asking for it by ID failed (%w); nothing was deleted and its local record is kept — call destroy again",
 						"ВМ %s нет в списке ВМ проекта, а запрос по ID завершился ошибкой (%w); ничего не удалено, локальная запись сохранена — повторите destroy"), quoteCloud(vmID), gerr)
-				case liveVM != nil:
+				default:
 					target = liveVM
 					if target.CreationDescription == "" {
 						target.CreationDescription = a.Description

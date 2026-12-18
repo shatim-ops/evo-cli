@@ -52,6 +52,18 @@ func TestDiskDeleteRequiresProofBeforeSettlingReceipt(t *testing.T) {
 }
 
 func TestDiskIdentityBeforeMutation(t *testing.T) {
+	for _, tc := range []struct{ name, field string }{
+		{"other", fmt.Sprintf(`"id":%q,`, goneID)},
+		{"empty", `"id":"",`},
+		{"missing", ""},
+		{"blank", `"id":"   ",`},
+		{"null", `"id":null,`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testDiskIdentityBeforeMutation(t, tc.field) })
+	}
+}
+
+func testDiskIdentityBeforeMutation(t *testing.T, idField string) {
 	for _, tool := range []string{"disk_attach", "disk_detach", "disk_resize", "disk_delete", "backup_create"} {
 		for _, again := range []bool{false, true} {
 			if again && (tool == "disk_delete" || tool == "backup_create") {
@@ -74,7 +86,7 @@ func TestDiskIdentityBeforeMutation(t *testing.T) {
 							if again && reads == 1 {
 								fmt.Fprintf(w, `{"id":%q,"state":"creating"}`, faultDisk)
 							} else {
-								fmt.Fprintf(w, `{"id":%q,"name":"other-card","size":10,"state":"deleted","vms":[]}`, goneID)
+								fmt.Fprintf(w, `{%s"name":"other-card","size":10,"state":"deleted","vms":[]}`, idField)
 							}
 						default:
 							return goneWorld(w, r)
