@@ -29,6 +29,7 @@ var optionalArgs = map[string]map[string]any{
 	"deploy":           {"flavor": "lowcost10-4-8", "image_id": pvImage, "region": pvZone, "project_id": pvProject, "compose_file": "docker-compose.yml", "cidr": "10.0.0.0/8"},
 	"provision":        {"flavor": "lowcost10-4-8", "image_id": pvImage, "region": pvZone, "project_id": pvProject, "subnet_id": optionalSubnet, "cidr": "10.0.0.0/8"},
 	"disk_create":      {"attach_to": parityVM, "zone": pvZone},
+	"subnet_create":    {"availability_zone_id": pvZone},
 	"image_create":     {"zone": pvZone},
 	"k8s_add_addon":    {"resolve_mode": "OVERWRITE", "version": "1.1.0"},
 	"k8s_add_nodepool": {"disk_gb": float64(20), "nodes_subnet_id": optionalSubnet},
@@ -151,12 +152,21 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 		}
 		done[c.tool.Name] = true
 		full, set := fullOptionalArgs(c.tool, c.args, used)
+		if c.tool.Name == "subnet_create" {
+			// The first case uses zone. Exercise the other selector here.
+			delete(full, "zone")
+		}
 		if len(set) == 0 {
 			continue
 		}
 		tl, _ := reg.Lookup(c.tool.Name)
 		needsRetryToken := slices.Contains(set, "retry_confirmation")
 		if needsRetryToken {
+			delete(full, "retry_confirmation")
+			eng, err := toolEngine(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 			name, _ := full["name"].(string)
 			project, _ := full["project_id"].(string)
 			if project == "" {
@@ -166,6 +176,7 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 				Tool:      c.tool.Name,
 				Name:      name,
 				ProjectID: project,
+				Key:       eng.Maker(),
 				StartedAt: time.Now().Add(-time.Minute),
 				Sent:      true,
 				Ended:     true,
@@ -204,11 +215,12 @@ func TestPreview_NamesEveryOptionalArgument(t *testing.T) {
 			}
 		}
 		if needsRetryToken {
-			if interrupted, _ := parseObject(preview)["interrupted"].(map[string]any); interrupted != nil {
-				if tok, _ := interrupted["retry_confirmation"].(string); tok != "" {
-					full["retry_confirmation"] = tok
-				}
+			interrupted, _ := parseObject(preview)["interrupted"].(map[string]any)
+			tok, _ := interrupted["retry_confirmation"].(string)
+			if tok == "" {
+				t.Fatalf("%s: no retry token for the interrupted request: %s", c.tool.Name, preview)
 			}
+			full["retry_confirmation"] = tok
 		}
 		answer, writes := call(true, false)
 		if len(writes) == 0 {

@@ -316,7 +316,7 @@ func (s *Registry) planVpcRouteCreate(ctx context.Context, args map[string]any) 
 			out["note"] = i18n.T("Async — poll vpc_operation(operation_id).", "Асинхронно — опрашивайте evo vpc operation <operation_id>.")
 			nextStep(out, "vpc_operation", map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
 		} else {
-			out["note"] = i18n.T("Async — check static routes with vpc_routes(vpc_id).", "Асинхронно — проверяйте маршруты через evo vpc routes.")
+			out["note"] = i18n.Tf("Async — check static routes with %s.", "Асинхронно — проверяйте маршруты через %s.", networkReadHint(ctx, "vpc_routes", args))
 			nextStep(out, "vpc_routes", map[string]any{"vpc_id": vpcID})
 		}
 		return toJSON(out), false

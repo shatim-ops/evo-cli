@@ -1021,7 +1021,7 @@ type probeOps struct {
 func rootProbeOps(root *os.Root) probeOps {
 	return probeOps{
 		createFile: func(name string) (func() error, error) {
-			f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			f, err := config.CreatePrivateFileInRoot(root, name)
 			if err != nil {
 				return nil, err
 			}
@@ -1029,7 +1029,7 @@ func rootProbeOps(root *os.Root) probeOps {
 		},
 		removeEntry: root.Remove,
 		mkdir: func(name string) error {
-			return root.Mkdir(name, 0o700)
+			return config.MkdirPrivateInRoot(root, name)
 		},
 		openSubdir: func(name string) (probeOps, func() error, error) {
 			sub, err := root.OpenRoot(name)
@@ -1148,24 +1148,13 @@ func isAbandonedUnsent(in Intent) bool {
 	return in.Counts && !in.Sent && !in.Ended && !in.Held && in.Machine != "" && in.Machine == thisMachine() && !in.InFlight()
 }
 
-// PendingForChecked selects projects before sorting or cleaning up abandoned
-// calls and returns an error if the dataDir/intents directory chain itself
-// cannot be safely opened or enumerated. A missing directory returns nil, nil.
+// PendingForChecked preserves readable receipts and reports an incomplete
+// scan even when a different, abandoned record also failed cleanup.
 func PendingForChecked(dir string, admit func(string) bool) ([]Intent, error) {
-	journal, err := OpenExistingIntentsRoot(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	all, readErr := ReadRecords(dir, admit)
+	if readErr != nil && !errors.Is(readErr, ErrReceiptRead) {
+		return nil, readErr
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer journal.Close()
-	entries, err := fs.ReadDir(journal.FS(), ".")
-	if err != nil {
-		return nil, err
-	}
-	all, _, _ := scanEntries(journal, dir, entries, admit, nil)
-	sort.SliceStable(all, func(i, j int) bool { return all[i].StartedAt.Before(all[j].StartedAt) })
 	var out []Intent
 	var cleanupErr error
 	for _, in := range all {
@@ -1177,7 +1166,7 @@ func PendingForChecked(dir string, admit func(string) bool) ([]Intent, error) {
 		}
 		out = append(out, in)
 	}
-	return out, cleanupErr
+	return out, errors.Join(readErr, cleanupErr)
 }
 
 // PendingForCheckedReadOnly selects projects and filters out abandoned unsent

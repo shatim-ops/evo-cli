@@ -1043,6 +1043,27 @@ func TestProvisionRetry_FailClosedOnCorruptedOrUnreadableReceipt(t *testing.T) {
 				t.Fatalf("expected 0 CreateVM POSTs on unreadable/corrupted receipt, got %d", cloud.posts())
 			}
 
+			pending, scanErr := intent.PendingForChecked(dir, r.sameRecordProject(projA))
+			if !stderrors.Is(scanErr, intent.ErrReceiptRead) || validID != "" && !slices.ContainsFunc(pending, func(in intent.Intent) bool { return in.ID == validID }) {
+				t.Fatalf("checked scan must report unreadable files and retain valid receipts: %v, %v", pending, scanErr)
+			}
+			for _, tool := range []string{"deploy", "deploy_apply", "provision", "disk_create"} {
+				tl, _ := r.Lookup(tool)
+				writes := 0
+				h := r.intended(tl, func(ctx context.Context, args map[string]any) (string, bool) {
+					writes++
+					_ = httpretry.NoteWrite(ctx)
+					return `{"status":"created"}`, false
+				})
+				args := map[string]any{"confirmed": true, "name": "new"}
+				if tool == "provision" {
+					args["vm_id"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaa265"
+				}
+				answer, failed := h(context.Background(), args)
+				if !failed || answerReason(answer) != clierrors.CodeConfigInvalid || writes != 0 {
+					t.Fatalf("%s with invalid receipt: writes=%d answer=%s", tool, writes, answer)
+				}
+			}
 			if _, scanErr := intent.ReadRecords(dir, r.sameRecordProject(projA)); scanErr == nil {
 				t.Errorf("intent.ReadRecords must return an error on unreadable/corrupted receipt")
 			}

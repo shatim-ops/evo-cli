@@ -2572,6 +2572,7 @@ var everySendIsAChange = map[string]changeRule{
 	// The creates billed at the price of a cluster (D107).
 	// The name is the one the plan of the tool makes the resource by:
 	// the same function, where the tool has a default of its own.
+	"disk_create":      paidCreate("disk_create", "", nameArg),
 	"pg_create":        paidCreate("pg_create", "", nameArg),
 	"kafka_create":     paidCreate("kafka_create", "", nameArg),
 	"redis_create":     paidCreate("redis_create", "", nameArg),
@@ -2788,6 +2789,11 @@ func (r *Registry) callsOn(ctx context.Context, name string, args map[string]any
 					mine = append(mine, in)
 					continue
 				}
+				if decls[name].RetryReview != nil && !confirmAttempted(ctx) {
+					// The preview will refuse a name that already exists.
+					// Leave the receipt for doctor to verify and close.
+					continue
+				}
 				if r.settleObservedIntent(in, id, row, eng) {
 					forgetPending(ctx)
 					continue
@@ -2838,11 +2844,12 @@ func displayIntentName(tool, name string) string {
 // (read_tool: a command of the CLI names its own command by it). It sends to the person, not to
 // «confirmed again»: the consent given was to one change («Риск»,
 // conclusion 145, У1).
-func cutCallWarning(name string, mine []intent.Intent) (message string, interrupted map[string]any) {
+func cutCallWarning(ctx context.Context, name string, mine []intent.Intent) (message string, interrupted map[string]any) {
 	last := mine[len(mine)-1]
 	what := firstNonEmptyStr(displayIntentName(name, last.Name), last.Target)
 	rule := everySendIsAChange[name]
 	interrupted = map[string]any{"tool": name, "read_tool": rule.read, "started_at": last.StartedAt.UTC().Format(time.RFC3339), "calls": len(mine)}
+	action, read := commandForCaller(ctx, name), commandForCaller(ctx, rule.read)
 	if rule.made {
 		// A create: what is at stake is a second resource — billed, unless
 		// the rule says it has no price of its own (notBilled) — and the
@@ -2856,11 +2863,11 @@ func cutCallWarning(name string, mine []intent.Intent) (message string, interrup
 		}
 		return i18n.Tf("An earlier %s of %s, started %s, got no answer that names what it made — it was cut, or the cloud's answer did not name it: the request may have been accepted, and what it made may not be listed yet — %s does not show it now. Nothing was sent. %s: check %s again first, ask the person whether to send one more %s, and proceed only with their yes.",
 			"Предыдущий вызов %s для %s, начатый %s, не получил ответа, который называет созданное, — он оборван или ответ облака его не назвал: запрос мог быть принят, а созданное может ещё не быть в списке — %s сейчас его не показывает. Ничего не отправлено. %s: сначала проверьте %s ещё раз, спросите человека, отправлять ли ещё один %s, и продолжайте только с его «да».",
-			name, quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), rule.read, stake, rule.read, name), interrupted
+			action, quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), read, stake, read, action), interrupted
 	}
 	return i18n.Tf("An earlier %s of %s, started %s, was cut, or the cloud's answer did not name what was done: its outcome is unknown, and it may have taken effect. A call now is one more change, not a repeat of that one, so nothing was sent. %s shows the resource now; ask the person whether to send one more %s, and proceed only with their yes.",
 			"Предыдущий вызов %s для %s, начатый %s, оборван или ответ облака не назвал сделанное: исход неизвестен, изменение могло произойти. Вызов сейчас — ещё одно изменение, а не повтор того, поэтому ничего не отправлено. Ресурс сейчас показывает %s; спросите человека, отправлять ли ещё одно (%s), и продолжайте только с его «да».",
-			name, quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), rule.read, name),
+			action, quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), read, action),
 		interrupted
 }
 
@@ -2881,7 +2888,7 @@ func cutCallWarning(name string, mine []intent.Intent) (message string, interrup
 // preview: nothing is sent either way.
 func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[string]any, plan func(context.Context) (string, bool)) (string, bool) {
 	if going := r.callsGoingOn(ctx, name, args); len(going) > 0 {
-		return goingOnAnswer(name, going), true
+		return goingOnAnswer(ctx, name, going), true
 	}
 	mine := r.cutCalls(ctx, name, args)
 	if len(mine) == 0 {
@@ -2890,7 +2897,7 @@ func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[
 	if err := r.checkWritableForConsent(ctx, name); err != nil {
 		return errResult(err), true
 	}
-	message, interrupted := cutCallWarning(name, mine)
+	message, interrupted := cutCallWarning(ctx, name, mine)
 	out := map[string]any{"status": "confirmation_required"}
 	if text, _ := plan(ctx); answerStatus(text) == "confirmation_required" {
 		var m map[string]any
@@ -2912,7 +2919,7 @@ func (r *Registry) askAgainAfterACut(ctx context.Context, name string, args map[
 // on, and a send now would be a second change on one consent («Риск»,
 // conclusion 138). Nothing is sent, and the record stays the earlier
 // call's: once it returns, its outcome is its own (A19-9, #2429).
-func goingOnAnswer(name string, going []intent.Intent) string {
+func goingOnAnswer(ctx context.Context, name string, going []intent.Intent) string {
 	last := going[len(going)-1]
 	what := firstNonEmptyStr(displayIntentName(name, last.Name), last.Target)
 	rule := everySendIsAChange[name]
@@ -2921,7 +2928,7 @@ func goingOnAnswer(name string, going []intent.Intent) string {
 	return toJSON(map[string]any{"status": "confirmation_required", "reason": clierrors.CodeConfirmationRequired, "going_on": map[string]any{"calls": len(going), "read": rule.read},
 		"message": i18n.Tf("An earlier %s of %s, started %s, has not returned yet: it is going on. A call now would be one more change, not a repeat of that one, so nothing was sent. Once it returns, %s shows the resource; whether to send one more is the person's decision.",
 			"Предыдущий вызов %s для %s, начатый %s, ещё не вернулся: он идёт. Вызов сейчас — ещё одно изменение, а не повтор того, поэтому ничего не отправлено. Когда он вернётся, ресурс покажет %s; отправлять ли ещё одно — решение человека.",
-			name, quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), rule.read)})
+			commandForCaller(ctx, name), quoteCloud(what), last.StartedAt.Local().Format("02.01.2006 15:04"), commandForCaller(ctx, rule.read))})
 }
 
 // closeAsked closes the records mine of the cut calls a question has just
@@ -2999,7 +3006,7 @@ func (r *Registry) questionNamesTheCut(ctx context.Context, name string, args ma
 	if json.Unmarshal([]byte(answer), &m) != nil {
 		return answer
 	}
-	message, interrupted := cutCallWarning(name, mine)
+	message, interrupted := cutCallWarning(ctx, name, mine)
 	if was, _ := m["message"].(string); was != "" {
 		message += " " + was
 	}
@@ -3931,6 +3938,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 	}
 	hasDecisions := intent.HasManualDecisions()
 	manuallyClosed := 0
+	retained := false
 	for _, in := range records {
 		if (r.projectBound && in.OpenedHere()) || slices.Contains(own, in.ID) {
 			leftOut = true
@@ -3941,6 +3949,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 			if !shown[k] {
 				delivered = append(delivered, k)
 				manuallyClosed++
+				retained = retained || in.FloatingIPRetained
 			}
 			continue
 		}
@@ -3994,7 +4003,7 @@ func (r *Registry) selectPending(root string, own []string, call callResource, s
 		}
 	}
 	if manuallyClosed > 0 {
-		notes = append(notes, manualClosedSummary(manuallyClosed))
+		notes = append(notes, manualClosedSummary(manuallyClosed, retained))
 	}
 	return notes, leftOut, delivered
 }
@@ -4158,9 +4167,9 @@ func (r *Registry) pendingNote(in intent.Intent, eng *engine.Engine, snap ...*pe
 		return head + i18n.T(" — check the app by name with ca_get (evo ca get in the CLI)",
 			" — проверьте приложение по имени через ca_get (в CLI — evo ca get)"), false
 	}
-	// Every call of the tool is one more change: the same call again does
-	// not settle the record, it changes the resource a second time.
-	if read := everySendIsAChange[in.Tool].read; read != "" {
+	// List-checkable creates with their own retry review explain both
+	// discovery and the fresh approval below. Other changes need a read.
+	if read := everySendIsAChange[in.Tool].read; read != "" && !(isCreate && decls[in.Tool].RetryReview != nil) {
 		return head + i18n.Tf(" — check the result with %s; the same %s again is one more change, not a repeat: whether to send it is the person's decision",
 			" — проверьте результат через %s; тот же %s ещё раз — это ещё одно изменение, а не повтор: слать ли его — решает человек", quoteCloud(read), tool), false
 	}
@@ -4269,9 +4278,10 @@ func (r *Registry) checkPending(ctx context.Context, in intent.Intent, eng *engi
 // dropped prematurely.
 func (r *Registry) checkRetainedFloatingIPsForDoctor(ctx context.Context, in intent.Intent, eng *engine.Engine) (string, bool) {
 	if in.RetainedFloatingIPUnknown || len(in.RetainedFloatingIPIDs) == 0 {
-		return i18n.T(
-			"the VM is no longer listed, but an unconfirmed floating IP was observed before deletion; check list_floating_ips — the record remains open",
-			"ВМ больше нет в списке, но перед удалением был замечен неподтверждённый floating IP; проверьте 'evo vpc fips' — запись остаётся открытой",
+		return i18n.Tf(
+			"the VM is no longer listed, but an unconfirmed floating IP was observed before deletion. Check %s. The record remains open.",
+			"ВМ больше нет в списке, но перед удалением был замечен неподтверждённый floating IP. Проверьте %s. Запись остаётся открытой.",
+			commandForCaller(ctx, "list_floating_ips"),
 		), false
 	}
 	if eng == nil || eng.Cloud == nil {

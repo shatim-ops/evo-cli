@@ -809,9 +809,8 @@ type deployNetworkKey struct{}
 // previewNetwork adds to a deploy preview the subnet and the security group
 // the new VM is plugged into, and the id of its disk type: what the preview
 // of evo deploy named before the command called its tool (v1.1). Reads
-// only, best effort and bounded: a choice that fails here fails deploy at
-// its own step, with the warnings deploy prints there (not here: the
-// preview has no output of its own).
+// only, best effort and bounded. A live gate shares the selection with
+// deploy so the preview and the final result describe the same checks.
 func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *state.File, project *compose.Project, cidr string) error {
 	if err := parent.Err(); err != nil {
 		return err
@@ -827,9 +826,13 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	}
 	// The live deploy has already authenticated and selected the VM's
 	// group. Its SSH warning still applies if the token refresh fails.
-	n, selected := ctx.Value(deployNetworkKey{}).(vmNetwork)
+	n, selected := ctx.Value(deployNetworkKey{}).(*vmNetwork)
 	if selected {
 		n.warnGroupRules(ctx, e)
+		// In the live human CLI the printer already gave these warnings.
+		if e.Printer.IsJSON() {
+			p.addNetworkCheck(&n.check)
+		}
 	}
 	if err != nil {
 		return parent.Err()
@@ -837,7 +840,9 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 	quiet := *e
 	quiet.Printer = output.NewWithWriter(io.Discard, output.ModeJSON, false)
 	if !selected {
-		n, err = quiet.selectNetwork(ctx, p.ProjectID, p.VM.Zone.ID)
+		var picked vmNetwork
+		picked, err = quiet.selectNetwork(ctx, p.ProjectID, p.VM.Zone.ID)
+		n = &picked
 	}
 	if parent.Err() != nil {
 		return parent.Err()
@@ -848,6 +853,14 @@ func (e *Engine) previewNetwork(parent context.Context, p *CreatePreview, sf *st
 		p.SubnetID, p.SubnetName = n.SubnetID, n.SubnetName
 		p.SecurityGroup = &NetworkRef{ID: n.SecurityGroupID, Name: n.SecurityGroup}
 		p.PortRules = n.portPreview(ctx, e.Cloud, sf, nil, project, cidr)
+		if !selected {
+			// A standalone preview only uses embedded rules or the list
+			// already read for published ports. DNS is independent of both.
+			if len(n.group.Rules) > 0 || n.listed {
+				n.warnGroupRules(ctx, &quiet)
+			}
+			p.addNetworkCheck(&n.check)
+		}
 		if err := parent.Err(); err != nil {
 			return err
 		}

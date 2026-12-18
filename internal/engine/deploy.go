@@ -11,6 +11,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -660,13 +661,14 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	}
 
 	var rec state.DeploymentRecord
-	if opts.Result != nil {
-		action := "updated"
-		if isNewDeploy {
-			action = "created"
-		}
-		defer func() { *opts.Result = DeployResult{Record: rec, Action: action} }()
+	if opts.Result == nil {
+		opts.Result = &DeployResult{}
 	}
+	*opts.Result = DeployResult{Action: "updated"}
+	if isNewDeploy {
+		opts.Result.Action = "created"
+	}
+	defer func() { opts.Result.Record = rec }()
 	if isNewDeploy {
 		// Step 3: Provision.
 		rec, err = e.provisionVM(ctx, opts, stateFile, statePath, project, region)
@@ -1105,6 +1107,10 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			"status": "deployed", "vm_id": rec.VMID, "vm_ip": rec.VMIP,
 			"project_id": e.projectOf(&rec), "region": rec.Region, "flavor": rec.VMFlavor,
 			"ports": rec.ExposedPorts, "verify": results,
+		}
+		if len(opts.Result.NetworkWarnings) > 0 {
+			out["warnings"] = opts.Result.NetworkWarnings
+			out["_untrusted"] = []string{"warnings"}
 		}
 		if len(e.portsOnlyFromGroups) > 0 {
 			// Not open to the source of the deploy: said apart from ports.
@@ -1707,6 +1713,11 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 			return state.DeploymentRecord{}, ErrDeployTargetChanged
 		}
 	}
+	// With a gate, the group check happens during the preview. Keep the
+	// same observations on partial results too, without another cloud read.
+	if opts.Result != nil {
+		defer func() { opts.Result.NetworkWarnings = network.check.lines() }()
+	}
 	if opts.Gate == nil {
 		network.warnGroupRules(ctx, e)
 	}
@@ -1748,7 +1759,7 @@ func (e *Engine) provisionVM(ctx context.Context, opts DeployOptions, stateFile 
 	// it costs, and get consent (or stop here on --dry-run).
 	var proceed bool
 	if opts.Gate != nil {
-		proceed, err = opts.Gate(context.WithValue(ctx, deployNetworkKey{}, network), nil)
+		proceed, err = opts.Gate(context.WithValue(ctx, deployNetworkKey{}, &network), nil)
 	} else {
 		var ports *sgrules.PortPreview
 		if opts.DryRun || !opts.Yes {
@@ -6506,7 +6517,9 @@ func (e *Engine) waitVMGone(ctx context.Context, vmID string) (gone bool, lastSt
 	deadline := time.Now().Add(t.DestroyPollTimeout)
 	for ctx.Err() == nil && time.Now().Before(deadline) {
 		vm, err := e.CheckedVM(ctx, vmID)
-		if provision.IsVMIDMismatch(err) {
+		// A rejected read says nothing about whether DELETE succeeded.
+		// A bad request will not recover by polling the same URL.
+		if provision.IsVMIDMismatch(err) || provision.HTTPStatus(err) == http.StatusBadRequest {
 			return false, lastStatus, err
 		}
 		if err != nil {

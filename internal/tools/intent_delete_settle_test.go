@@ -1899,7 +1899,7 @@ func TestPendingNote_CreateWarningAndDeployTargetConsistency(t *testing.T) {
 					Tool: "disk_create", Name: "data-del", ProjectID: projA,
 					Key: eng.Maker(), PID: exitedPID(t), Ended: true, Sent: true,
 				},
-				wantContain: []string{`"disk_list"`, `"data-del"`, "evo doctor", "if it is not there"},
+				wantContain: []string{`"disk_list"`, `"data-del"`, "evo doctor", "if it is not there", "requires a fresh confirmation"},
 				wantAbsent:  []string{"delete"},
 			},
 			{

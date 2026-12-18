@@ -100,6 +100,13 @@ func fullArgs(tl Tool) map[string]any {
 			delete(args, k)
 		}
 	}
+	// The same constraint holds for optional alternatives such as the two
+	// subnet zone selectors. The fixture must reach the project check.
+	for _, set := range tl.Decl.ExclusiveArgs {
+		for _, k := range set[1:] {
+			delete(args, k)
+		}
+	}
 	// image and image_id exclude each other (provision): USAGE before the
 	// project check too.
 	if _, ok := args["image_id"]; ok {

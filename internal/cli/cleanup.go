@@ -26,6 +26,7 @@ func newCleanupCmd() *cobra.Command {
 		Use: "receipts", Args: noArgs,
 		Short: i18n.T("List the exact floating IP receipts that still need verification",
 			"Показать точные квитанции плавающих IP, исход которых нужно проверить"),
+		Long: destroyReviewHelp(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			eng, err := toolEngine(map[string]any{})
 			if err != nil {
@@ -36,11 +37,22 @@ func newCleanupCmd() *cobra.Command {
 				return err
 			}
 			p := cmdPrinter(cmd)
+			var hints []string
+			if deploymentID == "" {
+				hints = destroyReviewHints(eng)
+			}
 			if p.IsJSON() {
 				if items == nil {
 					items = []engine.FloatingIPReceipt{}
 				}
-				return p.JSON(map[string]any{"receipts": items, "_untrusted": []string{"receipts"}})
+				result := map[string]any{"receipts": items, "_untrusted": []string{"receipts"}}
+				if len(hints) > 0 {
+					result["hints"], result["_untrusted"] = hints, []string{"receipts", "hints"}
+				}
+				return p.JSON(result)
+			}
+			for _, hint := range hints {
+				p.Hint(hint)
 			}
 			if len(items) == 0 {
 				p.Success(i18n.T("No pending floating IP receipts.", "Незакрытых квитанций плавающих IP нет."))
@@ -81,7 +93,7 @@ func newCleanupResolveCmd() *cobra.Command {
 		Short: i18n.T("Record an independently verified outcome for one floating IP receipt",
 			"Записать независимо проверенный исход одной квитанции плавающего IP"),
 		Long: i18n.T("For --evidence, supply an independent operation or audit reference, including for --dry-run. A receipt that reopens after a conflicting address binding needs fresh evidence. Use not_created when it confirms that no resource was created (for a deploy_attempt receipt with a held floating IP, not_created verifies that the address is not bound, attaching, or on a NAT gateway and does not release the address automatically: inspect with 'evo vpc fips' and release with 'evo vpc fip-release' if no longer needed), or released with the independently identified address ID. For released, evo reads that ID and requires the service to confirm its absence. This action records the outcome and evidence locally. It only reads cloud resources. Run evo destroy again for cleanup receipts, or evo deploy after closing a deploy_attempt receipt.",
-			"Для --evidence укажите ссылку или номер независимой записи о результате исходной операции. Это нужно и для --dry-run. Если квитанция вновь открылась из-за противоречия в привязке адреса, получите новое свидетельство. Выберите not_created, если операция подтверждает, что ресурс не создавался (для квитанции deploy_attempt с удерживаемым floating IP исход not_created проверяет, что адрес не привязан, не в переходном состоянии attaching и не на NAT-шлюзе, и не освобождает адрес автоматически: проверьте 'evo vpc fips' и при необходимости освободите его через 'evo vpc fip-release'). Для released укажите независимо установленный ID освобождённого адреса: evo проверит отсутствие адреса по ответу сервиса на чтение этого ID. Команда записывает результат и свидетельство локально. К облачным ресурсам она обращается только для чтения. Затем повторите evo destroy для квитанций уборки либо evo deploy после закрытия квитанции deploy_attempt."),
+			"Для --evidence укажите ссылку или номер независимой записи о результате исходной операции. Это нужно и для --dry-run. Если квитанция вновь открылась из-за противоречия в привязке адреса, получите новое свидетельство. Выберите not_created, если операция подтверждает, что ресурс не создавался (для квитанции deploy_attempt с удерживаемым floating IP исход not_created проверяет, что адрес не привязан, не в переходном состоянии attaching и не на NAT-шлюзе, и не освобождает адрес автоматически: проверьте 'evo vpc fips' и при необходимости освободите его через 'evo vpc fip-release'). Для released укажите независимо установленный ID освобождённого адреса: evo проверит отсутствие адреса по ответу сервиса на чтение этого ID. Команда записывает результат и свидетельство локально. К облачным ресурсам она обращается только для чтения. Затем повторите evo destroy для квитанций уборки либо evo deploy после закрытия квитанции deploy_attempt.") + "\n\n" + destroyReviewHelp(),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			req.ReceiptID = args[0]
 			if err := req.Validate(); err != nil {

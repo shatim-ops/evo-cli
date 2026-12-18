@@ -76,9 +76,10 @@ func TestWarning_JSON(t *testing.T) {
 		t.Errorf("stdout: %q", out.String())
 	}
 	var w struct {
-		Warning string `json:"warning"`
+		Warning   string   `json:"warning"`
+		Untrusted []string `json:"_untrusted"`
 	}
-	if err := json.Unmarshal(errOut.Bytes(), &w); err != nil || w.Warning != "ports 80 not opened" {
+	if err := json.Unmarshal(errOut.Bytes(), &w); err != nil || w.Warning != "ports 80 not opened" || len(w.Untrusted) != 1 || w.Untrusted[0] != "warning" {
 		t.Errorf("stderr %q: %v", errOut.String(), err)
 	}
 }

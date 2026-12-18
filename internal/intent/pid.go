@@ -52,7 +52,7 @@ func (in Intent) lockOwner(dir *os.Root) (*os.File, error) {
 	if dir == nil || !validID(in.ID) {
 		return nil, os.ErrInvalid
 	}
-	f, err := dir.OpenFile(in.ID+".lock", os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := createLockFile(dir, in.ID+".lock")
 	if err != nil {
 		return nil, err
 	}

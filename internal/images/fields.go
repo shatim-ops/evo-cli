@@ -60,6 +60,12 @@ const (
 	probeLogin    = "\x00probe-login"
 )
 
+// SensitiveDefault applies to both the compact field list and the full
+// image card. Password fields can arrive without the sensitive flag.
+func SensitiveDefault(f provision.ImageMetadataField) bool {
+	return f.Sensitive || f.FieldType == TypeLinuxPassword || f.FieldType == TypePlainPassword
+}
+
 // Fields classifies the image's metadata fields by who fills them, running
 // FillMetadata — the rule VM creation uses — with placeholder inputs.
 func Fields(fields []provision.ImageMetadataField) []FieldInfo {
@@ -84,8 +90,7 @@ func Fields(fields []provision.ImageMetadataField) []FieldInfo {
 			Group: trimGroup(f.MandatoryGroup), Sensitive: f.Sensitive,
 		}
 		info.Required = info.Group != ""
-		sensitive := f.Sensitive || f.FieldType == TypeLinuxPassword || f.FieldType == TypePlainPassword
-		if !sensitive {
+		if !SensitiveDefault(f) {
 			info.Default = f.DefaultValue
 		}
 		v, sent := meta[f.Name]

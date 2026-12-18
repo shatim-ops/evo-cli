@@ -1051,8 +1051,9 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 		validOpID, hasOpID := validCloudID(rawOpID)
 		_, hasCloudOpID := nonPlaceholderCloudID(rawOpID)
 		resID, _ := validCloudID(rawResID)
-		resUUID, hasResUUID := validCloudUUID(rawResID)
-		hasAcceptedBackupID := strings.TrimSpace(rawOpID) != "" && hasResUUID && pgBackupID(resUUID, cid, validOpID) && !previous[strings.ToLower(resUUID)]
+		// Backup IDs are opaque. An unusable operation ID does not invalidate
+		// a fresh backup ID, but it does rule out polling the operation.
+		hasAcceptedBackupID := pgBackupID(resID, cid, validOpID) && !previous[strings.ToLower(resID)]
 		var readBackupFailed bool
 		readBackup := func(ctx context.Context) ([]map[string]any, error) {
 			items, err := list(ctx)
@@ -1103,7 +1104,7 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 					fmt.Sprintf("Асинхронно — ход: evo pg operation %s. Чтение операции резервную копию не читает: когда операция кончится, копию и её состояние покажет evo pg backups %s.", quoteCloud(opID), cid))}
 			// The operation can identify the cluster. In that case only the
 			// cluster's backup list can supply the ID of the new backup.
-			if pgBackupID(resID, cid, opID) && !previous[strings.ToLower(resID)] {
+			if hasAcceptedBackupID {
 				out["backup_id"] = resID
 				s.goingOn(ctx, out, "pg_operation", opID, resID, listedBy(list, resID, name))
 			} else {
@@ -1122,7 +1123,7 @@ func (s *Registry) planPgBackupCreate(ctx context.Context, args map[string]any) 
 			"note": i18n.T(fmt.Sprintf("Async — check backups with pg_backups cluster_id=%s.", cid),
 				fmt.Sprintf("Асинхронно — копию и её состояние покажет evo pg backups %s.", cid))}
 		nextStep(out, "pg_backups", map[string]any{"cluster_id": cid})
-		if pgBackupID(resID, cid, validOpID) && !previous[strings.ToLower(resID)] {
+		if hasAcceptedBackupID {
 			out["backup_id"] = resID
 			s.goingOnResourceStatus(ctx, out, "", resID, listedBy(list, resID, name))
 		} else {

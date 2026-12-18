@@ -112,8 +112,9 @@ type DeployTarget struct {
 
 // DeployResult identifies the VM this call created, updated or found unchanged.
 type DeployResult struct {
-	Record state.DeploymentRecord
-	Action string
+	NetworkWarnings []string
+	Record          state.DeploymentRecord
+	Action          string
 }
 
 // DeployOptions holds parameters for the deploy command.

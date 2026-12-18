@@ -279,13 +279,13 @@ func checkPlace(path string) error {
 	if st, err := os.Lstat(dir); err == nil && !st.IsDir() {
 		return clierr.New(clierr.CodeConfigInvalid,
 			i18n.Tf("%s is not a directory (a symlink?); refusing to keep the deployment state there",
-				"%s — не каталог (символическая ссылка?); хранить в нём состояние развёртывания нельзя", dir),
+				"%s — не каталог (символическая ссылка?); хранить в нём состояние развёртывания нельзя", filepath.Base(dir)),
 			removeIt())
 	}
 	if st, err := os.Lstat(path); err == nil && !st.Mode().IsRegular() {
 		return clierr.New(clierr.CodeConfigInvalid,
 			i18n.Tf("%s is not a regular file (a symlink?); refusing to read the deployment state from it",
-				"%s — не обычный файл (символическая ссылка?); читать из него состояние развёртывания нельзя", path),
+				"%s — не обычный файл (символическая ссылка?); читать из него состояние развёртывания нельзя", filepath.Join(filepath.Base(dir), filepath.Base(path))),
 			removeIt())
 	}
 	return nil

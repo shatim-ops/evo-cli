@@ -12,6 +12,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -77,7 +78,12 @@ func (z *zoneNamer) short(az provision.ImageAvailZone) string {
 	if name == "" {
 		return az.AvailabilityZoneID
 	}
-	return images.ZoneShort(name)
+	// Shortening first could expose the last component of a credential.
+	public, ok := clierrors.SanitizeCloudRecord(name, httpretry.ActiveSecretsFromContext(z.ctx)...)
+	if !ok {
+		return clierrors.RedactedBody()
+	}
+	return images.ZoneShort(public)
 }
 
 func (z *zoneNamer) readyShort(zones []provision.ImageAvailZone) []string {
@@ -108,13 +114,31 @@ func (z *zoneNamer) zoneID(ref string) (string, error) {
 		}
 		known = append(known, zone.Name)
 	}
+	public, ok := clierrors.SanitizeCloudRecord(known, httpretry.ActiveSecretsFromContext(z.ctx)...)
+	if !ok {
+		public = []string{clierrors.RedactedBody()}
+	}
 	return "", clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("zone %q not found", "зона %q не найдена", ref),
-		i18n.Tf("Zones: %s (evo vm zones).", "Зоны: %s (evo vm zones).", strings.Join(known, ", ")))
+		i18n.Tf("Zones: %s (evo vm zones).", "Зоны: %s (evo vm zones).", strings.Join(public, ", ")))
 }
 
-// handleImageList searches the image catalogue (list_images is the same
-// handler). Read-only.
+// Sanitize the rows after filtering and resolution. A redacted name must
+// never influence which resource a later operation selects.
+func publicImageRows[T any](ctx context.Context, rows []T) ([]T, error) {
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	out := make([]T, 0, len(rows))
+	for _, row := range rows {
+		clean, ok := clierrors.SanitizeCloudRecord(row, extra...)
+		if !ok {
+			return nil, clierrors.New(clierrors.CodeAPIError, clierrors.RedactedBody(), "")
+		}
+		out = append(out, clean)
+	}
+	return out, nil
+}
+
+// handleImageList searches the image catalogue. Read-only.
 func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (string, bool) {
 	f := images.Filter{Type: stringArg(args, "type"), All: boolArg(args, "all", false)}
 	eng, err := s.authedEngine(ctx, nil)
@@ -143,7 +167,11 @@ func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (st
 		}
 		rows = append(rows, row)
 	}
-	out := map[string]any{"images": rows, "shown": len(rows), "total": res.Total, "hidden": res.Hidden}
+	public, err := publicImageRows(ctx, rows)
+	if err != nil {
+		return errResult(err), true
+	}
+	out := map[string]any{"images": public, "shown": len(rows), "total": res.Total, "hidden": res.Hidden}
 	if res.HiddenNotInProject > 0 {
 		out["hidden_not_in_project"] = res.HiddenNotInProject
 	}
@@ -224,12 +252,29 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	var card map[string]any
 	b, _ := json.Marshal(img)
 	_ = json.Unmarshal(b, &card)
-	if !full {
+	// A full read includes the metadata definitions. Never serve password
+	// defaults, even when a service also copied one into another field.
+	var extra []string
+	metadata, _ := card["image_metadata"].([]any)
+	for i, field := range img.MetadataFields {
+		if images.SensitiveDefault(field) && field.DefaultValue != "" {
+			extra = append(extra, field.DefaultValue)
+			if i < len(metadata) {
+				row, _ := metadata[i].(map[string]any)
+				delete(row, "default_value")
+			}
+		}
+	}
+	extra = append(extra, httpretry.ActiveSecretsFromContext(ctx)...)
+	compact := func() {
 		delete(card, "icon")
 		delete(card, "user_data_template")
 		// fields[] below carries the metadata fields, without the defaults
 		// of secret ones.
 		delete(card, "image_metadata")
+	}
+	if !full {
+		compact()
 	}
 
 	zn := &zoneNamer{ctx: ctx, eng: eng}
@@ -237,10 +282,6 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	needs := images.NeedsUser(fields)
 	if needs == nil {
 		needs = []string{}
-	}
-	createRef := img.Name
-	if strings.TrimSpace(createRef) == "" {
-		createRef = img.ID
 	}
 	out := map[string]any{
 		"image":           card,
@@ -250,7 +291,6 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		"fields":          fields,
 		"fields_required": needs,
 		"create": map[string]any{
-			"cli":  "evo vm create <vm-name> --image " + images.ShellQuote(createRef) + images.MetaFlags(needs, "<value>"),
 			"tool": "provision",
 			"args": map[string]any{"image_id": img.ID},
 		},
@@ -289,7 +329,33 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		)
 		cloudText(out, "note")
 	}
-	return toJSON(out), false
+	// Sanitize the card and the derived field list and zone labels together.
+	// An oversized icon must not erase the compact view or the availability
+	// check. Never generate a command from a partially hidden card.
+	clean, ok := clierrors.SanitizeCloudRecord(out, extra...)
+	if !ok && full {
+		compact()
+		clean, ok = clierrors.SanitizeCloudRecord(out, extra...)
+		if ok {
+			notice := i18n.T("Only the compact image card can be shown safely.", "Безопасно показать можно только краткую карточку образа.")
+			clean["warning"] = strings.TrimSpace(stringArg(clean, "warning") + " " + notice)
+		}
+	}
+	if !ok {
+		limited := map[string]any{"image": clierrors.SanitizeCloudReceipt(card, extra...), "warning": clierrors.RedactedBody(), "ready": img.Ready()}
+		for _, k := range []string{"available_in_project", "project_visibility_checked"} {
+			if out[k] == false {
+				limited[k] = false
+			}
+		}
+		return toJSON(limited), false
+	}
+	if create, ok := clean["create"].(map[string]any); ok {
+		public, _ := clean["image"].(map[string]any)
+		ref := images.CommandRef(stringArg(public, "name"), stringArg(public, "id"))
+		create["cli"] = "evo vm create <vm-name> --image " + images.ShellQuote(ref) + images.MetaFlags(stringSliceArg(clean, "fields_required"), "<value>")
+	}
+	return toJSON(clean), false
 }
 
 // handleListImages is list_images as it was before image_list: the full
@@ -324,7 +390,11 @@ func (s *Registry) handleListImages(ctx context.Context, args map[string]any) (s
 			images = append(images, img)
 		}
 	}
-	res := map[string]any{"images": images}
+	public, err := publicImageRows(ctx, images)
+	if err != nil {
+		return errResult(err), true
+	}
+	res := map[string]any{"images": public}
 	if ownErr != nil {
 		res["warning"] = "не удалось получить образы проекта: " + ownErr.Error()
 	}

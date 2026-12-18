@@ -111,7 +111,7 @@ var cliSpecs = map[string]CLISpec{
 	"disk_get":        {Group: "disk", Verb: "get", Args: []string{"disk_id"}},
 	"disk_list":       {Group: "disk", Verb: "list", Columns: []string{"id", "name", "size_gb", "state", "disk_type", "zone", "attached_to"}},
 	"list_disk_types": {Group: "disk", Verb: "types"},
-	"disk_create":     {Group: "disk", Verb: "create", Args: []string{"name"}},
+	"disk_create":     {Group: "disk", Verb: "create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"name"}},
 	"disk_attach":     {Group: "disk", Verb: "attach", Args: []string{"disk_id"}},
 	"disk_detach":     {Group: "disk", Verb: "detach", Args: []string{"disk_id"}},
 	"disk_resize":     {Group: "disk", Verb: "resize", Args: []string{"disk_id"}},
@@ -199,7 +199,7 @@ var cliSpecs = map[string]CLISpec{
 	"dns_zone_create":   {Group: "dns", Verb: "zone-create", Args: []string{"domain"}},
 	"dns_zone_delete":   {Group: "dns", Verb: "zone-delete", Args: []string{"id"}},
 	"dns_zone_unlink":   {Group: "dns", Verb: "zone-unlink", Args: []string{"zone_id"}, Render: "dns-unlink"},
-	"dns_records":       {Group: "dns", Verb: "records", Args: []string{"zone_id"}, Columns: []string{"id", "name", "type", "values", "ttl", "status"}},
+	"dns_records":       {Group: "dns", Verb: dnsRecordsVerb, Args: []string{"zone_id"}, Columns: []string{"id", "name", "type", "values", "ttl", "status"}},
 	"dns_record_get":    {Group: "dns", Verb: "record-get", Args: []string{"record_id"}},
 	"dns_record_create": {Group: "dns", Verb: "record-create", Omit: map[string]bool{"retry_confirmation": true}, Args: []string{"zone_id", "name"}},
 	"dns_record_delete": {Group: "dns", Verb: "record-delete", Args: []string{"record_id"}},
@@ -322,6 +322,10 @@ var cliSpecs = map[string]CLISpec{
 	"sg_rule_create": {Group: "vpc", Verb: "sg-rule-create", Args: []string{"security_group"}},
 	"sg_rule_delete": {Group: "vpc", Verb: "sg-rule-delete", Args: []string{"security_group"}},
 }
+
+// The DNS lookup hint is also used during project validation. It cannot
+// depend on the complete declaration table that registers the validator.
+const dnsRecordsVerb = "records"
 
 // cliCommand is the command of the CLI that runs tool («evo disk attach»):
 // what a Russian text of the CLI names where the English one names the

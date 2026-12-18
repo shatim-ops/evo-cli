@@ -378,6 +378,16 @@ func TestDeploy_ErrorCreating_CLIAndMCP_HintsAndQuoting(t *testing.T) {
 			for _, surface := range []string{"cli-ru", "cli-en", "cli-json", "mcp"} {
 				t.Run(surface, func(t *testing.T) {
 					w, _ := withJSONWorld(t)
+					// Allow a slow runner to observe error_creating on the first VM read.
+					base := toolEngine
+					toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+						e, err := base(opts)
+						if err == nil {
+							e.Timings.VMPollTimeout = 5 * time.Second
+						}
+						return e, err
+					}
+					t.Cleanup(func() { toolEngine = base })
 					t.Setenv("CLOUDRU_REGION", "ru.AZ-1")
 					writeFile(t, "docker-compose.yml", "services:\n  web:\n    image: nginx\n")
 					world := w.rt.extra

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -268,6 +269,9 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 		lines = append(lines, cardLine{i18n.T("Project", "Проект"), status})
 	}
 	printCard(w, lines)
+	if a.Fields == nil && clierrors.IsBodyRedacted(a.Warning) {
+		return nil
+	}
 
 	fmt.Fprintln(w)
 	if len(a.Fields) == 0 {
@@ -324,8 +328,8 @@ func renderImageCard(p *output.Printer, w io.Writer, text string) error {
 	// print as it is (a separator, a format or control character:
 	// output.SanitizeCell changes it) is no command to copy: the image goes
 	// by its UUID.
-	ref := img.Name
-	if strings.TrimSpace(ref) == "" || output.SanitizeCell(ref) != ref {
+	ref := images.CommandRef(img.Name, img.ID)
+	if output.SanitizeCell(ref) != ref {
 		ref = img.ID
 	}
 	fmt.Fprintf(w, "  evo vm create %s --image %s%s\n", i18n.T("<vm-name>", "<имя-вм>"), images.ShellQuote(ref), meta)

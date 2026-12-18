@@ -54,9 +54,11 @@ func TestCloudError_FormattingByLanguage(t *testing.T) {
 			service: "dns",
 			status:  500,
 			body:    "Request failed",
-			want:    "Cloud.ru отклонил запрос (dns API 500). Ответ облака: «Request failed»",
+			want:    "Ошибка DNS (dns API 500). Запрос мог выполниться. Ответ облака: «Request failed»",
 		},
 		{
+			name: "ru DNS empty body", lang: i18n.RU, service: "dns", status: 500, want: "Ошибка DNS (dns API 500). Запрос мог выполниться.",
+		}, {
 			name:    "ru empty body",
 			lang:    i18n.RU,
 			service: "vpc",

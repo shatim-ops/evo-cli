@@ -110,9 +110,9 @@ func TestPaidCreate_TheRepeatAfterALostAnswerAsks(t *testing.T) {
 			if strings.Contains(msg, "lags") || strings.Contains(msg, "delay") {
 				t.Errorf("the question states of the platform what no run has shown: %s", msg)
 			}
-			// Only a new decision on the displayed arguments permits a network retry.
+			// Only a new decision on the displayed arguments permits a guarded retry.
 			retry := maps.Clone(c.args)
-			if c.tool == "dns_record_create" || c.tool == "vpc_route_create" || c.tool == "snat_create" {
+			if c.tool == "dns_record_create" || c.tool == "vpc_route_create" || c.tool == "snat_create" || c.tool == "disk_create" {
 				retry = maps.Clone(other)
 				recovery := m["interrupted"].(map[string]any)
 				token := stringArg(recovery, "retry_confirmation")
@@ -244,7 +244,7 @@ const repeatOutside = "covered by the name check and the fault matrix"
 // conclusion 179, У8).
 var repeatNotAsked = map[string]string{
 	"ca_deploy": repeatOutside, "cert_issue_le": repeatOutside, "deploy": repeatOutside, "deploy_apply": repeatOutside,
-	"disk_create": repeatOutside, "dns_zone_create": repeatOutside, "image_create": repeatOutside, "k8s_add_addon": repeatOutside,
+	"dns_zone_create": repeatOutside, "image_create": repeatOutside, "k8s_add_addon": repeatOutside,
 	"provision": repeatOutside, "s3_bucket_create": repeatOutside,
 	"s3_put": repeatOutside, "secret_create": repeatOutside, "subnet_create": repeatOutside,
 }
@@ -286,8 +286,7 @@ func TestPaidCreate_EveryCreateIsDeclaredOrNamedWithAReason(t *testing.T) {
 func TestIntent_ACutCallIsOfTheProjectOfTheCall(t *testing.T) {
 	const a, b = "00000000-0000-0000-0000-0000000000a2", "00000000-0000-0000-0000-0000000000b2"
 	const tool = "disk_create" // stands for a create of the list, with project_id
-	everySendIsAChange[tool] = changeRule{read: "disk_list"}
-	t.Cleanup(func() { delete(everySendIsAChange, tool) })
+	// Exercise the real disk creation rule and its project scope.
 	r := ownerRegistry(t, &ownerFake{}, true, a, b) // the profile's own project is not allowed
 	if eng, err := r.newEngine(nil); err == nil || eng != nil {
 		t.Fatal("the world builds an engine without a project: it is not a server without its own project")

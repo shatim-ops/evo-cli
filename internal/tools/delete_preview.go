@@ -183,6 +183,10 @@ func alreadyDeleting(id, status string, target map[string]any) *Plan {
 	if !engine.DeletingState(cleanStatus) {
 		return nil
 	}
+	return answered(toJSON(alreadyDeletingFields(id, target)), false)
+}
+
+func alreadyDeletingFields(id string, target map[string]any) map[string]any {
 	out := map[string]any{
 		"status":           "deleting",
 		"already_deleting": true,
@@ -192,7 +196,7 @@ func alreadyDeleting(id, status string, target map[string]any) *Plan {
 			"%s уже удаляется Cloud.ru (см. target и resource_status); ничего не отправлено — позже проверьте, что его нет", id),
 	}
 	cloudText(out, "resource_status", "target", "message")
-	return answered(toJSON(out), false)
+	return out
 }
 
 // notTheState are the reasons of an error that the status of the resource

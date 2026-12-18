@@ -169,7 +169,14 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			newProcess()
 			_, _, stderr := runCLI(t, c.stdin, append([]string{"--yes"}, line...)...)
 			read, _ := newRegistry().Lookup(fmt.Sprint(interrupted["read_tool"]))
-			if !strings.Contains(stderr, "Look at the resource with '"+toolCommandPath(read)+"'") || toolCommandPath(read) == "" ||
+			wantRead := toolCommandPath(read)
+			switch read.Name {
+			case "dns_records":
+				wantRead += " " + caseArgs["zone_id"].(string)
+			case "vpc_routes":
+				wantRead += " " + caseArgs["vpc_id"].(string)
+			}
+			if !strings.Contains(stderr, "Look at the resource with '"+wantRead+"'") || toolCommandPath(read) == "" ||
 				!strings.Contains(stderr, "--yes does not answer") || !strings.Contains(stderr, "outcome is unknown") || strings.Contains(stderr, "Re-run with --yes") {
 				t.Errorf("the refusal of --yes: %s", stderr)
 			}
@@ -183,7 +190,7 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			confirm.StdinIsTTY = func() bool { return true }
 			confirm.Stdin = strings.NewReader("n\n")
 			afterNo := 0
-			if c.tool.Name == "dns_record_create" || c.tool.Name == "vpc_route_create" || c.tool.Name == "snat_create" {
+			if isNetworkCreate || c.tool.Name == "disk_create" {
 				afterNo = 1 // Declining a second send preserves the unknown first outcome.
 				if interrupted["retry_confirmation"] == nil {
 					t.Error("missing retry decision")

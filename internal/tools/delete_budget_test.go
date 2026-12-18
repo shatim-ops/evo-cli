@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -882,4 +883,68 @@ func TestDeleteBudget_RegistryAndOpWaitBoundaries(t *testing.T) {
 			t.Errorf("live context answer changed: (%s, %v)", got, failed)
 		}
 	})
+}
+
+func TestDestroy_StoppingResumesOnlyAnEarlierDelete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cloud := &destroyBudgetCloud{targetCloud: targetCloud{vmStatus: "stopping"}}
+		r, dir := destroyBudgetRegistry(t, cloud, MCPCallBudget)
+		t.Chdir(dir)
+		args := map[string]any{"vm_id": destroyBudgetVMID, "confirmed": true}
+		for step := 1; step <= 2; step++ {
+			reads := cloud.getCalls
+			text, isErr := r.handlers["destroy"](t.Context(), args)
+			ans := parseAnswer(t, text)
+			if isErr || ans["status"] != "deleting" || ans["vm_status"] != "stopping" ||
+				!slices.Contains(stringList(ans["_untrusted"]), "vm_status") || ans["next_tool"] != "destroy" {
+				t.Fatalf("step %d: %s", step, text)
+			}
+			if cloud.deleteCalls != 1 || cloud.releasedFIP != "" || cloud.getCalls <= reads {
+				t.Fatalf("step %d: deletes=%d, new reads=%d, released=%q", step, cloud.deleteCalls, cloud.getCalls-reads, cloud.releasedFIP)
+			}
+			if pending := intent.Pending(intent.Dir(dir)); len(pending) != 1 || !pending[0].Held {
+				t.Fatalf("step %d: held receipts = %+v", step, pending)
+			}
+			args, _ = ans["next_args"].(map[string]any)
+		}
+
+		cloud.vmGone, cloud.listGone = true, true
+		text, isErr := r.handlers["destroy"](t.Context(), args)
+		if isErr || cloud.deleteCalls != 1 || cloud.releasedFIP != "fip-1" || len(intent.Pending(intent.Dir(dir))) != 0 {
+			t.Fatalf("cleanup: deletes=%d, released=%q, %s", cloud.deleteCalls, cloud.releasedFIP, text)
+		}
+	})
+}
+
+func TestDestroy_PollRefusalAfterAcceptedDelete(t *testing.T) {
+	for _, status := range []int{400, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cloud := &destroyBudgetCloud{}
+				cloud.onGet = func(context.Context) (*provision.VM, error) {
+					if cloud.getCalls == 1 {
+						return nil, clierrors.Wrap(clierrors.CodeAPIError, http.StatusText(status), "", &provision.StatusError{Status: status})
+					}
+					cloud.listGone = true
+					return nil, clierrors.New(clierrors.CodeVMNotFound, "gone", "")
+				}
+				r, dir := destroyBudgetRegistry(t, cloud, MCPCallBudget)
+				t.Chdir(dir)
+				text, isErr := r.handlers["destroy"](t.Context(), map[string]any{"vm_id": destroyBudgetVMID, "confirmed": true})
+				ans := parseAnswer(t, text)
+				if cloud.deleteCalls != 1 {
+					t.Errorf("deletes=%d, want 1", cloud.deleteCalls)
+				}
+				if status == http.StatusBadRequest {
+					if !isErr || ans["status"] != "partial" || ans["cleanup_pending"] != true ||
+						ans["reason"] != clierrors.CodeAPIError || cloud.getCalls != 1 || cloud.releasedFIP != "" ||
+						len(intent.Pending(intent.Dir(dir))) != 1 {
+						t.Fatalf("terminal poll error: reads=%d released=%q, %s", cloud.getCalls, cloud.releasedFIP, text)
+					}
+				} else if isErr || ans["status"] != "ok" || cloud.getCalls != 2 || cloud.releasedFIP != "fip-1" {
+					t.Fatalf("transient poll error: reads=%d released=%q, %s", cloud.getCalls, cloud.releasedFIP, text)
+				}
+			})
+		})
+	}
 }

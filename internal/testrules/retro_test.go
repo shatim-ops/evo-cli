@@ -97,7 +97,7 @@ var (
 	// standalone «с» when it stands for seconds: end of phrase, punctuation
 	// or separator, or a closed allowlist of rate/comparison prepositions,
 	// conjunctions, and duration nouns.
-	retroSecondsUnitNext = regexp.MustCompile(`(?i)^(?:[ \t]*(?:$|\r?\n|[.,;:()—–/\-])|[ \t]+(?:на|в|за|до|и|или|вместо|против|ожидания|простоя|задержки|паузы|блокировки)(?:$|[^\p{L}\d]))`)
+	retroSecondsUnitNext = regexp.MustCompile(`(?i)^(?:[ \t]*(?:$|\r?\n|[.,;:()—–/«\-])|[ \t]+(?:без|позже|на|в|за|до|и|или|вместо|против|ожидания|простоя|задержки|паузы|блокировки)(?:$|[^\p{L}\d]))`)
 	retroNumericCost     = regexp.MustCompile(`(?i)(?:^|[^\p{L}\d])(\d+(?:,\d+)?\+?)((?:[ \t]+` + retroMagnitude + `)*)` + retroUnitTail)
 	retroEstimateStart   = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:историческая\s+)?оценка:`)
 	retroMagAbbrevDot    = regexp.MustCompile(`(?i)(?:^|[^\p{L}\d])(?:тыс|млн|млрд)$`)
@@ -419,6 +419,11 @@ func isSentenceStartAfterDot(afterDot string) bool {
 	if trimmed == "" {
 		return false
 	}
+	for _, unit := range []string{"МБ", "ГБ", "USD", "PR"} {
+		if strings.HasPrefix(trimmed, unit) && !isWordOrDigitAt(trimmed, len(unit)) {
+			return false
+		}
+	}
 	r, _ := utf8.DecodeRuneInString(trimmed)
 	return unicode.IsUpper(r)
 }
@@ -454,6 +459,19 @@ func isWordOrDigitAt(s string, idx int) bool {
 	}
 	r, _ := utf8.DecodeRuneInString(s[idx:])
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func TestRetro_AbbreviatedUnits(t *testing.T) {
+	for _, unit := range []string{"МБ", "ГБ", "USD", "PR"} {
+		if isSentenceStartAfterDot(" "+unit+";") || !hasSentenceBreakAfterDot("тыс. "+unit+"ами") {
+			t.Errorf("unit boundary: %s", unit)
+		}
+	}
+	for _, tail := range []string{" без ответа", " позже", " «готово»"} {
+		if !isRetroNumericCostUnit("с", "", tail) {
+			t.Errorf("seconds not recognized before %q", tail)
+		}
+	}
 }
 
 func TestRetro_CostRule(t *testing.T) {

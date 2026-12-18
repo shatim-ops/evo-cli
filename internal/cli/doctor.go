@@ -50,7 +50,7 @@ https://github.com/cloud-ru/evo-cmcp/releases/latest (только HEAD-реди
 update_check: false в config.yaml; предупреждение, не ошибка).
 
 Код выхода 2 — сломаны настройки или ключ, 1 — не прошли только проверки
-связи.`),
+связи.`) + "\n\n" + destroyReviewHelp(),
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := &tools.Caller{Verbose: flagVerbose, Doctor: doctorLocal}
@@ -265,4 +265,9 @@ func statusText(s string) string {
 		return "пропуск"
 	}
 	return s
+}
+
+func destroyReviewHelp() string {
+	return i18n.T("Check retained addresses with 'evo vpc fips'. For a completed destroy with known address IDs, use 'evo intent close <id>' in a Unix terminal with the receipt ID from 'evo doctor'. This closes only the local review. The address may still be billed.",
+		"Проверьте сохранённые адреса через «evo vpc fips». Если destroy завершён и ID адресов известны, закройте локальный разбор в терминале Unix командой «evo intent close <id>» с ID квитанции из «evo doctor». Адрес может по-прежнему тарифицироваться.")
 }

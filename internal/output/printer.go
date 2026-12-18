@@ -165,14 +165,14 @@ func (p *Printer) Success(msg string) {
 }
 
 // Warning prints a warning message in yellow to the error writer; in JSON
-// mode as a {"warning": "..."} line, so that it is neither lost nor breaks
+// mode as a JSON line marked as untrusted, so that it is neither lost nor breaks
 // a parser reading stderr. As text it is one line, cleaned as a step line
 // is: a warning of deploy carries the cloud's text («Риск», conclusion
 // 291-1).
 func (p *Printer) Warning(msg string) {
 	p.ProgressDone()
 	if p.mode == ModeJSON {
-		_ = json.NewEncoder(p.errOut).Encode(map[string]string{"warning": msg})
+		_ = json.NewEncoder(p.errOut).Encode(map[string]any{"warning": msg, "_untrusted": []string{"warning"}})
 		return
 	}
 	msg = sanitizeCell(msg)

@@ -20,6 +20,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -319,13 +320,31 @@ func TestProjectRecords_MutationPreservesUnrelatedFiles(t *testing.T) {
 		snapshot(history.FileOf(history.DirOf(dir), oldDay))
 	}
 	allowed := openNotice(t, dirs[0], intent.Intent{Tool: "disk_create", Name: "data", ProjectID: "a1", Key: &state.Maker{ServiceAccountID: "current-account"}, Sent: true, Ended: true})
+	r.Wrap("disk_list", func(Handler) Handler {
+		return func(ctx context.Context, args map[string]any) (string, bool) {
+			if got := firstNonEmptyStr(callProject(ctx), stringArg(args, "project_id")); got != "a1" {
+				t.Fatalf("checked another project: %q", got)
+			}
+			return `{"disks":[],"total":0}`, false
+		}
+	})
 	tool, _ := r.Lookup("disk_create")
 	calls := 0
-	next := r.budgeted(tool.Name, r.intended(tool, func(context.Context, map[string]any) (string, bool) {
+	next := r.budgeted(tool.Name, r.intended(tool, func(ctx context.Context, args map[string]any) (string, bool) {
+		if args["confirmed"] != true {
+			return `{"status":"confirmation_required"}`, true
+		}
 		calls++
+		_ = httpretry.NoteWrite(ctx)
 		return `{"disk":{"id":"allowed-disk"}}`, false
 	}))
-	text, bad := next(withCallProject(context.Background(), "a1"), map[string]any{"project_id": "a1", "confirmed": true, "name": "data"})
+	ctx := withCallProject(context.Background(), "a1")
+	args := map[string]any{"project_id": "a1", "confirmed": true, "name": "data"}
+	approveDiskRetry(t, func(_ context.Context, args map[string]any) (string, bool) { return next(ctx, args) }, args)
+	if calls != 0 {
+		t.Fatal("sent a write before the new decision")
+	}
+	text, bad := next(ctx, args)
 	if bad || calls != 1 {
 		t.Fatalf("allowed mutation did not complete: %d %s", calls, text)
 	}

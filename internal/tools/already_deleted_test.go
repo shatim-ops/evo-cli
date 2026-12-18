@@ -628,16 +628,15 @@ func deleteSettledInTest(out map[string]any) bool {
 // delete tool must check state before writing (or go through deletePlan).
 // The list only shrinks. Closes by 1.11.
 var deletesWithoutStateCheck = map[string]string{
-	"ca_delete":         "Container Apps API declares no resource state enum; handler does not inspect state before DELETE",
-	"cert_delete":       "Certificate Manager declares no deleting state; handler does not inspect state before DELETE",
-	"dns_record_delete": "DNS API declares no record state enum; handler does not inspect state before DELETE",
-	"dns_zone_delete":   "DNS API declares no zone state enum; handler does not inspect state before DELETE",
-	"image_delete":      "Compute API declares no image state enum; handler does not inspect state before DELETE",
-	"pg_db_delete":      "does not check parent cluster ERASING state before DELETE",
-	"pg_user_delete":    "does not check parent cluster ERASING state before DELETE",
-	"s3_bucket_delete":  "Object Storage buckets have no lifecycle state",
-	"s3_rm":             "Object Storage objects have no lifecycle state",
-	"secret_delete":     "does not check secret DESTROYED state before DELETE",
+	"ca_delete":        "Container Apps API declares no resource state enum; handler does not inspect state before DELETE",
+	"cert_delete":      "Certificate Manager declares no deleting state; handler does not inspect state before DELETE",
+	"dns_zone_delete":  "DNS API declares no zone state enum; handler does not inspect state before DELETE",
+	"image_delete":     "Compute API declares no image state enum; handler does not inspect state before DELETE",
+	"pg_db_delete":     "does not check parent cluster ERASING state before DELETE",
+	"pg_user_delete":   "does not check parent cluster ERASING state before DELETE",
+	"s3_bucket_delete": "Object Storage buckets have no lifecycle state",
+	"s3_rm":            "Object Storage objects have no lifecycle state",
+	"secret_delete":    "does not check secret DESTROYED state before DELETE",
 }
 
 // deleteContractDeletingState returns the real deleting (or terminal

@@ -126,20 +126,30 @@ func TestIntent_ACallOfAServerWithoutItsOwnProjectIsRecorded(t *testing.T) {
 		}
 		return a
 	}
-	call := func(r *Registry, project, answer string) {
-		r.intended(tl, func(ctx context.Context, _ map[string]any) (string, bool) {
+	call := func(r *Registry, project, answer string, approve bool) {
+		h := r.intended(tl, func(ctx context.Context, a map[string]any) (string, bool) {
+			if a["confirmed"] != true {
+				return `{"status":"confirmation_required"}`, true
+			}
 			_ = httpretry.NoteWrite(ctx) // the request went out
 			during = len(intent.Pending(dir))
 			return answer, strings.Contains(answer, `"error"`)
-		})(context.Background(), args(project))
+		})
+		a := args(project)
+		if approve {
+			approveDiskRetry(t, h, a)
+		}
+		if text, _ := h(context.Background(), a); answerStatus(text) != answerStatus(answer) {
+			t.Fatalf("consented call: %s, expected %s", text, answer)
+		}
 	}
-	call(r, other, `{"status":"error","reason":"API_ERROR"}`)
+	call(r, other, `{"status":"error","reason":"API_ERROR"}`, false)
 	left := intent.Pending(dir)
 	if during != 1 || len(left) != 1 || left[0].ProjectID != other || left[0].Key == nil {
 		t.Fatalf("a call with project_id on a server without its own project: %d records during it, after an unknown outcome %+v", during, left)
 	}
 	// The same call, answered, settles it.
-	call(r, other, `{"status":"created"}`)
+	call(r, other, `{"status":"created"}`, true)
 	if left := intent.Pending(dir); len(left) != 0 {
 		t.Fatalf("the repeat did not settle the record: %+v", left)
 	}
@@ -152,12 +162,12 @@ func TestIntent_ACallOfAServerWithoutItsOwnProjectIsRecorded(t *testing.T) {
 	// their key is unknown. A repeat cannot settle this record.
 	plain := New(r.newEngine)
 	plain.SetStateDir(root)
-	call(plain, "", `{"status":"error","reason":"API_ERROR"}`)
+	call(plain, "", `{"status":"error","reason":"API_ERROR"}`, false)
 	left = intent.Pending(dir)
 	if during != 1 || len(left) != 1 || left[0].Key != nil || left[0].Print == "" {
 		t.Fatalf("a call no engine is built for: %d records during it, after it %+v", during, left)
 	}
-	call(plain, "", `{"status":"created"}`)
+	call(plain, "", `{"status":"created"}`, false)
 	if left := intent.Pending(dir); len(left) != 1 {
 		t.Errorf("a repeat settled a record whose key is not known: %+v", left)
 	}
