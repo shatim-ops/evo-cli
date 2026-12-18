@@ -232,10 +232,18 @@ func operationTime(m map[string]any, keys ...string) (time.Time, bool) {
 // find yet may be on its way — not "deleted", as a done operation's read
 // says — and the answer says not to create it again (У2).
 func (s *Registry) goingOn(ctx context.Context, ans map[string]any, opTool, opID, id string, listed func(context.Context) (map[string]any, error)) {
-	if opID == "" {
+	clean, ok := validCloudID(opID)
+	if !ok {
+		// An invalid opaque ID is only diagnostic data, never an argument.
+		if _, present := nonPlaceholderCloudID(opID); !present {
+			delete(ans, "operation_id")
+		}
 		return
 	}
-	nextStep(ans, opTool, map[string]any{"operation_id": opID, "wait_seconds": opWaitMaxSeconds})
+	if _, has := ans["operation_id"]; has {
+		ans["operation_id"] = clean
+	}
+	nextStep(ans, opTool, map[string]any{"operation_id": clean, "wait_seconds": opWaitMaxSeconds})
 	s.goingOnResourceStatus(ctx, ans, opTool, id, listed)
 }
 

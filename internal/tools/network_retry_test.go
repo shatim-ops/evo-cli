@@ -880,6 +880,12 @@ func TestNetworkRetryVisibilityWindowAndListVerification(t *testing.T) {
 			if out["preview"] == nil && out["will_create"] == nil {
 				t.Fatalf("expected preview alongside retry_confirmation: %s", text)
 			}
+			if key := map[string]string{"dns_records": "zone_id", "vpc_routes": "vpc_id"}[sc.readTool]; key != "" {
+				id := stringArg(args, key)
+				if id == "" || !strings.Contains(stringArg(out, "message"), sc.readTool+" "+key+"="+id) {
+					t.Fatalf("missing parent in follow-up read: %s", text)
+				}
+			}
 			if sc.billed && !strings.Contains(stringArg(out, "message"), "billed") {
 				t.Fatalf("expected billing warning for %s: %s", sc.tool, text)
 			}

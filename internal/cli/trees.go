@@ -653,7 +653,7 @@ func (c treeCmd) show(p *output.Printer, w io.Writer, text string) error {
 		}
 		return c.render(p, w, text)
 	}
-	view := tableView{Columns: c.Columns, Headers: c.headers}
+	view := tableView{Tool: c.Tool, Columns: c.Columns, Headers: c.headers}
 	if c.Tool == "redis_operation" && view.ru() {
 		view.Fields = redisOperationFieldsRU
 	}
@@ -1036,6 +1036,7 @@ func helpHint(cmd *cobra.Command) string {
 // Russian its titles, да/нет and the notes under a list are Russian; --json
 // and MCP keep the tool's answer.
 type tableView struct {
+	Tool    string
 	Columns []string
 	// Headers are the Russian column titles by key (treeHeadersRU).
 	Headers map[string]string
@@ -1104,6 +1105,19 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	// sanitized (output.SanitizeCell).
 	if m, ok := v.(map[string]any); ok {
 		delete(m, "_untrusted")
+		if view.Tool == "dns_record_delete" && m["next_tool"] == "dns_record_get" {
+			args, _ := m["next_args"].(map[string]any)
+			id, _ := args["record_id"].(string)
+			if uuidPattern.MatchString(id) {
+				command := fmt.Sprintf("evo dns record-get %q", id)
+				if vis, _ := args["type"].(string); vis == "public" || vis == "private" {
+					command += " --type " + vis
+				}
+				m[i18n.T("Check later", "Проверить позже")] = command
+				delete(m, "next_tool")
+				delete(m, "next_args")
+			}
+		}
 	}
 	selection, empty := selectionLine(v)
 	if selection != "" {
@@ -1112,6 +1126,9 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	if rows, notes, ok := findList(v); ok {
 		if !empty {
 			renderList(p, w, rows, view)
+			if obj, ok := v.(map[string]any); ok && obj["security_groups"] != nil {
+				renderGroupRules(p, rows)
+			}
 		}
 		for _, k := range sortedKeys(notes) {
 			fmt.Fprintln(w, view.note(k, notes[k]))
@@ -1397,6 +1414,34 @@ func renderList(p *output.Printer, w io.Writer, rows []any, view tableView) {
 		out = append(out, line)
 	}
 	p.Table(headers, out)
+}
+
+// renderGroupRules preserves the ordinary group table and shows each
+// nested rule with both IDs, so groups with the same name stay distinct.
+func renderGroupRules(p *output.Printer, groups []any) {
+	var rows [][]string
+	for _, item := range groups {
+		group, _ := item.(map[string]any)
+		rules, ok := group["rules"].([]any)
+		if !ok {
+			continue
+		}
+		groupID := cell(group["id"], 0)
+		if len(rules) == 0 {
+			rows = append(rows, []string{groupID, i18n.T("No rules", "Нет правил"), "", "", "", "", ""})
+		}
+		for _, raw := range rules {
+			rule, _ := raw.(map[string]any)
+			remote := cell(rule["remote_ip_prefix"], 0)
+			if sg, ok := rule["remote_security_group"].(map[string]any); ok {
+				remote = strings.TrimSpace(remote + " " + cell(sg["id"], 0) + " " + cell(sg["name"], 0))
+			}
+			rows = append(rows, []string{groupID, cell(rule["id"], 0), cell(rule["direction"], 0), cell(rule["ip_protocol"], 0), cell(rule["port_range"], 0), remote, cell(rule["state"], 0)})
+		}
+	}
+	if len(rows) > 0 {
+		p.Table([]string{i18n.T("GROUP ID", "ID группы"), i18n.T("RULE ID", "ID правила"), i18n.T("DIRECTION", "Направление"), i18n.T("PROTOCOL", "Протокол"), i18n.T("PORTS", "Порты"), i18n.T("REMOTE", "Сеть или группа"), i18n.T("STATE", "Состояние")}, rows)
+	}
 }
 
 // autoColumns picks up to maxAutoColumns keys with scalar values across all

@@ -2893,6 +2893,9 @@ func (s *Registry) deployLive(ctx context.Context, args, overrides map[string]an
 // Use the result captured under the state lock, including on partial failure.
 func deployResultFields(result engine.DeployResult) map[string]any {
 	fields := map[string]any{}
+	if len(result.NetworkWarnings) > 0 {
+		fields["warnings"] = result.NetworkWarnings
+	}
 	if result.Record.VMID != "" {
 		fields["vm_id"] = result.Record.VMID
 		fields["region"] = result.Record.Region
@@ -4923,8 +4926,12 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 	// after DELETE. Check the listed target before offering or using consent.
 	// A 404 alone does not override the project list or prove deletion.
 	alreadyGone := target != nil && statusGone(target.Status)
+	stopping := target != nil && strings.EqualFold(target.Status, "stopping")
 	if target != nil && !strings.EqualFold(target.Status, "deleting") {
 		card, err := vmForChange(ctx, eng, target.ID)
+		if err == nil && card != nil && strings.EqualFold(card.Status, "stopping") {
+			stopping = true
+		}
 		if err == nil && alreadyGone && (!statusGone(card.Status) || !card.MatchesProject(projectID)) {
 			return nil, clierrors.New(clierrors.CodeAPIError,
 				i18n.T("The VM card does not confirm the deleted state in the project list.", "Карточка ВМ не подтверждает удаление, указанное в списке проекта."),
@@ -6012,10 +6019,11 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					return err
 				}
 			}
-			if strings.EqualFold(target.Status, "deleting") {
-				// The delete of an earlier call is still going: Cloud.ru refuses
-				// another DELETE then with 409 (OPS-18), and the wait below is
-				// what the repeat is for.
+			// A VM can be stopping for reasons unrelated to this delete.
+			// Resume only a matching earlier operation, never this call's
+			// newly opened receipt.
+			if strings.EqualFold(target.Status, "deleting") || stopping &&
+				(original.Status == "destroying" || s.hasOpenDeleteForTarget(ctx, projectID, target.ID, "", eng)) {
 				return nil
 			}
 			return eng.Cloud.DeleteVMInProject(ctx, target.ID, projectID)
@@ -6094,6 +6102,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				refused := eng.RefusedVMDelete(ctx, &fipRec, err,
 					i18n.T(" Nothing was deleted.", " Ничего не удалено."), s.checkVMHint(ctx, target.ID)+" "+destroyRetry(ctx, target.ID, args, false), releaseTool)
 				fields["status"], fields["message"] = "not_deletable_yet", refused.Error()
+				cloudText(fields, "message")
 				return errAnswer(refused, fields), true
 			} else {
 				if priorSig, ok := confirmedPreviewSig(ctx); ok && lostPreviewKey != "" {
@@ -6134,7 +6143,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 					}
 				}
 				if waitErr != nil {
-					return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, beforeDeleteRetained, args, waitErr.Error()), true
+					return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, beforeDeleteRetained, args, waitErr.Error(), lastStatus), true
 				}
 				if callerErr(ctx) == nil && waitCtx.Err() != nil {
 					// The budget ended the wait, not the cloud: the VM is
@@ -6146,7 +6155,7 @@ func (s *Registry) planDestroyTargeted(ctx context.Context, args map[string]any,
 				// The record stays (destroying, with the FIP) and nothing
 				// else is released until a re-run sees the VM gone; the
 				// answer is partial, not ok (release audit, A-005, L-11).
-				return s.destroyUnconfirmed(ctx, statePath, projectID, target, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, beforeDeleteRetained, args), true
+				return s.destroyUnconfirmed(ctx, statePath, projectID, target, lastStatus, &fipRec, releaseIP && hasFIP, releaseIP, approvedLostSig, beforeDeleteRetained, args), true
 			}
 		}
 
@@ -7371,19 +7380,19 @@ func fipRetainedAnswer(err error, fip *provision.FloatingIP, fileID string, cliF
 // An explicit release_ip choice follows the retry: its default
 // release_ip=true would release the address the user kept (Cursor review of
 // PR #89).
-func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, retained engine.PriorRetainedFIP, args map[string]any) string {
+func (s *Registry) destroyUnconfirmed(ctx context.Context, statePath, projectID string, target *provision.VM, vmStatus string, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, retained engine.PriorRetainedFIP, args map[string]any) string {
 	msg := i18n.Tf("Cloud.ru accepted deletion of VM %q but it is still listed. Its floating IP and port rules have been kept.",
 		"Cloud.ru принял запрос на удаление ВМ %q, но ВМ по-прежнему в списке. Её floating IP и правила портов сохранены.", target.ID)
-	return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig, retained, args, msg)
+	return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig, retained, args, msg, firstNonEmptyStr(vmStatus, "deleting"))
 }
 
 func (s *Registry) destroyDelete404Unconfirmed(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, retained engine.PriorRetainedFIP, args map[string]any) string {
 	msg := i18n.Tf("Cloud.ru returned 404 (not found) on DELETE for VM %q, but the project VM list could not confirm that the VM is gone. Its floating IP, port rules, and local records have been kept.",
 		"Cloud.ru вернул 404 (не найдена) на DELETE ВМ %q, но по списку ВМ проекта не удалось подтвердить её отсутствие. Её floating IP, правила портов и локальные записи сохранены.", target.ID)
-	return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig, retained, args, msg)
+	return s.destroyUnconfirmedWithMessage(ctx, statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig, retained, args, msg, "")
 }
 
-func (s *Registry) destroyUnconfirmedWithMessage(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, retained engine.PriorRetainedFIP, args map[string]any, msg string) string {
+func (s *Registry) destroyUnconfirmedWithMessage(ctx context.Context, statePath, projectID string, target *provision.VM, fipRec *state.DeploymentRecord, keepFIP, releaseIP bool, approvedLostSig string, retained engine.PriorRetainedFIP, args map[string]any, msg, vmStatus string) string {
 	recorded, stateErr := markDestroying(statePath, projectID, target, fipRec, keepFIP, releaseIP, approvedLostSig)
 	check := s.checkVMHint(ctx, target.ID)
 	hint := check + " " + destroyRetry(ctx, target.ID, args, false)
@@ -7397,6 +7406,9 @@ func (s *Registry) destroyUnconfirmedWithMessage(ctx context.Context, statePath,
 	}
 	msg += i18n.T(" Charges may continue until deletion is confirmed.", " До подтверждения удаления начисления могут продолжаться.")
 	fields := map[string]any{"status": "partial", "vm_id": target.ID, "name": target.Name, "cleanup_pending": true}
+	if vmStatus != "" {
+		fields["vm_status"] = provision.SafeVMStatus(vmStatus)
+	}
 	if fipRec.FloatingIPID != "" {
 		fields["floating_ip_id"] = fipRec.FloatingIPID
 	}

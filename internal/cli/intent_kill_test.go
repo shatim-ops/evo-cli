@@ -138,9 +138,8 @@ func TestIntent_KilledAfterConsentIsNamed(t *testing.T) {
 		t.Errorf("the first answer over MCP does not carry the cut disk_create %s: %.400s", intentKillName, text)
 	}
 
-	// The same create with the name answers: the intent is settled.
-	newProcess()
-	if code, out, errOut := runCLI(t, "", "--json", "--yes", "disk", "create", intentKillName, "--size-gb", "20"); code != 0 {
+	// Once the person agrees to a second send, its answer settles the intent.
+	if code, out, errOut := retryCutDiskCreate(t, w, intentKillName, "20"); code != 0 {
 		t.Fatalf("the create again: exit %d\n%s%s", code, out, errOut)
 	}
 	if p := intent.Pending(intent.Dir(w.dir)); len(p) != 0 {

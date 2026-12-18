@@ -56,7 +56,7 @@ func historyOf(t *testing.T, dir string) (lines []history.Line, raw string) {
 // error. No value of an argument is in a line: the names of the record and
 // the ids of the answer only.
 func TestHistory_TheCallsOfTheGateAreLines(t *testing.T) {
-	r, dir := targetRegistry(t, &goneCloud{})
+	r, dir := targetRegistry(t, &disksCloud{})
 	args := map[string]any{"name": "disk-1", "size": 10, "secret_hint": "s3cr3t-value", "confirmed": true}
 	tool, _ := r.Lookup("disk_create")
 
@@ -72,8 +72,20 @@ func TestHistory_TheCallsOfTheGateAreLines(t *testing.T) {
 		t.Fatalf("a cut call left %d records", len(cut))
 	}
 
-	h = r.intended(tool, func(context.Context, map[string]any) (string, bool) { return `{"disk":{"id":"d-1"}}`, false })
-	h(context.Background(), args)
+	h = r.intended(tool, func(ctx context.Context, args map[string]any) (string, bool) {
+		if args["confirmed"] != true {
+			return `{"status":"confirmation_required"}`, true
+		}
+		_ = httpretry.NoteWrite(ctx)
+		return `{"disk":{"id":"d-1"}}`, false
+	})
+	approveDiskRetry(t, h, args)
+	if lines, _ := historyOf(t, dir); len(lines) != 1 || lines[0].Outcome != history.Unknown {
+		t.Fatalf("the retry question changed the journal: %+v", lines)
+	}
+	if answer, failed := h(context.Background(), args); failed || !strings.Contains(answer, "d-1") {
+		t.Fatalf("approved disk retry: %s", answer)
+	}
 
 	h = r.intended(tool, func(context.Context, map[string]any) (string, bool) {
 		return `{"error":"quota","reason":"QUOTA_EXCEEDED"}`, true

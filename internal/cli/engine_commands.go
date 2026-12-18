@@ -147,19 +147,19 @@ func callEngineTool(cmd *cobra.Command, tool string, args map[string]any, c *too
 	}
 	if tool == "deploy" && !flagJSON {
 		if resp := parseObject(text); resp["status"] == "confirmation_required" {
-			renderDeployUpdatedPreview(cmd.ErrOrStderr(), resp)
+			renderUpdatedPreview(cmd.ErrOrStderr(), tool, resp)
 		}
 	}
 	return text, cliMissingBootImageHint(toolError(text, commandHints(cmd, nil)), text)
 }
 
-func renderDeployUpdatedPreview(w io.Writer, resp map[string]any) {
+func renderUpdatedPreview(w io.Writer, tool string, resp map[string]any) {
 	if w == nil || resp == nil {
 		return
 	}
-	p, ok := createPreview("deploy", resp)
+	p, ok := createPreview(tool, resp)
 	if !ok {
-		p = toolPreview("deploy", resp)
+		p = toolPreview(tool, resp)
 	}
 	if p.Summary == "" && len(p.Lines) == 0 {
 		return
@@ -222,7 +222,7 @@ func withAnswerDetails(err error, text, tool string) error {
 	case tool == "deploy" && m["vm_id"] != nil:
 		keys = []string{"vm_id", "region", "status"}
 	case tool == "destroy" && m["cleanup_pending"] == true:
-		keys = []string{"vm_id", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "cleanup_pending", "status"}
+		keys = []string{"vm_id", "vm_status", "floating_ip_id", "lost_floating_ip_ids_unconfirmed", "security_group_rules", "cleanup_pending", "status"}
 	}
 	var ce *clerrors.CLIError
 	if !stderrors.As(err, &ce) && len(keys) == 0 {
@@ -303,7 +303,7 @@ func engineGate(cmd *cobra.Command, tool string, yes, noPrompt bool) func(contex
 			// no answer: only a person says whether to reserve another, as
 			// for a cut call of a tool (invokeTool).
 			opts.PersonOnly = true
-			opts.Hint = cutCallHint(cmd, interrupted)
+			opts.Hint = cutCallHint(cmd, interrupted, nil)
 			if m, _ := interrupted.(map[string]any); tool != "deploy" || m["floating_ip"] == nil {
 				opts.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, tool, nil, interrupted) }
 			}

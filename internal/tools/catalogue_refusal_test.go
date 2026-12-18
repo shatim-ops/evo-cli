@@ -180,7 +180,11 @@ func TestSnatCreate_SecondGatewayInTheZoneRefusedBeforeTheQuestion(t *testing.T)
 		"zone not said": {gw("g-3", "")},
 	} {
 		c := &natCloud{faultCloud: &faultCloud{}, gateways: gws}
-		if m, text, _ := callNamed(t, natRegistry(t, c), "snat_create", map[string]any{"name": "nat"}); m["status"] != "confirmation_required" {
+		m, text, _ := callNamed(t, natRegistry(t, c), "snat_create", map[string]any{"name": "nat"})
+		will, _ := m["will_create"].(map[string]any)
+		preview, _ := m["preview"].(map[string]any)
+		zone, _ := preview["zone"].(map[string]any)
+		if m["status"] != "confirmation_required" || zone["id"] == nil || zone["id"] == "" || zone["id"] != will["availability_zone_id"] {
 			t.Errorf("%s: %s", label, text)
 		}
 	}

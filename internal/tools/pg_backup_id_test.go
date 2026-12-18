@@ -1682,11 +1682,18 @@ func TestPgBackupCreateHostileBackupIDReceiptAndRepeat(t *testing.T) {
 							confirmed, repErr, w.posts, madeFiles(t, fresh), repText)
 					}
 					if bound && tc.expectOpUUID {
-						// Under --allow-project, pg_operation cannot be polled after restart
-						// because only the server that started the operation owns it; repeat
-						// must still block duplicate POST and keep repeat_of clean.
-						if !repErr || m["reason"] != clierrors.CodeConfigInvalid || m["next_tool"] != tc.expectNextTool {
+						// The operation remains forbidden after restart. The repeat
+						// must offer a read the current server can actually run.
+						denied, detail, refused := callNamed(t, fresh, tc.expectNextTool, maps.Clone(firstNextArgs))
+						if !refused || denied["reason"] != clierrors.CodeConfigInvalid || w.operationReads != 0 {
+							t.Fatalf("operation after restart: refused=%v reads=%d text=%s", refused, w.operationReads, detail)
+						}
+						step, _ := m["next_args"].(map[string]any)
+						if repErr || m["status"] != "waiting" || m["next_tool"] != "pg_backups" || len(step) != 1 || step["cluster_id"] != faultPGCluster {
 							t.Fatalf("repeat confirmed=%v project-bound uuid op unexpected answer: err=%v text=%s", confirmed, repErr, repText)
+						}
+						if _, detail, failed := callNamed(t, fresh, "pg_backups", step); failed {
+							t.Fatalf("follow-up backup read: %s", detail)
 						}
 					} else {
 						if repErr || m["status"] != "waiting" || m["next_tool"] != tc.expectNextTool {

@@ -23,7 +23,14 @@ type LogsOptions struct {
 }
 
 // Logs retrieves container logs from the deployed VM.
-func (e *Engine) Logs(ctx context.Context, opts LogsOptions) error {
+func (e *Engine) Logs(ctx context.Context, opts LogsOptions) (err error) {
+	// Surface an identity conflict even if the cloud adapter wrapped it
+	// in a provisioning error while reading the VM or its floating IP.
+	defer func() {
+		if binding, fatal := AsAmbiguousFIPBinding(err); fatal {
+			err = binding
+		}
+	}()
 	e.until = opts.Until
 	defer func() { e.until = time.Time{} }()
 	// --tail -5 printed the whole log, as 0 does (QA 20.10, QA-14).

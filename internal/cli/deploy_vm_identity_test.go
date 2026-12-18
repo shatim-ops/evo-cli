@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -59,6 +61,18 @@ func checkDeployVMIdentity(t *testing.T, surface string, held bool, swap int32) 
 		SSHUser: "user1", ComposeHash: "old",
 	}
 	if held {
+		// The legacy record needs both its name lookup and its first
+		// activity poll to reach the identity check on a busy runner.
+		base := toolEngine
+		toolEngine = func(opts map[string]any) (*engine.Engine, error) {
+			e, err := base(opts)
+			if err == nil {
+				e.Timings.StatusRefreshTimeout = 5 * time.Second
+				e.Timings.VMPollTimeout = 5 * time.Second
+			}
+			return e, err
+		}
+		t.Cleanup(func() { toolEngine = base })
 		rec.VMName, rec.Status = "", "creating"
 		rec.FloatingIPID = rt.fipID
 		rec.VMIP = rt.fipIP

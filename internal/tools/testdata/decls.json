@@ -279,6 +279,8 @@
   },
   "disk_create": {
     "project": true,
+    "retry_review": "github.com/shatim-ops/evo-cli/internal/tools.diskRetryReview",
+    "reserve_target": "github.com/shatim-ops/evo-cli/internal/tools.diskReserve",
     "created": "{id:disk.id lost:disk_id arg: none: list:disk_list field:disks listArgs:[] requireStatus:true read: op: delete:disk_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [
@@ -517,6 +519,7 @@
   },
   "k8s_create": {
     "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.checkK8sMasterCount",
     "created": "{id:cluster_id lost: arg: none: list:k8s_list field:clusters listArgs:[] requireStatus:false read: op:k8s_operation delete:k8s_delete}",
     "create_name": "{args:[name] rule:k8sNameRe: the mk8s specification what: whRU:}",
     "id_args": [
@@ -638,6 +641,7 @@
   },
   "k8s_plan": {
     "project": true,
+    "validate_args": "github.com/shatim-ops/evo-cli/internal/tools.checkK8sMasterCount",
     "id_args": [
       "subnet_id why=\"the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, list_subnets) and refuses one that is not there\" target=false ids=false",
       "cluster_sa_id why=\"a reference inside a request on a checked resource or a create in the call's project, which the service resolves within that project; evo has no lookup of its project\" target=false ids=false"
@@ -1110,6 +1114,12 @@
     "untrusted": "{fields:[objects] whole:false own:[] workload:false deep:false}"
   },
   "s3_put": {
+    "exclusive_args": [
+      [
+        "content",
+        "content_base64"
+      ]
+    ],
     "destructive": true,
     "created": "{id: lost: arg:key none: list: field: listArgs:[] requireStatus:false read: op: delete:s3_rm}",
     "nameless": "an object key may hold spaces anywhere: S3 takes any UTF-8",
@@ -1240,6 +1250,12 @@
   "subnet_create": {
     "group": "vpc",
     "project": true,
+    "exclusive_args": [
+      [
+        "zone",
+        "availability_zone_id"
+      ]
+    ],
     "created": "{id:subnet_id lost: arg: none: list:list_subnets field:subnets listArgs:[] requireStatus:false read: op: delete:subnet_delete}",
     "create_name": "{args:[name] rule:provision.ValidName: the compute name pattern what: whRU:}",
     "id_args": [

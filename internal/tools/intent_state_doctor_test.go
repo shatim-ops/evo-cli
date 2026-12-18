@@ -354,17 +354,11 @@ func TestIntentState_UnwritableIntentDirRefusesBeforeConsent(t *testing.T) {
 			name: "intents directory is read-only",
 			setup: func(t *testing.T, root string) {
 				t.Helper()
-				if !config.PermissionsEnforced() || os.Geteuid() == 0 {
-					t.Skip("POSIX read-only dir check")
-				}
 				dir := intent.Dir(root)
 				if err := os.MkdirAll(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Chmod(dir, 0o500); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+				readOnlyIntentDir(t, dir)
 			},
 		},
 	}
@@ -428,13 +422,7 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 		dir := intent.Dir(root)
 		switch mode {
 		case "readonly_dir":
-			if !config.PermissionsEnforced() || os.Geteuid() == 0 {
-				t.Skip("POSIX read-only dir check")
-			}
-			if err := os.Chmod(dir, 0o500); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			readOnlyIntentDir(t, dir)
 		case "regular_file":
 			// Move existing pending receipts into ConfigDir (consulted by intent.Dirs)
 			// and replace the folder's intent dir with a regular file (cross-platform).
@@ -551,9 +539,6 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 	// Distinguish fresh retry consent from an already-running (going_on) operation:
 	// an active in-flight intent still reports going_on even when the intent dir is unwritable.
 	t.Run("going_on_askAgainAfterACut_readonly_dir", func(t *testing.T) {
-		if !config.PermissionsEnforced() || os.Geteuid() == 0 {
-			t.Skip("POSIX read-only dir check")
-		}
 		t.Setenv(config.EnvConfigDir, t.TempDir())
 		root := t.TempDir()
 		base := &restoreWorld{never: true, dir: root}
@@ -595,12 +580,9 @@ func TestIntentState_UnwritableIntentDirRefusesRetryConsent(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_ = os.Chmod(dir, 0o700)
 			intent.Close(in, history.Outcome{Result: history.Unknown})
 		})
-		if err := os.Chmod(dir, 0o500); err != nil {
-			t.Fatal(err)
-		}
+		readOnlyIntentDir(t, dir)
 
 		m, text, _ := callNamed(t, r, "backup_restore", map[string]any{"backup_id": brBackup, "name": "restored-inflight", "confirmed": true, "wait": false})
 		if m["going_on"] == nil {

@@ -389,6 +389,24 @@ func TestD119_VisibilityWaitWarningNoFalseShowsIt(t *testing.T) {
 					}
 				})
 			}
+			if want := map[string]string{"dns_records": "evo dns records " + pvImage, "vpc_routes": "evo vpc routes " + parityVM}[tc.readTool]; want != "" {
+				now = now.Add(2 * time.Minute)
+				for _, flags := range [][]string{{"--yes"}, {"--yes", "--json"}} {
+					newProcess()
+					code, out, stderr := runCLI(t, "", append(append([]string{}, tc.args...), flags...)...)
+					if len(flags) == 2 {
+						env := parseObject(out)
+						if env["status"] != "confirmation_required" || !strings.Contains(fmt.Sprint(env["hint"]), want) {
+							t.Fatalf("expected JSON preview with %q: %s", want, out)
+						}
+					} else if out != "" {
+						t.Fatalf("unexpected text stdout %q", out)
+					}
+					if code != 3 || posts.Load() != 1 || !strings.Contains(stderr, want) {
+						t.Fatalf("after visibility window: expected %q, exit=%d posts=%d: %s%s", want, code, posts.Load(), out, stderr)
+					}
+				}
+			}
 		})
 	}
 }

@@ -933,7 +933,8 @@ func (g *networkReservation) review(ctx context.Context, r *Registry, args map[s
 		return text
 	}
 	fresh := r.retries.issue(binding)
-	warning := i18n.Tf("The request may have been accepted and its result may not be listed yet. An empty list immediately after an interruption does not prove that the cloud rejected the request. Check %s. Never pass retry_confirmation without the person's new explicit approval for a second send.", "Запрос мог быть принят, а ресурс мог ещё не появиться в списке. Пустой список сразу после обрыва не доказывает, что облако отклонило запрос. Проверьте %s. Передавайте retry_confirmation только с новым явным согласием человека на повторную отправку.", read)
+	check := networkReadHint(ctx, read, args)
+	warning := i18n.Tf("The request may have been accepted and its result may not be listed yet. An empty list immediately after an interruption does not prove that the cloud rejected the request. Check %s. Never pass retry_confirmation without the person's new explicit approval for a second send.", "Запрос мог быть принят, а ресурс мог ещё не появиться в списке. Пустой список сразу после обрыва не доказывает, что облако отклонило запрос. Проверьте %s. Передавайте retry_confirmation только с новым явным согласием человека на повторную отправку.", check)
 	if !everySendIsAChange[g.tool].notBilled {
 		warning += i18n.T(" A second resource may be billed.", " Второй ресурс может быть платным.")
 	}
@@ -951,4 +952,25 @@ func (g *networkReservation) observedAnswer(id string, exact bool) string {
 	return errAnswer(clierrors.New(clierrors.CodeUsage,
 		i18n.T("The network resource already exists.", "Сетевой ресурс уже существует."),
 		i18n.T("Check the existing resource before making another change.", "Проверьте существующий ресурс перед новым изменением.")), fields)
+}
+
+// Link to the exact parent used for the list read, on the caller's surface.
+func networkReadHint(ctx context.Context, read string, args map[string]any) string {
+	var key string
+	switch read {
+	case "dns_records":
+		key = "zone_id"
+	case "vpc_routes":
+		key = "vpc_id"
+	default:
+		return read
+	}
+	id := stringArg(args, key)
+	if !isUUID(id) {
+		return read
+	}
+	if callerOf(ctx) != nil {
+		return cliCommand(read) + " " + id
+	}
+	return read + " " + key + "=" + id
 }

@@ -2192,6 +2192,11 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 			return errResult(err), true
 		}
 	}
+	// Normalization fills step arguments, never dependencies. Check the
+	// graph before even the first flavor, image, bucket or secret lookup.
+	if err := stack.Plan(m).CheckDeps(); err != nil {
+		return errResult(fmt.Errorf(i18n.T("invalid manifest: %w", "неверный манифест: %w"), err)), true
+	}
 	if m.VM != nil {
 		if err := s.checkStackVMKeys(ctx, nil); err != nil {
 			return errResult(err), true
@@ -2221,9 +2226,6 @@ func (s *Registry) handleStackPlan(ctx context.Context, args map[string]any) (st
 		}
 	} else if eng, e := s.newEngine(nil); e == nil && eng != nil {
 		job.ProjectID = eng.Config.ProjectID
-	}
-	if err := job.CheckDeps(); err != nil {
-		return errResult(fmt.Errorf(i18n.T("invalid manifest: %w", "неверный манифест: %w"), err)), true
 	}
 	if err := stackStorageError(job.Save(), s.projectBound); err != nil {
 		return errResult(fmt.Errorf(i18n.T("persist plan: %w", "сохранение плана: %w"), err)), true
@@ -2299,6 +2301,18 @@ func validateStackManifest(canon map[string]any) error {
 		}
 		if _, _, _, err := redisShape(sec); err != nil {
 			return clierrors.New(clierrors.CodeUsage, fmt.Sprintf("manifest.redis: %s", err.Error()), "")
+		}
+	}
+	for _, key := range []string{"postgres", "kafka", "redis"} {
+		if sec := section(key); sec != nil {
+			path := "manifest." + key + ".name"
+			name := stringArg(sec, "name")
+			if strings.TrimSpace(name) == "" {
+				return usageErr("%s is required", "нужно указать %s", path)
+			}
+			if err := plainName(i18n.T("cluster", "кластер"), path, name); err != nil {
+				return err
+			}
 		}
 	}
 	if sec := section("k8s"); sec != nil {

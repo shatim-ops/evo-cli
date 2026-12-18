@@ -1123,8 +1123,8 @@ func TestCaDeploy_TerminalOperationFailureLeavesNoMadeReceipt(t *testing.T) {
 	r := waitingRegistry(t, api)
 	args := map[string]any{"name": "web-app", "image": "nginx:1.27", "confirmed": true}
 	m, text, isErr := callNamed(t, r, "ca_deploy", args)
-	if !isErr {
-		t.Fatalf("D136: ca_deploy terminal op error returned isErr=false: %s", text)
+	if !isErr || m["reason"] != "API_ERROR" {
+		t.Fatalf("ca_deploy: want terminal API_ERROR, isErr=%v: %s", isErr, text)
 	}
 	if madeFiles(t, r) != 0 {
 		t.Fatalf("D136: ca_deploy terminal op error wrote %d made/ files, want 0", madeFiles(t, r))

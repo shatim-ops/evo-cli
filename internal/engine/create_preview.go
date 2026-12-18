@@ -520,13 +520,23 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 		defer ncancel()
 		var subnet *provision.Subnet
 		var group *provision.SecurityGroup
-		p.NetworkCheck, subnet, group, networkErr = e.checkNetwork(nctx, p.ProjectID, vm.Zone.ID, vm.Zone.Name, p.SubnetID)
+		var check *NetworkCheck
+		check, subnet, group, networkErr = e.checkNetwork(nctx, p.ProjectID, vm.Zone.ID, vm.Zone.Name, p.SubnetID)
+		p.addNetworkCheck(check)
 		p.pickedNetwork(subnet, group)
 	}
 	qctx, qcancel := context.WithTimeout(parent, PreviewLookupTimeout)
 	defer qcancel()
 	p.Quota = e.quotaCheck(qctx, p.ProjectID)
 	return clerrors.Join(flavorErr, imageErr, networkErr)
+}
+
+// Keep the flags for scripts and the same warning text for the CLI and MCP.
+func (p *CreatePreview) addNetworkCheck(check *NetworkCheck) {
+	if check != nil && *check != (NetworkCheck{}) {
+		p.NetworkCheck = check
+		p.Warnings = append(check.lines(), p.Warnings...)
+	}
 }
 
 // pickedNetwork names in p the subnet and the security group the VM gets,
@@ -865,7 +875,7 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 	if l := p.Quota.line(); l != "" {
 		lines = append(lines, l)
 	}
-	for _, w := range append(p.NetworkCheck.lines(), p.Warnings...) {
+	for _, w := range p.Warnings {
 		lines = append(lines, previewLabel("warning", "внимание")+w)
 	}
 

@@ -960,4 +960,23 @@ func TestDeployNativeCLI_FIPDriftAndConfirmPreview(t *testing.T) {
 			t.Fatalf("vm create updated floating_ip_name = %#v, want %q", got, shiftedVMFIP)
 		}
 	})
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run("vm_create_yes_drift_text_"+lang, func(t *testing.T) {
+			cloud.baseFIPName = provision.DefaultBootFIPName("drift-vm")
+			cloud.reset(2, false)
+			t.Setenv("EVO_LANG", lang)
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang(i18n.EN) })
+			newProcess()
+			code, out, errOut := runCLI(t, "", "vm", "create", "drift-vm", "--meta", "public_key="+vmCreateOwnerKey, "--yes")
+			if code != clerrors.ExitConfirmationRequired || cloud.fipPosts.Load() != 0 || cloud.vmPosts.Load() != 0 {
+				t.Fatalf("exit=%d, FIP writes=%d, VM writes=%d: %s %s", code, cloud.fipPosts.Load(), cloud.vmPosts.Load(), out, errOut)
+			}
+			_, updated, ok := strings.Cut(errOut, i18n.T("Updated preview: ", "Обновлённое превью: "))
+			if !ok || !strings.Contains(updated, "drift-vm") || !strings.Contains(updated, provision.NextFIPName(cloud.baseFIPName, 1)) {
+				t.Fatalf("missing updated preview with new floating IP: %s", errOut)
+			}
+		})
+	}
+
 }

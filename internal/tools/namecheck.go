@@ -379,6 +379,11 @@ func lostCreate(ctx context.Context, tool string, list func(context.Context) ([]
 	// The state is the list's word, the service's: marked as goingOn marks
 	// it (Астра, #1952).
 	cloudText(out, "resource_status")
+	// Some recovered resources use a plain id rather than a typed ID.
+	// Mark that field only when it came from the cloud list.
+	if idField == "id" {
+		cloudText(out, idField)
+	}
 	return toJSON(out), false
 }
 

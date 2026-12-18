@@ -28,9 +28,9 @@ func TestDNSRecordNameInNotices(t *testing.T) {
 	r := &Registry{}
 	in := intent.Intent{Tool: "dns_record_create", Name: "www\x00a"}
 	mine := []intent.Intent{in}
-	cut, _ := cutCallWarning(in.Tool, mine)
+	cut, _ := cutCallWarning(t.Context(), in.Tool, mine)
 	var going struct{ Message string }
-	if err := json.Unmarshal([]byte(goingOnAnswer(in.Tool, mine)), &going); err != nil {
+	if err := json.Unmarshal([]byte(goingOnAnswer(t.Context(), in.Tool, mine)), &going); err != nil {
 		t.Fatal(err)
 	}
 	pendingNote, _ := r.pendingNote(in, nil)
@@ -146,6 +146,12 @@ func TestDNSRecordCreateChecksTheWholeZoneAndCanonicalOwner(t *testing.T) {
 				return true
 			}}
 			r := apiFakeRegistry(t, f)
+			for typ, phrase := range map[string]string{"a": "adds an A record", "cname": "adds a CNAME record", "mx": "adds an MX record"} {
+				preview, text, _ := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "type": visibility, "name": "www", "record_type": typ, "value": "192.0.2.1"})
+				if preview["status"] != "confirmation_required" || !strings.Contains(stringArg(preview, "message"), phrase) || posts != 0 {
+					t.Fatalf("want %q before any POST: %s", phrase, text)
+				}
+			}
 			out, text, failed := callNamed(t, r, "dns_record_create", map[string]any{"zone_id": zoneID, "type": visibility, "name": "WWW.EAST.EXAMPLE", "record_type": "AAAA", "value": "::1", "confirmed": true})
 			nextArgs, _ := out["next_args"].(map[string]any)
 			if failed || posts != 1 || out["operation_id"] != "op-1" || out["next_tool"] != "dns_records" || nextArgs["zone_id"] != zoneID {

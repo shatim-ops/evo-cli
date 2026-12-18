@@ -302,3 +302,19 @@ func TestVerify_FailedForceDeployRefusesProbeAndNeverDialsLocalhost(t *testing.T
 		t.Fatalf("Verify dialed localhost %d times, want 0", dialedLocalhost.Load())
 	}
 }
+
+func TestLogs_ConflictingVMDetailStopsBeforeSSH(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		eng, dep, _ := engineWithDeployment(t, verifyRecord)
+		eng.Cloud = &mockCloudAPI{getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+			if wrapped {
+				return nil, clerrors.Wrap(clerrors.CodeVMProvisionFailed, "VM lookup", "", provision.ValidateVMID("other", id))
+			}
+			return &provision.VMDetail{ID: "other"}, nil
+		}}
+		err := eng.Logs(context.Background(), LogsOptions{})
+		if clerrors.Reason(err) != clerrors.CodeAPIError || clerrors.ExitCode(err) != 5 || dep.connectCalled || len(dep.execCalls) != 0 {
+			t.Fatalf("wrapped=%v: reason %s err %v, connect=%v commands=%v", wrapped, clerrors.Reason(err), err, dep.connectCalled, dep.execCalls)
+		}
+	}
+}

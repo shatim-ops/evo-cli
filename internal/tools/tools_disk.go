@@ -223,7 +223,7 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 	list := func(ctx context.Context) ([]map[string]any, error) {
 		return namedResources(eng.Cloud.ListDisks(provision.WithCompleteList(ctx), pid))
 	}
-	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, "disk_list"); refused {
+	if ans, refused := nameFree(ctx, list, i18n.T("disk", "диск"), name, commandForCaller(ctx, "disk_list")); refused {
 		return answered(ans, true), nil
 	}
 	// The preview is built for the question only: its price is a request
@@ -234,8 +234,8 @@ func (s *Registry) planDiskCreate(ctx context.Context, args map[string]any) (*Pl
 			return nil, err
 		}
 		return map[string]any{
-			"message": i18n.T("disk_create makes a billable disk.",
-				"disk_create создаёт платный диск."),
+			"message": i18n.Tf("%s makes a billable disk.",
+				"%s создаёт платный диск.", commandForCaller(ctx, "disk_create")),
 			"will_create": map[string]any{
 				"name": name, "size_gb": sizeGB, "disk_type": firstNonEmptyStr(req.DiskTypeName, req.DiskTypeID),
 				"zone_id": zoneID, "attach_to": attachTo, "attach_to_vm_id": vmID,

@@ -903,6 +903,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		return note
 	}
 	manuallyClosed := 0
+	retained := false
 	for _, in := range pending {
 		eng := defaultEngine
 		if s.projectBound {
@@ -920,6 +921,7 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		}
 		if !in.InFlight() && manualReviewClosed(root, in, eng) {
 			manuallyClosed++
+			retained = retained || in.FloatingIPRetained
 			continue
 		}
 		key := pendingRecordID{in.Dir, in.ID}
@@ -1063,13 +1065,18 @@ func (s *Registry) doctorRecords(ctx context.Context, root string, defaultEngine
 		if found != "" {
 			detail += "; " + found
 		}
+		if cliCaller {
+			if hint := DestroyReviewHint(root, eng, in); hint != "" {
+				detail += ". " + hint
+			}
+		}
 		checks = append(checks, pendingCheck(CheckWarn, detail))
 	}
 	if manuallyClosed > 0 {
 		checks = append(checks, DoctorCheck{
 			Name:   "manual intent review",
 			Status: CheckWarn,
-			Detail: manualClosedSummary(manuallyClosed),
+			Detail: manualClosedSummary(manuallyClosed, retained),
 		})
 	}
 	// A floating IP with an unanswered create may still be billed.

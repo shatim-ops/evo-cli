@@ -19,6 +19,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/history"
 	"github.com/shatim-ops/evo-cli/internal/intent"
@@ -844,6 +845,49 @@ func TestIntent_RepeatCreateWarningAndDeployDoctor_CLI(t *testing.T) {
 	})
 }
 
+// retryCutDiskCreate verifies that --yes alone cannot resend a paid request.
+// Only the second invocation has a terminal with an explicit human answer.
+func retryCutDiskCreate(t *testing.T, w parityWorld, name, size string) (int, string, string) {
+	t.Helper()
+	dir := intent.Dir(w.dir)
+	pending := intent.Pending(dir)
+	if len(pending) != 1 || pending[0].Name != name || pending[0].Tool != "disk_create" || !pending[0].Sent {
+		t.Fatalf("expected a single interrupted create of %s: %+v", name, pending)
+	}
+	oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
+	defer func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn }()
+	runCreate := func(tty bool, wantPosts int) (int, string, string) {
+		t.Helper()
+		newProcess()
+		confirm.StdinIsTTY = func() bool { return tty }
+		code, out, stderr := runCLI(t, "", "--json", "--yes", "disk", "create", name, "--size-gb", size)
+		posts := 0
+		for _, write := range w.rt.takeWrites() {
+			if write == "POST compute.api.cloud.ru/api/v1/disks" {
+				posts++
+			}
+		}
+		if posts != wantPosts {
+			t.Fatalf("tty=%t: got %d disk POSTs, want %d: %s %s", tty, posts, wantPosts, out, stderr)
+		}
+		return code, out, stderr
+	}
+	w.rt.takeWrites() // discard writes preceding the retry
+	code, out, stderr := runCreate(false, 0)
+	e, ok := errorEnvelope(stderr)
+	if code != 3 || !ok || e.Code != 3 || e.Reason != "CONFIRMATION_REQUIRED" || parseObject(out)["status"] != "confirmation_required" {
+		t.Fatalf("blind retry: exit %d: %s %s", code, out, stderr)
+	}
+	assertReceiptPresent(t, dir, pending[0].ID)
+	answer := strings.NewReader("y\n")
+	confirm.Stdin = answer
+	code, out, stderr = runCreate(true, 1)
+	if answer.Len() != 0 || !strings.Contains(stderr, confirm.Prompt()) {
+		t.Fatalf("retry without a terminal question and answer: %s %s", out, stderr)
+	}
+	return code, out, stderr
+}
+
 // End-to-end CLI and MCP regression test for duplicate same-name disks:
 //   - two interrupted `evo disk create alpha` calls (POST -> 502 while list is
 //     empty) create two distinct disks (`alpha`) and leave two open receipts;
@@ -949,8 +993,14 @@ func TestIntent_DuplicateDiskNameAmbiguity_CLIAndMCP(t *testing.T) {
 
 		var lastOut, lastErr string
 		for i := range createCalls {
-			newProcess()
-			code, cOut, cErr := runCLI(t, "", "--json", "--yes", "disk", "create", "alpha", "--size-gb", "10")
+			var code int
+			var cOut, cErr string
+			if i == 0 {
+				newProcess()
+				code, cOut, cErr = runCLI(t, "", "--json", "--yes", "disk", "create", "alpha", "--size-gb", "10")
+			} else {
+				code, cOut, cErr = retryCutDiskCreate(t, w, "alpha", "10")
+			}
 			lastOut, lastErr = cOut, cErr
 			if code == 0 {
 				t.Fatalf("create call %d unexpectedly exited 0:\n%s\n%s", i+1, cOut, cErr)

@@ -387,7 +387,14 @@ func contractArgs(tl Tool) map[string]any {
 			}
 		}
 	}
-	if tl.Name == "subnet_delete" {
+	// Keep the default call eligible for an actual request. The conflict
+	// cases are exercised separately before any HTTP request.
+	switch tl.Name {
+	case "s3_put":
+		delete(args, "content_base64")
+	case "subnet_create":
+		delete(args, "availability_zone_id")
+	case "subnet_delete":
 		delete(args, "name") // The confirmed call uses the UUID shown in its preview.
 	}
 	if tl.Name == "k8s_kubectl" {

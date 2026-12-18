@@ -406,6 +406,10 @@ func TestDestroyTargeted_NotDeletableYet(t *testing.T) {
 	if !isErr || !strings.Contains(text, "not_deletable_yet") || !strings.Contains(text, "again") {
 		t.Fatalf("answer = %s", text)
 	}
+	m := decode(t, text)
+	if !slices.Contains(stringList(m["_untrusted"]), "message") || m["message"] == nil {
+		t.Errorf("unmarked refusal message: %s", text)
+	}
 	if cloud.fipTries != 0 {
 		t.Errorf("FIP touched while the VM still exists")
 	}

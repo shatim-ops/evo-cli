@@ -666,8 +666,8 @@ func TestPgBackupIdentity_D6_D13_D14_D35(t *testing.T) {
 								if !strings.Contains(msg, "the API answered no operation id") {
 									t.Fatalf("CLI %s json error=%q, want substring %q", mode, msg, "the API answered no operation id")
 								}
-							} else if !strings.Contains(stderr, wantErr) {
-								t.Fatalf("CLI %s stderr=%q, want substring %q", mode, stderr, wantErr)
+							} else if !strings.Contains(stderr, wantErr) || !strings.Contains(stderr, "pg_backups") {
+								t.Fatalf("CLI %s stderr=%q, want %q and pg_backups", mode, stderr, wantErr)
 							}
 						}
 

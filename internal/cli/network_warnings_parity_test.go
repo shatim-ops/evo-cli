@@ -127,6 +127,28 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 		return out
 	}
 
+	assertStructured := func(t *testing.T, answer map[string]any, preview bool) {
+		t.Helper()
+		field := "warnings"
+		source := answer
+		if preview {
+			field = "preview"
+			source, _ = answer[field].(map[string]any)
+			check, _ := source["network_check"].(map[string]any)
+			if check["subnet_no_dns"] != true || check["no_ssh_ingress"] != true || check["no_system_egress"] != true {
+				t.Errorf("missing network checks: %v", source)
+			}
+		}
+		if !untrustedContains(answer, field) {
+			t.Errorf("%s missing from _untrusted: %v", field, answer)
+		}
+		got := extractNetWarnings(source["warnings"])
+		assertQuoted(t, field, got)
+		if !slices.Equal(got, wantEN) {
+			t.Errorf("%s warnings = %q, want English %q", field, got, wantEN)
+		}
+	}
+
 	extractPreviewWarnings := func(text string) []string {
 		var out []string
 		for _, line := range strings.Split(text, "\n") {
@@ -177,9 +199,12 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 			if line == "" {
 				continue
 			}
-			var obj map[string]string
+			var obj map[string]any
 			if err := json.Unmarshal([]byte(line), &obj); err == nil {
-				if w := obj["warning"]; strings.Contains(w, "IGNORE") {
+				if w, _ := obj["warning"].(string); strings.Contains(w, "IGNORE") {
+					if !untrustedContains(obj, "warning") {
+						t.Errorf("unmarked JSON warning: %v", obj)
+					}
 					out = append(out, w)
 				}
 			}
@@ -250,6 +275,26 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 		})
 	}
 
+	for _, tool := range []string{"provision", "deploy"} {
+		t.Run("cli-preview-json-"+tool, func(t *testing.T) {
+			var args []string
+			if tool == "deploy" {
+				withHostileDeployWorld(t, i18n.RU)
+				args = []string{"deploy"}
+			} else {
+				withHostileNet(t)
+				i18n.SetLang(i18n.RU)
+				args = []string{"vm", "create", "web", "--image", "OpensearchDashboards",
+					"--meta", "opensearch_host=db.internal", "--meta", "public_key=" + vmCreateOwnerKey, "--no-public-ip"}
+			}
+			code, out, errOut := runCLI(t, "", append(args, "--dry-run", "--json")...)
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			assertStructured(t, parseDryRunPreviewDetails(t, out), true)
+		})
+	}
+
 	// 2. CLI vm create execution (EN text, RU text, --json).
 	var cliJSONWarnings []string
 	for _, tc := range []struct {
@@ -282,6 +327,7 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 				if err := json.Unmarshal([]byte(out), &res); err != nil {
 					t.Fatalf("invalid JSON: %v\n%s", err, out)
 				}
+				assertStructured(t, res, false)
 				got := extractNetWarnings(res["warnings"])
 				assertQuoted(t, tc.name, got)
 				if !slices.Equal(got, tc.want) {
@@ -326,16 +372,23 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 				return parseObject(ans.text)
 			}
 
-			provReply := call("provision", map[string]any{
+			provArgs := map[string]any{
 				"name":           "web",
 				"image":          "OpensearchDashboards",
 				"image_metadata": map[string]any{"opensearch_host": "db.internal", "public_key": vmCreateOwnerKey},
 				"no_public_ip":   true,
-				"confirmed":      true,
-			})
+			}
+			preview := call("provision", provArgs)
+			if preview["status"] != "confirmation_required" {
+				t.Fatalf("mcp-%s provision preview: %v", transport, preview)
+			}
+			assertStructured(t, preview, true)
+			provArgs["confirmed"] = true
+			provReply := call("provision", provArgs)
 			if provReply["status"] != "ok" {
 				t.Fatalf("mcp-%s provision failed: %v", transport, provReply)
 			}
+			assertStructured(t, provReply, false)
 			provWarnings := extractNetWarnings(provReply["warnings"])
 			assertQuoted(t, "mcp-"+transport+"/provision", provWarnings)
 			if !slices.Equal(provWarnings, wantEN) {
@@ -389,6 +442,7 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 			}
 			var got []string
 			if tc.json {
+				assertStructured(t, decodeObject(t, out), false)
 				got = extractJSONWarnings(errOut)
 			} else {
 				got = extractPrinterWarnings(errOut)
@@ -431,10 +485,12 @@ func TestNetworkWarnings_CLIMCPParity_D6_D13_D14(t *testing.T) {
 			if prev["status"] != "confirmation_required" || tok == "" {
 				t.Fatalf("mcp-%s deploy preview = %v, want confirmation_required with preview_token", transport, prev)
 			}
+			assertStructured(t, prev, true)
 			reply := call("deploy", map[string]any{"confirmed": true, "preview_token": tok})
 			if reply["status"] != "ok" {
 				t.Fatalf("mcp-%s deploy failed: %v", transport, reply)
 			}
+			assertStructured(t, reply, false)
 			logText, _ := reply["log"].(string)
 			got := extractPrinterWarnings(logText)
 			assertQuoted(t, "mcp-"+transport+"/deploy", got)

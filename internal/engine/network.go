@@ -33,6 +33,7 @@ type vmNetwork struct {
 	SecurityGroup   string
 	group           *provision.SecurityGroup
 	gateway         string
+	check           NetworkCheck
 	listed          bool
 	rules           []*provision.SGRule
 	rulesErr        error
@@ -97,6 +98,7 @@ func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (
 		n.SubnetID, n.SubnetName = subnets[sn].ID, subnets[sn].Name
 		gateway = subnets[sn].DefaultGateway
 		if subnets[sn].NoDNS() {
+			n.check.Subnet, n.check.SubnetNoDNS = n.SubnetName, true
 			e.Printer.Warning(provision.SubnetNoDNSWarning(subnets[sn].Name))
 		}
 	} else {
@@ -258,6 +260,9 @@ func (n *vmNetwork) warnGroupRules(ctx context.Context, e *Engine) {
 		}
 	}
 	gaps := provision.CheckVMGroupRules(rules, n.gateway)
+	if gaps.NoSSH || gaps.NoSystemEgress {
+		n.check.SecurityGroup, n.check.NoSSHIngress, n.check.NoSystemEgress = g.Name, gaps.NoSSH, gaps.NoSystemEgress
+	}
 	if gaps.NoSSH {
 		e.Printer.Warning(provision.GroupNoSSHWarning(g.Name))
 		e.Printer.Hint(i18n.T("Choose another group with security_group in .evo.yaml; without SSH deploy cannot install Docker.",

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -1618,4 +1619,88 @@ func TestDeployPlan_UntrustedVM_CLIMCPParity(t *testing.T) {
 		t.Fatalf("cli deploy plan --json exit=%d out=%s err=%s", code, out, errOut)
 	}
 	assertPlanUntrusted(t, "cli_json", out)
+}
+
+func TestVMDelete_JSONPollStatusAndRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		state, want string
+		refused     bool
+	}{
+		{"stopping", "stopping", false},
+		{"custom-state-text", "unknown", false},
+		{"poll-refused", "", false},
+		{"creating", "", true},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			w, _ := withJSONWorld(t)
+			unwrapJSONWorldCloud(t)
+			base := w.rt.extra
+			deletes, polls := 0, 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "compute.api.cloud.ru" {
+					p := r.URL.Path
+					status := "running"
+					if deletes > 0 {
+						status = tc.state
+					}
+					vm := `{"id":"` + parityVM + `","name":"web","state":"` + status + `"}`
+					switch {
+					case r.Method == http.MethodGet && p == "/api/v1/vms":
+						return consentJSON(200, `{"items":[`+vm+`],"total":1}`), nil
+					case r.Method == http.MethodGet && p == "/api/v1/vms/"+parityVM:
+						if deletes > 0 {
+							polls++
+							if tc.state == "poll-refused" {
+								return consentJSON(http.StatusBadRequest, `{"message":"cannot check this VM"}`), nil
+							}
+						}
+						return consentJSON(200, vm), nil
+					case r.Method == http.MethodDelete && p == "/api/v1/vms/"+parityVM:
+						deletes++
+						if tc.refused {
+							return consentJSON(http.StatusConflict, `{"message":"busy"}`), nil
+						}
+						return consentJSON(http.StatusAccepted, `{}`), nil
+					case r.Method == http.MethodGet && (p == "/api/v1/security-groups" || p == "/api/v1/floating-ips" || p == "/api/v1/interfaces"):
+						return consentJSON(200, `{"items":[],"total":0}`), nil
+					}
+				}
+				return base(r)
+			}
+			run := func() cliError {
+				t.Helper()
+				newProcess()
+				code, out, stderr := runCLI(t, "", "vm", "delete", parityVM, "--yes", "--json")
+				env, ok := errorEnvelope(stderr)
+				if code != 5 || out != "" || !ok || env.Code != 5 || env.Reason != clerrors.CodeAPIError ||
+					deletes != 1 || polls == 0 || env.Details["cleanup_pending"] != true {
+					t.Fatalf("exit %d, deletes=%d polls=%d, stdout=%q stderr=%s", code, deletes, polls, out, stderr)
+				}
+				return env
+			}
+			env := run()
+			if tc.state == "poll-refused" {
+				if env.Details["status"] != "partial" || polls != 1 || !strings.Contains(env.Message, "400") {
+					t.Fatalf("GET rejected after DELETE 202: polls=%d, error=%+v", polls, env)
+				}
+				return
+			}
+			if tc.refused {
+				if env.Details["status"] != "not_deletable_yet" || env.Details["message"] == nil ||
+					!slices.Contains(env.Untrusted, "message") || !untrustedContains(env.Details, "message") {
+					t.Fatalf("unmarked refusal: %+v", env)
+				}
+				return
+			}
+			if env.Details["status"] != "partial" || env.Details["vm_status"] != tc.want || !untrustedContains(env.Details, "vm_status") {
+				t.Fatalf("partial answer must mark the last safe state %q: %+v", tc.want, env)
+			}
+			if tc.state == "stopping" {
+				polls = 0
+				if again := run(); again.Details["vm_status"] != "stopping" || again.Details["status"] != "partial" {
+					t.Fatalf("retry: %+v", again)
+				}
+			}
+		})
+	}
 }

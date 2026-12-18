@@ -101,9 +101,10 @@ func (c *cliDeployConsentCloud) AddSecurityGroupRule(_ context.Context, _, _ str
 }
 
 type cliDeployConsentDeployer struct {
-	connects atomic.Int32
-	uploads  atomic.Int32
-	stages   map[string]string
+	uploadErr error
+	connects  atomic.Int32
+	uploads   atomic.Int32
+	stages    map[string]string
 }
 
 func (d *cliDeployConsentDeployer) Connect(context.Context, string, int, string, []byte, string) error {
@@ -117,7 +118,7 @@ func (*cliDeployConsentDeployer) ExecStream(context.Context, string, io.Writer, 
 }
 func (d *cliDeployConsentDeployer) Upload(context.Context, []deploy.FileEntry) error {
 	d.uploads.Add(1)
-	return nil
+	return d.uploadErr
 }
 func (*cliDeployConsentDeployer) HostKeyFingerprint() string { return "SHA256:cli-test" }
 func (d *cliDeployConsentDeployer) Start(_ context.Context, name, input, _ string) (bool, error) {
@@ -224,6 +225,23 @@ func TestToolsCallDeployYes_IsolatedFromMCPPreviewAndDetectsUUIDSwap(t *testing.
 		}
 		return w.dir, parsed.Hash, cloud, dep
 	}
+
+	t.Run("json_stderr_contains_only_events_on_upload_failure", func(t *testing.T) {
+		_, _, _, dep := setup(t)
+		dep.uploadErr = fmt.Errorf("upload interrupted")
+		code, stdout, stderr := runCLI(t, "", "tools", "call", "deploy", "--yes", "--json")
+		if dep.uploads.Load() == 0 || code == 0 || stdout != "" {
+			t.Fatalf("uploads=%d exit=%d stdout=%s stderr=%s", dep.uploads.Load(), code, stdout, stderr)
+		}
+		for line := range strings.SplitSeq(strings.TrimSpace(stderr), "\n") {
+			if parseObject(line) == nil {
+				t.Fatalf("non-JSON event: %q", line)
+			}
+		}
+		if c, _, _ := cliJSONError(t, stderr); c != code {
+			t.Fatalf("event exit=%d, process exit=%d", c, code)
+		}
+	})
 
 	t.Run("unchanged_target_succeeds_despite_mcp_preview_marker", func(t *testing.T) {
 		_, _, _, dep := setup(t)

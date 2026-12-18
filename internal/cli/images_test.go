@@ -354,9 +354,8 @@ func TestListImages_DeprecatedStillWorks(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &list); err != nil || len(list) != 5 {
 		t.Errorf("stdout is not the image list: %v\n%s", err, out)
 	}
-	var warn map[string]string
-	if err := json.Unmarshal([]byte(strings.TrimSpace(errOut)), &warn); err != nil || !strings.Contains(warn["warning"], "evo image list") {
-		t.Errorf("stderr: %v %q", err, errOut)
+	if msg := requireWarningEvent(t, errOut); !strings.Contains(msg, "evo image list") {
+		t.Errorf("stderr: %q", errOut)
 	}
 
 	root := newRootCmd()

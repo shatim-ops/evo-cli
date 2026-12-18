@@ -7,6 +7,7 @@ package state
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	clierr "github.com/shatim-ops/evo-cli/internal/errors"
@@ -34,8 +35,16 @@ func TestStatePlace_SymlinksRefused(t *testing.T) {
 
 	for name, root := range map[string]string{"symlinked .evo": linkedDir, "symlinked state.json": linkedFile} {
 		path := DefaultPath(root)
-		if _, err := Read(path); clierr.ExitCode(err) != clierr.ExitAuth {
+		_, err := Read(path)
+		if clierr.ExitCode(err) != clierr.ExitAuth {
 			t.Errorf("%s: Read = %v, want CONFIG_INVALID", name, err)
+		}
+		want := ".evo"
+		if root == linkedFile {
+			want = filepath.Join(want, "state.json")
+		}
+		if err == nil || strings.Contains(err.Error(), root) || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: expected a relative diagnostic, got %v", name, err)
 		}
 		if err := Write(path, &File{Version: 1}); clierr.ExitCode(err) != clierr.ExitAuth {
 			t.Errorf("%s: Write = %v, want CONFIG_INVALID", name, err)

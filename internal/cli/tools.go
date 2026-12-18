@@ -938,7 +938,7 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			// record of the cut call stays until a person does («Риск»,
 			// conclusion 176, У1 and У2).
 			ask.PersonOnly = true
-			ask.Hint = cutCallHint(cmd, interrupted)
+			ask.Hint = cutCallHint(cmd, interrupted, args)
 			if retryToken != "" {
 				confirmed["retry_confirmation"] = retryToken
 			} else if m, _ := interrupted.(map[string]any); t.Name != "deploy" || m["floating_ip"] == nil {
@@ -973,6 +973,11 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	if isErr {
+		if human && !flagJSON && t.Name == "provision" {
+			if resp := parseObject(text); resp["status"] == "confirmation_required" && resp["preview"] != nil {
+				renderUpdatedPreview(cmd.ErrOrStderr(), t.Name, resp)
+			}
+		}
 		if flagJSON && t.Name == "deploy" {
 			if resp := parseObject(text); resp["status"] == "confirmation_required" {
 				return "", confirmDeployReconfirm(ctx, t.Name, resp, opts)
@@ -1055,11 +1060,13 @@ func blockedRetryHint(cmd *cobra.Command, resp, args map[string]any) string {
 // call with --yes: the command that shows the resource — the read the
 // question names by its tool (interrupted.read_tool) — and where the
 // answer is given.
-func cutCallHint(cmd *cobra.Command, interrupted any) string {
+func cutCallHint(cmd *cobra.Command, interrupted any, args map[string]any) string {
 	read := ""
 	if m, _ := interrupted.(map[string]any); m != nil {
 		name, _ := m["read_tool"].(string)
-		if t, ok := registryOf(cmd).Lookup(name); ok {
+		if name == "dns_records" || name == "vpc_routes" {
+			read = readCommandForCLI(cmd, name, args)
+		} else if t, ok := registryOf(cmd).Lookup(name); ok {
 			read = toolCommandPath(t)
 		}
 	}
