@@ -72,8 +72,7 @@ func normUUIDKey(id string) string {
 
 // vmInterfaces reads the interfaces of VM id from the list of the
 // project's, by id of the interface. once: the read beside the card of a
-// plain vm_get — one attempt within the limit of a preview's read, its
-// failure named, not waited out (У1).
+// plain vm_get — no transport retries, within one preview read budget.
 func vmInterfaces(ctx context.Context, eng *engine.Engine, id string, once bool) (map[string]*provision.Interface, error) {
 	if once {
 		var cancel context.CancelFunc
@@ -81,6 +80,11 @@ func vmInterfaces(ctx context.Context, eng *engine.Engine, id string, once bool)
 		defer cancel()
 	}
 	list, err := eng.Cloud.ListInterfaces(provision.Narrowed(ctx, "/api/v1/interfaces", "vm_id", id), eng.Config.ProjectID)
+	// Some versions of Compute reject the optional vm_id filter. Only
+	// retry an initial refusal, never a failed continuation of the list.
+	if apiStatus(err) == http.StatusUnprocessableEntity && !provision.IsIncompleteList(err) && ctx.Err() == nil {
+		list, err = eng.Cloud.ListInterfaces(ctx, eng.Config.ProjectID)
+	}
 	if err != nil {
 		return nil, err
 	}

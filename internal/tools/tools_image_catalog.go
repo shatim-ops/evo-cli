@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"sort"
 	"strings"
 
@@ -252,17 +253,21 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	var card map[string]any
 	b, _ := json.Marshal(img)
 	_ = json.Unmarshal(b, &card)
-	// A full read includes the metadata definitions. Never serve password
-	// defaults, even when a service also copied one into another field.
+	// Always omit sensitive defaults. Only mask copies across the card for
+	// values long enough to distinguish from common catalogue placeholders.
+	// Active credentials keep their fail-closed handling at any length.
 	var extra []string
 	metadata, _ := card["image_metadata"].([]any)
 	for i, field := range img.MetadataFields {
-		if images.SensitiveDefault(field) && field.DefaultValue != "" {
+		if !images.SensitiveDefault(field) {
+			continue
+		}
+		if clierrors.CanMaskExactSecret(field.DefaultValue) {
 			extra = append(extra, field.DefaultValue)
-			if i < len(metadata) {
-				row, _ := metadata[i].(map[string]any)
-				delete(row, "default_value")
-			}
+		}
+		if i < len(metadata) {
+			row, _ := metadata[i].(map[string]any)
+			delete(row, "default_value")
 		}
 	}
 	extra = append(extra, httpretry.ActiveSecretsFromContext(ctx)...)
@@ -283,18 +288,21 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	if needs == nil {
 		needs = []string{}
 	}
-	out := map[string]any{
-		"image":           card,
-		"ready":           img.Ready(),
+	summary := map[string]any{
 		"zone_states":     zoneStates(img),
 		"zones_ready":     zn.readyShort(img.AvailZones),
 		"fields":          fields,
 		"fields_required": needs,
+	}
+	out := map[string]any{
+		"image": card,
+		"ready": img.Ready(),
 		"create": map[string]any{
 			"tool": "provision",
 			"args": map[string]any{"image_id": img.ID},
 		},
 	}
+	maps.Copy(out, summary)
 	switch {
 	case img.NotInProject:
 		// No "create": provision would refuse it.
@@ -343,6 +351,11 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	}
 	if !ok {
 		limited := map[string]any{"image": clierrors.SanitizeCloudReceipt(card, extra...), "warning": clierrors.RedactedBody(), "ready": img.Ready()}
+		// Even a compact description can exceed the body limit. Keep the
+		// summary only if it passes the same checks independently.
+		if public, safe := clierrors.SanitizeCloudRecord(summary, extra...); safe {
+			maps.Copy(limited, public)
+		}
 		for _, k := range []string{"available_in_project", "project_visibility_checked"} {
 			if out[k] == false {
 				limited[k] = false

@@ -12,6 +12,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 )
 
 const (
@@ -55,6 +58,82 @@ func vmCardUnchecked(m map[string]any) []string {
 		}
 	}
 	return unchecked
+}
+
+func TestVMGet_RetriesOnlyInitialInterfaceFilterRefusal(t *testing.T) {
+	const path = "/api/v1/interfaces"
+	for _, tc := range []struct {
+		name        string
+		status      int
+		secondPage  bool
+		wantProject bool
+	}{
+		{"filter rejected", http.StatusUnprocessableEntity, false, true},
+		{"rejected continuation", http.StatusUnprocessableEntity, true, false},
+		{"unauthorized", http.StatusUnauthorized, false, false},
+		{"forbidden", http.StatusForbidden, false, false},
+		{"server error", http.StatusInternalServerError, false, false},
+		{"timeout", http.StatusRequestTimeout, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := vmCardAPI(fmt.Sprintf(`,"flavor":{"id":%q,"name":"small"}`, vmCardFlavor))
+			card := fake.own
+			var filters []string
+			var deadline time.Time
+			fake.own = func(w http.ResponseWriter, req *http.Request) bool {
+				if req.URL.Path != path {
+					return card(w, req)
+				}
+				q := req.URL.Query()
+				filters = append(filters, q.Get("vm_id"))
+				end, ok := req.Context().Deadline()
+				if !ok || !httpretry.IsOnce(req.Context()) || !deadline.IsZero() && !deadline.Equal(end) || q.Get("project_id") != dbaasProject {
+					t.Errorf("interface request lost its read budget or project: %s", req.URL)
+				}
+				deadline = end
+				if q.Has("vm_id") {
+					if tc.secondPage && q.Get("offset") == "" {
+						fmt.Fprintf(w, `{"items":[{"id":%q,"vm":{"id":%q},"security_groups":[]}],"total":2}`, vmCardNIC, resMine)
+						return true
+					}
+					w.WriteHeader(tc.status)
+					io.WriteString(w, `{"detail":"query parameter rejected"}`)
+					return true
+				}
+				fmt.Fprintf(w, `{"items":[
+					{"id":%q,"vm":{"id":%q},"security_groups":[{"id":%q,"name":"app-group","state":"created"}],
+					 "subnet":{"id":%q},"allowed_address_pairs":[{"ip_address":"192.0.2.2","mac_address":"02:00:00:00:00:01"}]},
+					{"id":%q,"vm":{"id":%q},"security_groups":[{"id":%q,"name":"other-group","state":"created"}]}
+				],"total":2}`, vmCardNIC, resMine, vmCardSG, vmCardSubnet, faultID(0x41), faultID(0x99), faultID(0x98))
+				return true
+			}
+			m, raw, failed := callNamed(t, apiFakeRegistry(t, fake), "vm_get", map[string]any{"vm_id": resMine})
+			want := []string{resMine}
+			if tc.secondPage {
+				want = append(want, resMine)
+			}
+			if tc.wantProject {
+				want = append(want, "")
+			}
+			if failed || !slices.Equal(filters, want) {
+				t.Fatalf("vm_id filters=%q, want %q: %s", filters, want, raw)
+			}
+			row := firstRow(t, m)
+			if !tc.wantProject {
+				if row["security_groups"] != nil || !slices.Contains(vmCardUnchecked(m), "interfaces") {
+					t.Fatalf("expected unchecked interface: %s", raw)
+				}
+				return
+			}
+			groups, _ := row["security_groups"].([]any)
+			subnet, _ := row["subnet"].(map[string]any)
+			pairs, _ := row["allowed_address_pairs"].([]any)
+			if len(groups) != 1 || groups[0].(map[string]any)["id"] != vmCardSG || subnet["id"] != vmCardSubnet ||
+				len(pairs) != 1 || pairs[0].(map[string]any)["ip_address"] != "192.0.2.2" || strings.Contains(raw, "other-group") || m["not_checked"] != nil {
+				t.Fatalf("unexpected network facts: %s", raw)
+			}
+		})
+	}
 }
 
 func TestVMGet_CardRequestsAndFlavor(t *testing.T) {

@@ -389,6 +389,13 @@ func SanitizeCloudBodyWithExtra(body string, extraSecrets ...string) string {
 	return sanitizeCloudBody(body, extraSecrets)
 }
 
+// CanMaskExactSecret reports whether a candidate is long enough to mask
+// copies in place. Always supply active credentials, even when shorter:
+// their presence must suppress the entire body.
+func CanMaskExactSecret(s string) bool {
+	return len(strings.TrimSpace(s)) >= minExactSecretLen
+}
+
 // SanitizeCloudRecord applies the body limits and masking rules to one
 // record at a time. A large catalogue must not exhaust a single record's
 // budget. On failure the caller gets a zero value, never the original data.

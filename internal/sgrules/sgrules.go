@@ -27,6 +27,7 @@ import (
 	"time"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/state"
@@ -622,14 +623,26 @@ func deleteOwnedRule(ctx context.Context, cloud provision.CloudAPI, r state.SGRu
 	if err != nil && !(stderrors.As(err, &cliErr) && (cliErr.Code == clerrors.CodeNotFound || cliErr.Code == clerrors.CodeVMNotFound)) {
 		return err
 	}
-	current, err := readOwnedRule(ctx, cloud, r, projectID)
-	if err != nil {
-		return err
+	// Compute can accept the DELETE before the rule disappears. Retry only
+	// the complete read, with up to 15 seconds of backoff by default.
+	base := httpretry.DefaultBackoff
+	for _, delay := range [...]time.Duration{0, base, 2 * base, 4 * base, 8 * base} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := readOwnedRule(ctx, cloud, r, projectID)
+		if err != nil || current == nil {
+			return err
+		}
 	}
-	if current != nil {
-		return clerrors.New(clerrors.CodeAPIError, i18n.T("The rule is still present after the delete request.", "После запроса удаления правило ещё есть в группе."), "")
-	}
-	return nil
+	return clerrors.New(clerrors.CodeAPIError, i18n.T("The rule is still present after the delete request.", "После запроса удаления правило ещё есть в группе."), "")
 }
 
 // RuleRetryHint explains where the operation can be safely continued.

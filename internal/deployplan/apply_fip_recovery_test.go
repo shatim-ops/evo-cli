@@ -1516,3 +1516,160 @@ func TestApply_VMReadDeadline(t *testing.T) {
 		})
 	}
 }
+
+type bindingPollCloud struct {
+	adoptCreatingCloud
+	reads   int
+	detail  func(context.Context, *provision.VMDetail)
+	observe func(context.Context, int) (*provision.FloatingIP, error)
+}
+
+func (c *bindingPollCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	d, err := c.adoptCreatingCloud.GetVMDetail(ctx, id)
+	if c.detail != nil {
+		c.detail(ctx, d)
+	}
+	return d, err
+}
+
+func (c *bindingPollCloud) CreateFloatingIP(_ context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	c.fipCreates++
+	return &provision.FloatingIP{ID: "fip-1", Name: req.Name}, nil
+}
+
+func (c *bindingPollCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if id != "fip-1" {
+		return nil, errors.New("unexpected address")
+	}
+	c.reads++
+	return c.observe(ctx, c.reads)
+}
+
+func applyWithBinding(t *testing.T, c *bindingPollCloud, until time.Time, opts ApplyOptions) (*ApplyResult, error) {
+	t.Helper()
+	opts.Adopted = &provision.VM{ID: "vm-old", Status: "running"}
+	p := &Plan{ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true, SecurityGroupID: "sg-1"}, Ports: []int{80}}
+	return ApplyWithOptions(t.Context(), c, p, 0, until, nil, opts)
+}
+
+func TestApply_FloatingIPBindingPoll(t *testing.T) {
+	old := DialSSH
+	t.Cleanup(func() { DialSSH = old })
+	for _, tc := range []struct {
+		name   string
+		state  string
+		mutate func(*provision.FloatingIP)
+	}{
+		{"attached", "in_use", nil},
+		{"error", "error_attaching", nil},
+		{"deleting", "deleting", nil},
+		{"detaching", "detaching", nil},
+		{"other_vm", "attaching", func(f *provision.FloatingIP) { f.VM = json.RawMessage(`{"id":"other"}`); f.Interface = nil }},
+		{"other_interface", "attaching", func(f *provision.FloatingIP) { f.Interface = json.RawMessage(`{"id":"other"}`) }},
+		{"wrong_id", "attaching", func(f *provision.FloatingIP) { f.ID = "other" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &bindingPollCloud{observe: func(_ context.Context, n int) (*provision.FloatingIP, error) {
+				switch n {
+				case 1:
+					return &provision.FloatingIP{ID: "fip-1", State: "creating"}, nil
+				case 2:
+					return &provision.FloatingIP{ID: "fip-1", State: "attaching"}, nil
+				}
+				f := &provision.FloatingIP{ID: "fip-1", State: tc.state, IPAddress: "203.0.113.8", VM: json.RawMessage(`{"id":"vm-old"}`), Interface: json.RawMessage(`{"id":"if-1"}`)}
+				if tc.mutate != nil {
+					tc.mutate(f)
+				}
+				return f, nil
+			}}
+			dials := 0
+			DialSSH = func(context.Context, string, time.Duration) error {
+				dials++
+				if c.reads != 3 {
+					t.Error("SSH before the final observation")
+				}
+				return nil
+			}
+			res, err := applyWithBinding(t, c, time.Time{}, ApplyOptions{})
+			if res == nil || res.FloatingIPID != "fip-1" || c.fipCreates != 1 || c.reads != 3 {
+				t.Fatalf("res=%+v err=%v creates=%d reads=%d", res, err, c.fipCreates, c.reads)
+			}
+			if tc.name == "attached" {
+				if err != nil || !res.FIPConfirmed || res.Status != "running" || res.PublicIP != "203.0.113.8" || dials != 1 || c.rules != 1 {
+					t.Fatalf("res=%+v err=%v dials=%d rules=%d", res, err, dials, c.rules)
+				}
+			} else if err == nil && !res.FloatingIPConflict || res.Status == "creating" || res.FIPConfirmed || res.PublicIP != "" || dials != 0 || c.rules != 0 {
+				t.Fatalf("unsafe binding: res=%+v err=%v dials=%d rules=%d", res, err, dials, c.rules)
+			}
+		})
+	}
+}
+
+func TestApply_FloatingIPInterfaceFailure(t *testing.T) {
+	c := &bindingPollCloud{}
+	c.detail = func(_ context.Context, d *provision.VMDetail) {
+		if c.reads == 1 {
+			d.Interfaces[0].FloatingIP = &provision.IfaceFloatingIP{ID: "fip-1", State: "error_attaching"}
+		}
+	}
+	c.observe = func(_ context.Context, n int) (*provision.FloatingIP, error) {
+		if n > 1 {
+			t.Fatal("read another card after a terminal state on the VM")
+		}
+		return &provision.FloatingIP{ID: "fip-1", State: "attaching"}, nil
+	}
+	res, err := applyWithBinding(t, c, time.Now().Add(5*time.Second), ApplyOptions{})
+	if err == nil || !strings.Contains(err.Error(), "error_attaching") || res == nil || res.FIPConfirmed || res.Status != "partial" || c.fipCreates != 1 || c.rules != 0 {
+		t.Fatalf("res=%+v err=%v reads=%d rules=%d", res, err, c.reads, c.rules)
+	}
+}
+
+func TestApply_FloatingIPContinuationReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		until := time.Now().Add(5 * time.Second)
+		checkDeadline := func(ctx context.Context) {
+			if end, ok := ctx.Deadline(); !ok || !end.Equal(until) {
+				t.Fatalf("unexpected continuation deadline %v", end)
+			}
+		}
+		c := &bindingPollCloud{}
+		c.detail = func(ctx context.Context, _ *provision.VMDetail) { checkDeadline(ctx) }
+		c.observe = func(ctx context.Context, _ int) (*provision.FloatingIP, error) {
+			checkDeadline(ctx)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		p := &Plan{ProjectID: "p-1", VM: VMSpec{Name: "x"}, Network: NetworkSpec{FloatingIP: true},
+			RecordedFIPID: "fip-1", RecordedFIPVMID: "vm-old", RecordedFIPOwned: true}
+		opts := ApplyOptions{Adopted: &provision.VM{ID: "vm-old", Status: "running"}}
+		res, err := ApplyWithOptions(t.Context(), c, p, 0, until, nil, opts)
+		// No observation established that the address was still attaching.
+		if err == nil || res == nil || res.FloatingIPID != "fip-1" || res.FIPConfirmed || c.rules != 0 || c.fipCreates != 0 || c.reads != 1 || !time.Now().Equal(until) {
+			t.Fatalf("res=%+v err=%v reads=%d time=%v", res, err, c.reads, time.Now())
+		}
+	})
+}
+
+func TestApply_FloatingIPReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		until := time.Now().Add(5 * time.Second)
+		refreshed := 0
+		c := &bindingPollCloud{observe: func(ctx context.Context, n int) (*provision.FloatingIP, error) {
+			if end, ok := ctx.Deadline(); !ok || !end.Equal(until) {
+				t.Fatalf("unexpected deadline %v", end)
+			}
+			switch n {
+			case 1:
+				return &provision.FloatingIP{ID: "fip-1", State: "creating"}, nil
+			case 2:
+				return nil, clierrors.New(clierrors.CodeAuthExpired, "expired", "")
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		res, err := applyWithBinding(t, c, until, ApplyOptions{RefreshAuth: func(context.Context) error { refreshed++; return nil }})
+		if err != nil || res == nil || res.Status != "creating" || res.VMStatus != "running" || res.FloatingIPID != "fip-1" || res.FIPConfirmed || c.rules != 0 || c.fipCreates != 1 || c.reads != 3 || refreshed != 1 || !time.Now().Equal(until) {
+			t.Fatalf("res=%+v err=%v reads=%d refreshes=%d time=%v", res, err, c.reads, refreshed, time.Now())
+		}
+	})
+}
