@@ -538,6 +538,7 @@ func TestPortsRuleIDs_StillDeleting(t *testing.T) {
 type portRuleRead struct {
 	rules []*provision.SGRule
 	err   error
+	block bool
 }
 
 type closePortsWorld struct {
@@ -555,6 +556,10 @@ func (w *closePortsWorld) ListSecurityGroupRules(ctx context.Context, groupID st
 	w.reads++
 	if groupID != sgOtherGroup || !httpretry.IsOnce(ctx) {
 		w.t.Errorf("unexpected confirmation read: group=%s, once=%v", groupID, httpretry.IsOnce(ctx))
+	}
+	if read.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return read.rules, read.err
 }
@@ -607,6 +612,25 @@ func TestClosePorts_ConfirmsOnlyAbsentRules(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClosePorts_CallBudgetStopsConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The second read stalls after the first appears to confirm one deletion.
+		present := portRuleRead{rules: []*provision.SGRule{{ID: sgRuleOther}}}
+		w := &closePortsWorld{sgWorld: newSGWorld(), t: t, afterDelete: []portRuleRead{present, {block: true}}}
+		second := w.rules[sgOtherGroup][0]
+		second.ID = sgRuleNone
+		w.rules[sgOtherGroup] = append(w.rules[sgOtherGroup], second)
+		reg, _ := sgRegistryOver(t, w)
+		reg.SetCallBudget(MCPCallBudget)
+		end := time.Now().Add(beforeReply(MCPCallBudget))
+		answer := callPortsForIDs(t, reg, "close_ports", "ok", 5432)
+		assertPortsRuleIDs(t, answer, "deleted_rules")
+		if answer["warning"] == nil || w.deleted() != 2 || w.reads != 2 || !time.Now().Equal(end) {
+			t.Fatalf("at %v, want %v, DELETEs=%d, control GETs=%d: %v", time.Now(), end, w.deleted(), w.reads, answer)
+		}
+	})
 }
 
 func TestClosePorts_CancelDuringConfirmation(t *testing.T) {

@@ -196,8 +196,10 @@ func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, a
 	if len(accepted) == 0 {
 		return deleted
 	}
-	_, err := provision.PollRead(ctx, httpretry.DefaultBackoff/2, nil, func(ctx context.Context) (bool, error) {
-		rules, err := provision.ReadSecurityGroupRulesForCleanup(ctx, eng.Cloud, groupID, eng.Config.ProjectID)
+	pollCtx, cancel := callCtx(ctx)
+	defer cancel()
+	_, err := provision.PollRead(pollCtx, httpretry.DefaultBackoff/2, nil, func(readCtx context.Context) (bool, error) {
+		rules, err := provision.ReadSecurityGroupRulesForCleanup(readCtx, eng.Cloud, groupID, eng.Config.ProjectID)
 		if err != nil {
 			return false, err
 		}
@@ -216,7 +218,7 @@ func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, a
 		}
 		return len(deleted) == len(accepted), nil
 	})
-	if ctx.Err() != nil || err != nil && !provision.TransientReadError(err) {
+	if pollCtx.Err() != nil || err != nil && !provision.TransientReadError(err) {
 		return []portRuleChange{}
 	}
 	return deleted

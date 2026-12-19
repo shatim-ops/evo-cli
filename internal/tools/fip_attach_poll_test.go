@@ -16,7 +16,36 @@ import (
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/provision"
 )
+
+type slowAttachReadCloud struct {
+	attachCloud
+	reads int
+}
+
+func (c *slowAttachReadCloud) GetFloatingIP(ctx context.Context, _ string) (*provision.FloatingIP, error) {
+	c.reads++
+	// The HTTP client's own timeout outlasts the MCP call.
+	readCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	<-readCtx.Done()
+	return nil, readCtx.Err()
+}
+
+func TestFipAttach_CallBudgetStopsControlRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cloud := &slowAttachReadCloud{}
+		cloud.fips = []*provision.FloatingIP{{ID: faultID(0x42), IPAddress: "203.0.113.10", State: "available"}}
+		r, _ := fastRegistry(t, cloud, provisionCfg)
+		r.SetCallBudget(MCPCallBudget)
+		end := time.Now().Add(beforeReply(MCPCallBudget))
+		got, text, failed := callNamed(t, r, "fip_attach", map[string]any{"fip": "203.0.113.10", "vm": "web", "confirmed": true})
+		if !failed || got["reason"] != clierrors.CodeAPIError || cloud.attaches != 1 || cloud.reads != 1 || !time.Now().Equal(end) {
+			t.Fatalf("at %v, want %v, PUTs=%d, control GETs=%d: %s", time.Now(), end, cloud.attaches, cloud.reads, text)
+		}
+	})
+}
 
 func TestFipAttach_PollsAfterUpdating(t *testing.T) {
 	vm, fip, iface := faultID(0x41), faultID(0x42), faultID(0x43)

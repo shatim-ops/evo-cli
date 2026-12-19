@@ -410,8 +410,10 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 				return false
 			}
 			if res == nil || pending(res) {
-				_, gerr := provision.PollRead(ctx, httpretry.DefaultBackoff, nil, func(ctx context.Context) (bool, error) {
-					cur, err := eng.Cloud.GetFloatingIP(ctx, fipID)
+				pollCtx, cancel := callCtx(ctx)
+				defer cancel()
+				_, gerr := provision.PollRead(pollCtx, httpretry.DefaultBackoff, nil, func(readCtx context.Context) (bool, error) {
+					cur, err := eng.Cloud.GetFloatingIP(readCtx, fipID)
 					if err != nil {
 						return false, err
 					}
