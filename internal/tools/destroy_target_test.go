@@ -13,12 +13,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
@@ -148,6 +150,65 @@ func TestDestroyTargeted_ReleasesFIPFromState(t *testing.T) {
 	if msg, _ := m["message"].(string); !strings.Contains(msg, "released floating IP") || strings.Contains(msg, "203.0.113.5") {
 		t.Errorf("message must mention floating IP release without leaking cloud IP: %s", text)
 	}
+}
+
+type delayedFIPReleaseCloud struct {
+	targetCloud
+	readbacks int
+}
+
+func (c *delayedFIPReleaseCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
+	c.fipTries++
+	c.releasedFIP = id
+	return nil
+}
+
+func (c *delayedFIPReleaseCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if id == c.releasedFIP {
+		c.readbacks++
+		if c.readbacks <= 2 {
+			return &provision.FloatingIP{ID: id, State: "deleting"}, nil
+		}
+	}
+	return c.targetCloud.GetFloatingIP(ctx, id)
+}
+
+func TestDestroyTargeted_WaitsForFloatingIPRelease(t *testing.T) {
+	cloud := &delayedFIPReleaseCloud{}
+	r, dir := targetRegistry(t, cloud)
+	out, text, failed := callNamed(t, r, "destroy", map[string]any{
+		"vm_id": "0000a1a1-0000-4000-8000-000000000001", "confirmed": true,
+	})
+	if failed || out["cleanup_pending"] != false || out["released_floating_ip_id"] != "fip-1" ||
+		cloud.fipTries != 1 || cloud.releasedFIP != "fip-1" || cloud.readbacks != 3 {
+		t.Fatalf("DELETE %q count=%d, subsequent GETs=%d: %s", cloud.releasedFIP, cloud.fipTries, cloud.readbacks, text)
+	}
+	sf, err := state.Read(state.DefaultPath(dir))
+	if err != nil || len(sf.Deployments) != 0 {
+		t.Fatalf("after confirmed release: state=%+v err=%v", sf, err)
+	}
+}
+
+func TestDestroyTargeted_FloatingIPReleaseHonorsMCPBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cloud := &delayedFIPReleaseCloud{}
+		r, dir := targetRegistry(t, cloud)
+		// Expire the MCP deadline halfway through the first wait in virtual time.
+		budget := httpretry.DefaultBackoff / 2
+		r.SetCallBudget(budget)
+		end := time.Now().Add(budget)
+		out, text, failed := callNamed(t, r, "destroy", map[string]any{
+			"vm_id": "0000a1a1-0000-4000-8000-000000000001", "confirmed": true,
+		})
+		if failed || out["cleanup_pending"] != true || out["released_floating_ip_id"] != nil ||
+			cloud.fipTries != 1 || cloud.readbacks != 1 || !time.Now().Equal(end) {
+			t.Fatalf("at %v, deadline=%v, DELETEs=%d, subsequent GETs=%d: %s", time.Now(), end, cloud.fipTries, cloud.readbacks, text)
+		}
+		sf, err := state.Read(state.DefaultPath(dir))
+		if err != nil || len(sf.Deployments) != 1 || sf.Deployments[0].FloatingIPID != "fip-1" || sf.Deployments[0].Status != "destroying" {
+			t.Fatalf("unconfirmed release at deadline: state=%+v err=%v", sf, err)
+		}
+	})
 }
 
 type unreadableAddresses struct{ fipNameCloud }

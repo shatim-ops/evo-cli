@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
@@ -178,6 +179,42 @@ func TestRelease_ReleasesOrNames(t *testing.T) {
 	if len(c.deleted) != 1 || c.deleted[0] != "id-a" || len(sf.LostFloatingIPs) != 2 || sf.LostFloatingIPs[0].Name != "fip-b" || sf.LostFloatingIPs[1].Name != "fip-c" {
 		t.Fatalf("deleted %v, marks %v; want id-a and the unresolved and the other VM's marks", c.deleted, sf.LostFloatingIPs)
 	}
+}
+
+type delayedReleaseCloud struct {
+	fakeCloud
+	afterDelete []string
+}
+
+func (c *delayedReleaseCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	if len(c.deleted) == 0 {
+		return c.fakeCloud.GetFloatingIP(ctx, id)
+	}
+	c.afterDelete = append(c.afterDelete, id)
+	switch len(c.afterDelete) {
+	case 1:
+		// The HTTP client's body read timed out, but the caller is still live.
+		return nil, context.DeadlineExceeded
+	case 2:
+		return &provision.FloatingIP{ID: id, State: "deleting"}, nil
+	}
+	return nil, clerrors.Wrap(clerrors.CodeNotFound, "gone", "", &provision.StatusError{Status: http.StatusNotFound})
+}
+
+func TestRelease_ConfirmsDelayedDeletionByReceiptID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mark := state.LostFloatingIP{ID: "id-a", Name: "fip-a", ProjectID: "p", VMID: "vm-1"}
+		sf := &state.File{LostFloatingIPs: []state.LostFloatingIP{mark}}
+		c := &delayedReleaseCloud{}
+		c.fips = []*provision.FloatingIP{{ID: mark.ID, Name: mark.Name, State: "available"}}
+		released, missing, err := Release(t.Context(), c, sf, mark.ProjectID, "", mark.VMID, "")
+		if !slices.Equal(c.deleted, []string{mark.ID}) || !slices.Equal(c.afterDelete, []string{mark.ID, mark.ID, mark.ID}) {
+			t.Fatalf("DELETE %v, subsequent GETs %v, err %v", c.deleted, c.afterDelete, err)
+		}
+		if err != nil || len(released) != 1 || released[0].ID != mark.ID || len(missing) != 0 || len(sf.LostFloatingIPs) != 0 {
+			t.Fatalf("released %v, missing %v, retained %v, err %v", released, missing, sf.LostFloatingIPs, err)
+		}
+	})
 }
 
 // Apply keeps the marks another process wrote between the read and the

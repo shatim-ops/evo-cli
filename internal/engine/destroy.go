@@ -3473,11 +3473,14 @@ func unconfirmedFIPDeletable(f *provision.FloatingIP, rec *state.DeploymentRecor
 // An accepted DELETE can leave the address billed. A definite GET 404 on
 // its recorded ID confirms release. An uncertain read keeps it for retry.
 func (e *Engine) confirmFloatingIPReleased(ctx context.Context, id, ip string, alreadyGone bool) error {
-	gone, err := floatingip.Gone(ctx, e.Cloud, id)
-	if !gone && refusedToken(err) && ctx.Err() == nil {
+	base := min(httpretry.DefaultBackoff, e.timings().FIPRetryInterval)
+	gone, _ := floatingip.WaitGone(ctx, e.Cloud, id, base, func(err error) bool {
+		if !refusedToken(err) {
+			return false
+		}
 		e.refreshTokenForRetry(ctx)
-		gone, _ = floatingip.Gone(ctx, e.Cloud, id)
-	}
+		return true
+	})
 	if gone {
 		if alreadyGone {
 			e.Printer.StepDone(i18n.T("Floating IP already released", "Floating IP уже освобождён"))
