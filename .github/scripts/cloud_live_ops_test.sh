@@ -137,6 +137,7 @@ world
 	done
 ) >"$FAKE_DIR/card-output" 2>&1 || { echo "FAIL: предикаты ar_get"; fail=1; }
 
+# Реестр, публикация одного манифеста и повтор после отказа в создании.
 # Остановка приложения проходит только после ответа команды и независимой карточки.
 world
 if ! bash -c 'source /dev/stdin' "$here/cloud-live.sh" ca <<'CA_STOP_TEST'
@@ -151,12 +152,25 @@ fake_evo_answer ar_list 0 0 "$(jq -nc --arg n "$reg" '{registries:[{id:"reg",nam
 fake_evo_answer ar_get 0 0 "$(jq -nc --arg n "$reg" '{id:"reg",name:$n,registryType:"DOCKER",isPublic:false,status:"ACTIVE",_untrusted:["id","name","registryType","isPublic","status"]}')"
 fake_evo_answer ca_logs 0 0 '{"logs":["ready"]}'
 for tool in ca_deploy ca_start ca_delete ar_delete; do fake_evo_answer "$tool" 0 0 '{}'; done
-printf '#!/bin/sh\n[ "$1" != login ] || cat >/dev/null\n' >"$tmp/docker"
+cat >"$tmp/docker" <<'DOCKER'
+#!/bin/sh
+case "$1" in
+	login) cat >/dev/null ;;
+	pull|push) echo "$*" >>"$FAKE_DIR/images" ;;
+esac
+DOCKER
 chmod +x "$tmp/docker"
 export PATH="$tmp:$PATH"
 probe_ar_pages() { :; }
-# В этом сценарии проверяем одну настоящую попытку ca_stopped, без запроса к ingress и ожидания удаления.
-poll() { case "$3" in app_up|gone) return 0 ;; *) shift 2; "$@" ;; esac; }
+# Две попытки чтения реестра, одна для ca_stopped, без обращения к ingress и ожидания удаления.
+poll() {
+	case "$3" in
+	app_up|gone) return 0 ;;
+	registry_card) shift 2; "$@" || "$@" ;;
+	*) shift 2; "$@" ;;
+	esac
+}
+sleep() { echo "$1" >>"$FAKE_DIR/pauses"; }
 
 check_stop() {
 	local stop_rc=$1 stop_status=$2 card_name=$3 card_status=$4 expected=$5 actual=0 marks=0 reads=0
@@ -181,6 +195,55 @@ check_stop 0 stopping "$app" running 1
 check_stop 0 ok other STOPPED 1
 check_stop 0 ok "$app" stopped 0
 check_stop 0 stopping "$app" STOPPED 0
+
+# Прогоняем area_ca до конца с готовыми ответами ca_stop и ca_get.
+card=$(cat "$FAKE_DIR/ar_get.0.json")
+fake_evo_answer ar_get 0 0 "$(jq '.status="CREATING"' <<<"$card")"
+fake_evo_answer ar_get 1 0 "$card"
+echo 0 >"$FAKE_DIR/.n.ar_get"
+: >"$FAKE_DIR/images"
+empty='{"containers":[]}'
+invalid='ca_deploy: container-apps API 400: Container image is invalid'
+refusal() { jq -nc --arg m "$1" '{error:{reason:"API_ERROR",message:$m}}'; }
+check_deploy() {
+	local label=$1 expected=$2 attempts=$3 actual=0 marks=0 calls
+	fake_evo_answer ca_list 0 0 "$4"
+	fake_evo_answer ca_deploy 0 5 "$(refusal "$5")"
+	echo 0 >"$FAKE_DIR/.n.ca_deploy"
+	: >"$FAKE_DIR/evo-calls"
+	: >"$FAKE_DIR/pauses"
+	covered=() failed=0
+	area_ca >"$FAKE_DIR/out" 2>&1 || actual=$?
+	calls=$(grep -cx 'ca_deploy yes=1' "$FAKE_DIR/evo-calls" || true)
+	[[ " ${covered[*]} " != *' ca_deploy '* ]] || marks=1
+	[[ $actual == "$expected" && $failed == "$expected" && $calls == "$attempts" && $marks == "$((1-expected))" ]] ||
+		{ echo "FAIL ca_deploy ($label): код $actual, попыток $calls из $attempts, покрытие $marks"; return 1; }
+}
+fake_evo_answer ca_deploy 1 5 "$(refusal 'ca_deploy: Cloud.ru отклонил запрос (container-apps API 400). Ответ облака: «Container image is invalid»')"
+fake_evo_answer ca_deploy 2 0 '{"status":"deploying"}'
+check_deploy 'образ стал доступен' 0 3 "$empty" "$invalid"
+[[ $(grep -cx 'ar_get yes=0' "$FAKE_DIR/evo-calls") == 2 && $(cat "$FAKE_DIR/pauses") == $'10\n10' ]] ||
+	{ echo "FAIL: ожидание реестра и образа"; exit 1; }
+grep -Fxq 'pull -q --platform linux/amd64 nginxinc/nginx-unprivileged:alpine' "$FAKE_DIR/images" &&
+	grep -Fxq "push -q --platform linux/amd64 $reg.cr.cloud.ru/evo-e2e:live" "$FAKE_DIR/images" ||
+	{ echo "FAIL: нужна одна платформа при pull и push"; exit 1; }
+fake_evo_answer ca_deploy 2 5 "$(refusal "$invalid")"
+check_deploy 'предел повторов' 1 3 "$empty" "$invalid"
+check_deploy 'имя занято' 1 1 "$(jq -nc --arg n "$app" '{containers:[{name:$n}]}')" "$invalid"
+check_deploy 'неполный список' 1 1 '{"containers":[],"partial":true}' "$invalid"
+check_deploy 'другой отказ' 1 1 "$empty" 'ca_deploy: container-apps API 400: Port is invalid'
+check_deploy 'цитата в ошибке операции' 1 1 "$empty" "ca_deploy: operation failed: $invalid"
+check_deploy 'нет ответа' 1 1 "$empty" 'ca_deploy: timeout'
+for status in 408 429 500; do
+	check_deploy "$status" 1 1 "$empty" "${invalid/400/$status}"
+done
+# При недоступной карточке не публикуем образ и выводим только класс ошибки.
+fake_evo_answer ar_get 1 5 "$(refusal 'PRIVATE_REGISTRY_DETAIL')"
+: >"$FAKE_DIR/images"
+if area_ca >"$FAKE_DIR/out" 2>&1 || [[ -s $FAKE_DIR/images ]] ||
+	! grep -q 'ar_get.*API_ERROR' "$FAKE_DIR/out" || grep -q PRIVATE_REGISTRY_DETAIL "$FAKE_DIR/out"; then
+	echo "FAIL: ar_get не подтвердил реестр"; exit 1
+fi
 CA_STOP_TEST
 then fail=1; fi
 
@@ -1790,6 +1853,101 @@ CONSOLE_WAIT=0 CONSOLE_APPEAR=5 PROBES=console "$here/cloud-live.sh" ops >"$tmp/
 grep -q 'Консоль ВМ: остановка.*отказ: HTTP 409, машинный код: .*; поля тела: \["id","remote_console_protocol","remote_console_url","remote_console_ws"\]; текст: нет полей ошибки' "$tmp/out" || { echo "FAIL: консоль: отказ остановки"; sed 's/^/  | /' "$tmp/out"; fail=1; }
 if grep -v '::add-mask::' "$tmp/out" | grep -q 'SECRET\|console.example.test'; then echo "FAIL: консоль: ссылка в отказе остановки"; fail=1; fi
 if grep -v '::add-mask::' "$tmp/out" | grep -q 'SECRET\|console.example.test\|wss://'; then echo "FAIL: консоль: ссылка в выводе"; fail=1; fi
+
+# Токены deploy живут только в процессе, который их выдал. Заглушка сверяет
+# всю цепочку, включая новые preview_token и compose_hash в next_args.
+world
+if ! bash -c 'source /dev/stdin' "$here/cloud-live.sh" mcp <<'MCP_TEST'
+source <(sed '/^case "\$area" in$/,$d' "$0")
+trap 'rm -rf "$tmp"' EXIT
+source "$here/fake_evo.sh"
+export MCP_WORK=$tmp MCP_FOLLOW_SLEEP=0 MCP_SESSION_LIMIT=15 IMAGE=fixture FLAVOR=small
+fake_evo_run mcp <<'SERVER'
+#!/usr/bin/env python3
+import json, os, sys
+base = dict(region="z2", image="fixture", flavor="small")
+confirmed = dict(base, confirmed=True, preview_token="FIRST_TOKEN")
+repeat = dict(confirmed, preview_token="NEXT_TOKEN", compose_hash="hash")
+preview = dict(status="confirmation_required", update=True, vm_id="own", preview_token="FIRST_TOKEN")
+mode = os.environ["PREVIEW"]
+if mode == "foreign":
+    preview["vm_id"] = "other"
+if mode == "missing":
+    del preview["preview_token"]
+if mode == "wrong_status":
+    preview["status"] = "ok"
+assert json.loads(input())["method"] == "initialize"
+print('{"jsonrpc":"2.0","id":1,"result":{}}', flush=True)
+assert json.loads(input())["method"] == "notifications/initialized"
+for args, body in [(base, preview), (confirmed, dict(status="deploying", next_tool="deploy", next_args=repeat)), (repeat, dict(status="ok"))]:
+    request = json.loads(input())
+    with open(os.environ["FAKE_DIR"] + "/steps", "a") as out:
+        print("call", file=out)
+    assert request["params"] == dict(name="deploy", arguments=args)
+    result = dict(isError=args == base, content=[dict(type="text", text=json.dumps(body))])
+    print('{"jsonrpc":"2.0","method":"notifications/progress"}')
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+    if mode == "closed":
+        sys.exit(0)
+SERVER
+for PREVIEW in pass foreign missing wrong_status closed; do
+	export PREVIEW
+	: >"$FAKE_DIR/steps"
+	rc=0
+	mcp_deploy own z2 >"$tmp/out" 2>&1 || rc=$?
+	if [[ $PREVIEW == pass ]]; then
+		[[ $rc == 0 && $(j -r .status) == ok && $(grep -c call "$FAKE_DIR/steps") == 3 ]]
+	else
+		[[ $rc != 0 && $(grep -c call "$FAKE_DIR/steps") == 1 ]]
+	fi
+	if grep -Eq 'FIRST_TOKEN|NEXT_TOKEN' "$tmp/out"; then exit 1; fi
+done
+
+# Имя поля берём из карточки. Обе фазы получают один и тот же публичный ключ.
+fake_evo_answer image_get 0 0 '{"fields":[{"name":"login","role":"login","filled_by":"evo"},{"name":"owner","role":"ssh_key","filled_by":"evo"}]}'
+hcall() {
+	iserr=true
+	case $1 in
+	provision)
+		jq -e '. == {name:"web",region:"z2",image:"fixture",flavor:"small",image_metadata:{owner:"ssh-ed25519 AAAA evo-probe"}}' <<<"$2" >/dev/null || exit 1
+		printf '%s\n' "$2" >"$tmp/before"
+		echo '{"status":"confirmation_required"}' >"$tmp/r.json" ;;
+	destroy)
+		[[ $2 == '{"name":"web"}' ]] || exit 1
+		jq -nc --arg id "$target" '{status:"confirmation_required",target:{name:"web",id:$id}}' >"$tmp/r.json" ;;
+	*) exit 1 ;;
+	esac
+}
+hfollow() {
+	iserr=false hcalls=1
+	echo "$1" >>"$tmp/confirmed"
+	case $1 in
+	provision)
+		jq -e --slurpfile prev "$tmp/before" '. == ($prev[0] + {confirmed:true})' <<<"$2" >/dev/null || exit 1
+		if [[ $target == failure ]]; then iserr=true; fi
+		echo '{"status":"ok","vm_id":"own"}' >"$tmp/r.json" ;;
+	destroy)
+		jq -e '. == {vm_id:"own",confirmed:true}' <<<"$2" >/dev/null || exit 1
+		echo '{"status":"ok","deleted_vm":"own"}' >"$tmp/r.json" ;;
+	*) exit 1 ;;
+	esac
+}
+for target in own other failure; do
+	: >"$tmp/confirmed"
+	rc=0
+	mcp_http_vm web z2 >"$tmp/out" || rc=$?
+	if [[ $target == own ]]; then
+		[[ $rc == 0 && $(cat "$tmp/confirmed") == $'provision\ndestroy' ]]
+	else
+		[[ $rc != 0 && $(cat "$tmp/confirmed") == provision ]]
+	fi
+done
+# Без ключевого поля даже превью provision отправлять нельзя.
+fake_evo_answer image_get 0 0 '{"fields":[{"name":"login","role":"login","filled_by":"evo"}]}'
+hcall() { exit 1; }
+if mcp_http_vm web z2 >"$tmp/out"; then exit 1; fi
+MCP_TEST
+then echo "FAIL: согласие stdio deploy или ключ http provision"; fail=1; fi
 
 # Область opsevo (гейт rc.1, п. 7): операции второго дня кодом evo — каждая
 # через CLI (команда evo по CLISpec) и через MCP (evo mcp по stdio, сеанс на
