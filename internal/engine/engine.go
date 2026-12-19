@@ -115,6 +115,9 @@ type DeployResult struct {
 	NetworkWarnings []string
 	Record          state.DeploymentRecord
 	Action          string
+	// ComposeHash identifies the checked snapshot for this call. Before SSH
+	// connects, Record.ComposeHash may still describe a previous deployment.
+	ComposeHash string `json:"-"`
 }
 
 // DeployOptions holds parameters for the deploy command.

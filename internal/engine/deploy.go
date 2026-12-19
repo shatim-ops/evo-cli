@@ -228,6 +228,10 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 			return ErrDeployTargetChanged
 		}
 	}
+	if opts.Result == nil {
+		opts.Result = &DeployResult{}
+	}
+	*opts.Result = DeployResult{ComposeHash: project.Hash}
 	isNewDeploy := existing == nil
 	// Another project's compose file is never sent to this VM (D62).
 	w, err := e.composeCheckTarget(existing, opts.ComposeFile, reconciledMatch != nil)
@@ -274,9 +278,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	// an SSH or Docker failure, or a deploy cut before compose up, the hash
 	// is already recorded, and a plain re-run must retry.
 	if !isNewDeploy && existing.UpToDate(project.Hash) && !opts.Force {
-		if opts.Result != nil {
-			*opts.Result = DeployResult{Record: *existing, Action: "unchanged"}
-		}
+		opts.Result.Record, opts.Result.Action = *existing, "unchanged"
 		if e.Printer.IsJSON() {
 			return e.Printer.JSON(map[string]any{"status": "unchanged", "vm_id": existing.VMID, "vm_ip": existing.VMIP})
 		}
@@ -338,9 +340,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 					rec.VMIP = ""
 				}
 				stateFile.UpsertDeployment(rec)
-				if opts.Result != nil {
-					*opts.Result = DeployResult{Record: rec, Action: "updated"}
-				}
+				opts.Result.Record, opts.Result.Action = rec, "updated"
 				if ctx.Err() != nil || stderrors.As(err, &going) {
 					_ = state.Write(statePath, stateFile)
 					return err
@@ -661,10 +661,7 @@ func (e *Engine) Deploy(ctx context.Context, opts DeployOptions) (retErr error) 
 	}
 
 	var rec state.DeploymentRecord
-	if opts.Result == nil {
-		opts.Result = &DeployResult{}
-	}
-	*opts.Result = DeployResult{Action: "updated"}
+	opts.Result.Action = "updated"
 	if isNewDeploy {
 		opts.Result.Action = "created"
 	}

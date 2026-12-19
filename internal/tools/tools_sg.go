@@ -13,6 +13,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
@@ -188,28 +189,35 @@ func (s *Registry) confirmCreatedPortRules(ctx context.Context, eng *engine.Engi
 	return confirmed, failedByPort, unresolved, conflicted
 }
 
-// A successful DELETE can leave the rule in "deleting". Verify all
-// accepted requests with one complete read of the group.
+// A successful DELETE can leave the rule in "deleting". Confirm all IDs
+// against the same complete listing, never a union of different reads.
 func deletedPortRules(ctx context.Context, eng *engine.Engine, groupID string, accepted []portRuleChange) []portRuleChange {
 	deleted := []portRuleChange{}
 	if len(accepted) == 0 {
 		return deleted
 	}
-	rules, err := provision.ReadSecurityGroupRulesForCleanup(ctx, eng.Cloud, groupID, eng.Config.ProjectID)
-	if err != nil {
-		return deleted
-	}
-	present := make(map[string]bool, len(rules))
-	for _, rule := range rules {
-		if rule == nil || rule.ID == "" {
-			return deleted
+	_, err := provision.PollRead(ctx, httpretry.DefaultBackoff/2, nil, func(ctx context.Context) (bool, error) {
+		rules, err := provision.ReadSecurityGroupRulesForCleanup(ctx, eng.Cloud, groupID, eng.Config.ProjectID)
+		if err != nil {
+			return false, err
 		}
-		present[strings.ToLower(rule.ID)] = true
-	}
-	for _, rule := range accepted {
-		if !present[strings.ToLower(rule.ID)] {
-			deleted = append(deleted, rule)
+		deleted = deleted[:0]
+		present := make(map[string]bool, len(rules))
+		for _, rule := range rules {
+			if rule == nil || strings.TrimSpace(rule.ID) == "" {
+				return true, nil
+			}
+			present[strings.ToLower(strings.TrimSpace(rule.ID))] = true
 		}
+		for _, rule := range accepted {
+			if !present[strings.ToLower(strings.TrimSpace(rule.ID))] {
+				deleted = append(deleted, rule)
+			}
+		}
+		return len(deleted) == len(accepted), nil
+	})
+	if ctx.Err() != nil || err != nil && !provision.TransientReadError(err) {
+		return []portRuleChange{}
 	}
 	return deleted
 }
