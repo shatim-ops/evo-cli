@@ -389,29 +389,37 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 				}
 				return nil
 			}
-			res, err := eng.Cloud.AttachFloatingIP(ctx, fipID, pid, ifaceID, name)
+			writeCtx := httpretry.NoStatusRetries(httpretry.Once(ctx))
+			res, err := eng.Cloud.AttachFloatingIP(writeCtx, fipID, pid, ifaceID, name)
 			if err != nil {
 				return errResult(fmt.Errorf(i18n.T("attach floating ip: %w", "привязка floating IP: %w"), err)), true
 			}
-			needControlRead := res == nil || strings.TrimSpace(res.ID) == ""
-			if !needControlRead {
-				if !provision.SameFloatingIPID(res.ID, fipID) ||
-					res.OnNATGateway() || !res.OwnerRefsConsistentWithVM(vmID) || res.BoundElsewhere(vmID, ifaceID) {
-					return errResult(verifyCard(res)), true
+			// A PUT can return an incomplete card or an attachment in progress.
+			// Contradictions are final even when the state is transitional.
+			pending := func(card *provision.FloatingIP) bool {
+				missingID := strings.TrimSpace(card.ID) == ""
+				if (!missingID && !provision.SameFloatingIPID(card.ID, fipID)) || card.BoundElsewhere(vmID, ifaceID) {
+					return false
 				}
-				if !res.ConfirmedOnVM(fipID, vmID, ifaceID) {
-					st := res.EffectiveState()
-					// Incomplete PUT 200 body (empty state or active/in_use without
-					// owner references): confirm via control GET through ConfirmedOnVM.
-					if st == "" || (!res.Bound() && (st == "active" || st == "in_use")) {
-						needControlRead = true
-					} else {
-						return errResult(verifyCard(res)), true
-					}
+				switch strings.ToLower(card.EffectiveState()) {
+				case "", "updating", "pending", "attaching", "creating", "in_progress":
+					return true
+				case "active", "in_use":
+					return missingID || !card.Bound()
 				}
+				return false
 			}
-			if needControlRead {
-				cur, gerr := eng.Cloud.GetFloatingIP(ctx, fipID)
+			if res == nil || pending(res) {
+				pollCtx, cancel := callCtx(ctx)
+				defer cancel()
+				_, gerr := provision.PollRead(pollCtx, httpretry.DefaultBackoff, nil, func(readCtx context.Context) (bool, error) {
+					cur, err := eng.Cloud.GetFloatingIP(readCtx, fipID)
+					if err != nil {
+						return false, err
+					}
+					res = cur
+					return cur == nil || !pending(cur), nil
+				})
 				if gerr != nil {
 					return errResult(clierrors.Wrap(clierrors.CodeAPIError,
 						i18n.Tf("attach floating IP %s: attachment could not be confirmed by control read: %v",
@@ -419,10 +427,9 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 							quoteCloud(fipID), gerr),
 						"", gerr)), true
 				}
-				if verr := verifyCard(cur); verr != nil {
-					return errResult(verr), true
-				}
-				res = cur
+			}
+			if verr := verifyCard(res); verr != nil {
+				return errResult(verr), true
 			}
 			out := map[string]any{"status": "attached", "floating_ip": res, "vm_id": vmID, "interface_id": ifaceID}
 			// The interface's name, read with the VM (Линия CLI).

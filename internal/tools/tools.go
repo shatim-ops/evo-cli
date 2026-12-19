@@ -1921,8 +1921,9 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 			deployPortsOnlyFromGroups(result, eng.PortsOnlyFromGroups())
 			var going *engine.InProgress
 			if stderrors.As(deployErr, &going) {
+				composeHash := firstNonEmptyStr(deployment.ComposeHash, deployment.Record.ComposeHash)
 				var nextToken string
-				if deployment.Record.VMID != "" && deployment.Record.ComposeHash != "" {
+				if deployment.Record.VMID != "" && composeHash != "" {
 					nextForce := force
 					if going.Phase == "compose-up" || going.Phase == "verify" {
 						nextForce = false
@@ -1931,14 +1932,14 @@ func (s *Registry) handleDeploy(ctx context.Context, args map[string]any) (strin
 						ProjectID:   projectscope.Canonical(firstNonEmptyStr(deployment.Record.ProjectID, eng.Config.ProjectID)),
 						Action:      "update",
 						VMID:        deployment.Record.VMID,
-						ComposeHash: deployment.Record.ComposeHash,
+						ComposeHash: composeHash,
 						Cidr:        sgrules.Source(stringArg(args, "cidr")),
 						Force:       nextForce,
 					}, false); perr == nil {
 						nextToken = tok
 					}
 				}
-				return toJSON(deployInProgress(result, going, args, s.projectBound, nextToken)), false
+				return toJSON(deployInProgress(result, going, args, s.projectBound, nextToken, composeHash)), false
 			}
 			if deployErr != nil {
 				return s.deployRefusal(eng, deployErr, result), true
@@ -2114,7 +2115,7 @@ func (s *Registry) deployTargetChangedPreview(ctx context.Context, args map[stri
 // yet, or a stage on the VM, which goes on without the call), and the same
 // call as the next step, which goes on from there. The last line of a
 // stage's log is the workload's: in output, marked untrusted, not in next.
-func deployInProgress(result map[string]any, going *engine.InProgress, args map[string]any, projectBound bool, nextPreviewToken ...string) map[string]any {
+func deployInProgress(result map[string]any, going *engine.InProgress, args map[string]any, projectBound bool, nextPreviewToken, composeHash string) map[string]any {
 	result["status"] = "deploying"
 	result["phase"] = going.Phase
 	result["phase_state"] = going.Detail
@@ -2131,13 +2132,12 @@ func deployInProgress(result map[string]any, going *engine.InProgress, args map[
 	repeat := maps.Clone(args)
 	repeat["confirmed"] = true
 	delete(repeat, "preview_token")
-	if len(nextPreviewToken) > 0 && nextPreviewToken[0] != "" {
-		repeat["preview_token"] = nextPreviewToken[0]
+	if nextPreviewToken != "" {
+		repeat["preview_token"] = nextPreviewToken
 	}
-	// The consent goes on for the compose file this call deployed: another
-	// file at the repeat is asked again («Риск», R-38).
-	if rec, ok := result["deployment"].(*state.DeploymentRecord); ok && rec.ComposeHash != "" {
-		repeat["compose_hash"] = rec.ComposeHash
+	// Repeat only for the consented file, even before its first upload (R-38).
+	if composeHash != "" {
+		repeat["compose_hash"] = composeHash
 	}
 	if going.Phase == "compose-up" || going.Phase == "verify" {
 		// The forced compose up has started (or is over): the repeat

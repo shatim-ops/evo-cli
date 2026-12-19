@@ -12,8 +12,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -530,6 +533,124 @@ func TestPortsRuleIDs_StillDeleting(t *testing.T) {
 	if w.deleted() != 1 || len(w.groupRules(t, sgOtherGroup)) != 1 || w.rules[sgOtherGroup][0].State != "deleting" {
 		t.Fatal("expected an accepted DELETE with its rule still present")
 	}
+}
+
+type portRuleRead struct {
+	rules []*provision.SGRule
+	err   error
+	block bool
+}
+
+type closePortsWorld struct {
+	*sgWorld
+	t           *testing.T
+	afterDelete []portRuleRead // repeat the final read if the rule stays visible
+	reads       int
+}
+
+func (w *closePortsWorld) ListSecurityGroupRules(ctx context.Context, groupID string) ([]*provision.SGRule, error) {
+	if w.deleted() == 0 {
+		return w.sgWorld.ListSecurityGroupRules(ctx, groupID)
+	}
+	read := w.afterDelete[min(w.reads, len(w.afterDelete)-1)]
+	w.reads++
+	if groupID != sgOtherGroup || !httpretry.IsOnce(ctx) {
+		w.t.Errorf("unexpected confirmation read: group=%s, once=%v", groupID, httpretry.IsOnce(ctx))
+	}
+	if read.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return read.rules, read.err
+}
+
+func TestClosePorts_ConfirmsOnlyAbsentRules(t *testing.T) {
+	present := portRuleRead{rules: []*provision.SGRule{{ID: strings.ToUpper(sgRuleOther), State: "deleting"}}}
+	secondOnly := portRuleRead{rules: []*provision.SGRule{{ID: sgRuleNone}}}
+	unavailable := portRuleRead{err: &provision.StatusError{Status: 503}}
+	gone := portRuleRead{}
+	confirmed := []portRuleChange{{sgRuleOther, 5432}}
+	for _, tc := range []struct {
+		name        string
+		afterDelete []portRuleRead
+		twoRules    bool
+		wantReads   int
+		wantGone    []portRuleChange
+	}{
+		{"immediate", []portRuleRead{gone}, false, 1, confirmed},
+		{"delayed", []portRuleRead{present, gone}, false, 2, confirmed},
+		{"still_deleting", []portRuleRead{present}, false, 5, nil},
+		{"partial", []portRuleRead{present}, true, 5, []portRuleChange{{sgRuleNone, 5432}}},
+		{"latest_read", []portRuleRead{present, secondOnly}, true, 5, confirmed},
+		{"transient", []portRuleRead{unavailable, gone}, false, 2, confirmed},
+		{"last_valid_read", []portRuleRead{secondOnly, unavailable}, true, 5, confirmed},
+		{"forbidden", []portRuleRead{present, {err: &provision.StatusError{Status: 403}}}, true, 2, nil},
+		{"nil_rule", []portRuleRead{present, {rules: []*provision.SGRule{nil}}}, true, 2, nil},
+		{"missing_id", []portRuleRead{{rules: []*provision.SGRule{{}}}}, false, 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &closePortsWorld{sgWorld: newSGWorld(), t: t, afterDelete: tc.afterDelete}
+			wantDeletes := []string{sgRuleOther}
+			if tc.twoRules {
+				second := w.rules[sgOtherGroup][0]
+				second.ID = sgRuleNone
+				w.rules[sgOtherGroup] = append(w.rules[sgOtherGroup], second)
+				wantDeletes = append(wantDeletes, second.ID)
+			}
+			reg, _ := sgRegistryOver(t, w)
+			answer := callPortsForIDs(t, reg, "close_ports", "ok", 5432)
+			assertPortsRuleIDs(t, answer, "deleted_rules", tc.wantGone...)
+			if !slices.Equal(w.deletes, wantDeletes) || w.reads != tc.wantReads {
+				t.Errorf("DELETEs=%v, subsequent GETs=%d, want %v and %d", w.deletes, w.reads, wantDeletes, tc.wantReads)
+			}
+			var wantWarning any
+			if len(tc.wantGone) < len(wantDeletes) {
+				wantWarning = "Some deletions are still unconfirmed. list_security_groups with rules=true shows the current rules."
+			}
+			if answer["warning"] != wantWarning {
+				t.Errorf("unexpected deletion warning: %v", answer)
+			}
+		})
+	}
+}
+
+func TestClosePorts_CallBudgetStopsConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The second read stalls after the first appears to confirm one deletion.
+		present := portRuleRead{rules: []*provision.SGRule{{ID: sgRuleOther}}}
+		w := &closePortsWorld{sgWorld: newSGWorld(), t: t, afterDelete: []portRuleRead{present, {block: true}}}
+		second := w.rules[sgOtherGroup][0]
+		second.ID = sgRuleNone
+		w.rules[sgOtherGroup] = append(w.rules[sgOtherGroup], second)
+		reg, _ := sgRegistryOver(t, w)
+		reg.SetCallBudget(MCPCallBudget)
+		end := time.Now().Add(beforeReply(MCPCallBudget))
+		answer := callPortsForIDs(t, reg, "close_ports", "ok", 5432)
+		assertPortsRuleIDs(t, answer, "deleted_rules")
+		if answer["warning"] == nil || w.deleted() != 2 || w.reads != 2 || !time.Now().Equal(end) {
+			t.Fatalf("at %v, want %v, DELETEs=%d, control GETs=%d: %v", time.Now(), end, w.deleted(), w.reads, answer)
+		}
+	})
+}
+
+func TestClosePorts_CancelDuringConfirmation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		present := portRuleRead{rules: []*provision.SGRule{{ID: sgRuleOther}}}
+		w := &closePortsWorld{sgWorld: newSGWorld(), t: t, afterDelete: []portRuleRead{present}}
+		reg, _ := sgRegistryOver(t, w)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		wait := httpretry.DefaultBackoff / 4
+		time.AfterFunc(wait, cancel)
+		end := time.Now().Add(wait)
+		answer, text, failed := callNamedWithCtx(t, ctx, reg, "close_ports", map[string]any{
+			"security_group": "db", "ports": []any{5432}, "cidr": "10.0.0.0/8", "confirmed": true,
+		})
+		assertPortsRuleIDs(t, answer, "deleted_rules")
+		if failed || answer["warning"] == nil || w.deleted() != 1 || w.reads != 1 || !time.Now().Equal(end) {
+			t.Fatalf("at %v, cancel=%v, DELETEs=%d, subsequent GETs=%d: %s", time.Now(), end, w.deleted(), w.reads, text)
+		}
+	})
 }
 
 func TestPortGroupPreview_OnlyReportedZoneFields(t *testing.T) {

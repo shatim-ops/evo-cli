@@ -26,6 +26,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/floatingip"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
@@ -3905,6 +3906,7 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 		var accepted []portRuleChange
 		failures := map[string]string{}
 		var firstErr error
+		writeCtx := httpretry.NoStatusRetries(httpretry.Once(ctx))
 		for _, c := range toClose {
 			port := strconv.Itoa(c.Port)
 			if c.deleting {
@@ -3912,7 +3914,7 @@ func (s *Registry) planClosePorts(ctx context.Context, args map[string]any) (*Pl
 				continue
 			}
 			// A rule gone meanwhile is closed (D26).
-			if e := eng.Cloud.DeleteSecurityGroupRule(ctx, target.ID, c.ID); e == nil {
+			if e := eng.Cloud.DeleteSecurityGroupRule(writeCtx, target.ID, c.ID); e == nil {
 				accepted = append(accepted, c.portRuleChange)
 			} else if !isGone(e) {
 				failed = append(failed, port)
