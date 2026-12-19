@@ -48,7 +48,10 @@ evo() {
 	local group answer
 	case " $* " in
 	*' vpc_route_create '*)
+		printf '%s\n' "$@" | grep '^subnet=' >>"$FAKE_DIR/route-cidrs"
+		command evo "$@" || return $?
 		touch "$FAKE_DIR/own-route"
+		return
 		;;
 	*' vpc_routes '*)
 		local routes='[{"id":"foreign-route","subnet":"198.18.255.0/24"}]'
@@ -303,6 +306,37 @@ check_actions "$own_group_delete"$'\n'
 : >"$FAKE_DIR/actions"
 net_steps normal route_steps shared-vpc vm-owned iface-owned >"$FAKE_DIR/out" 2>&1
 check_actions "$own_route_delete"$'\n'
+
+# При явном отказе на первой подсети пробуем вторую. При неясном
+# исходе остаётся начальная квитанция, повтор и удаление запрещены.
+while read -r name rc reason message; do
+	world "route-$name"
+	fake_evo_answer vpc_route_create 1 0 "$(<"$FAKE_DIR/vpc_route_create.0.json")"
+	fake_evo_answer vpc_route_create 0 "$rc" "$(jq -nc --arg reason "$reason" --arg message "$message" '{error:{$reason,$message}}')"
+	if [[ $name == retry-* ]]; then
+		net_steps interrupted route_steps shared-vpc vm-owned iface-owned >"$FAKE_DIR/out" 2>&1
+		diff -u <(printf 'subnet=198.18.255.0/24\nsubnet=10.255.255.0/24\n') "$FAKE_DIR/route-cidrs"
+		check_actions "$own_route_delete"$'\n'
+	else
+		if net_steps interrupted route_steps shared-vpc vm-owned iface-owned >"$FAKE_DIR/out" 2>&1; then
+			echo "$name: ждали отказ без повтора"; exit 1
+		fi
+		diff -u <(echo 'subnet=198.18.255.0/24') "$FAKE_DIR/route-cidrs"
+		jq -e '.vpc == "shared-vpc" and .operation == "" and .route == "" and .seen == false' "$FAKE_DIR/$prefix-route.json" >/dev/null
+		check_actions ''
+	fi
+done <<'EOF'
+retry-ru 5 API_ERROR vpc_route_create: создание маршрута: Cloud.ru отклонил запрос (vpc API 400). Ответ облака: «конфликт»
+retry-en 5 API_ERROR create route: vpc API 409: conflict
+retry-usage 1 USAGE destination taken
+timeout 5 API_ERROR create route: vpc API 408: request timed out
+limit 5 API_RATE_LIMITED vpc API 429: too many requests
+limit-ru 5 API_RATE_LIMITED создание маршрута: Cloud.ru отклонил запрос (vpc API 429).
+server 5 API_ERROR создание маршрута: Cloud.ru отклонил запрос (vpc API 500). Ответ облака: «vpc API 400: конфликт»
+network 1 API_UNREACHABLE create route: connection reset
+other 5 API_ERROR create route: compute API 400: vpc API 400: conflict
+unknown 5 API_ERROR HTTP 400
+EOF
 
 # Потерянный ответ POST: инструмент может вернуть ID, найденный по подсети.
 # Без операции создания такое совпадение не даёт права на удаление.

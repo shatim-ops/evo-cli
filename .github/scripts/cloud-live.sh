@@ -1584,6 +1584,17 @@ subnet_steps() {
 }
 
 # Сеть: VPC, ВМ без публичного IP за балансировщиком, FIP, правило, маршрут, SNAT.
+# Коллизия до POST или явный отказ VPC. Берём статус из начала ошибки
+# создания, поскольку в самом ответе облака могут встретиться другие коды.
+route_refused() {
+	[[ $reason == USAGE ]] && return 0
+	local start='^(vpc_route_create: )?(create route: |создание маршрута: )?'
+	local en="${start}"'vpc API (4[0-9]{2}):'
+	local ru="${start}"'Cloud\.ru отклонил запрос \(vpc API (4[0-9]{2})\)\.'
+	[[ $why =~ $en || $why =~ $ru ]] || return 1
+	[[ ${BASH_REMATCH[3]} != 408 && ${BASH_REMATCH[3]} != 429 ]]
+}
+
 # Жизненный цикл маршрута в общем VPC. Потеря квитанции оставляет
 # диагностику для уборки: другой маршрут с той же подсетью не удаляем.
 route_steps() {
@@ -1597,8 +1608,7 @@ route_steps() {
 		tc vpc_route_create --arg vpc_id="$vpc" --arg subnet="$cidr" --arg next_hop_vm_id="$vm" --arg next_hop_interface_id="$iface" --arg description="evo-e2e-net-$RUN-route"
 		if [ "$rc" != 0 ]; then
 			row vpc_route_create отказ "код $rc, $reason"
-			# Коллизия до записи либо явный 4xx от VPC: POST не принят.
-			if [[ ${reason%%,*} == USAGE || $why =~ ^(create\ route:\ |создание\ маршрута:\ )?vpc\ API\ 4[0-9]{2}: ]]; then
+			if route_refused; then
 				rm -f "$route_receipt"
 				continue
 			fi
@@ -2189,14 +2199,23 @@ area_secrets() {
 
 # Artifact Registry и Container Apps: реестр, push образа, приложение.
 registry_card() {
-	evo tools call ar_get --arg id="$1" --json 2>/dev/null |
+	evo tools call ar_get --arg id="$1" --json 2>"$tmp/ar-get.err" |
 		jq -es --arg id "$1" --arg name "$2" --arg project "${PROJECT:-}" 'length == 1 and (.[0] |
 			.id == $id and .name == $name and .registryType == "DOCKER" and .isPublic == false and .status == "ACTIVE" and
 			(has("projectId") == false or .projectId == $project) and
 			(._untrusted | type == "array") and (["id","name","registryType","isPublic","status"] - ._untrusted | length == 0))' >/dev/null 2>&1
 }
+# Только прямой отказ Create (intent.DefiniteRefusal). Код API_ERROR есть
+# и у ошибки операции после HTTP 200, поэтому сверяем всё сообщение CLI.
+ca_image_rejected() {
+	[[ $rc == 5 ]] && jq -es 'length == 1 and (.[0].error |
+		.reason == "API_ERROR" and (.message | IN(
+			"ca_deploy: container-apps API 400: Container image is invalid",
+			"ca_deploy: Cloud.ru отклонил запрос (container-apps API 400). Ответ облака: «Container image is invalid»"
+		)))' "$tmp/err" >/dev/null 2>&1
+}
 area_ca() {
-	local reg="evo-e2e-ca-$RUN" rid host app="$prefix-app" url code img n created
+	local reg="evo-e2e-ca-$RUN" rid host app="$prefix-app" url code img n created attempt
 	probe_ar_pages
 	must ar_create ar_create --arg name="$reg" --arg registry_type=DOCKER || return 1
 	created=$(j -r '.registry_id // empty')
@@ -2204,22 +2223,26 @@ area_ca() {
 	rid=$(lst ar "$reg" | awk -F '\t' -v name="$reg" '$2 == name {id=$1; n++} END {if(n!=1) exit 1; print id}') &&
 		safe_id "$rid" && [[ -z $created || $rid == "$created" ]] && [[ -z $res_id || $rid == "$res_id" ]] ||
 		{ bad ar_get "точный реестр из операции не подтверждён списком"; return 1; }
-	if registry_card "$rid" "$reg"; then
+	if poll 60 5 registry_card "$rid" "$reg"; then
 		ok ar_get "имя, ID, тип DOCKER, закрытый доступ и статус ACTIVE совпали"
 		ok ar_create "операция завершилась, реестр виден"
 		cov ar_create
-	else bad ar_get "карточка реестра не совпала"; return 1; fi
+	else
+		bad ar_get "за 60 с карточка реестра не подтверждена, последняя ошибка: $("$here/evo_err.sh" "$tmp/ar-get.err")"
+		return 1
+	fi
 	mask "$rid"
 	host="$reg.cr.cloud.ru"
 	mask "$host"
 	img="$host/evo-e2e:live"
-	docker pull -q nginxinc/nginx-unprivileged:alpine >/dev/null
-	docker tag nginxinc/nginx-unprivileged:alpine "$img"
+	# Указываем платформу и при push, чтобы отправить один манифест без индекса.
+	docker pull -q --platform linux/amd64 nginxinc/nginx-unprivileged:alpine >/dev/null || return 1
+	docker tag nginxinc/nginx-unprivileged:alpine "$img" || return 1
 	if ! printf '%s' "$SECRET" | docker login "$host" -u "$KEY_ID" --password-stdin >"$tmp/dl" 2>&1; then
 		gap "ca_*" "docker login отказан: $(grep -oE '[45][0-9]{2}[^"]{0,40}' "$tmp/dl" | head -1 | redact)"
 		return 0
 	fi
-	if ! timeout 600 docker push -q "$img" >"$tmp/dp" 2>&1; then
+	if ! timeout 600 docker push -q --platform linux/amd64 "$img" >"$tmp/dp" 2>&1; then
 		gap "ca_*" "push в реестр: $(tail -1 "$tmp/dp" | redact | cut -c1-160) (нет права push у SA или OPS-8)"
 		docker logout "$host" >/dev/null 2>&1 || true
 		return 0
@@ -2227,7 +2250,18 @@ area_ca() {
 	docker logout "$host" >/dev/null 2>&1 || true
 	ok "push в Artifact Registry" "образ загружен"
 
-	must ca_deploy ca_deploy --arg name="$app" --arg image="$img" --arg port=8080 --arg max_instances=1 || return 1
+	# Сразу после push образ может быть ещё не виден Container Apps.
+	for attempt in 1 2 3; do
+		tc ca_deploy --arg name="$app" --arg image="$img" --arg port=8080 --arg max_instances=1
+		[ "$rc" = 0 ] && break
+		if [ "$attempt" = 3 ] || ! ca_image_rejected; then
+			bad ca_deploy "код $rc, $reason: $why"
+			return 1
+		fi
+		row ca_deploy отказ "образ отклонён (HTTP 400), попытка $attempt из 3"
+		sleep 10 || return 1
+		gone ca "$app" || { bad ca_deploy "отсутствие приложения не подтверждено, повтор не отправлен"; return 1; }
+	done
 	ok ca_deploy "$(j -r .status)"
 	cov ca_deploy
 	app_url() {
@@ -2434,9 +2468,111 @@ area_pgnet() {
 	# остатки (ВМ, адреса, подсеть) проверяет уборка по префиксу
 }
 
+# Ответ инструмента — в $tmp/r.json (его читает j), isError — в $iserr.
+stdio() {
+	mcp_call "$@"
+	iserr=$MCP_ISERR
+	[ "$MCP_TOOK" -le "$MCP_LIMIT" ] || bad "stdio $1: предел вызова" "вызов $MCP_TOOK с — дольше $MCP_LIMIT с (D69)"
+}
+# follow ИМЯ АРГУМЕНТЫ — вызов и повторы по next_tool до ответа не в
+# работе; каждый вызов в пределе, следующий шаг — тот же инструмент.
+follow() {
+	mcp_follow "$1" "$2" "$MCP_FOLLOW_MAX"
+	iserr=$MCP_ISERR
+	echo "stdio $1: вызовов $MCP_CALLS, самый долгий вызов $MCP_MAXTOOK с, итог $MCP_FOLLOW, status $(j -r '.status // "-"')"
+	[ "$MCP_MAXTOOK" -le "$MCP_LIMIT" ] || bad "stdio $1: предел вызова" "вызов $MCP_MAXTOOK с — дольше $MCP_LIMIT с (D69)"
+	[ "$MCP_FOLLOW" = "done" ] || bad "stdio $1: следующий шаг" "$MCP_FOLLOW после $MCP_CALLS вызовов: $(j -c '{status, next_tool}' | redact)"
+}
+
+# Один запрос в открытом сеансе. Уведомления о ходе не продлевают срок ответа.
+deploy_call() {
+	local start=${first:-$SECONDS} left line
+	first=
+	mcp_id=$((mcp_id + 1))
+	MCP_ISERR="нет ответа"
+	: >"$tmp/r.json"
+	if jq -c --arg n "$1" --argjson id "$mcp_id" '{jsonrpc:"2.0", id:$id, method:"tools/call", params:{name:$n, arguments:.}}' <<<"$2" 2>/dev/null 1>&"$send"; then
+		while (( (left = start + MCP_SESSION_LIMIT - SECONDS) > 0 )) && IFS= read -r -t "$left" -u "$recv" line; do
+			if jq -e 'has("id") | not' <<<"$line" >/dev/null 2>&1; then continue; fi
+			if mcp_tool_result "$mcp_id" <<<"$line" >"$tmp/res"; then
+				MCP_ISERR=$(jq -r '.isError' "$tmp/res")
+				jq -c '.body' "$tmp/res" >"$tmp/r.json"
+			fi
+			break
+		done
+	fi
+	MCP_TOOK=$((SECONDS - start))
+}
+
+# Одноразовые токены deploy живут в памяти сервера. Только в этой подоболочке
+# stdio и mcp_follow используют один процесс для превью, согласия и next_args.
+mcp_deploy() (
+	local failed=0 args confirmed init first=$SECONDS recv MCP_ISERR MCP_TOOK
+	: >"$tmp/r.json"
+	coproc DEPLOY { exec evo mcp 2>/dev/null; }
+	local pid=$! send=${DEPLOY[1]}
+	trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+	# Bash закрывает дескриптор coproc при выходе сервера, даже если
+	# последний ответ ещё в канале. Дочитаем его через свою копию.
+	exec {recv}<&"${DEPLOY[0]}" || return 1
+	printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cloud-e2e","version":"1"}}}' >&"$send" &&
+		IFS= read -r -t "$MCP_SESSION_LIMIT" -u "$recv" init && mcp_result 1 <<<"$init" >/dev/null &&
+		printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}' >&"$send" ||
+		{ bad "stdio deploy" "не удалось открыть сеанс"; return 1; }
+	mcp_call() { deploy_call "$@"; }
+	args=$(jq -cn --arg r "$2" --arg i "$IMAGE" --arg f "$FLAVOR" '{region:$r, image:$i, flavor:$f}') || return 1
+	stdio deploy "$args"
+	# Согласие только на обновление именно той ВМ, которую создал deploy_apply.
+	# При продолжении новый токен и compose_hash берёт mcp_follow из next_args.
+	if [ "$failed" != 0 ] || [ "$iserr" != true ] || ! confirmed=$(jq -ce --arg v "$1" --argjson args "$args" '
+		select(.status == "confirmation_required" and .update == true and .vm_id == $v and
+			(.preview_token | type == "string" and test("\\S"))) |
+		$args + {confirmed:true, preview_token}' "$tmp/r.json" 2>/dev/null); then
+		bad "stdio deploy без confirmed" "не получено превью обновления своей ВМ с токеном"
+		return 1
+	fi
+	ok "stdio deploy без confirmed" "confirmation_required, ВМ из deploy_apply"
+	follow deploy "$confirmed"
+	[ "$failed" = 0 ] && [ "$iserr" = false ]
+)
+
+# image_get классифицирует поля тем же правилом, что provision (images.Fields).
+mcp_http_vm() {
+	local args vid
+	ssh-keygen -q -t ed25519 -N '' -C evo-e2e -f "$tmp/http_id_ed25519" >/dev/null 2>&1 ||
+		{ bad "http provision" "не удалось создать ключ владельца"; return 1; }
+	args=$(evo tools call image_get --arg image="$IMAGE" --json 2>/dev/null |
+		jq -cse --arg n "$1" --arg r "$2" --arg i "$IMAGE" --arg f "$FLAVOR" --rawfile pub "$tmp/http_id_ed25519.pub" '
+			select(length == 1) | .[0].fields | arrays |
+			map(select(.filled_by == "evo" and .role == "ssh_key") | {key:.name, value:($pub | rtrimstr("\n"))}) |
+			select(length > 0 and all(.[].key; type == "string" and length > 0)) |
+			{name:$n, region:$r, image:$i, flavor:$f, image_metadata:from_entries}' 2>/dev/null) ||
+		{ bad "http provision" "не удалось определить поле ключа по image_get"; return 1; }
+	hcall provision "$args"
+	[ "$iserr" = true ] && [ "$(j -r .status)" = confirmation_required ] && gone vm "$1" &&
+		ok "http provision без confirmed" "confirmation_required, ВМ нет" ||
+		{ bad "http provision без confirmed" "status $(j -r .status), отсутствие ВМ не подтверждено"; return 1; }
+	hfollow provision "$(jq -c '.confirmed=true' <<<"$args")"
+	vid=$(j -r '.vm_id // empty')
+	mask "$vid" "$(j -r '.vm_ip // empty')"
+	[ "$iserr" = false ] && [ "$(j -r .status)" = ok ] && safe_id "$vid" &&
+		ok "http provision" "ВМ создана, вызовов $hcalls" && cov provision ||
+		{ bad "http provision" "isError $iserr, $(j -r '.reason // "-"'): $(j -r '.error // empty' | redact | cut -c1-200)"; return 1; }
+
+	# Имя могло перейти к другой ВМ. MCP принимает согласие только по ID.
+	hcall destroy "$(jq -cn --arg n "$1" '{name:$n}')"
+	[ "$iserr" = true ] && jq -e --arg n "$1" --arg v "$vid" '
+		.status == "confirmation_required" and .target.name == $n and .target.id == $v' "$tmp/r.json" >/dev/null 2>&1 ||
+		{ bad "http destroy name" "превью не подтвердило ВМ из provision"; return 1; }
+	hfollow destroy "$(jq -cn --arg v "$vid" '{vm_id:$v, confirmed:true}')"
+	[ "$iserr" = false ] && jq -e --arg v "$vid" '
+		(.status == "ok" or .status == "already_deleted") and .deleted_vm == $v and .cleanup_pending != true' "$tmp/r.json" >/dev/null 2>&1 &&
+		ok "http destroy name" "$(j -r .status), вызовов $hcalls" ||
+		{ bad "http destroy name" "isError $iserr, $(j -r '.reason // "-"')"; return 1; }
+}
+
 # MCP по stdio (deploy_plan → deploy_apply → deploy → destroy) и по HTTP
-# (provision → destroy), гейт подтверждения на обоих. По stdio каждый вызов —
-# свой сеанс (mcp_stdio.sh) в пределе MCP_LIMIT: deploy_apply и deploy по
+# (provision → destroy), гейт подтверждения на обоих. deploy_apply и deploy по
 # MCP не ждут ВМ дольше ~45 с (D69, H14) — ответ creating или deploying со
 # следующим шагом, area следует ему до готовности (mcp_follow), как агент.
 area_mcp() {
@@ -2445,25 +2581,10 @@ area_mcp() {
 	[ -n "$zid" ] || { bad "зона $ZONE" "не найдена"; return 1; }
 	mkdir -p "$tmp/mcp" && cd "$tmp/mcp"
 	printf 'services:\n  web:\n    image: nginx:alpine\n    ports:\n      - "%s:80"\n' "$MCP_PORT" >docker-compose.yml
-	# Ответ инструмента — в $tmp/r.json (его читает j), isError — в $iserr.
 	# План deploy_plan живёт в файле каталога — следующий сеанс его видит,
 	# как у клиента после перезапуска.
 	local MCP_WORK=$tmp MCP_TOOLSETS='' MCP_SESSION_LIMIT=$((MCP_LIMIT + 30))
 	export MCP_WORK MCP_TOOLSETS MCP_SESSION_LIMIT
-	stdio() {
-		mcp_call "$@"
-		iserr=$MCP_ISERR
-		[ "$MCP_TOOK" -le "$MCP_LIMIT" ] || bad "stdio $1: предел вызова" "сеанс $MCP_TOOK с — дольше $MCP_LIMIT с (D69)"
-	}
-	# follow ИМЯ АРГУМЕНТЫ — вызов и повторы по next_tool до ответа не в
-	# работе; каждый сеанс в пределе, следующий шаг — тот же инструмент.
-	follow() {
-		mcp_follow "$1" "$2" "$MCP_FOLLOW_MAX"
-		iserr=$MCP_ISERR
-		echo "stdio $1: вызовов $MCP_CALLS, самый долгий сеанс $MCP_MAXTOOK с, итог $MCP_FOLLOW, status $(j -r '.status // "-"')"
-		[ "$MCP_MAXTOOK" -le "$MCP_LIMIT" ] || bad "stdio $1: предел вызова" "сеанс $MCP_MAXTOOK с — дольше $MCP_LIMIT с (D69)"
-		[ "$MCP_FOLLOW" = "done" ] || bad "stdio $1: следующий шаг" "$MCP_FOLLOW после $MCP_CALLS вызовов: $(j -c '{status, next_tool}' | redact)"
-	}
 	stdio deploy_plan "$(jq -cn --arg n "$vm" --arg z "$ZONE" --arg i "$IMAGE" --arg f "$FLAVOR" --argjson p "$MCP_PORT" \
 		'{mode:"manual", name:$n, product:"evo-e2e", zone:$z, image:$i, flavor:$f, compose_file:"docker-compose.yml", ports:[$p]}')"
 	local plan
@@ -2476,8 +2597,7 @@ area_mcp() {
 	ip=$(j -r '.public_ip // empty')
 	mask "$vid" "$ip"
 	[ "$iserr" = false ] && safe_id "$vid" && [ "$(j -r .status)" != creating ] && ok "stdio deploy_apply" "status $(j -r .status), вызовов $MCP_CALLS" && cov deploy_apply || { bad "stdio deploy_apply" "isError $iserr, $(j -r '.reason // .error // empty' | redact | cut -c1-200)"; return 1; }
-	follow deploy "$(jq -cn --arg r "$zid" --arg i "$IMAGE" --arg f "$FLAVOR" '{confirmed:true, region:$r, image:$i, flavor:$f}')"
-	if [ "$iserr" = false ] && [ "$(j -r .status)" = ok ]; then
+	if mcp_deploy "$vid" "$zid" && [ "$(j -r .status)" = ok ]; then
 		cov deploy
 		ip=${ip:-$(evo tools call vm_get --arg vm_id="$vid" --json | jq -r '.public_ip // empty')}
 		public_ip "$ip" || { bad "stdio deploy" "недопустимый адрес ВМ"; return 1; }
@@ -2560,13 +2680,7 @@ area_mcp() {
 		done
 	}
 	local hvm="$prefix-http"
-	hcall provision "$(jq -cn --arg n "$hvm" --arg r "$zid" --arg i "$IMAGE" --arg f "$FLAVOR" '{name:$n, region:$r, image:$i, flavor:$f}')"
-	[ "$(j -r .status)" = confirmation_required ] && [ -z "$(lst vm "$hvm")" ] && ok "http provision без confirmed" "confirmation_required, ВМ нет" || bad "http provision без confirmed" "status $(j -r .status)"
-	hfollow provision "$(jq -cn --arg n "$hvm" --arg r "$zid" --arg i "$IMAGE" --arg f "$FLAVOR" '{name:$n, region:$r, image:$i, flavor:$f, confirmed:true}')"
-	mask "$(j -r '.vm_id // empty')" "$(j -r '.vm_ip // empty')"
-	[ "$iserr" = false ] && [ "$(j -r .status)" = ok ] && ok "http provision" "ВМ создана, вызовов $hcalls" && cov provision || bad "http provision" "isError $iserr, $(j -r '.reason // "-"'): $(j -r '.error // empty' | redact | cut -c1-200)"
-	hfollow destroy "$(jq -cn --arg n "$hvm" '{name:$n, confirmed:true}')"
-	[ "$iserr" = false ] && ok "http destroy name" "$(j -r .status), вызовов $hcalls" || bad "http destroy name" "isError $iserr, $(j -r '.reason // "-"')"
+	mcp_http_vm "$hvm" "$zid" || { kill "$http_pid" 2>/dev/null || true; return 1; }
 	if poll 600 20 gone vm "$hvm"; then ok "http: ВМ удалена" ""; else bad "http: ВМ удалена" "в vm_list через 10 мин"; fi
 	kill "$http_pid" 2>/dev/null || true
 
