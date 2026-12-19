@@ -429,6 +429,115 @@ type ifaceRTFunc func(*http.Request) (*http.Response, error)
 
 func (f ifaceRTFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestListInterfaces_FilteredWindows(t *testing.T) {
+	type reply struct {
+		offset string
+		body   string
+	}
+	rows := func(first, count int) string {
+		items := make([]string, count)
+		for i := range items {
+			items[i] = fmt.Sprintf(`{"id":"00000000-0000-4000-8000-%012d","security_groups":[]}`, first+i)
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+	page := func(offset, limit, total, first, count int) reply {
+		return reply{fmt.Sprint(offset), fmt.Sprintf(`{"offset":%d,"limit":%d,"total":%d,"items":%s}`, offset, limit, total, rows(first, count))}
+	}
+	first := page(0, 100, 123, 1, 94)
+	single := page(0, 100, 5, 1, 1)
+	for _, tc := range []struct {
+		name    string
+		replies []reply
+		want    int // -1 means no partial result and API_ERROR
+	}{
+		{"one window", []reply{page(0, 100, 23, 1, 17), page(23, 100, 23, 0, 0)}, 17},
+		{"two windows", []reply{first, page(100, 100, 123, 95, 21), page(123, 100, 123, 0, 0)}, 115},
+		{"server caps limit", []reply{page(0, 50, 55, 1, 48), page(50, 50, 55, 49, 5), page(55, 50, 55, 0, 0)}, 53},
+		{"all rows visible", []reply{page(0, 100, 5, 1, 5)}, 5},
+		{"empty before total", []reply{page(0, 100, 5, 0, 0)}, -1},
+		{"empty second window", []reply{first, page(100, 100, 123, 0, 0)}, -1},
+		{"repeated whole page", []reply{page(0, 100, 150, 1, 100), page(100, 100, 150, 1, 100)}, -1},
+		{"repeated visible rows", []reply{first, page(100, 100, 123, 1, 21)}, -1},
+		{"partial overlap", []reply{first, page(100, 100, 123, 94, 21)}, -1},
+		{"total changed", []reply{first, page(100, 100, 124, 95, 21)}, -1},
+		{"wrong offset", []reply{first, {"100", page(94, 100, 123, 95, 21).body}}, -1},
+		{"missing total", []reply{first, {"100", `{"offset":100,"limit":100,"items":` + rows(95, 1) + `}`}}, -1},
+		{"missing offset", []reply{first, {"100", `{"total":123,"limit":100,"items":` + rows(95, 1) + `}`}}, -1},
+		{"missing limit", []reply{first, {"100", `{"total":123,"offset":100,"items":` + rows(95, 1) + `}`}}, -1},
+		{"more rows than limit", []reply{page(0, 1, 2, 1, 2)}, -1},
+		{"unconfirmed window", []reply{{"0", `{"items":` + rows(1, 1) + `,"total":5}`}, {"1", `{"items":[],"total":5}`}}, -1},
+		{"rows beyond total", []reply{single, page(5, 100, 5, 2, 1)}, -1},
+		{"total changed at boundary", []reply{single, page(5, 100, 6, 0, 0)}, -1},
+		{"error at boundary", []reply{single, {"5", `{"items":[],"offset":5,"limit":100,"total":5,"error":"unavailable"}`}}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {
+				q := req.URL.Query()
+				offset := q.Get("offset")
+				if offset == "" {
+					offset = "0"
+				}
+				if calls >= len(tc.replies) || offset != tc.replies[calls].offset || q.Get("limit") != "100" || q.Get("project_id") != "project" {
+					t.Fatalf("unexpected request %d: %s", calls+1, req.URL)
+				}
+				body := tc.replies[calls].body
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}, "https://compute.api.cloud.ru")
+			got, err := a.ListInterfaces(t.Context(), "project")
+			if calls != len(tc.replies) {
+				t.Fatalf("read %d of %d pages: %v", calls, len(tc.replies), err)
+			}
+			if tc.want < 0 {
+				if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError || !IsIncompleteList(err) {
+					t.Fatalf("got %d rows, %v, want nil and incomplete list API_ERROR", len(got), err)
+				}
+				return
+			}
+			if err != nil || len(got) != tc.want {
+				t.Fatalf("got %d rows, %v, want %d", len(got), err, tc.want)
+			}
+			for i, in := range got {
+				if in.ID != fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1) {
+					t.Fatalf("unexpected interface %d: %s", i, in.ID)
+				}
+			}
+		})
+	}
+}
+
+func TestListInterfaces_InvalidLimit(t *testing.T) {
+	for _, limit := range []string{`null`, `-1`, `0`, `101`, `1.5`, `"100"`, `100,"Limit":100`} {
+		srv, a := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"items":[],"offset":0,"total":0,"limit":%s}`, limit)
+		})
+		got, err := a.ListInterfaces(t.Context(), "project")
+		srv.Close()
+		if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Errorf("limit=%s: got %d rows, %v, want nil and API_ERROR", limit, len(got), err)
+		}
+	}
+}
+
+func TestSecurityGroups_ExplicitLimitStillRequiresAllRows(t *testing.T) {
+	srv, a := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") == "" {
+			io.WriteString(w, `{"items":[{"id":"group"}],"limit":100,"offset":0,"total":5}`)
+			return
+		}
+		if offset := r.URL.Query().Get("offset"); offset != "1" {
+			t.Errorf("offset=%q, want 1", offset)
+		}
+		io.WriteString(w, `{"items":[],"limit":100,"offset":1,"total":5}`)
+	})
+	defer srv.Close()
+	if got, err := a.ListSecurityGroups(t.Context(), "project"); got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+		t.Errorf("got %d groups, %v, want nil and API_ERROR", len(got), err)
+	}
+}
+
 func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 	t.Run("paginates all pages", func(t *testing.T) {
 		a := NewCloudRuAdapter(&http.Client{Transport: ifaceRTFunc(func(req *http.Request) (*http.Response, error) {

@@ -736,7 +736,6 @@ func isUUID(s string) bool { return projectscope.IsUUID(s) }
 // retry adopts. note goes first in the answer's note.
 func finishApply(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vm *provision.VM, start time.Time, pollTimeout time.Duration, opts ApplyOptions, until time.Time, show *Progress, note string) (*ApplyResult, error) {
 	interval := opts.PollInterval
-	refreshAuth := opts.RefreshAuth
 	cli := opts.CLI
 	// Cancelled from here on (the MCP client went away or cancelled the
 	// call): the VM exists and is billed. The result names it, so the
@@ -878,7 +877,7 @@ poll:
 
 	// --- Floating IP ---
 	var lostFIP state.LostFloatingIP
-	fipRes := ensureFloatingIP(ctx, cloud, plan, vm.ID, &lostFIP, refreshAuth, opts)
+	fipRes := ensureFloatingIP(ctx, cloud, plan, vm.ID, &lostFIP, &fipWait{until: until, show: show}, opts)
 	ip := fipRes.ip
 	var lostName string
 	if lostFIP.ID == "" {
@@ -961,6 +960,14 @@ poll:
 		}, nil
 	}
 
+	// The VM is running, but the call ran out of time while the address
+	// was still attaching. Keep the same VM and address for the next call.
+	vmStatus = ""
+	if fipRes.pendingState != "" && !until.IsZero() && !fipRes.conflict {
+		status, vmStatus = "creating", status
+		fipRes.retryable = true
+	}
+
 	// --- Wait until SSH (port 22) is actually reachable, so the agent's very
 	// first ssh attempt succeeds instead of hitting a boot-time timeout (which
 	// has been misread as a "security group blocks 22" problem). Bounded so the
@@ -1004,6 +1011,7 @@ poll:
 	return &ApplyResult{
 		FIPConfirmed:         fipRes.verified,
 		FIPRetryable:         fipRes.retryable,
+		VMStatus:             vmStatus,
 		VMID:                 vm.ID,
 		Status:               status,
 		PublicIP:             ip,
@@ -1022,8 +1030,8 @@ poll:
 	}, nil
 }
 
-// FIPLookupInterval is the pause between the looks for the floating IP a
-// cut create may have made (floatingip.Reserve). Tests (here and in the
+// FIPLookupInterval spaces reads during reservation recovery and while
+// waiting for the attachment to finish. Tests (here and in the
 // packages that drive deploy_apply) shorten it: a literal second made a
 // case of the fault matrix wait two of them («Процесс · 1.9 (3)», #1759).
 var FIPLookupInterval = time.Second
@@ -1307,11 +1315,11 @@ func attachedFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Pla
 		return recorded
 	}
 	attachedIP, ok := confirmedFIPAddress(primary.FloatingIP.IPAddress)
-	if !ok || (plan.RecordedVMIP != "" && attachedIP != plan.RecordedVMIP) {
+	if !ok || (plan.RecordedVMIP != "" && attachedIP != plan.RecordedVMIP) || interfaceFIPError(primary, vmID, plan.PlanID, false) != nil {
 		return recorded
 	}
 	f, err := getFIP(attachedID)
-	if err != nil || !verifyFIPCard(f, attachedID, plan.RecordedVMIP, vmID, ifaceID, attachedIP, primary.FloatingIP.EffectiveState(), plan.PlanID, false, "").verified {
+	if err != nil || !verifyFIPCard(f, attachedID, plan.RecordedVMIP, vmID, ifaceID, attachedIP, primary.FloatingIP.EffectiveState(), plan.PlanID, false, false, "").verified {
 		return recorded
 	}
 	ownedID, ext := attachedFloatingIPOwnership(plan, vmID, ifaceID, attachedIP, attachedID, func(string) (*provision.FloatingIP, error) { return f, nil }, listFIPs)
@@ -1339,6 +1347,7 @@ func fipReadyForApplyBinding(f *provision.FloatingIP, expectedID, vmID string, b
 }
 
 type ensureFIPResult struct {
+	pendingState  string // only a consistent, still-in-progress binding
 	verified      bool
 	retryable     bool
 	ip            string
@@ -1526,7 +1535,25 @@ func fipUnconfirmedHint(planID, vmID string, cli bool) string {
 		"Проверьте list_floating_ips и повторите %s, когда привязка floating IP подтвердится, либо спросите человека перед удалением ВМ.", i18n.T(retryMCP, retryMCPRU))
 }
 
-func verifyFIPCard(f *provision.FloatingIP, expectedID, expectedIP, vmID, ifaceID, ifaceIP, ifaceState, planID string, cli bool, okNote string) ensureFIPResult {
+// A terminal state on the VM is sufficient to stop, even if the next
+// floating IP card would take the remainder of the call to arrive.
+func interfaceFIPError(in *provision.VMInterface, vmID, planID string, cli bool) error {
+	if in.FloatingIP == nil {
+		return nil
+	}
+	f := in.FloatingIP
+	st := f.EffectiveState()
+	if norm := strings.ToLower(st); norm == "detaching" || provision.DeletingState(norm) || norm == "available" || norm == "down" || strings.HasPrefix(norm, "error") {
+		return clierrors.New(clierrors.CodeAPIError,
+			i18n.Tf("floating IP %[1]s on VM %[2]s interface %[3]s is in state %[4]s",
+				"floating IP %[1]s на интерфейсе %[3]s ВМ %[2]s находится в состоянии %[4]s",
+				fipDisplayLabel(in.ResolvedFloatingIPID(), f.IPAddress), strconv.Quote(vmID), strconv.Quote(in.ID), strconv.Quote(st)),
+			fipUnconfirmedHint(planID, vmID, cli))
+	}
+	return nil
+}
+
+func verifyFIPCard(f *provision.FloatingIP, expectedID, expectedIP, vmID, ifaceID, ifaceIP, ifaceState, planID string, cli, justReserved bool, okNote string) ensureFIPResult {
 	if f == nil {
 		return ensureFIPResult{
 			fipID: expectedID,
@@ -1592,18 +1619,8 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, expectedIP, vmID, ifaceI
 		}
 	}
 	ifaceState = strings.TrimSpace(ifaceState)
-	if ifaceState == "detaching" || ifaceState == "deleting" || ifaceState == "available" || ifaceState == "down" || strings.HasPrefix(ifaceState, "error") {
-		return ensureFIPResult{
-			fipID: fipID,
-			fatalErr: clierrors.New(clierrors.CodeAPIError,
-				i18n.Tf("floating IP %[1]s on VM %[2]s interface %[3]s is in state %[4]s",
-					"floating IP %[1]s на интерфейсе %[3]s ВМ %[2]s находится в состоянии %[4]s",
-					fipDisplayLabel(fipID, f.IPAddress), strconv.Quote(vmID), strconv.Quote(ifaceID), strconv.Quote(ifaceState)),
-				fipUnconfirmedHint(planID, vmID, cli)),
-		}
-	}
-	st := f.EffectiveState()
-	if st == "detaching" || st == "deleting" || strings.HasPrefix(st, "error") {
+	st := strings.ToLower(f.EffectiveState())
+	if st == "detaching" || provision.DeletingState(st) || strings.HasPrefix(st, "error") {
 		return ensureFIPResult{
 			fipID: fipID,
 			fatalErr: clierrors.New(clierrors.CodeAPIError,
@@ -1613,18 +1630,24 @@ func verifyFIPCard(f *provision.FloatingIP, expectedID, expectedIP, vmID, ifaceI
 				fipUnconfirmedHint(planID, vmID, cli)),
 		}
 	}
-	if st == "creating" || st == "attaching" {
-		return ensureFIPResult{
-			fipID:    fipID,
-			verified: false,
-			note:     fipPendingNote(fipID, st, planID, vmID, cli),
-		}
+	// A reservation names the interface, but its card can initially
+	// contain only the ID or still show a free address. This is never
+	// evidence that an existing, unrelated address is being attached.
+	pending := ""
+	switch {
+	case st == "creating" || st == "attaching":
+		pending = st
+	case ifaceState == "creating" || ifaceState == "attaching":
+		pending = ifaceState
+	case justReserved && (st == "" || f.Available()):
+		pending = firstNonEmpty(st, "creating")
+	case justReserved && (st == "in_use" || st == "active") && (!f.Bound() || rawFIPAddr == ""):
+		pending = "attaching"
 	}
-	if ifaceState == "creating" || ifaceState == "attaching" {
+	if pending != "" {
 		return ensureFIPResult{
-			fipID:    fipID,
-			verified: false,
-			note:     fipPendingNote(fipID, ifaceState, planID, vmID, cli),
+			fipID: fipID, pendingState: pending,
+			note: fipPendingNote(fipID, pending, planID, vmID, cli),
 		}
 	}
 	if validIP, ok := confirmedFIPAddress(f.IPAddress); ok && f.ConfirmedOnVM(fipID, vmID, ifaceID) && (ifaceState == "" || ifaceState == "in_use" || ifaceState == "active") {
@@ -1682,9 +1705,92 @@ func noPrimaryInterfaceError(vmID, expectedFIPID, planID string, cli bool) error
 		hint)
 }
 
+// Keep the original primary and target interfaces pinned across polls.
+// The target may be a secondary interface for an existing address.
+func refreshedFIPInterface(detail *provision.VMDetail, f *provision.FloatingIP, vmID, primaryID, targetID, planID string, cli bool) (*provision.VMInterface, error) {
+	if err := floatingip.ValidateVMDetail(detail, vmID); err != nil {
+		return nil, err
+	}
+	if primary := detail.ExplicitPrimaryInterface(); primary == nil || primary.ID != primaryID {
+		return nil, noPrimaryInterfaceError(vmID, f.ID, planID, cli)
+	}
+	if _, gotID, missing := detail.PrimaryFloatingIPMismatch(f.ID, false); missing || gotID != "" || detail.ConflictingFloatingIPInterface() != nil {
+		return nil, floatingip.CardContradictionErr(f, vmID)
+	}
+	var target *provision.VMInterface
+	for i := range detail.Interfaces {
+		in := &detail.Interfaces[i]
+		matches := provision.SameFloatingIPID(in.ResolvedFloatingIPID(), f.ID)
+		if in.ID == targetID {
+			if target != nil || !matches && (in.FloatingIP != nil || in.FloatingIPID != "") {
+				return nil, floatingip.CardContradictionErr(f, vmID)
+			}
+			target = in
+		} else if matches {
+			return nil, floatingip.CardContradictionErr(f, vmID)
+		}
+	}
+	if target == nil {
+		return nil, floatingip.CardContradictionErr(f, vmID)
+	}
+	return target, interfaceFIPError(target, vmID, planID, cli)
+}
+
+// A nil wait requests one observation. With no call deadline, allow at
+// most 30 more checks and bound the reads themselves to 30 seconds.
+type fipWait struct {
+	until time.Time
+	show  *Progress
+}
+
+func (w *fipWait) poll(ctx context.Context, pending ensureFIPResult, immediate bool, read func(context.Context) ensureFIPResult) ensureFIPResult {
+	if w == nil || pending.pendingState == "" {
+		return pending
+	}
+	until := w.until
+	if until.IsZero() {
+		until = time.Now().Add(30 * time.Second)
+	}
+	readCtx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	interval := max(FIPLookupInterval, time.Millisecond)
+	delay := interval
+	if immediate {
+		delay = 0
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	var shown string
+	for n := 0; !w.until.IsZero() || n < 30; n++ {
+		if delay > 0 && shown != pending.pendingState {
+			shown = pending.pendingState
+			w.show.step(i18n.Tf("Waiting for the floating IP to attach (%s)…", "Жду привязки floating IP (%s)…", shown))
+		}
+		select {
+		case <-readCtx.Done():
+			return pending
+		case <-timer.C:
+		}
+		if readCtx.Err() != nil || !time.Now().Before(until) {
+			return pending
+		}
+		next := read(readCtx)
+		if readCtx.Err() != nil && (errors.Is(next.fatalErr, context.DeadlineExceeded) || errors.Is(next.fatalErr, context.Canceled)) {
+			return pending
+		}
+		if next.pendingState == "" {
+			return next
+		}
+		pending = next
+		delay = interval
+		timer.Reset(interval)
+	}
+	return pending
+}
+
 // ensureFloatingIP verifies the chosen address before SSH or opening ports.
 // lostMark records the attempt when a create received no answer.
-func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP, refreshAuth func(context.Context) error, applyOpts ...ApplyOptions) (result ensureFIPResult) {
+func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan, vmID string, lostMark *state.LostFloatingIP, wait *fipWait, applyOpts ...ApplyOptions) (result ensureFIPResult) {
 	var opts ApplyOptions
 	if len(applyOpts) > 0 {
 		opts = applyOpts[0]
@@ -1692,32 +1798,32 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	cli := opts.CLI
 	retryCLI, retryMCP := fipRetryCommands(plan.PlanID, vmID)
 	_, retryMCPRU := fipRetryCommandsRU(plan.PlanID, vmID)
-	retryAuthRead := func(err error) bool {
+	retryAuthRead := func(ctx context.Context, err error) bool {
 		if clierrors.Reason(err) != clierrors.CodeAuthExpired || ctx.Err() != nil {
 			return false
 		}
-		if refreshAuth != nil {
-			_ = refreshAuth(ctx)
+		if opts.RefreshAuth != nil {
+			_ = opts.RefreshAuth(ctx)
 		}
 		return true
 	}
-	getDetail := func() (*provision.VMDetail, error) {
+	getDetail := func(ctx context.Context) (*provision.VMDetail, error) {
 		d, err := cloud.GetVMDetail(ctx, vmID)
-		if err != nil && retryAuthRead(err) {
+		if err != nil && retryAuthRead(ctx, err) {
 			d, err = cloud.GetVMDetail(ctx, vmID)
 		}
 		return d, err
 	}
-	getFIP := func(id string) (*provision.FloatingIP, error) {
+	getFIP := func(ctx context.Context, id string) (*provision.FloatingIP, error) {
 		f, err := cloud.GetFloatingIP(ctx, id)
-		if err != nil && retryAuthRead(err) {
+		if err != nil && retryAuthRead(ctx, err) {
 			f, err = cloud.GetFloatingIP(ctx, id)
 		}
 		return f, err
 	}
 	listFIPs := func() ([]*provision.FloatingIP, error) {
 		list, err := cloud.ListFloatingIPs(ctx, plan.ProjectID)
-		if err != nil && retryAuthRead(err) {
+		if err != nil && retryAuthRead(ctx, err) {
 			list, err = cloud.ListFloatingIPs(ctx, plan.ProjectID)
 		}
 		return list, err
@@ -1725,6 +1831,13 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 
 	recordedFIPID := planRecordedFIPIDForVM(plan, vmID)
 	pendingFIPID := planPendingFIPIDForVM(plan, vmID)
+	// On a continuation the first reads of the VM and its saved address
+	// are already part of the wait. Keep a single observation for wait=false.
+	if plan.Network.FloatingIP && (recordedFIPID != "" || pendingFIPID != "") && wait != nil && time.Now().Before(wait.until) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, wait.until)
+		defer cancel()
+	}
 	expectedReuseID := ""
 	if expectsExistingFIP(plan.ExpectedFIPAction) {
 		expectedReuseID = plan.ExpectedFIPID
@@ -1741,7 +1854,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		if c, ok := cardCache[id]; ok {
 			return c.f, c.err
 		}
-		f, gerr := getFIP(id)
+		f, gerr := getFIP(ctx, id)
 		cardCache[id] = cachedCard{f: f, err: gerr}
 		return f, gerr
 	}
@@ -1780,7 +1893,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			result.external = true
 		}
 	}()
-	detail, err := getDetail()
+	detail, err := getDetail(ctx)
 	if err != nil {
 		return ensureFIPResult{
 			fipID: expectedFIPID,
@@ -1874,28 +1987,66 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	}
 
 	ifaceID := initialBinding.AttachInterfaceID()
+	// Only reads are repeated. Pin the original VM, interface and address
+	// throughout the wait, including after an ID-only create response.
+	verifyBinding := func(f *provision.FloatingIP, id, targetID, nestedIP, nestedState, okNote string, afterReserve func(string) ensureFIPResult) ensureFIPResult {
+		justReserved := afterReserve != nil && !fipReadyForApplyBinding(f, id, vmID, initialBinding)
+		check := func(card *provision.FloatingIP, ip, state string) ensureFIPResult {
+			if initialBinding.CardSelfContradicts(card, vmID) {
+				return ensureFIPResult{fipID: id, fatalErr: floatingip.CardContradictionErr(card, vmID)}
+			}
+			if card != nil && provision.SameFloatingIPID(card.ID, id) && initialBinding.CardBoundToOther(card, vmID) {
+				if afterReserve != nil {
+					return afterReserve(id)
+				}
+				if recordedFIPID != "" || pendingFIPID != "" {
+					return fipConflictResult(plan, vmID, id, false, opts.OnFIPConflict)
+				}
+			}
+			return verifyFIPCard(card, id, plan.RecordedVMIP, vmID, targetID, ip, state, plan.PlanID, cli, justReserved, okNote)
+		}
+		first := check(f, nestedIP, nestedState)
+		return wait.poll(ctx, first, justReserved, func(readCtx context.Context) ensureFIPResult {
+			updated, err := getDetail(readCtx)
+			if err != nil {
+				return ensureFIPResult{fipID: id, fatalErr: err}
+			}
+			in, err := refreshedFIPInterface(updated, f, vmID, ifaceID, targetID, plan.PlanID, cli)
+			if err != nil {
+				return ensureFIPResult{fipID: id, fatalErr: err}
+			}
+			var ip, state string
+			if in.FloatingIP != nil {
+				ip, state = in.FloatingIP.IPAddress, in.FloatingIP.EffectiveState()
+			}
+			if readCtx.Err() != nil {
+				return ensureFIPResult{fipID: id, fatalErr: readCtx.Err()}
+			}
+			card, err := getFIP(readCtx, id)
+			if err != nil {
+				return ensureFIPResult{fipID: id, fatalErr: err}
+			}
+			cardCache[id] = cachedCard{f: card}
+			return check(card, ip, state)
+		})
+	}
 	// Keep ownership independent of readiness. A verified external address
 	// remains external, and an unverified one can only be used to continue.
 	verifyExisting := func(f *provision.FloatingIP, id, boundIfaceID, nestedIP, nestedState string) ensureFIPResult {
-		if f != nil && initialBinding.CardSelfContradicts(f, vmID) {
-			return ensureFIPResult{fatalErr: floatingip.CardContradictionErr(f, vmID)}
+		res := verifyBinding(f, id, boundIfaceID, nestedIP, nestedState, i18n.T("public IP attached", "публичный IP подключён"), nil)
+		if res.conflict || res.fatalErr != nil {
+			return res
 		}
-		if (recordedFIPID != "" || pendingFIPID != "") && f != nil && provision.SameFloatingIPID(f.ID, id) && initialBinding.CardBoundToOther(f, vmID) {
-			return fipConflictResult(plan, vmID, id, false, opts.OnFIPConflict)
-		}
-		res := verifyFIPCard(f, id, plan.RecordedVMIP, vmID, boundIfaceID, nestedIP, nestedState, plan.PlanID, cli, i18n.T("public IP attached", "публичный IP подключён"))
 		if res.verified {
 			res.fipID, res.external = attachedFloatingIPOwnership(plan, vmID, boundIfaceID, res.ip, id, cachedGetFIP, cachedListFIPs)
 			res.observedFIPID = externalObsID(id, res.external)
 		} else {
 			res.fipID, res.pendingFIPID, res.external = pendingFIPOwnership(plan, vmID, boundIfaceID, id, cachedGetFIP, cachedListFIPs)
 			res.conflict = plan.RecordedFIPConflict
-			if res.fatalErr == nil {
-				res.localizedErr = res.note
-				res.retryable = len(plan.LostFIPs) > 0
-				if recordedFIPID != "" && !plan.RecordedFIPOwned && !planHasExplicitForeignFIP(plan, vmID, recordedFIPID) {
-					res.fipID, res.pendingFIPID, res.external, res.retryable = recordedFIPID, "", true, true
-				}
+			res.localizedErr = res.note
+			res.retryable = len(plan.LostFIPs) > 0
+			if recordedFIPID != "" && !plan.RecordedFIPOwned && !planHasExplicitForeignFIP(plan, vmID, recordedFIPID) {
+				res.fipID, res.pendingFIPID, res.external, res.retryable = recordedFIPID, "", true, true
 			}
 		}
 		return res
@@ -1922,6 +2073,9 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 	}
 	if trackID != "" {
 		observedID = trackID
+		if err := interfaceFIPError(target, vmID, plan.PlanID, cli); err != nil {
+			return ensureFIPResult{fipID: trackID, fatalErr: err}
+		}
 		f, gerr := cachedGetFIP(trackID)
 		if gerr != nil {
 			if floatingip.ServiceNotFound(gerr) && attachedID == "" {
@@ -1949,7 +2103,7 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 				// read may confirm the intended address and its attachment.
 				_, _ = cloud.AttachFloatingIP(ctx, f.ID, plan.ProjectID, ifaceID, firstNonEmpty(f.Name, FloatingIPName(plan)))
 				if ctx.Err() == nil {
-					f, gerr = getFIP(trackID)
+					f, gerr = getFIP(ctx, trackID)
 					cardCache[trackID] = cachedCard{f: f, err: gerr}
 					if gerr != nil {
 						f = nil
@@ -2062,19 +2216,17 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			}
 
 			if anyBound != nil {
+				observedID = anyBound.ID
 				return verifyExisting(anyBound, anyBound.ID, firstNonEmpty(anyBound.BoundInterfaceID(), ifaceID), "", "")
 			}
 		}
 	}
 	if x != nil {
-		if initialBinding.CardSelfContradicts(x, vmID) {
-			ambErr := floatingip.CardContradictionErr(x, vmID)
-			return ensureFIPResult{fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
-		}
-		res := verifyFIPCard(x, x.ID, plan.RecordedVMIP, vmID, ifaceID, "", "", plan.PlanID, cli,
+		res := verifyBinding(x, x.ID, ifaceID, "", "",
 			i18n.T("public IP attached (matched the requested floating IP)",
-				"публичный IP подключён (подтверждён запрошенный floating IP)"))
+				"публичный IP подключён (подтверждён запрошенный floating IP)"), nil)
 		res.retryable = !res.verified && res.fatalErr == nil
+		res.localizedErr = res.note
 		return res
 	}
 	if plan.DisallowCreateFIP {
@@ -2162,10 +2314,6 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 		return ensureFIPResult{persistErr: e, note: msg, localizedErr: msg}
 	}
 	if e == nil && f != nil && f.ID != "" {
-		if initialBinding.CardSelfContradicts(f, vmID) {
-			ambErr := floatingip.CardContradictionErr(f, vmID)
-			return ensureFIPResult{fipID: f.ID, fatalErr: ambErr, note: ambErr.Error(), localizedErr: ambErr.Error()}
-		}
 		postReserveConflict := func(id string) ensureFIPResult {
 			if opts.OnFIPConflict != nil {
 				if perr := opts.OnFIPConflict(vmID, id, true); perr != nil {
@@ -2185,47 +2333,15 @@ func ensureFloatingIP(ctx context.Context, cloud provision.CloudAPI, plan *Plan,
 			return ensureFIPResult{fipID: id, conflict: true, note: msg, localizedErr: msg}
 		}
 
-		if initialBinding.CardBoundToOther(f, vmID) {
-			return postReserveConflict(f.ID)
-		}
-		id := f.ID
-		nestedIP, nestedState := "", ""
-		// A reserve may return only the ID. Recheck that exact address and
-		// reject inconsistent VM or interface data before touching the SG.
-		if !fipReadyForApplyBinding(f, id, vmID, initialBinding) {
-			updated, derr := getDetail()
-			if provision.IsVMIDMismatch(derr) {
-				return ensureFIPResult{fipID: id, fatalErr: derr}
-			}
-			if derr == nil && updated != nil {
-				if verr := floatingip.ValidateVMDetail(updated, vmID); verr != nil {
-					return ensureFIPResult{fipID: id, fatalErr: verr}
-				}
-				in := updated.ExplicitPrimaryInterface()
-				if in == nil || in.ID != ifaceID {
-					return ensureFIPResult{fipID: id, fatalErr: noPrimaryInterfaceError(vmID, id, plan.PlanID, cli)}
-				}
-				if _, gotID, missing := updated.PrimaryFloatingIPMismatch(id, false); missing || gotID != "" || updated.ConflictingFloatingIPInterface() != nil {
-					return ensureFIPResult{fipID: id, fatalErr: floatingip.CardContradictionErr(f, vmID)}
-				}
-				if in.FloatingIP != nil {
-					nestedIP, nestedState = in.FloatingIP.IPAddress, in.FloatingIP.EffectiveState()
-				}
-			}
-			if cur, gerr := getFIP(id); gerr == nil && cur != nil {
-				if initialBinding.CardSelfContradicts(cur, vmID) {
-					return ensureFIPResult{fipID: id, fatalErr: floatingip.CardContradictionErr(cur, vmID)}
-				}
-				if provision.SameFloatingIPID(cur.ID, id) && initialBinding.CardBoundToOther(cur, vmID) {
-					return postReserveConflict(id)
-				}
-				f = cur
-			}
-		}
-		res := verifyFIPCard(f, id, plan.RecordedVMIP, vmID, ifaceID, nestedIP, nestedState, plan.PlanID, cli,
-			i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)"))
+		res := verifyBinding(f, f.ID, ifaceID, "", "",
+			i18n.T("public IP attached (created a new floating IP)", "публичный IP подключён (создан новый floating IP)"), postReserveConflict)
 		if !res.verified {
 			res.localizedErr = res.note
+		}
+		// Once the local wait is exhausted, a still-free address is a
+		// failed attachment. Only a call deadline allows continuation.
+		if res.pendingState == "available" && (wait == nil || wait.until.IsZero()) {
+			res.fatalErr = clierrors.New(clierrors.CodeAPIError, res.note, fipUnconfirmedHint(plan.PlanID, vmID, cli))
 		}
 		return res
 	}

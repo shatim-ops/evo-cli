@@ -2964,13 +2964,18 @@ func (s *Registry) applyDeployPlan(ctx context.Context, eng *engine.Engine, plan
 		// Cut by the call's budget or wait=false: not an error, the state
 		// so far and the plan to repeat, which finishes the VM (D69).
 		nextText := deployApplyCreatingNext(planID, res.VMID, cli)
-		if !plan.Network.FloatingIP && isUUID(res.VMID) {
+		if res.VMStatus == "running" && res.FIPNote != "" && isUUID(res.VMID) {
+			nextText = res.FIPNote
+		} else if !plan.Network.FloatingIP && isUUID(res.VMID) {
 			nextText = i18n.Tf("The VM is still being created. Call deploy_apply again with next_args (plan_id %s, confirmed=true, vm_id): it adopts this VM (no second one), waits and finishes it (ports); if the VM is gone by then, it refuses and creates nothing. vm_get vm_id=%s shows its state.",
 				"ВМ ещё создаётся. Повторите evo deploy apply %s с --vm-id %[2]s: команда продолжит эту ВМ (вторую не создаст), дождётся её и доделает (порты); если ВМ к тому времени исчезнет — откажет и ничего не создаст. Состояние показывает evo vm get %[2]s.", planID, quoteCloud(res.VMID))
 		}
 		out := access.fields(map[string]any{"status": "creating", "vm_id": res.VMID, "vm_status": res.VMStatus, "plan_id": planID,
 			"elapsed_sec": res.ElapsedSec,
 			"next":        nextText})
+		if res.FloatingIPID != "" {
+			out["floating_ip_id"] = res.FloatingIPID
+		}
 		// The consent goes on for this VM and no other (continuedVM, D102).
 		if isUUID(res.VMID) {
 			nextStep(out, "deploy_apply", map[string]any{"plan_id": planID, "confirmed": true, continuedVMArg: res.VMID})

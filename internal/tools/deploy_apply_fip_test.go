@@ -2804,3 +2804,138 @@ func TestDeployApply_PostReserveConflictHint_CLIAndMCP_RUEN(t *testing.T) {
 		})
 	}
 }
+
+type asyncApplyCloud struct {
+	*faultCloud
+	reads          int
+	hold           bool
+	failure        string
+	fipID, ifaceID string
+}
+
+func (c *asyncApplyCloud) CreateFloatingIP(ctx context.Context, req provision.CreateFloatingIPRequest) (*provision.FloatingIP, error) {
+	f, err := c.faultCloud.CreateFloatingIP(ctx, req)
+	if err == nil {
+		c.fipID, c.ifaceID = f.ID, req.InterfaceID
+		f.State = "creating"
+	}
+	return f, err
+}
+
+func (c *asyncApplyCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+	f, err := c.faultCloud.GetFloatingIP(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	c.reads++
+	switch {
+	case c.reads == 1 || c.hold:
+		f.State, f.VM, f.Interface = "creating", nil, nil
+	case c.reads == 2:
+		f.State, f.VM, f.Interface = "attaching", nil, nil
+		switch c.failure {
+		case "error":
+			f.State = "error_attaching"
+		case "foreign":
+			f.VM = json.RawMessage(fmt.Sprintf(`{"id":%q}`, faultID(0xee)))
+		}
+	default:
+		f.Interface = json.RawMessage(fmt.Sprintf(`{"id":%q}`, c.ifaceID))
+	}
+	return f, nil
+}
+
+func TestDeployApply_WaitsForFloatingIPBinding(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resume=%t", resume), func(t *testing.T) {
+			c := &asyncApplyCloud{faultCloud: &faultCloud{}, hold: resume}
+			r, dir := faultToolsRegistryOver(t, c)
+			plan := withOwnerSSHKey(faultPlan())
+			plan.Ports = []int{80}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			oldDial := deployplan.DialSSH
+			t.Cleanup(func() { deployplan.DialSSH = oldDial })
+			dials := 0
+			deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+				dials++
+				if c.hold || c.reads < 3 {
+					t.Error("SSH before confirmed binding")
+				}
+				return nil
+			}
+			args := map[string]any{"plan_id": plan.PlanID, "confirmed": true}
+			if resume {
+				r.SetCallBudget(time.Second)
+				text, failed := r.handlers["deploy_apply"](t.Context(), args)
+				out := decode(t, text)
+				vmID, _ := out["vm_id"].(string)
+				args, _ = out["next_args"].(map[string]any)
+				if failed || out["status"] != "creating" || out["vm_status"] != "running" || out["next_tool"] != "deploy_apply" ||
+					vmID == "" || c.fipID == "" || out["floating_ip_id"] != c.fipID || args["vm_id"] != vmID || args["confirmed"] != true || args["plan_id"] != plan.PlanID {
+					t.Fatalf("expected continuation for the same VM and address: %s", text)
+				}
+				saved, err := deployplan.Load(dir, plan.PlanID)
+				if err != nil || saved.Continuation == nil || saved.Continuation.FloatingIPID != c.fipID || saved.Continuation.VMID != vmID {
+					t.Fatalf("missing continuation: %+v, %v", saved, err)
+				}
+				sf, err := state.Read(state.DefaultPath(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec := sf.FindDeployment(vmID)
+				if rec == nil || rec.FloatingIPID != c.fipID || !rec.FloatingIPUnconfirmed || !rec.FloatingIPOwned || rec.VMIP != "" || dials != 0 || strings.Contains(strings.Join(c.callLog(), ","), "AddSecurityGroupRule") {
+					t.Fatalf("unexpected pending state: %+v, dials=%d, calls=%v", rec, dials, c.callLog())
+				}
+				c.hold, c.reads = false, 0
+				r = faultToolsRegistryAt(t, c, dir)
+			}
+			r.SetCallBudget(2 * time.Second)
+			text, failed := r.handlers["deploy_apply"](t.Context(), args)
+			out := decode(t, text)
+			calls := strings.Join(c.callLog(), ",")
+			if failed || out["status"] != "running" || out["floating_ip_id"] != c.fipID || out["public_ip"] != faultIP(2) ||
+				!deployplan.Gone(dir, plan.PlanID) || dials != 1 || c.reads != 3 ||
+				strings.Count(calls, "CreateVM") != 1 || strings.Count(calls, "CreateFloatingIP") != 1 || strings.Count(calls, "AddSecurityGroupRule") != 1 {
+				t.Fatalf("expected one deployment after binding: %s, dials=%d reads=%d calls=%s", text, dials, c.reads, calls)
+			}
+		})
+	}
+}
+
+func TestDeployApply_RejectsFailedFloatingIPBinding(t *testing.T) {
+	old := deployplan.DialSSH
+	t.Cleanup(func() { deployplan.DialSSH = old })
+	deployplan.DialSSH = func(context.Context, string, time.Duration) error {
+		t.Error("SSH on an unconfirmed address")
+		return nil
+	}
+	for _, failure := range []string{"error", "foreign"} {
+		t.Run(failure, func(t *testing.T) {
+			c := &asyncApplyCloud{faultCloud: &faultCloud{}, failure: failure}
+			r, dir := faultToolsRegistryOver(t, c)
+			r.SetCallBudget(time.Second)
+			plan := withOwnerSSHKey(faultPlan())
+			plan.Ports = []int{80}
+			if err := deployplan.Save(dir, plan); err != nil {
+				t.Fatal(err)
+			}
+			text, failed := r.handlers["deploy_apply"](t.Context(), map[string]any{"plan_id": plan.PlanID, "confirmed": true})
+			out := decode(t, text)
+			calls := strings.Join(c.callLog(), ",")
+			if !failed || out["next_tool"] != nil || out["floating_ip_id"] != c.fipID || deployplan.Gone(dir, plan.PlanID) ||
+				c.reads != 2 || strings.Count(calls, "CreateFloatingIP") != 1 || strings.Contains(calls, "SecurityGroupRule") {
+				t.Fatalf("unsafe result after %s: %s reads=%d calls=%s", failure, text, c.reads, calls)
+			}
+			sf, err := state.Read(state.DefaultPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := sf.ActiveDeployment()
+			if rec == nil || rec.FloatingIPID != c.fipID || !rec.FloatingIPUnconfirmed || rec.FloatingIPConflict != (failure == "foreign") || rec.VMIP != "" {
+				t.Fatalf("unexpected state after %s: %+v", failure, rec)
+			}
+		})
+	}
+}

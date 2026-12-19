@@ -159,6 +159,8 @@ const (
 
 func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.Values, paged bool, shape listShape) ([]*T, error) {
 	complete := shape != listCompatible
+	interfaces := paged && path == interfacesPath
+	interfaceLimit := 0
 	var out []*T
 	seen := map[string]bool{}
 	offset := 0
@@ -212,8 +214,8 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			return nil, invalidListPage(path)
 		}
 		if envStatus == listEnvelopeOK && page.Items != nil {
-			if shape == listCompleteEnvelope {
-				if err := pager.RejectPageErrorFields(body, "items", "total", "offset"); err != nil {
+			if shape == listCompleteEnvelope || interfaces {
+				if err := pager.RejectPageErrorFields(body, "items", "total", "offset", "limit"); err != nil {
 					return nil, pager.Named(path, err)
 				}
 			}
@@ -230,12 +232,28 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				return nil, invalidListPage(path)
 			}
 			if hasTotal {
-				if totalVal < offset+len(page.Items) || expectedTotal >= 0 && expectedTotal != totalVal {
+				// For interfaces, check overflow after offsetPageEnd so even
+				// a repeated full page past the end reports NoNewItems.
+				if !interfaces && totalVal < offset+len(page.Items) || expectedTotal >= 0 && expectedTotal != totalVal {
 					return nil, invalidListPage(path)
 				}
 				expectedTotal = totalVal
 			} else if expectedTotal >= 0 {
 				return nil, invalidListPage(path)
+			}
+			if interfaces {
+				// Compute can hide service interfaces after applying LIMIT/OFFSET.
+				// Only trust raw windows explicitly reported from the first page.
+				limit, hasLimit, ok := parseOptionalNonNegInt(page.Limit)
+				if !ok || hasLimit && (limit == 0 || limit > listPageSize || len(page.Items) > limit) {
+					return nil, invalidListPage(path)
+				}
+				if offset == 0 && hasOffset && hasLimit && totalVal > 0 {
+					interfaceLimit = limit
+				}
+				if interfaceLimit > 0 && (!hasOffset || limit != interfaceLimit) {
+					return nil, invalidListPage(path)
+				}
 			}
 			fresh := 0
 			for i := range page.Items {
@@ -268,6 +286,19 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			done, err := offsetPageEnd(len(page.Items), fresh, len(out), offset, totalVal, listPageSize)
 			if err != nil {
 				return nil, pager.Named(path, err)
+			}
+			if interfaces && offset > totalVal {
+				return nil, invalidListPage(path)
+			}
+			if interfaceLimit > 0 && len(out) < totalVal {
+				// Skip the whole raw window. When fewer rows were visible than
+				// counted, confirm the boundary with an empty page at total.
+				// offsetPageEnd rejects empty pages before that boundary.
+				if len(page.Items) == 0 {
+					return out, nil
+				}
+				offset = min(offsetVal+interfaceLimit, totalVal)
+				continue
 			}
 			if done {
 				if expectedTotal >= 0 && len(out) != expectedTotal {
@@ -316,6 +347,7 @@ type listEnvelope[T any] struct {
 	Items  []*T            `json:"items"`
 	Total  json.RawMessage `json:"total"`
 	Offset json.RawMessage `json:"offset"`
+	Limit  json.RawMessage `json:"limit"`
 }
 
 type listEnvelopeStatus int
@@ -343,7 +375,7 @@ func completeListRequested(ctx context.Context) bool {
 }
 
 // decodeListEnvelope parses a top-level JSON list envelope object and rejects
-// duplicate or case-conflicting items/total/offset keys (such as "total" and
+// duplicate or case-conflicting pagination keys (such as "total" and
 // "Total" in the same object), which encoding/json would otherwise resolve
 // silently to the last value.
 func decodeListEnvelope[T any](body []byte) (listEnvelope[T], json.RawMessage, listEnvelopeStatus, error) {
@@ -398,6 +430,11 @@ func decodeListEnvelope[T any](body []byte) (listEnvelope[T], json.RawMessage, l
 			}
 			seenOffset = true
 			env.Offset = val
+		case strings.EqualFold(key, "limit"):
+			if env.Limit != nil {
+				return env, nil, listEnvelopeAmbiguous, nil
+			}
+			env.Limit = val
 		}
 	}
 	if _, err := dec.Token(); err != nil {
