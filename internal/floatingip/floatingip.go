@@ -978,13 +978,16 @@ func releaseVerified(ctx context.Context, cloud provision.CloudAPI, m state.Lost
 	if f.OnNATGateway() || !ReleasableOrOf(vmID)(*f) {
 		return conflictError{msg: i18n.Tf("could not confirm floating IP %q is free or belongs to this VM; its receipt was kept", "не удалось подтвердить, что floating IP %q свободен или принадлежит этой ВМ. Квитанция сохранена", m.Name)}
 	}
-	if !sameID(m.ID, keep) {
+	var gone bool
+	if sameID(m.ID, keep) {
+		gone, err = Gone(ctx, cloud, m.ID)
+	} else {
 		// If the reply is lost, the next destroy checks this receipt's ID first.
 		if err := cloud.DeleteFloatingIP(httpretry.Once(ctx), m.ID, m.ProjectID); err != nil && !NotFound(err) {
 			return err
 		}
+		gone, err = WaitGone(ctx, cloud, m.ID, httpretry.DefaultBackoff, nil)
 	}
-	gone, err := Gone(ctx, cloud, m.ID)
 	if err != nil {
 		return err
 	}

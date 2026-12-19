@@ -239,7 +239,8 @@ func TestDestroyLegacyPrimary_CheckpointAtFirstVMDelete(t *testing.T) {
 				var result struct {
 					Pending bool `json:"cleanup_pending"`
 				}
-				if failed || json.Unmarshal([]byte(text), &result) != nil || !result.Pending || confirmations != 1 || addressDeletes != 1 {
+				// The address stays visible through the immediate GET and all four retries.
+				if failed || json.Unmarshal([]byte(text), &result) != nil || !result.Pending || confirmations != 5 || addressDeletes != 1 {
 					t.Fatalf("intermediate cleanup: %s (address DELETEs %d, GETs %d)", text, addressDeletes, confirmations)
 				}
 				pending := intent.Pending(intentDir)
