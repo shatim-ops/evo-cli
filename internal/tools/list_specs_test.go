@@ -81,6 +81,7 @@ var enumSource = map[string]struct{ service, path, field string }{
 	"backup_list.state":         {"compute", "/api/v1/backups", "items[].state"},
 	"backup_list.resource_type": {"compute", "/api/v1/backups", "items[].resource.resource_type"},
 	"list_floating_ips.state":   {"compute", "/api/v1/floating-ips", "items[].state"},
+	"list_interfaces.state":     {"compute", "/api/v1/interfaces", "items[].state"},
 	"list_subnets.state":        {"compute", "/api/v1/subnets", "items[].state"},
 	"snat_list.status":          {"compute", "/api/v1/nat-gateways", "items[].state"},
 	"k8s_list.status":           {"mk8s", "/v3/clusters", "clusters[].status"},

@@ -50,14 +50,15 @@ https://github.com/cloud-ru/evo-cmcp/releases/latest (только HEAD-реди
 update_check: false в config.yaml; предупреждение, не ошибка).
 
 Код выхода 2 — сломаны настройки или ключ, 1 — не прошли только проверки
-связи.`),
+связи.`) + "\n\n" + destroyReviewHelp(),
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := &tools.Caller{Verbose: flagVerbose, Doctor: doctorLocal}
 			text, err := callEngineTool(cmd, "doctor", map[string]any{}, c)
 			var answer struct {
-				Checks []tools.DoctorCheck `json:"checks"`
-				OK     bool                `json:"ok"`
+				Checks         []tools.DoctorCheck `json:"checks"`
+				OK             bool                `json:"ok"`
+				AccessFileNote string              `json:"access_file_note,omitempty"`
 			}
 			if jerr := json.Unmarshal([]byte(text), &answer); jerr != nil {
 				return jerr
@@ -65,7 +66,11 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 			if p := cmdPrinter(cmd); p.IsJSON() {
 				// The checks and ok, as since v1.0: the error is the
 				// envelope in stderr.
-				if jerr := p.JSON(map[string]any{"checks": answer.Checks, "ok": answer.OK}); jerr != nil {
+				out := map[string]any{"checks": answer.Checks, "ok": answer.OK}
+				if answer.AccessFileNote != "" {
+					out["access_file_note"] = answer.AccessFileNote
+				}
+				if jerr := p.JSON(out); jerr != nil {
 					return jerr
 				}
 			} else {
@@ -74,6 +79,9 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 					rows[i] = []string{statusText(ch.Status), checkLabel(ch.Name), ch.Detail}
 				}
 				p.Table([]string{i18n.T("Status", "Статус"), i18n.T("Check", "Проверка"), i18n.T("Detail", "Подробности")}, rows)
+				if answer.AccessFileNote != "" {
+					fmt.Fprintln(p.Writer(), answer.AccessFileNote)
+				}
 			}
 			var ce *clerrors.CLIError
 			if stderrors.As(err, &ce) && ce.Code == clerrors.CodeAPIUnreachable {
@@ -90,20 +98,24 @@ update_check: false в config.yaml; предупреждение, не ошиб�
 // checkLabels are the names of doctor's checks in the human column, in the
 // CLI's language (D6; Astra's list #1835): the JSON keeps the machine name.
 var checkLabels = map[string][2]string{
-	"version":               {"version", "версия"},
-	"update":                {"update", "обновление"},
-	"config":                {"config", "настройки"},
-	"config dir":            {"config dir", "каталог настроек"},
-	"legacy config":         {"legacy config", "старые настройки"},
-	"other evo":             {"other evo", "другой evo"},
-	"credentials":           {"credentials", "ключ доступа"},
-	"key term":              {"key term", "срок ключа"},
-	"key roles":             {"key roles", "роли ключа"},
-	"key scope":             {"key scope", "область действия ключа"},
-	"pending operation":     {"pending operation", "незавершённая операция"},
-	"journal of changes":    {"journal of changes", "журнал изменений"},
-	"lost floating IP":      {"lost floating IP", "floating IP с неизвестным исходом создания"},
-	"foreign intent record": {"foreign intent record", "чужая запись намерения"},
+	"version":                {"version", "версия"},
+	"update":                 {"update", "обновление"},
+	"config":                 {"config", "настройки"},
+	"config dir":             {"config dir", "каталог настроек"},
+	"legacy config":          {"legacy config", "старые настройки"},
+	"other evo":              {"other evo", "другой evo"},
+	"credentials":            {"credentials", "ключ доступа"},
+	"key term":               {"key term", "срок ключа"},
+	"key roles":              {"key roles", "роли ключа"},
+	"key scope":              {"key scope", "область действия ключа"},
+	"VM access":              {"VM access", "файл доступа к ВМ"},
+	"pending operation":      {"pending operation", "незавершённая операция"},
+	"manual intent review":   {"manual intent review", "ручной разбор квитанций"},
+	"journal of changes":     {"journal of changes", "журнал изменений"},
+	"local journal":          {"local journal", "локальный журнал"},
+	"lost floating IP":       {"lost floating IP", "floating IP с неизвестным исходом создания"},
+	"pending deploy attempt": {"pending deploy attempt", "незавершённая попытка deploy"},
+	"foreign intent record":  {"foreign intent record", "чужая запись намерения"},
 }
 
 // checkLabel is the name of a check as the human column shows it: its
@@ -253,4 +265,9 @@ func statusText(s string) string {
 		return "пропуск"
 	}
 	return s
+}
+
+func destroyReviewHelp() string {
+	return i18n.T("Check retained addresses with 'evo vpc fips'. For a completed destroy with known address IDs, use 'evo intent close <id>' in a Unix terminal with the receipt ID from 'evo doctor'. This closes only the local review. The address may still be billed.",
+		"Проверьте сохранённые адреса через «evo vpc fips». Если destroy завершён и ID адресов известны, закройте локальный разбор в терминале Unix командой «evo intent close <id>» с ID квитанции из «evo doctor». Адрес может по-прежнему тарифицироваться.")
 }

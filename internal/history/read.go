@@ -6,12 +6,14 @@ package history
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -61,11 +63,41 @@ type Check func(l Line) bool
 // read twice — a pruning killed between keeping a live line and removing
 // its file — is one line.
 func ReadAll(dir string, check Check) (Journal, error) {
-	entries, err := os.ReadDir(dir)
+	return ReadSelected(dir, check, nil)
+}
+
+// ReadSelected silently omits records belonging to another project, including
+// malformed records with an identifiable owner. Anything that cannot be
+// attributed still counts as skipped, so a caller can decline to infer ownership.
+func ReadSelected(dir string, check Check, project func(string) bool) (Journal, error) {
+	return readSelected(dir, check, project, nil)
+}
+
+// ReadSelectedContext behaves like ReadSelected and stops early if ctx is
+// cancelled or its deadline expires, returning the context error so callers do
+// not mistake a partial scan for a complete journal.
+func ReadSelectedContext(ctx context.Context, dir string, check Check, project func(string) bool) (Journal, error) {
+	return readSelected(dir, check, project, ctx.Err)
+}
+
+func readSelected(dir string, check Check, project func(string) bool, aborted func() error) (Journal, error) {
+	if aborted != nil {
+		if err := aborted(); err != nil {
+			return Journal{}, err
+		}
+	}
+	info, err := os.Stat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Journal{}, nil
 		}
+		return Journal{}, err
+	}
+	if !info.IsDir() {
+		return Journal{}, &os.PathError{Op: "readdir", Path: dir, Err: syscall.ENOTDIR}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return Journal{}, err
 	}
 	var names []string
@@ -79,6 +111,11 @@ func ReadAll(dir string, check Check) (Journal, error) {
 	j := Journal{taken: map[string]bool{}, skipped: map[string]bool{}}
 	retired := RetiredThrough(dir)
 	for _, name := range names {
+		if aborted != nil {
+			if err := aborted(); err != nil {
+				return Journal{}, err
+			}
+		}
 		data, err := config.ReadFileNoFollow(filepath.Join(dir, name))
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -86,7 +123,9 @@ func ReadAll(dir string, check Check) (Journal, error) {
 			}
 			continue
 		}
-		j.read(data, fileCheck(name, retired, check))
+		if err := j.readLines(data, fileCheck(name, retired, check), project, aborted); err != nil {
+			return Journal{}, err
+		}
 	}
 	return j, nil
 }
@@ -133,13 +172,31 @@ func fileCheck(name, retired string, check Check) Check {
 	}
 }
 
-// read adds the lines of the file data.
-func (j *Journal) read(data []byte, check Check) {
-	for _, raw := range lines(data) {
+// readLines adds the lines of the file data, stopping early if aborted returns a non-nil error.
+func (j *Journal) readLines(data []byte, check Check, project func(string) bool, aborted func() error) error {
+	for i, raw := range lines(data) {
+		if aborted != nil && i&63 == 0 {
+			if err := aborted(); err != nil {
+				return err
+			}
+		}
 		if j.taken[string(raw)] {
 			continue
 		}
 		l, ok := parse(raw)
+		if project != nil {
+			if ok && !project(l.ProjectID) {
+				continue
+			}
+			if !ok {
+				var owner struct {
+					Project *string `json:"project_id"`
+				}
+				if len(raw) <= maxLine && json.Unmarshal(raw, &owner) == nil && owner.Project != nil && !project(*owner.Project) {
+					continue
+				}
+			}
+		}
 		if !ok || (check != nil && !check(l)) {
 			if !j.skipped[string(raw)] {
 				j.skipped[string(raw)] = true
@@ -150,6 +207,10 @@ func (j *Journal) read(data []byte, check Check) {
 		j.taken[string(raw)] = true
 		j.Lines = append(j.Lines, l)
 	}
+	if aborted != nil {
+		return aborted()
+	}
+	return nil
 }
 
 // parse is the line raw as a reader takes it, and whether it is one of
@@ -242,7 +303,7 @@ func wellFormed(l Line) bool {
 	if at, err := time.Parse(time.RFC3339, l.Time); err != nil || at.UTC().Format(time.RFC3339) != l.Time {
 		return false
 	}
-	texts := []string{l.Tool, l.Surface, l.ProjectID, l.Zone, l.Name, l.Target, l.Kind, l.Parent, l.ResourceID, l.Reason, l.OperationID, l.JobID, l.StateDir}
+	texts := []string{l.Tool, l.Surface, l.ProjectID, l.Zone, l.Name, l.Target, l.Kind, l.Parent, l.ResourceID, l.Reason, l.OperationID, l.JobID, l.StateDir, l.KeyFingerprint}
 	if l.Key != nil {
 		texts = append(texts, l.Key.ServiceAccountID, l.Key.KeyID)
 	}

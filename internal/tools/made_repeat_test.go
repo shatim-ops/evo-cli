@@ -25,6 +25,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/intent"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -41,7 +42,7 @@ func waitingRegistry(t *testing.T, api http.RoundTripper) *Registry {
 	httpretry.DefaultBase = api
 	t.Cleanup(func() { httpretry.DefaultBase = old })
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{Config: config.Config{ProjectID: raProject, KeyID: "k", Secret: "s"}, Auth: staticToken{}, Cloud: cloud,
@@ -94,9 +95,13 @@ func TestSubnetCreate_ARepeatAfterWaitingSendsNoSecondCreate(t *testing.T) {
 // natWaitAPI is compute's SNAT gateways with none listed: a POST is taken
 // (CREATING, an id) and counted, and the list shows it only once listed.
 type natWaitAPI struct {
-	mu     sync.Mutex
-	posts  int
-	listed bool
+	mu                   sync.Mutex
+	posts                int
+	listed               bool
+	readyOnPost          bool
+	listAfterPost        bool
+	onPost               func()
+	listedID, listedZone string
 }
 
 func (a *natWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -106,9 +111,20 @@ func (a *natWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch {
 	case r.URL.Path == "/api/v1/nat-gateways" && r.Method == http.MethodPost:
 		a.posts++
-		_, _ = io.WriteString(rec, `{"id":"00000000-0000-4000-8000-0000000000e2","name":"evo-n","status":"CREATING"}`)
-	case r.URL.Path == "/api/v1/nat-gateways" && a.listed:
-		_, _ = io.WriteString(rec, `{"items":[{"id":"00000000-0000-4000-8000-0000000000e2","name":"evo-n","status":"CREATED"}],"total":1}`)
+		if a.onPost != nil {
+			a.onPost()
+		}
+		status := "CREATING"
+		if a.readyOnPost {
+			status = "CREATED"
+		}
+		_ = json.NewEncoder(rec).Encode(map[string]any{"id": "00000000-0000-4000-8000-0000000000e2", "name": "evo-n", "status": status})
+	case r.URL.Path == "/api/v1/nat-gateways" && (a.listed || a.listAfterPost && a.posts > 0):
+		row := map[string]any{"id": firstNonEmptyStr(a.listedID, "00000000-0000-4000-8000-0000000000e2"), "name": "evo-n", "status": "CREATED", "nat_type": "Public sNAT", "availability_zone_id": firstNonEmptyStr(a.listedZone, receiptZone)}
+		_ = json.NewEncoder(rec).Encode(map[string]any{"items": []any{row}, "total": 1})
+	case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/nat-gateways/00000000-0000-4000-8000-0000000000e2":
+		a.listed, a.listAfterPost = false, false
+		rec.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/api/v1/nat-gateways":
 		_, _ = io.WriteString(rec, `{"items":[],"total":0}`)
 	default:
@@ -162,7 +178,8 @@ var finding01 = map[string]bool{"pg_create": true, "kafka_create": true, "redis_
 // whose answer no longer goes on fails it too.
 var madeRepeatCreates = map[string]bool{"pg_create": true, "kafka_create": true, "redis_create": true, "k8s_create": true,
 	"k8s_add_nodepool": true, "lb_create": true, "ar_create": true, "vpc_create": true, "tg_create": true, "pg_backup_create": true,
-	"subnet_create": true, "snat_create": true, "disk_create": true, "dns_zone_create": true}
+	"subnet_create": true, "snat_create": true, "disk_create": true, "dns_zone_create": true, "dns_record_create": true, "vpc_route_create": true,
+	"ca_deploy": true, "cert_issue_le": true, "image_create": true}
 
 // madeRepeatPending are the creates whose answer goes on, not yet in the
 // «Миграция» of D113, with the line of the plan that brings them there.
@@ -294,8 +311,9 @@ func TestSubnetCreate_ARepeatAfterTheResourceIsGoneCreatesAgain(t *testing.T) {
 	}
 }
 
-// «Риск», conclusion 268, 2: a file older than madeMaxAge is not read; it
-// goes, and the call is planned as any other.
+// Past madeMaxAge, when the direct list-by-id read confirms absence (count=0
+// past madeListGrace), the receipt is retired and the call proceeds as a new
+// create (D113).
 func TestSubnetCreate_AnOldFileOfACreateIsNotRead(t *testing.T) {
 	api := newSubnetAPI()
 	api.unlisted = true
@@ -353,9 +371,13 @@ func TestMadeEnded(t *testing.T) {
 		}
 	}
 	// A list that did not answer tells nothing of the resource: a done
-	// operation past the grace does not end the create («Риск», 405, У1).
+	// operation or NOT_FOUND operation past the grace does not end the create
+	// (D113).
 	if madeEnded(`{"id":"op-1","done":true}`, false, madeListGrace*2, true, false) {
 		t.Error("a done operation ends the create though the list was not read")
+	}
+	if madeEnded(`{"reason":"NOT_FOUND","error":"x"}`, true, madeListGrace*2, true, false) {
+		t.Error("a NOT_FOUND operation ends the create though the list was not read")
 	}
 	// done of a step that is no operation: no word of the resource
 	// («Риск», 405, У3).
@@ -388,7 +410,7 @@ func (a *dnsWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	switch {
 	case r.URL.Path == "/v1/publicZones" && r.Method == http.MethodPost:
 		a.posts++
-		_, _ = io.WriteString(rec, `{"id":"op-1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":false}`)
+		_, _ = io.WriteString(rec, `{"id":"00000000-0000-4000-8000-0000000000e1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":false}`)
 	case a.listFails && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "Zones"):
 		http.Error(rec, `{"message":"internal"}`, http.StatusInternalServerError)
 	case a.listed && r.URL.Path == "/v1/publicZones":
@@ -402,7 +424,7 @@ func (a *dnsWaitAPI) RoundTrip(r *http.Request) (*http.Response, error) {
 	case r.URL.Path == "/v1/privateZones":
 		_, _ = io.WriteString(rec, `{"zones":[{"id":"00000000-0000-4000-8000-0000000000f9","name":"other","domain":"other.example."}]}`)
 	case strings.HasPrefix(r.URL.Path, "/v1/operations/"):
-		_, _ = io.WriteString(rec, `{"id":"op-1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":`+strconv.FormatBool(a.done)+`}`)
+		_, _ = io.WriteString(rec, `{"id":"00000000-0000-4000-8000-0000000000e1","resourceId":"00000000-0000-4000-8000-0000000000f1","done":`+strconv.FormatBool(a.done)+`}`)
 	default:
 		http.Error(rec, `{"message":"not found"}`, 404)
 	}
@@ -489,12 +511,12 @@ func TestMade_ADeleteOfTheResourceTakesItsFileAway(t *testing.T) {
 	}
 }
 
-// A delete that answers already_deleted — a read found nothing — within
-// madeListGrace of the create is no word that the resource is gone: the
-// list lags, and the platform may still be making it. The file stays, and
-// the same create with consent sends no second POST — a second paid create
-// (A19-47; «Риск» on main 714cf7c8). Past the grace the empty read is an
-// answer, and the delete takes the file away.
+// A delete that answers already_deleted — a read found nothing — is no word
+// that an ongoing create operation has ended, even past madeListGrace: the
+// platform may still be making the resource. The receipt stays so a repeat of
+// the create with consent checks the operation and sends no second POST (0
+// extra POSTs). Once the operation is done and the resource is still absent
+// past the grace window, the repeat drops the receipt and creates anew.
 func TestMade_ARepeatAfterAlreadyDeletedInTheGraceSendsNoSecondCreate(t *testing.T) {
 	api := &dnsWaitAPI{}
 	r := waitingRegistry(t, api)
@@ -518,10 +540,28 @@ func TestMade_ARepeatAfterAlreadyDeletedInTheGraceSendsNoSecondCreate(t *testing
 	if api.posts != 1 || m["repeat_of"] == nil {
 		t.Errorf("the repeat after already_deleted within the grace: %d POSTs, want 1 and repeat_of: %s", api.posts, text)
 	}
+	// Past madeListGrace while the create operation is still unfinished:
+	// already_deleted must keep the receipt, and repeating the create must send
+	// 0 extra POSTs.
 	now = now.Add(madeListGrace)
-	callNamed(t, r, "dns_zone_delete", del)
-	if n := madeFiles(t, r); n != 0 {
-		t.Errorf("already_deleted past the grace keeps the file: %d files", n)
+	if m, text, _ := callNamed(t, r, "dns_zone_delete", del); m["status"] != "already_deleted" {
+		t.Fatalf("delete past grace: %s", text)
+	}
+	if n := madeFiles(t, r); n != 1 {
+		t.Fatalf("already_deleted past the grace removed the receipt of an unfinished create: %d files", n)
+	}
+	m, text, _ = callNamed(t, r, "dns_zone_create", args)
+	if api.posts != 1 || m["repeat_of"] == nil || madeFiles(t, r) != 1 {
+		t.Fatalf("repeat past grace while create is unfinished: %d POSTs, %d files, %s", api.posts, madeFiles(t, r), text)
+	}
+	// Once the operation completes and the zone is still absent past the grace
+	// window, the repeat retires the receipt and creates anew.
+	api.mu.Lock()
+	api.done = true
+	api.mu.Unlock()
+	m, text, _ = callNamed(t, r, "dns_zone_create", args)
+	if api.posts != 2 || m["repeat_of"] != nil {
+		t.Errorf("repeat after finished operation absent past grace: %d POSTs, want 2 and no repeat_of: %s", api.posts, text)
 	}
 }
 
@@ -545,7 +585,7 @@ func TestDNSZoneCreate_ARepeatWhoseListFailsSendsNoSecondCreate(t *testing.T) {
 	}
 }
 
-// forgetMadeOf takes away only the file of the resource a delete answered
+// forgetDeletedMade takes away only the file of the resource a delete answered
 // gone: not on a delete that failed, not the files of other ids, and no
 // file whose name is not of the form madeKey makes («Риск», conclusion
 // 405, У3).
@@ -556,7 +596,7 @@ func TestMade_ForgetTakesOnlyTheFileOfTheDeletedResource(t *testing.T) {
 		left         []string
 	}{
 		{"deleted", `{"status":"deleted"}`, []string{"odd", "other"}},
-		{"already deleted", `{"status":"already_deleted"}`, []string{"odd", "other"}},
+		{"already deleted", `{"status":"already_deleted"}`, []string{"gone", "odd", "other"}},
 		{"the delete failed", `{"status":"error","reason":"API_ERROR","error":"x"}`, []string{"gone", "odd", "other"}},
 		{"the delete goes on", `{"status":"deleting"}`, []string{"gone", "odd", "other"}},
 	} {
@@ -579,7 +619,7 @@ func TestMade_ForgetTakesOnlyTheFileOfTheDeletedResource(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			forgetMadeOf(root, "dns_zone_delete", map[string]any{"id": gone, "confirmed": true}, c.answer)
+			forgetDeletedMadeFor(root, intent.Intent{Tool: "dns_zone_delete"}, map[string]any{"id": gone, "confirmed": true}, c.answer, nil, nil)
 			var left []string
 			for k, f := range files {
 				if _, err := os.Stat(filepath.Join(dir, f)); err == nil {

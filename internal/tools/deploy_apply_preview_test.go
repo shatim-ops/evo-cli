@@ -28,7 +28,7 @@ import (
 func TestDeployApplyPreview_FromThePlan(t *testing.T) {
 	cloud := &faultCloud{}
 	r, dir := faultToolsRegistry(t, cloud)
-	plan := faultPlan()
+	plan := withOwnerSSHKey(faultPlan())
 	plan.Ports = []int{80}
 	plan.Cost = pricing.Estimate{Currency: "RUB", TotalMonthlyRub: 1308.16, TotalHourlyRub: 1.792, Source: pricing.SourceAPI}
 	if err := deployplan.Save(dir, plan); err != nil {

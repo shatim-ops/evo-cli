@@ -19,8 +19,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -41,6 +43,7 @@ func New(token, projectID, baseURL string) *Client {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
+	clierrors.RegisterProcessSecret(token)
 	return &Client{http: httpretry.NewClient(60 * time.Second), base: baseURL, token: token, projectID: projectID}
 }
 
@@ -135,20 +138,32 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 type APIError struct {
 	Status  int
 	Message string
+	cause   *clierrors.CloudError
 }
 
-func (e *APIError) Error() string { return fmt.Sprintf("dns API %d: %s", e.Status, e.Message) }
+func (e *APIError) cloud() error {
+	// A response can be inspected many times through errors.As. Reuse its
+	// sanitized body, but render and classify it in the current language.
+	if c := e.cause; c != nil && c.Service == "dns" && c.Status == e.Status && c.Body == e.Message {
+		return c.Classified()
+	}
+	return clierrors.Cloud("dns", e.Status, e.Message)
+}
+func (e *APIError) Error() string { return e.cloud().Error() }
+func (e *APIError) Unwrap() error { return e.cloud() }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			clean = clierrors.SanitizeCloudBodyWithExtra(e.Message, c.token)
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return &APIError{Status: status, Message: msg}
+	return &APIError{Status: status, Message: clean, cause: &clierrors.CloudError{Service: "dns", Status: status, Body: clean}}
 }
 
 // getList reads every page of a list: the answer carries nextPageToken
@@ -169,10 +184,10 @@ func (c *Client) getList(ctx context.Context, path string, query url.Values, fie
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(status, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
-		page, next, err := pager.ObjectPage[map[string]any](data, field, "nextPageToken")
+		page, next, err := pager.ObjectPageCtx[map[string]any](ctx, data, field, "nextPageToken", pager.PageFields{Token: "next_page_token"})
 		if err != nil {
 			return "", err
 		}
@@ -194,7 +209,7 @@ func (c *Client) getObject(ctx context.Context, path string) (map[string]any, er
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -203,18 +218,38 @@ func (c *Client) getObject(ctx context.Context, path string) (map[string]any, er
 	return out, nil
 }
 
+func (c *Client) sanitizeOperation(ctx context.Context, _ []byte, op *Operation) {
+	if op == nil || op.Error == nil {
+		return
+	}
+	if op.Error.Code == 0 && strings.TrimSpace(op.Error.Message) == "" {
+		return
+	}
+	extra := append([]string{c.token}, httpretry.ActiveSecretsFromContext(ctx)...)
+	if op.Error.Message != "" {
+		op.Error.Message = clierrors.SanitizeCloudBodyWithExtra(op.Error.Message, extra...)
+	}
+	if op.ID != "" {
+		op.ID = clierrors.SanitizeCloudIdentifier(op.ID, extra...)
+	}
+	if op.ResourceID != "" {
+		op.ResourceID = clierrors.SanitizeCloudIdentifier(op.ResourceID, extra...)
+	}
+}
+
 func (c *Client) doOperation(ctx context.Context, method, path string, body any) (*Operation, error) {
 	data, status, err := c.do(ctx, method, path, url.Values{}, body)
 	if err != nil {
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
 	}
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 
@@ -240,6 +275,11 @@ func (c *Client) CreateZone(ctx context.Context, visibility string, body map[str
 // DeleteZone deletes a zone by id (async).
 func (c *Client) DeleteZone(ctx context.Context, visibility, id string) (*Operation, error) {
 	return c.doOperation(ctx, http.MethodDelete, "/v1/"+zoneResource(visibility)+"/"+url.PathEscape(id), nil)
+}
+
+// SetPrivateZoneVPCs replaces only the VPC links. An empty array removes the last link.
+func (c *Client) SetPrivateZoneVPCs(ctx context.Context, zoneID string, vpcIDs []string) (*Operation, error) {
+	return c.doOperation(ctx, http.MethodPatch, "/v1/privateZones/"+url.PathEscape(zoneID), map[string]any{"linkedVpcIds": vpcIDs})
 }
 
 // ListServers lists the project's DNS servers of Evolution DNS: a private
@@ -294,11 +334,12 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*Operation, error
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, apiError(status, data)
+		return nil, c.apiError(status, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
 	}
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }

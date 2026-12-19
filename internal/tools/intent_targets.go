@@ -6,10 +6,16 @@ package tools
 
 import (
 	"context"
+	"errors"
+	"os"
 	"sort"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -36,7 +42,8 @@ func vmTarget(tool string) func(ctx context.Context, r *Registry, args map[strin
 		if err != nil {
 			return "", "", err
 		}
-		return "", "vm_id=" + vm.ID, nil
+		_, target := intentResource(tool, map[string]any{"vm_id": vm.ID})
+		return "", target, nil
 	}
 }
 
@@ -56,7 +63,7 @@ func vmSettled(tool string) func(ctx context.Context, r *Registry, args map[stri
 		if err != nil {
 			return outcomeAsk, err
 		}
-		vm, err := eng.Cloud.GetVMDetail(ctx, id)
+		vm, err := vmDetailForChange(ctx, eng, id)
 		switch {
 		case err != nil:
 			return outcomeAsk, err
@@ -80,7 +87,7 @@ func vmSettled(tool string) func(ctx context.Context, r *Registry, args map[stri
 // opened for it, so a refusal that sent nothing does not settle the record
 // of a cut call of the same arguments (R-101; «Риск · 1.9 (2)», check of
 // #1726).
-func groupTarget(arg string, valid func(args map[string]any) error) func(ctx context.Context, r *Registry, args map[string]any) (name, target string, err error) {
+func groupTarget(tool, arg string, valid func(args map[string]any) error) func(ctx context.Context, r *Registry, args map[string]any) (name, target string, err error) {
 	return func(ctx context.Context, r *Registry, args map[string]any) (string, string, error) {
 		ref := stringArg(args, arg)
 		if ref == "" {
@@ -97,7 +104,8 @@ func groupTarget(arg string, valid func(args map[string]any) error) func(ctx con
 		if err != nil {
 			return "", "", err
 		}
-		return "", arg + "=" + group.ID, nil
+		_, target := intentResource(tool, map[string]any{arg: group.ID})
+		return "", target, nil
 	}
 }
 
@@ -173,3 +181,197 @@ func partyFloatingIP(ctx context.Context, r *Registry, ref string) (string, erro
 	}
 	return fip.ID, nil
 }
+
+// CheckManualIntentScope uses the project and repeat rules of the exact tool.
+// In particular, a manual review cannot change the evidence for a network retry
+// or accept a receipt whose target form does not match the tool's rules.
+func CheckManualIntentScope(in intent.Intent, cfg config.Config) error {
+	if everySendIsAChange[in.Tool].observe != nil {
+		return errors.New(i18n.T("This receipt protects a network create from being repeated. Verify its target with the original key.", "Эта квитанция защищает от повторного создания сетевого ресурса. Проверьте цель исходным ключом."))
+	}
+	d, ok := decls[in.Tool]
+	// VM deletion can retain an address after the call has ended. Its
+	// receipt carries the exact project, VM and retained addresses. Never
+	// suppress an ongoing operation or a still unidentified address.
+	if ok && d.Delete.arg == continuedVMArg && in.FloatingIPRetained && in.Ended && !in.Held &&
+		in.Sent && in.Counts && !in.RetainedFloatingIPUnknown && len(in.RetainedFloatingIPIDs) != 0 &&
+		projectscope.IsNonZeroUUID(in.ProjectID) && projectscope.SameExactID(in.ProjectID, cfg.ProjectID) &&
+		validManualIntentTarget(in) && projectscope.IsNonZeroUUID(strings.TrimPrefix(in.Target, d.Delete.arg+"=")) {
+		valid := true
+		for _, id := range in.RetainedFloatingIPIDs {
+			if !projectscope.IsNonZeroUUID(id) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return nil
+		}
+	}
+	eng := &engine.Engine{Config: cfg}
+	if !ok || !d.Project || cfg.ProjectID == "" || len(targetArgs(in.Tool)) != 0 || projectOfCall(eng, in, nil) != cfg.ProjectID || !validManualIntentTarget(in) {
+		return errors.New(i18n.T("Cannot establish the project's scope and exact target of this operation.", "Не удалось установить область проекта и точную цель этой операции."))
+	}
+	return nil
+}
+
+func validManualIntentTarget(in intent.Intent) bool {
+	args := spelledArgs(in)
+	var wantName, wantTarget string
+	if rule := everySendIsAChange[in.Tool]; rule.target != nil {
+		var err error
+		wantName, wantTarget, err = rule.target(nil, nil, args)
+		if err != nil {
+			return false
+		}
+	} else {
+		wantName, wantTarget = intentResource(in.Tool, args)
+	}
+	if wantName != in.Name || wantTarget != in.Target {
+		return false
+	}
+	hasName := strings.TrimSpace(in.Name) != ""
+	hasTarget := false
+	if in.Target != "" {
+		arg, val, ok := strings.Cut(in.Target, "=")
+		if !ok || arg == "" || strings.TrimSpace(val) == "" {
+			return false
+		}
+		hasTarget = true
+	}
+	if _, ok := createNameOf(in.Tool); ok {
+		if !hasName {
+			return false
+		}
+		for _, set := range decls[in.Tool].RequiredOneOf {
+			if !requiredOneOfInIntent(in.Tool, set) {
+				continue
+			}
+			matched := false
+			for _, arg := range set {
+				if strings.TrimSpace(stringArg(args, arg)) != "" {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	}
+	if del, ok := deleteOf(in.Tool); ok {
+		for _, a := range decls[in.Tool].IDArgs {
+			if a.name == del.arg && a.why != whyProjectArg {
+				arg, _, _ := strings.Cut(in.Target, "=")
+				return !hasName && hasTarget && arg == del.arg
+			}
+		}
+		return del.arg == "name" && hasName && !hasTarget
+	}
+	if everySendIsAChange[in.Tool].target != nil {
+		return hasName || hasTarget
+	}
+	cli := decls[in.Tool].CLI
+	return hasName && !hasTarget && len(cli.Args) == 1 && cli.Args[0] == "name" && (cli.Verb == "start" || cli.Verb == "stop")
+}
+
+// requiredOneOfInIntent reports whether every argument of a RequiredOneOf set
+// is recorded in an intent record as a single string ID target (excluding
+// project_id and multi-value slice arguments), so manual scope checks can
+// enforce the tool's declared source requirement before prompting.
+func requiredOneOfInIntent(tool string, set []string) bool {
+	if len(set) == 0 {
+		return false
+	}
+	idArgs := map[string]bool{}
+	for _, a := range decls[tool].IDArgs {
+		if a.why != whyProjectArg && a.ids == nil {
+			idArgs[a.name] = true
+		}
+	}
+	for _, arg := range set {
+		if !idArgs[arg] {
+			return false
+		}
+	}
+	return true
+}
+
+// manualReviewClosed affects diagnostic output only. A failed read always
+// leaves the receipt visible. Cloud operations and history use the original.
+func manualReviewClosed(root string, in intent.Intent, eng *engine.Engine) bool {
+	if eng == nil || !intent.HasManualDecisions() || CheckManualIntentScope(in, eng.Config) != nil {
+		return false
+	}
+	owner := intent.ManualOwnerFromConfig(eng.Config)
+	if owner.Key == nil {
+		return false
+	}
+	snap, err := intent.PreviewManual(root, in.ID, eng.Config.Profile)
+	if err != nil {
+		return false
+	}
+	defer snap.Close()
+	if snap.Record.Tool != in.Tool || CheckManualIntentScope(snap.Record, eng.Config) != nil ||
+		!sameReceiptDirectory(in.Dir, snap.Record.Dir) || snap.Eligible(owner, eng.Config.ProjectID) != nil {
+		return false
+	}
+	closed, err := snap.Marked()
+	return err == nil && closed
+}
+
+// manualClosedSummary reports only the count of receipts dismissed via local
+// manual review, without revealing receipt IDs, resource names, or targets.
+func manualClosedSummary(n int, retained bool) string {
+	summary := i18n.Tf("closed manually: %d (cloud outcome unknown)",
+		"закрыто вручную: %d (облачный исход неизвестен)", n)
+	if retained {
+		summary += i18n.T(". A retained floating IP may still be billed.", ". Сохранённый плавающий IP может по-прежнему тарифицироваться.")
+	}
+	return summary
+}
+
+func sameReceiptDirectory(a, b string) bool {
+	x, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	y, err := os.Stat(b)
+	return err == nil && os.SameFile(x, y)
+}
+
+// DestroyReviewHint gives the CLI a command only for a receipt that would
+// pass the manual review checks with this owner and in this directory.
+func DestroyReviewHint(root string, eng *engine.Engine, in intent.Intent) string {
+	if eng == nil || decls[in.Tool].Delete.arg != continuedVMArg || !projectscope.SameExactID(in.ProjectID, eng.Config.ProjectID) ||
+		!in.SameMaker(eng.Maker(), makerFingerprint(eng)) || !sameReceiptDirectory(in.Dir, intent.Dir(root)) {
+		return ""
+	}
+	if in.Held {
+		return i18n.Tf("The destroy operation is still pending. Check 'evo vpc fips' and resume 'evo destroy' in the original directory. %q cannot close a running operation.",
+			"Операция с ВМ ещё выполняется. Проверьте «evo vpc fips» и продолжите «evo destroy» в исходном каталоге. Команда %q не закрывает выполняющуюся операцию.", manualReviewCommand("<id>"))
+	}
+	cfg := eng.Config
+	if !in.FloatingIPRetained || CheckManualIntentScope(in, cfg) != nil {
+		return ""
+	}
+	s, err := intent.PreviewManual(root, in.ID, cfg.Profile)
+	if err != nil {
+		return ""
+	}
+	defer s.Close()
+	if s.Record.Tool != in.Tool || CheckManualIntentScope(s.Record, cfg) != nil ||
+		!sameReceiptDirectory(in.Dir, s.Record.Dir) || s.Eligible(intent.ManualOwnerFromConfig(cfg), cfg.ProjectID) != nil {
+		return ""
+	}
+	if marked, err := s.Marked(); err != nil || marked {
+		return ""
+	}
+	// The receipt ID validated by PreviewManual is local hexadecimal text.
+	command := manualReviewCommand(s.Record.ID)
+	return i18n.Tf("Check the retained floating IP with 'evo vpc fips'. After verification, %q closes only the local review of destroy. The address may still be billed.",
+		"Проверьте сохранённый плавающий IP через «evo vpc fips». После проверки команда %q закроет только локальную квитанцию операции destroy. Адрес может по-прежнему тарифицироваться.", command)
+}
+
+func manualReviewCommand(id string) string { return "evo intent close " + id }

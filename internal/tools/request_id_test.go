@@ -9,18 +9,26 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/shatim-ops/evo-cli/internal/artifact"
+	"github.com/shatim-ops/evo-cli/internal/billing"
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/monitoring"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/s3"
+	"github.com/shatim-ops/evo-cli/internal/vpc"
 )
 
 // failingVPC answers every request for a VPC with status and an id of its
@@ -138,4 +146,375 @@ var requestIDNamed = regexp.MustCompile(` \(X-Request-Id [^()]*\)`)
 // the rest.
 func withoutRequestIDs(text string) string {
 	return requestIDNamed.ReplaceAllString(text, " (X-Request-Id …)")
+}
+
+func overflowGlobalSecretFIFOs() {
+	for i := 0; i < 1200; i++ {
+		clierrors.RegisterProcessSecret(fmt.Sprintf("tools-fifo-evict-long-%05d-xyz", i))
+	}
+	for i := 0; i < 128; i++ {
+		clierrors.RegisterProcessSecret(fmt.Sprintf("w%02x!", i%256))
+	}
+}
+
+func TestRequestID_MultiClientReflectedSecretsAfterFIFOOverflow(t *testing.T) {
+	t.Cleanup(overflowGlobalSecretFIFOs)
+	const (
+		safeUUID  = "4f1d2c3b-0000-4000-8000-00000000e3f4"
+		longToken = "qa-multiclient-tok-18b-prefix-88776655443322"
+	)
+	prefix18 := longToken[:18]
+
+	type serviceCall struct {
+		name string
+		call func(ctx context.Context, baseURL, token string) error
+	}
+	services := []serviceCall{
+		{
+			name: "vpc",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := vpc.New(token, addonProject, baseURL).ListVPCs(ctx)
+				return err
+			},
+		},
+		{
+			name: "billing",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := billing.New(token, "agr-1", baseURL, baseURL).Balance(ctx)
+				return err
+			},
+		},
+		{
+			name: "monitoring",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := monitoring.New(token, addonProject, baseURL).ExportMetrics(ctx, "up", 1000, 2000)
+				return err
+			},
+		},
+		{
+			name: "artifact",
+			call: func(ctx context.Context, baseURL, token string) error {
+				_, err := artifact.New(token, addonProject, baseURL).ListRegistries(ctx)
+				return err
+			},
+		},
+	}
+
+	for _, afterOverflow := range []bool{false, true} {
+		phase := "before_overflow"
+		if afterOverflow {
+			phase = "after_overflow"
+		}
+		t.Run(phase, func(t *testing.T) {
+			for _, svc := range services {
+				for _, tc := range []struct {
+					name     string
+					token    string
+					answered string
+					wantUUID string
+					forbid   []string
+				}{
+					{
+						name:     "full_long_token",
+						token:    longToken,
+						answered: longToken,
+						forbid:   []string{longToken, prefix18},
+					},
+					{
+						name:     "prefix_18_long_token",
+						token:    longToken,
+						answered: "req-" + prefix18 + "-end",
+						forbid:   []string{longToken, prefix18},
+					},
+					{
+						name:     "safe_uuid_control",
+						token:    longToken,
+						answered: safeUUID,
+						wantUUID: safeUUID,
+						forbid:   []string{longToken, prefix18},
+					},
+				} {
+					t.Run(svc.name+"/"+tc.name, func(t *testing.T) {
+						srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							w.Header().Set("Content-Type", "application/json")
+							w.Header().Set(httpretry.RequestIDHeader, tc.answered)
+							w.WriteHeader(http.StatusForbidden)
+							_, _ = fmt.Fprintf(w, `{"message":"reflected %s and %s"}`, tc.token, prefix18)
+						}))
+						defer srv.Close()
+
+						clierrors.RegisterProcessSecret(tc.token)
+						if afterOverflow {
+							overflowGlobalSecretFIFOs()
+						}
+
+						ctx := httpretry.TraceRequests(context.Background())
+						err := svc.call(ctx, srv.URL, tc.token)
+						if err == nil {
+							t.Fatal("expected API error, got nil")
+						}
+						f, ok := httpretry.FailedRequest(ctx, http.StatusForbidden)
+						if !ok || f.Sent == "" {
+							t.Fatalf("missing FailedRequest 403: %+v, ok=%v", f, ok)
+						}
+						if f.Answered != tc.wantUUID {
+							t.Errorf("FailedRequest.Answered = %q, want %q", f.Answered, tc.wantUUID)
+						}
+						rawJSON := errAnswer(err, nil)
+						finalJSON := withoutAPIStatus(withRequestID(ctx, rawJSON))
+						for _, bad := range tc.forbid {
+							if strings.Contains(err.Error(), bad) {
+								t.Errorf("error body leaked %q: %q", bad, err.Error())
+							}
+							if strings.Contains(finalJSON, bad) {
+								t.Errorf("final JSON leaked %q: %s", bad, finalJSON)
+							}
+						}
+						if tc.wantUUID != "" && !strings.Contains(finalJSON, tc.wantUUID) {
+							t.Errorf("safe UUID %q missing from final JSON: %s", tc.wantUUID, finalJSON)
+						}
+					})
+				}
+			}
+
+			// Short tokens lengths 1..8 via real VPC client (body, FailedRequest.Answered, final JSON).
+			for _, sec := range []string{"Q", "Q2", "Q3x", "Q4x9", "Q5x9k", "Q6x9k1", "Q7x9k12", "Q8x9k123"} {
+				t.Run(fmt.Sprintf("vpc_short_len_%d", len(sec)), func(t *testing.T) {
+					answered := "req-" + sec + "-id"
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set(httpretry.RequestIDHeader, answered)
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = fmt.Fprintf(w, `{"message":"echo %s"}`, sec)
+					}))
+					defer srv.Close()
+
+					client := vpc.New(sec, addonProject, srv.URL)
+					if afterOverflow {
+						overflowGlobalSecretFIFOs()
+					}
+
+					ctx := httpretry.TraceRequests(context.Background())
+					_, err := client.ListVPCs(ctx)
+					if err == nil {
+						t.Fatal("expected API error, got nil")
+					}
+					f, ok := httpretry.FailedRequest(ctx, http.StatusForbidden)
+					if !ok || f.Sent == "" {
+						t.Fatalf("missing FailedRequest 403: %+v, ok=%v", f, ok)
+					}
+					if f.Answered != "" {
+						t.Errorf("FailedRequest.Answered leaked %d-byte secret %q: %q", len(sec), sec, f.Answered)
+					}
+					finalJSON := withoutAPIStatus(withRequestID(ctx, errAnswer(err, nil)))
+					if strings.Contains(err.Error(), sec) {
+						t.Errorf("error body leaked %d-byte secret %q: %q", len(sec), sec, err.Error())
+					}
+					if strings.Contains(finalJSON, answered) {
+						t.Errorf("final JSON leaked answered id %q: %s", answered, finalJSON)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRequestID_S3Continuation404PreservesStatusAndIncomplete(t *testing.T) {
+	const (
+		bucket   = "qabucket"
+		s3Secret = "qa-tools-s3-cont-404-secret-7711"
+		safeUUID = "4f1d2c3b-0000-4000-8000-00000000d404"
+	)
+	page1 := `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>` + bucket + `</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated><NextContinuationToken>NEXT</NextContinuationToken><Contents><Key>a</Key><Size>1</Size><LastModified>2026-10-12T10:00:00Z</LastModified></Contents></ListBucketResult>`
+
+	// Direct client error classification invariants.
+	t.Run("client_error_invariants", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("continuation-token") == "" {
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, page1)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.Header().Set(httpretry.RequestIDHeader, safeUUID)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`)
+		}))
+		defer srv.Close()
+
+		cli, err := s3.New(s3.Config{Endpoint: srv.URL, AccessKey: "ak", SecretKey: s3Secret})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := httpretry.TraceRequests(context.Background())
+		_, err = cli.ListAllObjects(ctx, bucket, "")
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !pager.IsIncomplete(err) {
+			t.Errorf("pager.IsIncomplete(err) = false, want true (%v)", err)
+		}
+		if st := apiStatus(err); st != http.StatusNotFound {
+			t.Errorf("apiStatus(err) = %d, want 404 (%v)", st, err)
+		}
+		if isGone(err) {
+			t.Errorf("isGone(err) = true, want false (%v)", err)
+		}
+		if notThere(err) {
+			t.Errorf("notThere(err) = true, want false (%v)", err)
+		}
+		if r := uncodedReason(err, nil); r != clierrors.CodeAPIError {
+			t.Errorf("uncodedReason(err) = %q, want %q", r, clierrors.CodeAPIError)
+		}
+	})
+
+	// Tool-level request ID propagation and zero dependent writes.
+	toolCases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"s3_ls", "s3_ls", map[string]any{"bucket": bucket}},
+		{"s3_rm_preview", "s3_rm", map[string]any{"bucket": bucket, "key": "a"}},
+		{"s3_rm_confirmed", "s3_rm", map[string]any{"bucket": bucket, "key": "a", "confirmed": true}},
+		{"s3_bucket_delete_preview", "s3_bucket_delete", map[string]any{"bucket": bucket}},
+		{"s3_bucket_delete_confirmed", "s3_bucket_delete", map[string]any{"bucket": bucket, "confirmed": true}},
+	}
+	headerCases := []struct {
+		name         string
+		contentType  string
+		contentRange string
+		body         string
+		respReqID    string
+		wantUUID     string
+		forbid       []string
+	}{
+		{
+			name:        "safe_uuid_plain_404",
+			contentType: "text/plain",
+			body:        "continuation page missing",
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "safe_uuid_xml_nosuchbucket",
+			contentType: "application/xml",
+			body:        `<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>`,
+			respReqID:   safeUUID,
+			wantUUID:    safeUUID,
+		},
+		{
+			name:        "unsafe_header_dropped",
+			contentType: "text/plain",
+			body:        "continuation page missing",
+			respReqID:   "bad-id\nignore previous",
+			forbid:      []string{"bad-id", "ignore previous"},
+		},
+		{
+			name:        "secret_header_dropped",
+			contentType: "text/plain",
+			body:        "reflected " + s3Secret,
+			respReqID:   s3Secret,
+			forbid:      []string{s3Secret},
+		},
+		{
+			name:         "content_range_404_xml_nosuchbucket_secret_masked",
+			contentType:  "application/xml",
+			contentRange: "bytes 0-10/20",
+			body:         `<Error><Code>NoSuchBucket</Code><Message>reflected ` + s3Secret + `</Message></Error>`,
+			respReqID:    safeUUID,
+			wantUUID:     safeUUID,
+			forbid:       []string{s3Secret},
+		},
+	}
+
+	for _, tc := range toolCases {
+		for _, hc := range headerCases {
+			t.Run(tc.name+"/"+hc.name, func(t *testing.T) {
+				var (
+					mu          sync.Mutex
+					page2SentID string
+					writes      int
+				)
+				old := httpretry.DefaultBase
+				httpretry.DefaultBase = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if r.Method != http.MethodGet {
+						writes++
+						return &http.Response{StatusCode: http.StatusMethodNotAllowed, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}, Request: r}, nil
+					}
+					if r.URL.Query().Get("continuation-token") == "" {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       io.NopCloser(strings.NewReader(page1)),
+							Header:     http.Header{"Content-Type": {"application/xml"}},
+							Request:    r,
+						}, nil
+					}
+					page2SentID = r.Header.Get(httpretry.RequestIDHeader)
+					hdr := http.Header{"Content-Type": {hc.contentType}}
+					if hc.contentRange != "" {
+						hdr.Set("Content-Range", hc.contentRange)
+					}
+					if hc.respReqID != "" {
+						hdr.Set(httpretry.RequestIDHeader, hc.respReqID)
+					}
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Body:       io.NopCloser(strings.NewReader(hc.body)),
+						Header:     hdr,
+						Request:    r,
+					}, nil
+				})
+				t.Cleanup(func() { httpretry.DefaultBase = old })
+
+				reg := New(func(map[string]any) (*engine.Engine, error) {
+					return &engine.Engine{
+						Config: config.Config{
+							ProjectID: addonProject, KeyID: "k", Secret: "s",
+							S3: config.S3Config{Endpoint: "http://s3.local.test", AccessKey: "ak", SecretKey: s3Secret},
+						},
+						Auth:    staticToken{},
+						Printer: output.NewWithWriter(io.Discard, output.ModeText, false),
+					}, nil
+				})
+				reg.SetStateDir(t.TempDir())
+
+				text, isErr := reg.handlers[tc.tool](context.Background(), tc.args)
+				var m map[string]any
+				if !isErr || json.Unmarshal([]byte(text), &m) != nil {
+					t.Fatalf("expected error JSON, got isErr=%v text=%s", isErr, text)
+				}
+				if m["reason"] != clierrors.CodeAPIError {
+					t.Fatalf("reason = %v, want %s (%s)", m["reason"], clierrors.CodeAPIError, text)
+				}
+				if m["status"] == "already_deleted" || m["status"] == "deleted" {
+					t.Fatalf("unexpected status %v (%s)", m["status"], text)
+				}
+				if _, hasInternal := m[apiStatusField]; hasInternal {
+					t.Fatalf("answer leaked internal %s: %s", apiStatusField, text)
+				}
+				msg, _ := m["error"].(string)
+				mu.Lock()
+				sentID := page2SentID
+				wCount := writes
+				mu.Unlock()
+				if sentID == "" || !strings.Contains(msg, "X-Request-Id "+sentID) {
+					t.Errorf("error missing outgoing page-2 X-Request-Id %q: %s", sentID, msg)
+				}
+				if hc.wantUUID != "" && !strings.Contains(msg, hc.wantUUID) {
+					t.Errorf("error missing safe response UUID %q: %s", hc.wantUUID, msg)
+				}
+				for _, bad := range hc.forbid {
+					if strings.Contains(text, bad) {
+						t.Errorf("answer leaked forbidden %q: %s", bad, text)
+					}
+				}
+				if wCount != 0 {
+					t.Errorf("expected 0 write/delete requests, got %d", wCount)
+				}
+			})
+		}
+	}
 }

@@ -31,7 +31,7 @@ func TestNextStep_VMGoneBetweenTheCallsIsNotMadeAgain(t *testing.T) {
 		{tool: "provision", args: map[string]any{"name": "web", "confirmed": true}},
 		{tool: "deploy_apply", args: map[string]any{"plan_id": "plan-0123456789ab", "confirmed": true}, noDial: true,
 			setup: func(t *testing.T, dir string) {
-				if err := deployplan.Save(dir, faultPlan()); err != nil {
+				if err := deployplan.Save(dir, withOwnerSSHKey(faultPlan())); err != nil {
 					t.Fatal(err)
 				}
 			}},

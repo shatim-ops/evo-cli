@@ -50,13 +50,226 @@ func CheckArgs(t Tool, args map[string]any) error {
 	return checkArgs(t.Name, t.InputSchema, args)
 }
 
+// CheckUUIDArg validates an explicitly given UUID argument (such as the CLI's
+// global --project-id flag) using the same schema rule CheckArgs enforces.
+func CheckUUIDArg(name, value string) error {
+	return ruleArg(name, uuidProp(""), value)
+}
+
+// legacyArgAliases maps tool -> legacy argument name -> canonical schema argument name.
+// Legacy names stay outside InputSchema.properties (keeping CLI flags collision-free)
+// and are admitted via patternProperties with the canonical scalar rules so both
+// strict JSON Schema validators and CheckArgs accept them for backward compatibility.
+var legacyArgAliases = map[string]map[string]string{
+	"s3_bucket_create": {"region": "s3_region"},
+}
+
+// declareLegacyAliases publishes compatibility aliases in patternProperties
+// (outside properties, keeping CLI flag collision checks clean) and forbids
+// passing the alias alongside its canonical argument via dependentSchemas so
+// strict JSON Schema validators on tools/list match CheckArgs without using
+// top-level composition keywords.
+func declareLegacyAliases(t *Tool) {
+	aliases := legacyArgAliases[t.Name]
+	if len(aliases) == 0 {
+		return
+	}
+	props, _ := t.InputSchema["properties"].(map[string]any)
+	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
+	if patterns == nil {
+		patterns = map[string]any{}
+		t.InputSchema["patternProperties"] = patterns
+	}
+	deps, _ := t.InputSchema["dependentSchemas"].(map[string]any)
+	for alias, canon := range aliases {
+		p, ok := props[canon].(map[string]any)
+		if !ok {
+			continue
+		}
+		rule := map[string]any{}
+		for _, k := range []string{"type", "minLength", "format", "enum", "minimum", "maximum", "minItems", "items"} {
+			if v, ok := p[k]; ok {
+				rule[k] = v
+			}
+		}
+		patterns["^"+regexp.QuoteMeta(alias)+"$"] = rule
+		if deps == nil {
+			deps = map[string]any{}
+			t.InputSchema["dependentSchemas"] = deps
+		}
+		deps[alias] = map[string]any{
+			"properties": map[string]any{
+				canon: false,
+			},
+		}
+	}
+}
+
+// exclusiveGroups returns the mutually exclusive argument groups of tool
+// derived from its declaration: RequiredOneOf (excluding ArgAliases, where
+// blank values are reported before disagreement) plus optional ExclusiveArgs.
+func exclusiveGroups(tool string) [][]string {
+	d := decls[tool]
+	var groups [][]string
+	for _, g := range d.RequiredOneOf {
+		if isAliasGroup(d.ArgAliases, g) {
+			continue
+		}
+		groups = append(groups, g)
+	}
+	groups = append(groups, d.ExclusiveArgs...)
+	return groups
+}
+
+func isAliasGroup(aliases [][]string, group []string) bool {
+	for _, a := range aliases {
+		if slices.Equal(a, group) {
+			return true
+		}
+	}
+	return false
+}
+
+// deferredBlankToOneOf reports whether k is a whitespace-only string in a
+// mutually exclusive group of tool's declaration where another string
+// argument in the same group is also given as a non-empty string, so
+// checkedExclusiveArgs's "not both" refusal wins over ruleArg's empty-value
+// refusal.
+func deferredBlankToOneOf(tool string, args map[string]any, k string, v any) bool {
+	s, ok := v.(string)
+	if !ok || s == "" || strings.TrimSpace(s) != "" {
+		return false
+	}
+	for _, group := range exclusiveGroups(tool) {
+		if !slices.Contains(group, k) {
+			continue
+		}
+		for _, other := range group {
+			if other == k {
+				continue
+			}
+			if os, ok := args[other].(string); ok && os != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkedExclusiveArgs refuses mutually exclusive arguments and disagreeing
+// alias pairs before reference resolution, project-ownership probes, and
+// handler execution (D132, R4-11), while running after checkedCreateName and
+// keeping evo tools call's tool-error JSON body on stdout.
+func checkedExclusiveArgs(name string, next Handler) Handler {
+	if len(exclusiveGroups(name)) == 0 && len(decls[name].ArgAliases) == 0 &&
+		name != "tg_create" && name != "dns_record_create" {
+		return next
+	}
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if err := checkExclusiveStringArgs(name, args); err != nil {
+			return errResult(err), true
+		}
+		if err := checkPostRuleConflicts(name, args); err != nil {
+			return errResult(err), true
+		}
+		return next(ctx, args)
+	}
+}
+
+// checkExclusiveStringArgs refuses calls that pass two or more non-empty
+// strings in a mutually exclusive argument group of tool before ref
+// resolution and project-ownership probes (D132, R4-11).
+func checkExclusiveStringArgs(tool string, args map[string]any) error {
+	for _, group := range exclusiveGroups(tool) {
+		given := 0
+		for _, k := range group {
+			if s, ok := args[k].(string); ok && s != "" {
+				given++
+			}
+		}
+		if given >= 2 {
+			return exclusiveConflictErr(tool, group)
+		}
+	}
+	return nil
+}
+
+// exclusiveConflictErr returns the tool's R4-11 USAGE refusal for a mutually
+// exclusive string argument group.
+func exclusiveConflictErr(tool string, group []string) error {
+	switch {
+	case slices.Equal(group, []string{"image", "image_id"}):
+		return imageRefNotBoth()
+	case slices.Equal(group, []string{"vm_id", "name"}):
+		return vmRefNotBoth()
+	case slices.Equal(group, []string{"subnet_id", "name"}):
+		return subnetRefNotBoth()
+	case slices.Equal(group, []string{"vm_id", "disk_id"}):
+		return backupSourceNotBoth()
+	case slices.Equal(group, []string{"id", "ip_address"}):
+		return fipRefNotBoth()
+	case tool == "vpc_route_create":
+		return routeNextHopNotBoth()
+	default:
+		return usageErr("pass only one of "+strings.Join(group, ", "),
+			"укажите только один из: "+strings.Join(group, ", "))
+	}
+}
+
+// checkPostRuleConflicts checks alias disagreements and mixed string/array
+// exclusive arguments after ruleArg so blank IDs still report "empty value of
+// <arg>" first (REL-10, REL-11), while conflicts still fail before ref
+// resolution and project-ownership probes (0 HTTP).
+func checkPostRuleConflicts(tool string, args map[string]any) error {
+	for _, pair := range decls[tool].ArgAliases {
+		if len(pair) == 2 {
+			if _, err := aliasArg(args, pair[0], pair[1]); err != nil {
+				return err
+			}
+		}
+	}
+	switch tool {
+	case "tg_create":
+		if raw, _ := args["targets"].([]any); len(raw) > 0 && stringArg(args, "vm_id") != "" {
+			return tgTargetNotBoth()
+		}
+	case "dns_record_create":
+		if err := recordValueArgs(args); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LegacyArgTarget returns the canonical schema argument name for a compatibility
+// alias of tool, or "" when arg is not a compatibility alias.
+func LegacyArgTarget(tool, arg string) string {
+	return legacyArgAliases[tool][arg]
+}
+
 func checkArgs(name string, schema map[string]any, args map[string]any) error {
 	props, _ := schema["properties"].(map[string]any)
+	propOf := func(k string) (map[string]any, bool) {
+		if p, ok := props[k].(map[string]any); ok {
+			return p, true
+		}
+		if canon := legacyArgAliases[name][k]; canon != "" {
+			if p, ok := props[canon].(map[string]any); ok {
+				return p, true
+			}
+		}
+		if patterns, ok := schema["patternProperties"].(map[string]any); ok {
+			if p, ok := patterns["^"+k+"$"].(map[string]any); ok {
+				return p, true
+			}
+		}
+		return nil, false
+	}
 	unknown := 0
 	for k := range args {
 		// confirmed on a read-only tool is harmless: agents send it
 		// after an approval they got for another call.
-		if _, ok := props[k]; !ok && k != "confirmed" {
+		if _, ok := propOf(k); !ok && k != "confirmed" {
 			unknown++
 		}
 	}
@@ -77,8 +290,15 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 			i18n.Tf("%d unknown argument(s)", "неизвестных аргументов: %d", unknown),
 			hint)
 	}
+	for alias, canon := range legacyArgAliases[name] {
+		if args[alias] != nil && args[canon] != nil {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("pass either %s or %s, not both", "укажите либо %s, либо %s, не оба сразу", canon, alias),
+				i18n.Tf("Use %s (%s is a compatibility alias).", "Используйте %s (%s — алиас совместимости).", canon, alias))
+		}
+	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		typ, _ := p["type"].(string)
 		if v != nil && !scalarOfType(typ, v) {
 			return clierrors.New(clierrors.CodeUsage,
@@ -88,13 +308,16 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 		}
 	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
+		if deferredBlankToOneOf(name, args, k, v) {
+			continue
+		}
 		if err := ruleArg(k, p, v); err != nil {
 			return err
 		}
 	}
 	for k, v := range args {
-		p, _ := props[k].(map[string]any)
+		p, _ := propOf(k)
 		if _, ruled := p["minItems"]; ruled {
 			list, err := ruledList(k, p, v)
 			if err != nil {
@@ -110,8 +333,22 @@ func checkArgs(name string, schema map[string]any, args map[string]any) error {
 			if err != nil {
 				return err
 			}
-			args[k] = canon
+			if canon != s {
+				args[k] = canon
+			}
 		}
+	}
+	var enabled string
+	for _, flag := range decls[name].ExclusiveFlags {
+		if !boolArg(args, flag, false) {
+			continue
+		}
+		if enabled != "" {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.Tf("%s and %s cannot both be true", "флаги %s и %s нельзя включить одновременно", enabled, flag),
+				i18n.T("Choose one mode.", "Выберите один режим."))
+		}
+		enabled = flag
 	}
 	return nil
 }
@@ -194,9 +431,13 @@ func ruledList(k string, p map[string]any, v any) ([]any, error) {
 // no narrower one, the format of a string — uuid (an id
 // the API takes only as a UUID; another form was a 400 that read as
 // API_ERROR, release audit L-15, or "already deleted" of a repeated delete,
-// D26) and cidr. The handlers checked these themselves, each in its own
-// words (minIntArg, portArg, uuidArg, checkedDelete); a value of only
-// spaces stays the handler's "which argument" error.
+// D26), plan-id, stack-job-id (D132), and cidr. The handlers checked these
+// themselves, each in its own words (minIntArg, portArg, uuidArg,
+// checkedDelete). An explicitly passed empty string for an ID format
+// (uuid, plan-id, stack-job-id) is refused as "<arg> is empty" (D132), and
+// a non-empty whitespace string for a formatted argument is refused as
+// "empty value of <arg>" so empty or blank IDs never reach the cloud; an
+// omitted optional argument is absent from args and is not passed here.
 func ruleArg(k string, p map[string]any, v any) error {
 	if n, ok := numberValue(v); ok {
 		// The refusals name the argument and the bound, not the number: a
@@ -238,11 +479,27 @@ func ruleArg(k string, p map[string]any, v any) error {
 			i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
 				"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
 	}
-	if strings.TrimSpace(s) == "" {
-		return nil
+	format, _ := p["format"].(string)
+	if s == "" {
+		switch format {
+		case "uuid", "plan-id", "stack-job-id":
+			return ruleErr(k, p, i18n.Tf("%s is empty", "%s пустой", k),
+				i18n.Tf("Give %s a value or drop the argument: an empty value is not read as «not set».",
+					"Задайте %s значение или уберите аргумент: пустое значение не читается как «не задано».", k))
+		default:
+			return nil
+		}
+	}
+	switch format {
+	case "uuid", "cidr", "plan-id", "stack-job-id":
+		if strings.TrimSpace(s) == "" {
+			return ruleErr(k, p,
+				i18n.Tf("empty value of %s: it is only spaces", "пустое значение %s: в нём только пробелы", k),
+				i18n.Tf("Pass a value or leave %s out.", "Передайте значение или не передавайте %s вовсе.", k))
+		}
 	}
 	// The refusals name the argument and the rule, not the value (#2437).
-	switch p["format"] {
+	switch format {
 	case "uuid":
 		if !isUUID(s) {
 			return ruleErr(k, p, i18n.Tf("%s: the value is not an id: it is a UUID", "%s: значение — не id: он задаётся UUID", k))
@@ -250,6 +507,14 @@ func ruleArg(k string, p map[string]any, v any) error {
 	case "cidr":
 		if _, err := netip.ParsePrefix(s); err != nil {
 			return ruleErr(k, p, i18n.Tf("%s: the value is not a CIDR (address/prefix length, e.g. 10.0.0.0/16)", "%s: значение — не CIDR (адрес/длина префикса, например 10.0.0.0/16)", k))
+		}
+	case "plan-id":
+		if !isPlanID(s) {
+			return ruleErr(k, p, i18n.Tf("%s: the value is not a plan id: a plan_id looks like plan-0123456789ab", "%s: значение — не id плана: plan_id выглядит как plan-0123456789ab", k))
+		}
+	case "stack-job-id":
+		if !isStackJobID(s) {
+			return ruleErr(k, p, i18n.Tf("invalid %s: the value is not a job id: a job_id looks like stk-0123456789", "неверный %s: значение — не id задачи: job_id выглядит как stk-0123456789", k))
 		}
 	}
 	return nil
@@ -296,7 +561,7 @@ func (r *Registry) argRefused(tool, arg string, v any) bool {
 // An empty one moved the call to the project or the zone of the profile;
 // it is USAGE by the schema of every tool that takes one (D100), as the
 // flags of the CLI are since D89 (cli.scopeFlags).
-var scopeArgs = []string{"project_id", "region", "zone", "availability_zone_id"}
+var scopeArgs = []string{"project_id", "region", "s3_region", "zone", "availability_zone_id"}
 
 // noEmptyValue declares that the string arguments of t named take no empty
 // value (minLength, D36): the one place a scope argument and a handler's
@@ -320,9 +585,14 @@ func withMinLength(p map[string]any) map[string]any {
 	return p
 }
 
-// emptyScopeField is the path of the first scope field (scopeArgs) with an
-// empty string value in the object v, a manifest of steps: "" when there
-// is none. path names v itself.
+// manifestChoiceArgs are the optional choice fields inside a stack manifest
+// that follow the same no-empty-string rule as Decl.Choice on direct tools
+// (D100): omitted selects the default, while "" or whitespace is refused USAGE.
+var manifestChoiceArgs = []string{"flavor", "specification_id", "kms_key_id"}
+
+// emptyScopeField is the path of the first scope (scopeArgs) or choice
+// (manifestChoiceArgs) field with an empty or whitespace-only string value in
+// the object v, a manifest of steps: "" when there is none. path names v itself.
 func emptyScopeField(v any, path string) string {
 	switch x := v.(type) {
 	case map[string]any:
@@ -332,7 +602,8 @@ func emptyScopeField(v any, path string) string {
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			if s, ok := x[k].(string); ok && strings.TrimSpace(s) == "" && slices.Contains(scopeArgs, k) {
+			if s, ok := x[k].(string); ok && strings.TrimSpace(s) == "" &&
+				(slices.Contains(scopeArgs, k) || slices.Contains(manifestChoiceArgs, k)) {
 				return path + "." + k
 			}
 			if p := emptyScopeField(x[k], path+"."+k); p != "" {
@@ -546,6 +817,69 @@ func unknownFields(v any, rt reflect.Type, path string) []unknownField {
 		}
 	}
 	return out
+}
+
+// canonicalizeManifest rejects conflicting case-variants of the same logical
+// field at any level of a manifest (e.g. "kafka" and "Kafka", or "cpu" and
+// "CPU") with USAGE and returns a normalized copy whose struct keys match
+// their canonical JSON tag names. Using this single canonical representation
+// for presence checks, JSON decoding and value validation prevents split-brain
+// between raw maps and encoding/json case-insensitive merging.
+func canonicalizeManifest(v any, rt reflect.Type, path string) (any, error) {
+	for rt.Kind() == reflect.Pointer {
+		rt = rt.Elem()
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if rt.Kind() != reflect.Struct || manifestFree[path] != "" {
+			return v, nil
+		}
+		fields := manifestFields(rt)
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		canon := make(map[string]any, len(x))
+		seen := make(map[string]string, len(x))
+		for _, k := range keys {
+			i := slices.IndexFunc(fields, func(f manifestField) bool { return strings.EqualFold(f.name, k) })
+			if i < 0 {
+				continue
+			}
+			cname := fields[i].name
+			if prev, dup := seen[cname]; dup {
+				return nil, clierrors.New(clierrors.CodeUsage,
+					i18n.Tf("invalid manifest: %s is specified more than once with different letter cases (%s and %s); nothing was planned",
+						"неверный манифест: поле %s указано несколько раз в разном регистре (%s и %s); план не создан",
+						path+"."+cname, fieldSegment(prev), fieldSegment(k)),
+					i18n.T("Keep one spelling of the field in the manifest and try again.",
+						"Оставьте одно написание поля в манифесте и повторите попытку."))
+			}
+			seen[cname] = k
+			child, err := canonicalizeManifest(x[k], fields[i].typ, path+"."+cname)
+			if err != nil {
+				return nil, err
+			}
+			canon[cname] = child
+		}
+		return canon, nil
+	case []any:
+		if rt.Kind() != reflect.Slice && rt.Kind() != reflect.Array {
+			return v, nil
+		}
+		out := make([]any, len(x))
+		for i, e := range x {
+			child, err := canonicalizeManifest(e, rt.Elem(), path+"["+strconv.Itoa(i)+"]")
+			if err != nil {
+				return nil, err
+			}
+			out[i] = child
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
 }
 
 // nearestName is the name of known nearest to name by its letters, when

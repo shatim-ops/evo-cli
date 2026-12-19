@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +60,7 @@ func (*fipAttachFailsCloud) GetFloatingIP(context.Context, string) (*provision.F
 	return &provision.FloatingIP{ID: "fip-boot", IPAddress: "203.0.113.9", State: "available"}, nil
 }
 func (*fipAttachFailsCloud) GetVMDetail(context.Context, string) (*provision.VMDetail, error) {
-	return &provision.VMDetail{Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true}}}, nil
+	return &provision.VMDetail{ID: "vm-made", Interfaces: []provision.VMInterface{{ID: "if-1", Primary: true}}}, nil
 }
 func (*fipAttachFailsCloud) AttachFloatingIP(context.Context, string, string, string, string) (*provision.FloatingIP, error) {
 	return nil, &provision.StatusError{Status: 422, Body: "interface_can_not_be_changed"}
@@ -204,7 +205,11 @@ func (*previewCloud) ListFloatingIPs(context.Context, string) ([]*provision.Floa
 }
 func (c *previewCloud) DeleteVMInProject(ctx context.Context, id, p string) error {
 	c.deletes++
-	return c.targetCloud.DeleteVMInProject(ctx, id, p)
+	if err := c.targetCloud.DeleteVMInProject(ctx, id, p); err != nil {
+		return err
+	}
+	c.vms = slices.DeleteFunc(c.vms, func(v *provision.VM) bool { return v != nil && v.ID == id })
+	return nil
 }
 
 // R-04: превью удаления называет цель — id, имя, зону, состояние, адрес —
@@ -222,14 +227,20 @@ func TestAudit_DestroyPreviewNamesTarget(t *testing.T) {
 		if tgt["id"] != "0000a1a1-0000-4000-8000-000000000001" || tgt["name"] != "web" || tgt["zone"] != "ru.AZ-2" || tgt["status"] != "running" || tgt["public_ip"] != "203.0.113.5" {
 			t.Errorf("%v: target = %v", args, tgt)
 		}
-		if f, _ := m["floating_ip"].(string); !strings.Contains(f, "will be released") || !strings.Contains(f, "203.0.113.5 (fip-1)") {
+		if f, _ := m["floating_ip"].(string); !strings.Contains(f, "will be released") || !strings.Contains(f, `203.0.113.5 ("fip-1")`) {
 			t.Errorf("%v: floating_ip = %q", args, f)
 		}
 		if f, _ := m["floating_ip"].(string); strings.Contains(f, "released:") && !strings.Contains(f, "will be released:") {
 			t.Errorf("%v: preview uses past tense: %q", args, f)
 		}
-		if msg, _ := m["message"].(string); !strings.Contains(msg, `"web" (0000a1a1-0000-4000-8000-000000000001) in zone "ru.AZ-2"`) {
-			t.Errorf("%v: message = %q", args, msg)
+		msg, _ := m["message"].(string)
+		if !strings.Contains(msg, "destroy permanently deletes the VM in target") || strings.Contains(msg, "confirmed=true") || !slices.Contains(stringList(m["_untrusted"]), "target") {
+			t.Errorf("%v: message = %q, _untrusted = %v", args, msg, m["_untrusted"])
+		}
+		for _, leaked := range []string{"web", "0000a1a1-0000-4000-8000-000000000001", "ru.AZ-2"} {
+			if strings.Contains(msg, leaked) {
+				t.Errorf("%v: message leaks cloud field %q: %q", args, leaked, msg)
+			}
 		}
 		if m["project_id"] != "p" || !strings.Contains(text, "release_ip=true") {
 			t.Errorf("%v: %s", args, text)
@@ -275,7 +286,8 @@ func TestAudit_DestroyAmbiguousName(t *testing.T) {
 	r, _ := targetRegistry(t, cloud)
 	for _, confirmed := range []bool{false, true} {
 		m, text, isErr := callNamed(t, r, "destroy", map[string]any{"name": "web", "confirmed": confirmed})
-		if !isErr || m["reason"] != "USAGE" || !strings.Contains(text, "0000a1a1-0000-4000-8000-00000000000a (zone ru.AZ-1)") || !strings.Contains(text, "0000a1a1-0000-4000-8000-00000000000b (zone ru.AZ-2)") {
+		errText, _ := m["error"].(string)
+		if !isErr || m["reason"] != "USAGE" || !strings.Contains(errText, `"0000a1a1-0000-4000-8000-00000000000a" (zone "ru.AZ-1")`) || !strings.Contains(errText, `"0000a1a1-0000-4000-8000-00000000000b" (zone "ru.AZ-2")`) {
 			t.Fatalf("confirmed=%v: %s", confirmed, text)
 		}
 		if c, _ := m["candidates"].([]any); len(c) != 2 {
@@ -513,7 +525,7 @@ func (c *diskCloud) state() string {
 }
 func (c *diskCloud) ListDisks(context.Context, string) ([]map[string]any, error) {
 	c.lists++
-	return []map[string]any{{"id": "00000000-0000-4000-8000-0000000000d0", "state": "available"}, {"id": c.made(), "state": c.state()}}, nil
+	return []map[string]any{{"id": "00000000-0000-4000-8000-0000000000d0", "name": "other", "state": "available"}, {"id": c.made(), "name": "made", "state": c.state()}}, nil
 }
 func (c *diskCloud) AttachDisk(context.Context, string, string, string) (map[string]any, error) {
 	if c.attachErr != nil {
@@ -603,11 +615,11 @@ func TestAudit_ServiceDeletePreviewsNameTheResource(t *testing.T) {
 			t.Errorf("%s: %s", tool, text)
 			continue
 		}
-		if msg, _ := m["message"].(string); !strings.Contains(msg, `"prod-db" (`+id+")") {
-			t.Errorf("%s: message %q does not name the resource", tool, msg)
+		if msg, _ := m["message"].(string); !strings.Contains(msg, id+" (see target)") {
+			t.Errorf("%s: message %q does not reference target", tool, msg)
 		}
-		if tgt, _ := m["target"].(map[string]any); tgt["name"] != "prod-db" || tgt["status"] != "RUNNING" {
-			t.Errorf("%s: target = %v", tool, m["target"])
+		if tgt, _ := m["target"].(map[string]any); tgt["name"] != "prod-db" || tgt["status"] != "RUNNING" || !slices.Contains(stringList(m["_untrusted"]), "target") {
+			t.Errorf("%s: target = %v, _untrusted = %v", tool, m["target"], m["_untrusted"])
 		}
 		for _, q := range rec.take() {
 			if !strings.HasPrefix(q, "GET ") && !strings.Contains(q, "iam") {

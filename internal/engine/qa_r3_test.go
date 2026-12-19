@@ -7,7 +7,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,7 +40,7 @@ func (c *lostBootFIPCloud) ListVMsInProject(context.Context, string) ([]*provisi
 	return nil, nil
 }
 func (c *lostBootFIPCloud) CreateVM(context.Context, provision.CreateVMRequest) (*provision.VM, error) {
-	return nil, errors.New("API returned status 422: quota")
+	return nil, &provision.StatusError{Status: 422, Body: "quota"}
 }
 func (c *lostBootFIPCloud) DeleteFloatingIP(_ context.Context, id, _ string) error {
 	c.released = append(c.released, id)
@@ -161,9 +163,14 @@ type attachNameCloud struct {
 func (c *attachNameCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
 	return nil, errors.New("timeout")
 }
-func (c *attachNameCloud) AttachFloatingIP(_ context.Context, _, _, _, name string) (*provision.FloatingIP, error) {
+func (c *attachNameCloud) AttachFloatingIP(_ context.Context, _, _, ifaceID, name string) (*provision.FloatingIP, error) {
 	c.names = append(c.names, name)
-	return &provision.FloatingIP{ID: "fip-1"}, nil
+	return &provision.FloatingIP{
+		ID:        "fip-1",
+		IPAddress: "203.0.113.7",
+		State:     "in_use",
+		Interface: json.RawMessage(`{"id":` + strconv.Quote(ifaceID) + `}`),
+	}, nil
 }
 
 func TestWaitBootFIP_AttachKeepsName(t *testing.T) {

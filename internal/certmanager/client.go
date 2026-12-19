@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -81,28 +82,46 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, body
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
-		Error   string `json:"error"`
-	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = e.Error
-	}
-	if msg == "" {
-		msg = strings.TrimSpace(string(body))
-	}
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	return fmt.Errorf("certmanager API %d: %s", status, msg)
+func (c *Client) receiptSecrets(ctx context.Context) []string {
+	return append([]string{c.token}, httpretry.ActiveSecretsFromContext(ctx)...)
 }
 
-func (c *Client) decode(data []byte, status int, out any) error {
+func (c *Client) apiError(ctx context.Context, status int, body []byte) error {
+	extra := c.receiptSecrets(ctx)
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), extra...)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil {
+			msg = e.Message
+			if msg == "" {
+				msg = e.Error
+			}
+		} else {
+			msg = ""
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(clean)
+		}
+		if msg == "" {
+			msg = http.StatusText(status)
+		}
+	}
+	return clierrors.CloudWithExtra("certmanager", status, msg, extra...)
+}
+
+func (c *Client) pageStatus(ctx context.Context, status int, data []byte, more bool) error {
+	return pager.PageStatus(status, data, more, func(status int, body []byte) error {
+		return c.apiError(ctx, status, body)
+	})
+}
+
+func (c *Client) decode(ctx context.Context, data []byte, status int, out any) error {
 	if status < 200 || status >= 300 {
-		return apiError(status, data)
+		return c.apiError(ctx, status, data)
 	}
 	if out == nil {
 		return nil
@@ -124,6 +143,10 @@ type ListOptions struct {
 	DNSName    string
 	CommonName string
 	State      string // CERTIFICATE_STATE_{ACTIVE,EXPIRED}
+
+	// CheckNames refuses to decide whether a name is taken if redaction
+	// changed a name in the list. This option is local to the client.
+	CheckNames bool
 }
 
 // List returns certificates matching the criteria (no versions embedded).
@@ -149,10 +172,22 @@ func (c *Client) List(ctx context.Context, o ListOptions) ([]map[string]any, err
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, false, apiError); err != nil {
+	if err := c.pageStatus(ctx, status, data, false); err != nil {
 		return nil, err
 	}
-	return pager.UnpagedObjects[map[string]any](data, "certificates")
+	items, err := pager.UnpagedObjects[map[string]any](data, "certificates")
+	if err != nil {
+		return nil, err
+	}
+	extra := c.receiptSecrets(ctx)
+	for i, item := range items {
+		safe := clierrors.SanitizeCloudReceipt(item, extra...)
+		if name, ok := item["name"].(string); o.CheckNames && ok && safe["name"] != name {
+			return nil, pager.Incomplete(i18n.T("a certificate name could not be checked safely", "не удалось безопасно проверить имя сертификата"))
+		}
+		items[i] = safe
+	}
+	return items, nil
 }
 
 // Get returns one certificate by id.
@@ -161,11 +196,17 @@ func (c *Client) Get(ctx context.Context, id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.receipt(ctx, data, status)
+}
+
+// Even a successful response can carry credentials. Keep public reads
+// separate from the explicitly requested PrivateKey result.
+func (c *Client) receipt(ctx context.Context, data []byte, status int) (map[string]any, error) {
 	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
+	if err := c.decode(ctx, data, status, &out); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return clierrors.SanitizeCloudReceipt(out, c.receiptSecrets(ctx)...), nil
 }
 
 // IssueLetsEncrypt starts issuing a Let's Encrypt certificate for dnsNames.
@@ -180,26 +221,21 @@ func (c *Client) IssueLetsEncrypt(ctx context.Context, name, description string,
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.receipt(ctx, data, status)
 }
 
 // Import creates a user-managed imported certificate. serverCertificate and
 // privateKey are Base64-encoded PEM strings (intermediate optional).
 func (c *Client) Import(ctx context.Context, body map[string]any) (map[string]any, error) {
 	body["projectId"] = c.projectID
+	if key, _ := body["privateKey"].(string); key != "" {
+		ctx = httpretry.WithActiveSecrets(ctx, key)
+	}
 	data, status, err := c.do(ctx, http.MethodPost, "/v1/certificate", nil, body)
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.receipt(ctx, data, status)
 }
 
 // Renew triggers Let's Encrypt renewal for a certificate. Returns an Operation.
@@ -208,11 +244,7 @@ func (c *Client) Renew(ctx context.Context, id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.receipt(ctx, data, status)
 }
 
 // Delete removes a certificate. force deletes even if in use by other services.
@@ -225,7 +257,7 @@ func (c *Client) Delete(ctx context.Context, id string, force bool) error {
 	if err != nil {
 		return err
 	}
-	return c.decode(data, status, nil)
+	return c.decode(ctx, data, status, nil)
 }
 
 // Usage returns the resources (LBs, etc.) that use a certificate.
@@ -234,11 +266,7 @@ func (c *Client) Usage(ctx context.Context, id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.receipt(ctx, data, status)
 }
 
 // versionsPageSize is the pageSize of a versions request. The parameter is
@@ -258,6 +286,7 @@ const maxVersionPages = 100
 // QA-2; break r4, R4-7 — a cycle was a success with the version twice).
 func (c *Client) Versions(ctx context.Context, id string) (map[string]any, error) {
 	all := []any{}
+	extra := c.receiptSecrets(ctx)
 	seen := map[string]bool{}
 	more, err := pager.Upto(maxVersionPages, func(token string) (string, error) {
 		q := url.Values{}
@@ -269,7 +298,7 @@ func (c *Client) Versions(ctx context.Context, id string) (map[string]any, error
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, data, token != "", apiError); err != nil {
+		if err := c.pageStatus(ctx, status, data, token != ""); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPage[map[string]any](data, "versions", "nextPageToken")
@@ -284,7 +313,7 @@ func (c *Client) Versions(ctx context.Context, id string) (map[string]any, error
 				}
 				seen[key] = true
 			}
-			all = append(all, v)
+			all = append(all, clierrors.SanitizeCloudReceipt(v, extra...))
 			fresh++
 		}
 		if len(page) > 0 && fresh == 0 {
@@ -320,7 +349,7 @@ func (c *Client) PrivateKey(ctx context.Context, id string, versionID int64) (ma
 		return nil, err
 	}
 	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
+	if err := c.decode(ctx, data, status, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -332,9 +361,5 @@ func (c *Client) GetOperation(ctx context.Context, operationID string) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	var out map[string]any
-	if err := c.decode(data, status, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return c.receipt(ctx, data, status)
 }

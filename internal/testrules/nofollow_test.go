@@ -30,14 +30,15 @@ type directWrite struct {
 }
 
 var directWrites = map[string]directWrite{
-	"internal/config/nofollow.go\tOpenNoFollow": {1, "the helper itself: O_NOFOLLOW and a regular file only (ledger 1.8, № 29)"},
-	"internal/cli/main.go\tignoreInGit":         {1, "O_CREATE|O_EXCL: an existing file or symlink fails the open, nothing is written through it"},
+	"internal/config/vm_access_unix.go\tcreateVMAccess": {1, "exclusive creation relative to a verified directory with O_NOFOLLOW"},
+	"internal/config/nofollow.go\tOpenNoFollow":         {1, "the helper itself: O_NOFOLLOW and a regular file only (ledger 1.8, № 29)"},
+	"internal/cli/main.go\tignoreInGit":                 {1, "O_CREATE|O_EXCL: an existing file or symlink fails the open, nothing is written through it"},
 	// httpretry cannot import config (config → provision → httpretry).
 	"internal/httpretry/record.go\trecorded": {1, "the file EVO_RECORD_ANSWERS names (cloud-e2e), not one of a project or a clone; a link in its place is refused by Lstat before the open"},
 }
 
 // writeFlags are the flags of os.OpenFile that make it a write.
-var writeFlags = map[string]bool{"O_WRONLY": true, "O_RDWR": true, "O_CREATE": true, "O_APPEND": true, "O_TRUNC": true}
+var writeFlags = map[string]bool{"O_CREAT": true, "O_WRONLY": true, "O_RDWR": true, "O_CREATE": true, "O_APPEND": true, "O_TRUNC": true}
 
 // R-67 («Риск», conclusions 60–61; release plan 1.8, «R-67: запись evo
 // через symlink из клонированного репозитория», (б)): evo's data directory
@@ -90,6 +91,8 @@ func TestWrites_NoNewWriteThroughALink(t *testing.T) {
 						write = true
 					case pkg == "io/ioutil" && name == "WriteFile":
 						write = true
+					case pkg == "golang.org/x/sys/unix" && name == "Openat" && len(call.Args) > 2:
+						write = hasWriteFlag(call.Args[2])
 					case pkg == "os" && name == "OpenFile" && len(call.Args) > 1:
 						write = hasWriteFlag(call.Args[1])
 					}
@@ -161,11 +164,9 @@ func hasWriteFlag(e ast.Expr) bool {
 // file», is declared here with its reason.
 var readsBeforeWrite = map[string]directWrite{
 	"internal/auth/cache.go\tFileCache.Load":            {1, "the token cache: parsed as JSON with this key's key_id, else a miss; what Store writes is a new token, not what was read"},
-	"internal/cli/agent.go\treadUserFile":               {1, "a client's file in the home directory: Lstat refuses a symlink and a non-regular file before the read"},
 	"internal/cli/tools.go\tbuildToolArgs":              {1, "--args-file the person names: input, parsed as JSON arguments, not a file of evo written back"},
 	"internal/cli/trees.go\treadArgFile":                {1, "a file argument the person names: input of the command, not a file of evo written back"},
 	"internal/cli/trees.go\tsecretRef.readRaw":          {1, "a secret file the person names (--password-file and the like): input, not a file of evo written back"},
-	"internal/config/profile.go\treadYAML":              {1, "settings and credentials in the configuration directory of the home, not of a project: parsed into the profile structure, a target that is not one is an error"},
 	"internal/state/state.go\tRead":                     {1, "checkPlace refuses a symlink and a non-regular file by Lstat before the read; parsed as JSON of the state, else STATE_CORRUPTED"},
 	"internal/cli/main.go\treadKeyFile":                 {1, "the SSH key: Lstat «a regular file», then os.SameFile of the file opened — OpenNoFollow's check, with the error of the key"},
 	"internal/config/profile.go\tMigrateLegacyDir":      {1, "the legacy directory in the home directory: Lstat refuses a non-regular file; copied to another file of the new directory"},
@@ -187,10 +188,9 @@ type fileOp struct {
 // os.ReadFile and wrote it back with WriteFileAtomic — a symlink to a
 // private key committed to a repository made the key a file of the
 // project. A read by path that a function of its package reaches together
-// with a write (readUserFile and agentChange.write; readYAML and
-// SaveProfile) goes through the helper or is declared with its reason; a
-// new one fails the build, and so does a line whose place is gone. A read
-// and a write in different packages are not seen.
+// with a write (readYAML and SaveProfile) goes through the helper or is
+// declared with its reason. A new one fails the build, and so does a line
+// whose place is gone. A read and a write in different packages are not seen.
 func TestWrites_NoReadThroughALinkBeforeAWrite(t *testing.T) {
 	root := filepath.Join("..", "..")
 	// package directory → function name → what it does

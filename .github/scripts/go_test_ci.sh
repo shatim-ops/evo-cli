@@ -9,8 +9,8 @@
 #     не исправление: причина в рантайме не найдена;
 #   - сбой рантайма (go_runtime_crash.sh) без падения теста — код 0 и
 #     retry=<пакеты> в GITHUB_OUTPUT: шаг повтора ci.yml запускает их один
-#     раз, второй сбой подряд — красный. Падение теста рядом, стек через
-#     internal/config, сбой без имени пакета — код 1, без повтора.
+#     раз, второй сбой подряд — красный. Падение теста, гонка, ошибка
+#     config или intent, сбой без имени пакета — код 1, без повтора.
 # Каждый повтор — шаг в истории job; go_runtime_crash_week.sh считает их
 # за неделю.
 #
@@ -81,16 +81,19 @@ red=0 retry="" i=0 notes=""
 for pkgs in "${passes[@]}"; do
 	i=$((i + 1))
 	log="$logs/$i.log"
+	# Полный вывод первой попытки остаётся в журнале шага даже при повторе.
 	if [ "${together:-}" = 1 ]; then
-		cat "$log"
+		cat "$log" || exit 1
 		rc=$(cat "$logs/$i.rc")
 	else
 		# shellcheck disable=SC2086 # the package list is split on purpose
 		"$@" $pkgs 2>&1 | tee "$log"
-		rc=${PIPESTATUS[0]}
+		status=("${PIPESTATUS[@]}")
+		[ "${status[1]}" = 0 ] || exit 1
+		rc=${status[0]}
 	fi
 	[ "$rc" = 0 ] && continue
-	if grep -q -- '^--- FAIL' "$log" || ! sig=$(bash "$here/go_runtime_crash.sh" "$log"); then
+	if ! sig=$(bash "$here/go_runtime_crash.sh" "$log"); then
 		red=1
 		continue
 	fi

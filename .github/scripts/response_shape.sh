@@ -1,26 +1,20 @@
 #!/usr/bin/env bash
-# Форма ответа сервиса Cloud.ru для публичного лога (E5, 1.4.0): статус,
-# Content-Type, класс заголовка Server и первые 64 байта тела через
-# redact.sed. URL (в нём проект) не печатается. Вызывает cloud-readonly.sh.
-
-# response_shape URL ТОКЕН — «ok» или «warn», табуляция, подробности.
-# ok — JSON, как у API сервиса; warn — другое: сверить с реестром
-# расхождений (смена формы — поведение платформы, не дефект evo).
-response_shape() {
-  local dir hdr body code ct srv start
-  dir=$(mktemp -d)
-  hdr="$dir/h" body="$dir/b"
-  # Токен — в stdin curl (printf встроен в bash), а не в его argv, который
-  # видит любой процесс раннера.
-  code=$(printf 'Authorization: Bearer %s\n' "$2" | curl -sS -o "$body" -D "$hdr" -w '%{http_code}' --max-time 30 -H @- "$1" 2>/dev/null) || code=000
-  ct=$(awk 'tolower($1)=="content-type:"{print tolower($2)}' "$hdr" 2>/dev/null | tr -d '\r;' | head -1)
-  srv=$(awk 'tolower($1)=="server:"{print tolower($2)}' "$hdr" 2>/dev/null | tr -d '\r' | head -1)
+# Класс заголовков, код HTTP и признак единственного JSON-документа.
+# Тело ответа и неизвестные значения заголовков остаются на раннере.
+response_shape() (
+  local dir code ct srv valid=false verdict=warn
+  dir=$(mktemp -d) || return 1
+  trap 'rm -rf "$dir"' EXIT
+  code=$(printf 'Authorization: Bearer %s\n' "$2" |
+    curl -sS -o "$dir/body" -D "$dir/headers" -w '%{http_code}' \
+      --connect-timeout 10 --max-time 30 -H @- "$1" 2>/dev/null) || code=000
+  ct=$(awk 'tolower($1)=="content-type:" {split(tolower($2), a, /[;\r]/); print a[1]; exit}' "$dir/headers")
+  srv=$(awk 'tolower($1)=="server:" {print tolower($2); exit}' "$dir/headers")
+  case "$ct" in application/json|text/html|text/plain) ;; "") ct="без Content-Type" ;; *) ct=другой ;; esac
   case "$srv" in envoy*) srv=envoy ;; nginx*) srv=nginx ;; istio*) srv=istio ;; "") srv=нет ;; *) srv=другой ;; esac
-  start=$(head -c 64 "$body" 2>/dev/null | tr -d '\r\n' | sed -E -f "$(dirname "${BASH_SOURCE[0]}")/redact.sed")
-  rm -rf "$dir"
-  if [[ "$ct" == application/json* ]] && [ "$code" != 000 ]; then
-    printf 'ok\tHTTP %s, %s, server %s, «%s»\n' "$code" "$ct" "$srv" "$start"
-  else
-    printf 'warn\tHTTP %s, %s, server %s, «%s» — сверить с реестром\n' "$code" "${ct:-без Content-Type}" "$srv" "$start"
+  if [[ "$code" != 000 ]] && jq -es 'length == 1' "$dir/body" >/dev/null 2>&1; then
+    valid=true
+    if [[ "$ct" == application/json ]]; then verdict=ok; fi
   fi
-}
+  printf '%s\tHTTP %s, %s, server %s, json=%s\n' "$verdict" "$code" "$ct" "$srv" "$valid"
+)

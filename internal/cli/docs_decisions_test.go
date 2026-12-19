@@ -269,3 +269,200 @@ func TestDocs_MigrationCitesABreakingDecision(t *testing.T) {
 		}
 	}
 }
+
+var (
+	d134Row = regexp.MustCompile(`(?m)^\| D134\b[^|]*\|.*$`)
+	d134Ref = regexp.MustCompile(`\bD134\b`)
+)
+
+func checkD134Migration(decisionsMD, fragmentMD string) error {
+	row := d134Row.FindString(decisionsMD)
+	if row == "" {
+		return fmt.Errorf("DECISIONS.md: missing row for D134")
+	}
+	if !breakingDecisions(decisionsMD)["134"] {
+		return fmt.Errorf("DECISIONS.md: D134 must be marked as a breaking change («ломающее»)")
+	}
+	if !strings.Contains(row, "DSA") || !strings.Contains(row, "ssh-dss") {
+		return fmt.Errorf("DECISIONS.md: D134 row must describe DSA and ssh-dss")
+	}
+	items := migrationItems(fragmentMD)
+	if len(items) == 0 {
+		return fmt.Errorf("changelog.d/deps-xcrypto-0590.md: missing ### Миграция section citing D134")
+	}
+	var titles []string
+	for title, item := range items {
+		titles = append(titles, title)
+		if (strings.Contains(item, "DSA") || strings.Contains(item, "ssh-dss")) && d134Ref.MatchString(item) {
+			return nil
+		}
+	}
+	return fmt.Errorf("changelog.d/deps-xcrypto-0590.md: «Миграция» items %q must explicitly cite D134 for DSA (ssh-dss)", titles)
+}
+
+// TestDocs_D134_MigrationCitesExactDecision pins the breaking DSA (ssh-dss)
+// migration entry in changelog.d/deps-xcrypto-0590.md specifically to D134
+// (replacing D134 with another breaking decision such as D131 must fail).
+func TestDocs_D134_MigrationCitesExactDecision(t *testing.T) {
+	root := filepath.Join("..", "..")
+	table, err := os.ReadFile(filepath.Join(root, "docs", "internal", "standalone", "DECISIONS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragment, err := os.ReadFile(filepath.Join(root, "changelog.d", "deps-xcrypto-0590.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkD134Migration(string(table), string(fragment)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutant guard: substituting (D134) -> (D131) must fail and mention D134.
+	mutated := strings.ReplaceAll(string(fragment), "D134", "D131")
+	mutErr := checkD134Migration(string(table), mutated)
+	if mutErr == nil || !strings.Contains(mutErr.Error(), "D134") {
+		t.Fatalf("mutant D134->D131 did not fail mentioning D134: err=%v", mutErr)
+	}
+}
+
+var (
+	// A single refusal must bind the Windows platform, public VM, password-only
+	// access and error code. Do not join unrelated sentences or table cells.
+	d135WindowsPersonalPublic = regexp.MustCompile(`Windows[^.!?\n|]*публичной\s+ВМ\s+(?:только\s+)?с\s+(?:генерируемым\s+)?паролем\s+\(?без\s+(?:публичного\s+)?SSH-ключа[^.!?\n|]*CONFIG_INVALID`)
+	d135WindowsOverbroad      = regexp.MustCompile(`(?i)на\s+Windows\s+создание\s+ВМ\s+с\s+генерируемым\s+паролем`)
+)
+
+func checkD135WindowsPublicVMScope(body string) error {
+	if d135WindowsOverbroad.MatchString(body) {
+		return fmt.Errorf("overbroad Windows wording (must scope personal CLI refusal to public VM)")
+	}
+	if !d135WindowsPersonalPublic.MatchString(body) {
+		return fmt.Errorf("D135 must tie Windows CONFIG_INVALID to a public VM with a password and no SSH key")
+	}
+	return nil
+}
+
+// TestDocs_D135_WindowsPublicVMScopeConsistent checks that user-facing docs
+// (README, guide, release notes, changelog fragment) agree with D135 and RELEASING.md
+// that the Windows personal-CLI CONFIG_INVALID refusal applies specifically to
+// public VMs created with a generated password and no SSH key.
+func TestDocs_D135_WindowsPublicVMScopeConsistent(t *testing.T) {
+	root := filepath.Join("..", "..")
+	t.Run("docs/guide.md", func(t *testing.T) {
+		b, err := os.ReadFile(filepath.Join(root, "docs", "guide.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The guide states the requirement and its consequence in consecutive sentences.
+		body := strings.Join(strings.Fields(string(b)), " ")
+		const scope = "На Windows для публичной ВМ с генерируемым паролем нужен публичный SSH-ключ. " +
+			"Без него evo возвращает `CONFIG_INVALID` (код выхода 2) до создания ресурсов. " +
+			"Для приватной ВМ на Windows разовый показ пароля сохраняется."
+		if !strings.Contains(body, scope) || d135WindowsOverbroad.MatchString(body) {
+			t.Fatal("the guide must distinguish the public VM SSH key requirement from private VM password delivery on Windows")
+		}
+	})
+	paths := []string{
+		"README.md",
+		"docs/release-notes/v1.10.0.md",
+		"changelog.d/preview-body-unnamed-tail.md",
+		"docs/RELEASING.md",
+		"docs/internal/standalone/DECISIONS.md",
+	}
+	for _, rel := range paths {
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(b)
+		if err := checkD135WindowsPublicVMScope(body); err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		// The two reference tables use the shorter wording "(без SSH-ключа)".
+		withKey := strings.NewReplacer(
+			"без публичного SSH-ключа", "с публичным SSH-ключом",
+			"без SSH-ключа", "с SSH-ключом",
+		).Replace(body)
+		if withKey == body || checkD135WindowsPublicVMScope(withKey) == nil {
+			t.Fatalf("%s: refusal with an SSH key unexpectedly passed", rel)
+		}
+		if rel == "README.md" {
+			overbroad := strings.ReplaceAll(body, "создание публичной ВМ с генерируемым паролем", "на Windows создание ВМ с генерируемым паролем")
+			if overbroad == body || checkD135WindowsPublicVMScope(overbroad) == nil {
+				t.Fatal("overbroad README wording unexpectedly passed")
+			}
+		}
+	}
+}
+
+// A row must describe one change in full. An unrelated occurrence of the
+// same decision in another row does not document the affected command.
+func TestBreakingChangesAreInReleasing(t *testing.T) {
+	b, err := os.ReadFile("../../docs/RELEASING.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][]string{
+		{"D107", "disk_create", "CONFIRMATION_REQUIRED", "код 3", "retry_confirmation"},
+		{"D132", "stack_plan", "CONFIG_INVALID", "код выхода 2", "API_ERROR", "код выхода 5", "USAGE"},
+		{"D136", "ca_deploy", "API_ERROR", "код выхода 5"},
+		{"D137", "s3_get", "NOT_FOUND", "API_ERROR", "код выхода 5"},
+	} {
+		found := false
+		for row := range strings.SplitSeq(string(b), "\n") {
+			if strings.HasPrefix(row, "| 1.10.0 |") && containsMigrationTerms(row, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("RELEASING.md lacks a 1.10.0 row covering %q", want)
+		}
+	}
+}
+
+func containsMigrationTerms(text string, terms []string) bool {
+	for _, term := range terms {
+		if !strings.Contains(text, term) {
+			return false
+		}
+	}
+	return true
+}
+
+// Read the assembled changelog as well as fragments, so publishing the
+// release preserves the same check on each individual migration item.
+func TestChangelogMigrationContracts(t *testing.T) {
+	paths, err := filepath.Glob("../../changelog.d/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []string
+	for _, path := range append(paths, "../../CHANGELOG.md") {
+		if filepath.Base(path) == "README.md" {
+			continue
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range migrationItems(string(b)) {
+			items = append(items, item)
+		}
+	}
+	for _, want := range [][]string{
+		{"D107", "disk_create", "CONFIRMATION_REQUIRED", "код 3", "interrupted.retry_confirmation", "disk_list"},
+		{"D132", "stack_plan", "--allow-project", "CONFIG_INVALID", "код выхода 2", "vm list --project-id bad", "API_ERROR", "код выхода 5", "USAGE", "content_base64", "availability_zone_id"},
+	} {
+		found := false
+		for _, item := range items {
+			if containsMigrationTerms(item, want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing migration item covering %q", want)
+		}
+	}
+}

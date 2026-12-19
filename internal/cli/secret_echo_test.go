@@ -6,10 +6,13 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // secretMarker is a password inside a cloud-init template: the value of a
@@ -97,7 +100,7 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 		secret           bool
 	}{
 		{"the env of an app", "ca_deploy", "/v2/containers", map[string]any{"name": "app", "image": "nginx:1.27", "env": map[string]any{"DB_PASSWORD": secretMarker}}, true},
-		{"a value the caller gave", "provision", "/api/v1.1/vms", map[string]any{"name": "app", "image_metadata": map[string]any{"public_key": secretMarker}}, true},
+		{"a value the caller gave", "provision", "/api/v1.1/vms", map[string]any{"name": "app", "image_metadata": map[string]any{"public_key": vmCreateOwnerKey + " " + secretMarker}}, true},
 		{"evo's key and login only", "provision", "/api/v1.1/vms", map[string]any{"name": "app"}, false},
 		{"the name of an env variable", "ca_deploy", "/v2/containers", map[string]any{"name": "app", "image": "nginx:1.27", "env": map[string]any{secretMarker: ""}}, true},
 		{"the default of a field of an image", "image_create", "/api/v1/images", map[string]any{"name": "img-web", "disk_id": parityVM,
@@ -124,12 +127,12 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 			// of it is what must not show.
 			env, _ := c.args["env"].(map[string]any)
 			_, named := env[secretMarker]
-			check := func(where, text string) {
+			check := func(where, text string, sensitive bool) {
 				t.Helper()
-				if c.secret && (strings.Contains(text, platformWords) || !named && strings.Contains(text, secretMarker)) {
+				if sensitive && (strings.Contains(text, platformWords) || !named && strings.Contains(text, secretMarker)) {
 					t.Errorf("%s: the cloud's text of a call that sent a secret is in the answer: %s", where, text)
 				}
-				if !c.secret && !strings.Contains(text, platformWords) {
+				if !sensitive && !strings.Contains(text, platformWords) {
 					t.Errorf("%s: the platform's words are lost with no secret sent: %s", where, text)
 				}
 			}
@@ -137,19 +140,114 @@ func TestSecretValues_NotEchoedInTheCloudsError(t *testing.T) {
 			for k, v := range c.args {
 				args[k] = v
 			}
-			check("mcp stdio", string(stdioRaw(t, srv.stdio, c.tool, args)))
+			check("mcp stdio", string(stdioRaw(t, srv.stdio, c.tool, args)), c.secret)
 			forgetRun(w)
-			h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
-			check("mcp http", string(h))
+			if c.tool == "provision" && !c.secret {
+				before := echoes
+				refusal := httpDetails(t, srv.http, c.tool, args)
+				if refusal["reason"] != "CONFIG_INVALID" || echoes != before {
+					t.Fatal("server-only SSH access reached the VM request")
+				}
+				args["image_metadata"] = map[string]any{"public_key": vmCreateOwnerKey}
+				h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
+				check("mcp http with supplied key", string(h), true)
+				delete(args, "image_metadata")
+			} else {
+				h, _ := json.Marshal(httpDetails(t, srv.http, c.tool, args))
+				check("mcp http", string(h), c.secret)
+			}
 			delete(args, "confirmed")
 			raw, _ := json.Marshal(args)
 			for _, extra := range [][]string{nil, {"--json"}} {
 				forgetRun(w)
 				_, out, errOut := runCLI(t, "", append([]string{"tools", "call", c.tool, "--args-json", string(raw), "--yes"}, extra...)...)
-				check("cli "+strings.Join(extra, " "), out+errOut)
+				check("cli "+strings.Join(extra, " "), out+errOut, c.secret)
 			}
 			if echoes < 4 {
 				t.Fatalf("the service echoed %d requests, want one per surface (4): the world did not reach the write", echoes)
+			}
+		})
+	}
+}
+
+// A ca_deploy call carrying env values that receives HTTP 200 with a terminal
+// operation error echoing the env value in error.message and error.code must
+// hide the control value across human CLI, --json CLI, MCP stdio, and MCP HTTP
+// in both EN and RU locales.
+func TestCADeploy_EnvNotEchoedInHTTP200TerminalFailure(t *testing.T) {
+	const controlVal = "CONTROL-ENV-VAL-2909"
+	for _, lang := range []string{"en", "ru"} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			t.Cleanup(func() { i18n.SetLang("en") })
+
+			w, _ := withJSONWorld(t)
+			srv := parityServers(t)
+			original := w.rt.extra
+			echoes := 0
+			w.rt.extra = func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && r.URL.Path == "/v2/containers" {
+					echoes++
+					body := fmt.Sprintf(`{"id":"op-ca-fail","done":true,"error":{"code":"BAD_ENV_%s","message":"invalid env value %s"}}`, controlVal, controlVal)
+					return httpFault(200, body)(r)
+				}
+				return original(r)
+			}
+			check := func(where, text string) {
+				t.Helper()
+				if strings.Contains(text, controlVal) {
+					t.Errorf("%s (%s): leaked env control value: %s", where, lang, text)
+				}
+				if strings.Contains(text, "platform_code") {
+					t.Errorf("%s (%s): leaked platform_code: %s", where, lang, text)
+				}
+			}
+
+			args := map[string]any{
+				"name":      "secret-app",
+				"image":     "nginx:1.27",
+				"env":       map[string]any{"API_TOKEN": controlVal},
+				"confirmed": true,
+			}
+			checkMCP := func(where string, raw []byte) {
+				t.Helper()
+				check(where, string(raw))
+				result, _ := parseObject(string(raw))["result"].(map[string]any)
+				fields := toolTextDetails(t, "ca_deploy", raw)
+				if result["isError"] != true || fields["reason"] != "API_ERROR" {
+					t.Fatalf("%s: expected isError and API_ERROR", where)
+				}
+			}
+			checkMCP("mcp stdio", stdioRaw(t, srv.stdio, "ca_deploy", args))
+			forgetRun(w)
+			checkMCP("mcp http", httpRaw(t, srv.http, "ca_deploy", args))
+			checkCLI := func(where string, jsonMode bool, code int, out, errOut string) {
+				t.Helper()
+				check(where, out+errOut)
+				if code != 5 {
+					t.Errorf("%s: exit %d, want 5", where, code)
+				}
+				if jsonMode {
+					if c, reason, _ := cliJSONError(t, errOut); c != 5 || reason != "API_ERROR" || out != "" {
+						t.Errorf("%s: expected only a JSON API_ERROR with code 5", where)
+					}
+				}
+			}
+
+			delete(args, "confirmed")
+			raw, _ := json.Marshal(args)
+			for _, extra := range [][]string{nil, {"--json"}} {
+				forgetRun(w)
+				code, out, errOut := runCLI(t, "", append([]string{"tools", "call", "ca_deploy", "--args-json", string(raw), "--yes"}, extra...)...)
+				checkCLI("cli tools call "+strings.Join(extra, " "), len(extra) > 0, code, out, errOut)
+			}
+			for _, extra := range [][]string{nil, {"--json"}} {
+				forgetRun(w)
+				code, out, errOut := runCLI(t, "", append([]string{"ca", "deploy", "secret-app", "--image", "nginx:1.27", "--env", "API_TOKEN=" + controlVal, "--yes"}, extra...)...)
+				checkCLI("cli ca deploy "+strings.Join(extra, " "), len(extra) > 0, code, out, errOut)
+			}
+			if echoes < 6 {
+				t.Fatalf("expected 6 POST requests across surfaces, got %d", echoes)
 			}
 		})
 	}

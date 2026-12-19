@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"sort"
@@ -23,7 +24,9 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/login"
 	"github.com/shatim-ops/evo-cli/internal/output"
+	"github.com/shatim-ops/evo-cli/internal/sgrules"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -398,6 +401,7 @@ func newToolsCallCmd() *cobra.Command {
 			return runToolsCall(cmd, args[0], argsFile, argsJSON, argPairs, wait)
 		},
 	}
+	cmd.Flags().StringVar(&flagConfirmPreview, "confirm-preview", "", i18n.T("Use the preview_token from a previous preview", "Использовать preview_token из предыдущего превью"))
 	cmd.Flags().StringArrayVar(&argPairs, "arg", nil, i18n.T("Tool argument as name=value (repeatable)", "Аргумент инструмента: имя=значение (флаг повторяется)"))
 	cmd.Flags().StringVar(&argsJSON, "args-json", "", i18n.T("Tool arguments as a JSON object", "Аргументы инструмента объектом JSON"))
 	cmd.Flags().StringVar(&argsFile, "args-file", "", i18n.T("Read tool arguments from a JSON file", "Прочитать аргументы инструмента из файла JSON"))
@@ -461,6 +465,9 @@ func runToolsCall(cmd *cobra.Command, name, argsFile, argsJSON string, argPairs 
 	if err != nil {
 		return err
 	}
+	if cmd.Flags().Changed("confirm-preview") && (callArgs["preview_token"] != nil || flagConfirmPreview == "") {
+		return clerrors.New(clerrors.CodeUsage, i18n.T("Pass a non-empty preview_token either as an argument or with --confirm-preview, only once.", "Укажите непустой preview_token один раз, в аргументах или через --confirm-preview."), helpHint(cmd))
+	}
 	if cmd.Flags().Changed("wait") {
 		if err := applyWait(t, wait, callArgs); err != nil {
 			return err
@@ -498,6 +505,20 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 	for _, p := range schemaParams(t) {
 		params[p.Name] = p
 	}
+	if hasPreviewTokenPattern(t) {
+		params["preview_token"] = param{Name: "preview_token", Type: "string"}
+	}
+	paramOf := func(name string) (param, bool) {
+		if p, ok := params[name]; ok {
+			return p, true
+		}
+		if canon := tools.LegacyArgTarget(t.Name, name); canon != "" {
+			if p, ok := params[canon]; ok {
+				return p, true
+			}
+		}
+		return param{}, false
+	}
 	// A misspelt name in JSON is refused as one of --arg is; its types are
 	// checked below, by the tool's own check.
 	unknown := 0
@@ -509,7 +530,7 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 			delete(args, name) // null: as if not given
 			continue
 		}
-		if _, known := params[name]; !known {
+		if _, known := paramOf(name); !known {
 			unknown++
 		}
 	}
@@ -525,13 +546,20 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 			// a value, and a value may be a secret (Астра, #2256).
 			return nil, clerrors.New(clerrors.CodeUsage, i18n.Tf("--arg number %d: want name=value", "--arg номер %d: нужно имя=значение", i+1), "")
 		}
-		p, known := params[name]
+		p, known := paramOf(name)
 		if !known {
 			// What stands before the first "=" is a name only when the
 			// tool takes it: else it may be part of a value (a secret in
 			// Base64 ends with "="), so the pair is named by its place
 			// (Астра, #2316).
 			return nil, unknownArgError(t, i18n.Tf("%s has no argument named by --arg number %d", "у %s нет аргумента, названного в --arg номер %d", t.Name, i+1))
+		}
+		if t.Name == "k8s_helm" && name == "set" && !strings.HasPrefix(strings.TrimSpace(value), "[") {
+			if value != "" {
+				prev, _ := args[name].([]any)
+				args[name] = append(prev, value)
+			}
+			continue
 		}
 		v, err := coerceArg(p, value)
 		if err != nil {
@@ -554,7 +582,8 @@ func buildToolArgs(t tools.Tool, file, rawJSON string, pairs []string) (map[stri
 	}
 	for name, v := range args {
 		if items, ok := v.([]any); ok {
-			if err := checkItems(params[name], items); err != nil {
+			p, _ := paramOf(name)
+			if err := checkItems(p, items); err != nil {
 				return nil, clerrors.New(clerrors.CodeUsage, i18n.Tf("argument %s: %v", "аргумент %s: %v", name, err), describeHint(t.Name))
 			}
 		}
@@ -753,18 +782,60 @@ func applyWait(t tools.Tool, wait bool, args map[string]any) error {
 // tool in the words of deploy; 'evo tools call' shows the answer as is.
 // hints word a refusal for the caller (toolError).
 func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[string]any, human bool, hints toolHints) (string, error) {
+	if flagConfirmPreview != "" && args["preview_token"] == nil {
+		if !hasPreviewTokenPattern(t) {
+			return "", clerrors.New(clerrors.CodeUsage,
+				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
+				helpHint(cmd))
+		}
+		args["preview_token"] = flagConfirmPreview
+	}
+	var binding string
+	if human {
+		if cfg, err := configOf(nil); err == nil && (loginStore{name: cfg.Profile}).Refuses(login.ForMe) == nil {
+			binding = cfg.PersonalLoginBinding()
+		}
+	}
+	ctx = tools.WithPersonalVMAccess(ctx, binding)
+	ctx = tools.WithConsentSession(ctx, tools.NewEphemeralConsentSession("cli"))
 	// The stages of a long call go to stderr as it works (evo vm create:
 	// the wait for the VM); stdout gets only the tool's answer, unchanged.
-	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr()})
+	ctx = tools.WithCaller(ctx, &tools.Caller{Progress: cmdPrinter(cmd).OnStderr(), Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON})
 	opts := confirm.Options{Yes: flagYes, DryRun: flagDryRun, JSON: flagJSON,
 		Out: cmd.OutOrStdout(), Err: cmd.ErrOrStderr()}
 
+	cmdLabel := ""
+	if human {
+		cmdLabel = toolCommandPath(t)
+	}
 	if t.Mutating && !takesConfirmed(t) {
-		ok, err := confirm.Ask(ctx, confirm.Preview{Action: t.Name, Summary: callSummary(t.Name),
+		ok, err := confirm.Ask(ctx, confirm.Preview{Action: t.Name, Label: cmdLabel, Summary: callSummary(t.Name),
 			Lines: argLines(args), Details: args}, opts)
 		if !ok {
 			return "", err
 		}
+	}
+
+	explicitDeployToken := false
+	if t.Name == "deploy" {
+		if v, ok := args["preview_token"]; ok && v != nil {
+			explicitDeployToken = true
+		}
+	}
+	if explicitDeployToken && flagYes && !flagDryRun {
+		confirmed := make(map[string]any, len(args)+1)
+		maps.Copy(confirmed, args)
+		confirmed["confirmed"] = true
+		text, isErr := t.Handler(ctx, confirmed)
+		if isErr {
+			if flagJSON {
+				if resp := parseObject(text); resp["status"] == "confirmation_required" {
+					return "", confirmDeployReconfirm(ctx, t.Name, resp, opts)
+				}
+			}
+			return text, toolError(text, hints)
+		}
+		return text, nil
 	}
 
 	text, isErr := t.Handler(ctx, args)
@@ -781,14 +852,85 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 		}
 	}
 	if resp := parseObject(text); resp["status"] == "confirmation_required" {
-		preview := toolPreview(t.Name, resp)
-		if human {
-			if p, ok := createPreview(t.Name, resp); ok {
-				preview = p
+		interrupted := resp["interrupted"]
+		recovery, _ := interrupted.(map[string]any)
+		retryToken, _ := recovery["retry_confirmation"].(string)
+		props, _ := t.InputSchema["properties"].(map[string]any)
+		blocked, _ := recovery["blocked"].(bool)
+		// A running operation, an expired accepted create with unknown outcome
+		// (repeat_of), or an interruption for which the server cannot authorize
+		// a retry cannot proceed on a terminal answer or --yes.
+		blockedRetry := interrupted != nil && retryToken == "" && (recovery == nil || blocked || props["retry_confirmation"] != nil)
+		if resp["going_on"] != nil || resp["repeat_of"] != nil || blockedRetry {
+			err := toolError(text, hints)
+			if human {
+				var ce *clerrors.CLIError
+				if stderrors.As(err, &ce) && ce.Hint == "" {
+					if hint := blockedRetryHint(cmd, resp, args); hint != "" {
+						ce.Hint = hint
+					}
+				}
+			}
+			return text, err
+		}
+		confirmed := make(map[string]any, len(args)+1)
+		maps.Copy(confirmed, args)
+		if t.Name == "subnet_delete" && args["name"] != nil {
+			// A subnet name can move while the prompt is open. The
+			// confirmation and the journal must use the UUID shown here.
+			target, _ := resp["target"].(map[string]any)
+			id, _ := target["id"].(string)
+			if !uuidPattern.MatchString(id) {
+				return "", clerrors.New(clerrors.CodeUsage, i18n.T("the subnet preview has no target UUID", "в превью подсети отсутствует UUID цели"),
+					i18n.T("Select the subnet by UUID from 'evo vpc subnets'.", "Выберите подсеть по UUID в «evo vpc subnets»."))
+			}
+			delete(confirmed, "name")
+			confirmed["subnet_id"] = id
+		}
+		if t.Name == "deploy_apply" {
+			if cont, _ := resp["continue_existing_vm"].(bool); cont {
+				// Bind continuation consent to the exact existing VM shown in the preview
+				// so a vanished VM + cleared state can never silently create a new paid VM.
+				if vmID, _ := resp["vm_id"].(string); uuidPattern.MatchString(vmID) {
+					confirmed["vm_id"] = vmID
+				}
 			}
 		}
+		if t.Name == "deploy" && !explicitDeployToken {
+			if tok, _ := resp["preview_token"].(string); tok != "" {
+				confirmed["preview_token"] = tok
+			}
+		}
+		if t.Name == "destroy" && args["name"] != nil && args["vm_id"] == nil {
+			// A VM name can move while the prompt is open. The confirmation
+			// and the journal must use the UUID shown here.
+			target, _ := resp["target"].(map[string]any)
+			id, _ := target["id"].(string)
+			if !uuidPattern.MatchString(id) {
+				return "", clerrors.New(clerrors.CodeUsage, i18n.T("the VM preview has no target UUID", "в превью ВМ отсутствует UUID цели"),
+					i18n.T("Select the VM by UUID from 'evo vm list'.", "Выберите ВМ по UUID в «evo vm list»."))
+			}
+			delete(confirmed, "name")
+			confirmed["vm_id"] = id
+		}
+		var preview confirm.Preview
+		if !human {
+			preview = toolPreview(t.Name, resp)
+		} else if p, ok := createPreview(t.Name, resp); ok {
+			preview = p
+			if interrupted != nil && !(t.Name == "deploy_apply" && resp["continue_existing_vm"] == true) {
+				if warning, _ := resp["message"].(string); warning != "" {
+					preview.Lines = append(preview.Lines, warning)
+				}
+			}
+		} else {
+			preview = toolPreviewForView(t.Name, resp, t.CLI.Render)
+		}
+		if cmdLabel != "" {
+			preview.Label = cmdLabel
+		}
 		ask := opts
-		if interrupted, cut := resp["interrupted"]; cut {
+		if interrupted != nil {
 			// The question names a call of this tool that was cut with
 			// its outcome unknown: a call now is one more change, and
 			// only a person says whether to send it. --yes was given
@@ -796,24 +938,68 @@ func invokeTool(ctx context.Context, cmd *cobra.Command, t tools.Tool, args map[
 			// record of the cut call stays until a person does («Риск»,
 			// conclusion 176, У1 and У2).
 			ask.PersonOnly = true
-			ask.Hint = cutCallHint(cmd, interrupted)
-			ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, args, interrupted) }
+			ask.Hint = cutCallHint(cmd, interrupted, args)
+			if retryToken != "" {
+				confirmed["retry_confirmation"] = retryToken
+			} else if m, _ := interrupted.(map[string]any); t.Name != "deploy" || m["floating_ip"] == nil {
+				ask.Answered = func() { registryOf(cmd).CutCallAnswered(ctx, t.Name, confirmed, interrupted) }
+			}
+		}
+		// VM creation rechecks the floating IP list after consent. A failed
+		// check must leave just the JSON error, with no stale preview token.
+		var notice strings.Builder
+		if human && t.Name == "provision" && ask.Yes && ask.JSON && !ask.PersonOnly {
+			ask.Err = &notice
 		}
 		ok, err := confirm.Ask(ctx, preview, ask)
 		if !ok {
 			return "", err
 		}
-		confirmed := make(map[string]any, len(args)+1)
-		for k, v := range args {
-			confirmed[k] = v
+		if previewID, _ := resp["preview_id"].(string); previewID != "" && props["preview_id"] != nil {
+			confirmed["preview_id"] = previewID
+		}
+		if !opts.Yes {
+			if previewTok, _ := resp["preview_token"].(string); previewTok != "" && confirmed["preview_token"] == nil {
+				confirmed["preview_token"] = previewTok
+			}
 		}
 		confirmed["confirmed"] = true
 		text, isErr = t.Handler(ctx, confirmed)
+		if notice.Len() != 0 {
+			result := parseObject(text)
+			if !isErr || result["reason"] != clerrors.CodeAPIError || result["status"] != "error" || result["vm_id"] != nil {
+				fmt.Fprint(opts.Err, notice.String())
+			}
+		}
 	}
 	if isErr {
+		if human && !flagJSON && t.Name == "provision" {
+			if resp := parseObject(text); resp["status"] == "confirmation_required" && resp["preview"] != nil {
+				renderUpdatedPreview(cmd.ErrOrStderr(), t.Name, resp)
+			}
+		}
+		if flagJSON && t.Name == "deploy" {
+			if resp := parseObject(text); resp["status"] == "confirmation_required" {
+				return "", confirmDeployReconfirm(ctx, t.Name, resp, opts)
+			}
+		}
 		return text, toolError(text, hints)
 	}
 	return text, nil
+}
+
+func confirmDeployReconfirm(ctx context.Context, name string, resp map[string]any, opts confirm.Options) error {
+	ask := opts
+	ask.NoPrompt = true
+	ask.PersonOnly = true
+	if w, _ := resp["warning"].(string); w != "" {
+		ask.Hint = w
+	} else {
+		ask.Hint = i18n.T("Review the updated preview and re-run with the new preview_token and --yes.",
+			"Проверьте обновлённое превью и повторите вызов с новым preview_token и --yes.")
+	}
+	_, err := confirm.Ask(ctx, toolPreview(name, resp), ask)
+	return err
 }
 
 // toolCommandPath is the command CLISpec gives the tool ("evo vm create";
@@ -825,15 +1011,62 @@ func toolCommandPath(t tools.Tool) string {
 	return strings.Join(strings.Fields("evo "+t.CLI.Group+" "+t.CLI.Verb), " ")
 }
 
+func readCommandForCLI(cmd *cobra.Command, readTool string, args map[string]any) string {
+	if readTool == "" {
+		return ""
+	}
+	rt, ok := registryOf(cmd).Lookup(readTool)
+	if !ok {
+		return ""
+	}
+	base := toolCommandPath(rt)
+	if base == "" {
+		return ""
+	}
+	for _, arg := range rt.CLI.Args {
+		if v, _ := args[arg].(string); uuidPattern.MatchString(v) {
+			base += " " + v
+		} else {
+			base += " <" + strings.ReplaceAll(arg, "_", "-") + ">"
+		}
+	}
+	return base
+}
+
+func blockedRetryHint(cmd *cobra.Command, resp, args map[string]any) string {
+	if recovery, _ := resp["interrupted"].(map[string]any); recovery != nil {
+		readName, _ := recovery["read_tool"].(string)
+		readCmd := readCommandForCLI(cmd, readName, args)
+		if readCmd != "" {
+			if wait, ok := recovery["wait_seconds"].(float64); ok && wait > 0 {
+				return i18n.Tf("Wait %d s, check the resource with '%s', then run the command again at a terminal.",
+					"Подождите %d с, проверьте ресурс командой «%s», затем повторите команду в терминале.", int(wait), readCmd)
+			}
+			return i18n.Tf("Check the resource with '%s', then run the command again at a terminal.",
+				"Проверьте ресурс командой «%s», затем повторите команду в терминале.", readCmd)
+		}
+	}
+	if going, _ := resp["going_on"].(map[string]any); going != nil {
+		readName, _ := going["read"].(string)
+		if readCmd := readCommandForCLI(cmd, readName, args); readCmd != "" {
+			return i18n.Tf("Wait for the earlier command to finish and check the resource with '%s'.",
+				"Дождитесь окончания предыдущей команды и проверьте ресурс командой «%s».", readCmd)
+		}
+	}
+	return ""
+}
+
 // cutCallHint is the hint of the refusal to answer a question about a cut
 // call with --yes: the command that shows the resource — the read the
 // question names by its tool (interrupted.read_tool) — and where the
 // answer is given.
-func cutCallHint(cmd *cobra.Command, interrupted any) string {
+func cutCallHint(cmd *cobra.Command, interrupted any, args map[string]any) string {
 	read := ""
 	if m, _ := interrupted.(map[string]any); m != nil {
 		name, _ := m["read_tool"].(string)
-		if t, ok := registryOf(cmd).Lookup(name); ok {
+		if name == "dns_records" || name == "vpc_routes" {
+			read = readCommandForCLI(cmd, name, args)
+		} else if t, ok := registryOf(cmd).Lookup(name); ok {
 			read = toolCommandPath(t)
 		}
 	}
@@ -862,8 +1095,45 @@ func parseObject(text string) map[string]any {
 // toolPreview turns a confirmation_required answer into a confirm.Preview:
 // the message first, then every other field.
 func toolPreview(name string, resp map[string]any) confirm.Preview {
+	return toolPreviewForView(name, resp, "")
+}
+
+func toolPreviewForView(name string, resp map[string]any, view string) confirm.Preview {
 	p := confirm.Preview{Action: name, Summary: callSummary(name), Details: resp}
+	if name == "destroy" {
+		if target, _ := resp["target"].(map[string]any); target != nil {
+			vmID, _ := target["id"].(string)
+			vmName, _ := target["name"].(string)
+			switch {
+			case vmName != "" && vmID != "":
+				p.Summary = i18n.Tf("delete VM %s (%s)", "удалить ВМ %s (%s)", engine.PreviewText(vmName), engine.PreviewText(vmID))
+			case vmID != "":
+				p.Summary = i18n.Tf("delete VM %s", "удалить ВМ %s", engine.PreviewText(vmID))
+			case vmName != "":
+				p.Summary = i18n.Tf("delete VM %s", "удалить ВМ %s", engine.PreviewText(vmName))
+			default:
+				p.Summary = i18n.T("delete VM", "удалить ВМ")
+			}
+			p.JSONSummary = i18n.T("delete VM", "удалить ВМ")
+		} else {
+			p.Summary = i18n.T("delete deployment", "удалить развёртывание")
+			p.JSONSummary = i18n.T("delete deployment", "удалить развёртывание")
+		}
+	}
+	if name == "deploy_apply" {
+		if cont, _ := resp["continue_existing_vm"].(bool); cont {
+			if vmID, _ := resp["vm_id"].(string); vmID != "" {
+				p.Summary = i18n.Tf("continue existing VM %s", "продолжить настройку существующей ВМ %s", engine.PreviewText(vmID))
+				p.JSONSummary = i18n.T("continue existing VM", "продолжить настройку существующей ВМ")
+			}
+			p.Lines = deployApplyContinuationLines(resp, true)
+			return p
+		}
+	}
 	if msg, ok := resp["message"].(string); ok && msg != "" {
+		if name == "destroy" {
+			msg = cliDestroyPreviewMessage(msg)
+		}
 		p.Lines = append(p.Lines, msg)
 	}
 	rest := map[string]any{}
@@ -873,6 +1143,19 @@ func toolPreview(name string, resp map[string]any) confirm.Preview {
 			rest[k] = v
 		}
 	}
+	if lines := deployPortRuleLines(name, rest["port_rules"]); len(lines) > 0 {
+		p.Lines = append(p.Lines, lines...)
+		delete(rest, "port_rules")
+	}
+	if left, ok := openLeftOf(resp); ok {
+		for _, line := range left.Lines() {
+			p.Lines = append(p.Lines, engine.PreviewText(line))
+		}
+		delete(rest, "open_to_internet_left")
+	}
+	if view == "dns-unlink" {
+		dnsUnlinkLabels(rest)
+	}
 	// Whether evo made what a delete takes (P3), in words.
 	if prov, ok := provenanceOf(resp); ok {
 		p.Lines = append(p.Lines, engine.ProvenanceLine(prov))
@@ -880,6 +1163,77 @@ func toolPreview(name string, resp map[string]any) confirm.Preview {
 	}
 	p.Lines = append(p.Lines, argLines(rest)...)
 	return p
+}
+
+// A continuation may include the original plan preview as well. In that
+// case its parameters already show the approved user keys.
+func deployApplyContinuationLines(resp map[string]any, showKeys bool) []string {
+	var lines []string
+	if msg, ok := resp["message"].(string); ok && msg != "" {
+		lines = append(lines, msg)
+	}
+	if planID, _ := resp["plan_id"].(string); planID != "" {
+		line := i18n.Tf("plan: %s", "план: %s", engine.PreviewText(planID))
+		if exp, _ := resp["expires_at"].(string); exp != "" {
+			line += i18n.Tf(" (expires %s)", " (действует до %s)", engine.PreviewText(exp))
+		}
+		lines = append(lines, line)
+	}
+	if projectID, _ := resp["project_id"].(string); projectID != "" {
+		lines = append(lines, i18n.Tf("project: %s", "проект: %s", engine.PreviewText(projectID)))
+	}
+	if vmID, _ := resp["vm_id"].(string); vmID != "" {
+		lines = append(lines, i18n.Tf("vm_id: %s", "vm_id: %s", engine.PreviewText(vmID)))
+	}
+	if fipID, _ := resp["floating_ip_id"].(string); fipID != "" {
+		lines = append(lines, i18n.Tf("floating_ip_id: %s", "floating_ip_id: %s", engine.PreviewText(fipID)))
+	}
+	if keys := previewStringSlice(resp["user_ssh_public_keys"]); showKeys && len(keys) > 0 {
+		safe := make([]string, 0, len(keys))
+		for _, k := range keys {
+			safe = append(safe, engine.PreviewText(k))
+		}
+		lines = append(lines, engine.ParamLabel("user_ssh_public_keys")+": "+strings.Join(safe, ", "))
+	}
+	for _, s := range previewStringSlice(resp["actions"]) {
+		lines = append(lines, "- "+s)
+	}
+	return lines
+}
+
+// cliDestroyPreviewMessage adapts MCP destroy preview prose for human-readable
+// CLI output so the internal MCP tool name "destroy" is not shown to CLI users.
+func cliDestroyPreviewMessage(msg string) string {
+	replacer := strings.NewReplacer(
+		"destroy permanently deletes the VM in target and all data on its disks (irreversible).",
+		"This permanently deletes the VM and all data on its disks (irreversible).",
+		"destroy безвозвратно удаляет ВМ из поля target и все данные на её дисках.",
+		"ВМ и все данные на её дисках будут удалены безвозвратно.",
+		"The VM in target is recorded here but is no longer in the cloud: destroy cleans up its local record and releases what is listed below.",
+		"This VM is recorded locally but is no longer in the cloud: this cleans up its local record and releases what is listed below.",
+		"ВМ из поля target записана здесь, но в облаке её уже нет: destroy удаляет её локальную запись и освобождает перечисленное ниже.",
+		"Эта ВМ записана локально, но в облаке её уже нет: команда удалит её локальную запись и освободит перечисленное ниже.",
+		"destroy permanently deletes the current deployment VM and all its data (irreversible).",
+		"This permanently deletes the current deployment VM and all its data (irreversible).",
+		"destroy безвозвратно удаляет ВМ текущего развёртывания и все её данные.",
+		"ВМ текущего развёртывания и все её данные будут удалены безвозвратно.",
+	)
+	return replacer.Replace(msg)
+}
+
+// openLeftOf is the "open_to_internet_left" of a destroy preview resp, when it
+// holds recognized OpenLeft data (engine.OpenLeft).
+func openLeftOf(resp map[string]any) (*engine.OpenLeft, bool) {
+	raw, ok := resp["open_to_internet_left"]
+	if !ok || raw == nil {
+		return nil, false
+	}
+	var left engine.OpenLeft
+	b, err := json.Marshal(raw)
+	if err != nil || json.Unmarshal(b, &left) != nil || (len(left.Groups) == 0 && left.Unread == "") {
+		return nil, false
+	}
+	return &left, true
 }
 
 // provenanceOf is the "provenance" of a delete preview resp, when it has
@@ -911,7 +1265,94 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 	if json.Unmarshal(b, &cp) != nil || cp.Resource == "" {
 		return confirm.Preview{}, false
 	}
-	p := engine.ShowCreatePreview(name, cp)
+	adopts, _ := resp["adopts"].(map[string]any)
+	adoptVMID, _ := adopts["vm_id"].(string)
+	if cp.AdoptingVMID == "" {
+		cp.AdoptingVMID, _ = resp["vm_id"].(string)
+		if cp.AdoptingVMID == "" {
+			cp.AdoptingVMID = adoptVMID
+		}
+	}
+	if name == "provision" && adoptVMID != "" {
+		cp.AdoptContinuation = true
+		cp.AdoptFloatingIPID, _ = adopts["floating_ip_id"].(string)
+	}
+	continuingPlan := name == "deploy_apply" && resp["continue_existing_vm"] == true
+	shown := cp
+	if continuingPlan {
+		shown.AdoptContinuation = true
+		shown.AdoptFloatingIPID, _ = resp["floating_ip_id"].(string)
+		shown.ProjectID = "" // the continuation names the project
+	}
+	p := engine.ShowCreatePreview(name, shown)
+	if continuingPlan {
+		// The message includes the exact command and the incremental cost.
+		p.Lines = append(deployApplyContinuationLines(resp, false), p.Lines[1:]...)
+	}
+	if cp.AdoptContinuation {
+		adoptVMStatus, _ := adopts["vm_status"].(string)
+		safeID := engine.PreviewText(adoptVMID)
+		if resp["vm_id"] == nil {
+			p.Summary = i18n.Tf("continue existing VM %s", "продолжить настройку существующей ВМ %s", safeID)
+		}
+		p.JSONSummary = i18n.T("continue existing VM", "продолжить настройку существующей ВМ")
+		header := i18n.Tf("Will continue existing VM %s: no new VM or boot disk is created",
+			"Будет продолжена существующая ВМ %s: новая ВМ и загрузочный диск не создаются", safeID)
+		if adoptVMStatus != "" {
+			header = i18n.Tf("Will continue existing VM %s (%s): no new VM or boot disk is created",
+				"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются",
+				safeID, engine.PreviewText(adoptVMStatus))
+		}
+		actions := []string{
+			i18n.T("- wait for the existing VM to become ready", "- дождаться готовности существующей ВМ"),
+		}
+		if (cp.PublicIP == nil || *cp.PublicIP) && cp.FloatingIPAction != "attached" && cp.FloatingIPAction != "foreign" {
+			if strings.TrimSpace(cp.AdoptFloatingIPID) != "" {
+				actions = append(actions, i18n.Tf("- confirm or attach recorded floating IP %s (without creating a second address)",
+					"- подтвердить или привязать сохранённый floating IP %s (без создания второго адреса)",
+					engine.PreviewText(cp.AdoptFloatingIPID)))
+			} else {
+				actions = append(actions, i18n.T("- confirm or attach a floating IP if needed", "- подтвердить или привязать floating IP при необходимости"))
+			}
+		}
+		for _, prm := range cp.Params {
+			if prm.Key == "ports" && fmt.Sprint(prm.Value) != "" {
+				actions = append(actions, i18n.T("- open requested ports in the security group", "- открыть запрошенные порты в группе безопасности"))
+				break
+			}
+		}
+		restLines := p.Lines
+		if len(restLines) > 0 {
+			restLines = restLines[1:]
+		}
+		nextLines := make([]string, 0, 1+len(actions)+len(restLines))
+		nextLines = append(nextLines, header)
+		nextLines = append(nextLines, actions...)
+		nextLines = append(nextLines, restLines...)
+		p.Lines = nextLines
+	}
+	if name == "deploy" {
+		if upd, ok := resp["update"].(bool); ok {
+			val := i18n.T("no (creates a new VM)", "нет (создаст новую ВМ)")
+			if upd {
+				val = i18n.T("yes (existing VM)", "да (существующая ВМ)")
+			}
+			p.Lines = append(p.Lines, engine.ParamLabel("update")+": "+val)
+		}
+	}
+	if name == "deploy_apply" && !continuingPlan {
+		if planID, _ := resp["plan_id"].(string); planID != "" {
+			line := i18n.Tf("plan: %s", "план: %s", engine.PreviewText(planID))
+			if exp, _ := resp["expires_at"].(string); exp != "" {
+				line += i18n.Tf(" (expires %s)", " (действует до %s)", engine.PreviewText(exp))
+			}
+			p.Lines = append(p.Lines, line)
+		}
+	}
+	p.Lines = append(p.Lines, deployPortRuleLines(name, resp["port_rules"])...)
+	if tok, _ := resp["preview_token"].(string); tok != "" {
+		p.Lines = append(p.Lines, i18n.Tf("preview token: %s", "токен превью: %s", engine.PreviewText(tok)))
+	}
 	details := make(map[string]any, len(resp))
 	for k, v := range resp {
 		details[k] = v
@@ -921,6 +1362,47 @@ func createPreview(name string, resp map[string]any) (confirm.Preview, bool) {
 	details["preview"] = cp
 	p.Details = details
 	return p, true
+}
+
+// Targeted destroy already returns port_rules as human-readable strings.
+// Only a recognized deploy object replaces the generic field in the preview.
+func deployPortRuleLines(name string, raw any) []string {
+	obj, ok := raw.(map[string]any)
+	if name != "deploy" || !ok {
+		return nil
+	}
+	var ports sgrules.PortPreview
+	b, err := json.Marshal(obj)
+	if err != nil || json.Unmarshal(b, &ports) != nil {
+		return nil
+	}
+	switch ports.Status {
+	case "checked", "not_checked", "not_applicable":
+		return ports.HumanLines()
+	}
+	return nil
+}
+
+func previewStringSlice(v any) []string {
+	switch xs := v.(type) {
+	case []string:
+		out := make([]string, 0, len(xs))
+		for _, s := range xs {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(xs))
+		for _, x := range xs {
+			if s, ok := x.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 func callSummary(tool string) string { return i18n.T("call ", "вызвать ") + tool }
@@ -1091,6 +1573,10 @@ func argumentHint(argument, format string, h toolHints) string {
 		return i18n.Tf("Pass a UUID in %s; see '%s'.", "Передайте UUID в %s; см. '%s'.", how, h.help)
 	case "cidr":
 		return i18n.Tf("Pass a CIDR in %s; see '%s'.", "Передайте CIDR в %s; см. '%s'.", how, h.help)
+	case "plan-id":
+		return i18n.Tf("Pass a plan_id (plan-0123456789ab) in %s; see '%s'.", "Передайте plan_id (plan-0123456789ab) в %s; см. '%s'.", how, h.help)
+	case "stack-job-id":
+		return i18n.Tf("Pass a job_id (stk-<10 hex digits>) in %s; see '%s'.", "Передайте job_id (stk-<10 шестнадцатеричных цифр>) в %s; см. '%s'.", how, h.help)
 	default:
 		return i18n.Tf("Check %s; see '%s'.", "Проверьте %s; см. '%s'.", how, h.help)
 	}
@@ -1116,6 +1602,12 @@ func toolError(text string, h toolHints) error {
 			}
 		}
 		reason, _ = m["reason"].(string)
+		if reason == "" && m["status"] == "confirmation_required" {
+			reason = clerrors.CodeConfirmationRequired
+			if w, ok := m["warning"].(string); ok && w != "" {
+				msg, msgKey = w, "warning"
+			}
+		}
 		hint, _ = m["hint"].(string)
 		if cli := missingInputHint(m, h); cli != "" {
 			hint = cli
@@ -1135,9 +1627,13 @@ func toolError(text string, h toolHints) error {
 		code, msg = prefix, rest
 	}
 	if code == "" {
-		code = clerrors.CodeAPIError
-		if low := strings.ToLower(text); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
-			code = clerrors.CodeNotFound
+		if m := parseObject(text); m != nil && m["status"] == "confirmation_required" {
+			code = clerrors.CodeConfirmationRequired
+		} else {
+			code = clerrors.CodeAPIError
+			if low := strings.ToLower(text); strings.Contains(low, "not found") || strings.Contains(low, "не найден") {
+				code = clerrors.CodeNotFound
+			}
 		}
 	}
 	if hint == "" {
@@ -1159,7 +1655,7 @@ func toolError(text string, h toolHints) error {
 	if reason == clerrors.ReasonInterrupted {
 		// The tool was cancelled (D69): exit code 130, reason INTERRUPTED,
 		// as a command the person interrupted.
-		return fmt.Errorf("%w: %w", context.Canceled, ce)
+		return fmt.Errorf(i18n.T("%w: %w", "%w: %w"), context.Canceled, ce)
 	}
 	return ce
 }
@@ -1207,4 +1703,16 @@ func applyScopeFlags(overrides map[string]any) {
 	if _, ok := overrides["Region"]; !ok && flagRegion != "" {
 		overrides["Region"] = flagRegion
 	}
+}
+
+// checkGlobalProjectID validates an explicitly passed global --project-id flag
+// against the UUID schema rule before an engine is built or any HTTP call runs.
+func checkGlobalProjectID(h toolHints) error {
+	if flagProjectID == "" {
+		return nil
+	}
+	if err := tools.CheckUUIDArg("project_id", flagProjectID); err != nil {
+		return toolError(tools.ErrResult(err), h)
+	}
+	return nil
 }

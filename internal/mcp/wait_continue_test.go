@@ -78,7 +78,7 @@ func checkH14Provision(t *testing.T, transport string, wait bool) {
 		handler = NewHTTPHandler(s, HTTPOptions{})
 		defer handler.Close()
 	}
-	args := map[string]any{"name": "web", "no_public_ip": true, "confirmed": true}
+	args := map[string]any{"name": "web", "no_public_ip": true, "image_metadata": map[string]any{"public_key": provisionOwnerKey}, "confirmed": true}
 	if wait {
 		args["wait"] = true
 	}

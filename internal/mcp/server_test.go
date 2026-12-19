@@ -8,10 +8,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -156,6 +158,31 @@ func TestToolsList(t *testing.T) {
 	}
 }
 
+func TestToolsList_OnlyRepeatedLabelsAreOmitted(t *testing.T) {
+	list := newTestServer(t).ListTools()
+	reg := tools.New(nilFactory)
+	for _, entry := range list {
+		src, ok := reg.Lookup(entry.Name)
+		if !ok {
+			t.Fatalf("unknown tool %q", entry.Name)
+		}
+		original := src.InputSchema["properties"].(map[string]any)
+		for key, raw := range entry.InputSchema["properties"].(map[string]any) {
+			prop := raw.(map[string]any)
+			if _, described := prop["description"]; !described {
+				desc, _ := original[key].(map[string]any)["description"].(string)
+				if strings.ReplaceAll(strings.ToLower(desc), " ", "_") != key {
+					t.Errorf("%s.%s: missing %q in tools/list", entry.Name, key, desc)
+				}
+				prop["description"] = desc
+			}
+		}
+		if !reflect.DeepEqual(entry.InputSchema, src.InputSchema) {
+			t.Errorf("%s: tools/list changed validation rules or argument help", entry.Name)
+		}
+	}
+}
+
 // Every tool carries MCP annotations: readOnlyHint is the opposite of
 // Mutating, every *_delete and the listed destroying tools are destructive,
 // a read is idempotent and never destructive. A tool revealing a secret
@@ -188,8 +215,13 @@ func TestToolsList_Annotations(t *testing.T) {
 		// vm_stop takes the service down and may lose what the VM held in
 		// memory (D99, §4.3).
 		"vm_stop": true,
+		// Unlinking stops DNS resolution in the selected VPC.
+		"dns_zone_unlink": true,
 		// A scale down deletes nodes with the data on their disks (D99).
 		"k8s_nodepool_scale": true,
+		// Irreversible Kubernetes version upgrades (no rollback API).
+		"k8s_upgrade":          true,
+		"k8s_nodepool_upgrade": true,
 		// vm_reboot takes the service down for the time of the reboot (§5.2).
 		"vm_reboot": true,
 		// vm_resize of a running VM may restart its guest OS: the probe does
@@ -317,5 +349,38 @@ func TestServer_HasTheCallBudget(t *testing.T) {
 	s := New(nil, "test")
 	if got := s.reg.CallBudget(); got != tools.MCPCallBudget {
 		t.Errorf("call budget %v, want %v", got, tools.MCPCallBudget)
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunContext_WriteResponseWrapsCause(t *testing.T) {
+	sentinel := errors.New("broken stdout")
+	t.Cleanup(func() { i18n.SetLang("en") })
+
+	cases := []struct {
+		lang string
+		want string
+	}{
+		{lang: "en", want: "write response: broken stdout"},
+		{lang: "ru", want: "запись ответа: broken stdout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			s := newTestServer(t)
+			err := s.RunContext(t.Context(), strings.NewReader(initLine+"\n"), errWriter{err: sentinel})
+			if err == nil {
+				t.Fatal("RunContext returned nil, want write error")
+			}
+			if !errors.Is(err, sentinel) {
+				t.Errorf("errors.Is(%v, sentinel) = false, want true", err)
+			}
+			if got := err.Error(); got != tc.want {
+				t.Errorf("err.Error() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

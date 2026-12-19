@@ -21,11 +21,15 @@ import (
 type dnsVPCAPI struct {
 	*subnetAPI
 	mu      sync.Mutex
+	calls   int
 	zone    map[string]any // the body of the zone create
 	servers []string       // the VPC of each DNS server
 }
 
 func (a *dnsVPCAPI) RoundTrip(r *http.Request) (*http.Response, error) {
+	a.mu.Lock()
+	a.calls++
+	a.mu.Unlock()
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Content-Type", "application/json")
 	if r.URL.Path == "/v1/dnsServers" {
@@ -81,6 +85,52 @@ func TestDNSZoneCreate_PrivateZoneLinksAVPC(t *testing.T) {
 	args = map[string]any{"domain": "corp.internal.", "type": "private", "vpc_id": subnetOtherVP, "confirmed": true}
 	if _, text, isErr := callNamed(t, r, "dns_zone_create", args); isErr || fmt.Sprint(api.zone["linkedVpcIds"]) != "["+subnetOtherVP+"]" {
 		t.Errorf("vpc_id %s: %v, %s", subnetOtherVP, api.zone["linkedVpcIds"], text)
+	}
+
+	// Domain without trailing dot or malformed FQDN: USAGE before any cloud call or consent (0 API requests).
+	label63 := strings.Repeat("a", 63)
+	label64 := strings.Repeat("a", 64)
+	tooLong254 := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 62) + "."
+	for _, bad := range []string{
+		"example.com",
+		"corp.internal",
+		".",
+		"..",
+		"example.com..",
+		".example.com.",
+		"bad..example.com.",
+		label64 + ".example.com.",
+		"sub." + label64 + ".com.",
+		tooLong254,
+	} {
+		for _, confirmed := range []bool{false, true} {
+			api.mu.Lock()
+			api.calls = 0
+			api.zone = nil
+			api.mu.Unlock()
+			m, text, isErr := callNamed(t, r, "dns_zone_create", map[string]any{"domain": bad, "confirmed": confirmed})
+			api.mu.Lock()
+			calls := api.calls
+			zone := api.zone
+			api.mu.Unlock()
+			if !isErr || m["reason"] != "USAGE" || zone != nil || calls != 0 || m["status"] == "confirmation_required" {
+				t.Errorf("domain %q (confirmed=%v): want USAGE before consent and 0 API calls (calls=%d), got %s", bad, confirmed, calls, text)
+			}
+			if !strings.HasSuffix(bad, ".") && !strings.Contains(text, "trailing dot") {
+				t.Errorf("domain %q: want trailing dot explanation, got %s", bad, text)
+			}
+		}
+	}
+	// A 63-byte label is valid and reaches preview (confirmation_required).
+	api.mu.Lock()
+	api.calls = 0
+	api.mu.Unlock()
+	if m, text, _ := callNamed(t, r, "dns_zone_create", map[string]any{"domain": label63 + ".example.com."}); m["status"] != "confirmation_required" {
+		t.Errorf("63-byte label domain should be accepted into preview, got %s", text)
+	}
+	// Invalid domain value is not echoed back in the refusal.
+	if _, text, isErr := callNamed(t, r, "dns_zone_create", map[string]any{"domain": "secret-tok-12345"}); !isErr || strings.Contains(text, "secret-tok-12345") {
+		t.Errorf("secret domain value echoed in refusal: %s", text)
 	}
 
 	for _, c := range []struct {

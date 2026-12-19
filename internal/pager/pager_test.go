@@ -216,6 +216,53 @@ func TestItemProgress_PreservesPartialOverlapAndUnknownKeys(t *testing.T) {
 	}
 }
 
+func TestItemProgress_TerminalOverlapChecksEquivalenceAndRejectsContinuation(t *testing.T) {
+	sameVal := func(a, b map[string]any) bool { return a["v"] == b["v"] }
+
+	t.Run("terminal_equivalent_allowed", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "", ObjectID, sameVal); err != nil {
+			t.Fatalf("terminal equivalent duplicate should succeed: %v", err)
+		}
+	})
+
+	t.Run("terminal_conflict_rejected", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 2}}, "", ObjectID, sameVal)
+		if !errors.Is(err, errIncomplete) {
+			t.Fatalf("terminal conflicting duplicate should fail with incomplete: %v", err)
+		}
+	})
+
+	t.Run("non_terminal_duplicate_rejected", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p3", ObjectID, sameVal)
+		if !errors.Is(err, errIncomplete) {
+			t.Fatalf("continuation page with no new IDs should fail with incomplete: %v", err)
+		}
+	})
+
+	t.Run("repeated_token_rejected", func(t *testing.T) {
+		var progress ItemProgress
+		if err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "a", "v": 1}}, "p2", ObjectID, sameVal); err != nil {
+			t.Fatal(err)
+		}
+		err := CheckProgressAllowTerminalOverlap(&progress, []map[string]any{{"id": "b", "v": 2}}, "p2", ObjectID, sameVal)
+		if !errors.Is(err, errIncomplete) {
+			t.Fatalf("repeated page token should fail with incomplete: %v", err)
+		}
+	})
+}
+
 func TestNamedKeepsParseContextAndCause(t *testing.T) {
 	cause := Incomplete("null page")
 	err := Named("service: clusters", fmt.Errorf("parse clusters: %w", cause))
@@ -225,5 +272,27 @@ func TestNamedKeepsParseContextAndCause(t *testing.T) {
 	var coded *clierrors.CLIError
 	if !errors.As(err, &coded) || coded.Code != cause.Code || coded.Hint != cause.Hint {
 		t.Fatalf("lost reason or hint: %v", err)
+	}
+}
+
+func TestIncompleteWithCause_PreservesIncompleteAndCloudError(t *testing.T) {
+	cloud := &clierrors.CloudError{Service: "s3", Status: 404, Body: "page not found"}
+	err := IncompleteWithCause("S3 returned 404 on a continuation page", cloud)
+	if !IsIncomplete(err) {
+		t.Fatalf("IsIncomplete(err) = false, want true (%v)", err)
+	}
+	if got := clierrors.Reason(err); got != clierrors.CodeAPIError {
+		t.Fatalf("Reason(err) = %q, want %q", got, clierrors.CodeAPIError)
+	}
+	if got := clierrors.ExitCode(err); got != clierrors.ExitAPI {
+		t.Fatalf("ExitCode(err) = %d, want %d", got, clierrors.ExitAPI)
+	}
+	var ce *clierrors.CloudError
+	if !errors.As(err, &ce) || ce.Status != 404 || ce.Service != "s3" {
+		t.Fatalf("errors.As(*CloudError) = %+v, want s3/404", ce)
+	}
+	named := Named("s3: list objects", err)
+	if !IsIncomplete(named) || !errors.As(named, &ce) || ce.Status != 404 {
+		t.Fatalf("Named lost IsIncomplete or CloudError: %v", named)
 	}
 }

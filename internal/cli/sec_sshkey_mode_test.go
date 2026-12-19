@@ -16,6 +16,7 @@ import (
 
 	"github.com/shatim-ops/evo-cli/internal/auth"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // SEC-2: закрытый ключ деплоя, пришедший с чужим репозиторием (git
@@ -96,7 +97,7 @@ func TestSSHKey_MCPEngineRefusesLooseKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	plantKey(t, cwd, 0o644)
-	eng, err := mcpEngineFactory(nil, nil)(nil)
+	eng, err := mcpEngineFactory(projectscope.Policy{}, nil)(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

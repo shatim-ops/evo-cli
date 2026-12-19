@@ -295,7 +295,7 @@ func TestDeploy_InterruptOnExistingVM_NotWrapped(t *testing.T) {
 	dep.streamHook = func(context.Context, string) error { cancel(); return context.Canceled }
 	eng, dir := newTestEngine(t, &mockCloudAPI{}, dep)
 	sf := &state.File{Version: 1}
-	sf.UpsertDeployment(state.DeploymentRecord{ID: "vm-old", VMID: "vm-old", VMIP: "127.0.0.1", SSHUser: "user1", Status: "running", ComposeHash: "other"})
+	sf.UpsertDeployment(state.DeploymentRecord{ID: "vm-old", VMID: "vm-old", VMIP: "127.0.0.1", SSHUser: "user1", SSHHostKeyFingerprint: "SHA256:known", Status: "running", ComposeHash: "other"})
 	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 		t.Fatal(err)
 	}

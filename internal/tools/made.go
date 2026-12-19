@@ -105,6 +105,9 @@ func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m m
 	madeNote(res, m, false)
 	switch {
 	case err == nil && listed && kind == stateMade:
+		if m.tool == "snat_create" {
+			reads.put(res)
+		}
 		res[m.field] = mergedItem(res[m.field], item)
 		madeNote(res, m, true)
 		return toJSON(res), false
@@ -160,7 +163,7 @@ func madeAnswer(ctx context.Context, eng *engine.Engine, res map[string]any, m m
 		nextStep(res, m.list, map[string]any{"ids": []any{id}})
 	}
 	if stderrors.Is(err, context.Canceled) {
-		return errAnswer(fmt.Errorf("%s: %w", i18n.Tf("%s %s: the wait was cancelled, the platform goes on making it",
+		return errAnswer(fmt.Errorf(i18n.T("%s: %w", "%s: %w"), i18n.Tf("%s %s: the wait was cancelled, the platform goes on making it",
 			"%s %s: ожидание прервано, платформа продолжает создание", i18n.T(m.what, m.whatRU), quoteCloud(id)), err), res), true
 	}
 	return toJSON(res), false

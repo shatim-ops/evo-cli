@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -197,6 +198,44 @@ func TestLogs_APIError(t *testing.T) {
 	}
 }
 
+func TestCreate_499InstanceTypeNotFoundIsUsage(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(499)
+		fmt.Fprint(w, `{"message":"Instance type by resources not found"}`)
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		lang    string
+		wantMsg string
+	}{
+		{i18n.EN, "container-apps API 499: Instance type by resources not found"},
+		{i18n.RU, "Cloud.ru отклонил запрос (container-apps API 499). Ответ облака: «Instance type by resources not found»"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			_, err := New("tok", "proj", srv.URL).Create(context.Background(), CreateContainerReq{Name: "app"})
+			var cliErr *clierrors.CLIError
+			if !errors.As(err, &cliErr) || cliErr.Code != clierrors.CodeUsage {
+				t.Fatalf("expected USAGE CLIError, got %v", err)
+			}
+			if cliErr.Message != tc.wantMsg {
+				t.Errorf("Message = %q, want %q", cliErr.Message, tc.wantMsg)
+			}
+			if clierrors.ExitCode(err) != clierrors.ExitGeneral {
+				t.Errorf("ExitCode = %d, want %d", clierrors.ExitCode(err), clierrors.ExitGeneral)
+			}
+			var ce *clierrors.CloudError
+			if !errors.As(err, &ce) || ce.Status != 499 || ce.Service != "container-apps" {
+				t.Errorf("CloudError = %+v, want container-apps 499", ce)
+			}
+		})
+	}
+}
+
 // A complete first page does not authorize a partial result if continuation fails.
 func TestContainerList_RejectsIncompleteContinuation(t *testing.T) {
 	for _, tc := range []struct {
@@ -227,6 +266,62 @@ func TestContainerList_RejectsIncompleteContinuation(t *testing.T) {
 			var typed *clierrors.CLIError
 			if !errors.As(err, &typed) || typed.Code != clierrors.CodeAPIError || items != nil {
 				t.Fatalf("partial items %v, error %v", items, err)
+			}
+		})
+	}
+}
+
+func TestContainerList_PageShapesAndContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pages []string
+		stat2 int
+		want  int // -1 means API_ERROR
+	}{
+		{"omitted field", []string{`{}`}, http.StatusOK, 0},
+		{"empty array", []string{`{"data":[]}`}, http.StatusOK, 0},
+		{"null array", []string{`{"data":null}`}, http.StatusOK, -1},
+		{"null element", []string{`{"data":[null]}`}, http.StatusOK, -1},
+		{"null body", []string{`null`}, http.StatusOK, -1},
+		{"null cursor", []string{`{"data":[],"nextPageToken":null}`}, http.StatusOK, -1},
+		{"valid two pages", []string{
+			`{"data":[{"id":"a1","name":"first"}],"nextPageToken":"p2"}`,
+			`{"data":[{"id":"a2","name":"second"}]}`,
+		}, http.StatusOK, 2},
+		{"broken second page 206", []string{
+			`{"data":[{"id":"a1","name":"first"}],"nextPageToken":"p2"}`,
+			`{"data":[]}`,
+		}, http.StatusPartialContent, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reads++
+				if reads == 2 {
+					if tok := r.URL.Query().Get("pageToken"); tok != "p2" {
+						t.Errorf("second page token = %q, want p2", tok)
+					}
+					w.WriteHeader(tc.stat2)
+				}
+				_, _ = io.WriteString(w, tc.pages[reads-1])
+			}))
+			defer srv.Close()
+
+			got, err := New("tok", "p", srv.URL).List(context.Background())
+			if reads != len(tc.pages) {
+				t.Errorf("reads = %d, want %d", reads, len(tc.pages))
+			}
+			if tc.want < 0 {
+				if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("got=%v err=%v, want nil and API_ERROR", got, err)
+				}
+				return
+			}
+			if err != nil || len(got) != tc.want {
+				t.Fatalf("got=%v err=%v, want %d", got, err, tc.want)
+			}
+			if tc.want == 2 && got[1]["id"] != "a2" {
+				t.Errorf("second container = %v, want a2", got[1])
 			}
 		})
 	}

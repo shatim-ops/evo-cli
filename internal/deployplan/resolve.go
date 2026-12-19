@@ -8,21 +8,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/clock"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
-	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pricing"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/sgrules"
+	"golang.org/x/crypto/ssh"
 )
 
 var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-`)
@@ -51,6 +49,9 @@ type Params struct {
 	DiskType string
 	Login    string
 	SSHKey   string // explicit public key (full "ssh-ed25519 AAAA... comment")
+	// CallerSSHKey records that SSHKey came explicitly from the caller in
+	// deploy_plan, never from the server's local deploy key or user keys file.
+	CallerSSHKey bool `json:"caller_ssh_key,omitempty"`
 	// KeyLater: with no SSHKey, the plan is for the agent's deploy key all
 	// the same, which is not made for it (a read-only server shows the plan
 	// and neither makes the key nor saves the plan, B12-9): the key fields
@@ -66,10 +67,17 @@ type Params struct {
 // mutates Cloud.ru. The caller is expected to Save() the returned plan.
 func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p Params) (*Plan, error) {
 	if projectID == "" {
-		return nil, fmt.Errorf("project_id is required")
+		return nil, fmt.Errorf("%s", i18n.T("project_id is required", "требуется project_id"))
 	}
 	if err := provision.CheckBootDiskGB(p.DiskGB); err != nil {
 		return nil, err
+	}
+	if p.CallerSSHKey {
+		validKey, err := ParseOwnerPublicKey(p.SSHKey)
+		if err != nil {
+			return nil, err
+		}
+		p.SSHKey = validKey
 	}
 	var warnings []string
 	// The SSH public key to inject (if any) is decided by the caller (the MCP
@@ -93,7 +101,7 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 		}
 	}
 	if !uuidRe.MatchString(zone.ID) {
-		return nil, fmt.Errorf("could not resolve availability zone %q to a UUID", zoneInput)
+		return nil, fmt.Errorf(i18n.T("could not resolve availability zone %q to a UUID", "не удалось определить UUID зоны доступности %q"), zoneInput)
 	}
 	if err := provision.ClosedZoneError(zones, zone.ID); err != nil {
 		return nil, err
@@ -158,11 +166,14 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	}
 	subnet := pickSubnet(subnets, zone.ID, zone.Name)
 	if subnet == nil {
-		return nil, fmt.Errorf("no subnet found for project/zone %s — create a network+subnet in the Cloud.ru console first", zone.Name)
+		return nil, clierrors.New(clierrors.CodeUsage,
+			i18n.Tf("no subnet found for project/zone %s — create a network+subnet in the Cloud.ru console first",
+				"не найдена подсеть для проекта и зоны %s — сначала создайте сеть и подсеть в консоли Cloud.ru", zone.Name),
+			"")
 	}
 	subnetID := subnet.ID
 	if subnet.NoDNS() {
-		warnings = append(warnings, fmt.Sprintf("subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download; add a DNS server to the subnet in the Cloud.ru console", strconv.Quote(subnet.Name)))
+		warnings = append(warnings, provision.SubnetNoDNSWarning(subnet.Name))
 	}
 
 	// --- Security group (the default group of the zone, then the first by name) ---
@@ -175,8 +186,9 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	i := provision.PickSecurityGroup(sgs, zone.ID, zone.Name)
 	if i < 0 {
 		return nil, clierrors.New(clierrors.CodeConfigInvalid,
-			fmt.Sprintf("no security group for zone %s in the project", zone.Name),
-			"Create a security group whose name contains the zone name (e.g. 'web_"+zone.Name+"') in the Cloud.ru console, or plan in another zone.")
+			i18n.Tf("no security group for zone %s in the project", "в проекте нет группы безопасности для зоны %s", zone.Name),
+			i18n.Tf("Create a security group whose name contains the zone name (e.g. 'web_%s') in the Cloud.ru console, or plan in another zone.",
+				"Создайте в консоли Cloud.ru группу безопасности с именем зоны в названии (например, 'web_%s') или спланируйте в другой зоне.", zone.Name))
 	}
 	sgID := sgs[i].ID
 	// The rules a new VM needs (ingress TCP 22, system egress): a warning
@@ -206,7 +218,7 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 	}
 
 	// --- Access: image metadata fields + SSH model ---
-	metaFields, metaStatic, login, keyName, sErr, refuse := resolveAccess(ctx, cloud, image.ID, name, p)
+	access, sErr, refuse := resolveAccess(ctx, cloud, image.ID, name, p)
 	if refuse != nil {
 		// A value the image does not take, or a mandatory field nobody
 		// filled: no plan, so deploy_apply cannot create the VM.
@@ -241,17 +253,25 @@ func Resolve(ctx context.Context, cloud provision.CloudAPI, projectID string, p 
 			FloatingIP:        wantFIP,
 			AttachFIPID:       attachFIPID,
 		},
-		Ports:           p.Ports,
-		PortsSource:     sgrules.Source(p.Cidr),
-		SSH:             SSHSpec{Login: login, KeyName: keyName},
-		Cost:            PriceVM(ctx, cloud, PriceInput{ProjectID: projectID, VM: vm, PublicIP: wantFIP, Marketplace: image.Type == provision.ImageTypeMarketplace}),
-		Warnings:        warnings,
-		ComposeRequired: p.ComposeFile != "",
-		ComposeFile:     p.ComposeFile,
-		MetaFields:      metaFields,
-		MetaStatic:      metaStatic,
-		PublicKey:       p.SSHKey,
-		SourceParams:    p,
+		Ports:                p.Ports,
+		PortsSource:          sgrules.Source(p.Cidr),
+		SSH:                  SSHSpec{Login: access.login, KeyName: access.keyName},
+		Cost:                 PriceVM(ctx, cloud, PriceInput{ProjectID: projectID, VM: vm, PublicIP: wantFIP, Marketplace: image.Type == provision.ImageTypeMarketplace}),
+		Warnings:             warnings,
+		ComposeRequired:      p.ComposeFile != "",
+		ComposeFile:          p.ComposeFile,
+		MetaFields:           access.fields,
+		MetaStatic:           access.static,
+		PublicKey:            p.SSHKey,
+		CallerSSHKey:         p.CallerSSHKey,
+		SSHKeyFingerprint:    access.keyFingerprint,
+		SSHKeyFields:         access.keyFields,
+		SSHKeyFieldsComplete: access.keyFieldsComplete,
+		MetaSchemaVerified:   access.schemaVerified,
+		CallerMetaKey:        access.callerMetaKey,
+		CallerMetaPassword:   access.callerMetaPassword,
+		SensitiveFields:      access.sensitiveFields,
+		SourceParams:         p,
 	}
 	return plan, nil
 }
@@ -350,31 +370,62 @@ func selectImage(ctx context.Context, cloud provision.CloudAPI, projectID, want 
 	}
 	// A shared image the project cannot use: the create call would answer
 	// 422 wrong_image after the plan is approved — refuse the plan.
-	if !own && (images.Catalog{Cloud: cloud, ProjectID: projectID}).MissingFromProject(ctx, img.ID, img.Name) {
-		return provision.Image{}, images.NotInProjectError(img.Name)
+	// If reading the project-scoped catalogue fails, fail closed instead of
+	// assuming the image is available to the project.
+	if !own {
+		missing, err := (images.Catalog{Cloud: cloud, ProjectID: projectID}).MissingFromProject(ctx, img.ID, img.Name)
+		if err != nil {
+			return provision.Image{}, err
+		}
+		if missing {
+			label := img.Name
+			if label == "" {
+				label = img.ID
+			}
+			return provision.Image{}, images.NotInProjectError(label)
+		}
 	}
 	return img, nil
+}
+
+func invalidImageListError() error {
+	return clierrors.New(clierrors.CodeAPIError,
+		i18n.T("incomplete or invalid list response for /api/v1/images", "неполный или некорректный список /api/v1/images"),
+		i18n.T("Retry reading the catalogue.", "Повторите чтение каталога."))
 }
 
 // pickImage is the image of the plan: by exact name or UUID in the shared
 // catalogue, then among the project's own (the bool is true for those); by
 // default Ubuntu 24.04.
 func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want string) (provision.Image, bool, error) {
-	images, err := cloud.ListImages(ctx)
+	list, err := cloud.ListImages(provision.WithImageSelection(ctx))
 	if err != nil {
 		return provision.Image{}, false, fmt.Errorf(i18n.T("list images: %w", "список образов: %w"), err)
 	}
 	if want != "" {
-		for _, img := range images {
+		for _, img := range list {
+			if img == nil || strings.TrimSpace(img.ID) == "" {
+				return provision.Image{}, false, invalidImageListError()
+			}
+		}
+		for _, img := range list {
 			if img.Name == want || img.ID == want {
 				return *img, false, nil
 			}
 		}
 		own, err := provision.ProjectImagesForSelection(ctx, cloud, projectID)
-		if err != nil && !maskedImageList(err) {
+		if err != nil && !images.MaskedImageList(err) {
 			return provision.Image{}, false, err
 		}
 		if err == nil {
+			// deployplan matches project rows strictly by Name or ID (never
+			// DisplayName), so every row in the project list must carry a
+			// non-blank Name before a lookup can trust the list.
+			for _, img := range own {
+				if img == nil || strings.TrimSpace(img.Name) == "" {
+					return provision.Image{}, false, invalidImageListError()
+				}
+			}
 			for _, img := range own {
 				if img.Name == want || img.ID == want {
 					return *img, true, nil
@@ -388,50 +439,109 @@ func pickImage(ctx context.Context, cloud provision.CloudAPI, projectID, want st
 			i18n.T("Check the image name or ID in the list of available images.", "Проверьте имя или ID в списке доступных образов."))
 	}
 	// Default: prefer ubuntu 24.04 non-gpu.
-	for _, img := range images {
+	for _, img := range list {
 		n := strings.ToLower(img.Name)
 		if strings.Contains(n, "ubuntu") && strings.Contains(n, "24.04") && !strings.Contains(n, "gpu") {
 			return *img, false, nil
 		}
 	}
-	if len(images) > 0 {
-		return *images[0], false, nil
+	if len(list) > 0 {
+		return *list[0], false, nil
 	}
-	return provision.Image{}, false, fmt.Errorf("no images available")
+	return provision.Image{}, false, fmt.Errorf("%s", i18n.T("no images available", "нет доступных образов"))
 }
 
-// Only a service 404 can conceal an image. A routing failure is produced
-// by the HTTP transport and retains its API_ERROR and routing hint.
-func maskedImageList(err error) bool {
-	if httpretry.RouteNotFound(err) {
-		return false
+// ParseOwnerPublicKey validates a caller-supplied OpenSSH public key (plain or
+// with standard authorized_keys options) without echoing its raw text on failure.
+func ParseOwnerPublicKey(raw string) (string, error) {
+	key, ok := images.ParseOwnerPublicKeyLine(raw)
+	if !ok {
+		if images.ContainsUnsupportedDSAKey(raw, true) {
+			return "", clierrors.New(clierrors.CodeConfigInvalid,
+				i18n.T("ssh_key uses unsupported SSH key algorithm ssh-dss (DSA)", "аргумент ssh_key использует неподдерживаемый алгоритм SSH-ключа ssh-dss (DSA)"),
+				i18n.T("DSA (ssh-dss) keys are no longer supported. Generate an Ed25519 key (ssh-keygen -t ed25519) or pass an RSA, ECDSA, or FIDO/SK OpenSSH .pub key in ssh_key or image_metadata.",
+					"Ключи DSA (ssh-dss) больше не поддерживаются. Создайте ключ Ed25519 (ssh-keygen -t ed25519) или передайте в ssh_key или image_metadata публичный ключ RSA, ECDSA или FIDO/SK из файла .pub."))
+		}
+		return "", clierrors.New(clierrors.CodeConfigInvalid,
+			i18n.T("ssh_key requires a valid public SSH key", "аргументу ssh_key нужен корректный публичный SSH-ключ"),
+			i18n.T("Pass one OpenSSH .pub key (standard authorized_keys options are allowed) in ssh_key or image_metadata (Ed25519, RSA, ECDSA, or FIDO/SK; DSA/ssh-dss is not supported).",
+				"Передайте в ssh_key или image_metadata один публичный ключ OpenSSH из файла .pub (допустимы стандартные опции authorized_keys; поддерживаются Ed25519, RSA, ECDSA или FIDO/SK; DSA/ssh-dss не поддерживается)."))
 	}
-	var coded *clierrors.CLIError
-	if errors.As(err, &coded) {
-		return coded.Code == clierrors.CodeNotFound
+	return key, nil
+}
+
+// KeyFingerprint returns the SHA256 fingerprint of an OpenSSH public key, or "".
+func KeyFingerprint(publicKey string) string {
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(strings.TrimSpace(publicKey)))
+	if err != nil {
+		return ""
 	}
-	return provision.HTTPStatus(err) == http.StatusNotFound
+	return ssh.FingerprintSHA256(pub)
+}
+
+type accessResolution struct {
+	fields             []string
+	static             map[string]string
+	login              string
+	keyName            string
+	keyFields          []string
+	keyFieldsComplete  bool
+	keyFingerprint     string
+	schemaVerified     bool
+	callerMetaKey      bool
+	callerMetaPassword bool
+	sensitiveFields    []string
+}
+
+// validateUnverifiedMetaKeys checks explicit image_metadata values when the
+// image schema could not be read: well-known key fields and any key-like value
+// (including legacy ssh-dss/DSA in non-standard field names) must be valid,
+// supported OpenSSH public keys without echoing raw key text on failure.
+func validateUnverifiedMetaKeys(meta map[string]string) error {
+	if len(meta) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(meta))
+	for k := range meta {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		v := meta[k]
+		if v == "" {
+			continue
+		}
+		isWellKnownKey := images.IsKeyMetadataFieldName(k)
+		if !isWellKnownKey && !images.ContainsUnsupportedDSAKey(v, true) && !images.LooksLikeSSHPublicKey(v) {
+			continue
+		}
+		if images.ContainsUnsupportedDSAKey(v, true) {
+			return images.ErrUnsupportedDSAMetadataField(k)
+		}
+		if _, err := ParseOwnerPublicKey(v); err != nil {
+			return images.ErrInvalidMetadataPublicKey(k)
+		}
+	}
+	return nil
 }
 
 // resolveAccess fills the image's metadata by its declared fields
 // (internal/images, the same rules as the CLI deploy and MCP provision) and
-// returns:
-//   - dynamic: the password fields generated at apply time — the plan is
-//     saved to disk and must not hold the password;
-//   - static:  every other field, sent verbatim (the key, the hostname, the
-//     login, the image's defaults — the API rejects the request with
-//     image_metadata_fields_missing if these are omitted);
-//   - login and a human label for the SSH model;
-//   - readErr: the image could not be read (a warning, defaults are used);
-//   - refuse: a value the image does not take, or mandatory fields no value
-//     was found for — no plan is made.
-func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostname string, p Params) (fields []string, static map[string]string, login, keyName string, readErr, refuse error) {
-	login = firstNonEmpty(p.Login, "user1")
+// returns the resolved access fields, provenance and any read/refusal error.
+func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostname string, p Params) (res accessResolution, readErr, refuse error) {
+	res.login = firstNonEmpty(p.Login, "user1")
 	withKey := p.SSHKey != "" || p.KeyLater
 
 	detail, err := cloud.GetImage(ctx, imageID)
 	if err != nil {
 		// Fallback for Ubuntu-style images if the template can't be read.
+		// MetaSchemaVerified remains false so HTTP refuses unverified key delivery.
+		if emptyErr := images.RejectEmptyMetadataValues(p.Meta); emptyErr != nil {
+			return res, nil, emptyErr
+		}
+		if keyErr := validateUnverifiedMetaKeys(p.Meta); keyErr != nil {
+			return res, nil, keyErr
+		}
 		fields := []string{"name", "hostname", "linux_password"}
 		key := "generated-password"
 		if withKey {
@@ -442,31 +552,61 @@ func resolveAccess(ctx context.Context, cloud provision.CloudAPI, imageID, hostn
 		for k, v := range p.Meta {
 			static[k] = v
 		}
-		return fields, static, login, key, err, nil
+		res.fields, res.static, res.keyName = fields, static, key
+		return res, err, nil
 	}
 
 	static, filled, err := images.FillMetadata(detail.MetadataFields, images.Inputs{
-		PublicKey: p.SSHKey, // empty: no key field is sent (an empty public_key triggers a 500)
-		Hostname:  hostname,
-		KeyLater:  p.KeyLater,
-		Login:     login,
-		Values:    p.Meta,
+		PublicKey:        p.SSHKey, // empty: no key field is sent (an empty public_key triggers a 500)
+		Hostname:         hostname,
+		KeyLater:         p.KeyLater,
+		ValidateOwnerKey: true,
+		Login:            res.login,
+		Values:           p.Meta,
 	})
 	if err != nil {
-		return nil, nil, login, "", nil, err
+		return res, nil, err
 	}
 	if len(filled.Missing) > 0 {
-		return nil, nil, login, "", nil, images.MissingError(clierrors.CodeUsage, filled.Missing,
+		return res, nil, images.MissingError(clierrors.CodeUsage, filled.Missing,
 			`image_metadata {"%s": "<value>"} in deploy_plan`)
 	}
 
-	keyName = "generated-password"
-	if withKey {
-		keyName = "ssh-key (deploy)"
-	} else if len(filled.PasswordFields) == 0 {
-		keyName = "image-default"
+	res.fields = filled.PasswordFields
+	res.static = static
+	res.schemaVerified = true
+	res.keyFieldsComplete = true
+	res.callerMetaKey = filled.CallerKey
+	res.callerMetaPassword = filled.CallerPassword
+	res.sensitiveFields = filled.Sensitive
+	if filled.CallerKey {
+		for _, f := range detail.MetadataFields {
+			if images.IsKeyMetadataField(f) {
+				if val, ok := static[f.Name]; ok && val != "" {
+					res.keyFields = append(res.keyFields, f.Name)
+					if res.keyFingerprint == "" {
+						res.keyFingerprint = KeyFingerprint(val)
+					}
+				}
+			}
+		}
+	} else if filled.KeyUsed {
+		res.keyFields = append([]string(nil), filled.KeyFields...)
+		if p.CallerSSHKey {
+			res.keyFingerprint = KeyFingerprint(p.SSHKey)
+		}
 	}
-	return filled.PasswordFields, static, login, keyName, nil, nil
+
+	res.keyName = "generated-password"
+	switch {
+	case filled.CallerKey || (p.CallerSSHKey && filled.KeyUsed):
+		res.keyName = "user-key"
+	case filled.KeyUsed || (withKey && len(filled.KeyFields) > 0):
+		res.keyName = "ssh-key (deploy)"
+	case len(filled.PasswordFields) == 0:
+		res.keyName = "image-default"
+	}
+	return res, nil, nil
 }
 
 // pickSubnet is the subnet deploy takes (provision.PickSubnet: the zone's

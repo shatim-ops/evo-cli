@@ -72,7 +72,7 @@ func TestScopeArgs_EmptyIsUsage(t *testing.T) {
 func TestScopeArgs_NextStepCarriesNoEmptyScope(t *testing.T) {
 	answer := map[string]any{}
 	nextStep(answer, "provision", map[string]any{
-		"name": "web", "zone": "", "region": "  ", "project_id": "", "availability_zone_id": "",
+		"name": "web", "zone": "", "region": "  ", "s3_region": "", "project_id": "", "availability_zone_id": "",
 		"image": "", "confirmed": true,
 	})
 	next, _ := answer["next_args"].(map[string]any)
@@ -116,5 +116,36 @@ func TestScopeArgs_CompositeRefusesAtThePlan(t *testing.T) {
 	}
 	if n := f.count(); n != 0 {
 		t.Errorf("deploy_plan sent %d requests before refusing", n)
+	}
+}
+
+// Both s3_bucket_create.s3_region and its backward-compatibility alias region
+// must reject explicit empty strings with USAGE (never silently falling back
+// to the profile's default S3 region).
+func TestScopeArgs_S3RegionAndAliasEmptyIsUsage(t *testing.T) {
+	r := New(nil)
+	tl, ok := r.Lookup("s3_bucket_create")
+	if !ok {
+		t.Fatal("missing s3_bucket_create")
+	}
+	props, _ := tl.InputSchema["properties"].(map[string]any)
+	s3Prop, _ := props["s3_region"].(map[string]any)
+	if s3Prop["minLength"] != 1 {
+		t.Errorf("s3_bucket_create.s3_region: minLength = %v, want 1", s3Prop["minLength"])
+	}
+	patterns, _ := tl.InputSchema["patternProperties"].(map[string]any)
+	regionRule, _ := patterns["^region$"].(map[string]any)
+	if regionRule["type"] != "string" || regionRule["minLength"] != 1 {
+		t.Errorf("s3_bucket_create.patternProperties[^region$] = %v, want string with minLength 1", regionRule)
+	}
+	for _, arg := range []string{"s3_region", "region"} {
+		for _, empty := range []string{"", "  "} {
+			err := CheckArgs(tl, map[string]any{"bucket": "bk-compat", arg: empty})
+			var re *ruleError
+			var ce *clierrors.CLIError
+			if !stderrors.As(err, &re) || re.Arg != arg || !stderrors.As(err, &ce) || ce.Code != clierrors.CodeUsage {
+				t.Errorf("s3_bucket_create.%s=%q: err=%v, want USAGE naming %s", arg, empty, err, arg)
+			}
+		}
 	}
 }

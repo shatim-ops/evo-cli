@@ -10,9 +10,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/deployplan"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
+	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
 
@@ -94,7 +98,7 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		// (release audit, A-003).
 		blob, err := json.Marshal(raw)
 		if err != nil {
-			return answered(usageResult(fmt.Errorf("image_metadata: %w", err)), true), nil
+			return answered(usageResult(fmt.Errorf(i18n.T("image_metadata: %w", "image_metadata: %w"), err)), true), nil
 		}
 		if err := json.Unmarshal(blob, &req.ImageMetadata); err != nil {
 			return answered(usageResult(fmt.Errorf(i18n.T("image_metadata must be an array of field objects: %w", "image_metadata должен быть массивом объектов полей: %w"), err)), true), nil
@@ -117,14 +121,17 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	// the name is the call's own. A catalogue image of the same name is not
 	// the project's and takes no name of it.
 	list := func(ctx context.Context) ([]map[string]any, error) {
-		images, err := eng.Cloud.ListImagesInProject(ctx, req.ProjectID)
-		listed := make([]map[string]any, 0, len(images))
-		for _, im := range images {
-			if strings.EqualFold(im.Type, provision.ImageTypePrivate) {
+		imgs, err := eng.Cloud.ListImagesInProject(provision.WithCompleteList(ctx), req.ProjectID)
+		listed := make([]map[string]any, 0, len(imgs))
+		for _, im := range imgs {
+			if im == nil {
+				return nil, pager.Incomplete(i18n.T("an image in the list is null", "элемент списка образов пуст"))
+			}
+			if images.IsProjectPrivate(im) {
 				listed = append(listed, map[string]any{"id": im.ID, "name": im.Name, "status": im.Status})
 			}
 		}
-		return listed, err
+		return namedResources(listed, err)
 	}
 	if ans, refused := nameFree(ctx, list, i18n.T("image", "образ"), name, "image_list type=private"); refused {
 		return answered(ans, true), nil
@@ -157,10 +164,12 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 		return nil, err
 	}
 	req.AvailZones = []provision.ImageAZTarget{{AvailabilityZoneID: zoneID}}
+	imgPreview := willPreview(engine.ResourceImage, name, firstNonEmptyStr(zoneName, zoneID), withCloudInit(args, req.UserDataTemplate != ""), []string{"disk_id", "min_cpu", "min_ram", "min_disk", "has_user_data_template"})
+	imgPreview.Zone = &deployplan.RefSpec{ID: zoneID, Name: firstNonEmptyStr(zoneName, zoneID)}
 	preview := map[string]any{
 		"message": i18n.T("image_create makes a billable image from a disk.",
 			"image_create создаёт платный образ из диска."),
-		"preview": willPreview(engine.ResourceImage, name, firstNonEmptyStr(zoneName, zoneID), withCloudInit(args, req.UserDataTemplate != ""), []string{"disk_id", "min_cpu", "min_ram", "min_disk", "has_user_data_template"}),
+		"preview": imgPreview,
 		"will_create": map[string]any{
 			"name": name, "from_disk": diskID,
 			"zone":    firstNonEmptyStr(zoneRef, zoneName, zoneID),
@@ -172,24 +181,46 @@ func (s *Registry) planImageCreate(ctx context.Context, args map[string]any) (*P
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 
 		img, err := eng.Cloud.CreateImage(ctx, req)
-		if id, _ := img["id"].(string); err != nil || id == "" {
+		// Cloud-init and metadata defaults can carry credentials. Also mask
+		// credentials echoed in arbitrary nested fields of the receipt.
+		delete(img, "user_data_template")
+		delete(img, "userDataTemplate")
+		for _, field := range []string{"image_metadata", "imageMetadata"} {
+			rows, _ := img[field].([]any)
+			for _, row := range rows {
+				item, _ := row.(map[string]any)
+				delete(item, "default_value")
+				delete(item, "defaultValue")
+			}
+		}
+		// A public default can be part of a name, a UUID or even the JSON
+		// syntax. Only declared secrets should mask echoes elsewhere.
+		var extra []string
+		for _, field := range req.ImageMetadata {
+			if field.Sensitive && field.DefaultValue != "" {
+				extra = append(extra, field.DefaultValue)
+			}
+		}
+		extra = append(extra, httpretry.ActiveSecretsFromContext(ctx)...)
+		img = clierrors.SanitizeCloudReceipt(img, extra...)
+		id, ok := validCloudUUID(stringArg(img, "id"))
+		if err != nil || !ok {
 			if err == nil {
 				err = noID("image")
 			}
 			return lostCreate(ctx, "image_create", list, i18n.T("image", "образ"), name, nil, "image_get id", fmt.Errorf(i18n.T("create image: %w", "создание образа: %w"), err))
 		}
-		// The template is the call's, a secret it may carry: the image the
-		// service answers goes out without it, as image_get shows it
-		// (secretsent).
-		delete(img, "user_data_template")
-		return toJSON(map[string]any{
+		img["id"] = id
+		out := map[string]any{
 			"status": "building",
 			"image":  img,
 			"note": i18n.T("Image build is queued, not finished: it runs at roughly 0.7 GB per minute. "+
 				"Poll image_get until it reports ready=true before booting from it.",
 				"Сборка образа поставлена в очередь и ещё не завершена: она идёт со скоростью примерно 0,7 ГБ в минуту. "+
 					"Прежде чем создавать из образа ВМ, дождитесь ready=true в evo image get."),
-		}), false
+		}
+		nextStep(out, "image_get", map[string]any{"image_id": id})
+		return toJSON(out), false
 	}}, nil
 }
 
@@ -246,28 +277,46 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 		return nil, err
 	}
 	vmID := vm.ID
-	detail, err := eng.Cloud.GetVMDetail(ctx, vmID)
+	detail, err := vmDetailForChange(ctx, eng, vmID)
 	if err != nil {
 		return nil, fmt.Errorf(i18n.T("get vm detail: %w", "данные ВМ: %w"), err)
 	}
+	ifaces := detail.Interfaces
+	if detail.InterfacesUnknown {
+		listed, err := eng.Cloud.ListInterfaces(ctx, pid)
+		if err != nil {
+			return nil, fmt.Errorf(i18n.T("list interfaces: %w", "список интерфейсов: %w"), err)
+		}
+		ifaces, err = vmInterfacesFromList(listed, vmID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, itf := range ifaces {
+		if strings.TrimSpace(itf.ID) == "" {
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.T("VM interface entry is missing an id", "в описании интерфейса ВМ отсутствует id"),
+				"")
+		}
+	}
 	ifaceID, ifaceName := "", ""
-	for _, itf := range detail.Interfaces {
+	for _, itf := range ifaces {
 		if itf.Primary {
-			ifaceID, ifaceName = itf.ID, itf.Name
+			ifaceID, ifaceName = strings.TrimSpace(itf.ID), itf.Name
 			break
 		}
 	}
-	if ifaceID == "" && len(detail.Interfaces) > 0 {
-		ifaceID, ifaceName = detail.Interfaces[0].ID, detail.Interfaces[0].Name
+	if ifaceID == "" && len(ifaces) > 0 {
+		ifaceID, ifaceName = strings.TrimSpace(ifaces[0].ID), ifaces[0].Name
 	}
 	if ifaceID == "" {
-		return nil, fmt.Errorf(i18n.T("VM %s has no interface to attach to", "у ВМ %s нет интерфейса для привязки"), vmRef)
+		return nil, usageErr("VM %s has no interface to attach to", "у ВМ %s нет интерфейса для привязки", vmRef)
 	}
 	// The address and the VM as they are (FB130-1): the address already
 	// this VM's is the answer of a repeat (D26); one that is not free, or a
 	// VM with an address of its own, is refused before the question — the
 	// attach after consent failed or moved the address off another VM.
-	vmIP, vmFIPID := detail.AttachedFloatingIP()
+	vmIP, vmFIPID := (&provision.VMDetail{Interfaces: ifaces}).AttachedFloatingIP()
 	if vmFIPID == fipID || fip.BoundTo(vmID) {
 		return answered(toJSON(map[string]any{"status": "already_attached", "floating_ip": fip.IPAddress,
 			"floating_ip_id": fipID, "vm_id": vmID}), false), nil
@@ -281,7 +330,7 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 				hint+" "+i18n.T("Or detach this one from its VM first.", "Или сначала отвяжите этот от его ВМ."))
 		}
 		return nil, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("floating IP %s is not free (state %s); nothing was attached", "floating IP %s не свободен (состояние %s); ничего не привязано", fip.IPAddress, quoteCloud(fip.State)),
+			i18n.Tf("floating IP %s is not free (state %s); nothing was attached", "floating IP %s не свободен (состояние %s); ничего не привязано", fip.IPAddress, quoteCloud(fip.EffectiveState())),
 			hint)
 	}
 	if vmIP != "" {
@@ -296,18 +345,91 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 	if name == "" {
 		name = provision.FitName("fip-"+detail.Name, "")
 	}
+	willAttach := map[string]any{"fip": fipRef, "vm": vmRef, "vm_id": vmID, "interface_id": ifaceID, "name": name}
+	if ifaceName != "" {
+		willAttach["interface_name"] = ifaceName
+	}
 	return &Plan{
 		Preview: map[string]any{
 			"message": i18n.T("fip_attach gives the VM a public address.",
 				"fip_attach даёт ВМ публичный адрес."),
 			// The VM by the id its name resolved to too: two VMs may share a
 			// name (§6, axis 4).
-			"will_attach": map[string]any{"fip": fipRef, "vm": vmRef, "vm_id": vmID},
+			"will_attach": willAttach,
 		},
 		Execute: func(ctx context.Context) (string, bool) {
-			res, err := eng.Cloud.AttachFloatingIP(ctx, fipID, pid, ifaceID, name)
+			verifyCard := func(card *provision.FloatingIP) error {
+				if card == nil {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: attachment to VM %s could not be confirmed",
+							"привязка floating IP %s: не удалось подтвердить привязку к ВМ %s",
+							quoteCloud(fipID), quoteCloud(vmID)),
+						"")
+				}
+				if strings.TrimSpace(card.ID) != "" && !provision.SameFloatingIPID(card.ID, fipID) {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: cloud returned unexpected floating IP %s",
+							"привязка floating IP %s: облако вернуло неожиданный floating IP %s",
+							quoteCloud(fipID), quoteCloud(card.ID)),
+						"")
+				}
+				if card.OnNATGateway() || !card.OwnerRefsConsistentWithVM(vmID) || card.BoundElsewhere(vmID, ifaceID) {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: floating IP is bound to another resource, not VM %s",
+							"привязка floating IP %s: floating IP привязан к другому ресурсу, а не к ВМ %s",
+							quoteCloud(fipID), quoteCloud(vmID)),
+						"")
+				}
+				if !card.ConfirmedOnVM(fipID, vmID, ifaceID) {
+					return clierrors.New(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: attachment to VM %s was not confirmed (state %s)",
+							"привязка floating IP %s: привязка к ВМ %s не подтверждена (состояние %s)",
+							quoteCloud(fipID), quoteCloud(vmID), quoteCloud(card.EffectiveState())),
+						"")
+				}
+				return nil
+			}
+			writeCtx := httpretry.NoStatusRetries(httpretry.Once(ctx))
+			res, err := eng.Cloud.AttachFloatingIP(writeCtx, fipID, pid, ifaceID, name)
 			if err != nil {
 				return errResult(fmt.Errorf(i18n.T("attach floating ip: %w", "привязка floating IP: %w"), err)), true
+			}
+			// A PUT can return an incomplete card or an attachment in progress.
+			// Contradictions are final even when the state is transitional.
+			pending := func(card *provision.FloatingIP) bool {
+				missingID := strings.TrimSpace(card.ID) == ""
+				if (!missingID && !provision.SameFloatingIPID(card.ID, fipID)) || card.BoundElsewhere(vmID, ifaceID) {
+					return false
+				}
+				switch strings.ToLower(card.EffectiveState()) {
+				case "", "updating", "pending", "attaching", "creating", "in_progress":
+					return true
+				case "active", "in_use":
+					return missingID || !card.Bound()
+				}
+				return false
+			}
+			if res == nil || pending(res) {
+				pollCtx, cancel := callCtx(ctx)
+				defer cancel()
+				_, gerr := provision.PollRead(pollCtx, httpretry.DefaultBackoff, nil, func(readCtx context.Context) (bool, error) {
+					cur, err := eng.Cloud.GetFloatingIP(readCtx, fipID)
+					if err != nil {
+						return false, err
+					}
+					res = cur
+					return cur == nil || !pending(cur), nil
+				})
+				if gerr != nil {
+					return errResult(clierrors.Wrap(clierrors.CodeAPIError,
+						i18n.Tf("attach floating IP %s: attachment could not be confirmed by control read: %v",
+							"привязка floating IP %s: не удалось подтвердить привязку контрольным чтением: %v",
+							quoteCloud(fipID), gerr),
+						"", gerr)), true
+				}
+			}
+			if verr := verifyCard(res); verr != nil {
+				return errResult(verr), true
 			}
 			out := map[string]any{"status": "attached", "floating_ip": res, "vm_id": vmID, "interface_id": ifaceID}
 			// The interface's name, read with the VM (Линия CLI).
@@ -317,6 +439,37 @@ func (s *Registry) planFipAttach(ctx context.Context, args map[string]any) (*Pla
 			return toJSON(out), false
 		},
 	}, nil
+}
+
+// vmInterfacesFromList extracts a VM's interfaces from a complete project
+// interface list. If any listed interface omitted its vm field (VMUnknown),
+// ownership is incomplete and the lookup fails closed with API_ERROR.
+func vmInterfacesFromList(listed []*provision.Interface, vmID string) ([]provision.VMInterface, error) {
+	target := strings.TrimSpace(vmID)
+	var out []provision.VMInterface
+	for _, in := range listed {
+		if in == nil {
+			continue
+		}
+		if in.VMUnknown {
+			return nil, clierrors.New(clierrors.CodeAPIError,
+				i18n.T("interface list omitted VM ownership; cannot determine VM interfaces", "в списке интерфейсов отсутствует привязка к ВМ; не удалось определить интерфейсы ВМ"),
+				"")
+		}
+		if in.VM == nil || !strings.EqualFold(strings.TrimSpace(in.VM.ID), target) {
+			continue
+		}
+		out = append(out, provision.VMInterface{
+			ID:         strings.TrimSpace(in.ID),
+			Name:       in.Name,
+			IPAddress:  in.IPAddress,
+			Type:       in.Type,
+			Primary:    in.Primary != nil && *in.Primary,
+			State:      in.State,
+			FloatingIP: in.FloatingIP,
+		})
+	}
+	return out, nil
 }
 
 // zoneStates maps each zone name to the image's build state there.
@@ -343,18 +496,27 @@ func (s *Registry) planImageDelete(ctx context.Context, args map[string]any) (*P
 		return nil, err
 	}
 	// An image that is not there is already deleted (D26).
-	if _, err := eng.Cloud.GetImage(ctx, imageID); err != nil {
+	img, err := eng.Cloud.GetImage(ctx, imageID)
+	if err != nil {
 		return answered(s.deleteFailed("image_delete", imageID, err)), nil
 	}
 	preview := map[string]any{"message": i18n.T("image_delete permanently removes the image. VMs already running keep working, but no new VM can be created from it.",
 		"image_delete безвозвратно удаляет образ. Уже работающие ВМ продолжат работать, но новую ВМ из него не создать."),
 		"will_delete": map[string]any{"image_id": imageID},
 	}
-	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
+	var provenProject string
+	var provenNames []string
+	if img != nil {
+		provenProject = img.ProjectID
+		provenNames = nonEmptyStrings(img.Name)
+	}
+	return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: preview, Execute: func(ctx context.Context) (string, bool) {
 		if err := eng.Cloud.DeleteImage(ctx, imageID, eng.Config.ProjectID); err != nil {
 			return s.deleteFailed("image_delete", imageID, fmt.Errorf(i18n.T("delete image: %w", "удаление образа: %w"), err))
 		}
-		return toJSON(map[string]any{"status": "deleted", "image_id": imageID}), false
+		out := map[string]any{"status": "deleted", "image_id": imageID}
+		cloudText(out, "image_id")
+		return toJSON(out), false
 	}}, nil
 }
 

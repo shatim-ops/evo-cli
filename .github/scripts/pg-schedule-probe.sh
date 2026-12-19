@@ -46,7 +46,7 @@ for sched in "@daily" "*/5 * * * *"; do
 		id=$(jq -r '.cluster_id // empty' "$tmp/out" 2>/dev/null || true)
 		[ -z "$id" ] || echo "::add-mask::$id"
 		echo "P45: «$sched» — принят платформой, кластер $name создаётся; удаление"
-		if ! "$here/dbaas-delete.sh" pg "$name"; then
+		if ! CLUSTER_ID="$id" "$here/dbaas-delete.sh" pg "$name"; then
 			# Второй платный кластер при неубранном первом не создаётся.
 			echo "::error::P45: кластер $name не удалён — его уберёт cleanup_only; остальные расписания не пробуются"
 			left=1

@@ -9,12 +9,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -69,6 +71,7 @@ func setupCLI(t *testing.T) *fakeCloud {
 	root := t.TempDir()
 	t.Setenv(config.EnvConfigDir, filepath.Join(root, "config", "evo"))
 	t.Setenv("HOME", root)
+	t.Setenv("USERPROFILE", root)
 	work := filepath.Join(root, "work")
 	if err := os.Mkdir(work, 0o700); err != nil {
 		t.Fatal(err)
@@ -160,32 +163,105 @@ func newProcess() {
 	warnedMu.Unlock()
 }
 
-// runCLI runs the CLI with stdin and returns the exit code, stdout, stderr.
-func runCLI(t *testing.T, stdin string, args ...string) (int, string, string) {
+var runCLIDir string
+
+type cliStdio struct {
+	dir             string
+	in, out, errOut *os.File
+}
+
+var (
+	cliStdioMu  sync.Mutex
+	cliStdioMap = map[*testing.T]*cliStdio{}
+)
+
+func getCLIStdio(t *testing.T) *cliStdio {
 	t.Helper()
+	cliStdioMu.Lock()
+	s := cliStdioMap[t]
+	cliStdioMu.Unlock()
+	if s != nil {
+		return s
+	}
 	dir := t.TempDir()
-	open := func(name, content string) *os.File {
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		f, err := os.OpenFile(path, os.O_RDWR, 0)
+	open := func(name string) *os.File {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return f
 	}
-	in, out, errOut := open("stdin", stdin), open("stdout", ""), open("stderr", "")
+	s = &cliStdio{dir: dir, in: open("stdin"), out: open("stdout"), errOut: open("stderr")}
+	cliStdioMu.Lock()
+	cliStdioMap[t] = s
+	cliStdioMu.Unlock()
+	t.Cleanup(func() {
+		cliStdioMu.Lock()
+		delete(cliStdioMap, t)
+		cliStdioMu.Unlock()
+		for _, f := range []*os.File{s.in, s.out, s.errOut} {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	})
+	return s
+}
+
+func resetStdioFile(t *testing.T, dir, name string, fp **os.File, content string) *os.File {
+	t.Helper()
+	f := *fp
+	if f == nil || f.Truncate(0) != nil {
+		if f != nil {
+			_ = f.Close()
+		}
+		var err error
+		f, err = os.OpenFile(filepath.Join(dir, name), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		*fp = f
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if content != "" {
+		if _, err := f.WriteString(content); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+// runCLI runs the CLI with stdin and returns the exit code, stdout, stderr.
+func runCLI(t *testing.T, stdin string, args ...string) (int, string, string) {
+	t.Helper()
+	return runCLIWith(t, run, stdin, args...)
+}
+
+func runCLIWith(t *testing.T, execute func([]string) int, stdin string, args ...string) (int, string, string) {
+	t.Helper()
+	s := getCLIStdio(t)
+	in := resetStdioFile(t, s.dir, "stdin", &s.in, stdin)
+	out := resetStdioFile(t, s.dir, "stdout", &s.out, "")
+	errOut := resetStdioFile(t, s.dir, "stderr", &s.errOut, "")
 	oldIn, oldOut, oldErr := os.Stdin, os.Stdout, os.Stderr
 	os.Stdin, os.Stdout, os.Stderr = in, out, errOut
-	code := run(args)
+	code := execute(args)
 	os.Stdin, os.Stdout, os.Stderr = oldIn, oldOut, oldErr
-	for _, f := range []*os.File{in, out, errOut} {
-		f.Close()
+	readBack := func(f *os.File, name string) string {
+		if _, err := f.Seek(0, io.SeekStart); err == nil {
+			if b, err := io.ReadAll(f); err == nil {
+				return string(b)
+			}
+		}
+		b, _ := os.ReadFile(filepath.Join(s.dir, name))
+		return string(b)
 	}
-	o, _ := os.ReadFile(filepath.Join(dir, "stdout"))
-	e, _ := os.ReadFile(filepath.Join(dir, "stderr"))
-	return code, string(o), string(e)
+	return code, readBack(out, "stdout"), readBack(errOut, "stderr")
 }
 
 func saveProfile(t *testing.T, name, projectID string) {

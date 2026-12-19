@@ -16,8 +16,10 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
+	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
@@ -76,16 +78,18 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	return httpretry.ReadAPIResponse(req, resp, 0)
 }
 
-func apiError(status int, body []byte) error {
-	var e struct {
-		Message string `json:"message"`
+func (c *Client) apiError(status int, body []byte) error {
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(body), c.token)
+	msg := clean
+	if !clierrors.IsOmittedBody(clean) {
+		var e struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal([]byte(clean), &e) == nil && e.Message != "" {
+			msg = e.Message
+		}
 	}
-	_ = json.Unmarshal(body, &e)
-	msg := e.Message
-	if msg == "" {
-		msg = string(body)
-	}
-	return fmt.Errorf("container-apps API %d: %s", status, msg)
+	return clierrors.CloudWithExtra("container-apps", status, msg, c.token)
 }
 
 // --- Types ---
@@ -178,7 +182,7 @@ func (c *Client) List(ctx context.Context) ([]map[string]any, error) {
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(st, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(st, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		items, next, err := pager.ObjectPage[map[string]any](data, "data", "nextPageToken")
@@ -203,13 +207,127 @@ func (c *Client) Get(ctx context.Context, name string) (map[string]any, error) {
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse container: %w", "разбор контейнера: %w"), err)
 	}
 	return m, nil
+}
+
+func isZeroStatusOpError(v any) bool {
+	switch e := v.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(e) == ""
+	case map[string]any:
+		if len(e) == 0 {
+			return true
+		}
+		for k, val := range e {
+			switch k {
+			case "code":
+				switch c := val.(type) {
+				case nil:
+				case float64:
+					if c != 0 {
+						return false
+					}
+				case int:
+					if c != 0 {
+						return false
+					}
+				case string:
+					s := strings.TrimSpace(c)
+					if s != "" && s != "0" && !strings.EqualFold(s, "OK") {
+						return false
+					}
+				default:
+					return false
+				}
+			default:
+				switch x := val.(type) {
+				case nil:
+				case string:
+					if strings.TrimSpace(x) != "" {
+						return false
+					}
+				case []any:
+					if len(x) != 0 {
+						return false
+					}
+				case map[string]any:
+					if len(x) != 0 {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Client) sanitizeOperation(ctx context.Context, raw []byte, op *Operation) {
+	if op == nil || isZeroStatusOpError(op.Error) {
+		return
+	}
+	origID := op.ID
+	origResID := op.ResourceID
+	var origNumericCode any
+	if errMap, ok := op.Error.(map[string]any); ok {
+		if code, hasCode := errMap["code"]; hasCode {
+			switch n := code.(type) {
+			case float64, int, int64, json.Number:
+				origNumericCode = n
+			}
+		}
+	}
+	extra := append([]string{c.token}, httpretry.ActiveSecretsFromContext(ctx)...)
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(raw), extra...)
+	if clierrors.IsOmittedBody(clean) {
+		errOut := map[string]any{"message": clean}
+		if clierrors.IsBodyRedacted(clean) {
+			if origNumericCode != nil && !clierrors.EchoesActiveSecret(fmt.Sprint(origNumericCode), extra...) {
+				errOut["code"] = origNumericCode
+			}
+			op.Error = errOut
+			if trimmed := strings.TrimSpace(origID); clierrors.IsUUID(trimmed) && !clierrors.EchoesActiveSecret(trimmed, extra...) {
+				op.ID = trimmed
+			} else {
+				op.ID = ""
+			}
+			if trimmed := strings.TrimSpace(origResID); clierrors.IsUUID(trimmed) && !clierrors.EchoesActiveSecret(trimmed, extra...) {
+				op.ResourceID = trimmed
+			} else {
+				op.ResourceID = ""
+			}
+			return
+		}
+		op.Error = errOut
+		op.ID = ""
+		op.ResourceID = ""
+		return
+	}
+	var sanitized Operation
+	if err := json.Unmarshal([]byte(clean), &sanitized); err != nil {
+		op.Error = map[string]any{"message": clean}
+		op.ID = ""
+		op.ResourceID = ""
+		return
+	}
+	*op = sanitized
+	if origID != "" {
+		op.ID = clierrors.SanitizeCloudIdentifier(origID, extra...)
+	}
+	if origResID != "" {
+		op.ResourceID = clierrors.SanitizeCloudIdentifier(origResID, extra...)
+	}
 }
 
 func (c *Client) Create(ctx context.Context, req CreateContainerReq) (*Operation, error) {
@@ -226,12 +344,13 @@ func (c *Client) Create(ctx context.Context, req CreateContainerReq) (*Operation
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
 		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
 	}
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 
@@ -241,10 +360,11 @@ func (c *Client) Delete(ctx context.Context, name string) (*Operation, error) {
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 
@@ -257,10 +377,11 @@ func (c *Client) StartStop(ctx context.Context, name, action string) (*Operation
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	_ = json.Unmarshal(data, &op)
+	c.sanitizeOperation(ctx, data, &op)
 	return &op, nil
 }
 
@@ -347,7 +468,7 @@ func (c *Client) logsPage(ctx context.Context, path string, q url.Values) (*logs
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(st, data, q.Get("pageToken") != "", apiError); err != nil {
+	if err := pager.PageStatus(st, data, q.Get("pageToken") != "", c.apiError); err != nil {
 		return nil, err
 	}
 	items, next, err := pager.ObjectPage[map[string]any](data, "data", "nextPageToken")

@@ -7,11 +7,13 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"sort"
 	"strings"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/provision"
@@ -77,7 +79,12 @@ func (z *zoneNamer) short(az provision.ImageAvailZone) string {
 	if name == "" {
 		return az.AvailabilityZoneID
 	}
-	return images.ZoneShort(name)
+	// Shortening first could expose the last component of a credential.
+	public, ok := clierrors.SanitizeCloudRecord(name, httpretry.ActiveSecretsFromContext(z.ctx)...)
+	if !ok {
+		return clierrors.RedactedBody()
+	}
+	return images.ZoneShort(public)
 }
 
 func (z *zoneNamer) readyShort(zones []provision.ImageAvailZone) []string {
@@ -108,13 +115,31 @@ func (z *zoneNamer) zoneID(ref string) (string, error) {
 		}
 		known = append(known, zone.Name)
 	}
+	public, ok := clierrors.SanitizeCloudRecord(known, httpretry.ActiveSecretsFromContext(z.ctx)...)
+	if !ok {
+		public = []string{clierrors.RedactedBody()}
+	}
 	return "", clierrors.New(clierrors.CodeNotFound,
 		i18n.Tf("zone %q not found", "зона %q не найдена", ref),
-		i18n.Tf("Zones: %s (evo vm zones).", "Зоны: %s (evo vm zones).", strings.Join(known, ", ")))
+		i18n.Tf("Zones: %s (evo vm zones).", "Зоны: %s (evo vm zones).", strings.Join(public, ", ")))
 }
 
-// handleImageList searches the image catalogue (list_images is the same
-// handler). Read-only.
+// Sanitize the rows after filtering and resolution. A redacted name must
+// never influence which resource a later operation selects.
+func publicImageRows[T any](ctx context.Context, rows []T) ([]T, error) {
+	extra := httpretry.ActiveSecretsFromContext(ctx)
+	out := make([]T, 0, len(rows))
+	for _, row := range rows {
+		clean, ok := clierrors.SanitizeCloudRecord(row, extra...)
+		if !ok {
+			return nil, clierrors.New(clierrors.CodeAPIError, clierrors.RedactedBody(), "")
+		}
+		out = append(out, clean)
+	}
+	return out, nil
+}
+
+// handleImageList searches the image catalogue. Read-only.
 func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (string, bool) {
 	f := images.Filter{Type: stringArg(args, "type"), All: boolArg(args, "all", false)}
 	eng, err := s.authedEngine(ctx, nil)
@@ -143,12 +168,16 @@ func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (st
 		}
 		rows = append(rows, row)
 	}
-	out := map[string]any{"images": rows, "shown": len(rows), "total": res.Total, "hidden": res.Hidden}
+	public, err := publicImageRows(ctx, rows)
+	if err != nil {
+		return errResult(err), true
+	}
+	out := map[string]any{"images": public, "shown": len(rows), "total": res.Total, "hidden": res.Hidden}
 	if res.HiddenNotInProject > 0 {
 		out["hidden_not_in_project"] = res.HiddenNotInProject
 	}
 	if res.HiddenNotInProject > 0 || hasNotInProject(res.Images) {
-		out["note"] = notInProjectNote
+		out["note"] = i18n.T(notInProjectNote, notInProjectNoteRU)
 	}
 	if res.Warning != "" {
 		out["warning"] = res.Warning
@@ -159,6 +188,7 @@ func (s *Registry) handleImageList(ctx context.Context, args map[string]any) (st
 // notInProjectNote explains available_in_project=false and
 // hidden_not_in_project to an agent.
 const notInProjectNote = "Some images of the shared Cloud.ru catalogue are not available to this project (the catalogue as the project sees it, project_id=, leaves them out): a VM cannot be created from them — provision, deploy and deploy_plan refuse them before anything is created (the API would answer 422 wrong_image). Why is unverified: probably the Marketplace product has to be connected to the project first."
+const notInProjectNoteRU = "Часть образов общего каталога Cloud.ru недоступна этому проекту (каталог проекта их не включает): создать ВМ из них нельзя — provision, deploy и deploy_plan отклонят вызов заранее (API вернул бы 422 wrong_image). Причина не подтверждена: вероятно, продукт Маркетплейса нужно сначала подключить к проекту."
 
 func hasNotInProject(list []*provision.Image) bool {
 	for _, img := range list {
@@ -214,20 +244,42 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 		return errResult(err), true
 	}
 	cat := images.Catalog{Cloud: eng.Cloud, ProjectID: eng.Config.ProjectID}
-	img, err := cat.Get(ctx, ref)
+	res, err := cat.Inspect(ctx, ref)
 	if err != nil {
 		return errResult(err), true
 	}
+	img := res.Image
 
 	var card map[string]any
 	b, _ := json.Marshal(img)
 	_ = json.Unmarshal(b, &card)
-	if !full {
+	// Always omit sensitive defaults. Only mask copies across the card for
+	// values long enough to distinguish from common catalogue placeholders.
+	// Active credentials keep their fail-closed handling at any length.
+	var extra []string
+	metadata, _ := card["image_metadata"].([]any)
+	for i, field := range img.MetadataFields {
+		if !images.SensitiveDefault(field) {
+			continue
+		}
+		if clierrors.CanMaskExactSecret(field.DefaultValue) {
+			extra = append(extra, field.DefaultValue)
+		}
+		if i < len(metadata) {
+			row, _ := metadata[i].(map[string]any)
+			delete(row, "default_value")
+		}
+	}
+	extra = append(extra, httpretry.ActiveSecretsFromContext(ctx)...)
+	compact := func() {
 		delete(card, "icon")
 		delete(card, "user_data_template")
 		// fields[] below carries the metadata fields, without the defaults
 		// of secret ones.
 		delete(card, "image_metadata")
+	}
+	if !full {
+		compact()
 	}
 
 	zn := &zoneNamer{ctx: ctx, eng: eng}
@@ -236,30 +288,87 @@ func (s *Registry) handleImageGet(ctx context.Context, args map[string]any) (str
 	if needs == nil {
 		needs = []string{}
 	}
-	out := map[string]any{
-		"image":           card,
-		"ready":           img.Ready(),
+	summary := map[string]any{
 		"zone_states":     zoneStates(img),
 		"zones_ready":     zn.readyShort(img.AvailZones),
 		"fields":          fields,
 		"fields_required": needs,
+	}
+	out := map[string]any{
+		"image": card,
+		"ready": img.Ready(),
 		"create": map[string]any{
-			"cli":  "evo vm create <vm-name> --image " + images.ShellQuote(img.Name) + images.MetaFlags(needs, "<value>"),
 			"tool": "provision",
 			"args": map[string]any{"image_id": img.ID},
 		},
 	}
-	if len(needs) > 0 {
-		out["note"] = "The image has mandatory fields evo cannot fill (" + strings.Join(needs, ", ") +
-			"): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created."
-	}
-	if img.NotInProject {
+	maps.Copy(out, summary)
+	switch {
+	case img.NotInProject:
 		// No "create": provision would refuse it.
 		delete(out, "create")
 		out["available_in_project"] = false
-		out["note"] = notInProjectNote + " Pick another image: image_list (it hides such images by default)."
+		out["note"] = i18n.T(
+			notInProjectNote+" Pick another image: image_list (it hides such images by default).",
+			notInProjectNoteRU+" Выберите другой образ через image_list (по умолчанию такие образы скрыты).",
+		)
+	case res.VisibilityErr != nil:
+		// Project visibility was not verified: do not claim availability or
+		// offer "create" as if the check had succeeded.
+		delete(out, "create")
+		reason, msg, _ := errReason(res.VisibilityErr, nil)
+		out["project_visibility_checked"] = false
+		out["project_visibility_reason"] = reason
+		out["warning"] = i18n.Tf("project availability was not verified: %s",
+			"доступность образа в проекте не проверена: %s", msg)
+		out["note"] = i18n.T(
+			"Could not verify whether this image is available to the project (reading the project-scoped catalogue failed). Retry before creating a VM from it.",
+			"Не удалось проверить, доступен ли этот образ в проекте (ошибка чтения каталога проекта). Повторите проверку перед созданием ВМ из него.",
+		)
+	case len(needs) > 0:
+		quoted := make([]string, len(needs))
+		for i, f := range needs {
+			quoted[i] = quoteCloud(f)
+		}
+		out["note"] = i18n.Tf(
+			"The image has mandatory fields evo cannot fill (%s): pass them to provision in image_metadata (CLI: --meta field=value), or the call is refused before anything is created.",
+			"У образа есть обязательные поля, которые evo не заполняет сам (%s): передайте их в provision через image_metadata (CLI: --meta имя=значение), иначе вызов будет отклонён до создания ВМ.",
+			strings.Join(quoted, ", "),
+		)
+		cloudText(out, "note")
 	}
-	return toJSON(out), false
+	// Sanitize the card and the derived field list and zone labels together.
+	// An oversized icon must not erase the compact view or the availability
+	// check. Never generate a command from a partially hidden card.
+	clean, ok := clierrors.SanitizeCloudRecord(out, extra...)
+	if !ok && full {
+		compact()
+		clean, ok = clierrors.SanitizeCloudRecord(out, extra...)
+		if ok {
+			notice := i18n.T("Only the compact image card can be shown safely.", "Безопасно показать можно только краткую карточку образа.")
+			clean["warning"] = strings.TrimSpace(stringArg(clean, "warning") + " " + notice)
+		}
+	}
+	if !ok {
+		limited := map[string]any{"image": clierrors.SanitizeCloudReceipt(card, extra...), "warning": clierrors.RedactedBody(), "ready": img.Ready()}
+		// Even a compact description can exceed the body limit. Keep the
+		// summary only if it passes the same checks independently.
+		if public, safe := clierrors.SanitizeCloudRecord(summary, extra...); safe {
+			maps.Copy(limited, public)
+		}
+		for _, k := range []string{"available_in_project", "project_visibility_checked"} {
+			if out[k] == false {
+				limited[k] = false
+			}
+		}
+		return toJSON(limited), false
+	}
+	if create, ok := clean["create"].(map[string]any); ok {
+		public, _ := clean["image"].(map[string]any)
+		ref := images.CommandRef(stringArg(public, "name"), stringArg(public, "id"))
+		create["cli"] = "evo vm create <vm-name> --image " + images.ShellQuote(ref) + images.MetaFlags(stringSliceArg(clean, "fields_required"), "<value>")
+	}
+	return toJSON(clean), false
 }
 
 // handleListImages is list_images as it was before image_list: the full
@@ -294,7 +403,11 @@ func (s *Registry) handleListImages(ctx context.Context, args map[string]any) (s
 			images = append(images, img)
 		}
 	}
-	res := map[string]any{"images": images}
+	public, err := publicImageRows(ctx, images)
+	if err != nil {
+		return errResult(err), true
+	}
+	res := map[string]any{"images": public}
 	if ownErr != nil {
 		res["warning"] = "не удалось получить образы проекта: " + ownErr.Error()
 	}

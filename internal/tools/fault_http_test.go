@@ -60,6 +60,7 @@ type faultAPI struct {
 // the collection, its id and name.
 type faultResource struct {
 	host, path, ID, Name string
+	zone, natType        string
 	// Type is a DNS record's type, or an image's (private).
 	Type string
 	// before: the world held it before the call; not the call's to name.
@@ -323,8 +324,8 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"id":"`+strings.TrimPrefix(path, "/v3/clusters/")+`","controlPlane":{"zones":["mk-az1"]}}`)
 	case path == "/api/v1/security-groups":
 		_, _ = io.WriteString(w, `{"items":[{"id":"sg-1","name":"SSH-access_ru.AZ-1","availability_zone":{"id":"`+zoneAZ1+`","name":"ru.AZ-1"}}],"total":1}`)
-	case path == "/v2/targetGroups/tg-1":
-		_, _ = io.WriteString(w, `{"id":"tg-1","name":"tg","vpc_id":"vpc-1","target_vms":[]}`)
+	case path == "/v2/targetGroups/"+faultTG:
+		_, _ = io.WriteString(w, `{"id":"`+faultTG+`","name":"tg","vpc_id":"vpc-1","target_vms":[]}`)
 	case path == "/v1/specifications":
 		_, _ = io.WriteString(w, `{"specifications":[{"id":"s-1","name":"small","cpu":2,"memory":4,"min_storage_gigs":40,"min_brokers":1}]}`)
 	case faultCollections[path].field != "" && r.Method == http.MethodGet:
@@ -337,6 +338,12 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				item := map[string]any{"id": c.ID, "name": c.Name, "path": c.Name, "subnet": c.Name, "type": strings.ToUpper(c.Type), "status": a.statusLocked()}
+				if path == "/api/v1/nat-gateways" {
+					item["availability_zone_id"], item["nat_type"] = c.zone, c.natType
+				}
+				if path == "/v1/publicZones" {
+					item["domain"] = c.Name
+				}
 				if a.slow {
 					item["state"] = "creating" // a disk's field (waitDisk)
 				} else if path == "/api/v1/disks" {
@@ -353,10 +360,12 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(b)
 	case faultCollections[path].field != "" && r.Method == http.MethodPost:
 		var body struct {
-			Name   string `json:"name"`
-			Path   string `json:"path"`   // a secret's name
-			Subnet string `json:"subnet"` // a static route's destination
-			Type   string `json:"type"`   // a DNS record's type
+			Name    string `json:"name"`
+			Path    string `json:"path"`   // a secret's name
+			Subnet  string `json:"subnet"` // a static route's destination
+			Type    string `json:"type"`   // a DNS record's type
+			Zone    string `json:"availability_zone_id"`
+			NatType string `json:"nat_type"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.Name == "" {
@@ -374,6 +383,9 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		a.next++
 		c := faultResource{host: host, path: path, ID: fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x500+a.next), Name: body.Name, Type: body.Type}
+		if path == "/api/v1/nat-gateways" {
+			c.zone, c.natType = body.Zone, body.NatType
+		}
 		if path == "/api/v1/images" {
 			c.Type = provision.ImageTypePrivate // an image the project made is its own
 		}
@@ -384,7 +396,7 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			a.unlisted[c.ID] = a.lag
 		}
-		op := fmt.Sprintf("op-%d", a.next)
+		op := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x900+a.next)
 		a.mu.Unlock()
 		if faultCollections[path].async {
 			// resource_id in dbaas/v1, resourceId in Artifact Registry.
@@ -406,7 +418,7 @@ func (a *faultAPI) serve(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		a.next++
 		a.made = append(a.made, faultResource{host: host, path: "/v1/certificate", ID: fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x500+a.next), Name: body.Name})
-		op := fmt.Sprintf("op-%d", a.next)
+		op := fmt.Sprintf("00000000-0000-4000-8000-%012x", 0x900+a.next)
 		a.mu.Unlock()
 		_, _ = io.WriteString(w, `{"id":"`+op+`","done":false}`)
 	case strings.HasPrefix(path, "/v1/operations/"), strings.HasPrefix(path, "/v1/operation/"),
@@ -506,7 +518,7 @@ func faultAPIRegistry(t *testing.T, a *faultAPI) *Registry {
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
-			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "s",
+			Config: config.Config{ProjectID: dbaasProject, KeyID: "k", Secret: "fixture-fault-secret",
 				S3: config.S3Config{AccessKey: "fault-access", SecretKey: "fault-secret"}},
 			Auth:     staticToken{},
 			Cloud:    cloud,
@@ -847,6 +859,12 @@ func TestCreatesRequireCompleteServiceResponses(t *testing.T) {
 					// Artifact legitimately ends on a repeated last page with a fresh token.
 					if failed || posts != 1 || made != 1 {
 						t.Fatalf("POST=%d, created=%d: %s", posts, made, text)
+					}
+					return
+				}
+				if c.tool == "vpc_route_create" && ending == "missing ID" {
+					if !failed || answer.Reason != "API_ERROR" || posts != 0 || made != 0 {
+						t.Fatalf("unidentified route: POST=%d, created=%d: %s", posts, made, text)
 					}
 					return
 				}

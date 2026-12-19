@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -47,10 +48,69 @@ func vmRefNotBoth() error {
 			"vm_id — UUID ВМ; по name ВМ ищется по имени."))
 }
 
+// vmReadRefs gives project admission the selectors of a VM read. Both
+// spellings accept a UUID, and oneOfArgs trims either before the lookup.
+func vmReadRefs(args map[string]any) []string {
+	var refs []string
+	for _, key := range []string{"vm_id", "name"} {
+		if ref := strings.TrimSpace(stringArg(args, key)); ref != "" {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// checkedVMGetSelector validates vm_get's vm_id/name selector locally before
+// project admission and any HTTP calls (including IAM token requests on
+// --allow-project servers, D133).
+func checkedVMGetSelector(name string, next Handler) Handler {
+	if name != "vm_get" {
+		return next
+	}
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		if err := checkVMGetArgs(args); err != nil {
+			return errResult(err), true
+		}
+		return next(ctx, args)
+	}
+}
+
+// checkVMGetArgs validates vm_get's vm_id/name selector locally before project
+// admission and any HTTP calls (including IAM token requests on --allow-project
+// servers, D133). A missing selector is rejected by handleVMGet before auth.
+func checkVMGetArgs(args map[string]any) error {
+	ref, key, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
+	if err != nil {
+		return err
+	}
+	if ref == "" {
+		return nil
+	}
+	// Accept either a strict hex UUID or a valid Compute VM name; reject
+	// malformed selectors (including UUID-like strings with non-hex characters)
+	// before calling IAM or Compute.
+	if !isUUID(ref) && provision.ValidName(i18n.T("VM", "ВМ"), ref) != nil {
+		if key == "vm_id" {
+			return clierrors.New(clierrors.CodeUsage,
+				i18n.T("vm_id must be a VM UUID or a valid VM name", "vm_id должен быть UUID или корректным именем ВМ"),
+				i18n.T("Pass a VM UUID from vm_list, or pass the VM name via name.",
+					"Передайте UUID ВМ из vm_list или имя ВМ через name."))
+		}
+		return clierrors.New(clierrors.CodeUsage,
+			i18n.T("name must be a valid VM name or UUID", "name должен быть корректным именем ВМ или UUID"),
+			i18n.T("Use 1-64 characters (Latin letter first, then letters, digits, '.', '-', '_'), or pass a VM UUID from vm_list.",
+				"Допустимо 1–64 символа (первая — латинская буква, дальше буквы, цифры, '.', '-', '_'), или передайте UUID ВМ из vm_list."))
+	}
+	return nil
+}
+
 func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string, bool) {
 	// Both: the vm_id was taken and the name dropped without a word (QA
 	// 20.10, QA-11), as release_floating_ip did with id and ip_address; one
 	// of only spaces was dropped as well (break r4, R4-11).
+	if err := checkVMGetArgs(args); err != nil {
+		return errResult(err), true
+	}
 	ref, _, err := oneOfArgs(args, vmRefNotBoth(), "vm_id", "name")
 	if err != nil {
 		return errResult(err), true
@@ -64,9 +124,9 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 		return errResult(err), true
 	}
 
-	// Accept either a UUID or a human name.
+	// Accept either a strict UUID or a human name.
 	vmID := ref
-	if !looksUUID(ref) {
+	if !isUUID(ref) {
 		vm, e := s.resolveVM(ctx, ref, eng.Config.ProjectID)
 		if e != nil {
 			return errResult(e), true
@@ -74,7 +134,7 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 		vmID = vm.ID
 	}
 
-	det, err := eng.Cloud.GetVMDetail(ctx, vmID)
+	det, err := eng.CheckedVMDetail(ctx, vmID)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -109,25 +169,151 @@ func (s *Registry) handleVMGet(ctx context.Context, args map[string]any) (string
 	if img := vmImage(det); img != nil {
 		out["image"] = img
 	}
-	// The groups and the subnet of each interface: the list of the
-	// project's interfaces names them, the card does not. Without diagnose
-	// one attempt, its failure named in not_checked («Риск», conclusion
-	// 209, У1).
+	missing := vmCardNetwork(ctx, eng, vmID, det, ifaces, out, boolArg(args, "light", false), diagnose)
+	if det.Flavor != nil && det.Flavor.ID != "" {
+		out["flavor_id"] = det.Flavor.ID
+	} else {
+		missing = append(missing, fieldNotReported("flavor_id"))
+	}
+	if name := flavorName(det); name != "" {
+		out["flavor_name"] = name
+	} else {
+		missing = append(missing, fieldNotReported("flavor_name"))
+	}
+	if len(missing) > 0 {
+		out["not_checked"] = missing
+	}
+	return toJSON(out), false
+}
+
+// vmCardNetwork adds details that need reads beyond the VM card.
+func vmCardNetwork(ctx context.Context, eng *engine.Engine, vmID string, det *provision.VMDetail, ifaces []map[string]any, out map[string]any, light, diagnose bool) []map[string]any {
 	var missing []map[string]any
-	listed, err := vmInterfaces(ctx, eng, det.ID, !diagnose)
+	if light {
+		for _, field := range []string{"security_groups", "subnet", "allowed_address_pairs"} {
+			missing = append(missing, map[string]any{"check": field, "reason": "light",
+				"why": i18n.T("light mode skips the interface lookup", "при light=true пропущен запрос интерфейсов")})
+		}
+		return missing
+	}
+
+	// Scope the lookup to the UUID used for the verified card.
+	listed, err := vmInterfaces(ctx, eng, vmID, !diagnose)
 	if err != nil {
 		missing = append(missing, notChecked("interfaces", err))
 	} else {
 		missing = vmGroupsOnRows(ifaces, det, listed)
 	}
 	if diagnose {
-		for k, v := range vmDiagnosis(ctx, eng, det, listed, missing) {
-			out[k] = v
-		}
-	} else if len(missing) > 0 {
-		out["not_checked"] = missing
+		findings, unchecked := vmDiagnosis(ctx, eng, det, listed, missing)
+		maps.Copy(out, findings)
+		return unchecked
 	}
-	return toJSON(out), false
+	return missing
+}
+
+func (s *Registry) handleVMHistory(ctx context.Context, args map[string]any) (string, bool) {
+	vm, _ := args["vm_id"].(string)
+	if !isUUID(vm) {
+		return usageT("vm_id must be a VM UUID", "vm_id должен быть UUID ВМ"), true
+	}
+	readCtx, cancel := callCtx(ctx)
+	defer cancel()
+	if err := readCtx.Err(); err != nil {
+		return errResult(vmHistoryCtxErr(ctx, readCtx, err)), true
+	}
+	eng, err := s.authedEngine(readCtx, nil)
+	if err != nil {
+		return errResult(vmHistoryCtxErr(ctx, readCtx, err)), true
+	}
+	api, ok := eng.Cloud.(provision.VMTaskReader)
+	if !ok {
+		return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("This Compute client cannot read VM tasks.", "Этот клиент Compute не поддерживает чтение задач ВМ."), "")), true
+	}
+	const pageSize = 100
+	const maxPages = 32
+	rows := make([]map[string]any, 0)
+	seen := make(map[string]bool)
+	total := -1
+	result := func() map[string]any {
+		return map[string]any{"source": "Compute Tasks", "tasks": rows, "count": len(rows), "partial": false}
+	}
+	failed := func(err error) (string, bool) {
+		if len(rows) == 0 {
+			return errResult(err), true
+		}
+		out := result()
+		out["partial"] = true
+		out["status"] = "partial"
+		return errAnswer(err, out), true
+	}
+	for range maxPages {
+		if err := readCtx.Err(); err != nil {
+			return failed(vmHistoryCtxErr(ctx, readCtx, err))
+		}
+		offset := len(rows)
+		p, err := api.VMTasks(readCtx, eng.Config.ProjectID, vm, offset, pageSize)
+		if err != nil {
+			return failed(vmHistoryCtxErr(ctx, readCtx, err))
+		}
+		if !validTaskPage(p, offset, pageSize, total) {
+			return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Inconsistent Compute Tasks pagination.", "Нарушена последовательность страниц задач Compute."), ""))
+		}
+		total = *p.Total
+		for _, t := range p.Items {
+			key := strings.ToLower(t.ID)
+			if !strings.EqualFold(t.EntityID, vm) || t.EntityType != "vm" || !isUUID(key) || seen[key] || t.Created.IsZero() || strings.TrimSpace(t.Name) == "" || strings.TrimSpace(t.Status) == "" {
+				return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks returned an incomplete, unrelated or repeated task.", "Compute вернул неполную, постороннюю или повторную запись задачи."), ""))
+			}
+			seen[key] = true
+			row := map[string]any{"id": t.ID, "action": t.Name, "state": t.Status, "created_time": t.Created}
+			if t.Modified != nil {
+				row["modified_time"] = t.Modified
+			}
+			rows = append(rows, row)
+		}
+		if len(rows) == total {
+			return toJSON(result()), false
+		}
+	}
+	return failed(clierrors.New(clierrors.CodeAPIError, i18n.T("Compute Tasks page limit reached.", "Достигнут предел числа страниц задач Compute."), ""))
+}
+
+func vmHistoryCtxErr(caller, read context.Context, err error) error {
+	if callerErr := caller.Err(); callerErr != nil {
+		return callerErr
+	}
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(read.Err(), context.DeadlineExceeded) {
+		return clierrors.Wrap(
+			clierrors.CodeAPIUnreachable,
+			i18n.T("Compute Tasks history exceeded the call time budget.", "Чтение истории задач Compute превысило лимит времени вызова."),
+			"",
+			context.DeadlineExceeded,
+		)
+	}
+	return err
+}
+
+func validTaskPage(p *provision.VMTaskPage, offset, requested, previousTotal int) bool {
+	if p == nil || p.Items == nil || p.Total == nil {
+		return false
+	}
+	total := *p.Total
+	if total < offset || (previousTotal >= 0 && total != previousTotal) {
+		return false
+	}
+	if p.Offset != nil && *p.Offset != offset {
+		return false
+	}
+	limit := requested
+	if p.Limit != nil {
+		limit = *p.Limit
+		if limit < 1 || limit > requested {
+			return false
+		}
+	}
+	n := len(p.Items)
+	return n <= limit && n <= total-offset && (n > 0 || offset == total)
 }
 
 // handleVMConsole answers where a person opens the console of one VM, and
@@ -161,7 +347,7 @@ func (s *Registry) handleVMConsole(ctx context.Context, args map[string]any) (st
 		}
 		id = vm.ID
 	}
-	det, err := eng.Cloud.GetVMDetail(ctx, id)
+	det, err := eng.CheckedVMDetail(ctx, id)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -217,7 +403,7 @@ func vmImage(det *provision.VMDetail) any {
 // vmImageByID reads the image of VM id from its card: the filter «images»
 // of vm_list (listFilter.card).
 func vmImageByID(ctx context.Context, eng *engine.Engine, id string) (any, error) {
-	det, err := eng.Cloud.GetVMDetail(ctx, id)
+	det, err := eng.CheckedVMDetail(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -258,6 +444,13 @@ func (s *Registry) handleVMList(ctx context.Context, args map[string]any) (strin
 	}
 	out := make([]map[string]any, 0, len(vms))
 	for _, v := range vms {
+		if v == nil {
+			out = append(out, map[string]any{})
+			continue
+		}
+		if !v.MatchesProject(eng.Config.ProjectID) {
+			continue
+		}
 		row := map[string]any{
 			"id":    v.ID,
 			"name":  v.Name,
@@ -386,6 +579,24 @@ const vmSettleTimeout = 30 * time.Second
 // the 1.9 plan): the bound is the one evo holds a new disk to.
 const vmPowerTimeout = 5 * time.Minute
 
+// A change also requires a card from CloudAPI implementations that can
+// return nil without an error.
+func vmForChange(ctx context.Context, eng *engine.Engine, id string) (*provision.VM, error) {
+	vm, err := eng.CheckedVM(ctx, id)
+	if err == nil && vm == nil {
+		return nil, provision.MissingVMID(id)
+	}
+	return vm, err
+}
+
+func vmDetailForChange(ctx context.Context, eng *engine.Engine, id string) (*provision.VMDetail, error) {
+	vm, err := eng.CheckedVMDetail(ctx, id)
+	if err == nil && vm == nil {
+		return nil, provision.MissingVMID(id)
+	}
+	return vm, err
+}
+
 // planVMPower is the planner of a power tool (gate.go; D99, П1–П6): it
 // reads the VM before the question and answers by its state — the change
 // is made already (a repeat: success with no question and no write), it
@@ -416,7 +627,7 @@ func (s *Registry) planVMPower(tool string) Planner {
 			}
 			id = found.ID
 		}
-		vm, err := eng.Cloud.GetVMDetail(ctx, id)
+		vm, err := vmDetailForChange(ctx, eng, id)
 		if err != nil {
 			return nil, err
 		}
@@ -434,12 +645,12 @@ func (s *Registry) planVMPower(tool string) Planner {
 				// No question yet: the state, and the same call again.
 				ans := vmAnswer(vm, "waiting", last)
 				reads.put(ans)
-				ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call; it cannot be changed until its state settles. Call %s again when it settles: it shows the preview and asks before it sends the command.", vm.ID, last, tool)
+				ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call; it cannot be changed until its state settles. Call %s again when it settles: it shows the preview and asks before it sends the command.", quoteCloud(vm.ID), quoteCloud(last), tool)
 				nextSameCall(ans, tool, vmRef(args, vm))
 				return answered(toJSON(ans), false), nil
 			case timedOut > 0:
 				return nil, clierrors.New(clierrors.CodeUsage,
-					i18n.Tf("VM %s is in state %s: it cannot be changed until the state settles", "ВМ %s в состоянии %s: менять её можно, когда состояние устоится", vm.ID, quoteCloud(last)),
+					i18n.Tf("VM %s is in state %s: it cannot be changed until the state settles", "ВМ %s в состоянии %s: менять её можно, когда состояние устоится", quoteCloud(vm.ID), quoteCloud(last)),
 					i18n.T("Repeat the call when vm_get shows the VM running or stopped.", "Повторите вызов, когда vm_get покажет ВМ в running или stopped."))
 			}
 			state = last
@@ -450,7 +661,7 @@ func (s *Registry) planVMPower(tool string) Planner {
 		case state == act.via:
 			// A start in flight: this call's own, cut before its end, or
 			// another caller's. No command is sent, so no question.
-			since, _ := s.heldSince(eng, tool, "vm_id="+vm.ID)
+			since, _ := s.heldSince(ctx, eng, tool, "vm_id", vm.ID)
 			text, isErr := s.finishVMPower(ctx, eng, tool, act, vm, args, false, since)
 			return answered(text, isErr), nil
 		case vmStable[state] && state != act.from:
@@ -459,7 +670,7 @@ func (s *Registry) planVMPower(tool string) Planner {
 			// the action starts is the step — with a preview and a
 			// question of its own (§5.1: a reboot is not a way to start).
 			err := clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("VM %s is in state %s: there is nothing to %s", "ВМ %s в состоянии %s: %s нечего", vm.ID, quoteCloud(state), i18n.T(act.verb[0], act.verb[1])),
+				i18n.Tf("VM %s is in state %s: there is nothing to %s", "ВМ %s в состоянии %s: %s нечего", quoteCloud(vm.ID), quoteCloud(state), i18n.T(act.verb[0], act.verb[1])),
 				i18n.Tf("It has to be %s first.", "Сначала она должна быть в %s.", act.from))
 			fields := map[string]any{"vm_id": vm.ID, "state": state}
 			if first := vmToolTo(act.from); first != "" {
@@ -468,7 +679,7 @@ func (s *Registry) planVMPower(tool string) Planner {
 			return answered(errAnswer(err, fields), true), nil
 		case vmNothingToChange[state]:
 			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("VM %s is in state %s: there is nothing to %s", "ВМ %s в состоянии %s: %s нечего", vm.ID, quoteCloud(state), i18n.T(act.verb[0], act.verb[1])),
+				i18n.Tf("VM %s is in state %s: there is nothing to %s", "ВМ %s в состоянии %s: %s нечего", quoteCloud(vm.ID), quoteCloud(state), i18n.T(act.verb[0], act.verb[1])),
 				i18n.T("vm_get shows the VM; what to do with it is the person's decision.", "ВМ показывает vm_get; что с ней делать — решает человек."))
 		}
 		// What the write sends and what it changes: the command, and the
@@ -523,10 +734,9 @@ func (s *Registry) vmPowerRefused(ctx context.Context, eng *engine.Engine, tool 
 	if ctx.Err() != nil {
 		return errResult(cause), true
 	}
-	now, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
+	now, err := vmDetailForChange(ctx, eng, vm.ID)
 	if err != nil {
-		var ce *clierrors.CLIError
-		if errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
+		if terminalVMReadError(err) {
 			return errResult(err), true
 		}
 		return errResult(cause), true
@@ -565,7 +775,7 @@ func (s *Registry) vmPowerRefused(ctx context.Context, eng *engine.Engine, tool 
 		details["platform_code"] = code
 	}
 	return errAnswer(clierrors.Wrap(clierrors.CodeAPIError,
-		i18n.Tf("the platform refused %s of VM %s in state %s", "платформа отказала: %s ВМ %s в состоянии %s", i18n.T(act.noun[0], act.noun[1]), vm.ID, quoteCloud(now.State)), hint, cause),
+		i18n.Tf("the platform refused %s of VM %s in state %s", "платформа отказала: %s ВМ %s в состоянии %s", i18n.T(act.noun[0], act.noun[1]), quoteCloud(vm.ID), quoteCloud(now.State)), hint, cause),
 		map[string]any{"vm_id": vm.ID, "state": now.State, "details": details}), true
 }
 
@@ -614,7 +824,7 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 		if limit = vmPowerTimeout - clock.Since(since); limit <= 0 {
 			ans := vmAnswer(vm, act.via, vm.State)
 			ans["since_start_sec"] = int(clock.Since(since).Seconds())
-			ans["next"] = fmt.Sprintf("VM %s is still %s %d s after %s began it; evo waits for it no more. vm_get shows its state.", vm.ID, vm.State, int(clock.Since(since).Seconds()), tool)
+			ans["next"] = fmt.Sprintf("VM %s is still %s %d s after %s began it; evo waits for it no more. vm_get shows its state.", quoteCloud(vm.ID), quoteCloud(vm.State), int(clock.Since(since).Seconds()), tool)
 			nextStep(ans, "vm_get", map[string]any{"vm_id": vm.ID})
 			return toJSON(ans), false
 		}
@@ -642,7 +852,7 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 			ans["elapsed_sec"] = int(clock.Since(started).Seconds())
 			ans["warning"] = i18n.Tf("the platform accepted %s and evo did not see the state of the VM change: whether it took place, the uptime of the guest OS tells",
 				"платформа приняла команду «%s», а смены состояния ВМ evo не увидел: состоялась ли она, скажет время работы гостевой ОС", i18n.T(act.noun[0], act.noun[1]))
-			ans["next"] = fmt.Sprintf("vm_get shows VM %s. Calling %s again is a new %s, not a way to go on with this one.", vm.ID, tool, act.verb[0])
+			ans["next"] = fmt.Sprintf("vm_get shows VM %s. Calling %s again is a new %s, not a way to go on with this one.", quoteCloud(vm.ID), tool, act.verb[0])
 			nextStep(ans, "vm_get", map[string]any{"vm_id": vm.ID})
 			return toJSON(ans), false
 		}
@@ -664,11 +874,11 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 			// would send the command again on the consent already given
 			// («Риск», conclusion 123, К2).
 			return true, clierrors.New(clierrors.CodeAPIError,
-				i18n.Tf("%s of VM %s did not take place: the VM was %s and is %s again", "%s ВМ %s не состоялся: ВМ была в %s и снова в %s", i18n.T(act.noun[0], act.noun[1]), vm.ID, act.via, st),
+				i18n.Tf("%s of VM %s did not take place: the VM was %s and is %s again", "%s ВМ %s не состоялся: ВМ была в %s и снова в %s", i18n.T(act.noun[0], act.noun[1]), quoteCloud(vm.ID), act.via, quoteCloud(st)),
 				i18n.T("What to do with the VM is the person's decision; vm_get shows it.", "Что делать с ВМ — решает человек; её показывает vm_get."))
 		}
 		return true, clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("VM %s is in state %s after %s, not %s", "ВМ %s: состояние %s после команды «%s», а не %s", vm.ID, quoteCloud(st), i18n.T(act.noun[0], act.noun[1]), act.to),
+			i18n.Tf("VM %s is in state %s after %s, not %s", "ВМ %s: состояние %s после команды «%s», а не %s", quoteCloud(vm.ID), quoteCloud(st), i18n.T(act.noun[0], act.noun[1]), act.to),
 			i18n.T("vm_get shows the VM.", "ВМ показывает vm_get."))
 	})
 	elapsed := int(clock.Since(started).Seconds())
@@ -679,7 +889,7 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 		// The platform took the command and the VM never left its state:
 		// not a change going on, and not one a repeat goes on with (К2).
 		return errAnswer(clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("the platform accepted %s of VM %s, and its state has not changed in %d s: still %s", "платформа приняла команду «%s» для ВМ %s, а состояние за %d с не изменилось: по-прежнему %s", i18n.T(act.noun[0], act.noun[1]), vm.ID, elapsed, last),
+			i18n.Tf("the platform accepted %s of VM %s, and its state has not changed in %d s: still %s", "платформа приняла команду «%s» для ВМ %s, а состояние за %d с не изменилось: по-прежнему %s", i18n.T(act.noun[0], act.noun[1]), quoteCloud(vm.ID), elapsed, quoteCloud(last)),
 			i18n.T("vm_get shows the VM; whether to send the command again is the person's decision.", "ВМ показывает vm_get; слать ли команду снова — решает человек.")),
 			readsPut(reads, map[string]any{"vm_id": vm.ID, "state": last, "elapsed_sec": elapsed})), true
 	case atLimit || timedOut > 0:
@@ -694,20 +904,22 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 		if act.everySendIsAChange() {
 			// The same call, come after the end, would be the question of
 			// a second change: the step is the read.
-			ans["next"] = fmt.Sprintf("VM %s is still %s. vm_get shows its state. Calling %s again is a new %s, not a way to go on with this one.", vm.ID, last, tool, act.verb[0])
+			ans["next"] = fmt.Sprintf("VM %s is still %s. vm_get shows its state. Calling %s again is a new %s, not a way to go on with this one.", quoteCloud(vm.ID), quoteCloud(last), tool, act.verb[0])
 			nextStep(ans, "vm_get", map[string]any{"vm_id": vm.ID})
 		} else if atLimit && own {
-			ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call. Call %s to go on: it waits for the VM again and sends no second command.", vm.ID, last, tool)
+			ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call. Call %s to go on: it waits for the VM again and sends no second command.", quoteCloud(vm.ID), quoteCloud(last), tool)
 			nextSameCall(ans, tool, vmRef(args, vm))
 		} else {
 			// Not this call's to go on with: the next step is the read.
-			ans["next"] = fmt.Sprintf("VM %s is still %s. vm_get shows its state.", vm.ID, last)
+			ans["next"] = fmt.Sprintf("VM %s is still %s. vm_get shows its state.", quoteCloud(vm.ID), quoteCloud(last))
 			nextStep(ans, "vm_get", map[string]any{"vm_id": vm.ID})
 		}
 		return toJSON(ans), false
 	}
 	// The VM as it is after the transition: its address may have changed.
-	if now, err := eng.Cloud.GetVMDetail(ctx, vm.ID); err == nil {
+	if now, err := vmDetailForChange(ctx, eng, vm.ID); provision.IsVMIDMismatch(err) {
+		return errResult(err), true
+	} else if err == nil {
 		vm = now
 	}
 	ans := vmAnswer(vm, act.done, act.to)
@@ -721,16 +933,20 @@ func (s *Registry) finishVMPower(ctx context.Context, eng *engine.Engine, tool s
 	return toJSON(ans), false
 }
 
+// A missing VM or a different VM cannot confirm a power or resize transition.
+func terminalVMReadError(err error) bool {
+	return provision.IsVMIDMismatch(err) || clierrors.Reason(err) == clierrors.CodeVMNotFound
+}
+
 // waitVM polls the state of vm until done ends the wait (waitState),
 // saying each state it passes.
 func (s *Registry) waitVM(ctx context.Context, eng *engine.Engine, vm *provision.VMDetail, limit time.Duration,
 	done func(state string) (bool, error)) (last string, timedOut time.Duration, atLimit bool, reads waitReads, err error) {
 	return waitState(ctx, eng, limit,
 		func(ctx context.Context) (string, bool, error) {
-			d, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
-			var ce *clierrors.CLIError
+			d, err := vmDetailForChange(ctx, eng, vm.ID)
 			switch {
-			case errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
+			case terminalVMReadError(err):
 				// The VM was deleted while the call waited: not found, not
 				// «still starting» (П6; audit of the reference, Н2).
 				return "", false, err
@@ -740,7 +956,7 @@ func (s *Registry) waitVM(ctx context.Context, eng *engine.Engine, vm *provision
 			return d.State, true, nil
 		},
 		func(st string) string {
-			return fmt.Sprintf(i18n.T("VM %s: %s, waiting…", "ВМ %s: %s, жду…"), vm.ID, st)
+			return fmt.Sprintf(i18n.T("VM %s: %s, waiting…", "ВМ %s: %s, жду…"), quoteCloud(vm.ID), quoteCloud(st))
 		}, done)
 }
 
@@ -830,7 +1046,7 @@ func (s *Registry) planVMResize() Planner {
 			}
 			id = found.ID
 		}
-		vm, err := eng.Cloud.GetVMDetail(ctx, id)
+		vm, err := vmDetailForChange(ctx, eng, id)
 		if err != nil {
 			return nil, err
 		}
@@ -853,12 +1069,12 @@ func (s *Registry) planVMResize() Planner {
 			case atLimit:
 				ans := vmResizeAnswer(last, "waiting")
 				reads.put(ans)
-				ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call; its flavor cannot be changed until its state settles. Call %s again when it settles: it shows the preview and asks before it sends the change.", vm.ID, last.State, tool)
+				ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call; its flavor cannot be changed until its state settles. Call %s again when it settles: it shows the preview and asks before it sends the change.", quoteCloud(vm.ID), quoteCloud(last.State), tool)
 				nextSameCall(ans, tool, vmRef(args, vm))
 				return answered(toJSON(ans), false), nil
 			case timedOut > 0:
 				return nil, clierrors.New(clierrors.CodeUsage,
-					i18n.Tf("VM %s is in state %s: its flavor can be changed when the state settles", "ВМ %s в состоянии %s: менять её конфигурацию можно, когда состояние устоится", vm.ID, quoteCloud(last.State)),
+					i18n.Tf("VM %s is in state %s: its flavor can be changed when the state settles", "ВМ %s в состоянии %s: менять её конфигурацию можно, когда состояние устоится", quoteCloud(vm.ID), quoteCloud(last.State)),
 					i18n.T("Repeat the call when vm_get shows the VM running or stopped.", "Повторите вызов, когда vm_get покажет ВМ в running или stopped."))
 			}
 			vm = last
@@ -867,7 +1083,7 @@ func (s *Registry) planVMResize() Planner {
 		case resizingTo(vm, target):
 			// A change to the target in flight: this call's own, cut before
 			// its end, or another caller's. Nothing is sent, so no question.
-			since, _ := s.heldSince(eng, tool, "vm_id="+vm.ID)
+			since, _ := s.heldSince(ctx, eng, tool, "vm_id", vm.ID)
 			text, isErr := s.finishVMResize(ctx, eng, vm, target, args, false, since)
 			return answered(text, isErr), nil
 		case onFlavor(vm, target):
@@ -875,7 +1091,7 @@ func (s *Registry) planVMResize() Planner {
 			return answered(toJSON(vmResizeAnswer(vm, "already_resized")), false), nil
 		case vmNothingToChange[vm.State]:
 			return nil, clierrors.New(clierrors.CodeUsage,
-				i18n.Tf("VM %s is in state %s: there is nothing to resize", "ВМ %s в состоянии %s: менять конфигурацию нечего", vm.ID, quoteCloud(vm.State)),
+				i18n.Tf("VM %s is in state %s: there is nothing to resize", "ВМ %s в состоянии %s: менять конфигурацию нечего", quoteCloud(vm.ID), quoteCloud(vm.State)),
 				i18n.T("vm_get shows the VM; what to do with it is the person's decision.", "ВМ показывает vm_get; что с ней делать — решает человек."))
 		}
 		// A known limit of the pair: the flavor is not given in the zone of
@@ -1069,10 +1285,9 @@ func (s *Registry) vmResizeRefused(ctx context.Context, eng *engine.Engine, vm *
 	if ctx.Err() != nil {
 		return errResult(cause), true
 	}
-	now, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
+	now, err := vmDetailForChange(ctx, eng, vm.ID)
 	if err != nil {
-		var ce *clierrors.CLIError
-		if errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound {
+		if terminalVMReadError(err) {
 			return errResult(err), true
 		}
 		return errResult(cause), true
@@ -1110,7 +1325,7 @@ func (s *Registry) vmResizeRefused(ctx context.Context, eng *engine.Engine, vm *
 	}
 	fields["details"] = details
 	return errAnswer(clierrors.Wrap(clierrors.CodeAPIError,
-		i18n.Tf("the platform refused to change the flavor of VM %s to %s in state %s", "платформа отказала в смене конфигурации ВМ %s на %s в состоянии %s", vm.ID, quoteCloud(target.Name), quoteCloud(now.State)),
+		i18n.Tf("the platform refused to change the flavor of VM %s to %s in state %s", "платформа отказала в смене конфигурации ВМ %s на %s в состоянии %s", quoteCloud(vm.ID), quoteCloud(target.Name), quoteCloud(now.State)),
 		hint, cause), fields), true
 }
 
@@ -1135,7 +1350,7 @@ func (s *Registry) finishVMResize(ctx context.Context, eng *engine.Engine, vm *p
 			s.followFlavor(eng, vm.ID, target)
 			ans := vmResizeAnswer(vm, "resizing")
 			ans["since_start_sec"] = int(clock.Since(since).Seconds())
-			ans["next"] = fmt.Sprintf("VM %s is still %s %d s after %s began the change; evo waits for it no more. vm_get shows its state.", vm.ID, vm.State, int(clock.Since(since).Seconds()), tool)
+			ans["next"] = fmt.Sprintf("VM %s is still %s %d s after %s began the change; evo waits for it no more. vm_get shows its state.", quoteCloud(vm.ID), quoteCloud(vm.State), int(clock.Since(since).Seconds()), tool)
 			nextStep(ans, "vm_get", map[string]any{"vm_id": vm.ID})
 			return toJSON(ans), false
 		}
@@ -1165,11 +1380,11 @@ func (s *Registry) finishVMResize(ctx context.Context, eng *engine.Engine, vm *p
 			return false, nil
 		case vmStable[d.State]:
 			return true, clierrors.New(clierrors.CodeAPIError,
-				i18n.Tf("the change of flavor of VM %s did not take place: the VM left updating on flavor %s", "смена конфигурации ВМ %s не состоялась: ВМ вышла из updating с конфигурацией %s", vm.ID, flavorName(d)),
+				i18n.Tf("the change of flavor of VM %s did not take place: the VM left updating on flavor %s", "смена конфигурации ВМ %s не состоялась: ВМ вышла из updating с конфигурацией %s", quoteCloud(vm.ID), quoteCloud(flavorName(d))),
 				i18n.T("What to do with the VM is the person's decision; vm_get shows it.", "Что делать с ВМ — решает человек; её показывает vm_get."))
 		}
 		return true, clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("VM %s is in state %s after the change of flavor", "ВМ %s: состояние %s после смены конфигурации", vm.ID, quoteCloud(d.State)),
+			i18n.Tf("VM %s is in state %s after the change of flavor", "ВМ %s: состояние %s после смены конфигурации", quoteCloud(vm.ID), quoteCloud(d.State)),
 			i18n.T("vm_get shows the VM.", "ВМ показывает vm_get."))
 	})
 	elapsed := int(clock.Since(started).Seconds())
@@ -1187,7 +1402,7 @@ func (s *Registry) finishVMResize(ctx context.Context, eng *engine.Engine, vm *p
 		// shows it, not a change that never began.
 	case (atLimit || timedOut > 0) && !moved:
 		return errAnswer(clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("the platform accepted the change of flavor of VM %s, and its state has not changed in %d s: still %s", "платформа приняла смену конфигурации ВМ %s, а состояние за %d с не изменилось: по-прежнему %s", vm.ID, elapsed, last.State),
+			i18n.Tf("the platform accepted the change of flavor of VM %s, and its state has not changed in %d s: still %s", "платформа приняла смену конфигурации ВМ %s, а состояние за %d с не изменилось: по-прежнему %s", quoteCloud(vm.ID), elapsed, quoteCloud(last.State)),
 			i18n.T("vm_get shows the VM; whether to send the change again is the person's decision.", "ВМ показывает vm_get; слать ли смену снова — решает человек.")),
 			readsPut(reads, vmResizeFieldsElapsed(last, elapsed))), true
 	case atLimit || timedOut > 0:
@@ -1198,10 +1413,10 @@ func (s *Registry) finishVMResize(ctx context.Context, eng *engine.Engine, vm *p
 			ans["since_start_sec"] = int(clock.Since(since).Seconds())
 		}
 		if atLimit && own {
-			ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call. Call %s to go on: it waits for the VM again and sends no second change.", vm.ID, last.State, tool)
+			ans["next"] = fmt.Sprintf("VM %s is %s at the time limit of an MCP call. Call %s to go on: it waits for the VM again and sends no second change.", quoteCloud(vm.ID), quoteCloud(last.State), tool)
 			nextSameCall(ans, tool, vmRef(args, vm))
 		} else {
-			ans["next"] = fmt.Sprintf("VM %s is still %s. vm_get shows its state.", vm.ID, last.State)
+			ans["next"] = fmt.Sprintf("VM %s is still %s. vm_get shows its state.", quoteCloud(vm.ID), quoteCloud(last.State))
 			nextStep(ans, "vm_get", map[string]any{"vm_id": vm.ID})
 		}
 		return toJSON(ans), false
@@ -1222,10 +1437,9 @@ func (s *Registry) waitVMDetail(ctx context.Context, eng *engine.Engine, vm *pro
 	cur := vm
 	_, timedOut, atLimit, reads, err = waitState(ctx, eng, limit,
 		func(ctx context.Context) (string, bool, error) {
-			d, err := eng.Cloud.GetVMDetail(ctx, vm.ID)
-			var ce *clierrors.CLIError
+			d, err := vmDetailForChange(ctx, eng, vm.ID)
 			switch {
-			case errors.As(err, &ce) && ce.Code == clierrors.CodeVMNotFound:
+			case terminalVMReadError(err):
 				return "", false, err
 			case err != nil:
 				return "", false, nil
@@ -1234,7 +1448,7 @@ func (s *Registry) waitVMDetail(ctx context.Context, eng *engine.Engine, vm *pro
 			return d.State, true, nil
 		},
 		func(st string) string {
-			return fmt.Sprintf(i18n.T("VM %s: %s, waiting…", "ВМ %s: %s, жду…"), vm.ID, st)
+			return fmt.Sprintf(i18n.T("VM %s: %s, waiting…", "ВМ %s: %s, жду…"), quoteCloud(vm.ID), quoteCloud(st))
 		},
 		func(string) (bool, error) {
 			last = cur

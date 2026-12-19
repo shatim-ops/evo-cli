@@ -239,7 +239,8 @@ func TestDestroyLegacyPrimary_CheckpointAtFirstVMDelete(t *testing.T) {
 				var result struct {
 					Pending bool `json:"cleanup_pending"`
 				}
-				if failed || json.Unmarshal([]byte(text), &result) != nil || !result.Pending || confirmations != 1 || addressDeletes != 1 {
+				// The address stays visible through the immediate GET and all four retries.
+				if failed || json.Unmarshal([]byte(text), &result) != nil || !result.Pending || confirmations != 5 || addressDeletes != 1 {
 					t.Fatalf("intermediate cleanup: %s (address DELETEs %d, GETs %d)", text, addressDeletes, confirmations)
 				}
 				pending := intent.Pending(intentDir)
@@ -248,11 +249,18 @@ func TestDestroyLegacyPrimary_CheckpointAtFirstVMDelete(t *testing.T) {
 				}
 				stillVisible = false
 			}
-			before := addressDeletes
+			before := confirmations
 			text, failed := destroyLegacyPrimary(t, surface, false)
 			sf, err = state.Read(path)
-			if failed || err != nil || sf.ActiveDeployment() != nil || addressDeletes != before+1 || confirmations != before+1 {
-				t.Fatalf("restart: %s, state %+v, error %v, address DELETEs %d, post-delete GETs %d", text, sf, err, addressDeletes, confirmations)
+			wantConfirmations := before + 1
+			if surface == "CLI" && test.partial {
+				// CLI --yes --json verifies the floating IP card both in its
+				// confirmed JSON preview and during execution (never trusting
+				// a preview 404 as proof of release).
+				wantConfirmations = before + 3
+			}
+			if failed || err != nil || sf.ActiveDeployment() != nil || addressDeletes != 1 || confirmations != wantConfirmations {
+				t.Fatalf("restart: %s, state %+v, error %v, address DELETEs %d, post-delete GETs %d (want %d)", text, sf, err, addressDeletes, confirmations, wantConfirmations)
 			}
 			for _, pending := range intent.Pending(intentDir) {
 				if pending.ID == original.ID {

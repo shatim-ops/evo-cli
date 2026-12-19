@@ -15,8 +15,10 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
 // QA-9: a server that ignores offset answers the first page again. The
@@ -295,6 +297,10 @@ func TestProjectImagesForSelection_CompletePages(t *testing.T) {
 		{"empty", []string{`{"items":[],"total":0}`}, 0},
 		{"legacy_array", []string{`[` + rowA + `,` + rowB + `]`}, 2},
 		{"two_pages", []string{first, `{"items":[` + rowB + `],"total":2,"offset":1}`}, 2},
+		{"nameless_row", []string{`{"items":[{"id":"one","name":"","display_name":"Ubuntu Display Only"}],"total":1}`}, 1},
+		{"nameless_id_only_row", []string{`{"items":[{"id":"one","name":""}],"total":1}`}, 1},
+		{"missing_id", []string{`{"items":[{"name":"first"}],"total":1}`}, -1},
+		{"blank_id", []string{`{"items":[{"id":"   ","name":"first"}],"total":1}`}, -1},
 		{"missing_total", []string{`{"items":[]}`}, -1},
 		{"null_total", []string{`{"items":[],"total":null}`}, -1},
 		{"null_row", []string{`{"items":[null],"total":1}`}, -1},
@@ -423,6 +429,222 @@ func TestUnpagedComputeCatalogRequiresAllRows(t *testing.T) {
 				if n != tc.rows || clierrors.Reason(err) != tc.reason {
 					t.Errorf("total=%d: rows=%d error=%v", tc.total, n, err)
 				}
+			}
+		})
+	}
+}
+
+func TestD119_ListNATGatewaysRequiresEnvelopeAndCompletePagination(t *testing.T) {
+	bare100 := make([]map[string]any, listPageSize)
+	for i := range bare100 {
+		bare100[i] = map[string]any{"id": fmt.Sprintf("gw-%03d", i), "name": fmt.Sprintf("other-%03d", i), "nat_type": NATTypePublicSNAT}
+	}
+	bare100Body, err := json.Marshal(bare100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"bare empty array", `[]`},
+		{"bare 100-item array", string(bare100Body)},
+		{"missing total", `{"items":[]}`},
+		{"http 200 error message", `{"message":"catalog temporarily unavailable"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.body)
+			})
+			defer srv.Close()
+			rows, err := adapter.ListNATGateways(t.Context(), "p")
+			if rows != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+				t.Fatalf("D119: ListNATGateways accepted unproven shape %s: rows=%d err=%v", tc.name, len(rows), err)
+			}
+		})
+	}
+
+	t.Run("mixed_envelope", func(t *testing.T) {
+		firstPage := map[string]any{"items": bare100, "total": listPageSize + 1}
+		firstPageBody, err := json.Marshal(firstPage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondItem := map[string]any{
+			"id":       fmt.Sprintf("gw-%03d", listPageSize),
+			"name":     fmt.Sprintf("other-%03d", listPageSize),
+			"nat_type": NATTypePublicSNAT,
+		}
+		secondItemJSON, err := json.Marshal(secondItem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run("valid_two_pages_without_error", func(t *testing.T) {
+			secondValidBody := fmt.Sprintf(`{"items":[%s],"total":%d}`, secondItemJSON, listPageSize+1)
+			srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("offset") == "" {
+					w.Write(firstPageBody)
+					return
+				}
+				io.WriteString(w, secondValidBody)
+			})
+			defer srv.Close()
+			rows, err := adapter.ListNATGateways(t.Context(), "p")
+			if err != nil || len(rows) != listPageSize+1 {
+				t.Fatalf("D119: ListNATGateways rejected valid 2-page response: rows=%d err=%v", len(rows), err)
+			}
+		})
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"error_object", `{"items":[],"total":0,"error":{"code":14,"message":"catalog unavailable"}}`},
+			{"errors_array", `{"items":[],"total":0,"errors":["backend unavailable"]}`},
+			{"message_string", `{"items":[],"total":0,"message":"temporary failure"}`},
+			{"detail_string", `{"items":[],"total":0,"detail":"gateway backend error"}`},
+			{"details_array", `{"items":[],"total":0,"details":[{"reason":"OVERLOADED"}]}`},
+			{"code_number", `{"items":[],"total":0,"code":503}`},
+		} {
+			t.Run("first_page/"+tc.name, func(t *testing.T) {
+				srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, tc.body)
+				})
+				defer srv.Close()
+				rows, err := adapter.ListNATGateways(t.Context(), "p")
+				if rows != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("D119: ListNATGateways accepted mixed error envelope on page 1 (%s): rows=%d err=%v", tc.name, len(rows), err)
+				}
+			})
+			t.Run("second_page/"+tc.name, func(t *testing.T) {
+				// Return the complete 101st unique item alongside the error field so
+				// completeness checks pass and only page-error rejection catches it.
+				secondBody := strings.Replace(tc.body, `"items":[]`, fmt.Sprintf(`"items":[%s]`, secondItemJSON), 1)
+				secondBody = strings.Replace(secondBody, `"total":0`, fmt.Sprintf(`"total":%d`, listPageSize+1), 1)
+				srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Query().Get("offset") == "" {
+						w.Write(firstPageBody)
+						return
+					}
+					io.WriteString(w, secondBody)
+				})
+				defer srv.Close()
+				rows, err := adapter.ListNATGateways(t.Context(), "p")
+				if rows != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("D119: ListNATGateways accepted mixed error envelope on page 2 (%s): rows=%d err=%v", tc.name, len(rows), err)
+				}
+			})
+		}
+		t.Run("valid_empty_envelope", func(t *testing.T) {
+			for _, body := range []string{
+				`{"items":[],"total":0}`,
+				`{"items":[],"total":0,"error":null,"errors":[],"message":"","detail":"","details":{},"code":0}`,
+			} {
+				srv, adapter := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+					io.WriteString(w, body)
+				})
+				rows, err := adapter.ListNATGateways(t.Context(), "p")
+				srv.Close()
+				if err != nil || len(rows) != 0 {
+					t.Fatalf("D119: ListNATGateways rejected valid empty envelope %s: rows=%d err=%v", body, len(rows), err)
+				}
+			}
+		})
+	})
+}
+
+func TestListPages_ExpiredContextLocalized(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	srv, a := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected HTTP request %s %s with expired context", r.Method, r.URL.Path)
+	})
+	defer srv.Close()
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Time{})
+			defer cancelExpired()
+			_, err := a.ListImages(expiredCtx)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("deadline: err=%v, want context.DeadlineExceeded", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeAPIUnreachable {
+				t.Fatalf("deadline: reason=%q, want %q (err=%v)", got, clierrors.CodeAPIUnreachable, err)
+			}
+			wantSub := i18n.T("timed out reading /api/v1/images", "истекло время ожидания ответа /api/v1/images")
+			if !strings.Contains(err.Error(), wantSub) {
+				t.Errorf("deadline: err=%q, want substring %q", err.Error(), wantSub)
+			}
+			if lang == i18n.RU && strings.Contains(err.Error(), "context deadline exceeded") {
+				t.Errorf("deadline: raw English leaked in ru error: %q", err.Error())
+			}
+
+			canceledCtx, cancelNow := context.WithCancel(context.Background())
+			cancelNow()
+			_, err = a.ListImages(canceledCtx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled: err=%v, want context.Canceled", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.ReasonInterrupted {
+				t.Fatalf("canceled: reason=%q, want %q (err=%v)", got, clierrors.ReasonInterrupted, err)
+			}
+			wantCancel := i18n.T("request cancelled", "запрос отменён")
+			if !strings.Contains(err.Error(), wantCancel) {
+				t.Errorf("canceled: err=%q, want substring %q", err.Error(), wantCancel)
+			}
+		})
+	}
+}
+
+func TestListPages_InFlightDeadlineAndCancelLocalized(t *testing.T) {
+	origLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(origLang) })
+
+	srv, a := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	defer srv.Close()
+
+	for _, lang := range []string{i18n.RU, i18n.EN} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+
+			// Deadline expires while the HTTP request is in flight.
+			dlCtx, dlCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer dlCancel()
+			_, err := a.ListImages(dlCtx)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("in-flight deadline: err=%v, want context.DeadlineExceeded", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.CodeAPIUnreachable {
+				t.Fatalf("in-flight deadline: reason=%q, want %q (err=%v)", got, clierrors.CodeAPIUnreachable, err)
+			}
+			wantTimeout := i18n.T("timed out reading /api/v1/images", "истекло время ожидания ответа /api/v1/images")
+			if !strings.Contains(err.Error(), wantTimeout) {
+				t.Errorf("in-flight deadline: err=%q, want substring %q", err.Error(), wantTimeout)
+			}
+			for _, bad := range []string{srv.URL, "Client.Timeout", "context deadline exceeded", "request cancelled", "запрос отменён"} {
+				if strings.Contains(err.Error(), bad) {
+					t.Errorf("in-flight deadline: unexpected substring %q in %q", bad, err.Error())
+				}
+			}
+
+			// Explicit cancellation while the HTTP request is in flight.
+			cCtx, cCancel := context.WithCancel(context.Background())
+			time.AfterFunc(25*time.Millisecond, cCancel)
+			_, err = a.ListImages(cCtx)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("in-flight cancel: err=%v, want context.Canceled", err)
+			}
+			if got := clierrors.Reason(err); got != clierrors.ReasonInterrupted {
+				t.Fatalf("in-flight cancel: reason=%q, want %q (err=%v)", got, clierrors.ReasonInterrupted, err)
+			}
+			wantCancel := i18n.T("request cancelled", "запрос отменён")
+			if !strings.Contains(err.Error(), wantCancel) {
+				t.Errorf("in-flight cancel: err=%q, want substring %q", err.Error(), wantCancel)
 			}
 		})
 	}

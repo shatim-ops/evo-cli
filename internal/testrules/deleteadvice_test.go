@@ -30,6 +30,8 @@ var localCommandFiles = map[string][]string{
 	"evo cleanup receipts":      {"internal/cli/cleanup.go", "internal/engine/cleanup_receipt.go"},
 	"evo cleanup resolve":       {"internal/cli/cleanup.go", "internal/engine/cleanup_receipt.go"},
 	"evo configure":             {"internal/cli/configure.go", "internal/cli/credentials.go"},
+	"evo intent":                {"internal/cli/history_view.go"},
+	"evo intent close":          {"internal/cli/history_view.go", "internal/intent/manual.go", "internal/intent/manual_unix.go", "internal/intent/manual_windows.go", "internal/tools/intent_targets.go"},
 	"evo configure list":        {"internal/cli/configure.go"},
 	"evo configure delete":      {"internal/cli/configure.go"},
 	"evo configure s3":          {"internal/cli/configure_s3.go"},
@@ -98,9 +100,11 @@ var deleteAdviceOwn = map[string]string{
 	"internal/login/texts.go\teKeyNotDeleted":         "the key evo login made",
 	"internal/login/texts.go\teKeyNotDeletedHint":     "the key evo login made, which evo logout could not delete",
 	"internal/login/texts.go\tTLoginLong":             "evo logout deletes the key of evo login",
+	"internal/cli/history_view.go\trenderHistory":     "reports a recorded removal or a resource no longer visible to this key",
 	// Files of evo on this computer.
 	"internal/cli/configure.go\tnewConfigureDeleteCmd": "a profile of evo on disk",
 	"internal/cli/diag.go\tprintDiagStatus":            "the journal file of evo",
+	"internal/cli/tools.go\ttoolPreviewForView":        "confirmation preview summary for an explicit delete/destroy command, not advice to delete",
 	// The SSH key at evo's own path that evo did not write: the file is
 	// the threat (it may have come with the repository), not a resource.
 	"internal/cli/main.go\tensureKeyDir":        "a file at evo's key path that evo did not write",

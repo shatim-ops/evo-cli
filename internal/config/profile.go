@@ -5,6 +5,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -63,13 +64,55 @@ type Credentials struct {
 // term names an expired key on a 401 (R-26). It belongs to KeyID: a key
 // set any other way drops it (ForKey).
 type LoginKey struct {
-	ServiceAccountID string `yaml:"service_account_id"`
-	AccessKeyID      string `yaml:"access_key_id"`
-	KeyExpiresAt     string `yaml:"key_expires_at,omitempty"`
-	CustomerID       string `yaml:"customer_id,omitempty"`
-	Role             string `yaml:"role,omitempty"`
-	LoggedInAs       string `yaml:"logged_in_as,omitempty"`
-	LoginAt          string `yaml:"login_at,omitempty"`
+	ServiceAccountID   string `yaml:"service_account_id"`
+	ServiceAccountName string `yaml:"service_account_name,omitempty"`
+	AccessKeyID        string `yaml:"access_key_id"`
+	KeyExpiresAt       string `yaml:"key_expires_at,omitempty"`
+	CustomerID         string `yaml:"customer_id,omitempty"`
+	Role               string `yaml:"role,omitempty"`
+	LoggedInAs         string `yaml:"logged_in_as,omitempty"`
+	LoginAt            string `yaml:"login_at,omitempty"`
+	Audience           string `yaml:"audience,omitempty"`
+	AudienceBinding    string `yaml:"audience_binding,omitempty"`
+}
+
+// AccountName returns the service account name recorded for this login key,
+// falling back to the standard evo login account for the recorded audience
+// on profiles written before service_account_name was persisted. Profiles
+// written by earlier releases without either field (such as v1.9.2) return
+// empty until the next evo login.
+func (k *LoginKey) AccountName() string {
+	if k == nil {
+		return ""
+	}
+	if k.ServiceAccountName != "" {
+		return k.ServiceAccountName
+	}
+	switch k.Audience {
+	case "agent":
+		return "evo-agent"
+	case "me":
+		return "evo"
+	}
+	return ""
+}
+
+// BindLoginAudience records the choice made in the browser for this profile
+// and this exact credential pair. Earlier logins have no such binding.
+func (c *Credentials) BindLoginAudience(profile, audience string) {
+	c.Login.Audience = audience
+	c.Login.AudienceBinding = loginBinding(profile, c.KeyID, c.Secret)
+}
+
+func loginBinding(profile, id, secret string) string {
+	if profile == "" || id == "" || secret == "" {
+		return ""
+	}
+	// Profile names cannot contain NUL. The final field has a fixed length,
+	// so no combination of the three inputs can produce the same encoding.
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%x", profile, id, sha256.Sum256([]byte(secret)))
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 // ForKey sets the key of c; a key other than the one evo login made drops
@@ -77,6 +120,8 @@ type LoginKey struct {
 func (c *Credentials) ForKey(keyID, secret string) {
 	if keyID != c.KeyID {
 		c.Login = nil
+	} else if c.Secret != secret && c.Login != nil {
+		c.Login.Audience, c.Login.AudienceBinding = "", ""
 	}
 	c.KeyID, c.Secret = keyID, secret
 }
@@ -303,7 +348,7 @@ func readYAML(path string, v any) (exists bool, err error) {
 	if path == "" { // no config directory: no profiles
 		return false, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := ReadFileNoFollow(path)
 	if err != nil {
 		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 			// A file in the way of the path: ENOTDIR on Linux and macOS,
@@ -336,9 +381,10 @@ func readYAML(path string, v any) (exists bool, err error) {
 			i18n.T("Check the file permissions", "Проверьте права на файл"), err)
 	}
 	if err := yaml.Unmarshal(data, v); err != nil {
-		return true, clerrors.Wrap(clerrors.CodeConfigInvalid, i18n.Tf("parsing %s: %v", "разбор %s: %v", path, err),
+		// YAML conversion errors may contain a line of the file.
+		return true, clerrors.New(clerrors.CodeConfigInvalid, i18n.Tf("parsing %s: invalid YAML", "разбор %s: неверный формат YAML", path),
 			i18n.Tf("Fix the YAML syntax or recreate the profile with '%s configure'",
-				"Исправьте синтаксис YAML или создайте профиль заново: '%s configure'", AppName), err)
+				"Исправьте синтаксис YAML или создайте профиль заново: '%s configure'", AppName))
 	}
 	return true, nil
 }
@@ -398,6 +444,10 @@ func LoadProfile(name string) (Profile, Credentials, bool, error) {
 	}
 	p, ok1 := s.Profiles[name]
 	cr, ok2 := c.Profiles[name]
+	clerrors.PinProcessSecret(cr.Secret)
+	if cr.S3 != nil {
+		clerrors.PinProcessSecret(cr.S3.SecretKey)
+	}
 	return p, cr, ok1 || ok2, nil
 }
 
@@ -405,7 +455,7 @@ func LoadProfile(name string) (Profile, Credentials, bool, error) {
 const lockName = ".lock"
 
 // ErrLocked is what LockFile returns when another holder has the lock.
-var ErrLocked = errors.New("locked")
+var ErrLocked = i18n.Err("locked", "заблокировано")
 
 // Waiting for the lock: the holder only rewrites two small files.
 var (
@@ -634,7 +684,38 @@ func WriteFilePrivate(path string, data []byte) error {
 // a private perm (no group/other bits) is created with a DACL for the
 // current user, SYSTEM and Administrators only, without inheritance; a
 // wider perm keeps the inherited ACL.
-func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {
+// WriteOption configures optional behavior of WriteFileAtomic.
+type WriteOption func(*writeAtomicOpts)
+
+type writeAtomicOpts struct {
+	durable  bool
+	syncFile func(*os.File) error
+	syncDir  func(string) error
+}
+
+// WithDurableSync makes WriteFileAtomic fsync the temporary file before rename
+// and fsync the parent directory after rename so critical receipts survive an
+// OS crash or power loss.
+func WithDurableSync() WriteOption {
+	return func(o *writeAtomicOpts) { o.durable = true }
+}
+
+// WithSyncHooks supplies optional file/directory fsync callbacks for durability
+// fault tests (nil callbacks fall back to os.File.Sync and SyncDir).
+func WithSyncHooks(syncFile func(*os.File) error, syncDir func(string) error) WriteOption {
+	return func(o *writeAtomicOpts) {
+		o.syncFile = syncFile
+		o.syncDir = syncDir
+	}
+}
+
+func WriteFileAtomic(path string, data []byte, perm fs.FileMode, opts ...WriteOption) error {
+	var cfg writeAtomicOpts
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	dir := filepath.Dir(path)
 	if err := MkdirPrivate(dir); err != nil {
 		return fmt.Errorf(i18n.T("create %s: %w", "создание %s: %w"), dir, err)
@@ -657,11 +738,30 @@ func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {
 		tmp.Close()
 		return fmt.Errorf(i18n.T("write %s: %w", "запись %s: %w"), path, err)
 	}
+	if cfg.durable {
+		sf := cfg.syncFile
+		if sf == nil {
+			sf = func(f *os.File) error { return f.Sync() }
+		}
+		if err := sf(tmp); err != nil {
+			tmp.Close()
+			return fmt.Errorf(i18n.T("sync %s: %w", "синхронизация %s: %w"), path, err)
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf(i18n.T("write %s: %w", "запись %s: %w"), path, err)
 	}
 	if err := renameAtomic(tmpName, path); err != nil {
 		return fmt.Errorf(i18n.T("write %s: %w", "запись %s: %w"), path, err)
+	}
+	if cfg.durable {
+		sd := cfg.syncDir
+		if sd == nil {
+			sd = SyncDir
+		}
+		if err := sd(dir); err != nil {
+			return fmt.Errorf(i18n.T("sync dir %s: %w", "синхронизация каталога %s: %w"), dir, err)
+		}
 	}
 	return nil
 }

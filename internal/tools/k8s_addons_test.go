@@ -21,6 +21,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
+	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/mk8s"
 	"github.com/shatim-ops/evo-cli/internal/output"
 )
@@ -40,11 +41,13 @@ type fakeMK8s struct {
 	mu          sync.Mutex
 	reqs        []string
 	posts       []string
-	kubeVersion string // "" — в ответе кластера версии нет
-	pools       string // тело /v3/nodePools
-	installed   string // тело /v3/clusterAddons; "" — 400
-	releases    string // тело /v3/addons/cert-manager; "" — три релиза ниже
-	created     string // ответ POST /v3/clusterAddons; "" — операция op-1
+	kubeVersion string            // "" — в ответе кластера версии нет
+	pools       string            // тело /v3/nodePools
+	installed   string            // тело /v3/clusterAddons; "" — 400
+	addons      string            // тело /v3/addons; "" — дефолтные две страницы
+	releases    string            // тело /v3/addons/cert-manager; "" — три релиза ниже
+	releasesBy  map[string]string // дополнительные тела /v3/addons/<name>
+	created     string            // ответ POST /v3/clusterAddons; "" — операция op-1
 }
 
 func (f *fakeMK8s) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -68,6 +71,10 @@ func (f *fakeMK8s) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"projectId is required"}`, 400)
 			return
 		}
+		if f.addons != "" {
+			_, _ = io.WriteString(w, f.addons)
+			return
+		}
 		if q.Get("pageToken") == "" {
 			_, _ = io.WriteString(w, `{"addons":[
 				{"name":"cert-manager","displayName":"Cert Manager","description":"Выпуск TLS-сертификатов","categories":["Безопасность"],"isBillable":false},
@@ -76,6 +83,8 @@ func (f *fakeMK8s) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = io.WriteString(w, `{"addons":[{"name":"gpu-operator","displayName":"GPU Operator","categories":["AI","Мониторинг"],"isBillable":true}]}`)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v3/addons/") && f.releasesBy != nil && f.releasesBy[strings.TrimPrefix(r.URL.Path, "/v3/addons/")] != "":
+		_, _ = io.WriteString(w, f.releasesBy[strings.TrimPrefix(r.URL.Path, "/v3/addons/")])
 	case r.Method == http.MethodGet && r.URL.Path == "/v3/addons/cert-manager" && f.releases != "":
 		_, _ = io.WriteString(w, f.releases)
 	case r.Method == http.MethodGet && r.URL.Path == "/v3/addons/cert-manager":
@@ -120,7 +129,7 @@ func addonRegistry(t *testing.T, f *fakeMK8s) *Registry {
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
-			Config:  config.Config{ProjectID: addonProject, KeyID: "k", Secret: "s"},
+			Config:  config.Config{ProjectID: addonProject, KeyID: "k", Secret: "fixture-k8s-secret"},
 			Auth:    staticToken{},
 			Printer: output.NewWithWriter(&buf, output.ModeText, false),
 		}, nil
@@ -283,8 +292,8 @@ func TestK8sAddAddon_InstallsWithConfig(t *testing.T) {
 		strings.Contains(text, "not_checked") || !strings.Contains(text, "clusterName,replicas") {
 		t.Fatalf("preview: %s", text)
 	}
-	// В превью — режим, как его пишет человек; в запросе — значение API.
-	if !strings.Contains(text, `"OVERWRITE"`) || strings.Contains(text, "RESOLVE_CONFLICTS_MODE_") {
+	// В превью и запросе — фактическое значение перечисления API resolveMode.
+	if !strings.Contains(text, `"RESOLVE_CONFLICTS_MODE_OVERWRITE"`) {
 		t.Errorf("preview resolve_mode: %s", text)
 	}
 	args["confirmed"] = true
@@ -384,6 +393,9 @@ func TestK8sAddAddon_BadArguments(t *testing.T) {
 		base("config", "[1,2]"),
 		base("config", []any{"a"}),
 		base("resolve_mode", "merge"),
+		base("resolve_mode", "BAD"),
+		base("resolve_mode", "bogus"),
+		base("resolve_mode", "   "),
 		// PRESERVE есть в enum спецификации, но к добавлению неприменим.
 		base("resolve_mode", "PRESERVE"),
 		base("resolve_mode", "RESOLVE_CONFLICTS_MODE_PRESERVE"),
@@ -421,6 +433,72 @@ func TestK8sAddonTools_GroupAndMutating(t *testing.T) {
 	}
 }
 
+func TestK8sAddAddon_ResolveModeNormalization(t *testing.T) {
+	f := &fakeMK8s{
+		kubeVersion: "v1.30.2",
+		pools:       `{"nodePools":[{"scalePolicy":{"fixedScale":{"count":1}}}]}`,
+	}
+	r := addonRegistry(t, f)
+	for _, bad := range []string{"BAD", "bogus", "merge", "PRESERVE", "   "} {
+		m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{
+			"cluster_id":   addonCluster,
+			"name":         "cert-manager",
+			"resolve_mode": bad,
+		})
+		if !isErr || m["reason"] != clierrors.CodeUsage || !strings.Contains(text, "resolve_mode: the value is not one of NONE, OVERWRITE") {
+			t.Errorf("resolve_mode=%q: want USAGE with enum error, got %s", bad, text)
+		}
+	}
+	if len(f.reqs) != 0 {
+		t.Fatalf("invalid resolve_mode reached the API: %v", f.reqs)
+	}
+	// Omitting resolve_mode defaults to RESOLVE_CONFLICTS_MODE_NONE in preview and POST.
+	if m, text, _ := callNamed(t, r, "k8s_add_addon", map[string]any{
+		"cluster_id": addonCluster,
+		"name":       "cert-manager",
+	}); m["status"] != "confirmation_required" || !strings.Contains(text, `"RESOLVE_CONFLICTS_MODE_NONE"`) {
+		t.Errorf("omitted resolve_mode: want preview with RESOLVE_CONFLICTS_MODE_NONE, got %s", text)
+	}
+	// Compatible input normalization (case folding, surrounding spaces, empty -> default NONE),
+	// while preview and POST always use the exact API enum value.
+	cases := []struct {
+		in      string
+		wantAPI string
+	}{
+		{"", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{"NONE", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{"None", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{" NONE", "RESOLVE_CONFLICTS_MODE_NONE"},
+		{"OVERWRITE", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
+		{"overwrite", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
+		{" OVERWRITE", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
+		{"OVERWRITE ", "RESOLVE_CONFLICTS_MODE_OVERWRITE"},
+	}
+	for _, tc := range cases {
+		postsBefore := len(f.posts)
+		m, text, _ := callNamed(t, r, "k8s_add_addon", map[string]any{
+			"cluster_id":   addonCluster,
+			"name":         "cert-manager",
+			"resolve_mode": tc.in,
+		})
+		if m["status"] != "confirmation_required" || !strings.Contains(text, `"`+tc.wantAPI+`"`) {
+			t.Errorf("resolve_mode=%q preview: want %s, got %s", tc.in, tc.wantAPI, text)
+		}
+		m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{
+			"cluster_id":   addonCluster,
+			"name":         "cert-manager",
+			"resolve_mode": tc.in,
+			"confirmed":    true,
+		})
+		if isErr || m["status"] != "installing" {
+			t.Fatalf("resolve_mode=%q confirmed: %s", tc.in, text)
+		}
+		if len(f.posts) != postsBefore+1 || !strings.Contains(f.posts[postsBefore], `"resolveMode":"`+tc.wantAPI+`"`) {
+			t.Errorf("resolve_mode=%q POST: want resolveMode=%s, got %v", tc.in, tc.wantAPI, f.posts[postsBefore:])
+		}
+	}
+}
+
 // API ставит по appVersion и сам выбирает addonVersion (openapi-v3): версию
 // плагина, которую сервер для этой версии приложения, скорее всего, не
 // выберет, закрепить нельзя — USAGE, а не тихая подмена (ревью Grok на #78).
@@ -455,8 +533,58 @@ func TestK8sAddAddon_FailedOperationKeepsID(t *testing.T) {
 		created: `{"id":"op-3","done":true,"error":{"code":9,"message":"addon install failed"}}`}
 	r := addonRegistry(t, f)
 	m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{"cluster_id": addonCluster, "name": "cert-manager", "confirmed": true})
-	if !isErr || m["operation_id"] != "op-3" || m["reason"] == nil || !strings.Contains(m["error"].(string), "addon install failed") {
+	if !isErr || m["operation_id"] != "op-3" || m["reason"] != clierrors.CodeUsage || !strings.Contains(m["error"].(string), "addon install failed") {
 		t.Fatalf("answer: %s", text)
+	}
+	if strings.Contains(m["error"].(string), `{"code":9`) {
+		t.Errorf("raw JSON leaked into error: %s", text)
+	}
+}
+
+func TestK8sAddAddon_FailedOperation_SanitizedAndAPIError_RUEN(t *testing.T) {
+	prevLang := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(prevLang) })
+
+	const bearerCanary = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.mcp-secret-canary"
+	for _, tc := range []struct {
+		lang       string
+		want       string
+		wantRedact string
+	}{
+		{lang: i18n.EN, want: `mk8s operation "op-3" failed:`, wantRedact: "Bearer [REDACTED]"},
+		{lang: i18n.RU, want: `операция mk8s "op-3" завершилась ошибкой:`, wantRedact: "Bearer [REDACTED]"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			i18n.SetLang(tc.lang)
+			f := &fakeMK8s{
+				kubeVersion: "v1.30.2",
+				pools:       `{"nodePools":[{"scalePolicy":{"fixedScale":{"count":1}}}]}`,
+				created:     `{"id":"op-3","done":true,"error":{"code":9,"message":"install rejected Bearer ` + bearerCanary + `"}}`,
+			}
+			r := addonRegistry(t, f)
+			m, text, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{"cluster_id": addonCluster, "name": "cert-manager", "confirmed": true})
+			if !isErr {
+				t.Fatalf("expected error, got %s", text)
+			}
+			if m["reason"] != clierrors.CodeUsage {
+				t.Errorf("reason = %v, want %s (%s)", m["reason"], clierrors.CodeUsage, text)
+			}
+			if m["operation_id"] != "op-3" {
+				t.Errorf("operation_id = %v, want op-3 (%s)", m["operation_id"], text)
+			}
+			errMsg, _ := m["error"].(string)
+			if !strings.Contains(errMsg, tc.want) {
+				t.Errorf("error = %q, want substring %q", errMsg, tc.want)
+			}
+			for _, leak := range []string{bearerCanary, `{"code":9`} {
+				if strings.Contains(text, leak) {
+					t.Errorf("MCP answer leaked %q: %s", leak, text)
+				}
+			}
+			if !strings.Contains(errMsg, tc.wantRedact) {
+				t.Errorf("expected %q in error %q", tc.wantRedact, errMsg)
+			}
+		})
 	}
 }
 
@@ -524,5 +652,103 @@ func TestK8sAddonNotFound_QuotesTheSimilarNames(t *testing.T) {
 	}
 	if strings.Contains(ce.Hint, "\n") || strings.Contains(ce.Hint, "traefik") {
 		t.Errorf("hint %q: a raw newline of the catalogue, or a name not similar", ce.Hint)
+	}
+}
+
+func TestK8sAddons_OptionalIsBillable(t *testing.T) {
+	relBody := `{"releases":[{"addonVersion":"1.0.0","appVersion":"v1.0.0","addonNamespace":"demo","mode":"SUPPORT_MODE_ACTIVE","requirements":{"readyWorkers":1}}]}`
+	f := &fakeMK8s{
+		kubeVersion: "v1.30.2",
+		pools:       `{"nodePools":[{"clusterId":"` + addonCluster + `","scalePolicy":{"fixedScale":{"count":2}}}]}`,
+		addons: `{"addons":[
+			{"name":"unknown-addon","displayName":"Unknown Addon","categories":["Сети"]},
+			{"name":"free-addon","displayName":"Free Addon","categories":["Сети"],"isBillable":false},
+			{"name":"paid-addon","displayName":"Paid Addon","categories":["Сети"],"isBillable":true}
+		]}`,
+		releasesBy: map[string]string{
+			"unknown-addon": relBody,
+			"free-addon":    relBody,
+			"paid-addon":    relBody,
+		},
+	}
+	r := addonRegistry(t, f)
+
+	m, text, isErr := callNamed(t, r, "k8s_addons", nil)
+	if isErr {
+		t.Fatalf("k8s_addons: %s", text)
+	}
+	byName := map[string]map[string]any{}
+	for _, item := range m["addons"].([]any) {
+		row := item.(map[string]any)
+		byName[row["name"].(string)] = row
+	}
+	if _, exists := byName["unknown-addon"]["billable"]; exists {
+		t.Errorf("k8s_addons unknown-addon must omit billable, got %v", byName["unknown-addon"])
+	}
+	if v, ok := byName["free-addon"]["billable"].(bool); !ok || v {
+		t.Errorf("k8s_addons free-addon billable = %v (ok=%v), want false", byName["free-addon"]["billable"], ok)
+	}
+	if v, ok := byName["paid-addon"]["billable"].(bool); !ok || !v {
+		t.Errorf("k8s_addons paid-addon billable = %v (ok=%v), want true", byName["paid-addon"]["billable"], ok)
+	}
+
+	// Filtering by billable=true or billable=false must not match an addon whose isBillable was omitted.
+	for _, tc := range []struct {
+		filter bool
+		want   string
+	}{
+		{true, "paid-addon"},
+		{false, "free-addon"},
+	} {
+		fm, ftext, isErr := callNamed(t, r, "k8s_addons", map[string]any{"billable": tc.filter})
+		if isErr {
+			t.Fatalf("k8s_addons billable=%v: %s", tc.filter, ftext)
+		}
+		rows := fm["addons"].([]any)
+		if len(rows) != 1 || rows[0].(map[string]any)["name"] != tc.want {
+			t.Errorf("k8s_addons billable=%v: got %v, want [%s]", tc.filter, rows, tc.want)
+		}
+	}
+
+	// k8s_addon_versions: omitted -> no "billable" key; false/true -> exact boolean.
+	for _, tc := range []struct {
+		name     string
+		wantSet  bool
+		wantBool bool
+	}{
+		{"unknown-addon", false, false},
+		{"free-addon", true, false},
+		{"paid-addon", true, true},
+	} {
+		vm, vtext, isErr := callNamed(t, r, "k8s_addon_versions", map[string]any{"name": tc.name})
+		if isErr {
+			t.Fatalf("k8s_addon_versions %s: %s", tc.name, vtext)
+		}
+		got, exists := vm["billable"]
+		if exists != tc.wantSet {
+			t.Errorf("k8s_addon_versions %s: billable exists=%v (%v), want %v", tc.name, exists, got, tc.wantSet)
+			continue
+		}
+		if tc.wantSet {
+			if b, ok := got.(bool); !ok || b != tc.wantBool {
+				t.Errorf("k8s_addon_versions %s: billable=%v, want %v", tc.name, got, tc.wantBool)
+			}
+		}
+	}
+
+	// k8s_add_addon preview omits "billable" param when API omitted isBillable.
+	pm, ptext, isErr := callNamed(t, r, "k8s_add_addon", map[string]any{"cluster_id": addonCluster, "name": "unknown-addon"})
+	if !isErr || pm["status"] != "confirmation_required" {
+		t.Fatalf("k8s_add_addon preview: %s", ptext)
+	}
+	pb, _ := json.Marshal(pm["preview"])
+	var cp engine.CreatePreview
+	if err := json.Unmarshal(pb, &cp); err != nil {
+		t.Fatal(err)
+	}
+	for _, prm := range cp.Params {
+		if prm.Key == "billable" {
+			t.Errorf("k8s_add_addon preview must omit billable when API omitted isBillable, got %+v", prm)
+		}
 	}
 }

@@ -87,7 +87,7 @@ func TestInit_NonInteractiveTakesDefaultZoneAndImage(t *testing.T) {
 			t.Errorf("config lacks %q:\n%s", want, cfg)
 		}
 	}
-	for _, want := range []string{"Zone: ru.AZ-1 (az-1-id)", "Image: Ubuntu-24.04 (u2404)"} {
+	for _, want := range []string{`Zone: ru.AZ-1 ("az-1-id")`, `Image: Ubuntu-24.04 ("u2404")`} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("choice not printed (%q):\n%s", want, out.String())
 		}

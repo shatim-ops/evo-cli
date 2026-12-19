@@ -62,11 +62,15 @@ func (*listingCancelCloud) ListDiskTypes(context.Context, string) ([]*provision.
 }
 
 // GetFloatingIP: загрузочный адрес привязан к ВМ.
-func (*listingCancelCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
+func (c *listingCancelCloud) GetFloatingIP(ctx context.Context, id string) (*provision.FloatingIP, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return &provision.FloatingIP{ID: id, IPAddress: "203.0.113.9", State: "in_use"}, nil
+	fip := &provision.FloatingIP{ID: id, IPAddress: "203.0.113.9", State: "in_use"}
+	if len(c.made) > 0 {
+		fip.VM = json.RawMessage(`{"id":"` + c.made[0].ID + `"}`)
+	}
+	return fip, nil
 }
 
 // AddSecurityGroupRule: запрос с отменённым контекстом не уходит, как у
@@ -90,6 +94,14 @@ func (c *listingCancelCloud) GetVM(ctx context.Context, id string) (*provision.V
 		}
 	}
 	return nil, errors.New("404 vm not found")
+}
+
+func (c *listingCancelCloud) GetVMDetail(ctx context.Context, id string) (*provision.VMDetail, error) {
+	vm, err := c.GetVM(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &provision.VMDetail{ID: vm.ID, Name: vm.Name, State: vm.Status}, nil
 }
 
 // Повтор provision с тем же именем после отмены не создаёт вторую ВМ.

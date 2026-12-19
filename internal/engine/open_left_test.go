@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -160,4 +161,306 @@ func TestDestroyPreview_SaysWhatStaysOpenToTheInternet(t *testing.T) {
 	if lines := strings.Join(p.Lines, "\n"); !strings.Contains(lines, "stay open to the internet") || !strings.Contains(lines, "tcp 22:22") {
 		t.Errorf("the lines of the preview do not say it: %s", lines)
 	}
+}
+
+func TestOpenLeft_UppercaseVMUUIDAndCorruptGroupBinding(t *testing.T) {
+	const (
+		vmLower = "00000000-0000-4000-8000-00000000aa11"
+		sgLower = "00000000-0000-4000-8000-00000000bb22"
+	)
+
+	t.Run("uppercase VM and group UUIDs in interface still read rules", func(t *testing.T) {
+		cloud := &mockCloudAPI{
+			listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+				return []*provision.SecurityGroup{{ID: sgLower, Name: "web-sg", Rules: []provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")}}}, nil
+			},
+			listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+				return []*provision.Interface{{
+					ID:             "00000000-0000-4000-8000-00000000cc33",
+					VM:             &provision.InterfaceVM{ID: strings.ToUpper(vmLower), Name: "web"},
+					SecurityGroups: []provision.InterfaceGroup{{ID: strings.ToUpper(sgLower), Name: "web-sg"}},
+				}}, nil
+			},
+		}
+		eng, _ := newTestEngine(t, cloud, newMockDeployer())
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != "" || len(left.Groups) != 1 || left.Groups[0].ID != sgLower || len(left.Groups[0].Rules) != 1 {
+			t.Fatalf("OpenLeft uppercase VM/SG UUID = %+v, want 1 rule on canonical group %s", left, sgLower)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		groups []provision.InterfaceGroup
+	}{
+		{name: "empty group object", groups: []provision.InterfaceGroup{{}}},
+		{name: "name-only group without id", groups: []provision.InterfaceGroup{{Name: "web"}}},
+	} {
+		t.Run("corrupt group binding warns instead of silent nil: "+tc.name, func(t *testing.T) {
+			cloud := leftWorld([]provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")})
+			cloud.listInterfacesFn = func(context.Context, string) ([]*provision.Interface, error) {
+				return []*provision.Interface{{
+					ID:             "00000000-0000-4000-8000-00000000cc33",
+					VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+					SecurityGroups: tc.groups,
+				}}, nil
+			}
+			eng, _ := newTestEngine(t, cloud, newMockDeployer())
+			left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+			if left == nil || left.Unread != clerrors.CodeAPIError {
+				t.Fatalf("OpenLeft (%s) = %+v, want Unread=%s", tc.name, left, clerrors.CodeAPIError)
+			}
+		})
+	}
+
+	t.Run("recorded group A merges with live group B on uppercase VM UUID", func(t *testing.T) {
+		const (
+			sgALower = "00000000-0000-4000-8000-00000000aa01"
+			sgBLower = "00000000-0000-4000-8000-00000000bb02"
+		)
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return []*provision.SecurityGroup{
+						{ID: sgALower, Name: "sg-a"},
+						{ID: sgBLower, Name: "sg-b", Rules: []provision.SGRule{ingress("r-ssh-b", "22:22", "0.0.0.0/0")}},
+					}, nil
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{{
+						ID: "00000000-0000-4000-8000-00000000cc33",
+						VM: &provision.InterfaceVM{ID: strings.ToUpper(vmLower), Name: "web"},
+						SecurityGroups: []provision.InterfaceGroup{
+							{ID: strings.ToUpper(sgALower), Name: "sg-a", State: "created"},
+							{ID: sgBLower, Name: "sg-b", State: "created"},
+						},
+					}}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, []string{sgALower}, nil)
+		if left == nil || left.Unread != "" || len(left.Groups) != 1 || left.Groups[0].ID != sgBLower || len(left.Groups[0].Rules) != 1 || left.Groups[0].Rules[0].PortRange != "22:22" {
+			t.Fatalf("OpenLeft merged recorded+live = %+v, want group B (%s) with TCP/22 rule", left, sgBLower)
+		}
+		if cloud.calls[sgALower] != 1 || cloud.calls[sgBLower] != 1 {
+			t.Fatalf("rule calls = %v, want exactly 1 call per deduplicated group", cloud.calls)
+		}
+	})
+
+	t.Run("deduplicates same group UUID across cases into one rule query", func(t *testing.T) {
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return []*provision.SecurityGroup{{ID: sgLower, Name: "web-sg", Rules: []provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")}}}, nil
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{
+						{
+							ID:             "00000000-0000-4000-8000-00000000cc33",
+							VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+							SecurityGroups: []provision.InterfaceGroup{{ID: sgLower, Name: "web-sg", State: "created"}},
+						},
+						{
+							ID:             "00000000-0000-4000-8000-00000000cc34",
+							VM:             &provision.InterfaceVM{ID: strings.ToUpper(vmLower), Name: "web"},
+							SecurityGroups: []provision.InterfaceGroup{{ID: strings.ToUpper(sgLower), Name: "web-sg", State: "created"}},
+						},
+					}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != "" || len(left.Groups) != 1 || left.Groups[0].ID != sgLower || len(left.Groups[0].Rules) != 1 {
+			t.Fatalf("OpenLeft case-dedup = %+v, want 1 group with 1 rule", left)
+		}
+		if cloud.total != 1 {
+			t.Fatalf("ruleCalls = %d, want 1 (case-insensitive group deduplication)", cloud.total)
+		}
+	})
+
+	t.Run("malformed non-empty vm.id warns API_ERROR", func(t *testing.T) {
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return []*provision.SecurityGroup{{ID: sgLower, Name: "web-sg", Rules: []provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")}}}, nil
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{{
+						ID:             "00000000-0000-4000-8000-00000000cc33",
+						VM:             &provision.InterfaceVM{ID: "malformed-id", Name: "web"},
+						SecurityGroups: []provision.InterfaceGroup{{ID: sgLower, Name: "web-sg", State: "created"}},
+					}}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != clerrors.CodeAPIError || cloud.total != 0 {
+			t.Fatalf("OpenLeft malformed vm.id = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
+		}
+	})
+
+	t.Run("malformed non-empty security_groups[0].id warns API_ERROR", func(t *testing.T) {
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return []*provision.SecurityGroup{{ID: sgLower, Name: "web-sg", Rules: []provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")}}}, nil
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{{
+						ID:             "00000000-0000-4000-8000-00000000cc33",
+						VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+						SecurityGroups: []provision.InterfaceGroup{{ID: "malformed-id", Name: "web-sg", State: "created"}},
+					}}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != clerrors.CodeAPIError || cloud.total != 0 {
+			t.Fatalf("OpenLeft malformed security_groups[0].id = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
+		}
+	})
+
+	t.Run("malformed security_groups[0].id matching catalog still warns API_ERROR", func(t *testing.T) {
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return []*provision.SecurityGroup{{ID: "malformed-id", Name: "web-sg"}}, nil
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{{
+						ID:             "00000000-0000-4000-8000-00000000cc33",
+						VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+						SecurityGroups: []provision.InterfaceGroup{{ID: "malformed-id", Name: "web-sg", State: "created"}},
+					}}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != clerrors.CodeAPIError || cloud.total != 0 {
+			t.Fatalf("OpenLeft malformed security_groups[0].id matching catalog = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
+		}
+	})
+
+	t.Run("malformed security_groups[0].id warns API_ERROR when catalog is unreachable", func(t *testing.T) {
+		cloud := &countingRulesCloud{
+			mockCloudAPI: &mockCloudAPI{
+				listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+					return nil, clerrors.New(clerrors.CodeAPIUnreachable, "cannot reach Cloud.ru API", "")
+				},
+				listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+					return []*provision.Interface{{
+						ID:             "00000000-0000-4000-8000-00000000cc33",
+						VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+						SecurityGroups: []provision.InterfaceGroup{{ID: "malformed-id", Name: "web-sg", State: "created"}},
+					}}, nil
+				},
+			},
+			calls: map[string]int{},
+		}
+		eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+		eng.Cloud = cloud
+		left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+		if left == nil || left.Unread != clerrors.CodeAPIError || cloud.total != 0 {
+			t.Fatalf("OpenLeft malformed security_groups[0].id with unreachable catalog = %+v (ruleCalls=%d), want Unread=%s and 0 ruleCalls", left, cloud.total, clerrors.CodeAPIError)
+		}
+	})
+}
+
+func TestOpenLeft_VMUnknownContinuesAcrossPermutations(t *testing.T) {
+	const (
+		vmLower      = "00000000-0000-4000-8000-00000000aa11"
+		sgTarget     = "00000000-0000-4000-8000-00000000bb22"
+		sgUnknownNIC = "00000000-0000-4000-8000-00000000bb99"
+	)
+	unknownNIC := &provision.Interface{
+		ID:             "00000000-0000-4000-8000-00000000cc01",
+		Name:           "unknown-owner-nic",
+		VMUnknown:      true,
+		SecurityGroups: []provision.InterfaceGroup{{ID: sgUnknownNIC, Name: "other-sg", State: "created"}},
+	}
+	targetNIC := &provision.Interface{
+		ID:             "00000000-0000-4000-8000-00000000cc02",
+		Name:           "target-nic",
+		VM:             &provision.InterfaceVM{ID: vmLower, Name: "web"},
+		SecurityGroups: []provision.InterfaceGroup{{ID: sgTarget, Name: "web-sg", State: "created"}},
+	}
+
+	perms := []struct {
+		name  string
+		items []*provision.Interface
+	}{
+		{name: "VMUnknown_then_targetNIC", items: []*provision.Interface{unknownNIC, targetNIC}},
+		{name: "targetNIC_then_VMUnknown", items: []*provision.Interface{targetNIC, unknownNIC}},
+	}
+
+	results := make([]*OpenLeft, len(perms))
+	for i, tc := range perms {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := &countingRulesCloud{
+				mockCloudAPI: &mockCloudAPI{
+					listSecurityGroupsFn: func(context.Context, string) ([]*provision.SecurityGroup, error) {
+						return []*provision.SecurityGroup{
+							{ID: sgTarget, Name: "web-sg", Rules: []provision.SGRule{ingress("r-ssh", "22:22", "0.0.0.0/0")}},
+							{ID: sgUnknownNIC, Name: "other-sg", Rules: []provision.SGRule{ingress("r-other", "443:443", "0.0.0.0/0")}},
+						}, nil
+					},
+					listInterfacesFn: func(context.Context, string) ([]*provision.Interface, error) {
+						return tc.items, nil
+					},
+				},
+				calls: map[string]int{},
+			}
+			eng, _ := newTestEngine(t, cloud.mockCloudAPI, newMockDeployer())
+			eng.Cloud = cloud
+			left := eng.OpenLeft(context.Background(), "p", vmLower, nil, nil)
+			results[i] = left
+
+			if left == nil || left.Unread != clerrors.CodeAPIError {
+				t.Fatalf("OpenLeft (%s) = %+v, want Unread=%s", tc.name, left, clerrors.CodeAPIError)
+			}
+			if len(left.Groups) != 1 || left.Groups[0].ID != sgTarget || left.Groups[0].Name != "web-sg" {
+				t.Fatalf("OpenLeft (%s) groups = %+v, want single confirmed group %s", tc.name, left.Groups, sgTarget)
+			}
+			if len(left.Groups[0].Rules) != 1 {
+				t.Fatalf("OpenLeft (%s) rules = %+v, want 1 rule", tc.name, left.Groups[0].Rules)
+			}
+			r := left.Groups[0].Rules[0]
+			if r.ID != "r-ssh" || r.Protocol != "tcp" || r.PortRange != "22:22" || r.Source != "0.0.0.0/0" {
+				t.Fatalf("OpenLeft (%s) rule = %+v, want r-ssh tcp 22:22 0.0.0.0/0", tc.name, r)
+			}
+			if cloud.total != 1 || cloud.calls[sgTarget] != 1 || cloud.calls[sgUnknownNIC] != 0 {
+				t.Fatalf("OpenLeft (%s) rule calls total=%d map=%v, want total=1 and only %s=1", tc.name, cloud.total, cloud.calls, sgTarget)
+			}
+		})
+	}
+	if !reflect.DeepEqual(results[0], results[1]) {
+		t.Fatalf("OpenLeft differs across interface orderings:\n[VMUnknown, targetNIC] = %+v\n[targetNIC, VMUnknown] = %+v", results[0], results[1])
+	}
+}
+
+type countingRulesCloud struct {
+	*mockCloudAPI
+	calls map[string]int
+	total int
+}
+
+func (c *countingRulesCloud) ListSecurityGroupRules(ctx context.Context, sgID string) ([]*provision.SGRule, error) {
+	c.total++
+	c.calls[sgID]++
+	return c.mockCloudAPI.ListSecurityGroupRules(ctx, sgID)
 }

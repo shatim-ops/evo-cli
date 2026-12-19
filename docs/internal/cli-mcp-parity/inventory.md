@@ -75,6 +75,7 @@
 | disk | `disk_create` | да | дерево | `evo disk create` | да/да |
 | disk | `disk_delete` | да | дерево | `evo disk delete` | да/да |
 | disk | `disk_detach` | да | дерево | `evo disk detach` | да/да |
+| disk | `disk_get` | нет | дерево | `evo disk get` | да/да |
 | disk | `disk_list` | нет | дерево | `evo disk list` | да/да |
 | disk | `disk_resize` | да | дерево | `evo disk resize` | да/да |
 | disk | `list_disk_types` | нет | дерево | `evo disk types` | да/да |
@@ -86,6 +87,7 @@
 | dns | `dns_zone_create` | да | дерево | `evo dns zone-create` | да/да |
 | dns | `dns_zone_delete` | да | дерево | `evo dns zone-delete` | да/да |
 | dns | `dns_zone_get` | нет | дерево | `evo dns zone-get` | да/да |
+| dns | `dns_zone_unlink` | да | дерево | `evo dns zone-unlink` | да/да |
 | dns | `dns_zones` | нет | дерево | `evo dns zones` | да/да |
 | iam | `iam_service_accounts` | нет | дерево | `evo iam service-accounts` | да/да |
 | image | `image_create` | да | дерево | `evo image create` | да/да |
@@ -109,10 +111,12 @@
 | k8s | `k8s_nodepool_delete` | да | дерево | `evo k8s nodepool-delete` | да/да |
 | k8s | `k8s_nodepool_get` | нет | дерево | `evo k8s nodepool-get` | да/да |
 | k8s | `k8s_nodepool_scale` | да | дерево | `evo k8s nodepool-scale` | да/да |
+| k8s | `k8s_nodepool_upgrade` | да | дерево | `evo k8s nodepool-upgrade` | да/да |
 | k8s | `k8s_nodepools` | нет | дерево | `evo k8s nodepools` | да/да |
 | k8s | `k8s_operation` | нет | дерево | `evo k8s operation` | да/да |
 | k8s | `k8s_options` | нет | дерево | `evo k8s options` | да/да |
 | k8s | `k8s_plan` | нет | дерево | `evo k8s plan` | да/да |
+| k8s | `k8s_upgrade` | да | дерево | `evo k8s upgrade` | да/да |
 | kafka | `kafka_create` | да | дерево | `evo kafka create` | да/да |
 | kafka | `kafka_delete` | да | дерево | `evo kafka delete` | да/да |
 | kafka | `kafka_get` | нет | дерево | `evo kafka get` | да/да |
@@ -180,13 +184,16 @@
 | vm | `provision` | да | дерево | `evo vm create` | да/да |
 | vm | `vm_console` | нет | дерево | `evo vm console` | да/да |
 | vm | `vm_get` | нет | дерево | `evo vm get` | да/да |
+| vm | `vm_history` | нет | дерево | `evo vm history` | да/да |
 | vm | `vm_list` | нет | дерево | `evo vm list` | да/да |
 | vm | `vm_reboot` | да | дерево | `evo vm reboot` | да/да |
 | vm | `vm_resize` | да | дерево | `evo vm resize` | да/да |
 | vm | `vm_start` | да | дерево | `evo vm start` | да/да |
 | vm | `vm_stop` | да | дерево | `evo vm stop` | да/да |
 | vpc | `fip_attach` | да | дерево | `evo vpc fip-attach` | да/да |
+| vpc | `interface_get` | нет | дерево | `evo vpc interface-get` | да/да |
 | vpc | `list_floating_ips` | нет | дерево | `evo vpc fips` | да/да |
+| vpc | `list_interfaces` | нет | дерево | `evo vpc interfaces` | да/да |
 | vpc | `list_security_groups` | нет | дерево | `evo vpc security-groups` | да/да |
 | vpc | `list_subnets` | нет | дерево | `evo vpc subnets` | да/да |
 | vpc | `release_floating_ip` | да | дерево | `evo vpc fip-release` | да/да |
@@ -252,20 +259,22 @@
 | `evo deploy list` | `list` | — | — | — | — | — |
 | `evo deploy plan` | `deploy_plan` | — | image_metadata→--meta, ports→--port | — | — | pairs:image_metadata |
 | `evo disk attach` | `disk_attach` | disk_id | — | — | confirmed | — |
-| `evo disk create` | `disk_create` | name | — | — | confirmed | — |
+| `evo disk create` | `disk_create` | name | — | retry_confirmation | confirmed | — |
 | `evo disk delete` | `disk_delete` | disk_id | — | — | confirmed | — |
 | `evo disk detach` | `disk_detach` | disk_id | — | — | confirmed | — |
+| `evo disk get` | `disk_get` | disk_id | — | — | — | — |
 | `evo disk list` | `disk_list` | — | — | — | — | — |
 | `evo disk resize` | `disk_resize` | disk_id | — | — | confirmed | — |
 | `evo disk types` | `list_disk_types` | — | — | — | — | — |
 | `evo dns operation` | `dns_operation` | operation_id | — | — | — | — |
-| `evo dns record-create` | `dns_record_create` | zone_id name | — | — | confirmed | — |
+| `evo dns record-create` | `dns_record_create` | zone_id name | — | retry_confirmation | confirmed | — |
 | `evo dns record-delete` | `dns_record_delete` | record_id | — | — | confirmed | — |
 | `evo dns record-get` | `dns_record_get` | record_id | — | — | — | — |
 | `evo dns records` | `dns_records` | zone_id | — | — | — | — |
 | `evo dns zone-create` | `dns_zone_create` | domain | — | — | confirmed | — |
 | `evo dns zone-delete` | `dns_zone_delete` | id | — | — | confirmed | — |
 | `evo dns zone-get` | `dns_zone_get` | id | — | — | — | — |
+| `evo dns zone-unlink` | `dns_zone_unlink` | zone_id | — | — | confirmed | render |
 | `evo dns zones` | `dns_zones` | — | — | — | — | — |
 | `evo iam service-accounts` | `iam_service_accounts` | — | project_id→--project-id | — | — | — |
 | `evo image create` | `image_create` | name | — | — | confirmed | — |
@@ -287,10 +296,12 @@
 | `evo k8s nodepool-delete` | `k8s_nodepool_delete` | nodepool_id | — | — | confirmed | — |
 | `evo k8s nodepool-get` | `k8s_nodepool_get` | nodepool_id | — | — | — | — |
 | `evo k8s nodepool-scale` | `k8s_nodepool_scale` | nodepool_id | — | — | confirmed | — |
+| `evo k8s nodepool-upgrade` | `k8s_nodepool_upgrade` | nodepool_id | — | preview_id | confirmed | — |
 | `evo k8s nodepools` | `k8s_nodepools` | cluster_id | — | — | — | — |
 | `evo k8s operation` | `k8s_operation` | operation_id | — | — | — | — |
 | `evo k8s options` | `k8s_options` | — | — | — | — | — |
 | `evo k8s plan` | `k8s_plan` | — | — | — | — | — |
+| `evo k8s upgrade` | `k8s_upgrade` | cluster_id | — | preview_id | confirmed | — |
 | `evo kafka create` | `kafka_create` | name | — | — | confirmed | — |
 | `evo kafka delete` | `kafka_delete` | cluster_id | — | — | confirmed | — |
 | `evo kafka get` | `kafka_get` | cluster_id | — | — | — | — |
@@ -330,7 +341,7 @@
 | `evo redis operation` | `redis_operation` | operation_id | — | — | — | — |
 | `evo redis specs` | `redis_specs` | — | — | — | — | — |
 | `evo redis versions` | `redis_versions` | — | — | — | — | — |
-| `evo s3 bucket-create` | `s3_bucket_create` | bucket | region→--s3-region | — | confirmed | — |
+| `evo s3 bucket-create` | `s3_bucket_create` | bucket | — | — | confirmed | — |
 | `evo s3 bucket-delete` | `s3_bucket_delete` | bucket | — | — | confirmed | — |
 | `evo s3 buckets` | `s3_buckets` | — | — | — | — | — |
 | `evo s3 get` | `s3_get` | bucket key | — | — | — | — |
@@ -343,7 +354,7 @@
 | `evo secret get` | `secret_get` | path | — | — | — | — |
 | `evo secret list` | `secret_list` | — | — | — | — | — |
 | `evo secret value` | `secret_value` | path | — | — | confirmed | — |
-| `evo snat create` | `snat_create` | name | — | — | confirmed | — |
+| `evo snat create` | `snat_create` | name | — | retry_confirmation | confirmed | — |
 | `evo snat delete` | `snat_delete` | id | — | — | confirmed | — |
 | `evo snat list` | `snat_list` | — | — | — | — | — |
 | `evo stack apply` | `stack_apply` | job_id | — | — | confirmed | — |
@@ -355,10 +366,11 @@
 | `evo tg get` | `tg_get` | id | — | — | — | — |
 | `evo tg list` | `tg_list` | — | — | — | — | — |
 | `evo vm console` | `vm_console` | vm_id\|name | — | — | — | — |
-| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | — | confirmed, project_id, region | pairs:image_metadata, render |
+| `evo vm create` | `provision` | name | image_metadata→--meta, ports→--port | retry_confirmation | confirmed, project_id, region | pairs:image_metadata, render |
 | `evo vm delete` | `destroy` | vm_id\|name | — | — | confirmed | — |
 | `evo vm flavors` | `list_flavors` | — | — | — | — | — |
 | `evo vm get` | `vm_get` | vm_id\|name | — | — | — | render |
+| `evo vm history` | `vm_history` | vm_id | — | — | — | render |
 | `evo vm list` | `vm_list` | — | — | — | — | — |
 | `evo vm reboot` | `vm_reboot` | vm_id\|name | — | — | confirmed | — |
 | `evo vm resize` | `vm_resize` | vm_id\|name | — | — | confirmed | — |
@@ -372,17 +384,19 @@
 | `evo vpc fip-release` | `release_floating_ip` | id? | — | — | confirmed | — |
 | `evo vpc fips` | `list_floating_ips` | — | — | — | — | — |
 | `evo vpc get` | `vpc_get` | id | — | — | — | — |
+| `evo vpc interface-get` | `interface_get` | interface_id | — | — | — | — |
+| `evo vpc interfaces` | `list_interfaces` | — | — | — | — | — |
 | `evo vpc list` | `vpc_list` | — | — | — | — | — |
 | `evo vpc open-ports` | `open_ports` | security_group | ports→--port | — | confirmed | — |
 | `evo vpc operation` | `vpc_operation` | operation_id | — | — | — | — |
-| `evo vpc route-create` | `vpc_route_create` | vpc_id | — | — | confirmed | — |
+| `evo vpc route-create` | `vpc_route_create` | vpc_id | — | retry_confirmation | confirmed | — |
 | `evo vpc route-delete` | `vpc_route_delete` | vpc_id route_id | — | — | confirmed | — |
 | `evo vpc routes` | `vpc_routes` | vpc_id | — | — | — | — |
 | `evo vpc security-groups` | `list_security_groups` | — | — | — | — | — |
 | `evo vpc sg-rule-create` | `sg_rule_create` | security_group | — | — | confirmed | — |
 | `evo vpc sg-rule-delete` | `sg_rule_delete` | security_group | — | — | confirmed | — |
 | `evo vpc subnet-create` | `subnet_create` | name | — | — | confirmed | — |
-| `evo vpc subnet-delete` | `subnet_delete` | subnet_id | — | — | confirmed | — |
+| `evo vpc subnet-delete` | `subnet_delete` | subnet_id\|name | — | — | confirmed | — |
 | `evo vpc subnets` | `list_subnets` | — | — | — | — | — |
 
 Команды без своего `CLISpec`: алиасы (`engineCommands`) и команды без инструмента — закрытый список `localCommands` (internal/cli/local_commands.go; в docs/commands.md — пометка «Локальная команда»). Группы деревьев (`evo vm`, `evo dns`, …) сюда не входят.
@@ -411,6 +425,8 @@
 | `evo diag status` | локальная | — | да | читает файл журнала сессии |
 | `evo help` | локальная | — | нет, справка cobra | справка cobra |
 | `evo init` | локальная | — | да | интерактивно выбирает зону и образ и пишет .evo.yaml в текущий каталог |
+| `evo intent` | локальная | — | да | локальные квитанции рабочей папки и решение человека у терминала |
+| `evo intent close` | локальная | — | да | ручное решение оператора об одной версии квитанции на его машине (Unix; поддержка Windows запланирована на 1.11) |
 | `evo list-zones` | алиас | `list_zones` | нет, скрыта | скрытый устаревший алиас evo vm zones: его --json — массив зон, а не ответ инструмента; удаляется в v2.0 |
 | `evo login` | локальная | — | да | вход человека в браузере и страница согласия на loopback-порту его машины; ключ записывается в профиль на диске; у MCP-сервера инструмента нет — браузер и порт на машине человека |
 | `evo logout` | локальная | — | да | удаляет ключ, созданный evo login, его же токеном, и профиль на диске той машины, где стоит evo |

@@ -23,7 +23,10 @@ func TestTable_SanitizesCells(t *testing.T) {
 		{"vm-2", "ok \xff\xfe имя"},
 	})
 	got := buf.String()
-	for _, bad := range []string{"\x1b", "\r", "\x07", "\t", "\xff", "\u009b"} {
+	if clean := SanitizeCell("до\x1b[38;5;160mимя\x1b[0m\u009b?25l после [31m"); clean != "доимя после [31m" {
+		t.Errorf("CSI: %q", clean)
+	}
+	for _, bad := range []string{"[31m", "[2J", "\x1b", "\r", "\x07", "\t", "\xff", "\u009b"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("table output contains %q:\n%q", bad, got)
 		}
@@ -43,6 +46,25 @@ func TestTable_SanitizesCells(t *testing.T) {
 	}
 }
 
+func TestSanitizeTerminalText(t *testing.T) {
+	const controls = "[31m\x1b[31mred\u009b0m\x1b]0;title\x07\nend\x1b["
+	// Diagnostic cells still mark stray controls, including partial CSI.
+	if got := SanitizeCell(controls); got != "[31mred?]0;title? end?[" {
+		t.Errorf("diagnostic cell: %q", got)
+	}
+	for _, tc := range []struct{ input, want string }{
+		{controls, "[31mred end"},
+		{"\x1b]8;;https://evil\x1b\\ссылка\x1b]8;;\x1b\\!", "ссылка!"},
+		{"до\u009d0;title\u009cпосле\u009b31", "допосле"},
+		{"a\x1b]0;cut\rb\x1b]0;cut\nc\x1b]0;cut\u2028d\x1b]0;cut\u2029e", "a b c d e"},
+		{"[31m\x1b\t\x07\u202e\x00\xff", "[31m ???\ufffd"},
+	} {
+		if got := SanitizeTerminalText(tc.input); got != tc.want {
+			t.Errorf("SanitizeTerminalText(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
 // С --json предупреждения не пропадают и не ломают stderr: строка JSON
 // {"warning": "..."}. Раньше Warning в режиме JSON молчал — «Could not open
 // ports …» и «VM … left running» после deploy --json терялись.
@@ -54,9 +76,10 @@ func TestWarning_JSON(t *testing.T) {
 		t.Errorf("stdout: %q", out.String())
 	}
 	var w struct {
-		Warning string `json:"warning"`
+		Warning   string   `json:"warning"`
+		Untrusted []string `json:"_untrusted"`
 	}
-	if err := json.Unmarshal(errOut.Bytes(), &w); err != nil || w.Warning != "ports 80 not opened" {
+	if err := json.Unmarshal(errOut.Bytes(), &w); err != nil || w.Warning != "ports 80 not opened" || len(w.Untrusted) != 1 || w.Untrusted[0] != "warning" {
 		t.Errorf("stderr %q: %v", errOut.String(), err)
 	}
 }
@@ -74,8 +97,8 @@ func TestColorAllowed_EmptyNoColorKeepsColor(t *testing.T) {
 	}
 }
 
-// Цвет сообщений об ошибках решается по stderr, а не по stdout:
-// «evo … 2>err.log» в терминале писал ANSI-коды в файл.
+// Error color is decided by stderr rather than stdout:
+// running "evo ... 2>err.log" in a terminal used to write ANSI codes to the file.
 func TestNew_ErrorColorFollowsStderr(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm")

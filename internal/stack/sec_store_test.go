@@ -5,6 +5,7 @@
 package stack
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -159,5 +160,95 @@ func TestJobs_NoHomeNeverRelative(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(cwd); len(entries) != 0 {
 		t.Errorf("files written into the working directory: %v", entries)
+	}
+}
+
+func TestLoadJobRejectsSymlink(t *testing.T) {
+	job := secJob(t)
+	if err := job.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadJob(job.ID); err != nil || got.ID != job.ID {
+		t.Fatalf("load regular job: %v, %v", got, err)
+	}
+	path := filepath.Join(mustJobsDir(t), job.ID+".json")
+	target := filepath.Join(t.TempDir(), "job.json")
+	if err := os.Rename(path, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create a symlink on this runner: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if got, err := LoadJob(job.ID); err == nil || got != nil {
+		t.Fatal("loaded job through a symlink")
+	}
+}
+
+func TestFindResourcefulJobs_PreservesRawResourceIDInJSON(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	const vpcID = "00000000-0000-4000-8000-000000000001"
+	j := Plan(Manifest{Name: "compat", VPC: &VPCSpec{Name: "v"}})
+	j.Status = "done"
+	j.Steps[0].Status = "done"
+	j.Steps[0].ResourceID = vpcID
+	if err := j.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	orphans := FindResourcefulJobs("compat", "")
+	if len(orphans) != 1 {
+		t.Fatalf("FindResourcefulJobs = %+v, want 1 orphan", orphans)
+	}
+	raw, err := json.Marshal(orphans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []OrphanRef
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	want := "vpc=" + vpcID
+	if len(decoded) != 1 || len(decoded[0].Resources) != 1 || decoded[0].Resources[0] != want {
+		t.Fatalf("decoded resources = %q, want %q", decoded[0].Resources, want)
+	}
+}
+
+func TestJobDirectoryLinksRefusedBeforeLock(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		j := secJob(t)
+		if err := j.Save(); err != nil {
+			t.Fatal(err)
+		}
+		dir := mustJobsDir(t)
+		link := dir
+		if parent {
+			link = filepath.Dir(dir)
+		}
+		target := link + "-external"
+		if err := os.Rename(link, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadJob(j.ID); err == nil {
+			t.Error("read a job through a parent link")
+		}
+		if unlock, err := LockJob(j.ID, 0); err == nil {
+			unlock()
+			t.Error("locked a job through a parent link")
+		}
+		if parent {
+			target = filepath.Join(target, "stack-jobs")
+		}
+		if _, err := os.Lstat(filepath.Join(target, j.ID+".lock")); !os.IsNotExist(err) {
+			t.Errorf("external lock: %v", err)
+		}
 	}
 }

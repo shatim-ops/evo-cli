@@ -70,3 +70,24 @@ func TestUse_SharedByDefaultFlagOrByCount(t *testing.T) {
 		t.Errorf("many VMs: %+v", u)
 	}
 }
+
+func TestUse_SharedCaseInsensitiveGroupUUID(t *testing.T) {
+	const sgLower = "00000000-0000-4000-8000-00000000aa01"
+	group := &provision.SecurityGroup{ID: sgLower, Name: "app-sg"}
+	ifaces := []*provision.Interface{
+		{
+			ID:             "00000000-0000-4000-8000-00000000bb01",
+			VM:             &provision.InterfaceVM{ID: "00000000-0000-4000-8000-00000000cc01", Name: "web-1"},
+			SecurityGroups: []provision.InterfaceGroup{{ID: sgLower, Name: "app-sg", State: "created"}},
+		},
+		{
+			ID:             "00000000-0000-4000-8000-00000000bb02",
+			VM:             &provision.InterfaceVM{ID: "00000000-0000-4000-8000-00000000cc02", Name: "web-2"},
+			SecurityGroups: []provision.InterfaceGroup{{ID: " " + "00000000-0000-4000-8000-00000000AA01" + " ", Name: "app-sg", State: "created"}},
+		},
+	}
+	u := Use(group, ifaces, true)
+	if !u.Shared || !u.Counted || u.Interfaces != 2 || len(u.VMs) != 2 {
+		t.Fatalf("Use with mixed-case group UUIDs = %+v, want shared=true counted=true interfaces=2 vms=2", u)
+	}
+}

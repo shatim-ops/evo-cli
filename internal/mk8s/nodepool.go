@@ -72,14 +72,7 @@ func (c *Client) CreateNodePool(ctx context.Context, req CreateNodePoolReq) (*Op
 	if err != nil {
 		return nil, err
 	}
-	if st != 200 {
-		return nil, apiError(st, data)
-	}
-	var op Operation
-	if err := json.Unmarshal(data, &op); err != nil {
-		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
-	}
-	return &op, nil
+	return c.parseCreateOperation(st, data)
 }
 
 // ListNodePools lists the node pools of a cluster, following
@@ -88,7 +81,7 @@ func (c *Client) CreateNodePool(ctx context.Context, req CreateNodePoolReq) (*Op
 // clusterID is refused here.
 func (c *Client) ListNodePools(ctx context.Context, clusterID string) ([]map[string]any, error) {
 	if clusterID == "" {
-		return nil, errors.New("mk8s: node pools need a cluster ID")
+		return nil, errors.New(i18n.T("mk8s: node pools need a cluster ID", "mk8s: для списка пулов узлов требуется ID кластера"))
 	}
 	var out []map[string]any
 	// Only clusterId, no projectId: the request as the live API answered
@@ -120,7 +113,7 @@ func (c *Client) GetNodePool(ctx context.Context, id string) (map[string]any, er
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var m map[string]any
 	if err := json.Unmarshal(data, &m); err != nil {
@@ -148,7 +141,7 @@ func (c *Client) ScaleNodePool(ctx context.Context, id string, count int) (*Oper
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {
@@ -165,7 +158,32 @@ func (c *Client) DeleteNodePool(ctx context.Context, id string) (*Operation, err
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
+	}
+	var op Operation
+	if err := json.Unmarshal(data, &op); err != nil {
+		return nil, fmt.Errorf(i18n.T("parse operation: %w", "разбор операции: %w"), err)
+	}
+	return &op, nil
+}
+
+type upgradeNodePoolReq struct {
+	NodePoolID string `json:"nodePoolId"`
+	Version    string `json:"version"`
+}
+
+// UpgradeNodePool upgrades a node pool to an explicit Kubernetes version
+// (NodePoolService_Upgrade, POST /v3/nodePools/{nodePoolId}:upgrade) and
+// returns the async operation. Sent once so transport retry never repeats an
+// irreversible upgrade on HTTP 429.
+func (c *Client) UpgradeNodePool(ctx context.Context, id, version string) (*Operation, error) {
+	req := upgradeNodePoolReq{NodePoolID: id, Version: version}
+	data, st, err := c.doOnceNoRedirect(ctx, http.MethodPost, "/v3/nodePools/"+seg(id)+":upgrade", nil, req)
+	if err != nil {
+		return nil, err
+	}
+	if st != 200 {
+		return nil, c.apiError(st, data)
 	}
 	var op Operation
 	if err := json.Unmarshal(data, &op); err != nil {

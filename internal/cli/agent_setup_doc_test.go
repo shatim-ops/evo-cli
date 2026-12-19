@@ -5,7 +5,9 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,6 +41,104 @@ func TestAgentSetup_LoginLinkRuleIsExecutable(t *testing.T) {
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("docs/agent-setup.md does not say %q", want)
+		}
+	}
+}
+
+// #2055, #2056: every client of agentClients that writes a local configuration
+// file is listed in step 3 of docs/agent-setup.md, step 4 accounts for clients
+// that reload configuration automatically (OpenCode), and every --print command
+// in the schema mapping table runs and yields valid JSON/TOML matching the
+// wrapper and fields the document describes.
+func TestAgentSetup_DocClientsAndPrintSchemas(t *testing.T) {
+	b, err := os.ReadFile("../../docs/agent-setup.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(b)
+	doc := strings.Join(strings.Fields(raw), " ")
+
+	for _, c := range agentClients {
+		if len(c.config) == 0 {
+			continue
+		}
+		cell := "| `" + c.name + "` |"
+		if !strings.Contains(raw, cell) {
+			t.Errorf("docs/agent-setup.md step 3 table lacks client %s (%s)", c.name, cell)
+		}
+	}
+	for _, want := range []string{
+		"перечитывает настройки сам (например, OpenCode)",
+		"перечитать MCP-серверы клиента",
+		"`mcpServers.evo`",
+		"`servers.evo`",
+		"`mcp.servers.evo`",
+		"`[mcp_servers.evo]`",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("docs/agent-setup.md lacks %q", want)
+		}
+	}
+
+	setupAgent(t)
+	wantArgs := []string{"--profile", "agent", "mcp", "--toolsets", strings.Join(defaultToolsets, ",")}
+
+	for _, cmdLine := range []struct {
+		cmd  string
+		kind string
+	}{
+		{"evo agent setup --profile agent --print json", "mcpServers"},
+		{"evo agent setup --client vscode --profile agent --print json", "servers"},
+		{"evo agent setup --client opencode --profile agent --print json", "mcp.servers"},
+		{"evo agent setup --profile agent --print toml", "toml"},
+	} {
+		if !strings.Contains(raw, "`"+cmdLine.cmd+"`") {
+			t.Errorf("docs/agent-setup.md does not show command %q", cmdLine.cmd)
+		}
+		code, stdout, stderr := runCLI(t, "", strings.Fields(cmdLine.cmd)[1:]...)
+		if code != 0 {
+			t.Fatalf("%s: exit %d: %s", cmdLine.cmd, code, stderr)
+		}
+		if cmdLine.kind == "toml" {
+			if !strings.Contains(stdout, "[mcp_servers.evo]") || !strings.Contains(stdout, `"--profile", "agent", "mcp"`) {
+				t.Errorf("toml output:\n%s", stdout)
+			}
+			continue
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
+			t.Fatalf("%s: invalid JSON: %v\n%s", cmdLine.cmd, err, stdout)
+		}
+		cur := parsed
+		for _, k := range strings.Split(cmdLine.kind, ".") {
+			cur, _ = cur[k].(map[string]any)
+		}
+		evoEntry, ok := cur["evo"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: no %s.evo in:\n%s", cmdLine.cmd, cmdLine.kind, stdout)
+		}
+		if cmdLine.kind == "mcp.servers" {
+			if evoEntry["type"] != "local" {
+				t.Errorf("opencode type = %v, want local", evoEntry["type"])
+			}
+			var got []string
+			for _, v := range evoEntry["command"].([]any) {
+				got = append(got, v.(string))
+			}
+			if !slices.Equal(got, append([]string{"evo"}, wantArgs...)) {
+				t.Errorf("opencode command = %v, want %v", got, append([]string{"evo"}, wantArgs...))
+			}
+		} else {
+			if cmdLine.kind == "servers" && evoEntry["type"] != "stdio" {
+				t.Errorf("vscode type = %v, want stdio", evoEntry["type"])
+			}
+			var got []string
+			for _, v := range evoEntry["args"].([]any) {
+				got = append(got, v.(string))
+			}
+			if evoEntry["command"] != "evo" || !slices.Equal(got, wantArgs) {
+				t.Errorf("%s entry = %+v", cmdLine.kind, evoEntry)
+			}
 		}
 	}
 }

@@ -55,7 +55,7 @@ func TestDeployPreview_PriceFromAPI(t *testing.T) {
 		len(r.FloatingIPs) != 1 || r.FloatingIPs[0].Action != "new" {
 		t.Errorf("request %+v", r)
 	}
-	want := "  cost:      ~1308.16 RUB/month, 1.79/hour (VM 1022.00 + disk 140.16 + floating IP 146.00), " + apiCostNote + "\n"
+	want := "  cost:      ~1308.16 RUB/month, 1.79/hour (VM 1022.00, 1.4/hour + disk 140.16 + floating IP 146.00), " + apiCostNote + "\n"
 	if !strings.Contains(out, want) {
 		t.Errorf("preview lacks %q:\n%s", want, out)
 	}

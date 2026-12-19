@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,6 +65,16 @@ const (
 // Values that are not known are left out rather than filled with a
 // placeholder.
 type CreatePreview struct {
+	// BootImage is the catalogue entry already read for this preview.
+	BootImage *provision.ImageDetail `json:"-"`
+	// BootFIP is the floating IP preview resolved alongside this create preview.
+	BootFIP BootFIPPreview `json:"-"`
+	// AdoptContinuation marks a CLI continuation preview for an existing VM
+	// so public IP rendering does not promise creating a new floating IP.
+	AdoptContinuation bool   `json:"-"`
+	AdoptFloatingIPID string `json:"-"`
+	// PortRules is returned alongside the new-VM preview by compose deploy.
+	PortRules *sgrules.PortPreview `json:"-"`
 	// Resource is what is created: vm, disk, disk_resize, pg_cluster,
 	// k8s_cluster, k8s_nodepool, k8s_addon, s3_bucket, ar_registry, ca_app,
 	// kafka_cluster, load_balancer, redis_cluster, snat_gateway, dns_zone,
@@ -71,6 +82,10 @@ type CreatePreview struct {
 	// or vpc_route.
 	Resource string `json:"resource"`
 	Name     string `json:"name,omitempty"`
+	// AdoptingVMID, when non-empty, marks that this preview continues an
+	// already-existing VM (adopt / resume / late FIP reconfirmation) rather
+	// than creating a new VM and boot disk.
+	AdoptingVMID string `json:"adopting_vm_id,omitempty"`
 	// ProjectFrom is where the project comes from: profile, project, env,
 	// flag (the configuration's origins), argument (the call's own), record
 	// (a deployment's state record), plan (the saved plan of deploy_apply)
@@ -83,7 +98,11 @@ type CreatePreview struct {
 	Zone        *deployplan.RefSpec `json:"zone,omitempty"` // of a resource other than a VM
 	VM          *deployplan.VMSpec  `json:"vm,omitempty"`
 	PublicIP    *bool               `json:"public_ip,omitempty"`
-	SubnetID    string              `json:"subnet_id,omitempty"`
+	// FloatingIPAction distinguishes how the public IP is obtained when PublicIP
+	// is true: ""/"create" creates a new floating IP, "reuse" reuses an existing
+	// one, and "attached" keeps a floating IP already attached to the VM.
+	FloatingIPAction string `json:"floating_ip_action,omitempty"`
+	SubnetID         string `json:"subnet_id,omitempty"`
 	// SubnetName and SecurityGroup: the network deploy plugs its new VM
 	// into (DeployPreview), as the preview of evo deploy named it.
 	SubnetName    string               `json:"subnet_name,omitempty"`
@@ -190,21 +209,21 @@ var tariffs = map[string]string{
 	// The public sNAT gateway is a line of the Compute tariff.
 	ResourceSNAT:     tariffsBase + "evolution-compute",
 	ResourceDNSZone:  tariffsBase + "evolution-dns",
+	ResourceSubnet:   "https://cloud.ru/docs/subnets/ug/topics/pricing",
+	ResourceVPC:      "https://cloud.ru/docs/evolution-vpc/ug/topics/pricing",
 	ResourceS3Object: tariffsBase + "object-storage",
 	// No line of these tariffs names a backup or a target group: the
 	// product's tariff, with noTariffLine.
 	ResourcePGBackup:    tariffsBase + "managed-postgresql",
 	ResourceTargetGroup: tariffsBase + "load-balancer",
-	// Evolution publishes no tariff of an image, a secret, a VPC or a
-	// subnet (10.2026): the index of its tariffs, with noTariffLine; a
+	// Evolution publishes no tariff of an image, a secret or a VPC route
+	// (10.2026): the index of its tariffs, with noTariffLine; a
 	// stack's resources each go by their own.
 	ResourceImage: tariffsBase + "index",
 	// The tariff line of a backup's storage is the probe Г-21's to find
 	// (release plan 1.9, wave В5): the index until it does.
 	ResourceBackup:   tariffsBase + "index",
 	ResourceSecret:   tariffsBase + "index",
-	ResourceSubnet:   tariffsBase + "index",
-	ResourceVPC:      tariffsBase + "index",
 	ResourceVPCRoute: tariffsBase + "index",
 	ResourceStack:    tariffsBase + "index",
 }
@@ -221,8 +240,8 @@ var tariffNotes = map[string]string{
 	ResourceImage:       noTariffLine,
 	ResourceBackup:      noTariffLine,
 	ResourceSecret:      noTariffLine,
-	ResourceSubnet:      noTariffLine,
-	ResourceVPC:         noTariffLine,
+	ResourceSubnet:      priceClasses[ResourceSubnet].zero,
+	ResourceVPC:         priceClasses[ResourceVPC].zero,
 	ResourceVPCRoute:    noTariffLine,
 	ResourcePGBackup:    noTariffLine,
 	ResourceTargetGroup: noTariffLine,
@@ -251,26 +270,28 @@ func (p *CreatePreview) Price() {
 	switch {
 	case p.Resource == ResourceVM && p.VM != nil && p.VM.Flavor.VCPUs > 0:
 		cost := deployplan.EstimateVM(*p.VM, p.PublicIP == nil || *p.PublicIP)
-		p.Cost = &cost
+		p.Cost, p.CostNote = &cost, costNote
+		return
 	case p.Resource == ResourceDisk && p.Disk != nil && p.Disk.SizeGB > 0 && p.Disk.Type != "":
 		cost := pricing.EstimateDisk(p.Disk.SizeGB, p.Disk.Type)
-		p.Cost = &cost
+		p.Cost, p.CostNote = &cost, diskCostNote(costNote, cost)
+		return
 	case p.Resource == ResourcePGCluster && p.PG != nil && p.PG.CPU > 0 && p.PG.RAMGB > 0:
 		// By the public tariff, which may move: the note names its date and
 		// the preview its page (Ц-10).
 		cost := pricing.EstimatePG(*p.PG)
 		p.Cost, p.CostNote, p.TariffURL = &cost, pgCostNote, tariffs[p.Resource]
 		return
-	}
-	if p.Cost != nil {
-		p.CostNote = costNote
+	case p.Resource == ResourceDNSZone:
+		private := slices.Contains(p.Params, PreviewParam{Key: "visibility", Value: "private"})
+		cost := pricing.EstimateDNSZone(private)
+		p.Cost, p.CostNote, p.TariffURL = &cost, cost.Source, tariffs[p.Resource]
 		return
 	}
 	p.CostNote, p.TariffURL = notPriced, tariffs[p.Resource]
 	if n, ok := tariffNotes[p.Resource]; ok {
 		p.CostNote = n
-	}
-	if priceClasses[p.Resource].zero != "" {
+	} else if priceClasses[p.Resource].zero != "" {
 		p.CostNote = zeroAtCreate
 	}
 	if p.Resource == ResourceVM && p.VM != nil {
@@ -282,6 +303,14 @@ func (p *CreatePreview) Price() {
 	if p.Resource == ResourceDisk && p.Disk != nil && p.Disk.Type == "" {
 		p.CostNote = "not estimated: the disk type is chosen by the platform"
 	}
+}
+
+func diskCostNote(source string, cost pricing.Estimate) string {
+	note := source + ". hourly_rub is the hourly compute cost. total_hourly_rub is the hourly total"
+	if cost.TotalHourlyRub == 0 {
+		note += ", which is unavailable for this estimate"
+	}
+	return note + "."
 }
 
 // priceFromAPI prices a VM or a disk preview that has talked to the cloud:
@@ -305,7 +334,7 @@ func (p *CreatePreview) priceFromAPI(ctx context.Context, cloud provision.CloudA
 	case err == nil:
 		note := apiCostNote
 		if cost.Source == pricing.SourceAPIDisk {
-			note = apiDiskCostNote
+			note = diskCostNote(apiDiskCostNote, cost)
 		}
 		p.Cost, p.CostNote, p.TariffURL = &cost, note, ""
 	case p.Cost != nil:
@@ -425,51 +454,62 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 		checked := false
 		if vm.Image.ID == "" && vm.Image.Name != "" {
 			// image by name: the call resolves it the same way. The
-			// catalogue without the image, or with several, refuses the
-			// preview as the call would refuse after the question
-			// (G130-02, D39).
+			// catalogue without the image, with several, or with an
+			// unreadable project catalogue/visibility view refuses the
+			// preview before consent.
 			img, err := cat.Resolve(ctx, vm.Image.Name)
-			if imageDecided(err) {
+			if err != nil {
 				return err
 			}
-			if err == nil {
-				if img.NotInProject {
-					return images.NotInProjectError(img.Name)
-				}
-				vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
-				marketplace = img.Type == provision.ImageTypeMarketplace
+			if img.NotInProject {
+				return images.NotInProjectError(img.Name)
 			}
+			vm.Image.ID, vm.Image.Name, checked = img.ID, img.Name, true
+			marketplace = img.Type == provision.ImageTypeMarketplace
 		}
 		if vm.Image.ID != "" {
 			img, err := e.Cloud.GetImage(ctx, vm.Image.ID)
 			if imageDecided(err) {
 				return images.NotFoundError(vm.Image.ID)
 			}
-			if err == nil {
+			if err != nil {
 				if !checked {
-					cat.MarkInProject(ctx, img)
-					if img.NotInProject {
-						return images.NotInProjectError(img.Name)
-					}
+					return clerrors.Prefix(i18n.T("get image details: ", "сведения об образе: "), err)
 				}
-				if img.Name != "" {
-					vm.Image.Name = img.Name
-				}
-				if img.Type != "" {
-					marketplace = img.Type == provision.ImageTypeMarketplace
-				}
-				// Raised to the image's minimum: said before the question,
-				// as the create says it (agent run of 1.7.0, №15).
-				var raised string
-				vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
-				if raised != "" {
-					p.Warnings = append(p.Warnings, raised)
-				}
-				image = img
+				return nil
 			}
+			if img == nil || img.ID == "" {
+				if !checked {
+					return images.NotFoundError(vm.Image.ID)
+				}
+				return nil
+			}
+			if !checked {
+				if err := cat.MarkInProject(ctx, img); err != nil {
+					return err
+				}
+				if img.NotInProject {
+					return images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
+				}
+			}
+			if img.Name != "" {
+				vm.Image.Name = img.Name
+			}
+			if img.Type != "" {
+				marketplace = img.Type == provision.ImageTypeMarketplace
+			}
+			// Raised to the image's minimum: said before the question,
+			// as the create says it (agent run of 1.7.0, №15).
+			var raised string
+			vm.Disk.SizeGB, raised = provision.BootDiskGB(vm.Disk.SizeGB, img.MinDisk)
+			if raised != "" {
+				p.Warnings = append(p.Warnings, raised)
+			}
+			image = img
 		}
 		return nil
 	}()
+	p.BootImage = image
 	p.addCatalogueLines(picked, image)
 	p.SetMarketplace(marketplace)
 	p.priceFromAPI(ctx, e.Cloud, marketplace)
@@ -480,13 +520,23 @@ func (e *Engine) completePreview(ctx context.Context, p *CreatePreview, pick fun
 		defer ncancel()
 		var subnet *provision.Subnet
 		var group *provision.SecurityGroup
-		p.NetworkCheck, subnet, group, networkErr = e.checkNetwork(nctx, p.ProjectID, vm.Zone.ID, vm.Zone.Name, p.SubnetID)
+		var check *NetworkCheck
+		check, subnet, group, networkErr = e.checkNetwork(nctx, p.ProjectID, vm.Zone.ID, vm.Zone.Name, p.SubnetID)
+		p.addNetworkCheck(check)
 		p.pickedNetwork(subnet, group)
 	}
 	qctx, qcancel := context.WithTimeout(parent, PreviewLookupTimeout)
 	defer qcancel()
 	p.Quota = e.quotaCheck(qctx, p.ProjectID)
 	return clerrors.Join(flavorErr, imageErr, networkErr)
+}
+
+// Keep the flags for scripts and the same warning text for the CLI and MCP.
+func (p *CreatePreview) addNetworkCheck(check *NetworkCheck) {
+	if check != nil && *check != (NetworkCheck{}) {
+		p.NetworkCheck = check
+		p.Warnings = append(check.lines(), p.Warnings...)
+	}
 }
 
 // pickedNetwork names in p the subnet and the security group the VM gets,
@@ -629,7 +679,7 @@ func PickVMFlavor(flavors []*provision.Flavor, want string) (string, error) {
 func flavorNotFound(ref string, flavors []*provision.Flavor) error {
 	names := make([]string, len(flavors))
 	for i, f := range flavors {
-		names[i] = f.Name + " (" + f.ID + ")"
+		names[i] = strconv.Quote(f.Name) + " (" + strconv.Quote(f.ID) + ")"
 	}
 	return clerrors.New(clerrors.CodeNotFound,
 		i18n.Tf("flavor %q not found. Available: %s", "flavor %q не найден. Есть: %s", ref, strings.Join(names, ", ")),
@@ -653,6 +703,29 @@ func isUUID(s string) bool {
 		}
 	}
 	return true
+}
+
+// ShellQuoteCLI returns s wrapped in single quotes for safe copy-paste into
+// POSIX shells and PowerShell when s is a non-empty, valid UTF-8, single-line
+// printable value containing no ASCII or typographic single quotes (since POSIX
+// and PowerShell escape single quotes differently). Otherwise it returns ("", false),
+// signaling callers to show a diagnostic representation and a safe target
+// selection path instead of an unsafe or shell-specific command.
+func ShellQuoteCLI(s string) (string, bool) {
+	if s == "" || !utf8.ValidString(s) {
+		return "", false
+	}
+	for _, r := range s {
+		if r == utf8.RuneError || !strconv.IsPrint(r) || unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return "", false
+		}
+		// Reject ASCII and PowerShell smart single-quote delimiters so the
+		// single-quoted argument stays verbatim in both POSIX sh/zsh and PowerShell.
+		if r == '\'' || r == '\u2018' || r == '\u2019' || r == '\u201a' || r == '\u201b' {
+			return "", false
+		}
+	}
+	return "'" + s + "'", true
 }
 
 func contains(list []string, s string) bool {
@@ -718,18 +791,22 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		case p.SecurityGroup != nil:
 			// deploy: the network it resolved, as its preview said it.
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s, security group %s", "подсеть %s, группа безопасности %s",
-				firstNonEmpty(p.SubnetName, p.SubnetID), firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID)))
+				quotePreview(firstNonEmpty(p.SubnetName, p.SubnetID)), quotePreview(firstNonEmpty(p.SecurityGroup.Name, p.SecurityGroup.ID))))
 		case p.SubnetID != "":
 			// deploy_apply: the subnet of the plan, by name when the plan
 			// kept it (Линия CLI).
-			subnet := p.SubnetID
+			subnet := strconv.Quote(p.SubnetID)
 			if p.SubnetName != "" && p.SubnetName != p.SubnetID {
-				subnet = p.SubnetName + " (" + p.SubnetID + ")"
+				subnet = PreviewText(p.SubnetName) + " (" + strconv.Quote(p.SubnetID) + ")"
 			}
 			lines = append(lines, previewLabel("network", "сеть")+i18n.Tf("subnet %s", "подсеть %s", subnet))
 		}
 		if p.PublicIP != nil {
-			lines = append(lines, publicIPLine(*p.PublicIP))
+			if p.AdoptContinuation && p.FloatingIPAction == "" {
+				lines = append(lines, continuationPublicIPLine(*p.PublicIP, p.AdoptFloatingIPID))
+			} else {
+				lines = append(lines, publicIPLine(*p.PublicIP, p.FloatingIPAction))
+			}
 		}
 		source, group := sgrules.Anywhere, ""
 		for _, prm := range namedParams(p.Params) {
@@ -755,7 +832,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		}
 	} else {
 		if zoneName != "" {
-			lines = append(lines, previewLabel("zone", "зона")+refText(*zone))
+			shown := refText(*zone)
+			if p.Resource == ResourceRedis {
+				shown = PreviewText(shown)
+			}
+			lines = append(lines, previewLabel("zone", "зона")+shown)
 		}
 		if d := p.Disk; d != nil && p.Resource == ResourceDisk {
 			size := i18n.Tf("%d GB", "%d ГБ", d.SizeGB)
@@ -765,7 +846,11 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 			lines = append(lines, previewLabel("disk", "диск")+size)
 		}
 		for _, prm := range namedParams(p.Params) {
-			if l := paramLine(prm); l != "" {
+			label := ParamLabel(prm.Key)
+			if names, ok := redisParamLabels[prm.Key]; p.Resource == ResourceRedis && ok {
+				label = i18n.T(names.en, names.ru)
+			}
+			if l := labelledParamLine(prm, label); l != "" {
 				lines = append(lines, l)
 			}
 		}
@@ -782,11 +867,15 @@ func ShowCreatePreview(action string, p CreatePreview) confirm.Preview {
 		lines = append(lines, previewLabel("not set", "не задано")+strings.Join(names, ", ")+
 			i18n.T(": the call will fail without it", ": без этого команда завершится ошибкой"))
 	}
-	lines = append(lines, createCostLines(p)...)
+	// On a deploy_apply continuation the CLI shows the incremental
+	// floating IP cost from the consent fields. The VM already exists.
+	if action != "deploy_apply" || !p.AdoptContinuation {
+		lines = append(lines, createCostLines(p)...)
+	}
 	if l := p.Quota.line(); l != "" {
 		lines = append(lines, l)
 	}
-	for _, w := range append(p.NetworkCheck.lines(), p.Warnings...) {
+	for _, w := range p.Warnings {
 		lines = append(lines, previewLabel("warning", "внимание")+w)
 	}
 
@@ -807,6 +896,13 @@ func createSummary(p CreatePreview, zone string) string {
 	}
 	switch p.Resource {
 	case ResourceVM:
+		if p.AdoptingVMID != "" {
+			s := i18n.Tf("continue existing VM %s (%s)", "продолжить существующую ВМ %s (%s)", p.Name, PreviewText(p.AdoptingVMID))
+			if p.VM != nil && p.VM.Flavor.Name != "" {
+				s += " (" + PreviewText(p.VM.Flavor.Name) + ")"
+			}
+			return s + inZone
+		}
 		s := i18n.Tf("create VM %s", "создать ВМ %s", p.Name)
 		if p.VM != nil && p.VM.Flavor.Name != "" {
 			s += " (" + PreviewText(p.VM.Flavor.Name) + ")"
@@ -877,6 +973,40 @@ func createdLine(p CreatePreview) string {
 	var what []string
 	switch p.Resource {
 	case ResourceVM:
+		if p.AdoptingVMID != "" {
+			if p.PublicIP == nil || *p.PublicIP {
+				switch p.FloatingIPAction {
+				case "attached":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; completes remaining setup steps",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; будут выполнены оставшиеся шаги настройки",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				case "reuse":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; completes remaining network and setup steps (existing floating IP, ports)",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; будут выполнены оставшиеся сетевые и настроечные шаги (существующий floating IP, порты)",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				case "foreign":
+					return i18n.Tf(
+						"Will continue existing VM %s (%s): no new VM, boot disk, or floating IP will be created; recorded floating IP is bound to another resource",
+						"Будет продолжена существующая ВМ %s (%s): новая ВМ, загрузочный диск и floating IP не создаются; сохранённый floating IP привязан к другому ресурсу",
+						p.Name, PreviewText(p.AdoptingVMID),
+					)
+				}
+				return i18n.Tf(
+					"Will continue existing VM %s (%s): no new VM or boot disk will be created; completes remaining network and setup steps (floating IP, ports)",
+					"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются; будут выполнены оставшиеся сетевые и настроечные шаги (floating IP, порты)",
+					p.Name, PreviewText(p.AdoptingVMID),
+				)
+			}
+			return i18n.Tf(
+				"Will continue existing VM %s (%s): no new VM or boot disk will be created; completes remaining setup steps",
+				"Будет продолжена существующая ВМ %s (%s): новая ВМ и загрузочный диск не создаются; будут выполнены оставшиеся шаги настройки",
+				p.Name, PreviewText(p.AdoptingVMID),
+			)
+		}
 		// The same resources as its price_classes (createdResources).
 		for _, r := range createdResources(p) {
 			switch r {
@@ -917,7 +1047,7 @@ func createdLine(p CreatePreview) string {
 	case ResourceLB:
 		what = append(what, i18n.Tf("L4 load balancer %s", "балансировщик L4 %s", p.Name))
 	case ResourceRedis:
-		what = append(what, i18n.Tf("Managed Redis cluster %s", "кластер Managed Redis %s", p.Name))
+		what = append(what, i18n.Tf("Managed Redis cluster %s", "кластер Managed Redis %s", PreviewText(p.Name)))
 	case ResourceSNAT:
 		what = append(what, i18n.Tf("public SNAT gateway %s", "публичный шлюз SNAT %s", p.Name))
 	case ResourceDNSZone:
@@ -959,12 +1089,25 @@ func createCostLines(p CreatePreview) []string {
 		}
 		if p.Resource == ResourcePGCluster {
 			c := p.Cost
-			return []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month: nodes %.2f, storage %.2f (~%.4f %s/hour); estimate by the tariff of %s, not a bill: %s",
-				"~%.2f %s в месяц: узлы %.2f, хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
-				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
+			return []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month: nodes %.2f (%g/hour), storage %.2f (~%.4f %s/hour); estimate by the tariff of %s, not a bill: %s",
+				"~%.2f %s в месяц: узлы %.2f (%g в час), хранилище %.2f (~%.4f %s в час); оценка по тарифу от %s, не счёт: %s",
+				c.TotalMonthlyRub, c.Currency, c.ComputeMonthlyRub, c.HourlyRub, c.DiskMonthlyRub, c.TotalHourlyRub, c.Currency, pricing.PGTariffDate, p.TariffURL)}
 		}
-		lines := []string{previewLabel("cost", "цена") + i18n.Tf("~%.2f %s/month (disk), %s", "~%.2f %s в месяц (диск), %s",
-			p.Cost.TotalMonthlyRub, p.Cost.Currency, costNoteFor(*p.Cost))}
+		if p.Resource == ResourceDNSZone {
+			c := p.Cost
+			ru, _ := pricing.SourceRU(c.Source)
+			return []string{previewLabel("cost", "цена") + i18n.Tf("%.3f %s/day (~%.2f %s per 730-hour month), %s: %s",
+				"%.3f %s в день (~%.2f %s за 730 ч), %s: %s", c.DailyRub, c.Currency, c.TotalMonthlyRub, c.Currency, i18n.T(c.Source, ru), p.TariffURL)}
+		}
+		c := p.Cost
+		total := i18n.T("Hourly total (total_hourly_rub) unavailable", "Общая цена в час (total_hourly_rub) недоступна")
+		if c.TotalHourlyRub != 0 {
+			total = i18n.Tf("Hourly total (total_hourly_rub) %g %s", "Общая цена в час (total_hourly_rub) %g %s", c.TotalHourlyRub, c.Currency)
+		}
+		lines := []string{previewLabel("cost", "цена") + i18n.Tf(
+			"~%.2f %s/month (disk), %s. %s, hourly compute (hourly_rub) %g %s.",
+			"~%.2f %s в месяц (диск), %s. %s, вычисления в час (hourly_rub) %g %s.",
+			c.TotalMonthlyRub, c.Currency, costNoteFor(*c), total, c.HourlyRub, c.Currency)}
 		if p.Cost.PriceAPIError != "" {
 			lines = append(lines, previewLabel("API price", "цена API")+i18n.Tf("none (%s), the estimate is shown",
 				"не получена (%s), показана оценка", p.Cost.PriceAPIError))
@@ -976,6 +1119,12 @@ func createCostLines(p CreatePreview) []string {
 			"не оценена: размер flavor неизвестен (см. 'evo vm flavors')")}
 	}
 	if c := classOf(p.Resource, p); c.Class == PriceZeroAtCreate {
+		if p.Resource == ResourceSubnet {
+			return []string{previewLabel("cost", "цена") + i18n.Tf("0 RUB — %s: %s", "0 ₽ — %s: %s", c.Note, p.TariffURL)}
+		}
+		if p.Resource == ResourceVPC {
+			return []string{previewLabel("cost", "цена") + i18n.Tf("0 RUB (%s): %s", "0 ₽ (%s): %s", c.Note, p.TariffURL)}
+		}
 		return []string{previewLabel("cost", "цена") + i18n.Tf("0 at creation; billed by use — %s: tariff %s",
 			"при создании 0 ₽; оплата по использованию — %s: тариф %s", c.Note, p.TariffURL)}
 	} else if c.Note != "" {
@@ -998,12 +1147,31 @@ func missingText(m string) string {
 	return m
 }
 
+var redisParamLabels = map[string]struct{ en, ru string }{
+	"specification_id": {"specification", "конфигурация"},
+	"cpu":              {"vCPU", "виртуальных ядер"}, "memory_gb": {"RAM", "память"},
+	"version_id": {"version ID", "версия Redis"}, "type": {"type", "тип кластера"},
+	"shards": {"shards", "шардов"}, "hosts_per_shard": {"hosts per shard", "узлов на шард"},
+}
+
 // paramLabels name the key parameters in both languages; gb marks a size
 // in gigabytes.
 var paramLabels = map[string]struct {
 	en, ru string
 	gb     bool
 }{
+	"name":              {"name", "имя", false},
+	"action":            {"action", "действие", false},
+	"direction":         {"direction", "направление", false},
+	"ether_type":        {"ether type", "тип сети", false},
+	"flavor_id":         {"flavor", "flavor", false},
+	"ip_protocol":       {"protocol", "протокол", false},
+	"listener_name":     {"listener name", "имя слушателя", false},
+	"port_range":        {"port range", "диапазон портов", false},
+	"rule_name":         {"rule name", "имя правила", false},
+	"specification_id":  {"specification", "конфигурация", false},
+	"update":            {"update", "обновление", false},
+	"visibility":        {"visibility", "видимость", false},
 	"version":           {"version", "версия", false},
 	"access":            {"access", "доступ", false},
 	"cpu":               {"vCPU", "vCPU", false},
@@ -1078,6 +1246,8 @@ var paramLabels = map[string]struct {
 	"flavor_zones":             {"flavor zones", "зоны flavor", false},
 	"image_min_cpu":            {"image minimum, vCPU", "минимум образа, vCPU", false},
 	"image_min_ram_gb":         {"image minimum, RAM", "минимум образа, RAM", true},
+	"floating_ip_name":         {"floating IP name", "имя floating IP", false},
+	"floating_ip_name_checked": {"floating IP list checked", "список floating IP проверен", false},
 	"interface_types":          {"target interface types", "типы интерфейсов целей", false},
 }
 
@@ -1173,6 +1343,10 @@ func quotePreview(s string) string {
 }
 
 func paramLine(prm PreviewParam) string {
+	return labelledParamLine(prm, ParamLabel(prm.Key))
+}
+
+func labelledParamLine(prm PreviewParam, label string) string {
 	if prm.Key == "not_checked" {
 		return notCheckedLine(prm.Value)
 	}
@@ -1180,10 +1354,17 @@ func paramLine(prm PreviewParam) string {
 	if v == "" {
 		return ""
 	}
+	if prm.Key == "visibility" {
+		switch v {
+		case "private":
+			v = i18n.T(v, "приватная")
+		case "public":
+			v = i18n.T(v, "публичная")
+		}
+	}
 	if paramLabels[prm.Key].gb {
 		v += i18n.T(" GB", " ГБ")
 	}
-	label := ParamLabel(prm.Key)
 	return previewLabel(label, label) + v
 }
 

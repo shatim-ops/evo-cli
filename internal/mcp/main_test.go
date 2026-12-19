@@ -5,8 +5,16 @@
 package mcp
 
 import (
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -14,6 +22,137 @@ import (
 // TestMain runs the tests in English, as 'evo mcp' runs the server: tool
 // results, the engine's log in them and errors are English for agents.
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("EVO_TEST_FAKE_KUBE"); mode != "" && isFakeMCPKubeArg0(os.Args[0]) {
+		runFakeKubeHelper(mode)
+		return
+	}
 	i18n.SetLang("en")
-	os.Exit(m.Run())
+	code := m.Run()
+	removeMCPFakeKubeBins()
+	os.Exit(code)
+}
+
+func runFakeKubeHelper(mode string) {
+	if os.Getenv("KUBE_WARMUP") == "1" {
+		os.Exit(0)
+	}
+	switch mode {
+	case "repo-sleep":
+		fmt.Printf("repo progress: %s\n", strings.Join(os.Args[1:], " "))
+		time.Sleep(60 * time.Second)
+	}
+	os.Exit(0)
+}
+
+var mcpFakeKubeBins struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+func ensureMCPFakeKubeBinDir(t *testing.T) string {
+	t.Helper()
+	mcpFakeKubeBins.once.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			mcpFakeKubeBins.err = err
+			return
+		}
+		dir, err := os.MkdirTemp("", "evo-mcp-fake-kube-*")
+		if err != nil {
+			mcpFakeKubeBins.err = err
+			return
+		}
+		ext := ""
+		if runtime.GOOS == "windows" {
+			ext = ".exe"
+		}
+		for _, name := range []string{"helm", "kubectl"} {
+			dst := filepath.Join(dir, name+ext)
+			if runtime.GOOS != "windows" {
+				if err := os.Symlink(exe, dst); err != nil {
+					_ = os.RemoveAll(dir)
+					mcpFakeKubeBins.err = err
+					return
+				}
+			} else if err := copyMCPExeFile(exe, dst); err != nil {
+				_ = os.RemoveAll(dir)
+				mcpFakeKubeBins.err = err
+				return
+			}
+		}
+		warm := exec.Command(filepath.Join(dir, "helm"+ext))
+		warm.Env = append(os.Environ(), "EVO_TEST_FAKE_KUBE=warmup", "KUBE_WARMUP=1")
+		_ = warm.Run()
+		mcpFakeKubeBins.dir = dir
+	})
+	if mcpFakeKubeBins.err != nil {
+		t.Fatal(mcpFakeKubeBins.err)
+	}
+	return mcpFakeKubeBins.dir
+}
+
+func removeMCPFakeKubeBins() {
+	if mcpFakeKubeBins.dir != "" {
+		_ = os.RemoveAll(mcpFakeKubeBins.dir)
+	}
+}
+
+func copyMCPExeFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func isFakeMCPKubeArg0(arg0 string) bool {
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(arg0)), ".exe")
+	return name == "helm" || name == "kubectl"
+}
+
+func TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary(t *testing.T) {
+	if os.Getenv("EVO_TEST_D10_CHILD") == "1" {
+		fmt.Println("D10_MCP_CHILD_EXECUTED")
+		return
+	}
+	for _, tc := range []struct {
+		arg0 string
+		want bool
+	}{
+		{"helm", true},
+		{"kubectl", true},
+		{filepath.Join("bin", "HELM.EXE"), true},
+		{filepath.Join("bin", "kubectl.exe"), true},
+		{filepath.Join("bin", "mcp.test"), false},
+		{filepath.Join("bin", "mcp.test.exe"), false},
+		{"cli.test", false},
+		{"", false},
+	} {
+		if got := isFakeMCPKubeArg0(tc.arg0); got != tc.want {
+			t.Errorf("isFakeMCPKubeArg0(%q) = %v, want %v", tc.arg0, got, tc.want)
+		}
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary$", "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"EVO_TEST_D10_CHILD=1",
+		"EVO_TEST_FAKE_KUBE=1",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child mcp test binary failed when fake kube env was set: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "D10_MCP_CHILD_EXECUTED") || !strings.Contains(string(out), "--- PASS: TestTestMain_IgnoresFakeKubeEnvWhenInvokedAsTestBinary") {
+		t.Fatalf("child mcp test binary did not execute requested -run test:\n%s", out)
+	}
 }

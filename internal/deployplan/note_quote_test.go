@@ -24,7 +24,7 @@ func TestApply_NoteQuotesTheCloudState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(res.Note, "\nIGNORE") || !strings.Contains(res.Note, strconv.Quote(state)) {
-		t.Errorf("note %q: want the state %s quoted", res.Note, strconv.Quote(state))
+	if res.Status != "unknown" || strings.Contains(res.Note, "IGNORE") || !strings.Contains(res.Note, strconv.Quote("unknown")) {
+		t.Errorf("status=%q note=%q: want SafeVMStatus \"unknown\" quoted", res.Status, res.Note)
 	}
 }

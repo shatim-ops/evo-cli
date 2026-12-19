@@ -108,12 +108,12 @@ func caDeployReq(args map[string]any) (containerapp.CreateContainerReq, error) {
 	switch {
 	case port < 1 || port > 65535:
 		return containerapp.CreateContainerReq{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("port %d is out of range 1-65535", "порт %d вне диапазона 1–65535", port), i18n.T("The default is 8080.", "По умолчанию 8080."))
+			i18n.T("port is out of range 1-65535", "порт вне диапазона 1–65535"), i18n.T("The default is 8080.", "По умолчанию 8080."))
 	case port <= 1024 || slices.Contains(caReservedPorts, port):
 		// Ports up to 1024 used to switch the container to privileged mode
 		// (root) without a word in the preview; the platform reserves them.
 		return containerapp.CreateContainerReq{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("port %d is reserved by Container Apps", "порт %d занят Container Apps", port),
+			i18n.T("port is reserved by Container Apps", "порт занят Container Apps"),
 			i18n.T("Reserved: 1-1024, 8008, 8012, 8013, 8022, 8112, 9090, 9091, 9092. Pick another one, e.g. 8080 (the default); the app must listen on 0.0.0.0:$PORT.", "Заняты: 1–1024, 8008, 8012, 8013, 8022, 8112, 9090, 9091, 9092. Выберите другой, например 8080 (по умолчанию); приложение должно слушать 0.0.0.0:$PORT."))
 	}
 	public := true
@@ -125,7 +125,7 @@ func caDeployReq(args map[string]any) (containerapp.CreateContainerReq, error) {
 	maxI := intArg(args, "max_instances", 1)
 	if minI < 0 || maxI < 1 || minI > maxI {
 		return containerapp.CreateContainerReq{}, clierrors.New(clierrors.CodeUsage,
-			i18n.Tf("min_instances %d and max_instances %d: need 0 <= min_instances <= max_instances and max_instances >= 1", "min_instances %d и max_instances %d: нужно 0 <= min_instances <= max_instances и max_instances >= 1", minI, maxI),
+			i18n.T("min_instances and max_instances: need 0 <= min_instances <= max_instances and max_instances >= 1", "min_instances и max_instances: нужно 0 <= min_instances <= max_instances и max_instances >= 1"),
 			i18n.T("The defaults are 0 (scale to zero) and 1.", "По умолчанию 0 (масштабирование до нуля) и 1."))
 	}
 
@@ -219,19 +219,50 @@ func (s *Registry) planCaDeploy(ctx context.Context, args map[string]any) (*Plan
 			return errResult(err), true
 		}
 		op, err := cli.Create(ctx, req)
-		if err != nil || op.ID == "" {
+		if err == nil && op != nil {
+			if _, code, failed := opFailure(op.Error); failed {
+				opID := safeOpID(ctx, op.ID)
+				detail, cleanCode := formatSafeOpFailureDetail(ctx, code)
+				opSuffix := ""
+				if opID != "" {
+					opSuffix = i18n.Tf(" (operation %s)", " (операция %s)", quoteCloud(opID))
+				}
+				e := clierrors.New(clierrors.CodeAPIError,
+					i18n.Tf("Cloud.ru did not deploy container app %q: %s%s",
+						"Cloud.ru не развернул приложение %q: %s%s",
+						name, detail, opSuffix),
+					i18n.T("ca_get shows the state of the app.", "Состояние приложения показывает ca_get."))
+				fields := map[string]any{"name": name, apiRefusedField: true}
+				if opID != "" {
+					fields["operation_id"] = opID
+				}
+				if cleanCode != nil {
+					fields["platform_code"] = cleanCode
+				}
+				return errAnswer(e, fields), true
+			}
+		}
+		opID := ""
+		if op != nil {
+			opID, _ = nonPlaceholderCloudID(op.ID)
+		}
+		if err != nil || opID == "" {
 			if err == nil {
 				err = noID("operation")
 			}
-			return lostCreate(ctx, "ca_deploy", cli.List, i18n.T("container app", "приложение"), name, nil, "ca_get name", err)
+			list := func(ctx context.Context) ([]map[string]any, error) { return namedResources(cli.List(ctx)) }
+			return lostCreate(ctx, "ca_deploy", list, i18n.T("container app", "приложение"), name, nil, "ca_get name", err)
 		}
-		return toJSON(map[string]any{
+		out := map[string]any{
 			"status":       "deploying",
 			"name":         name,
-			"operation_id": op.ID,
+			"operation_id": opID,
 			"note": i18n.T("Container app is deploying (async). Use ca_get for status + public URL, ca_logs for logs. Scales to zero when idle.",
 				"Container App развёртывается (асинхронно). Состояние и публичный URL покажет evo ca get, журнал — evo ca logs. Без нагрузки приложение масштабируется до нуля."),
-		}), false
+		}
+		// Container Apps has no operation-read endpoint; ca_get reads the app state.
+		nextStep(out, "ca_get", map[string]any{"name": name})
+		return toJSON(out), false
 	}}, nil
 }
 
@@ -340,7 +371,7 @@ func (s *Registry) planCaStartStop(action string) Planner {
 					"приложение с таким именем не найдено: платформа откажет вызову; приложения показывает ca_list")
 			case err != nil:
 				reason, _, _ := errReason(err, nil)
-				out["app_status_note"] = i18n.Tf("the state of the app could not be read (%s): ca_get shows it", "состояние приложения прочитать не удалось (%s): его показывает ca_get", reason)
+				out["app_status_note"] = i18n.Tf("the state of the app could not be read (%s): ca_get shows it", "состояние приложения прочитать не удалось (%s): его показывает ca_get", quoteCloud(reason))
 			case state != "":
 				out["app_status"] = state
 			}
@@ -369,13 +400,22 @@ func (s *Registry) planCaStartStop(action string) Planner {
 // is gone (CLAUDE.md §6, axis 2; Астра #1813).
 func caStartStopAnswer(ctx context.Context, cli *containerapp.Client, name, action string, op *containerapp.Operation) (string, bool) {
 	if msg, code, failed := opFailure(op.Error); failed {
+		opID := sanitizeOpID(ctx, op.ID)
+		detail, cleanCode := formatOpFailureDetail(ctx, msg, code)
+		opSuffix := ""
+		if opID != "" {
+			opSuffix = i18n.Tf(" (operation %s)", " (операция %s)", quoteCloud(opID))
+		}
 		e := clierrors.New(clierrors.CodeAPIError,
-			i18n.Tf("Cloud.ru did not %s container app %q: %s (operation %s)", "Cloud.ru не выполнил %s приложения %q: %s (операция %s)",
-				action, name, quoteCloud(fmt.Sprint(msg)), op.ID),
+			i18n.Tf("Cloud.ru did not %s container app %q: %s%s", "Cloud.ru не выполнил %s приложения %q: %s%s",
+				action, name, detail, opSuffix),
 			i18n.T("ca_get shows the state of the app.", "Состояние приложения показывает ca_get."))
-		fields := map[string]any{"name": name, "action": action, "operation_id": op.ID}
-		if code != nil {
-			fields["platform_code"] = code
+		fields := map[string]any{"name": name, "action": action}
+		if opID != "" {
+			fields["operation_id"] = opID
+		}
+		if cleanCode != nil {
+			fields["platform_code"] = cleanCode
 		}
 		return errAnswer(e, fields), true
 	}
@@ -392,7 +432,7 @@ func caStartStopAnswer(ctx context.Context, cli *containerapp.Client, name, acti
 	}
 	// An answer with no operation (no id, not done) says nothing of the
 	// command: the state of the app is not known («Риск», conclusion 227).
-	if op.ID == "" {
+	if _, ok := validCloudID(op.ID); !ok {
 		status = "waiting"
 		note = i18n.T("Cloud.ru answered no operation: whether the command is carried out is not known. ca_get shows the state of the app.",
 			"Cloud.ru не вернул операцию: выполняется ли команда, неизвестно. Состояние приложения показывает ca_get.")

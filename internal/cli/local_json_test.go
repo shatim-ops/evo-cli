@@ -57,7 +57,9 @@ var localJSONCases = map[string]localJSONCase{
 	"evo diag off":        {ok: true},
 	// The journal of the test's calls is empty: the error is the form.
 	"evo diag export": {ok: false},
-	"evo crew":        {ok: true},
+	// Requires an interactive terminal and refuses --json (or returns CONFIG_INVALID on Windows).
+	"evo intent close": {args: []string{"20260101T000000Z-00000000"}, ok: false},
+	"evo crew":         {ok: true},
 	// A term evo login does not offer is refused before any request; the
 	// flow itself runs on the world of B-2 (login_cmd_test.go).
 	"evo login": {args: []string{"--key-ttl", "365d"}, ok: false},
@@ -74,6 +76,7 @@ var localJSONExempt = map[string]string{
 	"evo cleanup":               "a group: prints its help",
 	"evo tools":                 "a group: prints its help",
 	"evo diag":                  "a group: prints its help",
+	"evo intent":                "a group: prints its help",
 	"evo completion":            "a group: prints its help",
 	"evo help":                  "cobra's help",
 	"evo completion bash":       "a shell script for eval",

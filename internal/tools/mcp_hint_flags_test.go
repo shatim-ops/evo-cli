@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/shatim-ops/evo-cli/internal/config"
+	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -87,5 +89,41 @@ func TestToolAnswers_NameNoCLIFlag(t *testing.T) {
 		if found[f] == "" {
 			t.Errorf("toolHintFlagMisses names %s, which no answer of a tool carries: remove the line", f)
 		}
+	}
+}
+
+func TestCADeploy_499HintHasNoCLIFlags(t *testing.T) {
+	old := i18n.Lang()
+	t.Cleanup(func() { i18n.SetLang(old) })
+
+	for _, lang := range []string{i18n.EN, i18n.RU} {
+		t.Run(lang, func(t *testing.T) {
+			i18n.SetLang(lang)
+			r := contractReg(t, &contractRT{kind: "ca499"})
+			m, text, failed := callNamed(t, r, "ca_deploy", map[string]any{
+				"name":      "web",
+				"image":     "example.invalid/app",
+				"confirmed": true,
+			})
+			if !failed {
+				t.Fatalf("expected ca_deploy HTTP 499 failure, got: %s", text)
+			}
+			if m["reason"] != clerrors.CodeUsage {
+				t.Fatalf("reason = %v, want %s (%s)", m["reason"], clerrors.CodeUsage, text)
+			}
+			hint, _ := m["hint"].(string)
+			if hint == "" {
+				t.Fatalf("expected non-empty hint in %s", text)
+			}
+			if strings.Contains(hint, "--cpu") || strings.Contains(hint, "--memory") {
+				t.Errorf("ca_deploy hint leaks CLI flags: %q", hint)
+			}
+			if !strings.Contains(hint, "cpu") || !strings.Contains(hint, "memory") {
+				t.Errorf("ca_deploy hint missing neutral parameter names cpu/memory: %q", hint)
+			}
+			if !strings.Contains(hint, "https://cloud.ru/docs/container-apps-evolution/ug/topics/quickstart") {
+				t.Errorf("ca_deploy hint missing quickstart docs URL: %q", hint)
+			}
+		})
 	}
 }

@@ -143,6 +143,7 @@ exec /bin/cat "$@"
 FAKE
 chmod +x "$work/failbin/cat"
 if pre_path="$work/failbin:" sh_install "$h" -- --uninstall; then failed+=("T5: сбой записи — --uninstall отказывает"); fi
+pre_path=
 check "T5: сбой записи — путь копии в выводе" grep -q "$h/.zshrc.evo-backup" "$work/install.log"
 check "T5: сбой записи — копия хранит файл с блоком" grep -q '^mine$' "$h/.zshrc.evo-backup"
 
@@ -159,6 +160,223 @@ zcomps=$(env -i PATH="$work/bin:/usr/bin:/bin" HOME="$h" ZDOTDIR="$h/zd" SHELL="
 check "T6: ZDOTDIR — после второго compinit _comps[evo] не пусто" test -n "$zcomps"
 sh_install "$h" ZDOTDIR="$h/zd" -- --uninstall
 check "T5: ZDOTDIR — --uninstall убирает блок" test "$(cat "$h/zd/.zshrc")" = zd
+
+# #2039: ни установка с игнорируемым SIGPIPE, ни completion_files в пайпе с
+# ранним закрытием читателя не печатают Broken pipe / write error в stderr.
+sed '$d' "$root/install.sh" >"$work/install_funcs.sh"
+mkdir -p "$work/bcomp/bash-completion" "$work/pipe-bin"
+: >"$work/bcomp/bash-completion/bash_completion"
+for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat cmp rm rmdir mkdir dirname chmod mv mktemp sed grep head bash; do
+	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/pipe-bin/$u"; fi
+done
+ln -sf "$zsh" "$work/pipe-bin/zsh"
+printf '#!/bin/sh\nexit 0\n' >"$work/pipe-bin/fish" && chmod +x "$work/pipe-bin/fish"
+# shellcheck disable=SC2016 # $1 раскрывает дочерний sh
+env -i PATH="$work/pipe-bin" HOME="$work/home" XDG_DATA_DIRS="$work/bcomp" \
+	sh -c 'trap "" PIPE; . "$1"; completion_files | grep -q "^bash "; completion_files | head -n 1 >/dev/null' _ "$work/install_funcs.sh" 2>"$work/pipe.err"
+check "#2039: completion_files в пайпе с ранним закрытием — stderr пуст" test ! -s "$work/pipe.err"
+
+h="$work/home-pipe"
+mkdir -p "$h"
+# shellcheck disable=SC2016 # $1 раскрывает дочерний sh
+env -i PATH="$work/pipe-bin" HOME="$h" SHELL="$zsh" XDG_DATA_DIRS="$work/bcomp" INSTALL_DIR="$work/bin" \
+	CLOUDRU_VM_VERSION=v9.9.9 CLOUDRU_VM_BASE_URL="file://$work/rel" \
+	sh -c 'trap "" PIPE; exec sh "$1"' _ "$root/install.sh" >"$work/pipe-install.out" 2>"$work/pipe-install.err"
+if grep -qE 'Broken pipe|write error' "$work/pipe-install.err"; then
+	failed+=("#2039: install.sh напечатал Broken pipe в stderr")
+fi
+
+# #2046: чистый HOME из zsh с пустым ~/.config/fish без fish в PATH, каталогом
+# чужого приложения ~/.docker/completions в $fpath и bash без bash-completion
+# (затем с bash-completion).
+mkdir -p "$work/nofish-bin" "$work/no-bcomp"
+for u in sh uname tar gzip curl sha256sum shasum cut id awk cp cat cmp rm rmdir mkdir dirname chmod mv mktemp sed grep bash; do
+	if p=$(command -v "$u" 2>/dev/null); then ln -sf "$p" "$work/nofish-bin/$u"; fi
+done
+ln -sf "$zsh" "$work/nofish-bin/zsh"
+
+h="$work/home-2046-nobc"
+mkdir -p "$h/.config/fish" "$h/.docker/completions"
+# shellcheck disable=SC2016 # $HOME и $fpath раскрывает zsh при чтении ~/.zshenv
+printf 'fpath=("$HOME/.docker/completions" $fpath)\n' >"$h/.zshenv"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL="$zsh" XDG_DATA_DIRS="$work/no-bcomp" INSTALL_DIR="$work/bin" \
+	CLOUDRU_VM_VERSION=v9.9.9 CLOUDRU_VM_BASE_URL="file://$work/rel" \
+	sh "$root/install.sh" >"$work/install.log" 2>&1
+check "#2046: без fish в PATH evo.fish не создан даже при ~/.config/fish" test ! -e "$h/.config/fish/completions/evo.fish"
+check "#2046: без bash-completion файл дополнения bash не создан" test ! -e "$h/.local/share/bash-completion/completions/evo"
+check "#2046: чужой каталог ~/.docker/completions из \$fpath пропущен" test ! -e "$h/.docker/completions/_evo"
+check "#2046: дополнение zsh установлено в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
+
+h="$work/home-2046-bc"
+mkdir -p "$h/.config/fish"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL="$zsh" XDG_DATA_DIRS="$work/bcomp" INSTALL_DIR="$work/bin" \
+	CLOUDRU_VM_VERSION=v9.9.9 CLOUDRU_VM_BASE_URL="file://$work/rel" \
+	sh "$root/install.sh" >"$work/install.log" 2>&1
+check "#2046: с bash-completion файл дополнения bash создан" test -f "$h/.local/share/bash-completion/completions/evo"
+check "#2046: с bash-completion и без fish в PATH evo.fish не создан" test ! -e "$h/.config/fish/completions/evo.fish"
+
+# #2047: символьная ссылка ~/.zshrc — ни ссылка, ни целевой файл не меняются,
+# в выводе есть строки для ручного подключения.
+h="$work/home-symlink"
+mkdir -p "$h" "$work/dotfiles"
+printf '# dotfiles zshrc\nautoload -Uz compinit && compinit\n' >"$work/dotfiles/zshrc"
+cp "$work/dotfiles/zshrc" "$work/dotfiles.before"
+ln -s "$work/dotfiles/zshrc" "$h/.zshrc"
+link_before=$(readlink "$h/.zshrc")
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "#2047: ~/.zshrc остаётся символьной ссылкой" test -L "$h/.zshrc"
+check "#2047: цель ссылки ~/.zshrc не изменилась" test "$(readlink "$h/.zshrc")" = "$link_before"
+check "#2047: содержимое целевого файла байт в байт прежнее" cmp -s "$work/dotfiles/zshrc" "$work/dotfiles.before"
+check "#2047: в выводе напечатана строка fpath для ручного подключения" grep -q 'fpath.*zsh/site-functions' "$work/install.log"
+check "#2047: _evo установлен в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "#2047: после --uninstall ссылка ~/.zshrc сохранена" test -L "$h/.zshrc"
+check "#2047: после --uninstall целевой файл байт в байт прежний" cmp -s "$work/dotfiles/zshrc" "$work/dotfiles.before"
+check "#2047: --uninstall убрал _evo" test ! -e "$h/.local/share/zsh/site-functions/_evo"
+
+# Каталог стороннего плагина ~/.zsh/plugins/... в $fpath пропускается, а при
+# символьной ссылке ~/.zshrc и существующем ~/.zfunc печатаются рабочие строки
+# ручного подключения, находящие фактический _evo в новом zsh.
+h="$work/home-zfunc-link"
+mkdir -p "$h/.zsh/plugins/zsh-completions/src" "$h/.zfunc"
+# shellcheck disable=SC2016 # $HOME и $fpath раскрывает zsh при чтении ~/.zshenv
+printf 'fpath=("$HOME/.zsh/plugins/zsh-completions/src" "$HOME/.zfunc" $fpath)\n' >"$h/.zshenv"
+ln -s "$work/dotfiles/zshrc" "$h/.zshrc"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "плагин ~/.zsh/plugins/... пропущен" test ! -e "$h/.zsh/plugins/zsh-completions/src/_evo"
+check "файл .zfunc/_evo создан" test -f "$h/.zfunc/_evo"
+check "символьная ссылка ~/.zshrc при ~/.zfunc не изменена" cmp -s "$work/dotfiles/zshrc" "$work/dotfiles.before"
+manual_zfunc=$(sed -n -e 's/^  \(fpath=.*\)/\1/p' -e 's/^  \(if ((.*\)/\1/p' "$work/install.log")
+check "при ~/.zfunc и ссылке ~/.zshrc напечатана инструкция" test -n "$manual_zfunc"
+rm -f "$h/.zshenv"
+# shellcheck disable=SC2016 # ${_comps[evo]} и ${^fpath} раскрывает zsh
+got_zfunc=$(env -i PATH="$work/bin:/usr/bin:/bin" HOME="$h" SHELL="$zsh" "$zsh" -c "$manual_zfunc
+print -r -- \${_comps[evo]} \${^fpath}/_evo(N[1])" 2>/dev/null </dev/null || true)
+check "инструкция для ~/.zfunc находит _evo в новом zsh" test "$got_zfunc" = "_evo $h/.zfunc/_evo"
+
+# Символическая ссылка .zfunc -> .zsh/plugins/zsh-completions/src в начале
+# $fpath также пропускается: каталог плагина не тронут, _evo ложится в
+# site-functions.
+h="$work/home-zfunc-plugin-sym"
+mkdir -p "$h/.zsh/plugins/zsh-completions/src"
+ln -s "$h/.zsh/plugins/zsh-completions/src" "$h/.zfunc"
+# shellcheck disable=SC2016 # $HOME и $fpath раскрывает zsh при чтении ~/.zshenv
+printf 'fpath=("$HOME/.zfunc" $fpath)\n' >"$h/.zshenv"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "ссылка .zfunc -> каталог плагина пропущена" test ! -e "$h/.zsh/plugins/zsh-completions/src/_evo"
+check "при ссылке .zfunc -> плагин _evo создан в site-functions" test -f "$h/.local/share/zsh/site-functions/_evo"
+
+# Резервный каталог .local/share/zsh/site-functions, являющийся символической
+# ссылкой на каталог плагина, не перезаписывается при установке и не теряет
+# плагинный _evo при --uninstall.
+h="$work/home-site-plugin-sym"
+mkdir -p "$h/.zsh/plugins/zsh-completions/src" "$h/.local/share/zsh"
+"$work/pkg/evo" completion zsh >"$h/.zsh/plugins/zsh-completions/src/_evo"
+cp "$h/.zsh/plugins/zsh-completions/src/_evo" "$work/plugin-evo.before"
+printf '# untouched\n' >"$h/.zshrc"
+cp "$h/.zshrc" "$work/site-sym.before"
+ln -s "$h/.zsh/plugins/zsh-completions/src" "$h/.local/share/zsh/site-functions"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+check "резервная ссылка site-functions -> плагин не изменена при установке" cmp -s "$h/.zsh/plugins/zsh-completions/src/_evo" "$work/plugin-evo.before"
+check "при резервной ссылке site-functions -> плагин ~/.zshrc не тронут" cmp -s "$h/.zshrc" "$work/site-sym.before"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "резервная ссылка site-functions -> плагин сохраняет _evo после --uninstall" cmp -s "$h/.zsh/plugins/zsh-completions/src/_evo" "$work/plugin-evo.before"
+
+# Устаревшее дополнение v1.6.0 (7640 байт, до блока zstyle в 1.7) в
+# ~/.docker/completions/_evo: неизменённый файл убирается при --uninstall, а
+# доработанный пользователем (строка вставлена внутрь или в конец) сохраняется
+# байт в байт. Симлинк XDG_STATE_HOME с хвостами «//» и «/.» не позволяет
+# удалить чужой completions.sha256.
+"$work/pkg/evo" completion zsh | awk '
+	/^# evo: choose a candidate with the arrows/ { skip = 4; next }
+	skip > 0 { skip--; next }
+	{ print }
+' >"$work/v160_evo"
+check "фикстура v1.6.0 _evo имеет размер 7640 байт" test "$(wc -c <"$work/v160_evo" | tr -d ' ')" = 7640
+
+h="$work/home-v160-clean"
+mkdir -p "$h/.docker/completions"
+cp "$work/v160_evo" "$h/.docker/completions/_evo"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "неизменённый v1.6.0 _evo в .docker/completions удалён при --uninstall" test ! -e "$h/.docker/completions/_evo"
+
+h="$work/home-v160-custom"
+mkdir -p "$h/.docker/completions"
+awk '
+	/^# don'\''t run the completion function/ { print "# user custom docker-evo line" }
+	{ print }
+' "$work/v160_evo" >"$h/.docker/completions/_evo"
+cp "$h/.docker/completions/_evo" "$work/v160-custom.before"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp"
+sh_install "$h" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "доработанный пользователем v1.6.0 _evo сохранён байт в байт после --uninstall" cmp -s "$h/.docker/completions/_evo" "$work/v160-custom.before"
+
+mkdir -p "$work/real-xdg-state/evo"
+printf '0123456789abcdef /foreign/file\n' >"$work/real-xdg-state/evo/completions.sha256"
+cp "$work/real-xdg-state/evo/completions.sha256" "$work/foreign-sha.before"
+ln -s "$work/real-xdg-state" "$work/state-link"
+for sfx in "//" "/."; do
+	h="$work/home-state-sfx"
+	rm -rf "$h" && mkdir -p "$h"
+	sh_install "$h" XDG_STATE_HOME="${work}/state-link${sfx}" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+	check "XDG_STATE_HOME со слешами «${sfx}» на симлинке сохраняет чужой completions.sha256" cmp -s "$work/real-xdg-state/evo/completions.sha256" "$work/foreign-sha.before"
+done
+
+# Изоляция соседних каталогов XDG_STATE_HOME «state» и «state<LF>» в обе стороны,
+# а также уборка/сохранение v1.6.0 _evo при буквальном «\» в $HOME.
+st_plain="$work/iso-state"
+st_lf_x=$(printf '%s\nx' "$st_plain")
+st_lf=${st_lf_x%x}
+mkdir -p "$st_plain/evo" "$st_lf"
+printf 'aaaa1111 /plain/completion\n' >"$st_plain/evo/completions.sha256"
+cp "$st_plain/evo/completions.sha256" "$work/iso-plain.before"
+h="$work/home-iso-lf"
+mkdir -p "$h"
+sh_install "$h" XDG_STATE_HOME="$st_lf" XDG_DATA_DIRS="$work/no-bcomp"
+check "XDG_STATE_HOME с завершающим LF создаёт свой манифест" test -f "$st_lf/evo/completions.sha256"
+check "установка с XDG_STATE_HOME=state<LF> не трогает соседний state" cmp -s "$st_plain/evo/completions.sha256" "$work/iso-plain.before"
+sh_install "$h" XDG_STATE_HOME="$st_lf" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "--uninstall с XDG_STATE_HOME=state<LF> убирает свой манифест" test ! -e "$st_lf/evo"
+check "--uninstall с XDG_STATE_HOME=state<LF> сохраняет соседний state" cmp -s "$st_plain/evo/completions.sha256" "$work/iso-plain.before"
+
+rm -rf "$st_plain/evo"
+mkdir -p "$st_plain" "$st_lf/evo"
+printf 'bbbb2222 /lf/completion\n' >"$st_lf/evo/completions.sha256"
+cp "$st_lf/evo/completions.sha256" "$work/iso-lf.before"
+h="$work/home-iso-plain"
+mkdir -p "$h"
+sh_install "$h" XDG_STATE_HOME="$st_plain" XDG_DATA_DIRS="$work/no-bcomp"
+check "установка с XDG_STATE_HOME=state не трогает соседний state<LF>" cmp -s "$st_lf/evo/completions.sha256" "$work/iso-lf.before"
+sh_install "$h" XDG_STATE_HOME="$st_plain" XDG_DATA_DIRS="$work/no-bcomp" -- --uninstall
+check "--uninstall с XDG_STATE_HOME=state сохраняет соседний state<LF>" cmp -s "$st_lf/evo/completions.sha256" "$work/iso-lf.before"
+
+h="$work/home\\bs\\clean"
+mkdir -p "$h/.docker/completions"
+cp "$work/v160_evo" "$h/.docker/completions/_evo"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL=/bin/sh XDG_DATA_DIRS="$work/no-bcomp" INSTALL_DIR="$work/empty-bin" \
+	sh "$root/install.sh" --uninstall >"$work/install.log" 2>&1
+check "автономный --uninstall с «\\» в HOME удаляет неизменённый v1.6.0 _evo" test ! -e "$h/.docker/completions/_evo"
+
+h="$work/home\\bs\\custom"
+mkdir -p "$h/.docker/completions"
+cp "$work/v160-custom.before" "$h/.docker/completions/_evo"
+env -i PATH="$work/nofish-bin" HOME="$h" SHELL=/bin/sh XDG_DATA_DIRS="$work/no-bcomp" INSTALL_DIR="$work/empty-bin" \
+	sh "$root/install.sh" --uninstall >"$work/install.log" 2>&1
+check "автономный --uninstall с «\\» в HOME сохраняет доработанный v1.6.0 _evo" cmp -s "$h/.docker/completions/_evo" "$work/v160-custom.before"
+
+# XDG_DATA_HOME с буквальным символом $ в имени каталога: напечатанная строка
+# не раскрывает $DOLLAR повторно, и новый zsh находит фактический файл _evo.
+h="$work/home-dollar"
+# shellcheck disable=SC2016 # буквальный $DOLLAR в имени каталога намеренный
+xdg_dollar="$h/data\$DOLLAR's/share"
+mkdir -p "$h"
+ln -s "$work/dotfiles/zshrc" "$h/.zshrc"
+sh_install "$h" XDG_DATA_HOME="$xdg_dollar" XDG_DATA_DIRS="$work/no-bcomp" DOLLAR=WRONG
+manual_dollar=$(sed -n -e 's/^  \(fpath=.*\)/\1/p' -e 's/^  \(if ((.*\)/\1/p' "$work/install.log")
+# shellcheck disable=SC2016 # ${_comps[evo]} и ${^fpath} раскрывает zsh
+got_dollar=$(env -i PATH="$work/bin:/usr/bin:/bin" HOME="$h" DOLLAR=WRONG SHELL="$zsh" "$zsh" -c "$manual_dollar
+print -r -- \${_comps[evo]} \${^fpath}/_evo(N[1])" 2>/dev/null </dev/null || true)
+check "XDG_DATA_HOME с буквальным \$: новый zsh находит _evo" test "$got_dollar" = "_evo $xdg_dollar/zsh/site-functions/_evo"
 
 if [ "$PENDING" = 1 ]; then
 	if [ ${#failed[@]} -eq 0 ]; then

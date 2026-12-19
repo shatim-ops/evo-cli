@@ -121,7 +121,7 @@ func TestIntent_ConsentedCallAsksAgainAfterItsCutCall(t *testing.T) {
 			t.Fatal(err)
 		}
 		notes := r.PendingNotes(eng.StateDir)
-		if len(notes) != 1 || !strings.Contains(notes[0], "one more change, not a repeat: whether to send it is the person's decision") || strings.Contains(notes[0], "settles it") || strings.Contains(notes[0], "doctor checks it") {
+		if len(notes) != 1 || !strings.Contains(notes[0], `check the result with "cert_get"`) || strings.Contains(notes[0], "shows it") || !strings.Contains(notes[0], "one more change, not a repeat: whether to send it is the person's decision") || strings.Contains(notes[0], "settles it") || strings.Contains(notes[0], "doctor checks it") {
 			t.Errorf("the note: %v", notes)
 		}
 	})

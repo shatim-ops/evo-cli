@@ -30,7 +30,8 @@ removed, and what is not known of it — and what may still be in the cloud:
 made and not removed, or with an outcome not known, with the command that
 reads it. Local, no API call — unless --check: then each live line made or
 found is read by id with this key, and what the key does not see now is
-named; the journal is not changed.
+named; the journal is not changed. The summary counts reads that confirmed
+a PostgreSQL or Redis cluster was deleted (ERASED or DELETED).
 
 A line names a resource as the call did: it does not prove the resource
 is there or is evo's — read it before you act on it.`, `Прочитать журнал изменений этой папки состояния (.evo/history/): строку на
@@ -39,7 +40,8 @@ is there or is evo's — read it before you act on it.`, `Прочитать ж�
 удалено или с неизвестным итогом, с командой, которая это прочитает.
 Локально, без обращения к API — кроме --check: тогда каждая живая строка
 «создано» или «найдено» читается по id этим ключом, и называется то, чего
-этот ключ сейчас не видит; журнал не меняется.
+этот ключ сейчас не видит; журнал не меняется. Сводка показывает, сколько
+чтений подтвердили удаление кластера PostgreSQL или Redis (ERASED или DELETED).
 
 Строка называет ресурс так, как его назвал вызов: что ресурс есть и что он
 evo, она не доказывает — прочитайте его до действий с ним.`),

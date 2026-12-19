@@ -20,8 +20,8 @@ import (
 
 // s3Client builds an S3 client from CLOUDRU_S3_ENDPOINT / _ACCESS_KEY /
 // _SECRET_KEY / _REGION or the s3 section of the profile.
-func (s *Registry) s3Client() (*s3.Client, error) {
-	cfg, err := s.s3Config()
+func (s *Registry) s3Client(ctx context.Context) (*s3.Client, error) {
+	cfg, err := s.s3Config(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -29,7 +29,7 @@ func (s *Registry) s3Client() (*s3.Client, error) {
 }
 
 func (s *Registry) handleS3Buckets(ctx context.Context, args map[string]any) (string, bool) {
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -48,7 +48,7 @@ func (s *Registry) handleS3Ls(ctx context.Context, args map[string]any) (string,
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return errResult(err), true
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -72,7 +72,7 @@ func (s *Registry) handleS3Get(ctx context.Context, args map[string]any) (string
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return errResult(err), true
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return errResult(err), true
 	}
@@ -101,7 +101,7 @@ func (s *Registry) handleS3Get(ctx context.Context, args map[string]any) (string
 // planS3Put plans s3_put (D35, release plan 1.7 F5a): the arguments and
 // the S3 settings of the profile before the question — without keys the
 // upload cannot run, and the refusal came after consent.
-func (s *Registry) planS3Put(_ context.Context, args map[string]any) (*Plan, error) {
+func (s *Registry) planS3Put(ctx context.Context, args map[string]any) (*Plan, error) {
 	bucket := stringArg(args, "bucket")
 	key := stringArg(args, "key")
 	if bucket == "" || key == "" {
@@ -121,7 +121,7 @@ func (s *Registry) planS3Put(_ context.Context, args map[string]any) (*Plan, err
 	} else {
 		data = []byte(stringArg(args, "content"))
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -131,11 +131,15 @@ func (s *Registry) planS3Put(_ context.Context, args map[string]any) (*Plan, err
 		"preview": willPreview(engine.ResourceS3Object, "s3://"+bucket+"/"+key, "", map[string]any{"size_bytes": len(data)}, []string{"size_bytes"}),
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		n, err := cli.PutObject(ctx, bucket, key, data, stringArg(args, "content_type"))
+		res, err := cli.PutObjectMeta(ctx, bucket, key, data, stringArg(args, "content_type"))
 		if err != nil {
 			return errResult(err), true
 		}
-		return toJSON(map[string]any{"status": "ok", "bucket": bucket, "key": key, "size": n}), false
+		out := map[string]any{"status": "ok", "bucket": bucket, "key": key, "size": res.Size}
+		if res.VersionID != "" {
+			out[s3VersionIDField] = res.VersionID
+		}
+		return toJSON(out), false
 	}}, nil
 }
 
@@ -148,7 +152,7 @@ func (s *Registry) planS3Rm(ctx context.Context, args map[string]any) (*Plan, er
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return nil, err
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -156,22 +160,29 @@ func (s *Registry) planS3Rm(ctx context.Context, args map[string]any) (*Plan, er
 	// a key that is not there as done, and a bucket that is not there is
 	// the call's error (NOT_FOUND), not a repeat (D26). The first key at or
 	// after key is key itself when it is there.
-	objs, err := cli.ListObjects(ctx, bucket, key, 1)
+	objs, err := cli.ListAllObjects(ctx, bucket, key)
 	if err != nil {
 		return nil, err
 	}
-	if len(objs) == 0 || objs[0].Key != key {
+	if !slices.ContainsFunc(objs, func(o s3.Object) bool { return o.Key == key }) {
 		return answered(s.deleteFailed("s3_rm", key, clierrors.New(clierrors.CodeNotFound,
 			i18n.Tf("no object s3://%s/%s", "объекта s3://%s/%s нет", bucket, key), ""))), nil
 	}
-	preview := map[string]any{"message": i18n.Tf("s3_rm permanently deletes s3://%s/%s.",
-		"s3_rm безвозвратно удаляет s3://%s/%s.", bucket, key),
+	preview := map[string]any{"message": i18n.Tf("s3_rm deletes s3://%s/%s. If bucket versioning is enabled, previous object versions may be retained and continue to be billed.",
+		"s3_rm удалит s3://%s/%s. Если в бакете включено версионирование, предыдущие версии объекта могут сохраниться и продолжить тарифицироваться.", bucket, key),
 	}
 	return &Plan{Preview: preview, Execute: func(ctx context.Context) (string, bool) {
-		if err := cli.RemoveObject(ctx, bucket, key); err != nil {
+		res, err := cli.RemoveObjectMeta(ctx, bucket, key)
+		if err != nil {
 			return errResult(err), true
 		}
-		return toJSON(map[string]any{"status": "deleted", "bucket": bucket, "key": key}), false
+		out := map[string]any{"status": "deleted", "bucket": bucket, "key": key}
+		if res.DeleteMarker {
+			out["delete_marker"] = true
+			out["message"] = i18n.Tf("s3_rm placed a delete marker on s3://%s/%s in a versioned bucket; earlier object versions remain stored and billed.",
+				"s3_rm установил delete marker для s3://%s/%s в версионируемом бакете; прежние версии объекта сохранены и продолжают тарифицироваться.", bucket, key)
+		}
+		return toJSON(out), false
 	}}, nil
 }
 
@@ -187,7 +198,14 @@ func (s *Registry) planS3BucketCreate(ctx context.Context, args map[string]any) 
 	if err := bucketName(bucket); err != nil {
 		return nil, err
 	}
-	cli, err := s.s3Client()
+	region, _, err := oneOfArgs(args, clierrors.New(clierrors.CodeUsage,
+		i18n.T("pass either s3_region or region, not both", "укажите либо s3_region, либо region, не оба сразу"),
+		i18n.T("Use s3_region (region is a compatibility alias).", "Используйте s3_region (region — алиас совместимости).")),
+		"s3_region", "region")
+	if err != nil {
+		return nil, err
+	}
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +221,6 @@ func (s *Registry) planS3BucketCreate(ctx context.Context, args map[string]any) 
 	if slices.ContainsFunc(own, func(b s3.Bucket) bool { return b.Name == bucket }) {
 		return answered(s3BucketExists(bucket), false), nil
 	}
-	region := stringArg(args, "region")
 	preview, err := s.completePreview(ctx, nil, s3BucketPreview(bucket, region))
 	if err != nil {
 		return nil, err
@@ -267,13 +284,13 @@ func (s *Registry) planS3BucketDelete(ctx context.Context, args map[string]any) 
 	if err := s3.CheckBucketName(bucket); err != nil {
 		return nil, err
 	}
-	cli, err := s.s3Client()
+	cli, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
-	objs, err := cli.ListObjects(ctx, bucket, "", 1)
+	objs, err := cli.ListAllObjects(ctx, bucket, "")
 	if err != nil {
-		return answered(s.deleteFailed("s3_bucket_delete", bucket, err)), nil
+		return answered(s.bucketDeleteFailed(bucket, err)), nil
 	}
 	if len(objs) > 0 {
 		return nil, clierrors.New(clierrors.CodeUsage,
@@ -289,11 +306,22 @@ func (s *Registry) planS3BucketDelete(ctx context.Context, args map[string]any) 
 		},
 		Execute: func(ctx context.Context) (string, bool) {
 			if err := cli.RemoveBucket(ctx, bucket); err != nil {
-				return s.deleteFailed("s3_bucket_delete", bucket, err)
+				return s.bucketDeleteFailed(bucket, err)
 			}
 			return toJSON(map[string]any{"status": "deleted", "bucket": bucket}), false
 		},
 	}, nil
+}
+
+func (s *Registry) bucketDeleteFailed(bucket string, err error) (string, bool) {
+	if s3.IsMissingBucket(err) {
+		return s.deleteFailed("s3_bucket_delete", bucket, err)
+	}
+	if isGone(err) {
+		err = clierrors.Wrap(clierrors.CodeAPIError, i18n.T("S3 did not confirm that the bucket is missing.", "S3 не подтвердил отсутствие бакета."),
+			i18n.T("Check the bucket list before retrying.", "Перед повтором проверьте список бакетов."), err)
+	}
+	return errResult(err), true
 }
 
 // s3BucketPreview is the preview of s3_bucket_create. Storage is billed by

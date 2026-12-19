@@ -31,6 +31,12 @@ type vmNetwork struct {
 	SubnetName      string
 	SecurityGroupID string
 	SecurityGroup   string
+	group           *provision.SecurityGroup
+	gateway         string
+	check           NetworkCheck
+	listed          bool
+	rules           []*provision.SGRule
+	rulesErr        error
 }
 
 // ResolveZoneRef is the zone a person or an agent named for a new VM — its
@@ -60,7 +66,7 @@ func ResolveZoneRef(zones []*provision.AvailabilityZone, listErr error, ref stri
 	return zone, err
 }
 
-// resolveNetwork picks a subnet (provision.PickSubnet: the zone's main
+// selectNetwork picks a subnet (provision.PickSubnet: the zone's main
 // subnet, then a routed one) and a security group for the zone: by the
 // zone id the list returns nested (availability_zone.id), else by a name
 // that contains the zone name ("Default_ru.AZ-1", "SSH-access_ru.AZ-1"),
@@ -68,7 +74,7 @@ func ResolveZoneRef(zones []*provision.AvailabilityZone, listErr error, ref stri
 // zone keeps the VM from booting, hence no blind "first one" for groups
 // unless the project has a single candidate. The zone is zoneRef, its UUID
 // or its name (ResolveZoneRef); n.ZoneID is its UUID.
-func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) (vmNetwork, error) {
+func (e *Engine) selectNetwork(ctx context.Context, projectID, zoneRef string) (vmNetwork, error) {
 	n := vmNetwork{ZoneID: zoneRef}
 	zones, err := e.zoneList(ctx)
 	zone, err := ResolveZoneRef(zones, err, zoneRef)
@@ -92,7 +98,8 @@ func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) 
 		n.SubnetID, n.SubnetName = subnets[sn].ID, subnets[sn].Name
 		gateway = subnets[sn].DefaultGateway
 		if subnets[sn].NoDNS() {
-			e.Printer.Warning(subnetNoDNSWarning(subnets[sn].Name))
+			n.check.Subnet, n.check.SubnetNoDNS = n.SubnetName, true
+			e.Printer.Warning(provision.SubnetNoDNSWarning(subnets[sn].Name))
 		}
 	} else {
 		if zoneRef == "" {
@@ -122,7 +129,7 @@ func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) 
 						"Укажите в security_group группу этой зоны или уберите ключ: тогда evo возьмёт группу зоны по умолчанию (SSH-access_<зона>)."))
 			}
 			n.SecurityGroupID, n.SecurityGroup = g.ID, g.Name
-			e.warnGroupRules(ctx, g, gateway)
+			n.group, n.gateway = g, gateway
 			return n, nil
 		}
 		return n, clerrors.New(clerrors.CodeConfigInvalid,
@@ -135,9 +142,9 @@ func (e *Engine) resolveNetwork(ctx context.Context, projectID, zoneRef string) 
 		if others := zoneGroups(sgs, zoneID, n.ZoneName); len(others) > 1 && !provision.IsDefaultGroup(sgs[g], n.ZoneName) {
 			e.Printer.Warning(i18n.Tf("several security groups in zone %s (%s), none is the zone's default group: took %s; deploy opens the compose ports in it. Set security_group in .evo.yaml to choose",
 				"в зоне %s несколько групп безопасности (%s), группы по умолчанию среди них нет: взята %s, в ней deploy откроет порты compose. Выбрать другую — security_group в .evo.yaml",
-				zoneText(n.ZoneName, zoneID), strings.Join(others, ", "), sgs[g].Name))
+				zoneText(n.ZoneName, zoneID), quoted(others), strconv.Quote(sgs[g].Name)))
 		}
-		e.warnGroupRules(ctx, sgs[g], gateway)
+		n.group, n.gateway = sgs[g], gateway
 	} else {
 		return n, NoSecurityGroupError(n.ZoneName, zoneID)
 	}
@@ -240,29 +247,45 @@ func NoSecurityGroupError(zoneName, zoneID string) error {
 // not run. The rules come from the list answer, else from the rules list;
 // when neither can be read, there is no warning. A warning, not a refusal:
 // the group may be meant for it (a bastion, a VPN).
-func (e *Engine) warnGroupRules(ctx context.Context, g *provision.SecurityGroup, gateway string) {
-	rules, err := provision.GroupRules(ctx, e.Cloud, g)
-	if err != nil {
-		return
+func (n *vmNetwork) warnGroupRules(ctx context.Context, e *Engine) {
+	g := n.group
+	rules := g.Rules
+	if len(rules) == 0 {
+		listed, err := n.fullRules(ctx, e.Cloud)
+		if err != nil {
+			return
+		}
+		for _, r := range listed {
+			rules = append(rules, *r)
+		}
 	}
-	gaps := provision.CheckVMGroupRules(rules, gateway)
+	gaps := provision.CheckVMGroupRules(rules, n.gateway)
+	if gaps.NoSSH || gaps.NoSystemEgress {
+		n.check.SecurityGroup, n.check.NoSSHIngress, n.check.NoSystemEgress = g.Name, gaps.NoSSH, gaps.NoSystemEgress
+	}
 	if gaps.NoSSH {
-		e.Printer.Warning(groupNoSSHWarning(g.Name) + i18n.T(" (security_group in .evo.yaml); without SSH deploy cannot install Docker",
-			" (security_group в .evo.yaml); без SSH deploy не установит Docker"))
+		e.Printer.Warning(provision.GroupNoSSHWarning(g.Name))
+		e.Printer.Hint(i18n.T("Choose another group with security_group in .evo.yaml; without SSH deploy cannot install Docker.",
+			"Выбрать другую группу — security_group в .evo.yaml; без SSH deploy не установит Docker."))
 	}
 	if gaps.NoSystemEgress {
-		e.Printer.Warning(groupNoEgressWarning(g.Name))
+		e.Printer.Warning(provision.GroupNoEgressWarning(g.Name))
 	}
 }
 
-func groupNoSSHWarning(name string) string {
-	return i18n.Tf("security group %s has no ingress rule for TCP 22: SSH to the VM will not come up. Add an ingress TCP 22 rule in the Cloud.ru console or choose another group",
-		"в группе безопасности %s нет входящего правила для TCP 22: SSH к ВМ не поднимется. Добавьте входящее правило TCP 22 в консоли Cloud.ru или выберите другую группу", strconv.Quote(name))
-}
-
-func groupNoEgressWarning(name string) string {
-	return i18n.Tf("security group %s does not allow the VM's system egress (the metadata service 169.254.169.254/32 and UDP 67 to the subnet gateway): the VM gets no IP by DHCP and cloud-init does not run. Allow all egress, or these two rules (Cloud.ru docs, security groups, limitations)",
-		"группа безопасности %s не разрешает исходящий системный трафик ВМ (сервис метаданных 169.254.169.254/32 и UDP 67 до шлюза подсети): ВМ не получит IP по DHCP, cloud-init не запустится. Разрешите весь исходящий трафик или эти два правила (документация Cloud.ru, «Группы безопасности», ограничения)", strconv.Quote(name))
+// fullRules keeps a single bounded read (including its error) for this
+// selection. Embedded rules suffice for SSH warnings, not for coverage.
+func (n *vmNetwork) fullRules(ctx context.Context, cloud provision.CloudAPI) ([]*provision.SGRule, error) {
+	if !n.listed {
+		ctx, cancel := context.WithTimeout(ctx, networkCheckTimeout)
+		defer cancel()
+		n.rules, n.rulesErr = cloud.ListSecurityGroupRules(ctx, n.SecurityGroupID)
+		if ctx.Err() != nil {
+			n.rulesErr = ctx.Err()
+		}
+		n.listed = true
+	}
+	return n.rules, n.rulesErr
 }
 
 // NetworkCheck is what the preview of a VM found wrong with the network
@@ -354,13 +377,13 @@ func (c *NetworkCheck) lines() []string {
 	}
 	var out []string
 	if c.SubnetNoDNS {
-		out = append(out, subnetNoDNSWarning(c.Subnet))
+		out = append(out, provision.SubnetNoDNSWarning(c.Subnet))
 	}
 	if c.NoSSHIngress {
-		out = append(out, groupNoSSHWarning(c.SecurityGroup))
+		out = append(out, provision.GroupNoSSHWarning(c.SecurityGroup))
 	}
 	if c.NoSystemEgress {
-		out = append(out, groupNoEgressWarning(c.SecurityGroup))
+		out = append(out, provision.GroupNoEgressWarning(c.SecurityGroup))
 	}
 	return out
 }
@@ -380,15 +403,6 @@ func zoneGroups(sgs []*provision.SecurityGroup, zoneID, zoneName string) []strin
 // inZone: the zone by ID, else by a name containing the zone name.
 func inZone(itemZoneID, name, zoneID, zoneName string) bool {
 	return (itemZoneID != "" && itemZoneID == zoneID) || (zoneName != "" && strings.Contains(name, zoneName))
-}
-
-// subnetNoDNSWarning: a subnet without DNS servers leaves the VM unable to
-// resolve names (docs, troubleshooting «Temporary failure in name
-// resolution»): apt, Docker and image pulls fail. A warning, not a refusal:
-// the user may resolve names otherwise.
-func subnetNoDNSWarning(name string) string {
-	return i18n.Tf("subnet %s has no DNS servers: the VM will not resolve names — Docker and images will not download. Add a DNS server to the subnet in the Cloud.ru console",
-		"в подсети %s не указаны DNS-серверы: ВМ не будет разрешать имена — Docker и образы не скачаются. Добавьте DNS-сервер в настройках подсети в консоли Cloud.ru", strconv.Quote(name))
 }
 
 func zoneText(name, id string) string {
@@ -496,14 +510,17 @@ func (e *Engine) flavorAPIName(ctx context.Context, ref string) (string, error) 
 	return "", flavorNotFound(ref, flavors)
 }
 
-// randomPassword satisfies the image's complexity rules: one of each class,
-// the rest from all of them, crypto/rand throughout.
+// randomPassword satisfies the image's complexity rules: one of each class
+// plus a non-hyphen special char and non-hex letter so no generated password
+// can ever match or appear inside a valid UUID, crypto/rand throughout.
 func randomPassword(n int) string {
 	const (
-		lower   = "abcdefghijkmnpqrstuvwxyz"
-		upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
-		digit   = "23456789"
-		special = "!@#$%_-"
+		lower            = "abcdefghijkmnpqrstuvwxyz"
+		nonHexLower      = "ghijkmnpqrstuvwxyz"
+		upper            = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+		digit            = "23456789"
+		specialNonHyphen = "!@#$%_"
+		special          = specialNonHyphen + "-"
 	)
 	all := lower + upper + digit + special
 	rb := make([]byte, n)
@@ -519,7 +536,9 @@ func randomPassword(n int) string {
 		case 2:
 			set = digit
 		case 3:
-			set = special
+			set = specialNonHyphen
+		case 4:
+			set = nonHexLower
 		}
 		out[i] = set[int(rb[i])%len(set)]
 	}

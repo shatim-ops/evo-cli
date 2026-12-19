@@ -29,7 +29,7 @@ import (
 // the names of the arguments, the resource name, no other value — an
 // answered one removes it, and one that cannot be written goes nowhere.
 func TestGate_IntentOfAConsentedCall(t *testing.T) {
-	r, dir := targetRegistry(t, &goneCloud{})
+	r, dir := targetRegistry(t, &disksCloud{})
 	args := map[string]any{"name": "disk-1", "size": 10, "secret_hint": "s3cr3t-value", "confirmed": true}
 
 	// Cut between the consent and the answer: the intent stays.
@@ -58,8 +58,18 @@ func TestGate_IntentOfAConsentedCall(t *testing.T) {
 
 	// The same tool and name answered later: the cut one is settled, and
 	// the answered call leaves none.
-	h = r.intended(tool, func(context.Context, map[string]any) (string, bool) { return `{"id":"d-1","existing_id":"d-1"}`, false })
-	h(context.Background(), args)
+	h = r.intended(tool, func(ctx context.Context, args map[string]any) (string, bool) {
+		if args["confirmed"] != true {
+			return `{"status":"confirmation_required"}`, true
+		}
+		_ = httpretry.NoteWrite(ctx)
+		return `{"id":"d-1","existing_id":"d-1"}`, false
+	})
+	approveDiskRetry(t, h, args)
+	if reply, bad := h(context.Background(), args); bad || !strings.Contains(reply, "d-1") {
+		t.Fatalf("approved retry: %s", reply)
+	}
+	delete(args, "retry_confirmation")
 	if got := intent.Pending(intent.Dir(dir)); len(got) != 0 {
 		t.Errorf("after an answer: %+v", got)
 	}
@@ -179,8 +189,7 @@ func (c *disksCloud) ListDisks(context.Context, string) ([]map[string]any, error
 // list of what each intent names and closes the one whose outcome it shows
 // — a create whose resource is listed by its name; any other stays, with
 // what the list said. A delete addressed by id is not read in the list of
-// the call's project (R-82): a disk has no read by id evo can close it on,
-// so its record stays until the same delete settles it.
+// the call's project. Without the key in the receipt its delete stays open.
 func TestDoctor_ClosesAnIntentTheListAnswers(t *testing.T) {
 	cloud := &disksCloud{}
 	r, dir := targetRegistryWith(t, cloud, noKey)
@@ -199,7 +208,10 @@ func TestDoctor_ClosesAnIntentTheListAnswers(t *testing.T) {
 	begin(intent.Intent{Tool: "disk_create", Name: "not-yet"})
 	begin(intent.Intent{Tool: "disk_delete", Target: "disk_id=d-gone"})
 	begin(intent.Intent{Tool: "disk_delete", Target: "disk_id=d-still"})
-	cloud.disks = []map[string]any{{"id": "d-made", "name": "made"}, {"id": "d-still", "name": "still"}}
+	cloud.disks = []map[string]any{
+		{"id": "d-made", "name": "made", "status": "available"},
+		{"id": "d-still", "name": "still", "status": "available"},
+	}
 
 	text, _ := r.handlers["doctor"](context.Background(), map[string]any{})
 	left := map[string]bool{}
@@ -211,7 +223,7 @@ func TestDoctor_ClosesAnIntentTheListAnswers(t *testing.T) {
 	}
 	// The record's values are quoted in doctor's words (FB180-2); JSON
 	// escapes the quotes.
-	for _, want := range []string{"the create took effect", `has no \"not-yet\" yet`, "no read by id"} {
+	for _, want := range []string{"the create took effect", `has no \"not-yet\" yet`, "the record or this run names no key"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("doctor does not say %q:\n%s", want, text)
 		}
@@ -318,4 +330,16 @@ func TestDoctor_NamesAForeignRecord(t *testing.T) {
 	if _, err := os.Stat(planted); err != nil {
 		t.Errorf("doctor removed the foreign record: %v", err)
 	}
+}
+
+func approveDiskRetry(t *testing.T, h Handler, args map[string]any) {
+	t.Helper()
+	text, bad := h(context.Background(), args)
+	var m map[string]any
+	_ = json.Unmarshal([]byte(text), &m)
+	cut, _ := m["interrupted"].(map[string]any)
+	if !bad || m["status"] != "confirmation_required" || stringArg(cut, "retry_confirmation") == "" {
+		t.Fatalf("expected the question before another disk create: %s", text)
+	}
+	args["retry_confirmation"] = cut["retry_confirmation"]
 }

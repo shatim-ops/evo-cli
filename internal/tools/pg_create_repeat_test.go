@@ -216,7 +216,7 @@ func TestPgCreate_RepeatsAfterALostAnswerAddNoRecords(t *testing.T) {
 			httpretry.DefaultBase = bare
 			t.Fatalf("%s: the world did not lose the first answer: %s", tool.name, text)
 		}
-		after := len(pendingIntents(root))
+		after := len(r.pendingIntents(root))
 		if after == 0 {
 			t.Fatalf("%s: the cut call left no record: the test would hold nothing", tool.name)
 		}
@@ -224,7 +224,7 @@ func TestPgCreate_RepeatsAfterALostAnswerAddNoRecords(t *testing.T) {
 			callNamed(t, r, tool.name, tool.args)
 		}
 		httpretry.DefaultBase = bare
-		if got := len(pendingIntents(root)); got > after || w.posts != 1 {
+		if got := len(r.pendingIntents(root)); got > after || w.posts != 1 {
 			t.Errorf("%s: records %d after the cut call, %d after three repeats (creates sent %d): the repeats that sent nothing left records", tool.name, after, got, w.posts)
 		}
 	}

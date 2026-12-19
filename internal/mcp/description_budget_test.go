@@ -27,11 +27,7 @@ const toolBudget = 1500
 // 1.7: P13, the shortening of the long descriptions inside D68, with a
 // budget of bytes per description; what P13 does not reach in 1.7 goes on
 // in 1.8).
-var toolsOverBudget = map[string]int{
-	"deploy_plan": 2712,
-	"pg_create":   1674,
-	"provision":   2346,
-}
+var toolsOverBudget = map[string]int{}
 
 // P13 and D68 (release plan 1.7; agent runs of Grok on 1.6.0): D68 moves
 // what the scenario skills knew into the registry, P13 shortens the long
@@ -41,14 +37,50 @@ var toolsOverBudget = map[string]int{
 // that does not fit goes into the card or the built-in skill (D68's
 // invariant of coverage), not into a longer entry.
 func TestToolsList_EachToolWithinItsBudget(t *testing.T) {
+	forEachListMode(t, checkEachToolBudget)
+}
+
+func forEachListMode(t *testing.T, check func(*testing.T, *Server)) {
+	t.Helper()
+	for _, tc := range []struct {
+		name              string
+		bounded, readOnly bool
+	}{
+		{"default", false, false}, {"allow-project", true, false}, {"read-only", false, true}, {"both", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			if tc.bounded {
+				s.SetProjectBound()
+			}
+			if tc.readOnly {
+				s.SetReadOnly()
+			}
+			check(t, s)
+		})
+	}
+}
+
+func checkEachToolBudget(t *testing.T, s *Server) {
+	var largest int
+	var label string
 	var bad []string
 	seen := map[string]bool{}
-	for _, tl := range New(nil, "test").ListTools() {
+	for _, tl := range s.ListTools() {
 		b, err := json.Marshal(tl)
 		if err != nil {
 			t.Fatal(err)
 		}
 		n := len(b)
+		if n > largest {
+			largest, label = n, tl.Name
+		}
+		if tl.Name == "k8s_add_nodepool" {
+			t.Logf("%s: %d bytes", tl.Name, n)
+			if n > 1470 {
+				t.Errorf("%s exceeds 1470 bytes", tl.Name)
+			}
+		}
 		seen[tl.Name] = true
 		ceiling, over := toolsOverBudget[tl.Name]
 		switch {
@@ -67,6 +99,7 @@ func TestToolsList_EachToolWithinItsBudget(t *testing.T) {
 			bad = append(bad, name+": in toolsOverBudget, no such tool in tools/list")
 		}
 	}
+	t.Logf("largest entry: %s (%d bytes)", label, largest)
 	sort.Strings(bad)
 	if len(bad) > 0 {
 		t.Fatal(strings.Join(bad, "\n"))

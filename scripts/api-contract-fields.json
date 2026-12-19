@@ -1244,6 +1244,22 @@
    "type",
    "vpc_id"
   ],
+  "compute GET /api/v1/tasks": [
+   "items[]",
+   "items[].created_time",
+   "items[].entity_id",
+   "items[].entity_name",
+   "items[].entity_type",
+   "items[].id",
+   "items[].modified_time",
+   "items[].name",
+   "items[].status",
+   "items[].user_email",
+   "items[].user_id",
+   "limit",
+   "offset",
+   "total"
+  ],
   "compute GET /api/v1/vms": [
    "items[]",
    "items[].availability_zone",
@@ -2246,6 +2262,32 @@
    "updatedAt",
    "verificationToken"
   ],
+  "dns PATCH /v1/privateZones/{privateZoneId}": [
+   "activeState",
+   "description",
+   "linkedVpcIds[]",
+   "name",
+   "records[]",
+   "records[].createAt",
+   "records[].description",
+   "records[].gslbData",
+   "records[].gslbData.balancingPolicy",
+   "records[].gslbData.links[]",
+   "records[].gslbData.links[].fqdn",
+   "records[].gslbData.links[].isEnabled",
+   "records[].gslbData.links[].priority",
+   "records[].gslbData.links[].weight",
+   "records[].id",
+   "records[].name",
+   "records[].readOnly",
+   "records[].tags[]",
+   "records[].ttl",
+   "records[].type",
+   "records[].updatedAt",
+   "records[].values[]",
+   "records[].wildcard",
+   "tags[]"
+  ],
   "dns POST /v1/privateRecordsSole": [
    "description",
    "gslbData",
@@ -2945,6 +2987,10 @@
    "clusterId",
    "network"
   ],
+  "mk8s POST /v3/clusters/{clusterId}:upgrade": [
+   "clusterId",
+   "version"
+  ],
   "mk8s POST /v3/nodePools": [
    "autoRepair",
    "autoRepair.enabled",
@@ -2980,6 +3026,10 @@
    "updateConfiguration.rollingUpdatePolicy.maxSurge",
    "updateConfiguration.rollingUpdatePolicy.maxUnavailable",
    "updateConfiguration.strategy"
+  ],
+  "mk8s POST /v3/nodePools/{nodePoolId}:upgrade": [
+   "nodePoolId",
+   "version"
   ],
   "monitoring GET /v1/{project_id}/export_metrics": [],
   "monitoring GET /v2/{project_id}/scrape_metrics": [],

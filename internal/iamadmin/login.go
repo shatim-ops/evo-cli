@@ -6,6 +6,7 @@ package iamadmin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -40,7 +41,7 @@ func (c *Client) BulkEvaluate(ctx context.Context, checks []Check) ([]bool, erro
 	}
 	results := items(m, "results")
 	if len(results) != len(checks) {
-		return nil, fmt.Errorf("iam: bulk-evaluate answered %d results to %d checks", len(results), len(checks))
+		return nil, fmt.Errorf(i18n.T("iam: bulk-evaluate answered %d results to %d checks", "iam: bulk-evaluate вернул %d результатов на %d проверок"), len(results), len(checks))
 	}
 	byEcho := map[Check]bool{}
 	for _, r := range results {
@@ -204,7 +205,7 @@ func (c *Client) RoleID(ctx context.Context, customerID, name string) (string, e
 			return id, nil
 		}
 	}
-	return "", fmt.Errorf("iam: no product role %s", name)
+	return "", errors.New(i18n.Tf("iam: no product role %s", "iam: продуктовая роль %s не найдена", name))
 }
 
 // NewKey is an access key just created: its secret is in this answer only.

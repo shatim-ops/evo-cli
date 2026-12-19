@@ -85,7 +85,13 @@ func (c *partiesCloud) AttachFloatingIP(ctx context.Context, fipID, _, ifaceID, 
 	if err := c.write(ctx, ifaceID); err != nil {
 		return nil, err
 	}
-	return &provision.FloatingIP{ID: fipID, IPAddress: "203.0.113.10", State: "in_use"}, nil
+	return &provision.FloatingIP{
+		ID:        fipID,
+		IPAddress: "203.0.113.10",
+		State:     "in_use",
+		VM:        json.RawMessage(`{"id":"` + c.vm() + `"}`),
+		Interface: json.RawMessage(`{"id":"` + ifaceID + `"}`),
+	}, nil
 }
 func (c *partiesCloud) ListSecurityGroups(context.Context, string) ([]*provision.SecurityGroup, error) {
 	id := faultID(partiesSG1)
@@ -107,7 +113,7 @@ func (c *partiesCloud) AddSecurityGroupRule(ctx context.Context, sgID, _ string,
 	if err := c.write(ctx, sgID); err != nil {
 		return nil, err
 	}
-	return &provision.SGRule{ID: faultID(0x61)}, nil
+	return &provision.SGRule{ID: faultID(0x61), State: "created"}, nil
 }
 
 // The name a call resolved moved to another VM or group: the same

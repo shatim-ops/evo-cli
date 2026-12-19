@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Project theme and MCP servers.
+  "theme": "dark",
+  "mcp": {
+    "timeout": {
+      "startup": 30000,
+    },
+    "servers": {
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp", // docs
+      },
+      "evo": {
+        "type": "local",
+        "command": [
+          "evo",
+          "mcp",
+          "--toolsets",
+          "deploy,vm,vpc,disk,image,auth"
+        ]
+      },
+    },
+  },
+}

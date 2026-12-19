@@ -62,7 +62,17 @@ func TestDeploy_RecordsCreatedRuleIDsAndGroup(t *testing.T) {
 // left no group in state, so the re-run never opened them. The group is
 // saved with the first record now, and the re-run opens what is missing.
 func TestDeploy_RerunAfterInterruptOpensPorts(t *testing.T) {
-	cloud := &mockCloudAPI{}
+	cloud := &mockCloudAPI{
+		getVMDetailFn: func(_ context.Context, id string) (*provision.VMDetail, error) {
+			return &provision.VMDetail{
+				ID: id, Name: "test-vm", State: "running",
+				Interfaces: []provision.VMInterface{{
+					ID: "iface-1", IPAddress: "10.0.0.8", Primary: true, State: "created",
+					FloatingIP: &provision.IfaceFloatingIP{IPAddress: "203.0.113.5", State: "in_use"},
+				}},
+			}, nil
+		},
+	}
 	eng, dir := newTestEngine(t, cloud, newMockDeployer())
 	sf := &state.File{Version: 1}
 	sf.UpsertDeployment(state.DeploymentRecord{ID: "vm-1", VMID: "vm-1", VMIP: "203.0.113.5", SSHUser: "user1",
@@ -202,7 +212,7 @@ func TestDestroy_RuleDeleteFailureWarnsAndRetries(t *testing.T) {
 	if err := eng.Destroy(context.Background(), DestroyOptions{DryRun: true}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "delete the rule rule-53 opening port 53/udp in security group sg-1 (left by an earlier destroy)") {
+	if !strings.Contains(out.String(), `delete the rule "rule-53" opening port 53/udp in security group "sg-1" (left by an earlier destroy)`) {
 		t.Errorf("retry preview:\n%s", out.String())
 	}
 

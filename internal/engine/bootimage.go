@@ -7,8 +7,11 @@ package engine
 import (
 	"context"
 	stderrors "errors"
-	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/shatim-ops/evo-cli/internal/config"
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
@@ -30,9 +33,14 @@ func (e *Engine) BootImage(ctx context.Context, projectID string) (*provision.Im
 	case e.Config.ImageID != "":
 		d, err := e.Cloud.GetImage(ctx, e.Config.ImageID)
 		if err != nil {
-			return nil, fmt.Errorf(i18n.T("get image details: %w", "сведения об образе: %w"), err)
+			return nil, clerrors.Prefix(i18n.T("get image details: ", "сведения об образе: "), err)
 		}
-		cat.MarkInProject(ctx, d)
+		if d == nil || d.ID == "" {
+			return nil, images.NotFoundError(e.Config.ImageID)
+		}
+		if err := cat.MarkInProject(ctx, d); err != nil {
+			return nil, err
+		}
 		img = d
 	case e.Config.Image != "":
 		d, err := cat.Get(ctx, e.Config.Image)
@@ -43,7 +51,7 @@ func (e *Engine) BootImage(ctx context.Context, projectID string) (*provision.Im
 	}
 	if img != nil {
 		if img.NotInProject {
-			return nil, images.NotInProjectError(img.Name)
+			return nil, images.NotInProjectError(firstNonEmpty(img.Name, img.ID))
 		}
 		return img, nil
 	}
@@ -123,4 +131,62 @@ func inProjectFile(err error) error {
 		return clerrors.New(clerrors.CodeConfigInvalid, "image_metadata (.evo.yaml): "+ce.Message, ce.Hint)
 	}
 	return err
+}
+
+// CheckUserAuthorizedKeys inspects <dataDir>/user_authorized_keys (or the
+// legacy captain_authorized_keys fallback) inside the active data directory
+// (.evo or legacy .cloudru-vm) without following symlinks and validates every
+// active line with images.ValidateUserAuthorizedKeysContent, refusing legacy
+// ssh-dss (DSA) keys, garbage lines, private key blocks, and malformed entries
+// with CONFIG_INVALID before any IAM/HTTP calls (D134). Missing files,
+// non-regular files (symlinks), blank/comment-only files, and valid modern
+// keys (including with standard authorized_keys options such as no-pty) return
+// nil.
+func CheckUserAuthorizedKeys(stateDir string) error {
+	if strings.TrimSpace(stateDir) == "" {
+		return nil
+	}
+	dir := config.DataDir(stateDir)
+	name := "user_authorized_keys"
+	raw, err := config.ReadFileNoFollow(filepath.Join(dir, name))
+	if os.IsNotExist(err) {
+		name = "captain_authorized_keys"
+		raw, err = config.ReadFileNoFollow(filepath.Join(dir, name))
+	}
+	if err != nil {
+		return nil
+	}
+	return images.ValidateUserAuthorizedKeysContent(filepath.Base(dir)+"/"+name, string(raw))
+}
+
+// fillDeployMetadata applies the shared image_metadata rules for Compose deploy
+// and its pre-consent preview (DeployPreview). Compose supports a single-line
+// or multiline OpenSSH authorized_keys list (blank lines and '#' comments
+// allowed) in declared key fields, preserving the exact value verbatim when
+// valid; every active line is validated by images.ParseOwnerPublicKeyLine
+// (rejecting ssh-dss/DSA, malformed entries, internal CR/NUL bytes, and
+// unknown/malformed authorized_keys options) before consent (D134).
+func (e *Engine) fillDeployMetadata(fields []provision.ImageMetadataField, vmName string, genPassword func() string) (map[string]string, images.Result, error) {
+	imgMeta, filled, err := images.FillMetadata(fields, images.Inputs{
+		PublicKey:   e.SSHPubKey,
+		KeyLater:    true,
+		Hostname:    vmName,
+		Login:       "ubuntu",
+		GenPassword: genPassword,
+		Values:      e.Config.ImageMetadata,
+	})
+	if err != nil {
+		return nil, filled, inProjectFile(err)
+	}
+	for _, f := range fields {
+		if !images.IsKeyMetadataField(f) {
+			continue
+		}
+		if v, ok := e.Config.ImageMetadata[f.Name]; ok {
+			if err := images.ValidateAuthorizedKeysMetadataField(f.Name, v); err != nil {
+				return nil, filled, err
+			}
+		}
+	}
+	return imgMeta, filled, nil
 }

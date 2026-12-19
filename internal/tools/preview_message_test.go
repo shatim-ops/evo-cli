@@ -27,8 +27,8 @@ var gatedPreviewArgs = map[string]func(a map[string]any){
 	"destroy":             func(a map[string]any) { delete(a, "vm_id"); delete(a, "name") }, // the current deployment
 	"image_create":        func(a map[string]any) { delete(a, "image_metadata") },
 	"disk_create":         func(a map[string]any) { delete(a, "attach_to") },
-	"backup_create":       func(a map[string]any) { delete(a, "vm_id") },  // one source: the disk
-	"dns_zone_create":     func(a map[string]any) { delete(a, "vpc_id") }, // a public zone takes no VPC
+	"backup_create":       func(a map[string]any) { delete(a, "vm_id") },                                // one source: the disk
+	"dns_zone_create":     func(a map[string]any) { delete(a, "vpc_id"); a["domain"] = "example.com." }, // a public zone takes no VPC
 	"release_floating_ip": func(a map[string]any) { delete(a, "ip_address") },
 	"tg_create":           func(a map[string]any) { delete(a, "targets") },
 	"vpc_route_create": func(a map[string]any) {
@@ -106,17 +106,17 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 	// flavor, from the catalogue of Managed Kubernetes (D29).
 	"k8s_create": func(t *testing.T) string {
 		_, text, _ := callNamed(t, raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, nil), "k8s_create",
-			map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": "sa-1"})
+			map[string]any{"zone": "ru.AZ-1", "cluster_sa_id": raClusterSA})
 		return text
 	},
 	"k8s_add_nodepool": func(t *testing.T) string {
 		_, text, _ := callNamed(t, raRegistry(t, &raAPI{}, raCloud{subnets: raSubnets()}, nil), "k8s_add_nodepool",
-			map[string]any{"cluster_id": "cl-1", "security_group_id": "sg-1"})
+			map[string]any{"cluster_id": raCluster, "security_group_id": "sg-1"})
 		return text
 	},
 	"provision": func(t *testing.T) string {
 		r, _ := cancelRegistry(t, &productCloud{})
-		_, text, _ := callNamed(t, r, "provision", map[string]any{"name": "web"})
+		_, text, _ := callNamed(t, r, "provision", map[string]any{"name": "web", "image_metadata": map[string]any{"admin_email": "ops@example.test"}})
 		return text
 	},
 	"deploy": func(t *testing.T) string {
@@ -160,6 +160,18 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 		w := &poolWorld{status: poolRunning}
 		w.setCount(2)
 		_, text, _ := scale(t, w, 3, false)
+		return text
+	},
+	"k8s_upgrade": func(t *testing.T) string {
+		r := upgradeRegistry(t, defaultUpgradeWorld())
+		_, text, _ := callNamed(t, r, "k8s_upgrade", map[string]any{"cluster_id": upgradeClusterID, "version": "v1.32.1"})
+		return text
+	},
+	"k8s_nodepool_upgrade": func(t *testing.T) string {
+		w := defaultUpgradeWorld()
+		w.clusterVersion = "v1.32.1"
+		r := upgradeRegistry(t, w)
+		_, text, _ := callNamed(t, r, "k8s_nodepool_upgrade", map[string]any{"nodepool_id": upgradePoolID, "version": "v1.32.1"})
 		return text
 	},
 	// k8s_nodepool_delete reads the pool and the pools of its cluster
@@ -228,7 +240,7 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 	// with no plan file is refused before the gate.
 	"deploy_apply": func(t *testing.T) string {
 		r, dir := faultToolsRegistry(t, &faultCloud{})
-		plan := faultPlan()
+		plan := withOwnerSSHKey(faultPlan())
 		if err := deployplan.Save(dir, plan); err != nil {
 			t.Fatal(err)
 		}
@@ -259,13 +271,13 @@ var gatedPreviewFixtures = map[string]func(t *testing.T) string{
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/versions":
 				_, _ = io.WriteString(w, `{"versions":[{"id":"v17","name":"17"}]}`)
 			case r.Method == http.MethodGet && r.URL.Path == "/v1/specifications":
-				_, _ = io.WriteString(w, `{"specifications":[{"id":"std","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
+				_, _ = io.WriteString(w, `{"specifications":[{"id":"`+pgFakeStd+`","display_name":"std","cpu":2,"memory":4,"deployment_mode":"STANDARD","min_storage_gb":20,"max_hosts":2}]}`)
 			default:
 				http.Error(w, `{"message":"no such path"}`, 404)
 			}
 			return true
 		}}
-		_, text, _ := callNamed(t, apiFakeRegistry(t, f), "pg_create", map[string]any{"name": "web", "specification_id": "std"})
+		_, text, _ := callNamed(t, apiFakeRegistry(t, f), "pg_create", map[string]any{"name": "web", "specification_id": pgFakeStd})
 		return text
 	},
 }
@@ -326,6 +338,8 @@ func TestContract_PreviewMessageHasNoConfirmedHint(t *testing.T) {
 			}
 			rt.body = ""
 			switch tl.Name {
+			case "dns_record_create":
+				rt.body = `{"zones":[{"id":"` + contractID + `","domain":"example.test."}],"records":[]}`
 			case "snat_delete", "lb_create":
 				rt.body = gatedPreviewBody
 			case "stack_apply":

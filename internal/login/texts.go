@@ -78,14 +78,13 @@ func tForAgentNote() string {
 	return i18n.T("Works on its own through the MCP server", "Работает сам через MCP-сервер")
 }
 
-// tRoleNote is the hint of the role in the plan: what it allows, a longer
-// term kept, and the way to revoke. «Any resources of the project» stays
-// the agent's warning, once on the page (conclusion 26.3). For «Мне» the
-// right and the way back are in this hint by the owner's decision of 11.11
-// («Риск», conclusion 100, R-75).
+// tRoleNote is the hint of the role in the plan: what it allows, a longer,
+// unbounded, or unparseable term kept unchanged, and the way to revoke.
+// «Any resources of the project» stays in the agent's warning once on the
+// page; for «Мне» the right and revocation path live in this hint.
 func tRoleNote() string {
-	return i18n.Tf("The role allows deleting project resources and managing service accounts and access keys. If the account already holds it for longer or with no end date, it stays so. To revoke access earlier, sign out of %s on this computer — the key will be deleted. The role is removed in the Cloud.ru console",
-		"Роль дает право удалять ресурсы проекта и управлять сервисными аккаунтами и ключами доступа. Если у аккаунта она уже выдана на дольше или бессрочно, она останется такой. Чтобы отозвать доступ раньше, выйдите из %s на этом компьютере — ключ будет удален. Роль снимается в личном кабинете Cloud.ru",
+	return i18n.Tf("The role allows deleting project resources and managing service accounts and access keys. If the account already holds it for longer, with no end date, or with an expiry date that could not be read, the existing assignment stays unchanged. To revoke access earlier, sign out of %s on this computer — the key will be deleted. The role is removed in the Cloud.ru console",
+		"Роль дает право удалять ресурсы проекта и управлять сервисными аккаунтами и ключами доступа. Если у аккаунта она уже выдана на дольше, бессрочно или ее срок не удалось прочитать, прежнее назначение останется без изменений. Чтобы отозвать доступ раньше, выйдите из %s на этом компьютере — ключ будет удален. Роль снимается в личном кабинете Cloud.ru",
 		product.PageName)
 }
 func tAgentWarnTitle() string {
@@ -144,15 +143,82 @@ func tPlanAccountToChoose() string {
 	return i18n.T(" in the project you choose", " в проекте, который вы выберете")
 }
 
-// tAccountHint: whether the account is new is known only after the page
-// (step 12), so the role «expires in its term», not «with the key»
-// («Риск», conclusion 28.3).
+// tAccountHint: after sign-out the account stays and its role keeps its term
+// (timed or unbounded, without claiming an unbounded role expires).
 func tAccountHint() string {
-	return i18n.Tf("It will be created, or the existing one reused. After you sign out of %s, the account remains and the role expires at the end of its term",
-		"Будет создан или использован уже созданный. После выхода из %s аккаунт останется, а роль истечет в свой срок", product.PageName)
+	return i18n.Tf("It will be created, or the existing one reused. After you sign out of %s, the account remains, and its role keeps its term (or stays with no end date)",
+		"Будет создан или использован уже созданный. После выхода из %s аккаунт останется, а его роль сохранит свой срок (или останется бессрочной)", product.PageName)
 }
+
+// tAccountHintUnbounded is the account hint when the selected project and
+// audience already hold an unbounded role.
+func tAccountHintUnbounded() string {
+	return i18n.Tf("It will be created, or the existing one reused. After you sign out of %s, the account remains, and its role stays active with no end date",
+		"Будет создан или использован уже созданный. После выхода из %s аккаунт останется, а его роль продолжит действовать бессрочно", product.PageName)
+}
+
+// tPlanKey is the new access key's term in the consent plan, shown
+// separately from the shared role's term.
+func tPlanKey(until string) string {
+	return i18n.Tf("New key — until %s; ", "Новый ключ — до %s; ", until)
+}
+
+// tPlanRole is the shared role's term in the consent plan when it follows
+// the chosen key validity.
 func tPlanRole(role, until string) string {
-	return i18n.Tf("Role %s and the access key — until %s", "Роль %s и ключ доступа — до %s", role, until)
+	return i18n.Tf("shared role %s — until %s", "общая роль %s — до %s", role, until)
+}
+
+// tPlanExistingRole is the shared role's actual term in the consent plan
+// when the existing account already holds it for longer than the new key
+// (or with no end date) and this sign-in will not shorten or change it.
+func tPlanExistingRole(role, until string, unbounded bool) string {
+	if unbounded {
+		return i18n.Tf("shared role %s is already valid %s (this sign-in will not change it)",
+			"общая роль %s уже действует %s (этот вход ее не изменит)", role, until)
+	}
+	return i18n.Tf("shared role %s is already valid until %s (this sign-in will not shorten it)",
+		"общая роль %s уже действует до %s (этот вход ее не сократит)", role, until)
+}
+
+// tPlanRoleUnknown is the neutral shared role phrasing in the consent plan
+// when the existing role could not be checked beforehand (403, timeout, read
+// error, or project beyond the preview cap).
+func tPlanRoleUnknown(role string) string {
+	return i18n.Tf("shared role %s — term is unknown now and will be checked when granting access",
+		"общая роль %s — срок пока неизвестен и будет проверен при выдаче доступа", role)
+}
+
+// tPlanRoleUnparseable is the shared role phrasing in the consent plan when an
+// existing active permission has a non-empty expiry date that cannot be parsed
+// as RFC3339: role() will leave it unchanged without sending any write to IAM.
+func tPlanRoleUnparseable(role string) string {
+	return i18n.Tf("shared role %s — existing term will be kept unchanged (expiry date could not be read)",
+		"общая роль %s — прежний срок без изменений (дату окончания не удалось прочитать)", role)
+}
+
+// tPlanRoleFallback is the complete, neutral shared role phrasing shown by
+// default when the browser does not support CSS :has() to specialize the line
+// for the selected project and key term.
+func tPlanRoleFallback(role string) string {
+	return i18n.Tf("shared role %s — current term is checked when granting access (a longer or unbounded role is not shortened)",
+		"общая роль %s — действующий срок проверяется при выдаче доступа (более длинная или бессрочная роль не сокращается)", role)
+}
+
+// tPlanRoleBlocked is the shared role phrasing in the consent plan when an
+// existing shorter role cannot be extended automatically because the shared
+// service account already has other active access keys.
+func tPlanRoleBlocked(role, until string) string {
+	return i18n.Tf("shared role %s — valid until %s (cannot be extended automatically while other active keys exist)",
+		"общая роль %s — действует до %s (автопродление недоступно, пока у аккаунта есть другие активные ключи)", role, until)
+}
+
+// tPlanRoleKeysUnknown is the shared role phrasing in the consent plan when an
+// existing shorter role's expiry is known, but the account's access keys could
+// not be read beforehand so automatic extension cannot be promised.
+func tPlanRoleKeysUnknown(role, until string) string {
+	return i18n.Tf("shared role %s — valid until %s (automatic extension availability will be checked when granting access: could not read access keys)",
+		"общая роль %s — действует до %s (возможность автопродления будет проверена при выдаче доступа: не удалось прочитать список ключей)", role, until)
 }
 
 // tPlanReplace: only when the profile holds a key of evo login, which the
@@ -207,6 +273,18 @@ func tDoneRole(name, role string) string {
 	return i18n.Tf("Role %s — %s", "Роль %s — %s", name, role)
 }
 
+// tDoneRoleKept notes on the result page when the account's shared role was
+// left unchanged by this sign-in. longerDay is true only when the role's
+// formatted calendar date is strictly later than the new key's date.
+func tDoneRoleKept(longerDay bool) string {
+	if longerDay {
+		return i18n.T(" (shared role of the account, longer than the new key — unchanged by this sign-in)",
+			" (общая роль аккаунта, длиннее нового ключа — этим входом не изменена)")
+	}
+	return i18n.T(" (shared role of the account — unchanged by this sign-in)",
+		" (общая роль аккаунта — этим входом не изменена)")
+}
+
 // tDoneKey is the key in its profile; with the previous key deleted, it
 // says so — only the key of evo login the profile held (step 18).
 func tDoneKey(key, profile, until, previous string) string {
@@ -224,6 +302,10 @@ func tQuoted(name string) string { return i18n.Tf("“%s”", "«%s»", name) }
 // unbounded role the account held stays so (A18-26).
 func tUntil(day string) string { return i18n.Tf("until %s", "до %s", day) }
 func tUnbounded() string       { return i18n.T("with no end date", "бессрочно") }
+func tRoleTermUnknown() string {
+	return i18n.T("previous term kept (expiry date could not be read)",
+		"прежний срок сохранен (дату окончания не удалось прочитать)")
+}
 func tRoleTerm(until time.Time, unbounded bool) string {
 	if unbounded {
 		return tUnbounded()
@@ -322,8 +404,8 @@ func tAgentWarnLine(until string) string {
 		return i18n.T("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys",
 			"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи")
 	}
-	return i18n.Tf("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys. The role is granted until %s",
-		"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи. Роль выдается со сроком до %s", until)
+	return i18n.Tf("The agent will get project administrator rights: it can delete any resources of the project, including those not created through evo CMCP, and issue new keys. The key will be valid until %s (the role term may differ if the account already holds a longer role, a role with no end date, or an active assignment whose expiry date could not be read — see the consent page)",
+		"Агент получит права администратора проекта: любые ресурсы проекта, в том числе созданные не через evo CMCP, он может удалять, а также выпускать новые ключи. Ключ будет действовать до %s (срок роли может отличаться, если у аккаунта уже есть более длительная или бессрочная роль либо активное назначение с неразбираемым сроком действия — подробнее на странице согласия)", until)
 }
 func tAgentRevokeLine() string {
 	return i18n.T("To revoke earlier: evo logout deletes the key; the role is removed in the Cloud.ru console",
@@ -372,8 +454,23 @@ func tStepAccount(account string, reused bool) string {
 	}
 	return i18n.Tf("account %s… created", "аккаунт %s… создан", account)
 }
-func tStepRole() string { return i18n.T("role… granted", "роль… выдана") }
-func tStepKey() string  { return i18n.T("key… issued", "ключ… выпущен") }
+func tStepRole(until time.Time, unbounded, unchanged bool) string {
+	if !unchanged {
+		return i18n.T("role… granted", "роль… выдана")
+	}
+	switch {
+	case unbounded:
+		return i18n.T("role… existing role kept unchanged (with no end date)",
+			"роль… существующая сохранена без изменений (бессрочно)")
+	case until.IsZero():
+		return i18n.T("role… existing role kept unchanged (expiry date could not be read)",
+			"роль… существующая сохранена без изменений (срок не распознан)")
+	default:
+		return i18n.Tf("role… existing role kept unchanged (until %s)",
+			"роль… существующая сохранена без изменений (до %s)", day(until))
+	}
+}
+func tStepKey() string { return i18n.T("key… issued", "ключ… выпущен") }
 func tStepKeyCheck() string {
 	return i18n.T("key check… passed", "проверка ключа… пройдена")
 }
@@ -398,15 +495,41 @@ func tPreselectOtherProfile(from, to string) string {
 		"Проект отмечен по профилю evo «%s», а ключ сохранится в профиль «%s»: проверьте, тот ли проект выбран", from, to)
 }
 
-// The result in the terminal (internal/cli): the dates are the role's
-// actual term (conclusion 26.2).
+// The result in the terminal (internal/cli): the dates are the key's and
+// the role's actual terms.
 func TSignedInCLI(keyID, account, project, profile string, until time.Time) string {
-	return i18n.Tf("Access granted: the key %s of %s in the project %s is saved to the profile “%s”, valid until %s",
-		"Доступ выдан: ключ %s аккаунта %s в проекте %s записан в профиль «%s», действует до %s",
+	return i18n.Tf("Access granted: the new key %s of %s in the project %s is saved to the profile “%s”, key valid until %s",
+		"Доступ выдан: новый ключ %s аккаунта %s в проекте %s записан в профиль «%s», срок ключа — до %s",
 		keyID, account, project, profile, day(until))
 }
 func TResultRole(until time.Time, unbounded bool) string {
 	return i18n.Tf("The role “%s” is valid %s", "Роль «%s» действует %s", auth.LoginRoleDisplayName, tRoleTerm(until, unbounded))
+}
+
+// TResultRoleForKey names the shared role's term in the CLI result,
+// distinguishing it from the new key's term and reporting unchanged strictly
+// from whether this sign-in left the existing permission untouched in IAM.
+func TResultRoleForKey(account string, roleUntil time.Time, roleUnbounded bool, keyUntil time.Time, roleKept bool) string {
+	if roleKept && !roleUnbounded && roleUntil.IsZero() {
+		return i18n.Tf("The role “%s” keeps its previous term — expiry date could not be read (shared role of account %s — unchanged by this sign-in)",
+			"Роль «%s» сохранена с прежним сроком — дату окончания не удалось прочитать (общая роль аккаунта %s — этим входом не изменена)",
+			auth.LoginRoleDisplayName, account)
+	}
+	base := TResultRole(roleUntil, roleUnbounded)
+	switch {
+	case !roleKept:
+		return base + i18n.Tf(" (shared role of account %s)",
+			" (общая роль аккаунта %s)", account)
+	case roleUnbounded:
+		return base + i18n.Tf(" (shared role of account %s — unchanged by this sign-in)",
+			" (общая роль аккаунта %s — этим входом не изменена)", account)
+	case roleLaterDay(roleUntil, keyUntil):
+		return base + i18n.Tf(" (shared role of account %s, longer than the new key — unchanged by this sign-in)",
+			" (общая роль аккаунта %s, длиннее нового ключа — этим входом не изменена)", account)
+	default:
+		return base + i18n.Tf(" (shared role of account %s — unchanged by this sign-in)",
+			" (общая роль аккаунта %s — этим входом не изменена)", account)
+	}
 }
 func TResultReused(account, previousKey string) string {
 	if previousKey == "" {
@@ -520,12 +643,79 @@ func listed(what []string) string {
 	}
 	return strings.Join(what, ", ")
 }
-func eNotCompleteHint(left bool, next string) string {
+func eNotCompleteHint(left bool, next string, mixed ...[]string) string {
+	if len(mixed) == 4 {
+		cleanup, unverified, unrestored, kept := mixed[0], mixed[1], mixed[2], mixed[3]
+		var parts []string
+		if len(cleanup) > 0 {
+			parts = append(parts, i18n.Tf("Delete only what failed to clean up in the Cloud.ru console under “Service accounts”: %s.",
+				"Удалите вручную только неубранное в личном кабинете Cloud.ru в разделе «Сервисные аккаунты»: %s.", listed(cleanup)))
+		}
+		if len(kept) > 0 {
+			parts = append(parts, i18n.Tf("Do not delete or shorten what was kept: %s.",
+				"Не удаляйте и не сокращайте сохраненное: %s.", listed(kept)))
+		}
+		if len(unverified) > 0 {
+			parts = append(parts, i18n.Tf("Do not blindly change what could not be verified: %s — check the role term and active access keys of the account in the Cloud.ru console first.",
+				"Не меняйте вслепую непроверенное: %s — сначала проверьте срок роли и активные ключи аккаунта в личном кабинете Cloud.ru.", listed(unverified)))
+		}
+		if len(unrestored) > 0 {
+			parts = append(parts, i18n.Tf("Do not delete the existing role when rollback was not confirmed: %s — check the actual role term and active access keys of the account in the Cloud.ru console, then decide whether to return the role to its previous date.",
+				"Не удаляйте существующую роль, если откат не подтвержден: %s — проверьте фактический срок роли и активные ключи аккаунта в личном кабинете Cloud.ru, затем решите, нужно ли вернуть прежнюю дату.", listed(unrestored)))
+		}
+		if next != "" {
+			parts = append(parts, next)
+		}
+		return strings.Join(parts, " ")
+	}
 	if left {
 		return i18n.T("Delete what was left behind in the Cloud.ru console under “Service accounts” and run evo login again.",
 			"Удалите оставшееся в личном кабинете Cloud.ru в разделе «Сервисные аккаунты» и повторите evo login.")
 	}
 	return tNothingLeft() + " " + next
+}
+func eNotCompleteKeptHint(next string) string {
+	base := i18n.T("The role term was kept so another key or a newer change is not disrupted. Review the account in the Cloud.ru console under “Service accounts” if needed.",
+		"Срок роли сохранен, чтобы не нарушить работу другого ключа или более позднего изменения. При необходимости проверьте аккаунт в личном кабинете Cloud.ru в разделе «Сервисные аккаунты».")
+	if next == "" {
+		return base
+	}
+	return base + " " + next
+}
+func eNotCompleteUnverifiedHint(next string) string {
+	base := i18n.T("The role term state in IAM could not be verified, so the role rollback was not performed. Check the role term and active access keys of the account in the Cloud.ru console under “Service accounts” before changing the role manually.",
+		"Состояние срока роли в IAM не удалось проверить, поэтому откат срока роли не выполнялся. Проверьте срок роли и активные ключи аккаунта в личном кабинете Cloud.ru в разделе «Сервисные аккаунты», прежде чем менять роль вручную.")
+	if next == "" {
+		return base
+	}
+	return base + " " + next
+}
+func eNotCompleteUnrestoredHint(next string) string {
+	base := i18n.T("Restoring the existing role term in IAM was not confirmed. Check the actual role term and active access keys of the account in the Cloud.ru console under “Service accounts”, then decide whether to return the role to its previous date.",
+		"Восстановление срока существующей роли в IAM не подтверждено. Проверьте фактический срок роли и активные ключи аккаунта в личном кабинете Cloud.ru в разделе «Сервисные аккаунты», затем решите, нужно ли вернуть прежнюю дату.")
+	if next == "" {
+		return base
+	}
+	return base + " " + next
+}
+
+// rollbackHint returns an operator-safe hint for what rollback left behind,
+// shared by CLI/JSON hints and the browser error page so a kept, unverified,
+// or unrestored existing role is never lumped into a blanket "delete what was
+// left behind".
+func rollbackHint(cleanup, unverified, unrestored, kept []string, next string) string {
+	switch {
+	case len(cleanup) > 0 && len(kept) == 0 && len(unverified) == 0 && len(unrestored) == 0:
+		return eNotCompleteHint(true, next)
+	case len(cleanup) == 0 && len(unverified) == 0 && len(unrestored) == 0 && len(kept) > 0:
+		return eNotCompleteKeptHint(next)
+	case len(cleanup) == 0 && len(unverified) > 0 && len(unrestored) == 0 && len(kept) == 0:
+		return eNotCompleteUnverifiedHint(next)
+	case len(cleanup) == 0 && len(unverified) == 0 && len(unrestored) > 0 && len(kept) == 0:
+		return eNotCompleteUnrestoredHint(next)
+	default:
+		return eNotCompleteHint(true, next, cleanup, unverified, unrestored, kept)
+	}
 }
 func tNothingLeft() string {
 	return i18n.T("Nothing was left behind.", "Ничего не осталось.")
@@ -538,6 +728,37 @@ func eNotCreatedAccount() string {
 }
 func eNotGrantedRole() string {
 	return i18n.Tf("Cloud.ru did not grant the role “%s”", "Cloud.ru не выдал роль «%s»", auth.LoginRoleDisplayName)
+}
+func eCustomerIDRequired(role string) string {
+	return i18n.Tf("organization ID is required to match product role %s", "для проверки продуктовой роли %s нужен идентификатор организации", role)
+}
+func eRoleIdentityUnconfirmed(role string) string {
+	return i18n.Tf("IAM did not confirm the product role ID for “%s”; nothing was changed",
+		"IAM не подтвердил идентификатор продуктовой роли «%s»; роль не изменена", role)
+}
+func eRoleIdentityUnconfirmedHint() string {
+	return i18n.T("Check the service account's roles manually in the Cloud.ru console (“Service accounts”) so a custom role with the same name is not mistaken for the product role, then run evo login again.",
+		"Проверьте роли сервисного аккаунта вручную в личном кабинете Cloud.ru («Сервисные аккаунты»), чтобы не перепутать пользовательскую роль с продуктовой, затем повторите evo login.")
+}
+func eSharedRoleOtherKeys(role, account string) string {
+	return i18n.Tf("cannot automatically extend shared role “%s” of account %s: the account already has other active access keys, so a safe rollback is not possible; nothing was changed",
+		"нельзя автоматически продлить общую роль «%s» аккаунта %s: у аккаунта уже есть другие активные ключи доступа, поэтому безопасный откат невозможен; роль не изменена", role, account)
+}
+func eSharedRoleKeysCheckFailed(role, account string, err error) string {
+	return i18n.Tf("cannot safely extend shared role “%s” of account %s: could not read its access keys (%v); nothing was changed",
+		"нельзя безопасно продлить общую роль «%s» аккаунта %s: не удалось прочитать список ключей доступа (%v); роль не изменена", role, account, err)
+}
+func eSharedRoleExtendHint(until time.Time) string {
+	return i18n.Tf("Extend the role manually in the Cloud.ru console (“Service accounts”) or choose a key validity no longer than the current role term (until %s), then run evo login again.",
+		"Продлите роль вручную в личном кабинете Cloud.ru («Сервисные аккаунты») или выберите срок ключа не больше текущего срока роли (до %s), затем повторите evo login.", day(until))
+}
+func eConsentPlanChanged() string {
+	return i18n.T("the access plan changed after the consent page was shown (the role state or key expiry date changed); nothing was changed",
+		"план доступа изменился после показа страницы согласия (изменилось состояние роли или дата окончания ключа); ничего не изменено")
+}
+func eConsentPlanChangedHint() string {
+	return i18n.T("Run evo login again to review the updated access plan before granting access.",
+		"Повторите evo login, чтобы увидеть обновленный план доступа перед выдачей.")
 }
 func eNotIssuedKey() string {
 	return i18n.T("Cloud.ru did not issue the access key", "Cloud.ru не выдал ключ доступа")
@@ -747,6 +968,18 @@ func tUndoRole() string { return i18n.T("the account's role", "роль акка
 func tUndoRoleTerm() string {
 	return i18n.T("the term of the account's role", "срок роли аккаунта")
 }
+func tUndoRoleTermKept() string {
+	return i18n.T("the term of the account's role was kept (another key or a newer change appeared)",
+		"срок роли аккаунта сохранен (появился другой ключ или более позднее изменение)")
+}
+func tUndoRoleTermUnchecked() string {
+	return i18n.T("the term of the account's role was not verified (could not check state in IAM, rollback not performed)",
+		"срок роли аккаунта не проверен (не удалось проверить состояние в IAM, откат не выполнен)")
+}
+func tUndoRoleTermNotRestored() string {
+	return i18n.T("restoring the term of the account's role was not confirmed (IAM did not confirm returning to the previous date)",
+		"восстановление срока роли аккаунта не подтверждено (IAM не подтвердил возврат к прежней дате)")
+}
 
 // 6. evo agent setup about a key of evo login.
 func TAgentKeyWarning(profile string) string {
@@ -853,8 +1086,10 @@ terminal asks nothing: the choice is made on the page. Access is
 granted only by the “Grant access” button on the page; there is no --yes
 flag. With your rights, evo creates a service account or reuses the
 existing one, grants it the role “Project administrator” until the key
-expires (a longer or unbounded role the account holds stays so, and the
-result names its term), creates the key and saves it to the profile. The role allows
+expires (if the account already holds it for longer, with no end date, or
+with an expiry date that could not be read, the existing assignment stays
+unchanged and the result names its term), creates the key and saves it to
+the profile. The role allows
 deleting any resources of the project and managing service accounts and
 keys. The previous key evo login created for this profile is deleted. Your
 tokens stay in memory only; the key's secret is never shown. A refusal
@@ -866,8 +1101,9 @@ container. To undo: evo logout.`, `Войти в Cloud.ru через брауз�
 ничего не спрашивает: выбор делается на странице. Доступ выдается только кнопкой «Выдать доступ»
 на странице, флага --yes нет. С вашими правами evo создает сервисный
 аккаунт или использует уже созданный, выдает ему роль «Администратор
-проекта» до конца срока ключа (если у аккаунта роль уже на дольше или
-бессрочно, она остается такой, срок называет итог), создает ключ и
+проекта» до конца срока ключа (если у аккаунта роль уже на дольше,
+бессрочно или ее срок не удалось прочитать, прежнее назначение
+сохраняется без изменений, а итог называет его срок), создает ключ и
 записывает его в профиль.
 Роль дает право удалять любые ресурсы проекта и управлять сервисными
 аккаунтами и ключами. Прежний ключ evo login для этого профиля удаляется.

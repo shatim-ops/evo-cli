@@ -49,5 +49,6 @@ type Project struct {
 	UDPPorts  []int     // public UDP host ports, deduplicated and sorted
 	Resources Resources // aggregated across all services
 	Hash      string    // SHA-256 of raw file content
+	Raw       []byte    // exact raw bytes from which Hash, Services and Ports were parsed
 	Warnings  []string  // ports whose host side is not known before 'up'
 }

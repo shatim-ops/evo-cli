@@ -42,8 +42,9 @@ type Addon struct {
 	// Categories are Russian words of the console ("Сети", "Мониторинг").
 	Categories []string `json:"categories,omitempty"`
 	// IsBillable is the catalogue's flag; the server-side filter on it does
-	// not match it (api-probe #5), so callers filter themselves.
-	IsBillable bool   `json:"isBillable"`
+	// not match it (api-probe #5), so callers filter themselves. Nil when
+	// omitted by the API (optional in GET /v3/addons, no default).
+	IsBillable *bool  `json:"isBillable,omitempty"`
 	CreatedAt  string `json:"createdAt,omitempty"`
 	UpdatedAt  string `json:"updatedAt,omitempty"`
 }
@@ -80,7 +81,7 @@ func (n *flexInt) UnmarshalJSON(b []byte) error {
 	}
 	v, err := strconv.Atoi(s)
 	if err != nil {
-		return fmt.Errorf("readyWorkers: %q is not an integer", s)
+		return fmt.Errorf(i18n.T("readyWorkers: %q is not an integer", "readyWorkers: %q не является целым числом"), s)
 	}
 	*n = flexInt(v)
 	return nil
@@ -181,7 +182,7 @@ func (c *Client) walk(ctx context.Context, path string, query func() url.Values,
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(st, data, token != "", apiError); err != nil {
+		if err := pager.PageStatus(st, data, token != "", c.apiError); err != nil {
 			return "", err
 		}
 		return page(data)
@@ -238,7 +239,7 @@ func (c *Client) CreateClusterAddon(ctx context.Context, req CreateClusterAddonR
 		return nil, err
 	}
 	if st != 200 {
-		return nil, apiError(st, data)
+		return nil, c.apiError(st, data)
 	}
 	var r struct {
 		ID         string          `json:"id"`
@@ -262,17 +263,22 @@ func (c *Client) CreateClusterAddon(ctx context.Context, req CreateClusterAddonR
 	if r.ID == "" && r.ResourceID == "" {
 		// Nothing to follow: not "installing" without a single identifier.
 		// The POST answered 2xx, so the install may have started: say so
-		// before a retry, and keep the API's own error text.
-		msg := "unexpected answer of POST /v3/clusterAddons: no operation or addon id"
+		// before a retry, and keep a sanitized error diagnostic.
+		msg := i18n.T("unexpected answer of POST /v3/clusterAddons: no operation or addon id",
+			"неожиданный ответ POST /v3/clusterAddons: нет ID операции или дополнения")
 		if len(r.Error) > 0 && string(r.Error) != "null" {
-			msg += ": " + string(r.Error)
+			if detail := c.sanitizeErrorPayload(r.Error); detail != "" {
+				msg += ": " + detail
+			}
 		}
-		return nil, fmt.Errorf("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying", msg)
+		return nil, fmt.Errorf(i18n.T("%s; the install may have started — check the addons of the cluster in the Cloud.ru console before retrying",
+			"%s; установка могла начаться — проверьте дополнения кластера в консоли Cloud.ru перед повтором"), msg)
 	}
 	if r.Done != nil || r.ResourceID != "" || (r.Status == "" && r.ClusterID == "" && r.AppVersion == "" && r.Name == "") {
 		res := &ClusterAddonResult{OperationID: r.ID, ID: r.ResourceID, Done: r.Done != nil && *r.Done}
 		if len(r.Error) > 0 && string(r.Error) != "null" {
-			return res, fmt.Errorf("mk8s operation %s failed: %s", r.ID, r.Error)
+			detail := c.sanitizeErrorPayload(r.Error)
+			return res, fmt.Errorf(i18n.T("mk8s operation %s failed: %s", "операция mk8s %s завершилась ошибкой: %s"), strconv.Quote(r.ID), detail)
 		}
 		return res, nil
 	}
@@ -287,16 +293,11 @@ func (c *Client) ListClusterAddons(ctx context.Context, clusterID string) ([]map
 	var out []map[string]any
 	var progress pager.ItemProgress
 	err := c.pages(ctx, "/v3/clusterAddons", url.Values{"clusterId": {clusterID}}, func(data []byte) (string, error) {
-		page, next, err := pager.ObjectPage[map[string]any](data, "clusterAddons", "nextPageToken")
+		// Both response field names are used by this endpoint, never simultaneously.
+		page, next, err := pager.ObjectPage[map[string]any](data, "clusterAddons", "nextPageToken", pager.PageFields{Items: "items"})
 		if err != nil {
 			return "", err
 		}
-		// Both response field names are used by this endpoint.
-		items, _, err := pager.ObjectPage[map[string]any](data, "items", "")
-		if err != nil {
-			return "", err
-		}
-		page = append(page, items...)
 		if err := pager.CheckProgress(&progress, page, next, func(a map[string]any) string { name, _ := a["addonName"].(string); return name }); err != nil {
 			return "", err
 		}

@@ -17,8 +17,10 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/history"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/intent"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 )
 
 // The bounds of an answer of history (the ТЗ of the journal, §0, 6): the
@@ -86,7 +88,9 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		}
 	}
 	project := stringArg(args, "project_id")
-	allowed := map[string]bool{}
+	if s.projectBound {
+		project = projectscope.Canonical(project)
+	}
 	if project != "" {
 		// An unbound local journal is readable without a cloud profile. On a
 		// bound server the factory must finish the project check successfully.
@@ -94,43 +98,48 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		if err != nil && (s.projectBound || stderrors.Is(err, ErrProjectNotAllowed)) {
 			return failed(ctx, err, nil), true
 		}
-		allowed[project] = err == nil
 	}
 
-	var j history.Journal
+	var pending []intent.Intent
+	if isDryRun(ctx) {
+		pending = s.pendingIntentsReadOnly(root)
+	} else {
+		pending = s.pendingIntents(root)
+	}
+	check := boolArg(args, "check", false)
+	var j, projectless history.Journal
+	shown := func(p string) bool { return project == "" || p == project }
 	for _, dir := range intent.Dirs(root) {
 		part, err := history.ReadAll(history.DirOf(dir), s.historyCheck)
 		if err != nil {
+			if s.projectBound {
+				err = clierrors.New(clierrors.CodeConfigInvalid, i18n.T("could not read the journal of changes", "не удалось прочитать журнал изменений"), i18n.T("Ask the operator to check the journal directory.", "Попросите оператора проверить каталог журнала."))
+			}
 			return failed(ctx, err, nil), true
 		}
-		j.Lines, j.Skipped = append(j.Lines, part.Lines...), j.Skipped+part.Skipped
-	}
-	sort.SliceStable(j.Lines, func(a, b int) bool { return j.Lines[a].Time < j.Lines[b].Time })
-
-	hidden := map[string]bool{}
-	shown := func(l history.Line) bool {
-		if project != "" && l.ProjectID != project {
-			return false
+		if check {
+			recoverDiskJournalKeys(part.Lines, pending, dir)
 		}
 		if !s.projectBound {
-			return true
+			j.Lines = append(j.Lines, part.Lines...)
+			j.Skipped += part.Skipped
+			continue
 		}
-		if l.ProjectID == "" {
-			hidden[l.IntentID] = true
-			return false
+		for _, l := range part.Lines {
+			l.ProjectID = projectscope.Canonical(l.ProjectID)
+			if l.ProjectID == "" && project == "" {
+				projectless.Lines = append(projectless.Lines, l)
+				continue
+			}
+			if shown(l.ProjectID) && s.admitRecordProject(l.ProjectID) {
+				j.Lines = append(j.Lines, l)
+			}
 		}
-		ok, seen := allowed[l.ProjectID]
-		if !seen {
-			_, err := s.newEngine(map[string]any{"ProjectID": l.ProjectID})
-			ok = err == nil
-			allowed[l.ProjectID] = ok
-		}
-		return ok
 	}
-
+	sort.SliceStable(j.Lines, func(a, b int) bool { return j.Lines[a].Time < j.Lines[b].Time })
 	lines := []historyLine{}
 	for _, l := range j.Since(since) {
-		if shown(l) {
+		if shown(l.ProjectID) {
 			lines = append(lines, s.historyLineOf(l))
 		}
 	}
@@ -139,38 +148,73 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		lines = lines[len(lines)-historyMax:]
 	}
 
-	written := map[string]bool{}
-	for _, l := range j.Lines {
-		written[l.IntentID] = true
-	}
-	live := history.Live(j.Lines)
-	// A record of an intent with no line: a call killed before its end
-	// wrote one. Its outcome is not known.
-	for _, in := range pendingIntents(root) {
-		if !written[in.ID] {
-			live = append(live, history.Line{Time: in.StartedAt.UTC().Format(time.RFC3339), Tool: in.Tool, Surface: in.Surface, Key: in.Key,
-				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: resourceKind(in.Tool),
-				Outcome: history.Unknown, IntentID: in.ID})
+	type receipt struct{ id, project string }
+	keyOf := func(id, p string) receipt {
+		if !s.projectBound {
+			p = ""
 		}
+		return receipt{id, p}
+	}
+	written := map[receipt]bool{}
+	for _, l := range j.Lines {
+		written[keyOf(l.IntentID, l.ProjectID)] = true
+	}
+	var live []history.Line
+	if s.projectBound {
+		live = history.LiveByProject(j.Lines)
+	} else {
+		live = history.Live(j.Lines)
+	}
+	for _, in := range pending {
+		if s.projectBound {
+			if in.OpenedHere() {
+				continue
+			}
+			in.ProjectID = projectscope.Canonical(in.ProjectID)
+		}
+		if !written[keyOf(in.ID, in.ProjectID)] && shown(in.ProjectID) {
+			live = append(live, history.Line{Time: in.StartedAt.UTC().Format(time.RFC3339), Tool: in.Tool, Surface: in.Surface, Key: in.Key,
+				ProjectID: in.ProjectID, Zone: in.Zone, Name: in.Name, Target: in.Target, Kind: resourceKind(in.Tool), Outcome: history.Unknown, IntentID: in.ID})
+			if s.projectBound {
+				written[keyOf(in.ID, in.ProjectID)] = true
+			}
+		}
+	}
+	if s.projectBound {
+		sort.SliceStable(live, func(a, b int) bool { return live[a].Time < live[b].Time })
 	}
 	var checked *historyChecked
 	results := map[int]string{}
-	if boolArg(args, "check", false) {
-		// Older pg_delete lines kept the cluster_id alias only in the target.
+	if check {
+		// An interrupted delete can keep the requested UUID only in its target.
 		for i, l := range live {
-			if l.Tool == "pg_delete" && l.Format == history.Format && l.ResourceID == "" && l.Outcome == history.Unknown {
-				if id, ok := strings.CutPrefix(l.Target, "cluster_id="); ok && isUUID(id) {
-					live[i].ResourceID = id
-				}
+			if l.Format != history.Format || l.ResourceID != "" || l.Outcome != history.Unknown {
+				continue
+			}
+			d, disk := diskDeletion(l.Tool)
+			var arg string
+			switch {
+			case l.Tool == "pg_delete":
+				arg = "cluster_id="
+			case disk:
+				arg = d.arg + "="
+			default:
+				continue
+			}
+			if id, ok := strings.CutPrefix(l.Target, arg); ok && isUUID(id) {
+				live[i].ResourceID = id
 			}
 		}
-		eng, err := s.engineOfCall(args)
-		if err != nil {
-			return failed(ctx, err, nil), true
+		var eng *engine.Engine
+		if !s.projectBound {
+			eng, err = s.engineOfCall(args)
+			if err != nil {
+				return failed(ctx, err, nil), true
+			}
 		}
 		var visible []int
 		for i, l := range live {
-			if shown(l) {
+			if shown(l.ProjectID) {
 				visible = append(visible, i)
 			}
 		}
@@ -178,7 +222,7 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	}
 	liveLines := []historyLine{}
 	for i, l := range live {
-		if shown(l) && results[i] != checkGone {
+		if shown(l.ProjectID) && results[i] != checkGone {
 			hl := s.historyLineOf(l)
 			hl.CheckResult = results[i]
 			liveLines = append(liveLines, hl)
@@ -189,8 +233,15 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		liveLines = liveLines[len(liveLines)-historyMax:]
 	}
 
+	journalOf := filepath.Base(root)
+	if s.projectBound {
+		journalOf = filepath.Base(strings.ReplaceAll(root, `\`, "/"))
+		if journalOf == string(filepath.Separator) || strings.HasSuffix(journalOf, ":") {
+			journalOf = "state"
+		}
+	}
 	ans := map[string]any{
-		"journal_of": filepath.Base(root),
+		"journal_of": journalOf,
 		"since":      since.UTC().Format(time.RFC3339),
 		"lines":      lines,
 		"live":       liveLines,
@@ -208,11 +259,32 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 	}
 	// The lines of that day and before were pruned by age or size: what
 	// is live of them is kept, the rest is gone (history.Prune).
-	if day := history.RetiredThrough(history.DirOf(intent.Dir(root))); day != "" {
-		ans["retired_through"] = day
-	}
-	if len(hidden) > 0 {
-		ans["hidden_without_project"] = len(hidden)
+	if !s.projectBound {
+		if day := history.RetiredThrough(history.DirOf(intent.Dir(root))); day != "" {
+			ans["retired_through"] = day
+		}
+	} else if project == "" {
+		hidden := map[string]bool{}
+		for _, l := range projectless.Since(since) {
+			hidden[l.IntentID] = true
+		}
+		for _, l := range history.Live(projectless.Lines) {
+			hidden[l.IntentID] = true
+		}
+		recorded := map[string]bool{}
+		for _, l := range projectless.Lines {
+			recorded[l.IntentID] = true
+		}
+		for _, dir := range intent.Dirs(root) {
+			for _, id := range intent.ProjectlessIDs(dir) {
+				if !recorded[id] {
+					hidden[id] = true
+				}
+			}
+		}
+		if len(hidden) > 0 {
+			ans["hidden_without_project"] = len(hidden)
+		}
 	}
 	if checked != nil {
 		ans["checked"] = checked
@@ -224,7 +296,7 @@ func (s *Registry) handleHistory(ctx context.Context, args map[string]any) (stri
 		}
 		ans["would_close"] = would
 		ans["check_note"] = i18n.T("would_close: a read by id, with the key that sent the call, answers «not found»: the resource was removed, or this key no longer sees it — the platform does not tell which. A matching PostgreSQL or Redis card in ERASED or DELETED is omitted from checked live. history writes nothing: the lines stay live in the journal until evo deletes the resource. check_result tells why a live line was not read.",
-			"would_close — чтение по id ключом, которым отправлен вызов, отвечает «не найдено»: ресурс удалён или этот ключ его больше не видит, — какое из двух, платформа не говорит. Кластер PostgreSQL или Redis с совпадающим ID в ERASED или DELETED исключён из проверенного live. history ничего не пишет: в журнале строки остаются живыми, пока ресурс не удалён через evo. check_result — почему живая строка не прочитана.")
+			"would_close — чтение по ID ключом, которым отправлен вызов, отвечает «не найдено»: ресурс удалён или этот ключ его больше не видит, — какое из двух, платформа не говорит. После проверки кластер PostgreSQL или Redis с совпадающим ID в ERASED или DELETED исключён из корневого массива live. `history` ничего не пишет: в журнале строки остаются живыми, пока ресурс не удалён через evo. check_result — почему живая строка не прочитана.")
 	}
 	return toJSON(ans), false
 }
@@ -242,7 +314,7 @@ func (s *Registry) historyCheck(l history.Line) bool {
 // historyLineOf is l as history answers it, with the read that tells an
 // outcome not known.
 func (s *Registry) historyLineOf(l history.Line) historyLine {
-	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: l.Name,
+	out := historyLine{Time: l.Time, Tool: l.Tool, Surface: l.Surface, ProjectID: l.ProjectID, Zone: l.Zone, Name: displayIntentName(l.Tool, l.Name),
 		Target: l.Target, Kind: l.Kind, Parent: l.Parent, ResourceID: l.ResourceID, Outcome: l.Outcome, Reason: l.Reason, OperationID: l.OperationID,
 		IntentID: l.IntentID, JobID: l.JobID}
 	if l.Outcome == history.Unknown && l.Tool != "login" {
@@ -312,14 +384,15 @@ type historyChecked struct {
 // this run, and tells what it found (the ТЗ of the journal, У7; «Риск»,
 // conclusion 315). It writes nothing: a line the read does not see is
 // would_close. The cloud is only read.
-func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible []int, eng *engine.Engine) (*historyChecked, map[int]string) {
-	cur := eng.Maker()
-	redis := redisHistoryRead{}
+func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible []int, defaultEngine *engine.Engine) (*historyChecked, map[int]string) {
+	type redisScope struct{ project, account, key string }
+	redisLists := map[redisScope]*redisHistoryRead{}
+	engines := map[string]*engine.Engine{}
 	out := &historyChecked{NotChecked: map[string]int{}}
 	results := map[int]string{}
-	type identity struct{ project, kind, parent, id, key, account string }
+	type identity struct{ project, kind, parent, id, key, account, fingerprint string }
 	resource := func(l history.Line) identity {
-		k := identity{project: l.ProjectID, kind: l.Kind, parent: l.Parent, id: l.ResourceID}
+		k := identity{project: l.ProjectID, kind: l.Kind, parent: l.Parent, id: l.ResourceID, fingerprint: l.KeyFingerprint}
 		if l.Key != nil {
 			k.key, k.account = l.Key.KeyID, l.Key.ServiceAccountID
 		}
@@ -332,17 +405,33 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		}
 	}
 	fresh := clock.Now().Add(-madeListGrace)
+	cardBudget := historyCheckMax
 	for _, i := range visible {
 		l := live[i]
+		eng := defaultEngine
+		if s.projectBound {
+			var known bool
+			if eng, known = engines[l.ProjectID]; !known {
+				eng, _ = s.engineForRecord(l.ProjectID)
+				engines[l.ProjectID] = eng
+			}
+			if eng == nil {
+				results[i] = checkReadFailed
+				out.NotChecked[checkReadFailed]++
+				continue
+			}
+		}
+		cur := eng.Maker()
 		at, _ := time.Parse(time.RFC3339, l.Time)
 		k := cardOf(l.Tool)
+		_, diskDelete := diskDeletion(l.Tool)
 		why := ""
 		switch {
 		case l.Tool == "destroy" && l.Outcome == history.Unknown && l.ResourceID != "":
 			why = "cleanup_unconfirmed"
 		case !historyIDReadable(l):
 			why = checkNotByID
-		case l.ProjectID == "" && !((l.Tool == "pg_delete" || l.Tool == "redis_delete") && !s.projectBound):
+		case l.ProjectID == "" && !((l.Tool == "pg_delete" || l.Tool == "redis_delete" || diskDelete) && !s.projectBound):
 			why = checkNoProject
 		case l.Parent != "":
 			why = checkInParent
@@ -355,9 +444,10 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 		case at.After(fresh):
 			why = checkTooNew
 		case k != kindRedis:
-			why = map[readSkip]string{readNoCard: checkNoRead, readOtherKey: checkOtherKey, readNoKey: checkNoKey}[readSkipOf(k, l.Key, cur)]
+			why = map[readSkip]string{readNoCard: checkNoRead, readOtherKey: checkOtherKey, readNoKey: checkNoKey, readNoKeyProof: checkNoKey}[readSkipOf(k, l.Key, l.KeyFingerprint, eng)]
 		}
-		if why == "" && out.Read+redis.pages >= historyCheckMax {
+		remaining := cardBudget
+		if why == "" && remaining <= 0 {
 			why = checkOverBudget
 		}
 		if why != "" {
@@ -365,32 +455,71 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 			out.NotChecked[why]++
 			continue
 		}
-		out.Read++
 		terminalCluster := k == kindPG || k == kindRedis
 		var m map[string]any
 		var notSeen bool
 		var err error
-		if k == kindRedis {
-			m, notSeen, err = redis.card(ctx, eng, l, historyCheckMax-out.Read-redis.pages)
-		} else {
-			m, notSeen, _, err = s.readByID(ctx, k, l.ResourceID, l.Key, cur)
+		var reads int
+		switch k {
+		case kindPG:
+			m, reads, err = readPGHistoryCard(ctx, eng, l.ResourceID, remaining)
+			notSeen = reads > 0 && err != nil && notThere(err)
+		case kindRedis:
+			scope := redisScope{eng.Config.ProjectID, cur.ServiceAccountID, cur.KeyID}
+			redis := redisLists[scope]
+			if redis == nil {
+				redis = &redisHistoryRead{}
+				redisLists[scope] = redis
+			}
+			before := redis.pages
+			m, notSeen, reads, err = redis.card(ctx, eng, l, remaining)
+			cardBudget -= redis.pages - before
+		case kindDisk:
+			// Membership pages and retries share the same request budget as cards.
+			budgetCtx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
+			var skip readSkip
+			m, notSeen, skip, err = s.readByID(budgetCtx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
+			spent := attempts()
+			if skip != readSent {
+				results[i] = checkReadFailed
+				out.NotChecked[checkReadFailed]++
+				cardBudget -= max(1, spent)
+				continue
+			}
+			if spent == 0 {
+				notSeen = false
+			} else if !s.projectBound {
+				reads = spent
+			} else {
+				reads = 1
+				cardBudget -= max(0, spent-1)
+			}
+		default:
+			// Retries and public/private API probes share the same request budget.
+			budgetCtx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
+			m, notSeen, _, err = s.readByID(budgetCtx, k, l.ResourceID, l.Key, l.KeyFingerprint, eng)
+			reads = attempts()
+			if reads == 0 {
+				notSeen = false
+			}
 		}
+		out.Read += reads
+		// A check that failed before its GET still used one of the slots
+		// for checking cards, so a failed token exchange cannot run unbounded.
+		cardBudget -= max(1, reads)
 		switch {
 		// A missing card cannot establish the project of a legacy delete.
 		case notSeen && (!terminalCluster || l.ProjectID != ""):
 			results[i] = checkNotSeen
 			out.WouldClose++
-		case err == nil && !historyCardMatches(k, l, m, eng.Config.ProjectID):
+		case err != nil || !historyCardMatches(k, l, m, eng.Config.ProjectID):
 			results[i] = checkReadFailed
 			out.NotChecked[checkReadFailed]++
-		case err == nil && terminalCluster && statusGone(firstNonEmptyStr(stringArg(m, "status"), stringArg(m, "state"))):
+		case terminalCluster && statusGone(firstNonEmptyStr(stringArg(m, "status"), stringArg(m, "state"))):
 			results[i] = checkGone
 			out.Gone++
-		case err == nil:
-			results[i] = checkThere
 		default:
-			results[i] = checkReadFailed
-			out.NotChecked[checkReadFailed]++
+			results[i] = checkThere
 		}
 	}
 	for _, i := range visible {
@@ -405,19 +534,68 @@ func (s *Registry) checkLive(ctx context.Context, live []history.Line, visible [
 	return out, results
 }
 
-// historyCardMatches verifies the identity used to interpret VM and cluster reads.
+// Read the card with the key checked against the journal line. Only GET
+// attempts spend the budget, including retries after a transient error.
+func readPGHistoryCard(ctx context.Context, eng *engine.Engine, id string, remaining int) (map[string]any, int, error) {
+	cli, err := pgClientForEngine(ctx, eng)
+	if err != nil {
+		return nil, 0, err
+	}
+	ctx, attempts := httpretry.LimitReadAttempts(ctx, remaining)
+	card, err := cli.GetCluster(ctx, id)
+	return card, attempts(), err
+}
+
+// historyCardMatches verifies the identity used to interpret a journal read.
 func historyCardMatches(k *ownerKind, l history.Line, m map[string]any, activeProject string) bool {
+	if len(m) == 0 {
+		return false
+	}
 	switch k {
 	case kindPG, kindRedis:
 		// For older deletes recorded by ID alone, the checking profile is
 		// the only project available to compare with the returned card.
 		expectedProject := firstNonEmptyStr(l.ProjectID, activeProject)
-		return expectedProject != "" && projectField(m) == expectedProject && stringArg(m, "id") == l.ResourceID
-	case historyVMCard:
+		return expectedProject != "" && projectscope.Canonical(projectField(m)) == projectscope.Canonical(expectedProject) && stringArg(m, "id") == l.ResourceID
+	case kindDisk:
+		return diskCardMatches(m, l.ResourceID, firstNonEmptyStr(l.ProjectID, activeProject))
+	case historyVMCard, kindKafka, kindDNSZone, kindDNSRecord:
 		return stringArg(m, "id") == l.ResourceID
 	default:
 		return true
 	}
+}
+
+// A journal written before disk reads may lack the fingerprint its pending
+// intent already stored. Match both records in the same local directory.
+func recoverDiskJournalKeys(lines []history.Line, pending []intent.Intent, dir string) {
+	byID := make(map[string]intent.Intent)
+	for _, in := range pending {
+		if in.Dir == dir && in.Ended && in.Key != nil && in.KeyFingerprint != "" {
+			byID[in.ID] = in
+		}
+	}
+	for i, l := range lines {
+		if l.KeyFingerprint != "" || l.Outcome != history.Unknown || l.Key == nil {
+			continue
+		}
+		in, ok := byID[l.IntentID]
+		if !ok || in.Tool != l.Tool || in.ProjectID != l.ProjectID || in.Target != l.Target ||
+			in.Key.KeyID != l.Key.KeyID || in.Key.ServiceAccountID != l.Key.ServiceAccountID {
+			continue
+		}
+		if d, disk := diskDeletion(l.Tool); disk {
+			if id, ok := strings.CutPrefix(in.Target, d.arg+"="); ok && isUUID(id) && (l.ResourceID == "" || l.ResourceID == id) {
+				lines[i].KeyFingerprint = in.KeyFingerprint
+			}
+		}
+	}
+}
+
+// Disk deletion receipts can name the target only in the argument recorded locally.
+func diskDeletion(tool string) (deleteTarget, bool) {
+	d, ok := deleteOf(tool)
+	return d, ok && cardOf(tool) == kindDisk
 }
 
 // A partial VM create can still name the cloud ID. A partial destroy
@@ -430,6 +608,13 @@ func historyIDReadable(l history.Line) bool {
 	case history.Created, history.Found:
 		return true
 	case history.Unknown:
+		if d, disk := diskDeletion(l.Tool); disk {
+			if l.Target == "" {
+				return isUUID(l.ResourceID)
+			}
+			id, ok := strings.CutPrefix(l.Target, d.arg+"=")
+			return ok && isUUID(id) && id == l.ResourceID
+		}
 		switch l.Tool {
 		case "deploy", "deploy_apply", "provision", "pg_delete", "redis_delete":
 			return isUUID(l.ResourceID)
@@ -438,52 +623,51 @@ func historyIDReadable(l history.Line) bool {
 	return false
 }
 
-// Redis often omits project_id from GET by ID. Resolve it only through the
-// complete list of the selected project, once per check, using the same key.
+// Redis often omits project_id from GET by ID. Cache only the complete list
+// of the selected project so a later card can retry within the remaining budget.
 type redisHistoryRead struct {
-	client        *dbaas.Client
-	members       map[string]bool
-	membershipErr error
-	pages         int // project-list GETs consume budget but are not reads by ID
+	client  *dbaas.Client
+	members map[string]bool
+	pages   int // project-list GETs consume budget but are not reads by ID
 }
 
-func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l history.Line, remaining int) (map[string]any, bool, error) {
+func (r *redisHistoryRead) card(ctx context.Context, eng *engine.Engine, l history.Line, remaining int) (map[string]any, bool, int, error) {
 	project := eng.Config.ProjectID
 	if r.client == nil {
 		token, err := eng.Auth.Token(ctx)
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		r.client = dbaas.New(token.Value, project, redisHost)
 	}
-	m, err := r.client.GetCluster(ctx, l.ResourceID)
+	cardCtx, cardAttempts := httpretry.LimitReadAttempts(ctx, remaining)
+	m, err := r.client.GetCluster(cardCtx, l.ResourceID)
+	reads := cardAttempts()
 	if err != nil {
-		return nil, notThere(err), err
+		return nil, reads > 0 && notThere(err), reads, err
 	}
 	cardProject := projectField(m)
-	if stringArg(m, "id") != l.ResourceID || cardProject != "" || project == "" || (l.ProjectID != "" && l.ProjectID != project) {
-		return m, false, nil
+	if stringArg(m, "id") != l.ResourceID || cardProject != "" || project == "" || (l.ProjectID != "" && projectscope.Canonical(l.ProjectID) != projectscope.Canonical(project)) {
+		return m, false, reads, nil
 	}
-	if r.members == nil && r.membershipErr == nil {
-		items, pages, err := r.client.ListClustersWithin(ctx, nil, remaining)
-		r.pages += pages
+	if r.members == nil {
+		listBudget := remaining - reads
+		listCtx, listAttempts := httpretry.LimitReadAttempts(ctx, listBudget)
+		items, _, err := r.client.ListClustersWithin(listCtx, nil, listBudget)
+		r.pages += listAttempts()
 		ids, err := clusterIDs(items, err)
 		if err != nil {
-			r.membershipErr = err
-		} else {
-			r.members = make(map[string]bool, len(ids))
-			for _, id := range ids {
-				r.members[id] = true
-			}
+			return nil, false, reads, err
 		}
-	}
-	if r.membershipErr != nil {
-		return nil, false, r.membershipErr
+		r.members = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			r.members[id] = true
+		}
 	}
 	if r.members[l.ResourceID] {
 		m["project_id"] = project
 	}
-	return m, false, nil
+	return m, false, reads, nil
 }
 
 var historyVMCard = &ownerKind{card: func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {

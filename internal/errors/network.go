@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
+	"syscall"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
@@ -43,7 +45,7 @@ func NetworkHint(err error, fallback string) string {
 	var roots x509.SystemRootsError
 	if stderrors.As(err, &roots) {
 		return i18n.Tf("No root certificates were found on this system (%s): install the ca-certificates package or point SSL_CERT_FILE at a CA bundle.",
-			"В системе не найдены корневые сертификаты (%s): установите пакет ca-certificates или укажите файл сертификатов в SSL_CERT_FILE.", roots.Error())
+			"В системе не найдены корневые сертификаты (%s): установите пакет ca-certificates или укажите файл сертификатов в SSL_CERT_FILE.", SanitizeCloudBody(roots.Error()))
 	}
 	if cause := untrustedCause(err); cause != "" {
 		if host == "" {
@@ -54,22 +56,22 @@ func NetworkHint(err error, fallback string) string {
 			"evo does not turn certificate checks off.",
 			"Сертификат TLS у %s не прошёл проверку (%s). В корпоративной сети так бывает, когда прокси проверяет HTTPS и показывает свой сертификат: "+
 				"добавьте корневой сертификат прокси — в Linux SSL_CERT_FILE=/путь/к/ca.pem (или SSL_CERT_DIR), в macOS и Windows — в системное хранилище сертификатов. "+
-				"Проверку сертификатов evo не отключает.", host, cause)
+				"Проверку сертификатов evo не отключает.", SanitizeCloudBody(host), SanitizeCloudBody(cause))
 	}
 	var op *net.OpError
 	if proxy != "" || (stderrors.As(err, &op) && op.Op == "proxyconnect") {
 		via := i18n.T("a proxy", "прокси")
 		if proxy != "" {
-			via = i18n.Tf("the proxy %s", "прокси %s", proxy)
+			via = i18n.Tf("the proxy %s", "прокси %s", SanitizeCloudBody(proxy))
 		}
 		return i18n.Tf("The request went through %s (HTTPS_PROXY / HTTP_PROXY) and failed: %s. Check the proxy address and that it lets the request through; hosts that must bypass it go in NO_PROXY.",
 			"Запрос шёл через %s (HTTPS_PROXY / HTTP_PROXY) и не прошёл: %s. Проверьте адрес прокси и доступ через него; адреса, которым прокси не нужен, — в NO_PROXY.",
-			via, transportCause(err))
+			via, SanitizeCloudBody(transportCause(err)))
 	}
 	var dns *net.DNSError
 	if stderrors.As(err, &dns) && dns.IsNotFound {
 		return i18n.Tf("The name %s did not resolve: check the network and DNS. A network that reaches the internet only through a proxy needs HTTPS_PROXY.",
-			"Имя %s не найдено в DNS: проверьте сеть и DNS. Если в интернет можно выйти только через прокси, задайте его в HTTPS_PROXY.", dns.Name)
+			"Имя %s не найдено в DNS: проверьте сеть и DNS. Если в интернет можно выйти только через прокси, задайте его в HTTPS_PROXY.", SanitizeCloudBody(dns.Name))
 	}
 	// The client's own timeout: the connection was made or tried, and the
 	// service did not answer in time. The network may be fine; «check your
@@ -80,7 +82,7 @@ func NetworkHint(err error, fallback string) string {
 			host = "Cloud.ru"
 		}
 		return i18n.Tf("%s did not answer in time: the network may be fine and the service slow. Retry later; if it keeps happening, check the network.",
-			"%s не ответил вовремя: сеть может быть в порядке, а сервис — медленным. Повторите позже; если повторяется — проверьте сеть.", host)
+			"%s не ответил вовремя: сеть может быть в порядке, а сервис — медленным. Повторите позже; если повторяется — проверьте сеть.", SanitizeCloudBody(host))
 	}
 	return fallback
 }
@@ -146,4 +148,32 @@ func transportCause(err error) string {
 func RouteNotFoundHint() string {
 	return i18n.T("Cloud.ru does not serve the address evo called: the API may have moved — update evo, and check the base URL if the configuration overrides it. The resource was not checked: find it in the list before relying on it being gone.",
 		"Cloud.ru не обслуживает адрес, по которому обратился evo: API мог переехать — обновите evo и проверьте базовый адрес, если он задан в настройках. Ресурс не проверен: найдите его в списке, прежде чем считать его удалённым.")
+}
+
+// NetworkFailureClass describes a reachability failure without disclosing the
+// host, proxy or resolver address to a remote caller.
+func NetworkFailureClass(err error) string {
+	var op *net.OpError
+	var addr *url.Error
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	var timeout interface{ Timeout() bool }
+	switch {
+	case stderrors.Is(err, context.DeadlineExceeded) || (stderrors.As(err, &timeout) && timeout.Timeout()):
+		return i18n.T("no answer in time", "нет ответа за отведённое время")
+	case stderrors.As(err, &addr) && addr.Op == "parse":
+		return i18n.T("invalid service address", "некорректный адрес сервиса")
+	case stderrors.As(err, &op) && op.Op == "proxyconnect":
+		return i18n.T("proxy connection failed", "сбой подключения к прокси")
+	case stderrors.As(err, &dns):
+		return i18n.T("the host does not resolve", "имя хоста не разрешается")
+	case stderrors.Is(err, syscall.ECONNREFUSED):
+		return i18n.T("connection refused", "в соединении отказано")
+	case stderrors.As(err, &cert):
+		return i18n.T("the TLS certificate is not trusted", "сертификат TLS не доверенный")
+	case strings.Contains(err.Error(), "Location header"):
+		// The one class read from the text: net/http gives no type for it.
+		return i18n.T("the address of a redirect does not parse", "адрес перенаправления не разбирается")
+	}
+	return i18n.T("the request failed", "запрос не выполнен")
 }

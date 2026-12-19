@@ -12,7 +12,7 @@ import (
 )
 
 // One Go for CI, the release and the image: a bump that misses a file
-// (GO-2026-6859, #1228: 1.26.10 → 1.26.11 in 14 files) leaves a job
+// (see GO-2026-6859 in #1228) leaves a job
 // building with the vulnerable library while govulncheck passes on
 // another. Every literal go-version of the workflows and GO_VERSION of
 // the Dockerfile name the same version.

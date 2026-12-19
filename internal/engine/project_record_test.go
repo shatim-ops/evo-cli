@@ -48,6 +48,9 @@ func TestDestroy_UsesRecordedProject(t *testing.T) {
 		if projectID != projectA {
 			t.Fatalf("looked for VM in %q, want the recorded project", projectID)
 		}
+		if cloud.isVMDeleted(rec.VMID) {
+			return nil, nil
+		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}
 	var gotProject string
@@ -72,6 +75,9 @@ func TestDestroy_LooksUpFIPInRecordedProject(t *testing.T) {
 	cloud.listVMsInProjectFn = func(_ context.Context, projectID string) ([]*provision.VM, error) {
 		if projectID != projectA {
 			t.Fatalf("looked for VM in %q, want the recorded project", projectID)
+		}
+		if cloud.isVMDeleted(rec.VMID) {
+			return nil, nil
 		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}
@@ -98,6 +104,9 @@ func TestDestroy_OldRecordUsesConfiguredProject(t *testing.T) {
 		if project != eng.Config.ProjectID {
 			t.Fatalf("unexpected project %q", project)
 		}
+		if cloud.isVMDeleted(rec.VMID) {
+			return nil, nil
+		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}
 	var gotProject string
@@ -123,7 +132,7 @@ func TestDeploy_ExistingDeploymentInOtherProject(t *testing.T) {
 	sf := &state.File{Version: 1}
 	sf.UpsertDeployment(state.DeploymentRecord{
 		ID: "vm-a", VMID: "vm-a", VMIP: "198.51.100.10", ProjectID: projectA,
-		SSHUser: "user1", Status: "running", ComposeHash: "old", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		SSHUser: "user1", SSHHostKeyFingerprint: "SHA256:known", Status: "running", ComposeHash: "old", CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	})
 	if err := state.Write(state.DefaultPath(dir), sf); err != nil {
 		t.Fatal(err)
@@ -162,7 +171,7 @@ func TestPreviews_NameTheProject(t *testing.T) {
 
 	rec := runningRecord()
 	rec.ProjectID = projectA
-	p := destroyPreview(&rec, &state.File{}, nil, nil, nil, nil, projectA, originRecord, time.Time{}, nil)
+	p := destroyPreviewWithRetained(&rec, &state.File{}, nil, nil, nil, nil, projectA, originRecord, time.Time{}, nil, DestroyFIPPreviewDecision{Action: DestroyFIPRelease, ID: rec.FloatingIPID, Address: rec.VMIP}, RetainedFloatingIPCheck{}, PriorRetainedFIP{})
 	if want := "project:   " + projectA + " (where the deployment was created)"; len(p.Lines) == 0 || p.Lines[0] != want {
 		t.Errorf("destroy preview lines = %q, want %q first", p.Lines, want)
 	}

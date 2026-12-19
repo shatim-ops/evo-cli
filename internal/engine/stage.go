@@ -35,7 +35,7 @@ type InProgress struct {
 }
 
 func (p *InProgress) Error() string {
-	return fmt.Sprintf("deploy is still in progress: %s (%s)", p.Phase, p.Detail)
+	return i18n.Tf("deploy is still in progress: %s (%s)", "развёртывание ещё выполняется: %s (%s)", p.Phase, p.Detail)
 }
 
 // stages is the Runner of the long stages of deploy on the VM.
@@ -72,6 +72,11 @@ func (e *Engine) atBound(ctx context.Context, err error) error {
 	if err == nil || e.decided || stderrors.As(err, &going) || isFatalSSHError(err) || ctx.Err() != nil || e.phase == "" || !e.past() {
 		return err
 	}
+	// A mismatched VM or conflicting binding is a definitive refusal,
+	// even if the call budget expired while reading the card.
+	if bindingErr, fatal := AsAmbiguousFIPBinding(err); fatal {
+		return bindingErr
+	}
 	return &InProgress{Phase: e.phase, Detail: errLine(err)}
 }
 
@@ -103,7 +108,7 @@ func (e *Engine) startMargin() time.Duration {
 }
 
 // errStageWait: the stage still ran at the limit of runStage's wait.
-var errStageWait = stderrors.New("the stage still runs")
+var errStageWait = i18n.Err("the stage still runs", "этап ещё выполняется")
 
 // runStage runs the stage name on the VM for input — unless it runs, or is
 // done for this input and rerun is false — and waits for its end until the bound of the

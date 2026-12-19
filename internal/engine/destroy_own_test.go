@@ -132,6 +132,73 @@ func TestDestroy_AnUnreadCheckRefusesTheDelete(t *testing.T) {
 	}
 }
 
+func TestDestroy_RejectsWrongVMBeforeConsent(t *testing.T) {
+	for _, read := range []string{"VM", "legacy VM", "legacy API error", "detail", "detail API error", "address lookup"} {
+		t.Run(read, func(t *testing.T) {
+			rec := rulesRecord()
+			switch read {
+			case "legacy VM", "legacy API error":
+				rec.CreatedAt = time.Time{}
+				rec.VMName = "web"
+			case "detail", "detail API error":
+				rec.FloatingIPUnconfirmed = true
+			case "address lookup":
+				rec.VMIP = ""
+			}
+			e, cloud, _ := destroyFixture(t, rec)
+			cloud.getVMFn = func(_ context.Context, id string) (*provision.VM, error) {
+				if cloud.isVMDeleted(id) {
+					return nil, clerrors.New(clerrors.CodeVMNotFound, "gone", "")
+				}
+				switch read {
+				case "legacy API error":
+					return nil, clerrors.New(clerrors.CodeAPIError, "VM unavailable", "")
+				case "VM", "legacy VM":
+					id = "vm-2"
+				case "address lookup":
+					if cloud.getCalls%2 == 0 {
+						id = "vm-2"
+					}
+				}
+				return &provision.VM{ID: id}, nil
+			}
+			cloud.getVMDetailFn = func(context.Context, string) (*provision.VMDetail, error) {
+				if read == "detail API error" {
+					return nil, clerrors.New(clerrors.CodeAPIError, "VM unavailable", "")
+				}
+				return &provision.VMDetail{ID: "vm-2"}, nil
+			}
+			if _, question, err := e.DestroyPreview(t.Context()); question || clerrors.Reason(err) != clerrors.CodeAPIError {
+				t.Errorf("preview: asked=%v, err=%v", question, err)
+			}
+			for _, opts := range []DestroyOptions{{DryRun: true}, {Force: true}} {
+				if err := e.Destroy(t.Context(), opts); clerrors.Reason(err) != clerrors.CodeAPIError {
+					t.Errorf("destroy dry-run=%v: %v", opts.DryRun, err)
+				}
+			}
+			if len(cloud.deletedVMs)+len(cloud.deletedFIPs)+len(cloud.deletedRules) != 0 {
+				t.Errorf("deleted VMs=%v, addresses=%v, rules=%v", cloud.deletedVMs, cloud.deletedFIPs, cloud.deletedRules)
+			}
+			if active := readActive(t, e.StateDir); active == nil || active.Status != rec.Status {
+				t.Errorf("changed local deployment: %+v", active)
+			}
+		})
+	}
+}
+
+func TestDestroy_RejectsWrongVMInKeyVisibilityCheck(t *testing.T) {
+	rec := runningRecord()
+	rec.CreatedBy = state.NewMaker("original-account", "old-key")
+	e, cloud, _ := destroyFixture(t, rec)
+	e.Config.ServiceAccountID, e.Config.KeyID = "another-account", "new-key"
+	cloud.getVMFn = func(context.Context, string) (*provision.VM, error) {
+		return &provision.VM{ID: "vm-2"}, nil
+	}
+	if err := e.VisibleToThisKey(t.Context(), rec); clerrors.Reason(err) != clerrors.CodeAPIError {
+		t.Errorf("visibility check: %v", err)
+	}
+}
+
 func TestDestroy_ResumesDiscoveryAfterRestart(t *testing.T) {
 	rec := runningRecord()
 	e, c, out := destroyFixture(t, rec)
@@ -258,6 +325,9 @@ func TestDestroy_RecordedProjectIsUsedThroughout(t *testing.T) {
 	base.listVMsInProjectFn = func(_ context.Context, project string) ([]*provision.VM, error) {
 		if project != projectA {
 			t.Fatalf("VM inventory project %q", project)
+		}
+		if base.isVMDeleted(rec.VMID) {
+			return nil, nil
 		}
 		return []*provision.VM{{ID: rec.VMID}}, nil
 	}

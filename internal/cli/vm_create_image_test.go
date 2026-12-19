@@ -76,6 +76,7 @@ func (*vmCreateCloud) ListFloatingIPs(context.Context, string) ([]*provision.Flo
 func (c *vmCreateCloud) GetFloatingIP(context.Context, string) (*provision.FloatingIP, error) {
 	fip := *c.fip
 	fip.State = "in_use"
+	fip.VM = json.RawMessage(`{"id":"` + vcVM + `"}`)
 	return &fip, nil
 }
 func (c *vmCreateCloud) CreateVM(_ context.Context, req provision.CreateVMRequest) (*provision.VM, error) {
@@ -87,6 +88,14 @@ func (c *vmCreateCloud) CreateVM(_ context.Context, req provision.CreateVMReques
 }
 func (*vmCreateCloud) GetVM(_ context.Context, id string) (*provision.VM, error) {
 	return &provision.VM{ID: id, Status: "running"}, nil
+}
+func (c *vmCreateCloud) GetVMDetail(_ context.Context, id string) (*provision.VMDetail, error) {
+	iface := provision.VMInterface{ID: vcSubnet, IPAddress: "10.0.0.8", Primary: true, State: "created"}
+	if c.fip != nil {
+		iface.FloatingIPID = c.fip.ID
+		iface.FloatingIP = &provision.IfaceFloatingIP{ID: c.fip.ID, IPAddress: c.fip.IPAddress, State: "in_use"}
+	}
+	return &provision.VMDetail{ID: id, Name: "web", State: "running", Interfaces: []provision.VMInterface{iface}}, nil
 }
 func (*vmCreateCloud) ListSecurityGroupRules(context.Context, string) ([]*provision.SGRule, error) {
 	return []*provision.SGRule{{ID: "rule-old", Direction: "ingress", IPProtocol: "tcp", PortRange: "22:22"}}, nil
@@ -135,7 +144,7 @@ func noMutations(t *testing.T, c *vmCreateCloud) {
 func TestVMCreate_ImageByNameMetaAndPorts(t *testing.T) {
 	cloud := withVMCreateCloud(t)
 	out, errOut, code := execCLI(t, "--json", "--yes", "vm", "create", "web", "--image", "opensearchdashboards",
-		"--meta", "opensearch_host=db.internal", "--meta", "hostname=web-1", "--port", "80", "--port", "8080/tcp,53/udp", "--no-public-ip")
+		"--meta", "public_key="+vmCreateOwnerKey, "--meta", "opensearch_host=db.internal", "--meta", "hostname=web-1", "--port", "80", "--port", "8080/tcp,53/udp", "--no-public-ip")
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s\n%s", code, out, errOut)
 	}
@@ -170,7 +179,7 @@ func TestVMCreate_ImageByNameMetaAndPorts(t *testing.T) {
 	}
 
 	cloud.creates = nil
-	_, errOut, code = execCLI(t, "--yes", "vm", "create", "astra", "--image", "astralinuxsmolensk1.8.3kes", "--no-public-ip")
+	_, errOut, code = execCLI(t, "--yes", "vm", "create", "astra", "--image", "astralinuxsmolensk1.8.3kes", "--meta", "public_key="+vmCreateOwnerKey, "--no-public-ip")
 	if code != 0 || len(cloud.creates) != 1 || cloud.creates[0].ImageName != "AstraLinuxSmolensk1.8.3KES" {
 		t.Errorf("Astra Linux: exit %d, creates %+v\n%s", code, cloud.creates, errOut)
 	}
@@ -235,7 +244,7 @@ func TestVMCreate_PreviewShowsPortsAndFieldNames(t *testing.T) {
 	setupCLI(t)
 	withVMCreateCloud(t)
 	code, out, errOut := runCLI(t, "", "--dry-run", "vm", "create", "web", "--image", "OpensearchDashboards",
-		"--meta", "opensearch_password=s3cret-value", "--port", "443")
+		"--meta", "opensearch_host=db.internal", "--meta", "opensearch_password=s3cret-value", "--port", "443")
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s", code, errOut)
 	}
@@ -244,9 +253,9 @@ func TestVMCreate_PreviewShowsPortsAndFieldNames(t *testing.T) {
 	assertHas(t, errOut, []string{
 		"  образ:      OpensearchDashboards (" + imgID(5) + ")\n",
 		"  порты:      443 открываются для 0.0.0.0/0 в группе безопасности Default_ru.AZ-1 — общей группе зоны",
-		"  поля:       opensearch_password — поля образа с заданными значениями\n",
+		"  поля:       opensearch_host,opensearch_password — поля образа с заданными значениями\n",
 	})
-	if strings.Contains(errOut, "s3cret-value") {
+	if strings.Contains(errOut, "s3cret-value") || strings.Contains(errOut, "db.internal") {
 		t.Errorf("значение поля в превью:\n%s", errOut)
 	}
 }

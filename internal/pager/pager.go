@@ -16,10 +16,13 @@
 package pager
 
 import (
+	"context"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
@@ -128,12 +131,32 @@ func UnpagedObjects[T any](data []byte, field string) ([]T, error) {
 // ItemProgress records the stable identities encountered on successive pages.
 type ItemProgress struct {
 	seen      map[string]bool
+	first     map[string]any
+	unnamed   int
 	lastToken string
+}
+
+// UniqueCount reports the number of distinct items observed across pages.
+func (p *ItemProgress) UniqueCount() int {
+	return len(p.seen) + p.unnamed
 }
 
 // CheckProgress rejects a nonempty page consisting entirely of identities
 // already seen. A row with no known identity cannot prove a repeat.
 func CheckProgress[T any](p *ItemProgress, items []T, next string, key func(T) string) error {
+	return checkProgress(p, items, next, key, nil)
+}
+
+// CheckProgressAllowTerminalOverlap behaves like CheckProgress, except that a
+// final page (next == "") whose items were all previously seen is accepted when
+// every repeated item satisfies same(previous, current). A continuation page
+// (next != "") with no new identities, a repeated token, or any conflicting
+// duplicate on any page is still rejected as incomplete.
+func CheckProgressAllowTerminalOverlap[T any](p *ItemProgress, items []T, next string, key func(T) string, same func(prev, cur T) bool) error {
+	return checkProgress(p, items, next, key, same)
+}
+
+func checkProgress[T any](p *ItemProgress, items []T, next string, key func(T) string, same func(prev, cur T) bool) error {
 	if next != "" && next == p.lastToken {
 		return RepeatedToken(next)
 	}
@@ -144,14 +167,36 @@ func CheckProgress[T any](p *ItemProgress, items []T, next string, key func(T) s
 	fresh := false
 	for _, item := range items {
 		id := key(item)
-		if id == "" || !p.seen[id] {
+		if id == "" {
 			fresh = true
+			p.unnamed++
+			continue
 		}
-		if id != "" {
+		if !p.seen[id] {
+			fresh = true
 			p.seen[id] = true
+			if same != nil {
+				if p.first == nil {
+					p.first = map[string]any{}
+				}
+				p.first[id] = item
+			}
+			continue
+		}
+		if same != nil {
+			prev, ok := p.first[id].(T)
+			if !ok || !same(prev, item) {
+				return Incomplete(i18n.T(
+					"a page repeats an item with conflicting attributes",
+					"страница повторяет объект с противоречивыми атрибутами",
+				))
+			}
 		}
 	}
 	if len(items) != 0 && !fresh {
+		if next == "" && same != nil {
+			return nil
+		}
 		return NoNewItems(len(p.seen), -1)
 	}
 	return nil
@@ -175,21 +220,57 @@ func Named(what string, err error) error {
 		return clierrors.Prefix(what+": ", err)
 	}
 	// Prefix on the inner CLIError would discard the service's parse context.
-	return fmt.Errorf("%s: %w", what, err)
+	return fmt.Errorf(i18n.T("%s: %w", "%s: %w"), what, err)
 }
 
 // errIncomplete is the cause of every error of this package: Named knows
 // them by it.
-var errIncomplete = stderrors.New("the list is not complete")
+var errIncomplete = i18n.Err("the list is not complete", "список не полон")
+
+// IsIncomplete reports whether err came from an incomplete or broken page
+// sequence produced by this package.
+func IsIncomplete(err error) bool {
+	return stderrors.Is(err, errIncomplete)
+}
 
 // Incomplete is the error of a list read only in part: API_ERROR, as
 // billing answered a broken page sequence before (QA-2).
 func Incomplete(why string) *clierrors.CLIError {
+	return IncompleteWithCause(why, nil)
+}
+
+type incompleteCause struct {
+	cause error
+}
+
+func (e incompleteCause) Error() string {
+	if e.cause != nil {
+		return e.cause.Error()
+	}
+	return errIncomplete.Error()
+}
+
+func (e incompleteCause) Unwrap() []error {
+	if e.cause == nil {
+		return []error{errIncomplete}
+	}
+	return []error{errIncomplete, e.cause}
+}
+
+// IncompleteWithCause is Incomplete with an additional underlying cause in its
+// unwrap chain (for example, a structured *clierrors.CloudError keeping the
+// HTTP status for request-ID diagnostics while preserving CodeAPIError and
+// IsIncomplete).
+func IncompleteWithCause(why string, cause error) *clierrors.CLIError {
+	inner := error(errIncomplete)
+	if cause != nil {
+		inner = incompleteCause{cause: cause}
+	}
 	return clierrors.Wrap(clierrors.CodeAPIError,
 		i18n.Tf("the list is not complete: %s", "список не полон: %s", why),
 		i18n.T("Cloud.ru answered a broken page sequence, and evo does not act on a part of a list. Retry later; if it repeats, report it to Cloud.ru support.",
 			"Cloud.ru вернул сломанную последовательность страниц, а по части списка evo не действует. Повторите позже; если повторится — сообщите в поддержку Cloud.ru."),
-		errIncomplete)
+		inner)
 }
 
 // RepeatedToken: the answer names a page token already followed.
@@ -216,10 +297,10 @@ func EmptyPage(read, total int) *clierrors.CLIError {
 func NoNewItems(read, total int) *clierrors.CLIError {
 	if total < 0 {
 		return Incomplete(i18n.Tf("a page repeats items already read (%d), the server ignores the offset or the page token",
-			"страница повторяет уже прочитанные объекты (%d): сервер игнорирует offset или токен страницы", read))
+			"страница повторяет уже прочитанные объекты (%d): сервер игнорирует offset или page_token", read))
 	}
 	return Incomplete(i18n.Tf("a page repeats items already read (%d of %d), the server ignores the offset or the page token",
-		"страница повторяет уже прочитанные объекты (%d из %d): сервер игнорирует offset или токен страницы", read, total))
+		"страница повторяет уже прочитанные объекты (%d из %d): сервер игнорирует offset или page_token", read, total))
 }
 
 // PageStatus accepts a complete page only at HTTP 200. On a continuation,
@@ -241,10 +322,35 @@ type PageFields struct {
 	Token string
 }
 
+type strictEmptyKey struct{}
+
+// WithStrictEmpty marks ctx so that ObjectPageCtx accepts an omitted items
+// array only for an empty protobuf object ({}) or an object carrying solely
+// the declared pagination cursor. Any other key fails with API_ERROR.
+func WithStrictEmpty(ctx context.Context) context.Context {
+	return context.WithValue(ctx, strictEmptyKey{}, true)
+}
+
+func isStrictEmpty(ctx context.Context) bool {
+	v, _ := ctx.Value(strictEmptyKey{}).(bool)
+	return v
+}
+
 // ObjectPage decodes a protobuf JSON list with an optional array of objects
 // and optional string cursor. A field that is present must have its declared
 // type. Pass an empty tokenField for an endpoint without a cursor.
 func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
+	return objectPage[T](data, field, tokenField, false, false, aliases...)
+}
+
+// ObjectPageCtx decodes a protobuf JSON list for endpoints whose empty list
+// omits the items array ({}) while rejecting HTTP 200 error payloads. Under
+// WithStrictEmpty(ctx), any unrelated key when items is omitted is rejected.
+func ObjectPageCtx[T any](ctx context.Context, data []byte, field, tokenField string, aliases ...PageFields) ([]T, string, error) {
+	return objectPage[T](data, field, tokenField, true, isStrictEmpty(ctx), aliases...)
+}
+
+func objectPage[T any](data []byte, field, tokenField string, rejectErrorKeys, strictEmpty bool, aliases ...PageFields) ([]T, string, error) {
 	var page map[string]json.RawMessage
 	if err := json.Unmarshal(data, &page); err != nil {
 		return nil, "", Incomplete(i18n.T("expected a JSON page object", "ожидался JSON-объект страницы"))
@@ -261,11 +367,28 @@ func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFie
 			return nil, "", err
 		}
 	}
+	if rejectErrorKeys || strictEmpty {
+		if err := rejectPageErrorFields(page, field, tokenField); err != nil {
+			return nil, "", err
+		}
+	}
 	var items []T
 	if raw, ok := page[field]; ok {
 		var err error
 		if items, err = ObjectRows[T](raw, field); err != nil {
 			return nil, "", err
+		}
+	} else if rejectErrorKeys || strictEmpty {
+		// An empty protobuf JSON list may omit the items array ({} or only the cursor),
+		// but an error payload (or in strict mode any unrelated key) must not pass as
+		// a proven empty list.
+		for k := range page {
+			if tokenField != "" && k == tokenField {
+				continue
+			}
+			if strictEmpty || isPageErrorKey(k) {
+				return nil, "", Incomplete(i18n.Tf("missing %s in non-empty page response", "в непустом ответе страницы отсутствует поле %s", field))
+			}
 		}
 	}
 	var next string
@@ -277,6 +400,63 @@ func ObjectPage[T any](data []byte, field, tokenField string, aliases ...PageFie
 		}
 	}
 	return items, next, nil
+}
+
+// RejectPageErrorFields rejects a JSON page object carrying any non-zero
+// error-like field (error, errors, message, detail, details, code), ignoring
+// declared field names such as the items or cursor key.
+func RejectPageErrorFields(data []byte, ignore ...string) error {
+	var page map[string]json.RawMessage
+	if err := json.Unmarshal(data, &page); err != nil {
+		return Incomplete(i18n.T("expected a JSON page object", "ожидался JSON-объект страницы"))
+	}
+	if page == nil {
+		return Incomplete(i18n.T("null page", "страница равна null"))
+	}
+	return rejectPageErrorFields(page, ignore...)
+}
+
+func rejectPageErrorFields(page map[string]json.RawMessage, ignore ...string) error {
+	for k, raw := range page {
+		if k != "" && slices.Contains(ignore, k) {
+			continue
+		}
+		if isPageErrorKey(k) && hasNonZeroJSONValue(raw) {
+			return Incomplete(i18n.Tf("page response contains error field %s", "ответ страницы содержит поле ошибки %s", k))
+		}
+	}
+	return nil
+}
+
+func isPageErrorKey(k string) bool {
+	switch k {
+	case "error", "errors", "message", "detail", "details", "code":
+		return true
+	}
+	return false
+}
+
+func hasNonZeroJSONValue(raw json.RawMessage) bool {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return true
+	}
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return strings.TrimSpace(x) != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return true
+	}
 }
 
 func pageField(page map[string]json.RawMessage, primary, alias string) (string, error) {

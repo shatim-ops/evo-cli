@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -63,9 +64,11 @@ type renderFunc func(p *output.Printer, w io.Writer, text string) error
 // logs, metrics scrape, org projects, the billing reports); --json still prints the tool's answer as is.
 var treeRenders = map[string]renderFunc{
 	"vm-created":       renderVMCreated,
+	"dns-unlink":       renderDNSZoneUnlink,
 	"image-list":       renderImageList,
 	"image-card":       renderImageCard,
 	"vm-card":          renderVMCard,
+	"vm-history":       renderVMHistory,
 	"marketplace-list": renderMarketplaceList,
 	"addon-list":       renderAddonList,
 	"addon-versions":   renderAddonVersions,
@@ -86,7 +89,7 @@ var treeGroupShort = map[string]string{
 	"marketplace": "Showcase: VM images and Kubernetes addons, with the command that deploys each",
 	"disk":        "Disks",
 	"backup":      "Backups of VMs and disks",
-	"vpc":         "Networks: VPCs, routes, subnets, security groups, floating IPs",
+	"vpc":         "Networks: VPCs, routes, subnets, interfaces, security groups, floating IPs",
 	"k8s":         "Managed Kubernetes clusters",
 	"pg":          "Managed PostgreSQL clusters, databases, users, backups",
 	"s3":          "Object Storage: buckets and objects",
@@ -108,12 +111,24 @@ var treeGroupShort = map[string]string{
 	"stack":       "Stacks: several resources from one manifest",
 }
 
+var (
+	treeGroupsStaticMu sync.RWMutex
+	treeGroupsStatic   = map[string][]treeGroup{}
+)
+
 // treeGroupsOf groups the commands of reg's tools by CLISpec.Group, sorted
 // by group and verb (cobra lists them so anyway). Tools without a command
 // (None) are left out, and so are the engine commands, which
 // internal/cli builds by hand (engineCommands). A group "" holds the
 // commands at the root.
 func treeGroupsOf(reg *tools.Registry) []treeGroup {
+	lang := i18n.Lang()
+	treeGroupsStaticMu.RLock()
+	if cached, ok := treeGroupsStatic[lang]; ok {
+		treeGroupsStaticMu.RUnlock()
+		return cached
+	}
+	treeGroupsStaticMu.RUnlock()
 	byGroup := map[string][]treeCmd{}
 	headers := map[string]map[string]string{} // treeHeadersRU, once per group
 	for _, t := range reg.Tools() {
@@ -158,6 +173,9 @@ func treeGroupsOf(reg *tools.Registry) []treeGroup {
 		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	treeGroupsStaticMu.Lock()
+	treeGroupsStatic[lang] = out
+	treeGroupsStaticMu.Unlock()
 	return out
 }
 
@@ -225,6 +243,10 @@ func newTreeCmds(root *cobra.Command, reg *tools.Registry) []*cobra.Command {
 				parent = asGroup(&cobra.Command{Use: g.Name, Short: g.Short})
 				out = append(out, parent)
 			}
+			if g.Name == "redis" {
+				parent.PersistentFlags().BoolVar(&flagDryRun, "dry-run", false, i18n.T("Preview the Redis change and exit",
+					"Показать план изменения Redis и выйти"))
+			}
 		}
 		for _, c := range g.Cmds {
 			t, _ := reg.Lookup(c.Tool)
@@ -285,9 +307,22 @@ func (c treeCmd) flagName(arg string) string {
 	return strings.ReplaceAll(arg, "_", "-")
 }
 
+var (
+	flagArgsCacheMu sync.RWMutex
+	flagArgsCache   = map[string][]param{}
+)
+
 // flagArgs are the tool arguments that become flags: everything in the
 // schema that is not positional and not served by the root.
 func (c treeCmd) flagArgs(t tools.Tool) []param {
+	if c.Tool != "" && c.Tool == t.Name {
+		flagArgsCacheMu.RLock()
+		cached, ok := flagArgsCache[c.Tool]
+		flagArgsCacheMu.RUnlock()
+		if ok {
+			return cached
+		}
+	}
 	pos := map[string]bool{}
 	for _, p := range parsePositionals(c.Args) {
 		for _, n := range p.names {
@@ -301,10 +336,59 @@ func (c treeCmd) flagArgs(t tools.Tool) []param {
 		}
 		out = append(out, p)
 	}
+	if c.Tool != "" && c.Tool == t.Name {
+		flagArgsCacheMu.Lock()
+		flagArgsCache[c.Tool] = out
+		flagArgsCacheMu.Unlock()
+	}
 	return out
 }
 
-func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
+func cliDescriptionEN(t tools.Tool) string {
+	return strings.ReplaceAll(t.Description, "Requires confirmed=true after the user approves.", "Requires --yes after the user approves.")
+}
+
+func networkRetryHelpEN(tool string) string {
+	switch tool {
+	case "dns_record_create", "vpc_route_create", "snat_create":
+		return "\n\nIf the creation response was lost, an empty list right after the interruption does not prove the resource is absent. " +
+			"While the cloud visibility window is active (or before a full list check completes), a retry stops with exit code 3 without prompting. " +
+			"Once a complete check confirms the resource is absent, answer a separate prompt in a terminal to send another request; a script with --yes stops with exit code 3."
+	}
+	return ""
+}
+
+type treeLeafKey struct {
+	tool string
+	lang string
+}
+
+type treeLeafStatic struct {
+	pos      []positional
+	use      string
+	useParts []string
+	useArgs  string
+	minArgs  int
+	maxArgs  int
+	short    string
+	long     string
+	flagArgs []param
+}
+
+var (
+	treeLeafCacheMu sync.RWMutex
+	treeLeafCache   = map[treeLeafKey]treeLeafStatic{}
+)
+
+func getTreeLeafStatic(c treeCmd, t tools.Tool) treeLeafStatic {
+	lang := i18n.Lang()
+	key := treeLeafKey{tool: t.Name, lang: lang}
+	treeLeafCacheMu.RLock()
+	if cached, ok := treeLeafCache[key]; ok {
+		treeLeafCacheMu.RUnlock()
+		return cached
+	}
+	treeLeafCacheMu.RUnlock()
 	pos := parsePositionals(c.Args)
 	use := []string{c.Verb}
 	minArgs, maxArgs := 0, 0
@@ -327,14 +411,15 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		minArgs++
 	}
 
-	short := summary(t.Description, 100)
-	long := t.Description + "\n\nRuns the " + t.Name + " tool (see 'evo tools describe " + t.Name + "')."
+	descEN := cliDescriptionEN(t)
+	short := summary(descEN, 100)
+	long := descEN + billingHelpNoteEN(t.Name) + networkRetryHelpEN(t.Name) + "\n\nRuns the " + t.Name + " tool (see 'evo tools describe " + t.Name + "')."
 	if t.Mutating {
 		long += "\nAsks for confirmation: a prompt on a terminal, --yes to confirm in advance, --dry-run to see the preview only."
 	} else if tools.IsSensitive(t) {
 		long += "\nReveals a secret, so it asks for confirmation: a prompt on a terminal, --yes to confirm in advance."
 	}
-	if i18n.Lang() == i18n.RU {
+	if lang == i18n.RU {
 		if t.ShortRU != "" {
 			short = t.ShortRU
 		}
@@ -351,11 +436,35 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 			long += "\n\nПоказывает секрет, поэтому спрашивает подтверждение: вопрос на терминале, --yes — согласие заранее."
 		}
 	}
+	if maxArgs < 0 {
+		long += i18n.T("\nevo flags (--json, --yes, --dry-run, --profile) go before the arguments: everything after the first one is passed to the tool as is.",
+			"\nФлаги evo (--json, --yes, --dry-run, --profile) ставятся перед аргументами: всё после первого аргумента передаётся инструменту как есть.")
+	}
+	meta := treeLeafStatic{
+		pos:      pos,
+		use:      strings.Join(use, " "),
+		useParts: use,
+		useArgs:  strings.Join(use[1:], " "),
+		minArgs:  minArgs,
+		maxArgs:  maxArgs,
+		short:    short,
+		long:     long,
+		flagArgs: c.flagArgs(t),
+	}
+	treeLeafCacheMu.Lock()
+	treeLeafCache[key] = meta
+	treeLeafCacheMu.Unlock()
+	return meta
+}
+
+func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
+	meta := getTreeLeafStatic(c, t)
+	pos, minArgs, maxArgs := meta.pos, meta.minArgs, meta.maxArgs
 
 	cmd := &cobra.Command{
-		Use:         strings.Join(use, " "),
-		Short:       short,
-		Long:        long,
+		Use:         meta.use,
+		Short:       meta.short,
+		Long:        meta.long,
 		Annotations: map[string]string{toolAnnotation: t.Name},
 		Args: func(cmd *cobra.Command, args []string) error {
 			if maxArgs == 0 {
@@ -363,7 +472,7 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 			}
 			if len(args) < minArgs || (maxArgs >= 0 && len(args) > maxArgs) {
 				msg := fmt.Sprintf(i18n.T("%s: want %s, got %d argument(s)", "%s: нужно %s, передано аргументов: %d"),
-					cmd.CommandPath(), strings.Join(use[1:], " "), len(args))
+					cmd.CommandPath(), meta.useArgs, len(args))
 				if maxArgs >= 0 && len(args) > maxArgs {
 					// A value whose flag was left out reads as one more
 					// argument (dogfood 1.2.0, a zone after the name
@@ -383,12 +492,9 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		// (kubectl get pods -n x): stop parsing flags at the first argument.
 		// evo's own flags go before it.
 		cmd.Flags().SetInterspersed(false)
-		long += i18n.T("\nevo flags (--json, --yes, --dry-run, --profile) go before the arguments: everything after the first one is passed to the tool as is.",
-			"\nФлаги evo (--json, --yes, --dry-run, --profile) ставятся перед аргументами: всё после первого аргумента передаётся инструменту как есть.")
-		cmd.Long = long
 	}
 
-	flagArgs := c.flagArgs(t)
+	flagArgs := meta.flagArgs
 	for _, p := range flagArgs {
 		name := c.flagName(p.Name)
 		desc, ru := flagDesc(t, p)
@@ -468,7 +574,7 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		}
 		if samples := tools.ListFilterSamples(t); len(samples) > 0 {
 			var ex []string
-			for _, u := range use[1:] {
+			for _, u := range meta.useParts[1:] {
 				if strings.HasPrefix(u, "<") {
 					ex = append(ex, u)
 				}
@@ -490,6 +596,9 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		// gives, as every refusal of a tool is shown. Hints name flags
 		// and positionals, not inputSchema (G130-35).
 		hints := treeCommandHints(cmd, c)
+		if err := checkGlobalProjectID(hints); err != nil {
+			return err
+		}
 		if err := tools.CheckArgs(t, callArgs); err != nil {
 			return toolError(tools.ErrResult(err), hints)
 		}
@@ -507,8 +616,14 @@ func newTreeLeaf(reg *tools.Registry, c treeCmd, t tools.Tool) *cobra.Command {
 		if c.Raw && printRaw(cmd.OutOrStdout(), cmd.ErrOrStderr(), text, err) {
 			return err
 		}
-		if err != nil || text == "" {
+		if err != nil {
+			if c.Render == "vm-history" && isPartialVMHistory(text) {
+				_ = c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
+			}
 			return err
+		}
+		if text == "" {
+			return nil
 		}
 		return c.show(cmdPrinter(cmd), cmd.OutOrStdout(), text)
 	}
@@ -538,7 +653,11 @@ func (c treeCmd) show(p *output.Printer, w io.Writer, text string) error {
 		}
 		return c.render(p, w, text)
 	}
-	return renderAnswer(p, w, text, tableView{Columns: c.Columns, Headers: c.headers})
+	view := tableView{Tool: c.Tool, Columns: c.Columns, Headers: c.headers}
+	if c.Tool == "redis_operation" && view.ru() {
+		view.Fields = redisOperationFieldsRU
+	}
+	return renderAnswer(p, w, text, view)
 }
 
 // defaultTrueRE is the "(default: true)" of a schema description: pflag
@@ -592,15 +711,16 @@ var evoFlagsKubectlLacks = map[string]bool{"--json": true, "--yes": true, "-y": 
 // evoFlagInRest refuses an evo flag placed in the pass-through tail, up to a
 // "--" (what follows it is a command inside the container).
 func evoFlagInRest(cmd *cobra.Command, rest []string, firstArg string) error {
-	for _, a := range rest {
+	for i, a := range rest {
 		if a == "--" {
 			return nil
 		}
 		if evoFlagsKubectlLacks[a] || strings.HasPrefix(a, "--json=") || strings.HasPrefix(a, "--yes=") {
+			flag := strings.SplitN(a, "=", 2)[0]
 			return clerrors.New(clerrors.CodeUsage,
-				i18n.Tf("%s: %s after the arguments would go to the tool", "%s: %s после аргументов достался бы инструменту", cmd.CommandPath(), a),
+				i18n.Tf("%s: %s (word %d) after the arguments would go to the tool", "%s: %s (аргумент %d) после аргументов достался бы инструменту", cmd.CommandPath(), flag, i+1),
 				i18n.Tf("Put evo flags first: '%s %s <%s> …'.", "Флаги evo ставьте первыми: '%s %s <%s> …'.",
-					cmd.CommandPath(), strings.SplitN(a, "=", 2)[0], firstArg))
+					cmd.CommandPath(), flag, firstArg))
 		}
 	}
 	return nil
@@ -679,6 +799,24 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 		}
 		if p.Type == "array" {
 			vals, _ := cmd.Flags().GetStringArray(name)
+			if t.Name == "k8s_helm" && p.Name == "set" {
+				if len(vals) == 1 && strings.HasPrefix(strings.TrimSpace(vals[0]), "[") {
+					v, err := coerceArg(p, vals[0])
+					if err != nil {
+						return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--%s: %v", name, err), "")
+					}
+					out[p.Name] = v
+					continue
+				}
+				items := make([]any, 0, len(vals))
+				for _, val := range vals {
+					if val != "" {
+						items = append(items, val)
+					}
+				}
+				out[p.Name] = items
+				continue
+			}
 			raw = strings.Join(vals, ",")
 		} else {
 			raw = cmd.Flags().Lookup(name).Value.String()
@@ -688,6 +826,14 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			return nil, clerrors.New(clerrors.CodeUsage, fmt.Sprintf("--%s: %v", name, err), "")
 		}
 		out[p.Name] = v
+	}
+	if flagConfirmPreview != "" {
+		if !hasPreviewTokenPattern(t) {
+			return nil, clerrors.New(clerrors.CodeUsage,
+				i18n.Tf("%s: --confirm-preview is not supported by this command", "%s: флаг --confirm-preview не поддерживается этой командой", cmd.CommandPath()),
+				helpHint(cmd))
+		}
+		out["preview_token"] = flagConfirmPreview
 	}
 	var missing []string
 	for _, p := range schemaParams(t) {
@@ -705,6 +851,16 @@ func treeArgs(cmd *cobra.Command, c treeCmd, t tools.Tool, pos []positional, fla
 			helpHint(cmd))
 	}
 	return out, nil
+}
+
+// hasPreviewTokenPattern reports whether the tool schema accepts preview_token
+// via patternProperties (without exposing it in the main properties list).
+func hasPreviewTokenPattern(t tools.Tool) bool {
+	if props, _ := t.InputSchema["properties"].(map[string]any); props != nil && props["preview_token"] != nil {
+		return true
+	}
+	patterns, _ := t.InputSchema["patternProperties"].(map[string]any)
+	return patterns != nil && patterns["^preview_token$"] != nil
 }
 
 // pairsArg turns repeated key=value flags into an object. The value is
@@ -880,9 +1036,20 @@ func helpHint(cmd *cobra.Command) string {
 // Russian its titles, да/нет and the notes under a list are Russian; --json
 // and MCP keep the tool's answer.
 type tableView struct {
+	Tool    string
 	Columns []string
 	// Headers are the Russian column titles by key (treeHeadersRU).
 	Headers map[string]string
+	// Fields labels the rows of a single object's field/value table.
+	Fields map[string]string
+}
+
+var redisOperationFieldsRU = map[string]string{
+	"id": "ID операции", "resource_id": "ID ресурса", "done": "Завершена", "error": "Ошибка",
+	"created_at": "Создана", "updated_at": "Обновлена", "elapsed_sec": "Прошло секунд",
+	"elapsed_note": "Время операции", "still_running": "Ещё выполняется", "note": "Примечание",
+	"resource_status": "Состояние ресурса", "resource_status_error": "Ошибка чтения состояния",
+	"resource_status_note": "О состоянии ресурса", "details": "Подробности", "hint": "Подсказка",
 }
 
 // ru: the CLI speaks Russian.
@@ -938,6 +1105,19 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	// sanitized (output.SanitizeCell).
 	if m, ok := v.(map[string]any); ok {
 		delete(m, "_untrusted")
+		if view.Tool == "dns_record_delete" && m["next_tool"] == "dns_record_get" {
+			args, _ := m["next_args"].(map[string]any)
+			id, _ := args["record_id"].(string)
+			if uuidPattern.MatchString(id) {
+				command := fmt.Sprintf("evo dns record-get %q", id)
+				if vis, _ := args["type"].(string); vis == "public" || vis == "private" {
+					command += " --type " + vis
+				}
+				m[i18n.T("Check later", "Проверить позже")] = command
+				delete(m, "next_tool")
+				delete(m, "next_args")
+			}
+		}
 	}
 	selection, empty := selectionLine(v)
 	if selection != "" {
@@ -946,6 +1126,9 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	if rows, notes, ok := findList(v); ok {
 		if !empty {
 			renderList(p, w, rows, view)
+			if obj, ok := v.(map[string]any); ok && obj["security_groups"] != nil {
+				renderGroupRules(p, rows)
+			}
 		}
 		for _, k := range sortedKeys(notes) {
 			fmt.Fprintln(w, view.note(k, notes[k]))
@@ -956,6 +1139,11 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	if !ok {
 		fmt.Fprintln(w, text)
 		return nil
+	}
+	accessFile, _ := m["access_file"].(string)
+	if accessFile != "" {
+		delete(m, "access_file")      // shown below the table with config.Dir()
+		delete(m, "access_file_note") // included in vmAccessFileLine below the table
 	}
 	// A resource (it has an id or a name) is one FIELD/VALUE table. A
 	// composite answer without one (k8s_options: versions, flavors, zones)
@@ -976,7 +1164,11 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 	rows := make([][]string, 0, len(keys))
 	for _, k := range keys {
 		if _, sec := sections[k]; !sec && !namedRef(m, k) {
-			rows = append(rows, []string{k, view.cell(refValue(m, k), 0)})
+			label := k
+			if title, ok := view.Fields[k]; ok {
+				label = title
+			}
+			rows = append(rows, []string{label, view.cell(refValue(m, k), 0)})
 		}
 	}
 	if len(rows) > 0 {
@@ -993,7 +1185,58 @@ func renderAnswer(p *output.Printer, w io.Writer, text string, view tableView) e
 			printed = true
 		}
 	}
+	if accessFile != "" {
+		fmt.Fprintln(w, vmAccessFileLine(accessFile))
+	}
 	return nil
+}
+
+func renderDNSZoneUnlink(p *output.Printer, w io.Writer, text string) error {
+	m := parseObject(text)
+	if m == nil {
+		return renderAnswer(p, w, text, tableView{})
+	}
+	if m["message"] != nil {
+		m["status"] = m["message"]
+		delete(m, "message")
+	}
+	dnsUnlinkLabels(m)
+	if m["next_tool"] == "dns_operation" {
+		delete(m, "next_tool")
+		delete(m, "next_args") // the operation and its command are already shown
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return renderAnswer(p, w, string(b), tableView{})
+}
+
+// dnsUnlinkLabels names the fields of the preview and result for a person.
+func dnsUnlinkLabels(m map[string]any) {
+	if m["project_from"] == engine.OriginResource {
+		m["project_from"] = i18n.T("DNS zone", "зона DNS")
+	}
+	if target, ok := m["target"].(map[string]any); ok {
+		for _, k := range []string{"zone_id", "vpc_id", "name", "remaining_vpc_ids"} {
+			if v, ok := target[k]; ok {
+				m[k] = v
+			}
+		}
+		delete(m, "target")
+	}
+	for key, label := range map[string]string{
+		"status": i18n.T("Status", "Состояние"), "zone_id": i18n.T("DNS zone", "Зона DNS"),
+		"vpc_id": i18n.T("VPC", "Сеть VPC"), "operation_id": i18n.T("Operation", "Операция"),
+		"name": i18n.T("Zone name", "Имя зоны"), "remaining_vpc_ids": i18n.T("Remaining VPCs", "Оставшиеся VPC"),
+		"project_id": i18n.T("Project", "Проект"), "project_from": i18n.T("Project source", "Источник проекта"),
+		"project_note": i18n.T("Project note", "Сведения о проекте"),
+	} {
+		if value, ok := m[key]; ok {
+			m[label] = value
+			delete(m, key)
+		}
+	}
 }
 
 // renderVMCard shows vm_get: with diagnose, its one result first — a
@@ -1006,7 +1249,7 @@ func renderVMCard(p *output.Printer, w io.Writer, text string) error {
 	}
 	if json.Unmarshal([]byte(text), &a) == nil && a.Result != "" {
 		line := map[string]string{
-			"ok":         i18n.T("Result: ok — every check passed", "Итог: ok — все проверки прошли"),
+			"ok":         i18n.T("Result: ok — all VM and network health checks passed", "Итог: ok — все проверки состояния ВМ и сети прошли"),
 			"problem":    i18n.T("Result: problem — see the checks with result problem", "Итог: problem — см. проверки с результатом problem"),
 			"incomplete": i18n.T("Result: incomplete — not everything was checked (not_checked, unknown)", "Итог: incomplete — проверено не всё (not_checked, unknown)"),
 		}[a.Result]
@@ -1040,7 +1283,7 @@ func selectionLine(v any) (line string, empty bool) {
 		if ru, ok := filterLabelRU[k]; ok && i18n.Lang() == i18n.RU {
 			label = ru
 		}
-		parts = append(parts, label+" "+cell(filters[k], 0))
+		parts = append(parts, label+" "+output.SanitizeCell(cell(filters[k], 0)))
 	}
 	count, _ := m["count"].(float64)
 	of := ""
@@ -1162,26 +1405,65 @@ func renderList(p *output.Printer, w io.Writer, rows []any, view tableView) {
 		m, _ := r.(map[string]any)
 		line := make([]string, len(columns))
 		for i, c := range columns {
-			line[i] = view.cell(refValue(m, c), 40)
+			limit := 40
+			if c == "error" || c == "fingerprint" {
+				limit = 0
+			}
+			line[i] = view.cell(refValue(m, c), limit)
 		}
 		out = append(out, line)
 	}
 	p.Table(headers, out)
 }
 
-// autoColumns picks up to maxAutoColumns keys with scalar values from the
-// first row: the preferred ones first, then the rest by name.
-func autoColumns(rows []any) []string {
-	first, _ := rows[0].(map[string]any)
-	scalar := map[string]bool{}
-	for k, v := range first {
-		switch v.(type) {
-		case map[string]any, []any:
-			if named, ok := v.(map[string]any); ok && named["name"] != nil {
-				scalar[k] = true // shown by its name
+// renderGroupRules preserves the ordinary group table and shows each
+// nested rule with both IDs, so groups with the same name stay distinct.
+func renderGroupRules(p *output.Printer, groups []any) {
+	var rows [][]string
+	for _, item := range groups {
+		group, _ := item.(map[string]any)
+		rules, ok := group["rules"].([]any)
+		if !ok {
+			continue
+		}
+		groupID := cell(group["id"], 0)
+		if len(rules) == 0 {
+			rows = append(rows, []string{groupID, i18n.T("No rules", "Нет правил"), "", "", "", "", ""})
+		}
+		for _, raw := range rules {
+			rule, _ := raw.(map[string]any)
+			remote := cell(rule["remote_ip_prefix"], 0)
+			if sg, ok := rule["remote_security_group"].(map[string]any); ok {
+				remote = strings.TrimSpace(remote + " " + cell(sg["id"], 0) + " " + cell(sg["name"], 0))
 			}
-		default:
-			scalar[k] = true
+			rows = append(rows, []string{groupID, cell(rule["id"], 0), cell(rule["direction"], 0), cell(rule["ip_protocol"], 0), cell(rule["port_range"], 0), remote, cell(rule["state"], 0)})
+		}
+	}
+	if len(rows) > 0 {
+		p.Table([]string{i18n.T("GROUP ID", "ID группы"), i18n.T("RULE ID", "ID правила"), i18n.T("DIRECTION", "Направление"), i18n.T("PROTOCOL", "Протокол"), i18n.T("PORTS", "Порты"), i18n.T("REMOTE", "Сеть или группа"), i18n.T("STATE", "Состояние")}, rows)
+	}
+}
+
+// autoColumns picks up to maxAutoColumns keys with scalar values across all
+// rows: the preferred ones first, then the rest by name. Scanning every row
+// ensures heterogeneous lists (e.g. accepted keys followed by rejected rows
+// with an "error" field) keep their diagnostic column.
+func autoColumns(rows []any) []string {
+	scalar := map[string]bool{}
+	for _, r := range rows {
+		m, ok := r.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k, v := range m {
+			switch v.(type) {
+			case map[string]any, []any:
+				if named, ok := v.(map[string]any); ok && named["name"] != nil {
+					scalar[k] = true // shown by its name
+				}
+			default:
+				scalar[k] = true
+			}
 		}
 	}
 	var cols []string
@@ -1198,6 +1480,21 @@ func autoColumns(rows []any) []string {
 	sort.Strings(rest)
 	cols = append(cols, rest...)
 	if len(cols) > maxAutoColumns {
+		hasError := false
+		for _, c := range cols[:maxAutoColumns] {
+			if c == "error" {
+				hasError = true
+				break
+			}
+		}
+		if !hasError {
+			for _, c := range cols[maxAutoColumns:] {
+				if c == "error" {
+					cols[maxAutoColumns-1] = "error"
+					break
+				}
+			}
+		}
 		cols = cols[:maxAutoColumns]
 	}
 	return cols
@@ -1225,8 +1522,20 @@ func cell(v any, max int) string {
 		parts := make([]string, 0, len(x))
 		simple := true
 		for _, e := range x {
-			switch e.(type) {
-			case map[string]any, []any:
+			switch o := e.(type) {
+			case map[string]any:
+				if max > 0 {
+					if n, ok := o["name"].(string); ok && n != "" {
+						parts = append(parts, cell(n, 0))
+						continue
+					}
+					if id, ok := o["id"].(string); ok && id != "" {
+						parts = append(parts, cell(id, 0))
+						continue
+					}
+				}
+				simple = false
+			case []any:
 				simple = false
 			}
 			parts = append(parts, cell(e, 0))
@@ -1241,7 +1550,9 @@ func cell(v any, max int) string {
 		b, _ := json.Marshal(x)
 		s = string(b)
 	}
-	s = strings.ReplaceAll(s, "\n", " ")
+	// Strip terminal sequences before counting runes so the cut cannot
+	// leave half a command or spend the cell's width on hidden text.
+	s = output.SanitizeTerminalText(s)
 	if r := []rune(s); max > 0 && len(r) > max {
 		s = string(r[:max-1]) + "…"
 	}

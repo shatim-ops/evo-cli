@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"unicode"
@@ -164,14 +165,14 @@ func (p *Printer) Success(msg string) {
 }
 
 // Warning prints a warning message in yellow to the error writer; in JSON
-// mode as a {"warning": "..."} line, so that it is neither lost nor breaks
+// mode as a JSON line marked as untrusted, so that it is neither lost nor breaks
 // a parser reading stderr. As text it is one line, cleaned as a step line
 // is: a warning of deploy carries the cloud's text («Риск», conclusion
 // 291-1).
 func (p *Printer) Warning(msg string) {
 	p.ProgressDone()
 	if p.mode == ModeJSON {
-		_ = json.NewEncoder(p.errOut).Encode(map[string]string{"warning": msg})
+		_ = json.NewEncoder(p.errOut).Encode(map[string]any{"warning": msg, "_untrusted": []string{"warning"}})
 		return
 	}
 	msg = sanitizeCell(msg)
@@ -248,6 +249,11 @@ func sanitizeRow(row []string) []string {
 // line with a name from the cloud).
 func SanitizeCell(s string) string { return sanitizeCell(s) }
 
+// SanitizeTerminalText keeps the visible text of a log entry or table
+// value, even if a terminal command was cut off at the end of the field.
+// Apply it before measuring or truncating the value.
+func SanitizeTerminalText(s string) string { return sanitizeText(s, terminalCommands) }
+
 // sanitizeLines is sanitizeCell for each line of s: the line breaks of a
 // text of several lines stay, everything else is cleaned as a cell is. A
 // line after the first always starts indented — a service's refusal quoted
@@ -266,14 +272,35 @@ func sanitizeLines(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// sanitizeCell makes a table cell safe for a terminal. Cells carry names
+const (
+	// CSI has parameter bytes, intermediate bytes and a final command byte.
+	csiPrefix = `(?:\x1b\[|\x{9b})[0-?]*[ -/]*`
+	// OSC runs to the first BEL or ST. If neither appears on this line,
+	// discard the remainder of the line only.
+	oscChar = `[^\r\n\x{2028}\x{2029}]`
+	ansiOSC = `(?:\x1b\]|\x{9d})(?:` + oscChar + `*?(?:\x07|\x1b\\|\x{9c})|` + oscChar + `*)`
+)
+
+var (
+	ansiCSI          = regexp.MustCompile(csiPrefix + `[@-~]`)
+	terminalCommands = regexp.MustCompile(ansiOSC + `|` + csiPrefix + `[@-~]?|\x1b`)
+)
+
+// In diagnostics and progress messages only complete CSI commands are
+// removed. Other controls remain visible as placeholders.
+func sanitizeCell(s string) string { return sanitizeText(s, ansiCSI) }
+
+// sanitizeText makes a table cell safe for a terminal. Cells carry names
 // and descriptions from the cloud: an escape sequence could repaint or
 // clear the screen, a tab or a line break would break the columns.
 // A line or paragraph separator (Zl, Zp) breaks a line as a line break
 // does, and a format character (Cf: a bidi override, a zero-width space)
 // changes what the text reads as: the same class the preview escapes
 // (#1882; Astra, #1950). Invalid UTF-8 becomes U+FFFD.
-func sanitizeCell(s string) string {
+func sanitizeText(s string, commands *regexp.Regexp) string {
+	if strings.ContainsAny(s, "\x1b\u009b\u009d") {
+		s = commands.ReplaceAllString(s, "")
+	}
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r == '\t' || r == '\n' || r == '\r' || unicode.In(r, unicode.Zl, unicode.Zp):
@@ -327,17 +354,120 @@ type ErrorBody struct {
 	// Details are the fields of a tool's error answer beyond the error
 	// (clerrors.CLIError.Details); left out when there are none.
 	Details map[string]any `json:"details,omitempty"`
+	// Untrusted names the fields of this error object that may carry text
+	// from the cloud or a workload ("message", "hint").
+	Untrusted []string `json:"_untrusted,omitempty"`
 }
 
 // JSONError writes
-// {"error": {"code": N, "reason": "...", "message": "...", "hint": "...", "details": {...}}}
+// {"error": {"code": N, "reason": "...", "message": "...", "hint": "...", "details": {...}, "_untrusted": [...]}}
 // to the error writer. code is the process exit code, reason the symbolic
-// code of the error; without a hint or details their keys are left out.
+// code of the error; without a hint, details, or untrusted fields their keys
+// are left out.
 func (p *Printer) JSONError(code int, reason, message, hint string, details map[string]any) error {
+	cleanDetails, topUntrusted := splitErrorUntrusted(message, hint, details)
 	enc := json.NewEncoder(p.errOut)
 	return enc.Encode(struct {
 		Error ErrorBody `json:"error"`
-	}{ErrorBody{Code: code, Reason: reason, Message: message, Hint: hint, Details: details}})
+	}{ErrorBody{
+		Code:      code,
+		Reason:    reason,
+		Message:   message,
+		Hint:      hint,
+		Details:   cleanDetails,
+		Untrusted: topUntrusted,
+	}})
+}
+
+// splitErrorUntrusted separates the "_untrusted" entries carried in details
+// between the top-level error object ("message", "hint") and the keys that
+// actually remain inside details. Tool error answers list "error" and "hint"
+// on a flat object alongside extra fields; once the CLI lifts them into
+// ErrorBody.Message and ErrorBody.Hint, leaving "error"/"hint" inside
+// details._untrusted both leaves error.message unmarked and names keys absent
+// from details.
+func splitErrorUntrusted(message, hint string, details map[string]any) (map[string]any, []string) {
+	if len(details) == 0 {
+		return details, nil
+	}
+	raw, hasUntrusted := details["_untrusted"]
+	if !hasUntrusted {
+		return details, nil
+	}
+	names, ok := untrustedNames(raw)
+	if !ok {
+		return details, nil
+	}
+	var top, nested []string
+	addUnique := func(dst *[]string, s string) {
+		for _, v := range *dst {
+			if v == s {
+				return
+			}
+		}
+		*dst = append(*dst, s)
+	}
+	for _, k := range names {
+		switch k {
+		case "error":
+			if message != "" {
+				addUnique(&top, "message")
+			}
+			if _, present := details["error"]; present {
+				addUnique(&nested, "error")
+			}
+		case "message":
+			if _, present := details["message"]; present {
+				addUnique(&nested, "message")
+			} else if message != "" {
+				addUnique(&top, "message")
+			}
+		case "hint":
+			if hint != "" {
+				addUnique(&top, "hint")
+			}
+			if _, present := details["hint"]; present {
+				addUnique(&nested, "hint")
+			}
+		default:
+			if k != "" && k != "_untrusted" {
+				if _, present := details[k]; present {
+					addUnique(&nested, k)
+				}
+			}
+		}
+	}
+	clean := make(map[string]any, len(details))
+	for k, v := range details {
+		if k == "_untrusted" {
+			continue
+		}
+		clean[k] = v
+	}
+	if len(nested) > 0 {
+		clean["_untrusted"] = nested
+	}
+	if len(clean) == 0 {
+		clean = nil
+	}
+	return clean, top
+}
+
+func untrustedNames(raw any) ([]string, bool) {
+	switch v := raw.(type) {
+	case []string:
+		return v, true
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func warningPrefix() string { return i18n.T("Warning: ", "Предупреждение: ") }

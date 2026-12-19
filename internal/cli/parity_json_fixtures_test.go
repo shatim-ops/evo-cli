@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/deploy"
 	"github.com/shatim-ops/evo-cli/internal/deployplan"
@@ -43,6 +42,9 @@ import (
 // fake answers a create or a delete.
 const jsonOp = `{"id":"` + parityVM + `","resource_id":"` + parityVM + `","resourceId":"` + parityVM + `","done":true}`
 
+// The allocation available for new VMs is distinct from parityRecordedFIP.
+const parityFreeIP = "203.0.113.11"
+
 // jsonFake is the state the answers change: a VM deleted is gone after, a
 // floating IP attached is in use.
 type jsonFake struct {
@@ -56,16 +58,18 @@ type jsonFake struct {
 	// it took.
 	vmRebooting int
 	// vmResized: parityResizeVM took the change to lowcost10-4-8.
-	vmResized    bool
-	releasedFIPs map[string]bool // a successful DELETE makes the GET for that ID return 404
-	fipBound     bool            // the floating IP was attached to the VM
-	writes       []string        // every request that is not a read, with its body
+	vmResized          bool
+	k8sClusterUpgraded bool
+	k8sPoolUpgraded    bool
+	releasedFIPs       map[string]bool // a successful DELETE makes the GET for that ID return 404
+	fipBound           bool            // the floating IP was attached to the VM
+	writes             []string        // every request that is not a read, with its body
 }
 
 func (f *jsonFake) reset() {
 	f.mu.Lock()
 	f.vmGone, f.vmStarted, f.vmStopped, f.fipBound, f.writes = false, false, false, false, nil
-	f.vmRebooting, f.vmResized, f.releasedFIPs = 0, false, nil
+	f.vmRebooting, f.vmResized, f.k8sClusterUpgraded, f.k8sPoolUpgraded, f.releasedFIPs = 0, false, false, false, nil
 	f.mu.Unlock()
 }
 
@@ -103,6 +107,38 @@ func sameFIPReceipt(write string) string {
 		return write
 	}
 	return fipCreateWrite + target + " " + strings.Replace(body, field, `"description":"<FIP create receipt>"`, 1)
+}
+
+const vmCreateWrite = "POST compute.api.cloud.ru/api/v1.1/vms?"
+
+var vmCreateMarker = regexp.MustCompile(`^evo-vm-[A-Z2-7]{26}$`)
+
+// Each independent provision request must send its own valid marker.
+// Compare all other bytes of the URL and body, including nested metadata.
+type provisionMarkers map[string]bool
+
+func (seen provisionMarkers) comparableWrite(t *testing.T, tool, write string) string {
+	t.Helper()
+	if (tool != "provision" && tool != "deploy_apply" && tool != "deploy") || !strings.HasPrefix(write, vmCreateWrite) {
+		return sameFIPReceipt(write)
+	}
+	query, body, _ := strings.Cut(strings.TrimPrefix(write, vmCreateWrite), " ")
+	var requests []struct {
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(body), &requests); err != nil || len(requests) != 1 || !vmCreateMarker.MatchString(requests[0].Description) {
+		t.Fatal("VM create must send one spec with a valid creation marker")
+	}
+	marker := requests[0].Description
+	if seen[marker] {
+		t.Fatal("independent VM creates reused a creation marker")
+	}
+	seen[marker] = true
+	field := `"description":"` + marker + `"`
+	if strings.Count(body, field) != 1 {
+		t.Fatal("ambiguous VM creation marker in the request")
+	}
+	return vmCreateWrite + query + " " + strings.Replace(body, field, `"description":"<VM create marker>"`, 1)
 }
 
 func TestSameFIPReceipt_OnlyGeneratedDescription(t *testing.T) {
@@ -178,7 +214,7 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 		case p == "/api/v1/vms/"+parityVM && get && !f.gone():
 			// The VM of parityVM with its primary interface, ready: the
 			// floating IP of provision and deploy goes there.
-			return write(`{"id":"` + parityVM + `","name":"web","state":"running","interfaces":[{"id":"` + parityNIC +
+			return write(`{"id":"` + parityVM + `","name":"web","state":"running","flavor":{"id":"` + pvFlavor + `","name":"gen-2-4"},"interfaces":[{"id":"` + parityNIC +
 				`","name":"eth0","type":"regular","ip_address":"192.0.2.5","primary":true,"state":"created"}]}`)
 		case p == "/api/v1/vms/"+parityStoppedVM && get:
 			// Stopped until a power command starts it; the world ends the
@@ -251,15 +287,28 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 		case p == "/api/v1/images" && r.Method == http.MethodPost:
 			return write(`{"id":"` + parityVM + `","name":"golden"}`)
 		case p == "/api/v1/floating-ips" && r.Method == http.MethodPost:
+			var req struct {
+				InterfaceID string `json:"interface_id"`
+			}
+			if r.Body != nil {
+				body, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(body, &req)
+			}
 			f.mu.Lock()
 			delete(f.releasedFIPs, parityVM)
+			if req.InterfaceID != "" {
+				f.fipBound = true
+			}
 			f.mu.Unlock()
-			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"available"}`)
+			if req.InterfaceID != "" {
+				return write(`{"id":"` + parityVM + `","ip_address":"` + parityFreeIP + `","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + req.InterfaceID + `"}}`)
+			}
+			return write(`{"id":"` + parityVM + `","ip_address":"` + parityFreeIP + `","state":"available"}`)
 		case p == "/api/v1/floating-ips/"+parityVM && r.Method == http.MethodPut:
 			f.mu.Lock()
 			f.fipBound = true
 			f.mu.Unlock()
-			return write(`{"id":"` + parityVM + `","ip_address":"203.0.113.10","state":"in_use"}`)
+			return write(`{"id":"` + parityVM + `","ip_address":"` + parityFreeIP + `","state":"in_use","vm":{"id":"` + parityVM + `"},"interface":{"id":"` + parityNIC + `"}}`)
 		case knownFIP && r.Method == http.MethodDelete:
 			f.mu.Lock()
 			if f.releasedFIPs == nil {
@@ -270,16 +319,19 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 			return write(`{}`)
 		case knownFIP && get:
 			f.mu.Lock()
-			bound, released := f.fipBound || fipID == parityRecordedFIP, f.releasedFIPs[fipID]
+			bound, released := f.fipBound, f.releasedFIPs[fipID]
 			f.mu.Unlock()
 			if released {
 				w.WriteHeader(http.StatusNotFound)
 				return write(`{"message":"floating IP not found"}`)
 			}
-			if bound {
-				return write(`{"id":"` + fipID + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
+			if fipID == parityRecordedFIP {
+				return write(`{"id":"` + fipID + `","name":"fip-` + parityVM + `","ip_address":"203.0.113.10","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
 			}
-			return write(`{"id":"` + fipID + `","ip_address":"203.0.113.10","state":"available"}`)
+			if bound {
+				return write(`{"id":"` + fipID + `","ip_address":"` + parityFreeIP + `","state":"in_use","vm":{"id":"` + parityVM + `"}}`)
+			}
+			return write(`{"id":"` + fipID + `","ip_address":"` + parityFreeIP + `","state":"available"}`)
 		case strings.HasPrefix(p, "/api/v1/security-groups/") && strings.HasSuffix(p, "/rules") && r.Method == http.MethodPost:
 			return write(`{"id":"` + parityVM + `","direction":"ingress","ip_protocol":"tcp","state":"created"}`)
 		}
@@ -291,10 +343,8 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 			return write(`{"zones":[{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}]}`)
 		case p == "/v1/publicZones/"+parityVM && get:
 			return write(`{"id":"` + parityVM + `","name":"example","domain":"example.com.","state":"ok"}`)
-		case p == "/v1/privateZones" && get:
-			return write(`{"zones":[]}`)
 		case strings.HasSuffix(p, "RecordsSole") && get:
-			return write(`{"records":[]}`)
+			return write(`{"records":[{"id":"` + parityVM + `","name":"api","type":"A","ttl":300,"values":["192.0.2.20"]}]}`)
 		case strings.Contains(p, "RecordsSole/") && get:
 			return write(`{"id":"` + parityVM + `","name":"www","type":"A","values":["192.0.2.10"]}`)
 		case strings.HasPrefix(p, "/v1/operations/") || !get:
@@ -303,7 +353,33 @@ func (f *jsonFake) answer(r *http.Request) *http.Response {
 	case "mk8s.api.cloud.ru":
 		switch {
 		case p == "/v3/clusters" && get:
-			return write(`{"clusters":[]}`)
+			return write(`{"clusters":[{"id":"` + addonClusterID + `","name":"k8s-old","state":"READY","kubeVersion":"v1.31.4"}]}`)
+		case p == "/v3/clusters/"+addonClusterID && get:
+			f.mu.Lock()
+			upgraded := f.k8sClusterUpgraded
+			f.mu.Unlock()
+			if upgraded {
+				return write(`{"id":"` + addonClusterID + `","name":"k8s-dev","status":"OBJECT_STATUS_RUNNING","version":"v1.32.1","projectId":"` + pvProject + `","controlPlane":{"version":"v1.32.1"},"versionUpgrade":{"upgradeAvailable":false,"availableVersions":[]}}`)
+			}
+		case p == "/v3/clusters/"+addonClusterID+":upgrade" && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.k8sClusterUpgraded = true
+			f.mu.Unlock()
+			return write(`{"id":"` + addonClusterID + `","resourceId":"` + addonClusterID + `","done":true}`)
+		case p == "/v3/operations/"+addonClusterID && get:
+			return write(`{"id":"` + addonClusterID + `","resourceId":"` + addonClusterID + `","done":true}`)
+		case p == "/v3/nodePools/"+parityVM && get:
+			f.mu.Lock()
+			upgraded := f.k8sPoolUpgraded
+			f.mu.Unlock()
+			if upgraded {
+				return write(strings.Replace(addonNodePool, `"version":"v1.31.4"`, `"version":"v1.32.1"`, 1))
+			}
+		case p == "/v3/nodePools/"+parityVM+":upgrade" && r.Method == http.MethodPost:
+			f.mu.Lock()
+			f.k8sPoolUpgraded = true
+			f.mu.Unlock()
+			return write(jsonOp)
 		case strings.HasSuffix(p, ":getKubeConfig"):
 			kc := "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: https://192.0.2.1:6443\ncontexts:\n- name: c\n  context:\n    cluster: c\n    user: u\ncurrent-context: c\nusers:\n- name: u\n  user:\n    token: fake\n"
 			return write(`{"config":"` + base64.StdEncoding.EncodeToString([]byte(kc)) + `"}`)
@@ -415,7 +491,7 @@ func (c jsonCloud) ListSecurityGroups(ctx context.Context, project string) ([]*p
 }
 
 func (jsonCloud) ListFloatingIPs(context.Context, string) ([]*provision.FloatingIP, error) {
-	return []*provision.FloatingIP{{ID: parityVM, IPAddress: "203.0.113.10", State: "available"}}, nil
+	return []*provision.FloatingIP{{ID: parityVM, IPAddress: parityFreeIP, State: "available"}}, nil
 }
 
 // parityDeployer is the SSH of the VM: every command succeeds, the log is
@@ -478,9 +554,6 @@ func withJSONWorld(t *testing.T) (parityWorld, *jsonFake) {
 			return nil, err
 		}
 		pc := e.Cloud.(parityCloud)
-		if a, ok := pc.CloudAPI.(*provision.CloudRuAdapter); ok {
-			a.Backoff = time.Millisecond // the retries of a failing cloud (TestParity_ErrorReasonEqualsTool)
-		}
 		e.Cloud = jsonCloud{parityCloud: pc, fake: fake}
 		return e, nil
 	}

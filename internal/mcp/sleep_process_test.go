@@ -61,7 +61,7 @@ func TestSleepChild(t *testing.T) {
 		t.Skip("the child of TestStdio_CallSurvivesTheProcessStopped")
 	}
 	httpretry.DefaultBase = toCloud{addr: addr}
-	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "s"}, nil, auth.FileCache{Path: filepath.Join(t.TempDir(), "token.json")})
+	p := auth.NewIAMProvider(auth.Credentials{KeyID: "k", Secret: "fixture-iam-secret"}, nil, auth.FileCache{Path: filepath.Join(t.TempDir(), "token.json")})
 	// Held for the test, as cli.tokenProvider holds it for the process:
 	// the renewal of a refused token finds live providers only (weak).
 	t.Cleanup(func() { runtime.KeepAlive(p) })
@@ -215,7 +215,7 @@ func TestStdio_CallSurvivesTheProcessStopped(t *testing.T) {
 				_ = cmd.Wait()
 			}()
 
-			call := initLine + "\n" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pg_operation","arguments":{"operation_id":"op-1","wait_seconds":45}}}` + "\n"
+			call := initLine + "\n" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pg_operation","arguments":{"operation_id":"00000000-0000-4000-8000-000000000001","wait_seconds":45}}}` + "\n"
 			if _, err := io.WriteString(stdin, call); err != nil {
 				t.Fatal(err)
 			}

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"regexp"
 	"sort"
@@ -21,7 +22,6 @@ import (
 	"testing"
 
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
-	"github.com/shatim-ops/evo-cli/internal/provision"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -158,15 +158,20 @@ var jsonAliasCompat = map[string]jsonCompat{
 			"как с v1.0, у инструмента API_UNREACHABLE (тот же код 1): вопрос владельцу",
 		check: func(cmdOut, _, text string) string {
 			var tool struct {
-				Checks []tools.DoctorCheck `json:"checks"`
-				OK     bool                `json:"ok"`
+				Checks         []tools.DoctorCheck `json:"checks"`
+				OK             bool                `json:"ok"`
+				AccessFileNote string              `json:"access_file_note,omitempty"`
 			}
 			if err := json.Unmarshal([]byte(text), &tool); err != nil {
 				return "the tool's answer is not doctor's"
 			}
 			// The CLI's part is the same on this machine; the probes take
 			// their own time in each run.
-			want := sameVolatile(toJSONText(map[string]any{"checks": doctorLocal(tool.Checks), "ok": tool.OK}))
+			wantObj := map[string]any{"checks": doctorLocal(tool.Checks), "ok": tool.OK}
+			if tool.AccessFileNote != "" {
+				wantObj["access_file_note"] = tool.AccessFileNote
+			}
+			want := sameVolatile(toJSONText(wantObj))
 			if got := sameVolatile(cmdOut); !reflect.DeepEqual(parseObject(got), parseObject(want)) {
 				return "not the tool's checks with the CLI's around them: " + jsonDiff(got, want)
 			}
@@ -319,10 +324,11 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 		}
 		return args, done
 	}
+	markers := provisionMarkers{}
 	reset, takeWrites := fake.reset, func() []string {
 		ws := fake.takeWrites()
 		for i := range ws {
-			ws[i] = sameVolatile(sameFIPReceipt(ws[i]))
+			ws[i] = sameVolatile(markers.comparableWrite(t, c.tool.Name, ws[i]))
 		}
 		sort.Strings(ws)
 		return ws
@@ -355,6 +361,15 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 	flagJSON, flagDryRun, flagYes = false, false, false
 	tl, _ := newRegistry().Lookup(c.tool.Name)
 	r.text, r.isErr = tl.Handler(context.Background(), args)
+	if (c.tool.Name == "k8s_upgrade" || c.tool.Name == "k8s_nodepool_upgrade") && parseObject(r.text)["status"] == "confirmation_required" {
+		if len(takeWrites()) != 0 {
+			t.Fatalf("%s: first confirmed=true without preview wrote to the cloud", c.tool.Name)
+		}
+		if pid, _ := parseObject(r.text)["preview_id"].(string); pid != "" {
+			args["preview_id"] = pid
+		}
+		r.text, r.isErr = tl.Handler(context.Background(), args)
+	}
 	r.toolWrites = takeWrites()
 	done()
 	// What the command or the tool recorded (deploy writes the state) is
@@ -365,49 +380,84 @@ func runJSONCase(t *testing.T, c jsonCase, w parityWorld, fake *jsonFake) jsonRu
 }
 
 // planID is the id deploy_plan gives each plan: two calls make two plans;
-// stamp is a time of the call (expires_at of a plan); fipName is a name of
-// a floating IP, which provision.BootFIPName ends with the time of the call;
-// planName is the minute deployplan.Resolve names a VM by when the plan
-// names none; latency is how long a probe of doctor took; failedReads is
-// how many reads a wait at its limit made; deployKey is the
-// fingerprint of the agent's deploy key, which each world makes anew. The
-// TTL of the token is not masked: the world's clock is stopped
+// stamp is a time of the call (expires_at of a plan); planName is the minute
+// deployplan.Resolve names a VM by when the plan names none; latency is how
+// long a probe of doctor took; failedReads is how many reads a wait at its
+// limit made; deployKey is the fingerprint of the agent's deploy key, which
+// each world makes anew. Floating IP names are deterministic and compared
+// literally. The TTL of the token is not masked: the world's clock is stopped
 // (stoppedClock).
 var (
-	planID   = regexp.MustCompile(`plan-[0-9a-f]{12,}`)
-	stamp    = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
-	fipName  = regexp.MustCompile(`fip-[0-9a-z.-]+`)
-	planName = regexp.MustCompile(`-\d{8}-\d{4}\b`)
-	latency  = regexp.MustCompile(`reachable \(\d+(\.\d)?m?s\)`)
+	planID           = regexp.MustCompile(`plan-[0-9a-f]{12,}`)
+	previewIDJSON    = regexp.MustCompile(`("preview_id":\s*")([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(")`)
+	previewIDText    = regexp.MustCompile(`(preview_id:\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
+	previewTokenJSON = regexp.MustCompile(`("preview_token":\s*")pt-[0-9a-f]{24}(")`)
+	previewTokenText = regexp.MustCompile(`((?:preview[_ ]token|токен превью):\s+)pt-[0-9a-f]{24}\b`)
+	stamp            = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)`)
+	planName         = regexp.MustCompile(`-\d{8}-\d{4}\b`)
+	latency          = regexp.MustCompile(`reachable \(\d+(\.\d)?m?s\)`)
 	// failedReads: the reads of a wait that ended at its limit — how many
 	// fit in it depends on the clock of the call (waitReads).
 	failedReads = regexp.MustCompile(`"failed_reads": \d+`)
 	// deployKey: the preview of deploy_apply (FB180-7); its comment is
 	// quoted, and the quotes escaped once more inside a JSON string.
 	deployKey = regexp.MustCompile(`SHA256:[A-Za-z0-9+/]+(( \\?"[^"\\]*\\?")? \((the agent's deploy key of evo|ключ развёртывания evo для агента)\))`)
+	// deployPreviewTokenRe: the one-use random token issued on each deploy preview.
+	deployPreviewTokenRe = regexp.MustCompile(`"preview_token":\s*"[0-9a-f]{32}"`)
 )
 
 // sameVolatile reads the ids and the times each call makes anew as one.
 func sameVolatile(s string) string {
 	s = planID.ReplaceAllString(sameJobID(s), "plan-<id>")
-	// A command and its tool a second apart name the floating IP of a new
-	// VM differently: only the time differs.
-	s = fipName.ReplaceAllStringFunc(s, func(name string) string {
-		i := strings.LastIndex(name, "-")
-		if vm := strings.TrimPrefix(name[:i], "fip-"); provision.IsBootFIPOf(name, vm) {
-			return name[:i+1] + "<time>"
-		}
-		return name
-	})
+	s = previewIDJSON.ReplaceAllString(s, `${1}<preview-id>${3}`)
+	s = previewIDText.ReplaceAllString(s, `${1}<preview-id>`)
+	s = previewTokenJSON.ReplaceAllString(s, `${1}<preview-token>${2}`)
+	s = previewTokenText.ReplaceAllString(s, `${1}<preview-token>`)
 	s = stamp.ReplaceAllString(s, "<time>")
 	s = planName.ReplaceAllString(s, "-<minute>")
 	s = deployKey.ReplaceAllString(s, "SHA256:<deploy key>$1")
+	s = deployPreviewTokenRe.ReplaceAllString(s, `"preview_token": "<token>"`)
 	s = failedReads.ReplaceAllString(s, `"failed_reads": "<n>"`)
 	return latency.ReplaceAllString(s, "reachable (<latency>)")
 }
 
+func TestParity_SameVolatileKeepsDeterministicFIPNamesLiteral(t *testing.T) {
+	base := sameVolatile(`{"floating_ip_name":"fip-web-boot"}`)
+	fallback := sameVolatile(`{"floating_ip_name":"fip-web-boot1"}`)
+	if base != `{"floating_ip_name":"fip-web-boot"}` || fallback != `{"floating_ip_name":"fip-web-boot1"}` {
+		t.Fatalf("deterministic FIP names were normalized: base=%s fallback=%s", base, fallback)
+	}
+	if base == fallback {
+		t.Fatalf("base and occupied-name fallback compared equal after normalization: %s", base)
+	}
+	if got := sameVolatile(`{"preview_token":"pt-0123456789abcdef01234567"}`); got != `{"preview_token":"<preview-token>"}` {
+		t.Fatalf("preview_token JSON normalization = %s", got)
+	}
+	if got := sameVolatile("  preview token: pt-0123456789abcdef01234567\n"); got != "  preview token: <preview-token>\n" {
+		t.Fatalf("preview token EN text normalization = %s", got)
+	}
+	if got := sameVolatile("  токен превью: pt-0123456789abcdef01234567\n"); got != "  токен превью: <preview-token>\n" {
+		t.Fatalf("preview token RU text normalization = %s", got)
+	}
+	if got := sameVolatile("  plan: plan-0123456789ab\n"); strings.Contains(got, "<preview-token>") {
+		t.Fatalf("human preview without preview token must not match <preview-token>: %s", got)
+	}
+}
+
+func pinStateDir(t *testing.T) {
+	t.Helper()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := stateDir
+	stateDir = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() { stateDir = old })
+}
+
 func TestParity_JSONEqualsTool(t *testing.T) {
 	w, fake := withJSONWorld(t)
+	pinStateDir(t)
 	cases, withCommand, bad := jsonCases(t)
 	compat := 0
 	seen, logged, needed := map[string]bool{}, map[string]bool{}, map[string]bool{}
@@ -520,6 +570,7 @@ func copyArgs(m map[string]any) map[string]any {
 // (status without a deployment, deploy list) succeeds on both.
 func TestParity_ErrorReasonEqualsTool(t *testing.T) {
 	w, fake := withJSONWorld(t)
+	pinStateDir(t)
 	cases, _, bad := jsonCases(t)
 	faults := []struct {
 		name string
@@ -636,11 +687,12 @@ func s3BadRequest(r *http.Request) (*http.Response, error) {
 
 // cliError is the error envelope of a command with --json.
 type cliError struct {
-	Code    int            `json:"code"`
-	Reason  string         `json:"reason"`
-	Message string         `json:"message"`
-	Hint    string         `json:"hint"`
-	Details map[string]any `json:"details"`
+	Code      int            `json:"code"`
+	Reason    string         `json:"reason"`
+	Message   string         `json:"message"`
+	Hint      string         `json:"hint"`
+	Details   map[string]any `json:"details"`
+	Untrusted []string       `json:"_untrusted"`
 }
 
 // errorEnvelope is the last {"error":…} line of stderr.

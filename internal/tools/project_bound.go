@@ -13,13 +13,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/pager"
+	"github.com/shatim-ops/evo-cli/internal/projectscope"
 	"github.com/shatim-ops/evo-cli/internal/provision"
+	"github.com/shatim-ops/evo-cli/internal/stack"
+	"github.com/shatim-ops/evo-cli/internal/state"
 )
 
 // The resources a project-bound registry (SetProjectBound: evo mcp
@@ -54,9 +58,8 @@ type ownerKind struct {
 	// project does not hold the resource. The preview of a change
 	// addressed by id names it (namedProject).
 	project func(ctx context.Context, c *ownerCall, id string) (string, error)
-	// card reads the resource by id, whatever its project; nil when the
-	// kind is told by a list of the call's project. doctor checks a cut
-	// delete with it (checkByID).
+	// card reads one resource by ID for diagnostics. A disk on a
+	// restricted server needs admission by its project list first.
 	card func(ctx context.Context, c *ownerCall, id string) (map[string]any, error)
 }
 
@@ -66,6 +69,9 @@ type idArg struct {
 	name string
 	kind *ownerKind
 	why  string
+	// listTool names the list tool where ids for this argument come from when
+	// kind is nil (for example, whyListed resolved directly by the handler).
+	listTool string
 	// target: the call changes this resource or creates inside it, and its
 	// request names no project of its own, so the write lands in the
 	// project of this resource (namedProject).
@@ -85,7 +91,7 @@ const (
 	whyProjectArg = "the project itself: the server's engine factory admits only the projects of --allow-project (checkAllowedProject); " +
 		"org_quotas and iam_service_accounts are the documented reads of other projects"
 	whyCatalogue = "an entry of a catalogue shared by every project (zone, specification, version), not a project's resource"
-	whyLocal     = "a local object of this host (plan, stack job), not a cloud resource; a stack job runs only in the server's project (checkJobProject)"
+	whyLocal     = "a saved plan or stack job: the registry checks its stored project before using the object"
 	whyListed    = "the handler resolves it through the project's own list (vm_list, list_floating_ips, list_security_groups, " +
 		"list_subnets) and refuses one that is not there"
 	whyFilter = "a filter of a list of the call's project (listSpecs): evo resolves it through the project's own list and only compares it with " +
@@ -148,6 +154,134 @@ func checkedIDArgs(tool string) []idArg {
 	return out
 }
 
+type callProjectKey struct{}
+type admittedTargetKey struct{ tool string }
+
+// admittedTarget identifies the primary argument independently of auxiliary IDs.
+type admittedTarget struct{ argument, id string }
+
+func (t admittedTarget) matches(record string) bool {
+	arg, id, ok := strings.Cut(record, "=")
+	return ok && t.argument == arg && t.id == id
+}
+
+func targetOfCall(ctx context.Context, tool string) (admittedTarget, bool) {
+	t, ok := ctx.Value(admittedTargetKey{tool}).(admittedTarget)
+	return t, ok
+}
+
+func withCallProject(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, callProjectKey{}, projectscope.Canonical(id))
+}
+
+func callProject(ctx context.Context) string {
+	id, _ := ctx.Value(callProjectKey{}).(string)
+	return id
+}
+
+func sameCallProject(ctx context.Context, a, b string) bool {
+	if callProject(ctx) != "" {
+		return projectscope.Canonical(a) == projectscope.Canonical(b)
+	}
+	return a == b
+}
+
+// admitRecordProject checks only local membership. Older embedded servers
+// delegate membership to their local factory and fail closed on every error.
+func (r *Registry) admitRecordProject(id string) bool {
+	if !r.projectBound {
+		return true
+	}
+	id = projectscope.Canonical(id)
+	if r.projects.Bound() {
+		return r.projects.Allows(id)
+	}
+	if id == "" || r.newEngine == nil {
+		return false
+	}
+	eng, err := r.newEngine(map[string]any{"ProjectID": id})
+	return err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == id
+}
+
+// admitStoredProject also verifies that the server can build a client for
+// the recorded project. Building the engine is local and does not authenticate.
+func (r *Registry) admitStoredProject(id string) bool {
+	if !r.projectBound {
+		return true
+	}
+	id = projectscope.Canonical(id)
+	if id == "" || !r.projects.Allows(id) || r.newEngine == nil {
+		return false
+	}
+	_, err := r.engineForRecord(id)
+	return err == nil
+}
+
+func (r *Registry) admitCall(t Tool, next Handler) Handler {
+	return func(ctx context.Context, args map[string]any) (string, bool) {
+		id := stringArg(args, "project_id")
+		if t.Name == "org_quotas" || t.Name == "iam_service_accounts" {
+			return next(ctx, args)
+		}
+		planID := stringArg(args, "base_plan_id")
+		if t.Name == "deploy_apply" {
+			planID = stringArg(args, "plan_id")
+		}
+		if planID != "" && (t.Name == "deploy_apply" || t.Name == "deploy_plan") {
+			plan, err := r.loadCallPlan(t.Name, planID, id, callerOf(ctx) != nil)
+			if err != nil {
+				return errResult(err), true
+			}
+			id = projectscope.Canonical(plan.ProjectID)
+			ctx = context.WithValue(ctx, admittedPlanKey{}, plan)
+		}
+		if jobID := stringArg(args, "job_id"); jobID != "" && (t.Name == "stack_status" || t.Name == "stack_apply" || t.Name == "stack_destroy") {
+			job, err := r.loadJob(jobID)
+			if err != nil {
+				return errResult(err), true
+			}
+			id = projectscope.Canonical(job.ProjectID)
+			ctx = context.WithValue(ctx, admittedJobKey{}, job)
+		}
+		if id != "" || t.Decl.Project || t.Mutating || t.Name == "stack_plan" {
+			if r.newEngine == nil {
+				return errResult(clierrors.ProjectRequired()), true
+			}
+			var overrides map[string]any
+			if id != "" {
+				overrides = map[string]any{"ProjectID": id}
+			} else if (t.Name == "vpc_route_create" || t.Name == "dns_record_create") && callProject(ctx) == "" && r.projects.First() != "" {
+				// The parent determines where the write lands. Use permitted
+				// credentials for its ownership lookup even without a default.
+				overrides = map[string]any{"ProjectID": r.projects.First()}
+			}
+			eng, err := r.engineFor(ctx, overrides)
+			if err != nil {
+				return errResult(err), true
+			}
+			if eng == nil || !r.admitRecordProject(eng.Config.ProjectID) || (id != "" && projectscope.Canonical(eng.Config.ProjectID) != id) {
+				return errResult(clierrors.ProjectRequired()), true
+			}
+			callAuthPinOf(ctx).setEngineIfEmpty(eng)
+			ctx = withCallProject(ctx, eng.Config.ProjectID)
+			if t.Name == "deploy" {
+				// Check the local target before resolving image IDs or opening an intent.
+				sf, err := state.Read(state.DefaultPath(eng.StateDir))
+				if err != nil {
+					return errResult(state.UnavailableError(err)), true
+				}
+				project := callProject(ctx)
+				if err := engine.CheckDeployTarget(sf, project); err != nil {
+					return errResult(err), true
+				}
+				view := sf.ProjectView(func(id string) bool { return projectscope.Canonical(id) == project })
+				ctx = context.WithValue(ctx, deployViewKey{}, view)
+			}
+		}
+		return next(ctx, args)
+	}
+}
+
 // boundToProjects wraps the handler of t for a registry bound to its projects
 // (SetProjectBound): before the handler, every id argument of the call
 // must name a resource of an allowed project; after a mutating call, the
@@ -163,29 +297,135 @@ func (r *Registry) boundToProjects(t Tool, next Handler) Handler {
 		if !r.projectBound {
 			return next(ctx, args)
 		}
-		c := &ownerCall{r: r, args: args, group: t.Group}
+		c := &ownerCall{r: r, args: args, group: t.Group, pin: callAuthPinOf(ctx)}
 		for _, a := range checks {
-			for _, id := range a.values(args) {
-				if err := a.kind.check(ctx, c, a.kind, id); err != nil {
+			ids := a.values(args)
+			if a.target && a.kind == kindVM && len(ids) == 0 && stringArg(args, "name") != "" {
+				ids = []string{stringArg(args, "name")}
+			}
+			for _, id := range ids {
+				c.verified = ""
+				if networkCreate(t.Name) && a.target {
+					id = projectscope.Canonical(id)
+				}
+				if a.target && a.kind.byName && !looksUUID(id) {
+					vm, err := r.resolveVMFor(ctx, t.Name, id, callProject(ctx))
+					if err != nil {
+						return errResult(err), true
+					}
+					if !projectscope.IsUUID(vm.ID) {
+						return errResult(clierrors.New(clierrors.CodeConfigInvalid, i18n.T("The VM lookup returned an invalid ID.", "При поиске ВМ получен некорректный ID."), i18n.T("Ask the server operator to check the resource.", "Попросите оператора сервера проверить ресурс."))), true
+					}
+					id = vm.ID
+				}
+				if ((t.Name == "vpc_route_create" && a.name == "next_hop_vm_id") ||
+					((t.Name == "tg_create" || t.Name == "backup_create") && a.kind == kindVM && strings.TrimSpace(id) != "")) && !isUUID(id) {
+					return errResult(notInProject(a.kind, id)), true
+				}
+				if err := c.checkArgument(ctx, t.Name, a, id); err != nil {
 					return errResult(err), true
+				}
+				if job, ok := ctx.Value(admittedJobKey{}).(*stack.Job); ok && c.verified != "" && !sameCallProject(ctx, job.ProjectID, c.verified) {
+					return errResult(notInProject(a.kind, id)), true
+				}
+				if a.target && c.primary == "" {
+					c.primary = projectscope.Canonical(c.verified)
+					if c.primary == "" {
+						return errResult(c.admit(a.kind, id, "")), true
+					}
+					ctx = context.WithValue(ctx, admittedTargetKey{t.Name}, admittedTarget{argument: a.name, id: id})
+					if t.Name == "vpc_route_create" {
+						ctx = withCallProject(ctx, c.primary)
+						c.eng = nil // resolve the next hop in the VPC's project
+					}
 				}
 			}
 		}
+		if c.primary != "" {
+			ctx = withCallProject(ctx, c.primary)
+		} else if !t.Mutating && len(checks) == 1 && c.eng != nil && c.verified != "" && c.verified == c.eng.Config.ProjectID {
+			// Pin a read to the same project that established membership.
+			ctx = withCallProject(ctx, c.verified)
+		}
+		if c.admittedOp != nil {
+			ctx = withAdmittedK8sOperation(ctx, *c.admittedOp)
+		}
 		text, isErr := next(ctx, args)
 		if t.Mutating && !isErr {
-			r.ops.remember(t.Group, answerOperationID(text))
+			if opID := answerOperationID(text); opID != "" {
+				if c.primary != "" {
+					if eng, err := r.pinnedEngineFor(withCallProject(ctx, c.primary)); err == nil && eng != nil && projectscope.Canonical(eng.Config.ProjectID) == c.primary {
+						var saID string
+						if m := pinnedMaker(ctx, eng); m != nil {
+							saID = m.ServiceAccountID
+						}
+						if fp := makerFingerprint(eng); fp != "" || saID != "" {
+							r.ops.rememberOwner(t.Group, opID, operationOwner{
+								project:     c.primary,
+								fingerprint: fp,
+								saID:        saID,
+							})
+						} else {
+							r.ops.remember(t.Group, opID)
+						}
+					} else {
+						r.ops.remember(t.Group, opID)
+					}
+				} else {
+					r.ops.remember(t.Group, opID)
+				}
+			}
+		} else if isErr && (t.Name == "dns_record_delete" || t.Name == "vpc_route_delete") {
+			// A cancelled wait can return the accepted operation even when
+			// the deleted resource was originally created outside evo.
+			own, _ := ctx.Value(callRecordsKey{}).(*callRecords)
+			if own != nil && own.hasOpen && own.open.Tool == t.Name && own.open.KeyFingerprint != "" && own.open.ProjectID == c.primary && c.primary != "" {
+				var saID string
+				if own.open.Key != nil {
+					saID = own.open.Key.ServiceAccountID
+				}
+				r.ops.rememberOwner(t.Group, answerOperationID(text), operationOwner{project: c.primary, fingerprint: own.open.KeyFingerprint, saID: saID})
+			}
 		}
 		return text, isErr
 	}
 }
 
+// DNS has project-scoped zone lists. Check only allowed collections, and
+// propagate an incomplete read rather than treating it as proof of absence.
+func (c *ownerCall) checkArgument(ctx context.Context, tool string, a idArg, id string) error {
+	if tool == "vm_get" && a.kind == kindVM && !isUUID(id) {
+		// vm_get validated the selector in checkVMGetArgs and resolves any
+		// non-UUID as a VM name within the call's project (handleVMGet).
+		return nil
+	}
+	if tool != "dns_record_create" || a.kind != kindDNSZone || !c.r.projects.Bound() {
+		return a.kind.check(ctx, c, a.kind, id)
+	}
+	for _, project := range c.r.projects.IDs() {
+		projectCtx := withCallProject(ctx, project)
+		_, err := c.r.dnsRecordZone(projectCtx, id, stringArg(c.args, "type"))
+		if err == nil {
+			return c.admit(a.kind, id, project)
+		}
+		if !stderrors.Is(err, errRecordZoneNotListed) {
+			return err
+		}
+	}
+	return notInProject(a.kind, id)
+}
+
 // ownerCall is one call being checked: the registry, the arguments and the
 // engine of the call's project, built once.
 type ownerCall struct {
-	r     *Registry
-	args  map[string]any
-	group string
-	eng   *engine.Engine
+	r          *Registry
+	args       map[string]any
+	group      string
+	eng        *engine.Engine
+	pin        *callAuthPin
+	verified   string
+	primary    string
+	admittedOp *admittedK8sOperation
 }
 
 // engine is the authenticated engine of the call's project: project_id of
@@ -218,7 +458,7 @@ func (c *ownerCall) project(ctx context.Context) (string, error) {
 // ErrProjectNotAllowed marks the factory's refusal of a project outside
 // the server's (evo mcp --allow-project, checkAllowedProject): admit
 // answers it as notInProject, and any other error of the factory as it is.
-var ErrProjectNotAllowed = stderrors.New("project not allowed on this server")
+var ErrProjectNotAllowed = i18n.Err("project not allowed on this server", "проект не разрешён на этом сервере")
 
 // admit refuses a resource whose project is not allowed: the factory
 // decides, as for project_id (checkAllowedProject). Its refusal is answered
@@ -229,6 +469,7 @@ var ErrProjectNotAllowed = stderrors.New("project not allowed on this server")
 // names no project is refused too, as CONFIG_INVALID: unknown is not
 // allowed, and not absent either.
 func (c *ownerCall) admit(k *ownerKind, id, project string) error {
+	project = projectscope.Canonical(project)
 	if project == "" {
 		return clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.Tf("the answer for %s %s names no project, so this --allow-project server cannot tell whose it is; nothing was done",
@@ -236,14 +477,30 @@ func (c *ownerCall) admit(k *ownerKind, id, project string) error {
 			i18n.T("Ask the server's operator to check the resource in the Cloud.ru console.",
 				"Попросите оператора сервера проверить ресурс в консоли Cloud.ru."))
 	}
-	if _, err := c.r.newEngine(map[string]any{"ProjectID": project}); err != nil {
+	if c.r.projects.Bound() && !c.r.projects.Allows(project) {
+		return notInProject(k, id)
+	}
+	if c.pin != nil {
+		if pinned := c.pin.pinnedEngine(); pinned != nil {
+			if projectscope.Canonical(pinned.Config.ProjectID) == project || c.r.projects.Bound() {
+				c.verified = project
+				return nil
+			}
+		}
+	}
+	if eng, err := c.r.newEngine(map[string]any{"ProjectID": project}); err != nil {
 		if stderrors.Is(err, ErrProjectNotAllowed) {
 			return notInProject(k, id)
 		}
 		// A broken setup (a profile, no key) is that, not "no such
 		// resource" (audit Fable 1.2.1, FB121-5).
 		return err
+	} else if eng == nil || projectscope.Canonical(eng.Config.ProjectID) != project {
+		return clierrors.ProjectRequired()
+	} else if c.pin != nil {
+		c.pin.setEngineIfEmpty(eng)
 	}
+	c.verified = project
 	return nil
 }
 
@@ -273,6 +530,9 @@ func gone(k *ownerKind, id string, err error) error {
 // notThere tells the error of a read by id that says the API has no such
 // resource: its code, or a 404.
 func notThere(err error) bool {
+	if pager.IsIncomplete(err) {
+		return false
+	}
 	var ce *clierrors.CLIError
 	return stderrors.As(err, &ce) && (ce.Code == clierrors.CodeNotFound || ce.Code == clierrors.CodeVMNotFound) ||
 		apiStatus(err) == http.StatusNotFound
@@ -319,10 +579,15 @@ func inProjectList(what, listTool string, list func(ctx context.Context, c *owne
 		return slices.Contains(ids, id), err
 	}
 	k.check = func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error {
-		if ok, err := held(ctx, c, id); err != nil || ok {
+		ok, err := held(ctx, c, id)
+		if err != nil {
 			return err
 		}
-		return notInProject(k, id)
+		if !ok {
+			return notInProject(k, id)
+		}
+		c.verified, err = c.project(ctx)
+		return err
 	}
 	k.project = func(ctx context.Context, c *ownerCall, id string) (string, error) {
 		if ok, err := held(ctx, c, id); err != nil || !ok {
@@ -370,26 +635,154 @@ func clusterIDs(items []map[string]any, err error) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return identifiedIDs(items, i18n.T("a cluster has no ID to check", "у кластера нет ID для проверки"))
+}
+
+func identifiedIDs(items []map[string]any, missing string) ([]string, error) {
 	ids := make([]string, 0, len(items))
 	for _, item := range items {
 		id, _ := item["id"].(string)
 		if strings.TrimSpace(id) == "" {
-			return nil, pager.Incomplete(i18n.T("a cluster has no ID to check", "у кластера нет ID для проверки"))
+			return nil, pager.Incomplete(missing)
 		}
 		ids = append(ids, id)
 	}
 	return ids, nil
 }
 
-var (
-	kindVM = byName(inProjectList("VM", "vm_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
+func diskOwnerKind() *ownerKind {
+	k := inProjectList("disk", "disk_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
+		disks, err := eng.Cloud.ListDisks(ctx, eng.Config.ProjectID)
+		if err != nil {
+			if notThere(err) {
+				return nil, pager.Incomplete(i18n.T("the project disk list was unavailable", "список дисков проекта недоступен"))
+			}
+			return nil, err
+		}
+		return identifiedIDs(disks, i18n.T("a disk has no ID to check", "у диска нет ID для проверки"))
+	}))
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return eng.Cloud.GetDisk(provision.WithExpectedProject(ctx, firstNonEmptyStr(callProject(ctx), eng.Config.ProjectID)), id)
+	}
+	return k
+}
+
+func vmOwnerKind() *ownerKind {
+	k := byName(inProjectList("VM", "vm_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		vms, err := eng.Cloud.ListVMsInProject(ctx, eng.Config.ProjectID)
 		ids := make([]string, 0, len(vms))
 		for _, v := range vms {
+			if v == nil || !v.MatchesProject(eng.Config.ProjectID) {
+				continue
+			}
 			ids = append(ids, v.ID)
 		}
 		return ids, err
 	})))
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		vm, err := eng.Cloud.GetVM(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if vm == nil {
+			return nil, nil
+		}
+		return map[string]any{"id": vm.ID, "name": vm.Name, "state": vm.Status}, nil
+	}
+	return k
+}
+
+func kafkaOwnerKind() *ownerKind {
+	k := inProjectList("Kafka cluster", "kafka_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
+		cli, _, err := c.r.kafkaClientEng(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return clusterIDs(cli.ListClusters(ctx, kafkaQuery()))
+	})
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := kafkaClientForEngine(ctx, eng)
+		if err != nil {
+			return nil, err
+		}
+		return cli.GetCluster(ctx, id)
+	}
+	return k
+}
+
+func redisOwnerKind() *ownerKind {
+	k := inProjectList("Redis cluster", "redis_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
+		cli, _, err := c.r.redisClientEng(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return clusterIDs(cli.ListClusters(ctx, url.Values{}))
+	})
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := redisClientForEngine(ctx, eng)
+		if err != nil {
+			return nil, err
+		}
+		return cli.GetCluster(ctx, id)
+	}
+	return k
+}
+
+func dnsZoneOwnerKind() *ownerKind {
+	k := inProjectList("DNS zone", "dns_zones", dnsZoneIDs)
+	k.card = func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+		eng, err := c.engine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		cli, err := dnsClientForEngine(ctx, eng)
+		if err != nil {
+			return nil, err
+		}
+		var forbidden error
+		for _, vis := range []string{"public", "private"} {
+			m, err := cli.GetZone(ctx, vis, id)
+			if err == nil {
+				return m, nil
+			}
+			if apiStatus(err) == http.StatusForbidden {
+				if forbidden == nil {
+					forbidden = err
+				}
+				continue
+			}
+			if !notThere(err) {
+				return nil, err
+			}
+		}
+		if forbidden != nil {
+			return nil, forbidden
+		}
+		return nil, clierrors.New(clierrors.CodeNotFound,
+			i18n.Tf("DNS zone %s is in neither the public nor the private API", "DNS-зоны %s нет ни в публичном, ни в приватном API", quoteCloud(id)),
+			i18n.T("See dns_zones for the zone ids.", "ID зон — в выводе dns_zones."))
+	}
+	return k
+}
+
+var (
+	kindVM = vmOwnerKind()
 	// A backup's card names its project (project_id): the preview of its
 	// change names the project of a backup of another one, and evo doctor
 	// reads a cut delete by id (FB19I-20).
@@ -404,17 +797,32 @@ var (
 		}
 		return api.GetBackup(ctx, id)
 	})
-	kindDisk = inProjectList("disk", "disk_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
-		disks, err := eng.Cloud.ListDisks(ctx, eng.Config.ProjectID)
-		return mapIDs(disks), err
-	}))
-	kindFIP = inProjectList("floating IP", "list_floating_ips", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
+	kindDisk = diskOwnerKind()
+	kindFIP  = inProjectList("floating IP", "list_floating_ips", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		fips, err := eng.Cloud.ListFloatingIPs(ctx, eng.Config.ProjectID)
-		ids := make([]string, 0, len(fips))
-		for _, f := range fips {
-			ids = append(ids, f.ID)
+		if err != nil {
+			return nil, err
 		}
-		return ids, err
+		wantProject := projectscope.Canonical(eng.Config.ProjectID)
+		conflicting := map[string]bool{}
+		candidates := make([]string, 0, len(fips))
+		for _, f := range fips {
+			if f == nil || strings.TrimSpace(f.ID) == "" {
+				continue
+			}
+			if p := strings.TrimSpace(f.ProjectID); p != "" && wantProject != "" && projectscope.Canonical(p) != wantProject {
+				conflicting[projectscope.Canonical(f.ID)] = true
+				continue
+			}
+			candidates = append(candidates, f.ID)
+		}
+		ids := make([]string, 0, len(candidates))
+		for _, id := range candidates {
+			if !conflicting[projectscope.Canonical(id)] {
+				ids = append(ids, id)
+			}
+		}
+		return ids, nil
 	}))
 	kindNAT = inProjectList("SNAT gateway", "snat_list", computeList(func(ctx context.Context, eng *engine.Engine) ([]string, error) {
 		gws, err := eng.Cloud.ListNATGateways(ctx, eng.Config.ProjectID)
@@ -439,30 +847,53 @@ var (
 
 	// Kafka and Redis answer a cluster without its project
 	// (openapi-kafka.yaml, openapi-redis.yaml): the list of the project.
-	kindKafka = inProjectList("Kafka cluster", "kafka_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
-		cli, _, err := c.r.kafkaClientEng(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return clusterIDs(cli.ListClusters(ctx, kafkaQuery()))
-	})
-	kindRedis = inProjectList("Redis cluster", "redis_list", func(ctx context.Context, c *ownerCall) ([]string, error) {
-		cli, _, err := c.r.redisClientEng(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return clusterIDs(cli.ListClusters(ctx, url.Values{}))
-	})
+	kindKafka = kafkaOwnerKind()
+	kindRedis = redisOwnerKind()
 
 	// A DNS zone: the project's public and private zones, as
 	// dnsZoneVisibility looks a zone up.
-	kindDNSZone = inProjectList("DNS zone", "dns_zones", dnsZoneIDs)
+	kindDNSZone = dnsZoneOwnerKind()
 	// A DNS record names its zone (publicZoneId, privateZoneId in
 	// dns/openapi.yaml), not its project: the zone must be the project's.
 	// The refusal names the record, not the zone of another project.
 	kindDNSRecord = &ownerKind{what: "DNS record", listTool: "dns_records",
+		card: func(ctx context.Context, c *ownerCall, id string) (map[string]any, error) {
+			eng, err := c.engine(ctx)
+			if err != nil {
+				return nil, err
+			}
+			cli, err := dnsClientForEngine(ctx, eng)
+			if err != nil {
+				return nil, err
+			}
+			var forbidden error
+			for _, vis := range []string{"public", "private"} {
+				m, err := dnsGetRecord(ctx, cli, vis, id)
+				if err == nil {
+					return m, nil
+				}
+				if apiStatus(err) == http.StatusForbidden {
+					if forbidden == nil {
+						forbidden = err
+					}
+					continue
+				}
+				if !notThere(err) {
+					return nil, err
+				}
+			}
+			if forbidden != nil {
+				return nil, forbidden
+			}
+			return nil, clierrors.New(clierrors.CodeNotFound,
+				i18n.Tf("DNS record %s is found in neither the public nor the private API", "DNS-запись %s не найдена ни в публичном, ни в приватном API", quoteCloud(id)),
+				dnsRecordListHint(ctx))
+		},
 		check: func(ctx context.Context, c *ownerCall, k *ownerKind, id string) error {
-			zone, setup, err := dnsRecordZone(ctx, c, id)
+			// Visibility and parent discovery can share their GET here.
+			// The admitted get or delete must then read the current record.
+			ctx = context.WithValue(ctx, callRecordsKey{}, &callRecords{})
+			zone, vis, setup, err := dnsRecordZone(ctx, c, id)
 			if err != nil {
 				if setup {
 					return err
@@ -472,21 +903,22 @@ var (
 			if zone == "" {
 				return c.admit(k, id, "")
 			}
-			zones, err := dnsZoneIDs(ctx, c)
+			zones, err := dnsZoneIDsFor(ctx, c, vis)
 			if err != nil {
 				return err
 			}
 			if !slices.Contains(zones, zone) {
 				return notInProject(k, id)
 			}
-			return nil
+			c.verified, err = c.project(ctx)
+			return err
 		},
 		project: func(ctx context.Context, c *ownerCall, id string) (string, error) {
-			zone, _, err := dnsRecordZone(ctx, c, id)
+			zone, vis, _, err := dnsRecordZone(ctx, c, id)
 			if err != nil || zone == "" {
 				return "", err
 			}
-			zones, err := dnsZoneIDs(ctx, c)
+			zones, err := dnsZoneIDsFor(ctx, c, vis)
 			if err != nil || !slices.Contains(zones, zone) {
 				return "", err
 			}
@@ -580,12 +1012,16 @@ var (
 		case d.ProjectID != "":
 			return c.admit(k, id, d.ProjectID)
 		}
-		list, err := eng.Cloud.ListImagesInProject(ctx, eng.Config.ProjectID)
+		list, err := provision.ProjectImagesForSelection(ctx, eng.Cloud, eng.Config.ProjectID)
 		if err != nil {
+			if images.MaskedImageList(err) {
+				return notInProject(k, id)
+			}
 			return err
 		}
 		for _, img := range list {
 			if img.ID == id {
+				c.verified = eng.Config.ProjectID
 				return nil
 			}
 		}
@@ -596,9 +1032,41 @@ var (
 	// nothing does: a bound registry polls only the operations it started
 	// (a mutating call in an allowed project), or a stack job of the
 	// server's project did (crankJob).
-	kindOperation = &ownerKind{what: "operation", check: func(_ context.Context, c *ownerCall, _ *ownerKind, id string) error {
-		if c.r.ops.known(c.group, id) {
+	kindOperation = &ownerKind{what: "operation", check: func(ctx context.Context, c *ownerCall, _ *ownerKind, id string) error {
+		id = strings.TrimSpace(id)
+		owner, known := c.r.ops.lookup(c.group, id)
+		incomplete := known && !owner.conflict && owner.project == ""
+		if (!known || incomplete) && (c.group == "dns" || c.group == "vpc" || c.group == "cert") {
+			if saved, ok := c.r.savedNetworkOperation(ctx, c.group, id); ok {
+				owner, known, incomplete = saved, true, false
+			}
+		}
+		if (!known || incomplete) && c.group == "k8s" {
+			if saved, ok := c.r.savedK8sUpgradeOperation(ctx, id); ok {
+				owner, known, incomplete = saved, true, false
+			} else if incomplete && c.r.hasK8sUpgradeOperationReceipt(id) {
+				known = false
+			}
+		}
+		if known && !owner.conflict && owner.project == "" {
 			return nil
+		}
+		if known && !owner.conflict && c.r.admitRecordProject(owner.project) {
+			eng, err := c.r.pinnedEngineFor(withCallProject(ctx, owner.project))
+			if err == nil && owner.matchesContext(ctx, eng, c.group == "k8s") {
+				c.primary = owner.project
+				if c.group == "k8s" && owner.resourceID != "" {
+					c.admittedOp = &admittedK8sOperation{
+						project:            owner.project,
+						resourceID:         owner.resourceID,
+						tool:               owner.tool,
+						attemptStartedAt:   owner.attemptStartedAt,
+						operationCreatedAt: owner.operationCreatedAt,
+						rotatedKey:         owner.rotatedKey || (owner.fingerprint != "" && makerFingerprint(eng) != owner.fingerprint),
+					}
+				}
+				return nil
+			}
 		}
 		return clierrors.New(clierrors.CodeConfigInvalid,
 			i18n.Tf("operation %s was not started by this server: with --allow-project an operation is read only when this server started it",
@@ -607,6 +1075,32 @@ var (
 				"Прочитайте сам ресурс (инструмент *_get или *_list) или опрашивайте операцию там, где её запустили."))
 	}}
 )
+
+// checkConfiguredImage enforces kindImage ownership on a UUID image from
+// configuration (.evo.yaml / CLOUDRU_IMAGE_ID) when the registry is bound to
+// --allow-project and the call did not supply an explicit image argument.
+// Foreign private image UUIDs are cut off with a neutral NOT_FOUND before
+// BootImage or Resolve runs.
+func (r *Registry) checkConfiguredImage(ctx context.Context, eng *engine.Engine, args map[string]any) error {
+	if !r.projectBound || eng == nil {
+		return nil
+	}
+	if strings.TrimSpace(stringArg(args, "image")) != "" || strings.TrimSpace(stringArg(args, "image_id")) != "" {
+		return nil
+	}
+	ref := strings.TrimSpace(eng.ImageRef())
+	if !images.IsUUID(ref) {
+		return nil
+	}
+	if eng.Auth != nil && eng.Cloud != nil {
+		tok, err := eng.Auth.Token(ctx)
+		if err != nil {
+			return err
+		}
+		eng.Cloud.SetToken(tok.Value)
+	}
+	return kindImage.check(ctx, &ownerCall{r: r, args: args, eng: eng}, kindImage, ref)
+}
 
 // imageProject is the project of image ref (kindImage.project): the one
 // its card names, else the call's when the call's project lists it. A
@@ -625,14 +1119,17 @@ func imageProject(ctx context.Context, c *ownerCall, ref string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	if d.ProjectID != "" {
-		return d.ProjectID, nil
-	}
 	if d.Public || d.Type == provision.ImageTypePublic || d.Type == provision.ImageTypeMarketplace {
 		return "", nil
 	}
-	list, err := eng.Cloud.ListImagesInProject(ctx, eng.Config.ProjectID)
+	if d.ProjectID != "" {
+		return d.ProjectID, nil
+	}
+	list, err := provision.ProjectImagesForSelection(ctx, eng.Cloud, eng.Config.ProjectID)
 	if err != nil {
+		if images.MaskedImageList(err) {
+			return "", nil
+		}
 		return "", err
 	}
 	for _, img := range list {
@@ -643,27 +1140,22 @@ func imageProject(ctx context.Context, c *ownerCall, ref string) (string, error)
 	return "", nil
 }
 
-// dnsRecordZone is the zone of DNS record id. setup marks an error of the
-// client's setup, not of the read of the record.
-func dnsRecordZone(ctx context.Context, c *ownerCall, id string) (zone string, setup bool, _ error) {
+// dnsRecordZone returns the zone and visibility of the record read by ID.
+// setup marks an error building the client.
+func dnsRecordZone(ctx context.Context, c *ownerCall, id string) (zone, visibility string, setup bool, _ error) {
 	cli, err := c.r.dnsClient(ctx)
 	if err != nil {
-		return "", true, err
+		return "", "", true, err
 	}
 	vis, err := dnsRecordVisibility(ctx, cli, c.args, id)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	m, err := dnsGetRecord(ctx, cli, vis, id)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	for _, f := range []string{"publicZoneId", "public_zone_id", "privateZoneId", "private_zone_id"} {
-		if v, _ := m[f].(string); v != "" {
-			return v, false, nil
-		}
-	}
-	return "", false, nil
+	return firstNonEmptyStr(stringArg(m, vis+"ZoneId"), stringArg(m, vis+"_zone_id")), vis, false, nil
 }
 
 // nodePoolProject is the project of a node pool: of its cluster (the pool
@@ -693,12 +1185,16 @@ func nodePoolProject(ctx context.Context, c *ownerCall, id string) (string, erro
 // dnsZoneIDs are the project's public and private DNS zones, as
 // dnsZoneVisibility looks a zone up.
 func dnsZoneIDs(ctx context.Context, c *ownerCall) ([]string, error) {
+	return dnsZoneIDsFor(ctx, c, "public", "private")
+}
+
+func dnsZoneIDsFor(ctx context.Context, c *ownerCall, visibilities ...string) ([]string, error) {
 	cli, err := c.r.dnsClient(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var ids []string
-	for _, vis := range []string{"public", "private"} {
+	for _, vis := range visibilities {
 		zones, err := cli.ListZones(ctx, vis)
 		if err != nil {
 			return nil, err
@@ -717,25 +1213,108 @@ func dnsZoneIDs(ctx context.Context, c *ownerCall) ([]string, error) {
 // operationSet is the operations a bound registry started, by group.
 type operationSet struct {
 	mu  sync.Mutex
-	ids map[string]bool
+	ids map[string]operationOwner
+}
+
+type operationOwner struct {
+	project, fingerprint, saID string
+	resourceID, tool           string
+	receiptID, targetVersion   string
+	verifiedTarget             bool
+	attemptStartedAt           time.Time
+	operationCreatedAt         string
+	rotatedKey                 bool
+	conflict                   bool
+}
+
+func (o operationOwner) matchesContext(ctx context.Context, eng *engine.Engine, resolveIAM bool) bool {
+	if eng == nil || o.project == "" || projectscope.Canonical(eng.Config.ProjectID) != o.project {
+		return false
+	}
+	cur := pinnedMaker(ctx, eng)
+	if resolveIAM && o.saID != "" {
+		if _, err := resolveIAMSubjectChecked(ctx, eng); stderrors.Is(err, errProfileSubjectMismatch) {
+			return false
+		}
+		cur, _ = effectiveMaker(ctx, eng)
+	}
+	if o.saID != "" && cur != nil && cur.ServiceAccountID != "" {
+		return sameServiceAccountID(o.saID, cur.ServiceAccountID)
+	}
+	return o.fingerprint != "" && makerFingerprint(eng) == o.fingerprint
+}
+
+func (o operationOwner) samePrincipal(other operationOwner) bool {
+	if o.project != other.project {
+		return false
+	}
+	if o.resourceID != "" && other.resourceID != "" && o.resourceID != other.resourceID {
+		return false
+	}
+	if o.tool != "" && other.tool != "" && o.tool != other.tool {
+		return false
+	}
+	if o.saID != "" && other.saID != "" {
+		return sameServiceAccountID(o.saID, other.saID)
+	}
+	return o.fingerprint != "" && o.fingerprint == other.fingerprint
 }
 
 func (o *operationSet) remember(group, id string) {
+	o.rememberOwner(group, id, operationOwner{})
+}
+
+func (o *operationSet) rememberOwner(group, id string, owner operationOwner) {
+	id = strings.TrimSpace(id)
 	if id == "" {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.ids == nil {
-		o.ids = map[string]bool{}
+		o.ids = map[string]operationOwner{}
 	}
-	o.ids[group+"/"+id] = true
+	key := group + "/" + id
+	previous := o.ids[key]
+	if previous.conflict || previous.project != "" && owner.project == "" {
+		return
+	}
+	if previous.project != "" && !previous.samePrincipal(owner) {
+		owner.conflict = true
+	}
+	if !owner.conflict && previous.saID != "" && owner.saID == "" {
+		owner.saID = previous.saID
+	}
+	if !owner.conflict && previous.resourceID != "" && owner.resourceID == "" {
+		owner.resourceID = previous.resourceID
+	}
+	if !owner.conflict && previous.tool != "" && owner.tool == "" {
+		owner.tool = previous.tool
+	}
+	if !owner.conflict && !previous.attemptStartedAt.IsZero() && owner.attemptStartedAt.IsZero() {
+		owner.attemptStartedAt = previous.attemptStartedAt
+	}
+	if !owner.conflict && previous.operationCreatedAt != "" && owner.operationCreatedAt == "" {
+		owner.operationCreatedAt = previous.operationCreatedAt
+	}
+	if !owner.conflict && previous.verifiedTarget {
+		if !owner.verifiedTarget {
+			owner.receiptID = previous.receiptID
+			owner.targetVersion = previous.targetVersion
+			owner.verifiedTarget = true
+		} else if previous.receiptID != owner.receiptID || previous.targetVersion != owner.targetVersion {
+			owner.conflict = true
+		}
+	}
+	o.ids[key] = owner
 }
 
-func (o *operationSet) known(group, id string) bool {
+func (o *operationSet) lookup(group, id string) (operationOwner, bool) {
+	id = strings.TrimSpace(id)
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.ids[group+"/"+id]
+	owner, ok := o.ids[group+"/"+id]
+	return owner, ok
 }
 
 // answerOperationID is the operation a tool's answer names: operation_id,
@@ -745,10 +1324,12 @@ func answerOperationID(text string) string {
 	if json.Unmarshal([]byte(text), &m) != nil {
 		return ""
 	}
-	if id, _ := m["operation_id"].(string); id != "" {
+	if id, ok := validCloudID(stringArg(m, "operation_id")); ok {
 		return id
 	}
 	op, _ := m["operation"].(map[string]any)
-	id, _ := op["id"].(string)
-	return id
+	if id, ok := validCloudID(stringArg(op, "id")); ok {
+		return id
+	}
+	return ""
 }

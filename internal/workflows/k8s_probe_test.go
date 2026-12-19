@@ -61,3 +61,48 @@ func TestWorkflows_K8sClusterDeleteOutlastsTheProbe(t *testing.T) {
 		t.Errorf("k8s-smoke: timeout-minutes %d leaves no room for the delete after the probe g12", j.TimeoutMinutes)
 	}
 }
+
+// Both upgrade paths share one cluster creation and the subsequent always()
+// delete. A failed operation must leave time for that delete to finish.
+func TestWorkflows_K8sUpgradeUsesExistingCluster(t *testing.T) {
+	job := readWorkflows(t)["cloud-e2e.yml"].Jobs["k8s-smoke"]
+	var catalog, create, raw, upgrade, cleanup int
+	for i, step := range job.Steps {
+		switch {
+		case strings.Contains(step.Run, "evo k8s options --json"):
+			catalog = i + 1
+			if !strings.Contains(step.If, "' k8supgrade '") || !strings.Contains(step.Run, "./.github/scripts/k8sversion") ||
+				!strings.Contains(step.Run, `"$RUNNER_TEMP/k8s-versions" catalog`) || !strings.Contains(step.Run, `"K8S_VERSION=$base"`) {
+				t.Error("the upgrade slot must choose its base cluster version from the catalogue with the product comparator")
+			}
+		case strings.Contains(step.Run, "k8s create --name"):
+			if create != 0 {
+				t.Fatal("k8s-smoke creates a second cluster")
+			}
+			create = i + 1
+		case strings.Contains(step.Run, "cloud-live.sh k8schange"):
+			raw = i + 1
+			if !strings.Contains(step.If, "!contains(format(' {0} ', inputs.probes), ' k8supgrade ')") {
+				t.Error("the raw upgrade can run in the product upgrade slot")
+			}
+		case strings.Contains(step.Run, "cloud-live.sh k8supgrade"):
+			upgrade = i + 1
+			if !strings.Contains(step.If, "' k8supgrade '") || !strings.Contains(step.If, "!contains(format(' {0} ', inputs.probes), ' g12 ')") ||
+				!strings.Contains(step.Run, `K8S_CLUSTER_ID="$CLUSTER_ID"`) {
+				t.Error("the upgrade slot is unguarded or does not use this job's cluster")
+			}
+			budget := atoi(t, step.Env["K8S_BUDGET"])
+			if budget <= 0 || step.TimeoutMinutes*60 <= budget || 40+30+35+step.TimeoutMinutes+70 > job.TimeoutMinutes {
+				t.Error("the upgrade deadline leaves insufficient time for cleanup")
+			}
+		case strings.Contains(step.Run, "k8s-delete.sh"):
+			cleanup = i + 1
+			if !strings.HasPrefix(step.If, "always()") || !strings.Contains(step.Env["K8S_DEL_WAIT"], "' k8supgrade '") || !strings.Contains(step.Env["K8S_DEL_WAIT"], "4200") {
+				t.Error("the upgrade cluster has no unconditional 70-minute delete")
+			}
+		}
+	}
+	if !(catalog > 0 && create > catalog && raw > create && upgrade > create && cleanup > upgrade && cleanup > raw) {
+		t.Error("the base version must precede cluster creation and both upgrade paths must precede cleanup")
+	}
+}

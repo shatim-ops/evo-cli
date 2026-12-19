@@ -33,22 +33,23 @@ func (s *Registry) adminGET(ctx context.Context, rawurl string) (map[string]any,
 	return tokenGET(ctx, eng.Auth, rawurl)
 }
 
-// adminGETRaw preserves the HTTP status and page structure for list readers.
-func (s *Registry) adminGETRaw(ctx context.Context, rawurl string) ([]byte, int, error) {
+// adminGETRawWithAuth preserves the HTTP status, page structure, and active
+// request credentials for error sanitization.
+func (s *Registry) adminGETRawWithAuth(ctx context.Context, rawurl string) ([]byte, int, []string, error) {
 	eng, err := s.engineFor(ctx, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
-	return tokenGETRaw(ctx, eng.Auth, rawurl)
+	return tokenGETRawWithAuth(ctx, eng.Auth, rawurl)
 }
 
 // tokenGET is adminGET with the token of tp.
 func tokenGET(ctx context.Context, tp auth.TokenProvider, rawurl string) (map[string]any, error) {
-	data, status, err := tokenGETRaw(ctx, tp, rawurl)
+	data, status, authVals, err := tokenGETRawWithAuth(ctx, tp, rawurl)
 	if err != nil {
 		return nil, err
 	}
-	if err := pager.PageStatus(status, data, false, adminStatusError); err != nil {
+	if err := pager.PageStatus(status, data, false, adminStatusErrorFor(authVals)); err != nil {
 		return nil, err
 	}
 	var m map[string]any
@@ -58,30 +59,58 @@ func tokenGET(ctx context.Context, tp auth.TokenProvider, rawurl string) (map[st
 	return m, nil
 }
 
-func tokenGETRaw(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]byte, int, error) {
+const (
+	maxAdminBody      = 4 << 20
+	maxAdminErrorBody = 64 << 10
+)
+
+func tokenGETRawWithAuth(ctx context.Context, tp auth.TokenProvider, rawurl string) ([]byte, int, []string, error) {
 	tok, err := tp.Token(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
+	clierrors.RegisterProcessSecret(tok.Value)
+	authVals := []string{tok.Value}
+	if sp, ok := tp.(interface{ ActiveSecrets() []string }); ok {
+		authVals = append(authVals, sp.ActiveSecrets()...)
+	}
+	req, err := http.NewRequestWithContext(httpretry.WithActiveSecrets(ctx, authVals...), http.MethodGet, rawurl, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, authVals, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok.Value)
 	resp, err := OrgClient(30 * time.Second).Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, authVals, err
 	}
 	defer resp.Body.Close()
-	return httpretry.ReadAPIResponse(req, resp, 0)
+	limit := int64(maxAdminBody)
+	if resp.StatusCode >= 400 {
+		limit = maxAdminErrorBody
+	}
+	data, status, err := httpretry.ReadAPIResponse(req, resp, limit)
+	return data, status, authVals, err
 }
 
-func adminStatusError(status int, data []byte) error {
-	var msg struct{ Message string }
-	if err := json.Unmarshal(data, &msg); err != nil {
-		return &adminHTTPError{Status: status, Msg: string(data[:min(len(data), 300)])}
+func adminStatusErrorFor(authVals []string) func(int, []byte) error {
+	return func(status int, data []byte) error {
+		return adminStatusErrorWithAuth(status, data, authVals...)
 	}
-	return &adminHTTPError{Status: status, Msg: msg.Message}
+}
+
+func adminStatusErrorWithAuth(status int, data []byte, authVals ...string) error {
+	if data == nil {
+		return &adminHTTPError{Status: status, Msg: clierrors.OmittedBodyIncomplete()}
+	}
+	clean := clierrors.SanitizeCloudBodyWithExtra(string(data), authVals...)
+	if clierrors.IsOmittedBody(clean) {
+		return &adminHTTPError{Status: status, Msg: clean}
+	}
+	var msg struct{ Message string }
+	if err := json.Unmarshal([]byte(clean), &msg); err != nil {
+		return &adminHTTPError{Status: status, Msg: clean[:min(len(clean), 300)]}
+	}
+	return &adminHTTPError{Status: status, Msg: clierrors.SanitizeCloudBodyWithExtra(msg.Message, authVals...)}
 }
 
 // adminHTTPError is an answer of the API other than 200 (or not JSON): the
@@ -91,7 +120,16 @@ type adminHTTPError struct {
 	Msg    string
 }
 
-func (e *adminHTTPError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Msg) }
+func (e *adminHTTPError) Error() string {
+	clean := clierrors.SanitizeCloudBody(e.Msg)
+	if e.Status == http.StatusRequestTimeout {
+		if strings.TrimSpace(clean) == "" {
+			return i18n.Tf("request timed out (HTTP %d)", "истёк таймаут запроса (HTTP %d)", e.Status)
+		}
+		return i18n.Tf("request timed out (HTTP %d): %s", "истёк таймаут запроса (HTTP %d): %s", e.Status, clean)
+	}
+	return fmt.Sprintf("HTTP %d: %s", e.Status, clean)
+}
 
 // projectID returns the configured project id.
 func (s *Registry) projectID(ctx context.Context) string {
@@ -118,11 +156,11 @@ func (s *Registry) handleIamServiceAccounts(ctx context.Context, args map[string
 		if token != "" {
 			u += "&pageToken=" + neturl.QueryEscape(token)
 		}
-		data, status, err := s.adminGETRaw(ctx, u)
+		data, status, authVals, err := s.adminGETRawWithAuth(ctx, u)
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, data, token != "", adminStatusError); err != nil {
+		if err := pager.PageStatus(status, data, token != "", adminStatusErrorFor(authVals)); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPage[map[string]any](data, "serviceAccounts", "nextPageToken",
@@ -172,26 +210,27 @@ var OrgProjectsURL = "https://organization.api.cloud.ru/v3/projects"
 // (it was NOT_FOUND, exit 4, from "user not found" in the message). Only
 // 400/403/404 are that case: a 401, a 429 or a 5xx is a failure of the
 // call (orgHTTPError), not a property of the key. A project-bound registry
-// (SetProjectBound) lists the active project only.
+// (SetProjectBound) lists accessible projects admitted by its policy.
 func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (string, bool) {
-	eng, err := s.engineFor(ctx, nil)
+	eng, active, err := s.diagnosticEngine(nil)
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	// Only a refusal of the first page says the key cannot list projects;
 	// one of a later page is a failure of the call.
 	raw, laterPage, err := orgProjectPages(ctx, eng.Auth)
 	var he *adminHTTPError
 	if errors.As(err, &he) && (laterPage || he.Status != http.StatusBadRequest && he.Status != http.StatusForbidden && he.Status != http.StatusNotFound) {
-		return failed(ctx, orgHTTPError(he), nil), true
+		return failed(ctx, s.diagnosticError(orgHTTPError(he)), nil), true
 	}
-	active := eng.Config.ProjectID
 	if errors.As(err, &he) {
-		hint := "Not an error: the key works in the active project (whoami). Pass project_id where a tool takes one."
+		hint := i18n.T("Not an error: the key works in the active project (whoami). Pass project_id where a tool takes one.",
+			"Это не ошибка: ключ работает в активном проекте (evo whoami). Передавайте project_id там, где инструмент его принимает.")
 		if active == "" {
 			// No active project: "the key works in the active project" was
 			// wrong exactly where it was shown (release audit, R-13).
-			hint = orgNoProjectHint
+			hint = i18n.T(orgNoProjectHint,
+				"Проект не задан, а этот ключ не может получить список проектов (ключ сервисного аккаунта никогда не может). Возьмите UUID проекта из консоли Cloud.ru (того проекта, где у сервисного аккаунта есть роли) и задайте его: evo configure --project-id <uuid>, CLOUDRU_PROJECT_ID или project_id там, где инструмент его принимает.")
 		}
 		return toJSON(map[string]any{
 			"projects":    nil,
@@ -202,17 +241,16 @@ func (s *Registry) handleOrgProjects(ctx context.Context, args map[string]any) (
 		}), false
 	}
 	if err != nil {
-		return failed(ctx, err, nil), true
+		return failed(ctx, s.diagnosticError(err), nil), true
 	}
 	out := make([]map[string]any, 0, len(raw))
 	for _, p := range raw {
-		// Bound to its project (SetProjectBound), the registry names no
-		// other project of the organization.
+		// An unidentified row makes the bounded list incomplete.
 		id, _ := p["id"].(string)
 		if s.projectBound && strings.TrimSpace(id) == "" {
 			return failed(ctx, pager.Incomplete(i18n.T("project without an ID", "проект без ID")), nil), true
 		}
-		if s.projectBound && id != active {
+		if !s.admitRecordProject(id) {
 			continue
 		}
 		out = append(out, map[string]any{
@@ -237,11 +275,11 @@ func orgProjectPages(ctx context.Context, tp auth.TokenProvider) (raw []map[stri
 			u += "?page_token=" + neturl.QueryEscape(token)
 		}
 		laterPage = token != ""
-		body, status, err := tokenGETRaw(ctx, tp, u)
+		body, status, authVals, err := tokenGETRawWithAuth(ctx, tp, u)
 		if err != nil {
 			return "", 0, err
 		}
-		if err := pager.PageStatus(status, body, laterPage, adminStatusError); err != nil {
+		if err := pager.PageStatus(status, body, laterPage, adminStatusErrorFor(authVals)); err != nil {
 			return "", 0, err
 		}
 		page, next, err := pager.ObjectPage[map[string]any](body, "projects", "next_page_token")
@@ -275,8 +313,10 @@ func orgHTTPError(he *adminHTTPError) error {
 			"Проверьте ключ командой evo whoami. Если ключ отозван, создайте новый в консоли Cloud.ru.")
 	case he.Status == http.StatusTooManyRequests:
 		code, hint = clierrors.CodeAPIRateLimited, i18n.T("Too many requests; retry in a minute.", "Слишком много запросов. Повторите через минуту.")
+	case he.Status == http.StatusRequestTimeout:
+		hint = clierrors.RequestTimeoutHint()
 	}
-	return clierrors.Wrap(code, "Organization API: "+he.Error(), hint, he)
+	return clierrors.Wrap(code, i18n.T("Organization API: ", "Сбой Organization API: ")+he.Error(), hint, he)
 }
 
 // quotaUsagesURL is the quota usages of the organization API, of the
@@ -296,7 +336,7 @@ func QuotaProbe(ctx context.Context, tp auth.TokenProvider, projectID string) er
 	_, err := tokenGET(ctx, tp, quotaUsagesURL(projectID))
 	var he *adminHTTPError
 	if errors.As(err, &he) && he.Status == http.StatusForbidden {
-		return fmt.Errorf("%w: %s", engine.ErrQuotasForbidden, he.Msg)
+		return fmt.Errorf(i18n.T("%w: %s", "%w: %s"), engine.ErrQuotasForbidden, he.Msg)
 	}
 	return err
 }
@@ -318,11 +358,11 @@ func (s *Registry) handleOrgQuotas(ctx context.Context, args map[string]any) (st
 		if !firstPage {
 			u += "&page_token=" + neturl.QueryEscape(token)
 		}
-		body, status, err := s.adminGETRaw(ctx, u)
+		body, status, authVals, err := s.adminGETRawWithAuth(ctx, u)
 		if err != nil {
 			return "", err
 		}
-		if err := pager.PageStatus(status, body, !firstPage, adminStatusError); err != nil {
+		if err := pager.PageStatus(status, body, !firstPage, adminStatusErrorFor(authVals)); err != nil {
 			return "", err
 		}
 		page, next, err := pager.ObjectPage[map[string]any](body, "usages", "next_page_token")

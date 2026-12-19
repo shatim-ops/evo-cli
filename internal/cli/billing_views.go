@@ -21,11 +21,11 @@ import (
 // human, not the generic FIELD/VALUE table with raw floats and the English
 // keys of the answer (dogfood №5): whole rubles with a digit separator, the
 // period as dates and days, Russian words for the answer's state. The
-// totals carry both sums, including and excluding VAT; the rows of the
-// services and of the growth are including VAT, as the price preview and
-// the invoice (owner's decision 21.10). The runway and the budget are on
-// the sums excluding VAT, as the tool computes them, and say so. --json
-// prints the tool's answer as is, at full precision.
+// totals and service rows carry both sums, including and excluding VAT
+// (with VAT first, as the price preview and the invoice); the growth rows
+// are including VAT. The runway and the budget are on the sums excluding
+// VAT, as the tool computes them, and say so. --json prints the tool's
+// answer as is, at full precision.
 
 // rub is a sum in whole rubles with a digit separator and ₽: "14 998 ₽"
 // ("14,998 ₽" in English); a sum under a ruble is "< 1 ₽", not a zero. The
@@ -136,22 +136,45 @@ func shown(n, cut int) string {
 
 type billingService struct {
 	Service     string  `json:"service"`
+	Cost        float64 `json:"cost"`
 	CostWithNDS float64 `json:"cost_with_nds"`
 }
 
+// billingHelpNoteEN appends breakdown cap, truncation, total calculation, and
+// full-breakdown guidance to the English CLI help of billing consumption/finops.
+func billingHelpNoteEN(tool string) string {
+	switch tool {
+	case "billing_consumption":
+		return "\n\nThe by_service breakdown is capped at the top 12 services sorted by cost without VAT. " +
+			"When more than 12 services exist, by_service_truncated reports how many are omitted, while total and total_with_nds still sum all consumption rows in the period. " +
+			"For a full breakdown, narrow the filter (--project-id, a shorter --start/--end range) or export details in the Cloud.ru web console."
+	case "billing_finops":
+		return "\n\nThe by_service breakdown and anomalies list are capped at the top 12 items. " +
+			"When more than 12 services exist, by_service_truncated reports how many services are omitted; when more than 12 anomalies exist, anomalies_truncated reports how many anomalies are omitted, while total_cost and total_cost_with_nds still sum all consumption rows in the period. " +
+			"For a full breakdown, narrow the filter (--project-id, a shorter --start/--end range or --days) or export details in the Cloud.ru web console."
+	}
+	return ""
+}
+
 // printServices prints the services of by_service with their sums
-// including VAT.
+// including and excluding VAT.
 func printServices(p *output.Printer, w io.Writer, svcs []billingService, cut int) {
 	if len(svcs) == 0 {
 		fmt.Fprintln(w, i18n.T("By service: no costs.", "По сервисам: расхода нет."))
 		return
 	}
-	fmt.Fprintln(w, i18n.T("By service, sums with VAT", "По сервисам, суммы с НДС")+shown(len(svcs), cut)+":")
+	fmt.Fprintln(w, i18n.T("By service, sums with VAT and without VAT, sorted without VAT", "По сервисам, суммы с НДС и без НДС, сортировка без НДС")+shown(len(svcs), cut)+":")
 	rows := make([][]string, len(svcs))
 	for i, s := range svcs {
-		rows[i] = []string{s.Service, rub(s.CostWithNDS)}
+		rows[i] = []string{s.Service, rub(s.CostWithNDS), rub(s.Cost)}
 	}
-	p.Table([]string{i18n.T("Service", "Сервис"), i18n.T("With VAT", "С НДС")}, rows)
+	p.Table([]string{i18n.T("Service", "Сервис"), i18n.T("With VAT", "С НДС"), i18n.T("Without VAT", "Без НДС")}, rows)
+	if cut > 0 {
+		fmt.Fprintln(w, i18n.Tf(
+			"Note: the total sums all %d services; the table shows the top %d by cost without VAT. For a full breakdown, narrow --project-id or the date range, or export details in the Cloud.ru web console.",
+			"Примечание: итог посчитан по всем %d сервисам; в таблице показаны топ-%d по расходу без НДС. Для полной разбивки сузьте --project-id или период либо выгрузите детализацию в личном кабинете Cloud.ru.",
+			len(svcs)+cut, len(svcs)))
+	}
 }
 
 // num is a number of the answer: a JSON number or a numeric string.
@@ -259,7 +282,7 @@ func renderBillingFinops(p *output.Printer, w io.Writer, text string) error {
 		fmt.Fprintln(w, growth+i18n.T(": none.", ": нет."))
 		return nil
 	}
-	fmt.Fprintln(w, growth+i18n.T(", sums with VAT", ", суммы с НДС")+shown(len(a.Anomalies), a.AnomCut)+":")
+	fmt.Fprintln(w, growth+i18n.T(", sums with VAT (growth without VAT)", ", суммы с НДС (рост без НДС)")+shown(len(a.Anomalies), a.AnomCut)+":")
 	rows := make([][]string, len(a.Anomalies))
 	for i, an := range a.Anomalies {
 		delta := i18n.T("new", "новое")

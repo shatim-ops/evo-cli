@@ -32,6 +32,11 @@ import (
 var everyItem = map[string]any{
 	"id": "11111111-1111-4111-8111-111111111111", "name": "n", "displayName": "n",
 	"state": "running", "status": "RUNNING",
+	"type":                 "regular",
+	"ip_address":           "192.0.2.10",
+	"vm":                   nil,
+	"subnet":               "192.0.2.0/24",
+	"security_groups":      []any{},
 	"availability_zone":    map[string]any{"id": "22222222-2222-4222-8222-222222222222", "name": "ru.AZ-1"},
 	"availability_zone_id": "22222222-2222-4222-8222-222222222222", "zone": "ru.AZ-1", "zoneId": "ru.AZ-1",
 }
@@ -72,6 +77,7 @@ func newEveryArrayAPI(t *testing.T) *everyArrayAPI {
 	if len(body) < 20 {
 		t.Fatalf("%d arrays of the specifications: the contract of fields no longer reads", len(body))
 	}
+	body["total"] = 1
 	b, _ := json.Marshal(body)
 	return &everyArrayAPI{body: b}
 }
@@ -128,7 +134,7 @@ func TestListFilters_EveryListHasFiltersOrAReason(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	api := newEveryArrayAPI(t)
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	r := raRegistry(t, api, cloud, nil)
 
 	found := map[string]bool{}

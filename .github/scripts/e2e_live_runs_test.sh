@@ -24,7 +24,7 @@ chmod +x "$tmp/bin/gh"
 # shellcheck source-path=SCRIPTDIR source=fake_evo.sh
 . "$here/fake_evo.sh"
 fake_evo_install "$tmp/bin"
-export PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=o/r GH_TOKEN=t E2E_LIVE_TTL=0
+export PATH="$tmp/bin:$PATH" GITHUB_REPOSITORY=o/r GH_TOKEN=t E2E_LIVE_TTL=0 SWEEP_PAUSE=0 PROJECT=p GITHUB_RUN_NUMBER=7 GITHUB_RUN_ATTEMPT=1
 fail=0
 n=0
 # world — новый мир: свой RUNNER_TEMP (кэш списка) и свои запуски.
@@ -142,12 +142,19 @@ calls=$(wc -l <"$RUNS/calls")
 E2E_LIVE_TTL=600 "$here/e2e_live_runs.sh" >/dev/null
 want "кэш списка" "$(wc -l <"$RUNS/calls")" "$calls"
 
+printf 'damaged\n' >"$RUNNER_TEMP/e2e-live-runs"
+if E2E_LIVE_TTL=600 "$here/e2e_live_runs.sh" >"$tmp/out" 2>/dev/null; then
+	echo 'FAIL: принят повреждённый кэш живых запусков'; fail=1
+fi
+[ ! -s "$tmp/out" ] || { echo 'FAIL: повреждённый кэш попал в фильтр'; fail=1; }
+
 # dbaas-delete.sh по префиксу: кластер живого запуска 185 не удаляется и не
 # считается остатком, кластер завершённого 184 удаляется.
 world
 echo 185 >"$RUNS/in_progress"
 fake_evo_answer kafka_list 0 0 '{"clusters":[{"id":"a","name":"evo-e2e-kafka-r185a1","status":"RUNNING"},{"id":"b","name":"evo-e2e-kafka-r184a1","status":"RUNNING"}]}'
-fake_evo_answer kafka_list 1 0 '{"clusters":[{"id":"a","name":"evo-e2e-kafka-r185a1","status":"RUNNING"},{"id":"b","name":"evo-e2e-kafka-r184a1","status":"ERASED"}]}'
+fake_evo_answer kafka_list 1 0 '{"clusters":[{"id":"a","name":"evo-e2e-kafka-r185a1","status":"RUNNING"},{"id":"b","name":"evo-e2e-kafka-r184a1","status":"RUNNING"}]}'
+fake_evo_answer kafka_list 2 0 '{"clusters":[{"id":"a","name":"evo-e2e-kafka-r185a1","status":"RUNNING"},{"id":"b","name":"evo-e2e-kafka-r184a1","status":"ERASED"}]}'
 fake_evo_answer kafka_delete.yes 0 0 '{"status":"deleting","id":"b"}'
 fake_evo_answer kafka_delete 0 0 '{"status":"already_deleted","existed":false,"cluster_id":"b"}'
 rc=0
@@ -173,7 +180,7 @@ fake_evo_answer kafka_list 1 0 '{"clusters":[]}'
 fake_evo_answer kafka_delete.yes 0 0 '{"status":"deleting","id":"a"}'
 fake_evo_answer kafka_delete 0 0 '{"status":"already_deleted","existed":false,"cluster_id":"a"}'
 rc=0
-DBAAS_POLL=0 "$here/dbaas-delete.sh" kafka evo-e2e-kafka-r185a1 >"$tmp/out" 2>&1 || rc=$?
+GITHUB_RUN_NUMBER=185 GITHUB_RUN_ATTEMPT=1 DBAAS_POLL=0 "$here/dbaas-delete.sh" kafka evo-e2e-kafka-r185a1 >"$tmp/out" 2>&1 || rc=$?
 want "точное имя: код" "$rc" 0
 [ ! -e "$RUNS/calls" ] || { echo "FAIL: точное имя, а список запусков читался"; fail=1; }
 
@@ -182,7 +189,8 @@ want "точное имя: код" "$rc" 0
 world
 echo 185 >"$RUNS/in_progress"
 fake_evo_answer s3_buckets 0 0 '{"buckets":[{"name":"evo-e2e-s3-r185a1-aa"},{"name":"evo-e2e-s3-r184a1-bb"}]}'
-fake_evo_answer s3_buckets 1 0 '{"buckets":[{"name":"evo-e2e-s3-r185a1-aa"}]}'
+fake_evo_answer s3_buckets 1 0 '{"buckets":[{"name":"evo-e2e-s3-r185a1-aa"},{"name":"evo-e2e-s3-r184a1-bb"}]}'
+fake_evo_answer s3_buckets 2 0 '{"buckets":[{"name":"evo-e2e-s3-r185a1-aa"}]}'
 fake_evo_answer s3_ls 0 0 '{"objects":[]}'
 fake_evo_answer s3_bucket_delete 0 0 '{"status":"deleted"}'
 # При работающем net прогоне уборка бакетов не должна даже искать правила
@@ -191,7 +199,7 @@ fake_evo_answer s3_bucket_delete 0 0 '{"status":"deleted"}'
 curl() { echo "$*" >>"$RUNS/http"; return 1; }
 export -f curl
 rc=0
-KEY_ID=test SECRET=test "$here/cloud-live.sh" sweep evo-e2e- s3 >"$tmp/out" 2>&1 || rc=$?
+PROJECT='test' KEY_ID=test SECRET=test "$here/cloud-live.sh" sweep evo-e2e- s3 >"$tmp/out" 2>&1 || rc=$?
 unset -f curl
 want "sweep evo-e2e- рядом с живым запуском: код" "$rc" 0
 if [ -e "$RUNS/http" ] || grep -Eq '^(list_security_groups|vpc_list|vpc_routes|vpc_route_delete|sg_delete|sg_rule_delete|close_ports) ' "$FAKE_DIR/evo-calls"; then
@@ -199,6 +207,108 @@ if [ -e "$RUNS/http" ] || grep -Eq '^(list_security_groups|vpc_list|vpc_routes|v
 fi
 want "sweep evo-e2e-: одно удаление бакета" "$(grep -c 's3_bucket_delete yes=1' "$FAKE_DIR/evo-calls")" 1
 if grep -q 'r185a1' "$tmp/out"; then echo "FAIL: бакет живого запуска назван в уборке"; sed 's/^/  | /' "$tmp/out"; fail=1; fi
+
+# Пока список бакетов перечитывался, прежний прогон перезапустился.
+# Даже свежий кэш начальной выборки не разрешает удаление.
+world
+cat >"$FAKE_DIR/s3_buckets.0.json" <<'JSON'
+{"buckets":[{"name":"evo-e2e-s3-r184a1-bb"}]}
+JSON
+# shellcheck disable=SC2329 # экспортируется для вызова дочерним процессом
+evo() {
+	if [[ " $* " == *' s3_buckets '* && -e $FAKE_DIR/.n.s3_buckets ]]; then
+		echo 184 >"$RUNS/in_progress"
+	fi
+	command evo "$@"
+}
+export -f evo
+rc=0
+E2E_LIVE_TTL=600 PROJECT='test' "$here/cloud-live.sh" sweep evo-e2e- s3 >"$tmp/out" 2>&1 || rc=$?
+unset -f evo
+want "повтор запущен между списком и удалением: код" "$rc" 0
+if grep -q 's3_bucket_delete' "$FAKE_DIR/evo-calls"; then echo 'FAIL: живая попытка удалена'; fail=1; fi
+
+# У вида два кандидата. Ошибка повторного чтения первого останавливает
+# удаления этого вида, даже если следующий ответ снова выглядит исправным.
+world
+buckets='{"buckets":[{"name":"evo-e2e-s3-r184a1-aa"},{"name":"evo-e2e-s3-r184a1-bb"}]}'
+fake_evo_answer s3_buckets 0 0 "$buckets"
+fake_evo_answer s3_buckets 1 0 '{}'
+fake_evo_answer s3_buckets 2 0 "$buckets"
+fake_evo_answer s3_ls 0 0 '{"objects":[]}'
+fake_evo_answer s3_bucket_delete 0 5 '{"error":{"reason":"API_ERROR"}}'
+rc=0
+SWEEP_WAIT=0 "$here/cloud-live.sh" sweep evo-e2e- s3 >"$tmp/out" 2>&1 || rc=$?
+want 'утерян повторный список' "$rc" 1
+grep -Fxq 's3: unknown' "$tmp/out" || { echo 'FAIL: потерян первый unknown'; fail=1; }
+if grep -q '^s3_bucket_delete ' "$FAKE_DIR/evo-calls"; then echo 'FAIL: после неизвестного списка отправлен DELETE'; fail=1; fi
+
+# Префикс сам по себе не доказывает попытку, совпадение имён в другом
+# проекте исключает удаление. Ошибка схемы также не означает пустой список.
+for payload in '{}' 'null' '{"buckets":[{}]}' '{"buckets":[{"name":"evo-e2e-unowned"}]}' \
+	'{"buckets":[{"name":"evo-e2e-s3-r184a1-bb","project_id":"another"}]}'; do
+	world
+	fake_evo_answer s3_buckets 0 0 "$payload"
+	rc=0
+	PROJECT='test' "$here/cloud-live.sh" sweep evo-e2e- s3 >"$tmp/out" 2>&1 || rc=$?
+	want 'неизвестный владелец или неполный список' "$rc" 1
+	grep -q 's3: unknown' "$tmp/out" || { echo 'FAIL: нет unknown'; fail=1; }
+	if grep -q 's3_bucket_delete' "$FAKE_DIR/evo-calls"; then echo 'FAIL: удалён неизвестный бакет'; fail=1; fi
+done
+
+# Известный переход остаётся видим в итоговом списке. Двусмысленные
+# поля не дают отправить удаление ни при первом чтении, ни при проверке.
+availability() {
+	local kind=$1 expected=$2 fields=$3 name list field change rc=0
+	world
+	for pair in vm_list:vms list_floating_ips:floating_ips disk_list:disks image_list:images; do
+		fake_evo_answer "${pair%:*}" 0 0 "$(jq -nc --arg k "${pair#*:}" '{($k):[]}')"
+	done
+	case $kind in
+	fip) name=fip-evo-e2e-disk-r7a1-ip list=list_floating_ips field=floating_ips change=release_floating_ip ;;
+	disk) name=evo-e2e-disk-r7a1-data list=disk_list field=disks change=disk_delete ;;
+	esac
+	fake_evo_answer "$list" 0 0 "$(jq -nc --arg k "$field" --arg n "$name" --argjson row "$fields" '{($k):[($row + {id:"resource",name:$n})]}')"
+	if [[ $expected == clean ]]; then
+		fake_evo_answer "$list" 1 0 "$(jq -nc --arg k "$field" '{($k):[]}')"
+		fake_evo_answer "$change" 0 0 '{"status":"deleted"}'
+	fi
+	RUN=r7a1 SWEEP_WAIT=0 "$here/cloud-live.sh" sweep evo-e2e-disk-r7a1 disk >"$tmp/out" 2>&1 || rc=$?
+	if [[ $expected == clean ]]; then
+		want "удаление свободного ресурса $kind" "$rc" 0
+		want "запрошено одно удаление $kind" "$(grep -c "^$change yes=1" "$FAKE_DIR/evo-calls" || true)" 1
+	else
+		want "неподтверждённое удаление $kind" "$rc" 1
+		if grep -q "^$change " "$FAKE_DIR/evo-calls"; then echo "FAIL: отправлено удаление $kind"; fail=1; fi
+	fi
+	grep -Fxq "$kind: $expected" "$tmp/out" || { echo "FAIL: уборка $kind не дала $expected"; fail=1; }
+}
+availability fip unknown '{"available":true,"state":"error_deleting"}'
+availability fip unknown '{"available":true,"state":"available","nat_gateway":true}'
+availability fip unknown '{"available":false,"state":"?"}'
+availability fip remaining '{"available":false,"state":"detaching"}'
+# Старый API возвращает пустое состояние, свободный адрес уже определил evo.
+availability fip clean '{"available":true,"state":"","nat_gateway":false}'
+availability disk unknown '{"state":"available","attached_to":["vm"]}'
+availability disk unknown '{"state":"available","attached_to":false}'
+availability disk unknown '{"attached_to":[]}'
+availability disk unknown '{"state":"unrecognized"}'
+availability disk remaining '{"state":"detaching","attached_to":[]}'
+availability disk remaining '{"state":"in_use","attached_to":["vm"]}'
+# При пустом vms инструмент опускает attached_to.
+availability disk clean '{"state":"available"}'
+
+# Пропажа объекта после отказа DELETE не доказывает принятие нашего запроса.
+world
+fake_evo_answer s3_buckets 0 0 '{"buckets":[{"name":"evo-e2e-s3-r185a1-aa"}]}'
+fake_evo_answer s3_buckets 1 0 '{"buckets":[]}'
+fake_evo_answer s3_ls 0 0 '{"bucket":"evo-e2e-s3-r185a1-aa","count":0,"objects":null}'
+fake_evo_answer s3_bucket_delete 0 5 '{"error":{"reason":"API_ERROR"}}'
+rc=0
+GITHUB_RUN_NUMBER=185 RUN=r185a1 "$here/cloud-live.sh" sweep evo-e2e-s3-r185a1 s3 >"$tmp/out" 2>&1 || rc=$?
+want 'отказ удаления и последующее исчезновение: код' "$rc" 1
+grep -q 's3: remaining' "$tmp/out" || { echo 'FAIL: отказ удаления не учтён'; fail=1; }
+if grep -q 's3: clean' "$tmp/out"; then echo 'FAIL: отказ удаления записан как clean'; fail=1; fi
 
 # Страховка области — sweep своего префикса с номером прогона: свой бакет
 # удаляется, хотя запуск жив, и список запусков не читается.
@@ -209,7 +319,7 @@ fake_evo_answer s3_buckets 1 0 '{"buckets":[]}'
 fake_evo_answer s3_ls 0 0 '{"objects":[]}'
 fake_evo_answer s3_bucket_delete 0 0 '{"status":"deleted"}'
 rc=0
-"$here/cloud-live.sh" sweep evo-e2e-s3-r185a1 s3 >"$tmp/out" 2>&1 || rc=$?
+PROJECT='test' GITHUB_RUN_NUMBER=185 RUN=r185a1 "$here/cloud-live.sh" sweep evo-e2e-s3-r185a1 s3 >"$tmp/out" 2>&1 || rc=$?
 want "страховка области: код" "$rc" 0
 want "страховка области: свой бакет удалён" "$(grep -c 's3_bucket_delete yes=1' "$FAKE_DIR/evo-calls")" 1
 [ ! -e "$RUNS/calls" ] || { echo "FAIL: страховка области читала список запусков"; fail=1; }

@@ -36,4 +36,14 @@ func TestDeploy_DryRunWithoutKey(t *testing.T) {
 	if code, _, stderr := runCLI(t, "", "deploy", "--yes"); code != clerrors.ExitAuth {
 		t.Errorf("deploy --yes without a key: exit %d, want 2: %s", code, stderr)
 	}
+	newProcess()
+	srv := newMCPServer(nil)
+	prev, _, failed := callStdioMCPTool(t, srv, "deploy", map[string]any{})
+	if !failed || prev["status"] != "confirmation_required" || !isValidDeployPreviewToken(prev["preview_token"]) {
+		t.Fatalf("expected a preview without a key, got %v", prev["status"])
+	}
+	ans, _, failed := callStdioMCPTool(t, srv, "deploy", map[string]any{"confirmed": true, "preview_token": prev["preview_token"]})
+	if !failed || ans["reason"] != clerrors.CodeAuthRequired || ans["preview_token"] != nil || ans["warning"] != nil {
+		t.Errorf("expected missing credentials without a new preview, got status=%v reason=%v", ans["status"], ans["reason"])
+	}
 }

@@ -78,3 +78,15 @@ func TestHandleError_TextPassword(t *testing.T) {
 		t.Errorf("raw field in the text:\n%s", errOut.String())
 	}
 }
+
+func TestHandleError_VMAccessFile(t *testing.T) {
+	russian(t)
+	setupCLI(t)
+	const ref = "vm-access/0123456789abcdef0123456789abcdef.txt"
+	text := strings.Replace(leftVMAnswer, `"password":"Pw-123"`, `"access_file":"`+ref+`"`, 1)
+	var out, errOut bytes.Buffer
+	handleError(output.NewWithWriters(&out, &errOut, output.ModePlain, false), toolError(text, callHints("provision")))
+	if out.Len() != 0 || !strings.Contains(errOut.String(), ref) || !strings.Contains(errOut.String(), "каталог") {
+		t.Fatal("missing configuration directory or file on stderr")
+	}
+}

@@ -36,9 +36,7 @@ import (
 // intentDirUndeclared are the functions of internal/tools that give a
 // reader of the directory something else today, "file: function" → what
 // and whose it is. The list only shrinks. Closes by 1.10.
-var intentDirUndeclared = map[string]string{
-	"internal/tools/tools_auth.go: doctorChecks": "eng.StateDir, twice — the records doctor reads and settles (pendingIntents) and the foreign files it names (intent.Dirs); no money: a warning read, and a record closed, in another directory",
-}
+var intentDirUndeclared = map[string]string{}
 
 // intentDirCall is a call that hands a directory to a reader of it.
 type intentDirCall struct {

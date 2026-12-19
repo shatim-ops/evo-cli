@@ -1,0 +1,7 @@
+{
+  "mcp": {
+    "servers": {
+      "other": {"type": "local" "command": ["npx", "other"]}
+    }
+  }
+}

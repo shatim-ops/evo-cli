@@ -21,7 +21,7 @@ func TestDiskCreate_TheCloudsIDIsMarked(t *testing.T) {
 	api := &oddAPI{status: http.StatusOK, body: hostileBodyIn("creating", "creating",
 		map[string]any{"id": "disk-CLOUD-MARK", "vms": []any{}})}
 	cloud := provision.NewCloudRuAdapter(&http.Client{Transport: api}, "")
-	cloud.SetToken("t")
+	cloud.SetToken("fixture-test-token")
 	cloud.Backoff = 1
 	r := raRegistry(t, api, cloud, nil)
 	r.SetCallBudget(containerBudget)

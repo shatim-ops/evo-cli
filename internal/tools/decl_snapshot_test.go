@@ -38,11 +38,19 @@ type declSnap struct {
 	Group          string     `json:"group,omitempty"`
 	Project        bool       `json:"project,omitempty"`
 	RequiredOneOf  [][]string `json:"required_one_of,omitempty"`
+	TrimSelectors  []string   `json:"trim_selectors,omitempty"`
+	ExclusiveArgs  [][]string `json:"exclusive_args,omitempty"`
+	ArgAliases     [][]string `json:"arg_aliases,omitempty"`
+	ExclusiveFlags []string   `json:"exclusive_flags,omitempty"`
 	AlwaysListed   string     `json:"always_listed,omitempty"`
 	Sensitive      bool       `json:"sensitive,omitempty"`
 	SideEffects    string     `json:"side_effects,omitempty"`
 	Destructive    bool       `json:"destructive,omitempty"`
+	Irreversible   bool       `json:"irreversible,omitempty"`
 	PartialConsent string     `json:"partial_consent,omitempty"`
+	ValidateArgs   string     `json:"validate_args,omitempty"`
+	RetryReview    string     `json:"retry_review,omitempty"`
+	ReserveTarget  string     `json:"reserve_target,omitempty"`
 	Created        string     `json:"created,omitempty"`
 	CreateName     string     `json:"create_name,omitempty"`
 	Nameless       string     `json:"nameless,omitempty"`
@@ -72,6 +80,9 @@ func set(f any) bool { v := reflect.ValueOf(f); return v.IsValid() && !v.IsNil()
 
 func idArgSnap(a idArg) string {
 	s := fmt.Sprintf("%s why=%q target=%v ids=%v", a.name, a.why, a.target, set(a.ids))
+	if a.listTool != "" {
+		s += fmt.Sprintf(" list=%q", a.listTool)
+	}
 	if k := a.kind; k != nil {
 		s += fmt.Sprintf(" kind={what:%q byName:%v list:%q check:%v project:%v card:%v}",
 			k.what, k.byName, k.listTool, set(k.check), set(k.project), set(k.card))
@@ -85,15 +96,23 @@ func declsSnapshot() map[string]declSnap {
 	out := map[string]declSnap{}
 	for _, tl := range New(nil).Tools() {
 		s := declSnap{
-			Group:         tl.Decl.Group,
-			Project:       tl.Decl.Project,
-			RequiredOneOf: tl.Decl.RequiredOneOf,
-			AlwaysListed:  tl.Decl.AlwaysListed,
-			Sensitive:     tl.Decl.Sensitive,
-			SideEffects:   tl.Decl.SideEffects,
-			Destructive:   tl.Decl.Destructive,
+			Group:          tl.Decl.Group,
+			Project:        tl.Decl.Project,
+			RequiredOneOf:  tl.Decl.RequiredOneOf,
+			TrimSelectors:  tl.Decl.TrimSelectors,
+			ExclusiveArgs:  tl.Decl.ExclusiveArgs,
+			ArgAliases:     tl.Decl.ArgAliases,
+			ExclusiveFlags: tl.Decl.ExclusiveFlags,
+			AlwaysListed:   tl.Decl.AlwaysListed,
+			Sensitive:      tl.Decl.Sensitive,
+			SideEffects:    tl.Decl.SideEffects,
+			Destructive:    tl.Decl.Destructive,
+			Irreversible:   tl.Decl.Irreversible,
 		}
 		s.PartialConsent = funcName(tl.Decl.PartialConsent)
+		s.ValidateArgs = funcName(tl.Decl.ValidateArgs)
+		s.RetryReview = funcName(tl.Decl.RetryReview)
+		s.ReserveTarget = funcName(tl.Decl.ReserveTarget)
 		if c := tl.Decl.Created; c.declared() {
 			s.Created = fmt.Sprintf("%+v", c)
 		}
@@ -157,6 +176,46 @@ func TestDecl_Snapshot(t *testing.T) {
 	old = bytes.ReplaceAll(old, []byte("\r\n"), []byte("\n"))
 	if err != nil || !bytes.Equal(old, b) {
 		t.Errorf("internal/tools/testdata/decls.json is not what the declarations say: go test ./internal/tools -run TestDecl_Snapshot -update-decls")
+	}
+}
+
+func TestDecl_SnapshotDetectsHookRemoval(t *testing.T) {
+	base := declsSnapshot()
+	for _, tool := range []string{"k8s_upgrade", "k8s_nodepool_upgrade"} {
+		snap, ok := base[tool]
+		if !ok {
+			t.Fatalf("%s missing from declsSnapshot", tool)
+		}
+		if snap.RetryReview == "" || snap.ReserveTarget == "" || snap.ValidateArgs == "" {
+			t.Fatalf("%s snapshot missing hooks: %+v", tool, snap)
+		}
+	}
+	baseBytes, err := json.MarshalIndent(base, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hook := range []string{"RetryReview", "ReserveTarget", "ValidateArgs"} {
+		t.Run(hook, func(t *testing.T) {
+			orig := decls["k8s_upgrade"]
+			t.Cleanup(func() { decls["k8s_upgrade"] = orig })
+			mut := orig
+			switch hook {
+			case "RetryReview":
+				mut.RetryReview = nil
+			case "ReserveTarget":
+				mut.ReserveTarget = nil
+			case "ValidateArgs":
+				mut.ValidateArgs = nil
+			}
+			decls["k8s_upgrade"] = mut
+			gotBytes, err := json.MarshalIndent(declsSnapshot(), "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(baseBytes, gotBytes) {
+				t.Fatalf("removing %s did not change decls.json snapshot", hook)
+			}
+		})
 	}
 }
 
@@ -250,7 +309,10 @@ func TestRegistryDecisionSnapshot(t *testing.T) {
 				consent += ":outside-canon"
 			}
 		}
-		receipt := sampleReceipt(t, r, tool)
+		var receipt string
+		t.Run(tool.Name, func(t *testing.T) {
+			receipt = sampleReceipt(t, r, tool)
+		})
 		sample := map[string]any{}
 		for key := range props {
 			sample[key] = key
@@ -284,6 +346,16 @@ func sampleReceipt(t *testing.T, r *Registry, tool Tool) string {
 	if tool.Decl.PartialConsent != nil {
 		args = contractArgs(tool)
 		args["confirmed"] = true
+	}
+	if networkCreate(tool.Name) {
+		for _, c := range faultMatrixCases {
+			if c.tool == tool.Name {
+				_, r, _ = c.world(t, func() {})
+				r.SetStateDir(dir)
+				args = c.args
+				break
+			}
+		}
 	}
 	receipt := ""
 	current := func() bool {

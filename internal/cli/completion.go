@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/tools"
 )
 
@@ -27,22 +28,52 @@ import (
 // --project-id). The registry is the run's, read when the completion runs:
 // cobra keeps the functions of flags in a table of the process, and one
 // that held a registry would keep it for good.
-func completeValues(tool, arg string) cobra.CompletionFunc {
+func completeValues(tool string, args ...string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, _ []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
+		if completionProjectIDInvalid(cmd) {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
 		ctx := cmd.Context()
 		if ctx == nil {
 			ctx = context.Background()
 		}
 		var out []cobra.Completion
-		for _, c := range registryOf(cmd).Complete(ctx, tool, arg, toComplete) {
-			if c.Note == "" {
+		for _, c := range registryOf(cmd).CompleteAny(ctx, tool, args, toComplete) {
+			if c.Value == "" || strings.TrimSpace(c.Value) != c.Value || output.SanitizeCell(c.Value) != c.Value {
+				continue
+			}
+			note := strings.TrimSpace(output.SanitizeCell(c.Note))
+			if note == "" {
 				out = append(out, c.Value)
 				continue
 			}
-			out = append(out, cobra.CompletionWithDesc(c.Value, c.Note))
+			out = append(out, cobra.CompletionWithDesc(c.Value, note))
 		}
 		return out, cobra.ShellCompDirectiveNoFileComp
 	}
+}
+
+// completionProjectIDInvalid reports whether cmd has an explicitly passed
+// --project-id flag whose value is empty or not a valid UUID. Cobra executes
+// __complete/__completeNoDesc with DisableFlagParsing=true before parsing the
+// target command's flags, so completeValues validates the parsed flag before
+// creating an engine, reading cache, or making HTTP requests. When completing
+// --project-id itself, Cobra strips the flag prior to ParseFlags so Changed
+// remains false.
+func completionProjectIDInvalid(cmd *cobra.Command) bool {
+	if cmd == nil {
+		return false
+	}
+	check := func(f *pflag.Flag) bool {
+		return f != nil && f.Changed && tools.CheckUUIDArg("project_id", f.Value.String()) != nil
+	}
+	if check(cmd.Flags().Lookup("project-id")) || check(cmd.InheritedFlags().Lookup("project-id")) {
+		return true
+	}
+	if root := cmd.Root(); root != nil {
+		return check(root.PersistentFlags().Lookup("project-id"))
+	}
+	return false
 }
 
 // registerFlagCompletions completes each flag of cmd whose argument of
@@ -65,9 +96,10 @@ func registerFlagCompletions(reg *tools.Registry, cmd *cobra.Command, tool strin
 func treeCompletion(reg *tools.Registry, t tools.Tool, pos []positional, flags map[string]string) cobra.CompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]cobra.Completion, cobra.ShellCompDirective) {
 		if len(args) < len(pos) && !pos[len(args)].rest {
-			for _, name := range pos[len(args)].names {
+			names := pos[len(args)].names
+			for _, name := range names {
 				if reg.Completes(t.Name, name) {
-					return completeValues(t.Name, name)(cmd, args, toComplete)
+					return completeValues(t.Name, names...)(cmd, args, toComplete)
 				}
 			}
 			for _, name := range pos[len(args)].names {

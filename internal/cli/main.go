@@ -29,6 +29,7 @@ import (
 	clerrors "github.com/shatim-ops/evo-cli/internal/errors"
 	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
+	"github.com/shatim-ops/evo-cli/internal/images"
 	"github.com/shatim-ops/evo-cli/internal/journal"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/product"
@@ -102,17 +103,20 @@ var (
 
 // Global flags.
 var (
-	flagJSON    bool
-	flagVerbose bool
-	flagNoColor bool
-	flagProfile string
-	flagYes     bool
-	flagDryRun  bool
+	flagJSON           bool
+	flagVerbose        bool
+	flagNoColor        bool
+	flagProfile        string
+	flagYes            bool
+	flagDryRun         bool
+	flagConfirmPreview string
 )
 
 // httpClient is shared by the IAM and compute clients: one connection pool
 // and a timeout, so a stalled Cloud.ru endpoint cannot hang the CLI forever.
 var httpClient = &http.Client{Timeout: 60 * time.Second, Transport: httpretry.UserAgent(nil)}
+
+var newComputeAdapter = provision.NewCloudRuAdapter
 
 // commandStarted is set once cobra has parsed flags and arguments and is
 // about to run a command. An error before that is a usage error.
@@ -170,7 +174,10 @@ func run(args []string) int {
 		<-ctx.Done()
 		stop()
 	}()
+	return runContext(ctx, args)
+}
 
+func runContext(ctx context.Context, args []string) int {
 	commandStarted = false
 	// --json is the machine's answer, as the JSON of a tool over MCP, and
 	// evo mcp answers in English (docs/auth.md): English whatever the
@@ -202,27 +209,61 @@ func run(args []string) int {
 	// --project-id or --region.
 	defer func() {
 		flagJSON, flagVerbose, flagNoColor, flagYes, flagDryRun = false, false, false, false, false
-		flagProfile, flagProjectID, flagRegion = "", "", ""
+		flagProfile, flagProjectID, flagRegion, flagConfirmPreview = "", "", "", ""
 	}()
-	// Until flags are parsed: plain text to stderr.
-	config.SetWarnFunc(func(msg string) { output.New(false, true).Warning(msg) })
-	if msg, err := config.MigrateLegacyDir(); err != nil {
-		output.New(jsonRequested(args), true).Warning(i18n.Tf(
-			"could not copy the profiles of %s to %s: %v; run '%s configure' again or copy them by hand",
-			"не удалось скопировать профили %s в %s: %v; выполните '%s configure' заново или скопируйте их вручную",
-			config.LegacyAppName, config.Dir(), err, config.AppName))
-	} else if msg != "" {
+	// Migrate before commands read their profiles. Skip migration for
+	// `evo intent close` so unsupported platforms, flag/non-interactive
+	// refusals, and cancellations before consent never modify legacy files.
+	var migration string
+	var migrationErr error
+	if !isIntentCloseCommand(rootCmd, args) {
+		migration, migrationErr = config.MigrateLegacyDir()
+	}
+	reportMigration := func(cmd *cobra.Command, parseFailed bool) {
+		if migration == "" && migrationErr == nil {
+			return
+		}
+		scoped := inMCPCommandTree(cmd) && cmd.Flags().Changed("allow-project")
+		if parseFailed {
+			// Cobra can reject a flag before it finds the command or its scope.
+			scoped = scoped || placeOf(args, func(arg string) bool {
+				name, _, _ := strings.Cut(arg, "=")
+				return name == "--allow-project"
+			}) != 0
+		}
+		msg := migration
+		switch {
+		case scoped:
+			if migrationErr != nil {
+				msg = i18n.T("Could not copy the legacy profiles. Ask the operator to check the configuration.", "Не удалось скопировать старые профили. Попросите оператора проверить настройки.")
+			} else {
+				msg = i18n.T("Copied the legacy profiles.", "Старые профили скопированы.")
+			}
+		case migrationErr != nil:
+			msg = i18n.Tf(
+				"could not copy the profiles of %s to %s: %v; run '%s configure' again or copy them by hand",
+				"не удалось скопировать профили %s в %s: %v; выполните '%s configure' заново или скопируйте их вручную",
+				config.LegacyAppName, config.Dir(), migrationErr, config.AppName)
+		}
 		output.New(jsonRequested(args), true).Warning(msg)
+	}
+	preRun := rootCmd.PersistentPreRunE
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		reportMigration(cmd, false)
+		return preRun(cmd, args)
 	}
 	journal.Begin(journal.SurfaceCLI, currentVersion().Version)
 	cmd, err := rootCmd.ExecuteContextC(ctx)
+	if !commandStarted { // Help and flag errors skip the pre-run hook.
+		reportMigration(cmd, err != nil)
+	}
 	if err == nil {
 		maybePrintUpdateNotice(cmd)
 		return clerrors.ExitOK
 	}
 	if ctx.Err() != nil && !stderrors.Is(err, context.Canceled) {
 		// The command was interrupted but reported it as something else.
-		err = fmt.Errorf("%w: %w", context.Canceled, err)
+		err = fmt.Errorf(i18n.T("%w: %w", "%w: %w"), context.Canceled, err)
 	}
 	if cmd == nil {
 		cmd = rootCmd
@@ -244,6 +285,20 @@ func run(args []string) int {
 	flagJSON = flagJSON || jsonRequested(args)
 	handleError(output.New(flagJSON, flagNoColor), err)
 	return clerrors.ExitCode(err)
+}
+
+func inMCPCommandTree(cmd *cobra.Command) bool {
+	for ; cmd != nil && cmd.Parent() != nil; cmd = cmd.Parent() {
+		if cmd.Parent() == cmd.Root() {
+			return cmd.Name() == "mcp"
+		}
+	}
+	return false
+}
+
+func isIntentCloseCommand(root *cobra.Command, args []string) bool {
+	c, _, err := root.Find(args)
+	return err == nil && c != nil && c.Name() == "close" && c.Parent() != nil && c.Parent().Name() == "intent" && c.Parent().Parent() == root
 }
 
 // mcpCommand reports whether args run the server, "evo mcp …", and not
@@ -406,7 +461,7 @@ func noArgs(cmd *cobra.Command, args []string) error {
 // place it is decided: the engines are built with it (engine.StateDir) and
 // the registries are told it (tools.Registry.SetStateDir), so the state of
 // a deployment and the records of the calls are of the same directory.
-func stateDir() (string, error) { return os.Getwd() }
+var stateDir = os.Getwd
 
 func newRootCmd() *cobra.Command {
 	// One registry for the run: the trees, the completions and the
@@ -440,9 +495,23 @@ func newRootCmd() *cobra.Command {
 			if err := emptyFlagGiven(cmd); err != nil {
 				return err
 			}
-			// Warnings about legacy paths (.cloudru-vm/, .cloudru-vm.yaml)
-			// follow --json and --no-color from here on.
+			switch cmd.CommandPath() {
+			case "evo whoami", "evo doctor", "evo login":
+				// whoami and doctor report whatever --project-id is configured;
+				// login refuses --project-id with its own message naming --project.
+			default:
+				if err := checkGlobalProjectID(commandHints(cmd, func(arg string) string {
+					return strings.ReplaceAll(arg, "_", "-")
+				})); err != nil {
+					return err
+				}
+			}
+			mcp := inMCPCommandTree(cmd)
+			bounded := mcp && cmd.Flags().Changed("allow-project")
 			config.SetWarnFunc(func(msg string) {
+				if bounded {
+					msg = i18n.T("Ask the operator to check the local configuration.", "Попросите оператора проверить локальные настройки.")
+				}
 				printWarnings(output.New(flagJSON, flagNoColor), []string{msg})
 			})
 			if v := os.Getenv("EVO_LANG"); i18n.Unsupported(v) {
@@ -450,11 +519,28 @@ func newRootCmd() *cobra.Command {
 					i18n.T("the value of EVO_LANG is not supported (en or ru): the output for a person is in Russian",
 						"значение EVO_LANG не поддерживается (en или ru): вывод на русском")})
 			}
-			// What a cut call of an earlier run may have left in the cloud
-			// (release plan 1.8, (и)): every command of this directory says
-			// it until it is settled; over MCP the first answer carries it.
-			if cwd, err := stateDir(); err == nil {
-				printWarnings(output.New(flagJSON, flagNoColor), reg.PendingNotes(cwd))
+			// The MCP registry reports pending operations in a tool response
+			// using its own project policy. The CLI scan can also clean up files.
+			if mcp {
+				return nil
+			}
+			// Manual close must not reconcile unrelated receipts during preflight.
+			if cmd.CommandPath() != "evo intent close" {
+				cwd := reg.StateDir()
+				if cwd == "" {
+					cwd, _ = stateDir()
+				}
+				if cwd != "" {
+					var notes []string
+					if flagDryRun {
+						notes = reg.PendingNotesReadOnlyCLI(cwd)
+					} else {
+						notes = reg.PendingNotesCLI(cwd)
+					}
+					if len(notes) > 0 {
+						printWarnings(output.New(flagJSON, flagNoColor), notes)
+					}
+				}
 			}
 			return nil
 		},
@@ -495,6 +581,7 @@ func newRootCmd() *cobra.Command {
 		newProjectCmd(),
 		newWhoamiCmd(),
 		newDoctorCmd(),
+		newIntentCmd(),
 		newHistoryCmd(),
 		newToolsCmd(),
 		newAgentCmd(),
@@ -554,7 +641,7 @@ func buildEngine(flagOverrides map[string]any) (*engine.Engine, error) {
 	}
 
 	auth := tokenProvider(cfg)
-	cloud := provision.NewCloudRuAdapter(httpClient, "")
+	cloud := newComputeAdapter(httpClient, "")
 	// Every compute request asks the provider for the token instead of
 	// using the one taken at the start: a long deploy outlived it (Fable
 	// on r3a). The provider renews it before it expires.
@@ -620,7 +707,12 @@ func loadOrGenerateSSHKey(projectDir string) (privPEM []byte, pubKey string, err
 		if err := checkPrivateKeyMode(privPath, privMode); err != nil {
 			return nil, "", err
 		}
-		return privPEM, string(pubBytes), nil
+		// The file name alone does not establish the public key algorithm.
+		pub := string(pubBytes)
+		if err := images.ValidateUserAuthorizedKeysContent(".evo/id_ed25519.pub", pub); err != nil {
+			return nil, "", err
+		}
+		return privPEM, pub, nil
 	}
 
 	// Generate new key pair.
@@ -789,8 +881,12 @@ func handleError(p *output.Printer, err error) {
 	var message, hint string
 	var details map[string]any
 	var cliErr *clerrors.CLIError
-	if stderrors.As(err, &cliErr) {
+	var interrupted *interruptedVMError
+	switch {
+	case stderrors.As(err, &cliErr):
 		details = cliErr.Details
+	case stderrors.As(err, &interrupted):
+		details = interrupted.details
 	}
 	switch {
 	case code == clerrors.ExitInterrupted:
@@ -798,12 +894,12 @@ func handleError(p *output.Printer, err error) {
 		// A request the interruption cut off fails as API_UNREACHABLE
 		// ("IAM unreachable", a hint about the proxy and "interrupt signal
 		// received"): that is Ctrl-C, not the network (QA-16).
-		if stderrors.As(err, &cliErr) && cliErr.Code != clerrors.CodeAPIUnreachable {
+		if cliErr != nil && cliErr.Code != clerrors.CodeAPIUnreachable {
 			// e.g. deploy: which VM was left running and how to delete it.
 			message += ": " + cliErr.Message
 			hint = cliErr.Hint
 		}
-	case stderrors.As(err, &cliErr):
+	case cliErr != nil:
 		hint = cliErr.Hint
 		if err == error(cliErr) {
 			message = cliErr.Message
@@ -816,6 +912,24 @@ func handleError(p *output.Printer, err error) {
 	}
 
 	if p.IsJSON() {
+		if st := provision.HTTPStatus(err); st != 0 && code != clerrors.ExitInterrupted {
+			enriched := make(map[string]any, len(details)+3)
+			for k, v := range details {
+				enriched[k] = v
+			}
+			if st == http.StatusForbidden {
+				if _, ok := enriched["access_denied"]; !ok {
+					enriched["access_denied"] = true
+				}
+				if _, ok := enriched["http_status"]; !ok {
+					enriched["http_status"] = st
+				}
+			}
+			if _, ok := enriched["_untrusted"]; !ok {
+				enriched["_untrusted"] = []string{"error"}
+			}
+			details = enriched
+		}
 		_ = p.JSONError(code, clerrors.Reason(err), message, hint, details)
 		return
 	}
@@ -834,6 +948,24 @@ func handleError(p *output.Printer, err error) {
 	if pw, _ := details["password"].(string); pw != "" {
 		p.Errorf("%s", vmPasswordLine(pw))
 	}
+	if path, _ := details["access_file"].(string); path != "" {
+		p.Errorf("%s", vmAccessFileLine(path))
+	}
+	for _, line := range vmAccessFilesLines(details["access_files"]) {
+		p.Errorf("%s", line)
+	}
+	if line := portRulePartialLine(details); line != "" {
+		p.Errorf("%s", line)
+		if warn, _ := details["warning"].(string); warn != "" {
+			p.Errorf("%s", warn)
+		}
+	} else if cliErr != nil && cliErr.Code == clerrors.CodeAPIError {
+		// A lost create may have succeeded. Keep the read-before-retry
+		// warning carried by the structured answer in human output too.
+		if warn, _ := details["warning"].(string); warn != "" && warn != message && warn != hint {
+			p.Warning(warn)
+		}
+	}
 	// --verbose: the underlying cause too (SSH exit status, HTTP error),
 	// which the message and hint summarise (QA r4 Q14).
 	if flagVerbose && cliErr != nil && cliErr.Err != nil {
@@ -842,6 +974,49 @@ func handleError(p *output.Printer, err error) {
 	if hint != "" {
 		p.Hint(hint)
 	}
+}
+
+// portRulePartialLine summarizes confirmed created or deleted rule IDs and the
+// target security group ID when open_ports or close_ports ends partially.
+func portRulePartialLine(details map[string]any) string {
+	if details == nil || details["status"] != "partial" {
+		return ""
+	}
+	sgID, _ := details["security_group_id"].(string)
+	if sgID == "" {
+		return ""
+	}
+	for _, spec := range []struct {
+		key, en, ru string
+	}{
+		{"created_rules", "confirmed created rule IDs", "подтверждённые ID созданных правил"},
+		{"deleted_rules", "confirmed deleted rule IDs", "подтверждённые ID удалённых правил"},
+	} {
+		raw, ok := details[spec.key].([]any)
+		if !ok {
+			continue
+		}
+		var parts []string
+		for _, item := range raw {
+			m, _ := item.(map[string]any)
+			id, _ := m["id"].(string)
+			if id == "" {
+				continue
+			}
+			if port, ok := m["port"].(float64); ok && port > 0 {
+				parts = append(parts, fmt.Sprintf("%s (%s %d)", output.SanitizeCell(id), i18n.T("port", "порт"), int(port)))
+			} else {
+				parts = append(parts, output.SanitizeCell(id))
+			}
+		}
+		summary := i18n.T("none", "нет")
+		if len(parts) > 0 {
+			summary = strings.Join(parts, ", ")
+		}
+		return i18n.Tf("security group %s: %s: %s", "группа безопасности %s: %s: %s",
+			output.SanitizeCell(sgID), i18n.T(spec.en, spec.ru), summary)
+	}
+	return ""
 }
 
 // --- verify ---
@@ -917,7 +1092,7 @@ RED OS images are refused (create a plain VM from them: evo vm create).`, `Со�
 deploy нужен Ubuntu или Debian: образы Astra Linux, Альт и РЕД ОС
 отклоняются (ВМ из них создаёт evo vm create).`),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			eng, err := buildEngine(map[string]any{})
+			eng, err := toolEngine(map[string]any{})
 			if err != nil {
 				return err
 			}

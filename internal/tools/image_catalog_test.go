@@ -14,6 +14,7 @@ import (
 	"github.com/shatim-ops/evo-cli/internal/config"
 	"github.com/shatim-ops/evo-cli/internal/engine"
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/output"
 	"github.com/shatim-ops/evo-cli/internal/provision"
 )
@@ -29,6 +30,7 @@ const (
 // попадать в компактный ответ агенту.
 type catalogCloud struct {
 	provision.CloudAPI
+	detail *provision.ImageDetail
 }
 
 func (catalogCloud) SetToken(string) {}
@@ -51,7 +53,12 @@ func (catalogCloud) ListImages(_ context.Context, f ...provision.ImageFilter) ([
 func (catalogCloud) ListImagesInProject(context.Context, string) ([]*provision.Image, error) {
 	return nil, nil
 }
-func (catalogCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
+func (c catalogCloud) GetImage(_ context.Context, id string) (*provision.ImageDetail, error) {
+	if c.detail != nil {
+		d := *c.detail
+		d.ID = id
+		return &d, nil
+	}
 	return &provision.ImageDetail{ID: id, Name: "astra_1.8.1", Type: "marketplace", Icon: "<svg>x</svg>", UserDataTemplate: "#cloud-config",
 		MetadataFields: []provision.ImageMetadataField{
 			{Name: "name", FieldType: "linux_login", DefaultValue: "user1", MandatoryGroup: "name"},
@@ -62,12 +69,16 @@ func (catalogCloud) GetImage(_ context.Context, id string) (*provision.ImageDeta
 }
 
 func catalogRegistry(t testing.TB) *Registry {
+	return catalogRegistryWithDetail(t, nil)
+}
+
+func catalogRegistryWithDetail(t testing.TB, detail *provision.ImageDetail) *Registry {
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		var buf bytes.Buffer
 		return &engine.Engine{
 			Config:  config.Config{ProjectID: "00000000-0000-0000-0000-0000000000f1", KeyID: "k", Secret: "s"},
 			Auth:    staticToken{},
-			Cloud:   catalogCloud{},
+			Cloud:   catalogCloud{detail: detail},
 			Printer: output.NewWithWriter(&buf, output.ModeText, false),
 		}, nil
 	})
@@ -169,7 +180,112 @@ func TestImageGet_ByNameCompactAndFull(t *testing.T) {
 	}
 }
 
+func TestImageGet_SensitiveDefaultsKeepSummary(t *testing.T) {
+	const hidden = "00000000-0000-0000-0000-000000000003"
+	for _, tc := range []struct {
+		name, id, value, description string
+		wantDescription              any // nil when the description is omitted
+	}{
+		{"digit", catImg1, "0", "version 10", "version 10"},
+		{"dash", hidden, "-", "base-os", "base-os"},
+		{"login", hidden, "root", "chroot", "chroot"},
+		{"boolean", catImg1, "true", "", ""},
+		{"padded", catImg1, " false ", "", ""},
+		{"six bytes", catImg1, "abcdef", "copied abcdef", "copied [REDACTED]"},
+		{"oversize", hidden, "-", strings.Repeat("x", 70_000), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := catalogRegistryWithDetail(t, &provision.ImageDetail{
+				Name: "base-os", Type: "marketplace", Description: tc.description,
+				UserDataTemplate: "#cloud-config\n" + tc.description,
+				MetadataFields: []provision.ImageMetadataField{
+					{Name: "credential", Sensitive: true, DefaultValue: tc.value},
+					{Name: "account", MandatoryGroup: "account"},
+				},
+				AvailZones: []provision.ImageAvailZone{{AvailabilityZoneName: "ru.AZ-1", State: "created"}},
+			})
+			for _, full := range []bool{false, true} {
+				m, text, isErr := callNamed(t, r, "image_get", map[string]any{"image_id": tc.id, "full": full})
+				card, _ := m["image"].(map[string]any)
+				fields, _ := m["fields"].([]any)
+				needs, _ := m["fields_required"].([]any)
+				states, _ := m["zone_states"].(map[string]any)
+				ready, _ := m["zones_ready"].([]any)
+				if isErr || card["id"] != tc.id || len(fields) != 2 || len(needs) != 1 || needs[0] != "account" ||
+					states["ru.AZ-1"] != "created" || len(ready) != 1 || ready[0] != "AZ-1" {
+					t.Fatalf("full=%t: missing image data: %.500s", full, text)
+				}
+				if tc.id == hidden && (m["available_in_project"] != false || m["create"] != nil) {
+					t.Fatalf("full=%t: lost project restriction", full)
+				}
+				if _, ok := fields[0].(map[string]any)["default_value"]; ok || strings.Contains(text, "abcdef") {
+					t.Fatalf("full=%t: exposed sensitive default", full)
+				}
+				if card["description"] != tc.wantDescription {
+					t.Fatalf("full=%t: unexpected description", full)
+				}
+				if tc.wantDescription == nil {
+					if m["warning"] == nil {
+						t.Fatalf("full=%t: unsafe oversized image", full)
+					}
+					continue
+				}
+				if strings.Contains(text, clierrors.RedactedBody()) {
+					t.Fatalf("full=%t: unexpected masking: %.500s", full, text)
+				}
+				if full {
+					metadata, _ := card["image_metadata"].([]any)
+					if len(metadata) != 2 {
+						t.Fatal("full card lost metadata")
+					}
+					if _, ok := metadata[0].(map[string]any)["default_value"]; ok {
+						t.Fatal("full card exposed sensitive default")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestImageGet_ShortActiveSecretStillRedacts(t *testing.T) {
+	r := catalogRegistryWithDetail(t, &provision.ImageDetail{
+		Name: "base-os", Type: "marketplace", Description: "echo xy12",
+		MetadataFields: []provision.ImageMetadataField{{Name: "xy12", Sensitive: true, DefaultValue: "xy12"}},
+	})
+	ctx := httpretry.WithActiveSecrets(t.Context(), "xy12")
+	for _, full := range []bool{false, true} {
+		text, isErr := r.handleImageGet(ctx, map[string]any{"image_id": catImg1, "full": full})
+		var m map[string]any
+		if isErr || json.Unmarshal([]byte(text), &m) != nil || strings.Contains(text, "xy12") ||
+			m["warning"] != clierrors.RedactedBody() || m["create"] != nil {
+			t.Fatalf("full=%t: unsafe image response", full)
+		}
+	}
+}
+
 // PriceCalculation: у подделки нет API цены — превью берёт оценку по карте.
 func (catalogCloud) PriceCalculation(context.Context, string, provision.PriceCalculationRequest) (*provision.PriceCalculation, error) {
 	return nil, errNoPriceAPI
+}
+
+func TestImageList_RedactionBudgetPerRow(t *testing.T) {
+	const token = "eyJmb28iOiJiYXIifQ.eyJ0ZXN0IjoxfQ.fixture-signature"
+	zn := zoneNamer{ctx: t.Context()}
+	zone := zn.short(provision.ImageAvailZone{AvailabilityZoneName: token})
+	if strings.Contains(zone, "fixture-signature") {
+		t.Fatal("abbreviating the zone exposed a credential")
+	}
+	rows := make([]imageRow, 128)
+	for i := range rows {
+		rows[i] = imageRow{ID: catImg1, Name: "ubuntu", DisplayName: strings.Repeat("x", 550) + " Bearer fixture-credential", ZonesReady: []string{"AZ-1"}}
+	}
+	public, err := publicImageRows(t.Context(), rows)
+	if err != nil || len(public) != len(rows) {
+		t.Fatalf("got %d rows: %v", len(public), err)
+	}
+	for i, row := range public {
+		if row.ID != catImg1 || row.Name != "ubuntu" || !strings.HasSuffix(row.DisplayName, "Bearer [REDACTED]") || !strings.HasSuffix(rows[i].DisplayName, "fixture-credential") {
+			t.Fatalf("row %d not sanitized independently", i)
+		}
+	}
 }

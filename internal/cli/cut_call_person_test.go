@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/shatim-ops/evo-cli/internal/clock"
 	"github.com/shatim-ops/evo-cli/internal/confirm"
 	"github.com/shatim-ops/evo-cli/internal/intent"
 )
@@ -50,6 +52,8 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 	}
 	oldTTY, oldIn := confirm.StdinIsTTY, confirm.Stdin
 	t.Cleanup(func() { confirm.StdinIsTTY, confirm.Stdin = oldTTY, oldIn })
+	oldNow := clock.Now
+	t.Cleanup(func() { clock.Now = oldNow })
 	asked, probed := 0, 0
 	ran, declaredTool := map[string]bool{}, map[string]bool{}
 	for _, name := range declared {
@@ -86,6 +90,7 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			text, _ := tl.Handler(context.Background(), args)
 			return text
 		}
+		isNetworkCreate := c.tool.Name == "dns_record_create" || c.tool.Name == "vpc_route_create" || c.tool.Name == "snat_create"
 		// cut leaves the record of a call whose write got no answer.
 		cut := func() bool {
 			forgetRun(w)
@@ -102,11 +107,25 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			byTool()
 			return records() > 0
 		}
+		advanceWindow := func() {
+			if !isNetworkCreate {
+				return
+			}
+			later := clock.Now().Add(2 * time.Minute)
+			clock.Now = func() time.Time { return later }
+		}
 		if !cut() {
 			t.Errorf("%s: declared in everySendIsAChange, and the cut of its call in the world left no record — the world does not bring it to its write", c.path)
 			forgetRun(w)
 			done()
 			continue
+		}
+		if isNetworkCreate {
+			early, ok := parseObject(byTool())["interrupted"].(map[string]any)
+			if !ok || early["wait_seconds"] == nil || early["retry_confirmation"] != nil {
+				t.Errorf("%s: within visibility window expected wait_seconds without retry_confirmation, got %v", c.path, early)
+			}
+			advanceWindow()
 		}
 		interrupted, named := parseObject(byTool())["interrupted"].(map[string]any)
 		if !named {
@@ -133,6 +152,7 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			if !cut() {
 				t.Fatal("the second cut left no record")
 			}
+			advanceWindow()
 			confirm.StdinIsTTY = func() bool { return false }
 			for _, flags := range [][]string{{"--yes"}, {"--yes"}, {"--json", "--yes"}, {"--json"}, {}, {"--yes"}} {
 				code, writes := run(flags...)
@@ -149,7 +169,14 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			newProcess()
 			_, _, stderr := runCLI(t, c.stdin, append([]string{"--yes"}, line...)...)
 			read, _ := newRegistry().Lookup(fmt.Sprint(interrupted["read_tool"]))
-			if !strings.Contains(stderr, "Look at the resource with '"+toolCommandPath(read)+"'") || toolCommandPath(read) == "" ||
+			wantRead := toolCommandPath(read)
+			switch read.Name {
+			case "dns_records":
+				wantRead += " " + caseArgs["zone_id"].(string)
+			case "vpc_routes":
+				wantRead += " " + caseArgs["vpc_id"].(string)
+			}
+			if !strings.Contains(stderr, "Look at the resource with '"+wantRead+"'") || toolCommandPath(read) == "" ||
 				!strings.Contains(stderr, "--yes does not answer") || !strings.Contains(stderr, "outcome is unknown") || strings.Contains(stderr, "Re-run with --yes") {
 				t.Errorf("the refusal of --yes: %s", stderr)
 			}
@@ -162,8 +189,15 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 			// asked about no more.
 			confirm.StdinIsTTY = func() bool { return true }
 			confirm.Stdin = strings.NewReader("n\n")
-			if code, writes := run(); code != 3 || len(writes) != 0 || records() != 0 {
-				t.Errorf("a no at the terminal: exit %d, writes %v, records %d; want no write and the record closed", code, writes, records())
+			afterNo := 0
+			if isNetworkCreate || c.tool.Name == "disk_create" {
+				afterNo = 1 // Declining a second send preserves the unknown first outcome.
+				if interrupted["retry_confirmation"] == nil {
+					t.Error("missing retry decision")
+				}
+			}
+			if code, writes := run(); code != 3 || len(writes) != 0 || records() != afterNo {
+				t.Errorf("declined retry: exit %d, writes %v, records %d; want exit 3, no writes and %d records", code, writes, records(), afterNo)
 			}
 
 			// A person says yes, --yes or not: one request, the record
@@ -172,6 +206,7 @@ func TestCutCall_OnlyAPersonAnswersTheQuestion(t *testing.T) {
 				if !cut() {
 					t.Fatal("the cut left no record")
 				}
+				advanceWindow()
 				confirm.Stdin = strings.NewReader("y\n")
 				if code, writes := run(flags...); code != 0 || len(writes) != 1 || records() != 0 {
 					t.Errorf("a yes at the terminal %v: exit %d, writes %v, records %d; want one write and the record closed", flags, code, writes, records())

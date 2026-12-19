@@ -23,8 +23,8 @@ import (
 // caller passed — and an ID that is not there is already deleted, the
 // answer of a repeated delete (D26), with no question (release audit,
 // R-04); any other error of the GET is the answer. The message, in English
-// (en) and Russian (ru) for the CLI's language, has one %s: the resource as
-// "name" (id), the name quoted on one line (quoteCloud). execute deletes
+// (en) and Russian (ru) for the CLI's language, may have one %s: the resource
+// as "name" (id), the name quoted on one line (quoteCloud). execute deletes
 // it.
 func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]any, error), execute func(context.Context) (string, bool)) *Plan {
 	m, err := get()
@@ -33,12 +33,15 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	}
 	name, _ := m["name"].(string)
 	status, _ := m["status"].(string)
-	if status == "" {
+	if strings.TrimSpace(status) == "" {
 		status, _ = m["state"].(string)
 	}
+	status = strings.TrimSpace(status)
+	// Variant V (#2254): prose names the data field (target), while the
+	// cloud-provided name and status stay in target under "_untrusted".
 	label := id
 	if name != "" {
-		label = fmt.Sprintf("%s (%s)", quoteCloud(name), id)
+		label = i18n.Tf("%s (see target)", "%s (см. target)", id)
 	}
 	// Deleted earlier: Cloud.ru keeps a DBaaS cluster readable in ERASED
 	// for a while, and a second DELETE of it is a 500 FailedPrecondition
@@ -47,7 +50,7 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 	// The state as every delete names it; status stays the service's own
 	// word in the answer's fields.
 	decl := decls[tool].Delete
-	state := strings.TrimPrefix(status, decl.statePrefix)
+	state := trimStatePrefix(status, decl.statePrefix)
 	unseen := decl.creatingUnseen != "" && engine.PassingDeleteState(state) ||
 		decl.failedUnseen != "" && inError(state)
 	if unseen {
@@ -56,18 +59,21 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 		state = ""
 	}
 	if statusGone(state) {
-		return answered(s.deleteFailed(tool, id, clierrors.New(clierrors.CodeNotFound,
-			i18n.Tf("%s is %s", "%s в состоянии %s", label, status), "")))
+		return answered(s.alreadyDeletedStatus(tool, "", id, status))
 	}
 	target := map[string]any{"id": id, "name": name, "status": status}
 	if refused := passingRefusal(label, id, state, target); refused != nil {
 		return refused
 	}
-	if deleting := alreadyDeleting(label, state, target); deleting != nil {
+	if deleting := alreadyDeleting(id, state, target); deleting != nil {
 		return deleting
 	}
+	msg := i18n.T(en, ru)
+	if strings.Contains(msg, "%s") {
+		msg = fmt.Sprintf(msg, label)
+	}
 	out := map[string]any{
-		"message": i18n.Tf(en, ru, label),
+		"message": msg,
 		"target":  target,
 		// A kind the folder's state does not record: unknown, said by the
 		// one rule of every delete preview (P3).
@@ -80,17 +86,27 @@ func (s *Registry) deletePlan(tool, en, ru, id string, get func() (map[string]an
 			"он в состоянии %s: удаляет ли Cloud.ru ресурс (%s) в этом состоянии, ни один прогон не показал — исход удаления неизвестен; отказ назовёт ответ платформы",
 			quoteCloud(status), i18n.T(decl.what, decl.whRU))
 	}
+	provenProject := firstNonEmptyStr(stringArg(m, "project_id"), stringArg(m, "projectId"))
+	provenNames := nonEmptyStrings(name)
 	if unseen {
-		return &Plan{Preview: out, Execute: withStatus(execute, tool, status, id)}
+		return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: out, Execute: withStatus(execute, tool, status, id)}
 	}
-	return &Plan{Preview: out, Execute: withWayOut(execute, state, status, id)}
+	return &Plan{provenProject: provenProject, provenNames: provenNames, Preview: out, Execute: withWayOut(execute, state, status, id)}
+}
+
+func trimStatePrefix(status, prefix string) string {
+	s := strings.TrimSpace(status)
+	if prefix != "" && len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return strings.TrimSpace(s[len(prefix):])
+	}
+	return s
 }
 
 // inError reports whether state is an error of the resource: one Cloud.ru
 // does not delete in (engine.FinalDeleteState), or another error state of
 // the service, such as error_creating of a backup.
 func inError(state string) bool {
-	return engine.FinalDeleteState(state) || strings.HasPrefix(strings.ToUpper(state), "ERROR")
+	return engine.FinalDeleteState(state) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(state)), "ERROR")
 }
 
 // withStatus is execute whose refusal, of a resource in a state no run
@@ -162,18 +178,25 @@ func passingRefusal(label, id, status string, target map[string]any) *Plan {
 // already deleting (engine.DeletingState): nothing to send and nothing to
 // ask — status deleting, exit code 0, as a repeated delete is answered
 // (D61, D26); nil in any other status.
-func alreadyDeleting(label, status string, target map[string]any) *Plan {
-	if !engine.DeletingState(status) {
+func alreadyDeleting(id, status string, target map[string]any) *Plan {
+	cleanStatus := strings.TrimSpace(status)
+	if !engine.DeletingState(cleanStatus) {
 		return nil
 	}
-	return answered(toJSON(map[string]any{
+	return answered(toJSON(alreadyDeletingFields(id, target)), false)
+}
+
+func alreadyDeletingFields(id string, target map[string]any) map[string]any {
+	out := map[string]any{
 		"status":           "deleting",
 		"already_deleting": true,
 		"resource_status":  target["status"],
 		"target":           target,
-		"message": i18n.Tf("%s is already being deleted by Cloud.ru (%s); nothing was sent — check later that it is gone",
-			"%s уже удаляется Cloud.ru (%s); ничего не отправлено — позже проверьте, что его нет", label, status),
-	}), false)
+		"message": i18n.Tf("%s is already being deleted by Cloud.ru (see target and resource_status); nothing was sent — check later that it is gone",
+			"%s уже удаляется Cloud.ru (см. target и resource_status); ничего не отправлено — позже проверьте, что его нет", id),
+	}
+	cloudText(out, "resource_status", "target", "message")
+	return out
 }
 
 // notTheState are the reasons of an error that the status of the resource
