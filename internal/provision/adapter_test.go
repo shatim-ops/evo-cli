@@ -200,7 +200,7 @@ func TestListFlavors(t *testing.T) {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(paginatedResponse[Flavor]{Items: items, Total: len(items)})
+		json.NewEncoder(w).Encode(paginatedResponse[Flavor]{Items: items, Total: len(items), Limit: listPageSize})
 	})
 	defer srv.Close()
 

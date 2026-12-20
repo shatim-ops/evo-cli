@@ -15,8 +15,13 @@ import (
 // Пустая страница при total больше уже прочитанного — список оборван.
 // Ожидается ошибка и конечное число запросов, а не тихий успех.
 func TestBreakR4_R4_2_EmptyPageWhileTotalRemains(t *testing.T) {
+	// The first walk stalls on page two. Both restarts stall on page one.
+	wantOffsets := []string{"", "1", "", ""}
 	calls := 0
 	srv, a := setupTestServer(func(w http.ResponseWriter, r *http.Request) {
+		if offset := r.URL.Query().Get("offset"); calls >= len(wantOffsets) || offset != wantOffsets[calls] {
+			t.Errorf("unexpected offset %q on request %d", offset, calls+1)
+		}
 		calls++
 		if calls == 1 {
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -33,11 +38,11 @@ func TestBreakR4_R4_2_EmptyPageWhileTotalRemains(t *testing.T) {
 	defer srv.Close()
 
 	vms, err := a.ListVMsInProject(context.Background(), "00000000-0000-4000-8000-0000000000aa")
-	if err == nil {
-		t.Fatalf("empty page with total=2 returned %d VMs and a nil error", len(vms))
+	if vms != nil || !IsIncompleteList(err) {
+		t.Fatalf("empty page with total=2 returned %d VMs, error %v", len(vms), err)
 	}
-	if calls > 3 {
-		t.Fatalf("requests = %d, the walk is not bounded", calls)
+	if calls != len(wantOffsets) {
+		t.Fatalf("requests = %d, want %d", calls, len(wantOffsets))
 	}
 }
 
