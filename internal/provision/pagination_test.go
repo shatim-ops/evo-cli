@@ -11,13 +11,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 )
 
@@ -301,15 +304,16 @@ func TestProjectImagesForSelection_CompletePages(t *testing.T) {
 		{"nameless_id_only_row", []string{`{"items":[{"id":"one","name":""}],"total":1}`}, 1},
 		{"missing_id", []string{`{"items":[{"name":"first"}],"total":1}`}, -1},
 		{"blank_id", []string{`{"items":[{"id":"   ","name":"first"}],"total":1}`}, -1},
+		{"duplicate_id_key_with_drift", []string{`{"items":[{"id":"one","id":"two"}],"total":0}`}, -1},
 		{"missing_total", []string{`{"items":[]}`}, -1},
 		{"null_total", []string{`{"items":[],"total":null}`}, -1},
 		{"null_row", []string{`{"items":[null],"total":1}`}, -1},
 		{"null_bare_list", []string{`null`}, -1},
 		{"bare_duplicate", []string{`[` + rowA + `,` + rowA + `]`}, -1},
-		{"total_changed", []string{first, `{"items":[],"total":0}`}, -1},
+		{"total_changed", slices.Repeat([]string{first, `{"items":[],"total":0}`}, 3), -1},
 		{"wrong_offset", []string{first, `{"items":[` + rowB + `],"total":2,"offset":0}`}, -1},
 		{"page_replaced_by_array", []string{first, `[` + rowB + `]`}, -1},
-		{"pages_overlap", []string{`{"items":[` + rowA + `],"total":3}`, `{"items":[` + rowA + `,` + rowB + `],"total":3}`}, -1},
+		{"pages_overlap", slices.Repeat([]string{`{"items":[` + rowA + `],"total":3}`, `{"items":[` + rowA + `,` + rowB + `],"total":3}`}, 3), -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -318,6 +322,9 @@ func TestProjectImagesForSelection_CompletePages(t *testing.T) {
 					t.Error("request after last page")
 					w.WriteHeader(http.StatusBadRequest)
 					return
+				}
+				if got, want := r.URL.Query().Get("offset"), []string{"", "1"}[calls%2]; got != want {
+					t.Errorf("request %d offset = %q, want %q", calls+1, got, want)
 				}
 				_, _ = io.WriteString(w, tc.pages[calls])
 				calls++
@@ -549,6 +556,117 @@ func TestD119_ListNATGatewaysRequiresEnvelopeAndCompletePagination(t *testing.T)
 				}
 			}
 		})
+	})
+}
+
+func TestListPages_SnapshotDrift(t *testing.T) {
+	const path = "/api/v1/floating-ips"
+	type page struct {
+		offset string
+		status int
+		body   string
+	}
+	stale := page{"", 200, `{"items":[{"id":"a"},{"id":"b"},{"id":"c"}],"total":2}`}
+	first := page{"", 200, `{"items":[{"id":"old"}],"total":3}`}
+	start := page{"", 200, `{"items":[{"id":"a"},{"id":"b"}],"total":3,"offset":0}`}
+	end := page{"2", 200, `{"items":[{"id":"c"}],"total":3,"offset":2}`}
+	want := []string{"a", "b", "c"}
+	for _, tc := range []struct {
+		name  string
+		pages []page
+		ids   []string // nil requires an incomplete list error and no rows
+	}{
+		{"single page", []page{stale, {"", 200, `{"items":[{"id":"a"},{"id":"b"},{"id":"c"}],"total":3}`}}, want},
+		{"changed total", []page{first, {"1", 200, `{"items":[{"id":"b"}],"total":2}`}, start, end}, want},
+		{"partial overlap", []page{first, {"1", 200, `{"items":[{"id":"old"},{"id":"b"}],"total":3}`}, start, end}, want},
+		{"early end", []page{first, {"1", 200, `{"items":[],"total":3}`}, start, end}, want},
+		{"persistent", []page{stale, stale, stale}, nil},
+		{"null row", []page{{"", 200, `{"items":[null],"total":0}`}}, nil},
+		{"duplicate key", []page{{"", 200, `{"items":[],"total":1,"total":2}`}}, nil},
+		{"error field", []page{{"", 200, `{"items":[],"total":1,"error":"failed"}`}}, nil},
+		{"invalid limit", []page{{"", 200, `{"items":[],"total":1,"limit":0}`}}, nil},
+		{"zero limit with matching total", []page{{"", 200, `{"items":[{"id":"a"}],"total":1,"limit":0}`}}, nil},
+		{"invalid offset", []page{first, {"1", 200, `{"items":[],"total":0,"offset":0}`}}, nil},
+		{"blank id", []page{{"", 200, `{"items":[{"id":" "}],"total":0}`}}, nil},
+		{"duplicate on page", []page{first, {"1", 200, `{"items":[{"id":"b"},{"id":"b"}],"total":3}`}}, nil},
+		{"ignored offset", []page{first, {"1", 200, `{"items":[{"id":"old"}],"total":1}`}}, nil},
+		{"partial status", []page{{"", 206, stale.body}}, nil},
+		{"missing page", []page{first, {"1", 404, `{"message":"not found"}`}}, nil},
+		{"missing on restart", []page{stale, {"", 404, `{"message":"not found"}`}}, nil},
+		{"no total on restart", []page{stale, {"", 200, `{"items":[]}`}}, nil},
+		{"array on restart", []page{stale, {"", 200, `[]`}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			a := NewCloudRuAdapter(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				q := r.URL.Query()
+				if calls >= len(tc.pages) || r.Method != http.MethodGet || r.URL.Path != path ||
+					q.Get("project_id") != "p" || q.Get("name") != "web" || q.Get("limit") != "100" || q.Get("offset") != tc.pages[calls].offset {
+					t.Fatalf("unexpected request %d: %s %s", calls+1, r.Method, r.URL)
+				}
+				p := tc.pages[calls]
+				calls++
+				return &http.Response{StatusCode: p.status, Body: io.NopCloser(strings.NewReader(p.body)), Request: r}, nil
+			})}, "https://compute.example")
+			a.Backoff = time.Millisecond
+			rows, err := a.ListFloatingIPs(Narrowed(t.Context(), path, "name", "web"), "p")
+			if calls != len(tc.pages) {
+				t.Fatalf("requests = %d, want %d, error %v", calls, len(tc.pages), err)
+			}
+			if tc.ids == nil {
+				if rows != nil || !IsIncompleteList(err) || clierrors.Reason(err) != clierrors.CodeAPIError {
+					t.Fatalf("rows=%v err=%v, want nil and incomplete API_ERROR", rows, err)
+				}
+				return
+			}
+			var ids []string
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			if err != nil || !slices.Equal(ids, tc.ids) {
+				t.Fatalf("ids=%v err=%v, want %v", ids, err, tc.ids)
+			}
+		})
+	}
+}
+
+func TestListPages_DriftBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls int
+		a := NewCloudRuAdapter(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			body := `{"items":[{"id":"a"}],"total":0}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})}, "https://compute.example")
+		read := func(ctx context.Context) (bool, error) {
+			rows, err := a.ListFloatingIPs(WithCompleteList(ctx), "p")
+			if rows != nil || !IsIncompleteList(err) {
+				t.Fatalf("rows=%v err=%v, want nil and incomplete list", rows, err)
+			}
+			return false, err
+		}
+		start := time.Now()
+		_, err := PollRead(t.Context(), time.Second, nil, read)
+		if calls != 1 || !time.Now().Equal(start) || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("PollRead: %d requests in %v, error %v", calls, time.Since(start), err)
+		}
+
+		calls = 0
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		wait := httpretry.DefaultBackoff / 8
+		time.AfterFunc(wait, cancel)
+		_, err = read(ctx)
+		if calls != 1 || time.Since(start) != wait || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel: %d requests in %v, error %v", calls, time.Since(start), err)
+		}
+
+		calls = 0
+		start = time.Now()
+		_, err = read(t.Context())
+		if calls != 3 || time.Since(start) != 3*httpretry.DefaultBackoff/4 || clierrors.Reason(err) != clierrors.CodeAPIError {
+			t.Fatalf("persistent drift: %d requests in %v, error %v", calls, time.Since(start), err)
+		}
 	})
 }
 

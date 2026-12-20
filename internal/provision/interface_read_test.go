@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -411,6 +412,7 @@ func TestListInterfaces_MissingTotalOrIDReturnsAPIError(t *testing.T) {
 					Request:    req,
 				}, nil
 			})}, "https://compute.api.cloud.ru")
+			a.Backoff = time.Millisecond
 			a.SetToken("test-interface-token")
 
 			_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")
@@ -444,6 +446,9 @@ func TestListInterfaces_FilteredWindows(t *testing.T) {
 	page := func(offset, limit, total, first, count int) reply {
 		return reply{fmt.Sprint(offset), fmt.Sprintf(`{"offset":%d,"limit":%d,"total":%d,"items":%s}`, offset, limit, total, rows(first, count))}
 	}
+	persistentDrift := func(pages ...reply) []reply {
+		return slices.Repeat(pages, 3)
+	}
 	first := page(0, 100, 123, 1, 94)
 	single := page(0, 100, 5, 1, 1)
 	for _, tc := range []struct {
@@ -455,20 +460,20 @@ func TestListInterfaces_FilteredWindows(t *testing.T) {
 		{"two windows", []reply{first, page(100, 100, 123, 95, 21), page(123, 100, 123, 0, 0)}, 115},
 		{"server caps limit", []reply{page(0, 50, 55, 1, 48), page(50, 50, 55, 49, 5), page(55, 50, 55, 0, 0)}, 53},
 		{"all rows visible", []reply{page(0, 100, 5, 1, 5)}, 5},
-		{"empty before total", []reply{page(0, 100, 5, 0, 0)}, -1},
-		{"empty second window", []reply{first, page(100, 100, 123, 0, 0)}, -1},
+		{"empty before total", persistentDrift(page(0, 100, 5, 0, 0)), -1},
+		{"empty second window", persistentDrift(first, page(100, 100, 123, 0, 0)), -1},
 		{"repeated whole page", []reply{page(0, 100, 150, 1, 100), page(100, 100, 150, 1, 100)}, -1},
 		{"repeated visible rows", []reply{first, page(100, 100, 123, 1, 21)}, -1},
-		{"partial overlap", []reply{first, page(100, 100, 123, 94, 21)}, -1},
-		{"total changed", []reply{first, page(100, 100, 124, 95, 21)}, -1},
+		{"partial overlap", persistentDrift(first, page(100, 100, 123, 94, 21)), -1},
+		{"total changed", persistentDrift(first, page(100, 100, 124, 95, 21)), -1},
 		{"wrong offset", []reply{first, {"100", page(94, 100, 123, 95, 21).body}}, -1},
 		{"missing total", []reply{first, {"100", `{"offset":100,"limit":100,"items":` + rows(95, 1) + `}`}}, -1},
 		{"missing offset", []reply{first, {"100", `{"total":123,"limit":100,"items":` + rows(95, 1) + `}`}}, -1},
 		{"missing limit", []reply{first, {"100", `{"total":123,"offset":100,"items":` + rows(95, 1) + `}`}}, -1},
 		{"more rows than limit", []reply{page(0, 1, 2, 1, 2)}, -1},
-		{"unconfirmed window", []reply{{"0", `{"items":` + rows(1, 1) + `,"total":5}`}, {"1", `{"items":[],"total":5}`}}, -1},
-		{"rows beyond total", []reply{single, page(5, 100, 5, 2, 1)}, -1},
-		{"total changed at boundary", []reply{single, page(5, 100, 6, 0, 0)}, -1},
+		{"unconfirmed window", persistentDrift(reply{"0", `{"items":` + rows(1, 1) + `,"total":5}`}, reply{"1", `{"items":[],"total":5}`}), -1},
+		{"rows beyond total", persistentDrift(single, page(5, 100, 5, 2, 1)), -1},
+		{"total changed at boundary", persistentDrift(single, page(5, 100, 6, 0, 0)), -1},
 		{"error at boundary", []reply{single, {"5", `{"items":[],"offset":5,"limit":100,"total":5,"error":"unavailable"}`}}, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -486,6 +491,7 @@ func TestListInterfaces_FilteredWindows(t *testing.T) {
 				calls++
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}, "https://compute.api.cloud.ru")
+			a.Backoff = time.Millisecond
 			got, err := a.ListInterfaces(t.Context(), "project")
 			if calls != len(tc.replies) {
 				t.Fatalf("read %d of %d pages: %v", calls, len(tc.replies), err)
@@ -583,6 +589,7 @@ func TestListInterfaces_PaginationCompleteAndTruncatedError(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})}, "https://compute.api.cloud.ru")
+		a.Backoff = time.Millisecond
 		a.SetToken("test-interface-token")
 
 		_, err := a.ListInterfaces(context.Background(), "00000000-0000-4000-8000-000000000001")

@@ -15,8 +15,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	clierrors "github.com/shatim-ops/evo-cli/internal/errors"
+	"github.com/shatim-ops/evo-cli/internal/httpretry"
 	"github.com/shatim-ops/evo-cli/internal/i18n"
 	"github.com/shatim-ops/evo-cli/internal/pager"
 	"github.com/shatim-ops/evo-cli/internal/projectscope"
@@ -130,6 +132,7 @@ func listAll[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.V
 }
 
 var errMissingListPage = i18n.Err("a promised list page was not found", "обещанная страница списка не найдена")
+var errListDrift = i18n.Err("the list changed during pagination", "список изменился при чтении страниц")
 
 type incompleteListError struct{ err error }
 
@@ -158,20 +161,60 @@ const (
 )
 
 func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.Values, paged bool, shape listShape) ([]*T, error) {
+	base := a.firstBackoff()
+	for attempt, delay := range [...]time.Duration{0, base / 4, base / 2} {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, incompleteListError{err: listContextError(path, ctx.Err())}
+			case <-time.After(delay):
+			}
+		}
+		items, err := listSnapshot[T](a, ctx, path, q, paged, shape, attempt > 0)
+		if err == errListDrift {
+			if httpretry.IsOnce(ctx) {
+				break
+			}
+			continue
+		}
+		// Once a page was inconsistent, a failed restart cannot establish
+		// absence, even if the new first request gets a service 404.
+		if attempt > 0 && err != nil && !IsIncompleteList(err) {
+			if clierrors.Reason(err) == clierrors.CodeNotFound || clierrors.Reason(err) == clierrors.CodeVMNotFound {
+				return nil, invalidListPage(path)
+			}
+			return nil, incompleteListError{err: err}
+		}
+		return items, err
+	}
+	return nil, invalidListPage(path)
+}
+
+func listContextError(path string, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", path),
+			i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), err)
+	}
+	return clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), err)
+}
+
+// Each walk owns its rows, offsets and IDs. A replacement snapshot must
+// prove completeness with the same {items, total} envelope.
+func listSnapshot[T any](a *CloudRuAdapter, ctx context.Context, path string, q url.Values, paged bool, shape listShape, restart bool) ([]*T, error) {
+	if restart {
+		shape = listCompleteEnvelope
+	}
 	complete := shape != listCompatible
 	interfaces := paged && path == interfacesPath
 	interfaceLimit := 0
 	var out []*T
-	seen := map[string]bool{}
+	seen := map[string]int{} // last offset at which each ID appeared
+	canRetry := true
 	offset := 0
 	expectedTotal := -1
 	for range listMaxPages {
 		if err := ctx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.Tf("timed out reading %s", "истекло время ожидания ответа %s", path),
-					i18n.T("Check your network connection and try again", "Проверьте подключение к сети и повторите"), err)
-			}
-			return nil, clierrors.Wrap(clierrors.CodeAPIUnreachable, i18n.T("request cancelled", "запрос отменён"), hintCancelled(), err)
+			return nil, listContextError(path, err)
 		}
 		pq := url.Values{}
 		for k, v := range q {
@@ -214,40 +257,22 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 			return nil, invalidListPage(path)
 		}
 		if envStatus == listEnvelopeOK && page.Items != nil {
-			if shape == listCompleteEnvelope || interfaces {
-				if err := pager.RejectPageErrorFields(body, "items", "total", "offset", "limit"); err != nil {
-					return nil, pager.Named(path, err)
-				}
+			if err := pager.RejectPageErrorFields(body, "items", "total", "offset", "limit"); err != nil {
+				return nil, pager.Named(path, err)
 			}
-			// The ids of the page, to drop items already read: a server
-			// that ignores offset answers the first page again and again
-			// (QA-9: 300 items, 100 distinct).
-			var ids []struct {
-				ID string `json:"id"`
-			}
-			idsErr := json.Unmarshal(itemsRaw, &ids)
+			// Check the entire page before attributing a mismatch to drift.
 			totalVal, hasTotal, totalOK := parseOptionalNonNegInt(page.Total)
 			offsetVal, hasOffset, offsetOK := parseOptionalNonNegInt(page.Offset)
-			if idsErr != nil || !totalOK || !offsetOK || complete && !hasTotal || hasOffset && offsetVal != offset {
+			if !totalOK || (complete || expectedTotal >= 0) && !hasTotal || !offsetOK || hasOffset && offsetVal != offset {
 				return nil, invalidListPage(path)
 			}
-			if hasTotal {
-				// For interfaces, check overflow after offsetPageEnd so even
-				// a repeated full page past the end reports NoNewItems.
-				if !interfaces && totalVal < offset+len(page.Items) || expectedTotal >= 0 && expectedTotal != totalVal {
-					return nil, invalidListPage(path)
-				}
-				expectedTotal = totalVal
-			} else if expectedTotal >= 0 {
+			limit, hasLimit, ok := parseOptionalNonNegInt(page.Limit)
+			if !ok || hasLimit && (limit == 0 || limit > listPageSize || len(page.Items) > limit) {
 				return nil, invalidListPage(path)
 			}
 			if interfaces {
 				// Compute can hide service interfaces after applying LIMIT/OFFSET.
 				// Only trust raw windows explicitly reported from the first page.
-				limit, hasLimit, ok := parseOptionalNonNegInt(page.Limit)
-				if !ok || hasLimit && (limit == 0 || limit > listPageSize || len(page.Items) > limit) {
-					return nil, invalidListPage(path)
-				}
 				if offset == 0 && hasOffset && hasLimit && totalVal > 0 {
 					interfaceLimit = limit
 				}
@@ -255,40 +280,58 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 					return nil, invalidListPage(path)
 				}
 			}
+			var rows []json.RawMessage
+			if json.Unmarshal(itemsRaw, &rows) != nil || len(rows) != len(page.Items) {
+				return nil, invalidListPage(path)
+			}
+			// Legacy lists can leave ID validation to the caller. Only retry
+			// if every page so far had a total and usable IDs.
+			canRetry = canRetry && hasTotal
 			fresh := 0
-			for i := range page.Items {
-				if page.Items[i] == nil {
+			for i, row := range rows {
+				id, ok := listRowID(row)
+				if !ok || page.Items[i] == nil {
 					return nil, invalidListPage(path)
 				}
-				id := ""
-				if i < len(ids) {
-					id = ids[i].ID
+				if _, valid := projectscope.ValidStrictResourceID(id); !valid {
+					if restart {
+						return nil, invalidListPage(path)
+					}
+					canRetry = false
 				}
 				if key := projectscope.CanonicalResourceIDKey(id); key != "" {
-					if seen[key] {
+					previous, repeated := seen[key]
+					if repeated && previous == offset {
+						return nil, invalidListPage(path)
+					}
+					seen[key] = offset
+					if repeated {
 						continue
 					}
-					seen[key] = true
 				}
 				fresh++
 				out = append(out, page.Items[i])
 			}
-			if fresh != len(page.Items) && fresh != 0 {
-				return nil, invalidListPage(path)
-			}
 			offset += len(page.Items)
-			if !paged {
-				if expectedTotal >= 0 && len(out) != expectedTotal {
-					return nil, invalidListPage(path)
-				}
-				return out, nil
-			}
 			done, err := offsetPageEnd(len(page.Items), fresh, len(out), offset, totalVal, listPageSize)
 			if err != nil {
+				// An early empty page can reflect a shrinking collection.
+				// A page with no new IDs always fails, even if total changed.
+				if canRetry && len(page.Items) == 0 && offset < totalVal {
+					return nil, errListDrift
+				}
 				return nil, pager.Named(path, err)
 			}
-			if interfaces && offset > totalVal {
+			changed := hasTotal && (offset > totalVal || expectedTotal >= 0 && totalVal != expectedTotal)
+			short := hasTotal && interfaceLimit == 0 && (!paged || done) && len(out) != totalVal
+			if changed || short || fresh != len(page.Items) {
+				if canRetry {
+					return nil, errListDrift
+				}
 				return nil, invalidListPage(path)
+			}
+			if hasTotal {
+				expectedTotal = totalVal
 			}
 			if interfaceLimit > 0 && len(out) < totalVal {
 				// Skip the whole raw window. When fewer rows were visible than
@@ -300,10 +343,7 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 				offset = min(offsetVal+interfaceLimit, totalVal)
 				continue
 			}
-			if done {
-				if expectedTotal >= 0 && len(out) != expectedTotal {
-					return nil, invalidListPage(path)
-				}
+			if !paged || done {
 				return out, nil
 			}
 			continue
@@ -341,6 +381,22 @@ func listPages[T any](a *CloudRuAdapter, ctx context.Context, path string, q url
 	// Past listMaxPages the list is cut short: an error, as pager.All
 	// gives, not a partial list without a word (QA-9).
 	return nil, pager.Named(path, pager.TooManyPages(listMaxPages))
+}
+
+// Decode IDs without letting a repeated JSON key hide a malformed row.
+func listRowID(row json.RawMessage) (string, bool) {
+	fields, ok := decodeUniqueObject(row)
+	if !ok {
+		return "", false
+	}
+	for name, raw := range fields {
+		if strings.EqualFold(name, "id") {
+			var id string
+			err := json.Unmarshal(raw, &id)
+			return id, err == nil
+		}
+	}
+	return "", true
 }
 
 type listEnvelope[T any] struct {

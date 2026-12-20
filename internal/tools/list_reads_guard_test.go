@@ -932,6 +932,20 @@ func TestS3PreWrite_FullPage1000Continuation(t *testing.T) {
 	}
 }
 
+// These fixtures serve one row per page. Each retry must restart at zero.
+func interfaceGuardPage(t *testing.T, r *http.Request, pages []string, read int) string {
+	t.Helper()
+	page := (read - 1) % len(pages)
+	offset := r.URL.Query().Get("offset")
+	if offset == "" {
+		offset = "0"
+	}
+	if offset != fmt.Sprint(page) {
+		t.Errorf("interface read %d: offset = %q, want %d", read, offset, page)
+	}
+	return pages[page]
+}
+
 // Security group mutations that read GET /api/v1/interfaces for blast-radius
 // checks (open_ports, sg_rule_create, sg_rule_delete) must fail closed with
 // API_ERROR and zero POST/DELETE requests when the interface list omits total
@@ -992,6 +1006,12 @@ func TestInterfacesList_IncompleteBlocksSGWrites(t *testing.T) {
 				`{"items":[],"total":2,"offset":1}`,
 			},
 			stat2:     http.StatusOK,
+			wantReads: 3 * 2,
+		},
+		{
+			name:      "drift_then_404_on_restart",
+			pages:     []string{`{"items":[],"total":1,"offset":0}`},
+			stat2:     http.StatusNotFound,
 			wantReads: 2,
 		},
 		{
@@ -1046,11 +1066,10 @@ func TestInterfacesList_IncompleteBlocksSGWrites(t *testing.T) {
 						_, _ = io.WriteString(w, tc.rulesBody)
 					case r.URL.Path == "/api/v1/interfaces":
 						ifaceReads++
-						idx := min(ifaceReads-1, len(sc.pages)-1)
 						if ifaceReads >= 2 && sc.stat2 != http.StatusOK {
 							w.WriteHeader(sc.stat2)
 						}
-						_, _ = io.WriteString(w, sc.pages[idx])
+						_, _ = io.WriteString(w, interfaceGuardPage(t, r, sc.pages, ifaceReads))
 					default:
 						return false
 					}
@@ -1159,15 +1178,15 @@ func TestFipAttach_MissingInterfacesFallback(t *testing.T) {
 		{"omitted_missing_total_empty", vmCardOmitted, []string{`{"items":[]}`}, 1},
 		{"omitted_missing_total_nonempty", vmCardOmitted, []string{`{"items":[` + nicPrimary + `]}`}, 1},
 		{"omitted_total_null", vmCardOmitted, []string{`{"items":[` + nicPrimary + `],"total":null}`}, 1},
-		{"omitted_total_zero_with_item", vmCardOmitted, []string{`{"items":[` + nicPrimary + `],"total":0}`}, 1},
+		{"omitted_total_zero_with_item", vmCardOmitted, []string{`{"items":[` + nicPrimary + `],"total":0}`}, 3},
 		{"omitted_truncated_page2", vmCardOmitted, []string{
 			`{"items":[` + nicOther + `],"total":2,"offset":0}`,
 			`{"items":[],"total":2,"offset":1}`,
-		}, 2},
+		}, 3 * 2},
 		{"omitted_shrinking_total", vmCardOmitted, []string{
 			`{"items":[` + nicOther + `],"total":2,"offset":0}`,
 			`{"items":[],"total":0,"offset":1}`,
-		}, 2},
+		}, 3 * 2},
 		{"omitted_vm_unknown_on_interface", vmCardOmitted, []string{`{"items":[` + nicUnknownVM + `],"total":1}`}, 1},
 		{"null_interfaces_missing_total", vmCardNull, []string{`{"items":[]}`}, 1},
 	}
@@ -1188,8 +1207,7 @@ func TestFipAttach_MissingInterfacesFallback(t *testing.T) {
 					_, _ = io.WriteString(w, tc.vmCard)
 				case r.URL.Path == "/api/v1/interfaces":
 					ifaceReads++
-					idx := min(ifaceReads-1, len(tc.pages)-1)
-					_, _ = io.WriteString(w, tc.pages[idx])
+					_, _ = io.WriteString(w, interfaceGuardPage(t, r, tc.pages, ifaceReads))
 				default:
 					return false
 				}
