@@ -579,6 +579,7 @@ func TestClosePorts_ConfirmsOnlyAbsentRules(t *testing.T) {
 	}{
 		{"immediate", []portRuleRead{gone}, false, 1, confirmed},
 		{"delayed", []portRuleRead{present, gone}, false, 2, confirmed},
+		{"last_poll", []portRuleRead{present, present, present, present, gone}, false, 5, confirmed},
 		{"still_deleting", []portRuleRead{present}, false, 5, nil},
 		{"partial", []portRuleRead{present}, true, 5, []portRuleChange{{sgRuleNone, 5432}}},
 		{"latest_read", []portRuleRead{present, secondOnly}, true, 5, confirmed},
@@ -588,7 +589,7 @@ func TestClosePorts_ConfirmsOnlyAbsentRules(t *testing.T) {
 		{"nil_rule", []portRuleRead{present, {rules: []*provision.SGRule{nil}}}, true, 2, nil},
 		{"missing_id", []portRuleRead{{rules: []*provision.SGRule{{}}}}, false, 1, nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		check := func(t *testing.T) {
 			w := &closePortsWorld{sgWorld: newSGWorld(), t: t, afterDelete: tc.afterDelete}
 			wantDeletes := []string{sgRuleOther}
 			if tc.twoRules {
@@ -598,7 +599,12 @@ func TestClosePorts_ConfirmsOnlyAbsentRules(t *testing.T) {
 				wantDeletes = append(wantDeletes, second.ID)
 			}
 			reg, _ := sgRegistryOver(t, w)
+			start := time.Now()
 			answer := callPortsForIDs(t, reg, "close_ports", "ok", 5432)
+			wantWait := [...]time.Duration{0, 1, 3, 7, 15}[tc.wantReads-1] * httpretry.DefaultBackoff
+			if elapsed := time.Since(start); elapsed != wantWait {
+				t.Errorf("confirmation took %v, want %v", elapsed, wantWait)
+			}
 			assertPortsRuleIDs(t, answer, "deleted_rules", tc.wantGone...)
 			if !slices.Equal(w.deletes, wantDeletes) || w.reads != tc.wantReads {
 				t.Errorf("DELETEs=%v, subsequent GETs=%d, want %v and %d", w.deletes, w.reads, wantDeletes, tc.wantReads)
@@ -610,7 +616,8 @@ func TestClosePorts_ConfirmsOnlyAbsentRules(t *testing.T) {
 			if answer["warning"] != wantWarning {
 				t.Errorf("unexpected deletion warning: %v", answer)
 			}
-		})
+		}
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, check) })
 	}
 }
 
