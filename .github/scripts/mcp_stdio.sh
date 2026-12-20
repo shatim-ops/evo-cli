@@ -8,9 +8,9 @@
 # tools/call), как у клиента после перезапуска.
 #
 #   . mcp_stdio.sh
-#   mcp_call ИМЯ АРГУМЕНТЫ_JSON   — ответ инструмента (текст) в
-#       $MCP_WORK/r.json, isError в $MCP_ISERR («нет ответа», «тайм-аут
-#       сеанса»), секунды сеанса в $MCP_TOOK;
+#   mcp_call ИМЯ АРГУМЕНТЫ_JSON   — JSON в $MCP_WORK/r.json (файл пуст
+#       для текстового журнала logs), isError в $MCP_ISERR («нет ответа»,
+#       «тайм-аут сеанса»), секунды сеанса в $MCP_TOOK;
 #   mcp_follow ИМЯ АРГУМЕНТЫ_JSON [ВЫЗОВОВ] — mcp_call и повторы по
 #       следующему шагу (D69, H14): пока ответ — deploying или creating с
 #       next_tool этого же инструмента, вызывается next_tool с next_args;
@@ -37,7 +37,7 @@ mcp_result() {
 		.result | objects' 2>/dev/null
 }
 
-# Сервер evo возвращает один текстовый блок с документом JSON.
+# Строгий разбор одного текстового блока с документом JSON.
 mcp_tool_result() {
 	mcp_result "$1" | jq -ce '
 		select((.isError | type) == "boolean" and (.content | type == "array" and length == 1)
@@ -46,8 +46,20 @@ mcp_tool_result() {
 		select(.body | type == "object" or type == "array")' 2>/dev/null
 }
 
+# При успехе logs возвращает текст журнала или JSON ожидания. Ошибка — всегда JSON.
+mcp_logs_result() {
+	mcp_result "$1" | jq -ce '
+		select((.isError | type) == "boolean" and (.content | type == "array" and length == 1)
+			and .content[0].type == "text" and (.content[0].text | type) == "string") |
+		{isError, body: (.content[0].text | try fromjson catch null)} |
+		if (.body | type == "object" or type == "array") then .
+		elif .isError == false then {isError}
+		else empty end' 2>/dev/null
+}
+
 mcp_call() {
-	local t0=$SECONDS rc=0 ts=()
+	local t0=$SECONDS rc=0 ts=() parser=mcp_tool_result
+	[ "$1" != logs ] || parser=mcp_logs_result
 	[ -z "${MCP_TOOLSETS:-}" ] || ts=(--toolsets "$MCP_TOOLSETS")
 	mcp_id=$((mcp_id + 1))
 	printf '%s\n' \
@@ -61,9 +73,9 @@ mcp_call() {
 	124) MCP_ISERR="тайм-аут сеанса" ;;
 	0)
 		if mcp_result 1 <"$MCP_WORK/out" >/dev/null &&
-			mcp_tool_result "$mcp_id" <"$MCP_WORK/out" >"$MCP_WORK/res"; then
+			"$parser" "$mcp_id" <"$MCP_WORK/out" >"$MCP_WORK/res"; then
 			MCP_ISERR=$(jq -r '.isError' "$MCP_WORK/res")
-			jq -c '.body' "$MCP_WORK/res" >"$MCP_WORK/r.json"
+			jq -c '.body // empty' "$MCP_WORK/res" >"$MCP_WORK/r.json"
 		else
 			MCP_ISERR="нет ответа"
 		fi ;;
