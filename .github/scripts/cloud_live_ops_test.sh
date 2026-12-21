@@ -192,9 +192,13 @@ check_stop() {
 check_stop 5 ok "$app" stopped 1
 check_stop 0 waiting "$app" stopped 1
 check_stop 0 stopping "$app" running 1
+check_stop 0 stopping "$app" for_suspend 1
 check_stop 0 ok other STOPPED 1
+check_stop 0 ok other SUSPENDED 1
 check_stop 0 ok "$app" stopped 0
 check_stop 0 stopping "$app" STOPPED 0
+check_stop 0 ok "$app" suspended 0
+check_stop 0 stopping "$app" SUSPENDED 0
 
 # Прогоняем area_ca до конца с готовыми ответами ca_stop и ca_get.
 card=$(cat "$FAKE_DIR/ar_get.0.json")

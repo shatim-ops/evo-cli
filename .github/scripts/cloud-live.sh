@@ -2295,7 +2295,8 @@ area_ca() {
 		{ bad ca_stop "нет подтверждения команды остановки своего приложения"; return 1; }
 	ca_stopped() {
 		evo tools call ca_get --arg name="$app" --json 2>/dev/null |
-			jq -es --arg name "$app" 'length == 1 and (.[0] | .name == $name and (.status | ascii_downcase) == "stopped")' >/dev/null 2>&1
+			jq -es --arg name "$app" 'length == 1 and (.[0] | .name == $name and
+				(.status | type == "string" and (ascii_downcase | . == "stopped" or . == "suspended")))' >/dev/null 2>&1
 	}
 	if poll 600 15 ca_stopped; then ok ca_stop "ca_get подтвердил остановку"; cov ca_stop
 	else bad ca_stop "ca_get не подтвердил остановку за 10 мин"; return 1; fi
