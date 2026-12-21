@@ -50,7 +50,7 @@ func TestUntrusted_CloudTextMarkedOverMCP(t *testing.T) {
 			defer func() { httpretry.DefaultBase = old }()
 			s := New(func(map[string]any) (*engine.Engine, error) {
 				return &engine.Engine{
-					Config: config.Config{ProjectID: id, S3: config.S3Config{Endpoint: "https://s3.invalid", AccessKey: "fake", SecretKey: "fake", Region: "ru-central-1"}},
+					Config: config.Config{ProjectID: id, S3: config.S3Config{Endpoint: "https://s3.invalid", AccessKey: "fake", SecretKey: "fixture-secret-mcp-bucket", Region: "ru-central-1"}},
 					Auth:   breakToken{},
 					Cloud:  provision.NewCloudRuAdapter(&http.Client{Transport: httpretry.DefaultBase}, ""),
 				}, nil

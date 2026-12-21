@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -17,6 +19,25 @@ import (
 )
 
 func TestClient_AmbiguousJSONAndActiveTokenSurvival(t *testing.T) {
+	// Overflow in a child so later tests never inherit the full secret tables.
+	const child = "EVO_TEST_SECRET_CHILD"
+	if os.Getenv(child) != t.Name() {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1")
+		cmd.Env = append(os.Environ(), child+"="+t.Name())
+		if testing.Verbose() {
+			cmd.Args = append(cmd.Args, "-test.v")
+		}
+		output, err := cmd.CombinedOutput()
+		out := string(output)
+		if err != nil || strings.Contains(out, "no tests to run") || !strings.Contains(out, "PASS") {
+			t.Fatalf("isolated %s failed (%v):\n%s", t.Name(), err, out)
+		}
+		if testing.Verbose() {
+			t.Log(out)
+		}
+		return
+	}
+
 	oldLang := i18n.Lang()
 	t.Cleanup(func() { i18n.SetLang(oldLang) })
 	i18n.SetLang(i18n.EN)

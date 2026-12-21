@@ -347,7 +347,7 @@ func TestVersionedS3_DeleteMarkerKeepsReceipt(t *testing.T) {
 
 	root := t.TempDir()
 	dir := intent.Dir(root)
-	s3Cfg := config.S3Config{Endpoint: srv.URL, AccessKey: "ak-v", SecretKey: "sk-v", Region: "ru-central-1"}
+	s3Cfg := config.S3Config{Endpoint: srv.URL, AccessKey: "ak-v", SecretKey: "fixture-s3-intent-version-secret", Region: "ru-central-1"}
 	r := New(func(map[string]any) (*engine.Engine, error) {
 		return &engine.Engine{
 			Config:   config.Config{ProjectID: "p", KeyID: "iam-k", Secret: "iam-s", S3: s3Cfg},

@@ -324,7 +324,7 @@ func TestResolve_ProjectFileSecretsIgnored(t *testing.T) {
 func TestResolve_S3SectionAndEnvOverride(t *testing.T) {
 	isolate(t)
 	err := SaveProfile("default", Profile{}, Credentials{
-		KeyID: "k", Secret: "s",
+		KeyID: "k", Secret: "fixture-secret-s3-profile",
 		S3: &S3Config{AccessKey: "s3-file-ak", SecretKey: "s3-file-sk", Region: "ru-central-1"},
 	})
 	if err != nil {

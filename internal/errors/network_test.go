@@ -168,6 +168,7 @@ func TestNetworkHint_ClientTimeout(t *testing.T) {
 }
 
 func TestNetworkHint_SanitizesSecretsInCause(t *testing.T) {
+	clierrors.IsolateProcessSecrets(t)
 	defer i18n.SetLang(i18n.Lang())
 	i18n.SetLang(i18n.EN)
 	noProxy(t)

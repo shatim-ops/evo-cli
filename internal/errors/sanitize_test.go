@@ -92,7 +92,13 @@ func TestSanitizeCloudBody_BearerAuthJWTAndPairs(t *testing.T) {
 	}
 }
 
-func isolateProcessSecrets(t *testing.T) {
+// IsolateProcessSecrets exposes the helper to the external errors_test package.
+func IsolateProcessSecrets(t *testing.T) {
+	t.Helper()
+	isolateProcessSecrets(t)
+}
+
+func isolateProcessSecrets(t testing.TB) {
 	t.Helper()
 	processSecretsMu.Lock()
 	savedProc := append([]string(nil), processSecrets...)
@@ -168,6 +174,7 @@ func TestSanitizeCloudBody_RegisteredAndEnvSecrets(t *testing.T) {
 }
 
 func TestSanitizeCloudBody_DetailInputRedactedPreservingMetadata(t *testing.T) {
+	isolateProcessSecrets(t)
 	const (
 		bearerTok = "detail-bearer-marker-55443322"
 		secVal    = "detail-secret-marker-66778899"
@@ -336,6 +343,7 @@ func TestCloudError_SanitizesBothFactoryAndLiteral(t *testing.T) {
 }
 
 func TestSanitizeCloudBody_ConcurrentRace(t *testing.T) {
+	isolateProcessSecrets(t)
 	var wg sync.WaitGroup
 	for g := 0; g < 16; g++ {
 		wg.Add(1)
@@ -356,6 +364,7 @@ func TestSanitizeCloudBody_ConcurrentRace(t *testing.T) {
 }
 
 func TestSanitizeCloudBody_ComplexSpecialCharsAllEncodings(t *testing.T) {
+	isolateProcessSecrets(t)
 	const (
 		iamMarker    = "SYNTH-IAM-99442211"
 		bearerMarker = "SYNTH-BRR-88331100"
@@ -822,24 +831,7 @@ func TestSanitizeCloudBody_SizeAndCPUBudgets(t *testing.T) {
 }
 
 func BenchmarkSanitizeCloudBody_SharedPrefix(b *testing.B) {
-	processSecretsMu.Lock()
-	origProc, origProcSet := processSecrets, processSecretsSet
-	origPin, origPinSet := pinnedSecrets, pinnedSecretsSet
-	origShort, origShortSet := shortProcessSecrets, shortProcessSecretsSet
-	origPinShort, origPinShortSet := pinnedShortSecrets, pinnedShortSecretsSet
-	processSecrets, processSecretsSet = nil, map[string]struct{}{}
-	pinnedSecrets, pinnedSecretsSet = nil, map[string]struct{}{}
-	shortProcessSecrets, shortProcessSecretsSet = nil, map[string]struct{}{}
-	pinnedShortSecrets, pinnedShortSecretsSet = nil, map[string]struct{}{}
-	processSecretsMu.Unlock()
-	b.Cleanup(func() {
-		processSecretsMu.Lock()
-		processSecrets, processSecretsSet = origProc, origProcSet
-		pinnedSecrets, pinnedSecretsSet = origPin, origPinSet
-		shortProcessSecrets, shortProcessSecretsSet = origShort, origShortSet
-		pinnedShortSecrets, pinnedShortSecretsSet = origPinShort, origPinShortSet
-		processSecretsMu.Unlock()
-	})
+	isolateProcessSecrets(b)
 
 	for i := 0; i < maxRegisteredSecrets; i++ {
 		RegisterProcessSecret(fmt.Sprintf("budget-reg-secret-%05d-xyz", i))

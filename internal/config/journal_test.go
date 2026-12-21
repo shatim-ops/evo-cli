@@ -13,7 +13,7 @@ func TestJournalSwitchKeepsProfiles(t *testing.T) {
 	if JournalEnabled() {
 		t.Fatal("the journal is on without config.yaml")
 	}
-	if err := SaveProfile("a", Profile{Region: "z"}, Credentials{KeyID: "k", Secret: "s"}); err != nil {
+	if err := SaveProfile("a", Profile{Region: "z"}, Credentials{KeyID: "k", Secret: "fixture-secret-journal-a"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := SetJournal(true); err != nil {

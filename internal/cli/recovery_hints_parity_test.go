@@ -160,7 +160,7 @@ func TestDestroyTargeted_CLIAndMCP_TwoVMs_GetVMFailure(t *testing.T) {
 				}
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/auth/token"):
-					return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
+					return jsonResp(http.StatusOK, `{"access_token":"fixture-iam-token-destroy-targeted","expires_in":3600}`), nil
 				case r.URL.Path == "/api/v1/vms":
 					return jsonResp(http.StatusOK, `{"total":1,"items":[{"id":"`+dirVMID+`","name":"dir-vm","state":"running"}]}`), nil
 				case r.URL.Path == "/api/v1/vms/"+targetVMID:
@@ -314,7 +314,7 @@ func TestCreatingInvalidVMID_CLIAndMCP_NoCarriedConsent(t *testing.T) {
 			}
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/auth/token"):
-				return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
+				return jsonResp(http.StatusOK, `{"access_token":"fixture-iam-token-invalid-vm","expires_in":3600}`), nil
 			case r.URL.Path == "/api/v1/availability-zones":
 				return jsonResp(http.StatusOK, `{"items":[{"id":"`+pvZone+`","name":"ru.AZ-1"}]}`), nil
 			case r.URL.Path == "/api/v1/flavors":
@@ -578,7 +578,7 @@ func TestK8sKubeconfig_OIDCErrorBodyCanaryNotLeaked_CLIAndMCP(t *testing.T) {
 		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/auth/token"):
-			return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
+			return jsonResp(http.StatusOK, `{"access_token":"fixture-iam-token-kubeconfig","expires_in":3600}`), nil
 		case strings.Contains(r.URL.Path, ":getKubeConfig"):
 			return jsonResp(http.StatusOK, `{"config":"`+encodedKC+`"}`), nil
 		case strings.HasSuffix(r.URL.Path, "/openid/token"):

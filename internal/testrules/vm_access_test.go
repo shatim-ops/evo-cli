@@ -203,7 +203,7 @@ func TestVMAccessOutput(t *testing.T) {
 				cmd.Env = []string{
 					"PATH=" + os.Getenv("PATH"), "HOME=" + root, "CLOUDRU_CONFIG_DIR=" + conf,
 					"CLOUDRU_PROJECT_ID=00000000-0000-4000-8000-000000000007", "CLOUDRU_REGION=" + accessZone,
-					"CLOUDRU_IMAGE_ID=" + accessImage, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=test",
+					"CLOUDRU_IMAGE_ID=" + accessImage, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=fixture-secret-vm-access",
 					"CLOUDRU_TIMEOUT=" + timeout, "EVO_TEST_ACCESS_SCENARIO=" + scenario, "GORACE=atexit_sleep_ms=0",
 				}
 				rd, wr, err := os.Pipe()

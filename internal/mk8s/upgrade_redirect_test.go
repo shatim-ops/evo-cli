@@ -30,7 +30,7 @@ func TestUpgradePOST_DoesNotFollow307Or308Redirects(t *testing.T) {
 				}))
 				defer srv.Close()
 
-				cli := New("tok", "proj-1", srv.URL)
+				cli := New("fixture-iam-token-upgrade-redirect", "proj-1", srv.URL)
 				var err error
 				if target == "cluster" {
 					_, err = cli.UpgradeCluster(context.Background(), "c-1", "v1.32.1")

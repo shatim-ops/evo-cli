@@ -77,7 +77,7 @@ func TestDNSLists_PageShapesAndContinuation(t *testing.T) {
 					io.WriteString(w, strings.ReplaceAll(tc.pages[reads-1], "%s", ep.field))
 				}))
 				defer srv.Close()
-				got, err := ep.call(New("tok", "proj", srv.URL), context.Background())
+				got, err := ep.call(New("fixture-dns-pages-token", "proj", srv.URL), context.Background())
 				if reads != len(tc.pages) {
 					t.Errorf("reads = %d, want %d", reads, len(tc.pages))
 				}

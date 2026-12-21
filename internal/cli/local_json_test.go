@@ -173,7 +173,7 @@ func (localJSONCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 	body := `{"items":[],"total":0}`
 	switch p := r.URL.Path; {
 	case strings.HasSuffix(p, "/iam/token"), strings.HasSuffix(p, "/auth/token"):
-		body = `{"access_token":"tok","expires_in":3600}`
+		body = `{"access_token":"fixture-iam-token-local-json","expires_in":3600}`
 	case strings.HasSuffix(p, "/v3/projects"):
 		body = `{"projects":[{"id":"` + localJSONProject + `","name":"only","status":"active"}]}`
 	case strings.Contains(p, "availability-zones"):

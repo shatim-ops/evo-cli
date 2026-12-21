@@ -62,7 +62,7 @@ func TestProjectSSHKeyErrors(t *testing.T) {
 				}
 			}
 			client := httpClient
-			httpClient = &http.Client{Transport: contractRT{status: 200, body: `{"access_token":"test","expires_in":3600,"status":"running"}`}}
+			httpClient = &http.Client{Transport: contractRT{status: 200, body: `{"access_token":"fixture-iam-token-mcp-paths","expires_in":3600,"status":"running"}`}}
 			t.Cleanup(func() { httpClient = client })
 			for _, projects := range [][]string{nil, {allowedProject}} {
 				bound := projects != nil

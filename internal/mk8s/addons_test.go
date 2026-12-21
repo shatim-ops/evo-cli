@@ -24,6 +24,7 @@ import (
 const (
 	fakeProject = "00000000-0000-0000-0000-0000000000f1"
 	fakeCluster = "00000000-0000-0000-0000-0000000000c1"
+	addonToken  = "fixture-iam-token-addons"
 )
 
 type addonAPI struct {
@@ -50,7 +51,7 @@ func newAddonAPI(t *testing.T, h func(w http.ResponseWriter, r *http.Request)) (
 		h(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	return New("tok", fakeProject, srv.URL), rec
+	return New(addonToken, fakeProject, srv.URL), rec
 }
 
 // Каталог читается по страницам до пустого nextPageToken; projectId — в
@@ -83,7 +84,7 @@ func TestListAddons_Paged(t *testing.T) {
 	if n := len(rec.reqs); n != 2 {
 		t.Errorf("%d requests, want 2", n)
 	}
-	if h := rec.last().Header.Get("Authorization"); h != "Bearer tok" {
+	if h := rec.last().Header.Get("Authorization"); h != "Bearer "+addonToken {
 		t.Errorf("Authorization: %q", h)
 	}
 }
@@ -334,7 +335,7 @@ func TestListAddons_ClientTimeoutAndInFlightCancelLocalized(t *testing.T) {
 			i18n.SetLang(lang)
 
 			// http.Client.Timeout fires while caller ctx is still live.
-			cli := New("tok", "proj", srv.URL)
+			cli := New("fixture-iam-token-addon-status", "proj", srv.URL)
 			cli.http.Timeout = 30 * time.Millisecond
 			_, err := cli.ListAddons(context.Background())
 			if err == nil {
@@ -358,7 +359,7 @@ func TestListAddons_ClientTimeoutAndInFlightCancelLocalized(t *testing.T) {
 			}
 
 			// Explicit context cancellation while HTTP request is in flight.
-			cliCancel := New("tok", "proj", srv.URL)
+			cliCancel := New("fixture-iam-token-addon-cancel", "proj", srv.URL)
 			cCtx, cCancel := context.WithCancel(context.Background())
 			time.AfterFunc(25*time.Millisecond, cCancel)
 			_, err = cliCancel.ListAddons(cCtx)
@@ -500,7 +501,7 @@ func TestMK8sErrors_MaskPasswordSecretsAndStripControlChars(t *testing.T) {
 			body:         `{"message":"bad request \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + ` password=` + passLeak + `"}`,
 			leaks:        []string{authToken, tokenLeak, passLeak},
 			wantExact:    []string{"token=[REDACTED]", "password=[REDACTED]"},
-			allowOmitted: true, // sibling tests register 3-byte "tok" in the process secret registry
+			allowOmitted: false,
 		},
 		{
 			name:         "message_authorization_bearer",

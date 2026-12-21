@@ -45,7 +45,7 @@ func (c *newcomerRT) RoundTrip(r *http.Request) (*http.Response, error) {
 		if c.iamStatus != 0 {
 			st, body = c.iamStatus, `{"message":"bad key"}`
 		} else {
-			body = `{"access_token":"tok","expires_in":3600}`
+			body = `{"access_token":"fixture-iam-token-newcomer","expires_in":3600}`
 		}
 	} else {
 		c.mu.Lock()

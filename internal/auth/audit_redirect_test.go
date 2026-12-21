@@ -26,7 +26,7 @@ func TestIAMProvider_DoesNotFollowRedirectsWithTheSecret(t *testing.T) {
 			leaked.Store(true)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"access_token":"tok","expires_in":3600}`)
+		_, _ = io.WriteString(w, `{"access_token":"fixture-iam-token-redirect","expires_in":3600}`)
 	}))
 	t.Cleanup(sink.Close)
 

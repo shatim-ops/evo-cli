@@ -25,7 +25,7 @@ func TestIAMProvider_RejectedCredentialsAreAuthError(t *testing.T) {
 		}))
 		oldEndpoint := IAMEndpoint
 		IAMEndpoint = srv.URL
-		_, err := NewIAMProvider(Credentials{KeyID: "k", Secret: "s"}, srv.Client(), nil).Token(context.Background())
+		_, err := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-rejected"}, srv.Client(), nil).Token(context.Background())
 		IAMEndpoint = oldEndpoint
 		srv.Close()
 		if got := clerrors.ExitCode(err); got != clerrors.ExitAuth || clerrors.Reason(err) != clerrors.CodeAuthFailed {
@@ -52,6 +52,8 @@ func TestNewIAMProvider_DefaultClientHasTimeout(t *testing.T) {
 	}
 }
 
+const flakyIAMToken = "fixture-iam-token-retry"
+
 // flakyIAM resets the connection for the first `resets` requests, then
 // answers with status for the next `fails` ones, then issues a token.
 func flakyIAM(t *testing.T, resets, fails, status int) (*httptest.Server, *atomic.Int32) {
@@ -71,7 +73,7 @@ func flakyIAM(t *testing.T, resets, fails, status int) (*httptest.Server, *atomi
 			http.Error(w, "unavailable", status)
 		default:
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"access_token":"tok","expires_in":3600}`)
+			fmt.Fprint(w, `{"access_token":"`+flakyIAMToken+`","expires_in":3600}`)
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -90,7 +92,7 @@ func recordSleep(delays *[]time.Duration) func(context.Context, time.Duration) e
 
 func TestIAMProvider_RetriesConnectionReset(t *testing.T) {
 	srv, calls := flakyIAM(t, 1, 0, 0)
-	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "s"}, srv.Client(), nil)
+	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-reset"}, srv.Client(), nil)
 	var delays []time.Duration
 	p.sleep = recordSleep(&delays)
 
@@ -98,8 +100,8 @@ func TestIAMProvider_RetriesConnectionReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reset was not retried: %v", err)
 	}
-	if tok.Value != "tok" || calls.Load() != 2 {
-		t.Errorf("token %q after %d calls, want tok after 2", tok.Value, calls.Load())
+	if tok.Value != flakyIAMToken || calls.Load() != 2 {
+		t.Errorf("token %q after %d calls, want %q after 2", tok.Value, calls.Load(), flakyIAMToken)
 	}
 	if len(delays) != 1 || delays[0] != exchangeBaseDelay {
 		t.Errorf("delays = %v, want [%v]", delays, exchangeBaseDelay)
@@ -108,7 +110,7 @@ func TestIAMProvider_RetriesConnectionReset(t *testing.T) {
 
 func TestIAMProvider_Retries5xxWithBackoffThenGivesUp(t *testing.T) {
 	srv, calls := flakyIAM(t, 0, 10, http.StatusBadGateway)
-	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "s"}, srv.Client(), nil)
+	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-5xx"}, srv.Client(), nil)
 	var delays []time.Duration
 	p.sleep = recordSleep(&delays)
 
@@ -128,7 +130,7 @@ func TestIAMProvider_Retries5xxWithBackoffThenGivesUp(t *testing.T) {
 func TestIAMProvider_DoesNotRetry4xx(t *testing.T) {
 	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden} {
 		srv, calls := flakyIAM(t, 0, 10, status)
-		p := NewIAMProvider(Credentials{KeyID: "k", Secret: "s"}, srv.Client(), nil)
+		p := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-4xx"}, srv.Client(), nil)
 		var delays []time.Duration
 		p.sleep = recordSleep(&delays)
 		if _, err := p.Token(context.Background()); err == nil {
@@ -142,7 +144,7 @@ func TestIAMProvider_DoesNotRetry4xx(t *testing.T) {
 
 func TestIAMProvider_RetryStopsOnCancel(t *testing.T) {
 	srv, calls := flakyIAM(t, 10, 0, 0)
-	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "s"}, srv.Client(), nil)
+	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-cancel"}, srv.Client(), nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	p.sleep = func(ctx context.Context, _ time.Duration) error {
 		cancel()
@@ -169,7 +171,7 @@ func TestIAMProvider_UntrustedCertificateIsNotRetried(t *testing.T) {
 	defer func() { IAMEndpoint = old }()
 	// The default roots, as evo's own client has: the test server's are unknown.
 	client := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
-	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "s"}, client, nil)
+	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-untrusted-cert"}, client, nil)
 	var delays []time.Duration
 	p.sleep = recordSleep(&delays)
 
@@ -195,7 +197,7 @@ func TestIAMProvider_RepeatsShareOneRequestID(t *testing.T) {
 	oldEndpoint := IAMEndpoint
 	IAMEndpoint = srv.URL
 	defer func() { IAMEndpoint = oldEndpoint }()
-	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "s"}, srv.Client(), nil)
+	p := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-retry-id"}, srv.Client(), nil)
 	var delays []time.Duration
 	p.sleep = recordSleep(&delays)
 	_, _ = p.Token(context.Background())

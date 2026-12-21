@@ -40,7 +40,7 @@ func TestIAMProvider_ExpiredKeySaysSo(t *testing.T) {
 		"term ahead":   {time.Now().Add(time.Hour), false},
 		"term unknown": {time.Time{}, false},
 	} {
-		_, err := NewIAMProvider(Credentials{KeyID: "k", Secret: "s", ExpiresAt: c.expires}, srv.Client(), nil).Token(context.Background())
+		_, err := NewIAMProvider(Credentials{KeyID: "k", Secret: "fixture-secret-expiry", ExpiresAt: c.expires}, srv.Client(), nil).Token(context.Background())
 		var ce *clerrors.CLIError
 		if !errors.As(err, &ce) || ce.Code != clerrors.CodeAuthFailed || clerrors.ExitCode(err) != clerrors.ExitAuth {
 			t.Fatalf("%s: %v, want AUTH_FAILED, exit 2", name, err)

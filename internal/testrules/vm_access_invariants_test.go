@@ -477,7 +477,7 @@ func TestVMAccessDeployApply_Invariants(t *testing.T) {
 			cmd.Env = []string{
 				"PATH=" + os.Getenv("PATH"), "HOME=" + root, "CLOUDRU_CONFIG_DIR=" + conf,
 				"CLOUDRU_PROJECT_ID=" + deployProjectA1, "CLOUDRU_REGION=" + accessZone,
-				"CLOUDRU_IMAGE_ID=" + accessImage, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=test",
+				"CLOUDRU_IMAGE_ID=" + accessImage, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=fixture-secret-vm-sigkill",
 				"CLOUDRU_TIMEOUT=20", "EVO_TEST_DEPLOY_ACCESS_SUBPROCESS=" + mode, "GORACE=atexit_sleep_ms=0",
 			}
 			rd, wr, err := os.Pipe()
@@ -585,7 +585,7 @@ func TestVMAccessDeployApply_Invariants(t *testing.T) {
 			cmd.Env = []string{
 				"PATH=" + os.Getenv("PATH"), "HOME=" + rootMask, "CLOUDRU_CONFIG_DIR=" + confMask,
 				"CLOUDRU_PROJECT_ID=" + deployProjectA1, "CLOUDRU_REGION=" + accessZone,
-				"CLOUDRU_IMAGE_ID=" + accessImage, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=test",
+				"CLOUDRU_IMAGE_ID=" + accessImage, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=fixture-secret-vm-umask",
 				"CLOUDRU_TIMEOUT=20", "EVO_TEST_DEPLOY_ACCESS_SUBPROCESS=umask0", "GORACE=atexit_sleep_ms=0",
 			}
 			rd, wr, err := os.Pipe()

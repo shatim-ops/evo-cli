@@ -64,5 +64,5 @@ func TestUTF8_InvalidLineNotSent(t *testing.T) {
 type breakToken struct{}
 
 func (breakToken) Token(context.Context) (auth.Token, error) {
-	return auth.Token{Value: "fake"}, nil
+	return auth.Token{Value: "fixture-iam-token-mcp-break"}, nil
 }
