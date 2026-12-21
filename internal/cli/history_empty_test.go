@@ -130,7 +130,7 @@ func TestContract_HistoryAfterAsyncClusterDelete(t *testing.T) {
 		t.Run(tc.service, func(t *testing.T) {
 			// The restricted MCP factory obtains a token from IAM.
 			oldClient := httpClient
-			httpClient = &http.Client{Transport: contractRT{status: 200, body: `{"access_token":"model","expires_in":3600}`}}
+			httpClient = &http.Client{Transport: contractRT{status: 200, body: `{"access_token":"fixture-iam-token-history","expires_in":3600}`}}
 			t.Cleanup(func() { httpClient = oldClient })
 			w, _ := withJSONWorld(t)
 			// A new process must also check the journal written in the legacy data directory.

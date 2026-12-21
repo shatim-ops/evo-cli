@@ -53,7 +53,7 @@ type localDryRun struct {
 // localDryRuns are the local commands (localCommands) → their run under
 // --dry-run. A new local command without a line here fails the test.
 var localDryRuns = map[string]localDryRun{
-	"evo configure":             {args: []string{"configure", "--key-id", "k2", "--secret-stdin"}, stdin: "s2\n", writes: true},
+	"evo configure":             {args: []string{"configure", "--key-id", "k2", "--secret-stdin"}, stdin: "fixture-secret-dry-run\n", writes: true},
 	"evo login":                 {args: []string{"login"}},
 	"evo logout":                {args: []string{"logout"}, writes: true},
 	"evo configure list":        {args: []string{"configure", "list"}},

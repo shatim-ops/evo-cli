@@ -33,7 +33,7 @@ func TestPersonalLoginMatchesEffectiveCredentials(t *testing.T) {
 		{name: "unconfirmed"},
 		{name: "shared", audience: "shared"},
 		{name: "replaced ID", audience: "me", mutate: func(c *Credentials) { c.KeyID = "other" }},
-		{name: "replaced secret", audience: "me", mutate: func(c *Credentials) { c.Secret = "other" }},
+		{name: "replaced secret", audience: "me", mutate: func(c *Credentials) { c.Secret = "fixture-secret-replaced" }},
 		{name: "rotated back", audience: "me", mutate: func(c *Credentials) { c.ForKey(c.KeyID, "other"); c.ForKey(c.KeyID, "test-secret") }},
 		{name: "environment pair", audience: "me", env: map[string]string{"CLOUDRU_KEY_ID": "test-id", "CLOUDRU_SECRET": "test-secret"}},
 		{name: "alternate spelling", audience: "me", env: map[string]string{"CLOUDRU_KEY_ID": "test-id", "CLOUDRU_KEY_SECRET": "test-secret"}},

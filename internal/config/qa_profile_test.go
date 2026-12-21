@@ -126,10 +126,11 @@ func TestResolve_EnvCredentialsAreTrimmed(t *testing.T) {
 
 	t.Setenv("CLOUDRU_KEY_ID", "")
 	t.Setenv("CLOUDRU_SECRET", "")
-	for _, v := range []string{" id:sec\r", "id : sec", "id:sec\n"} {
+	const legacySecret = "fixture-secret-trimmed"
+	for _, v := range []string{" id:" + legacySecret + "\r", "id : " + legacySecret, "id:" + legacySecret + "\n"} {
 		t.Setenv("CLOUDRU_API_KEY", v)
 		cfg, err := resolveConfig(Options{})
-		if err != nil || cfg.KeyID != "id" || cfg.Secret != "sec" {
+		if err != nil || cfg.KeyID != "id" || cfg.Secret != legacySecret {
 			t.Errorf("CLOUDRU_API_KEY=%q: got %q %q %v", v, cfg.KeyID, cfg.Secret, err)
 		}
 	}
@@ -144,7 +145,7 @@ func TestResolve_EnvCredentialsAreTrimmed(t *testing.T) {
 // FuzzProfileFiles: любые config.yaml/credentials.yaml и имя профиля —
 // без паники; ошибка всегда код 2; файл кэша токена всегда внутри CacheDir.
 func FuzzProfileFiles(f *testing.F) {
-	f.Add("profiles:\n  default:\n    project_id: p\n", "profiles:\n  default:\n    key_id: k\n    secret: s\n", "default")
+	f.Add("profiles:\n  default:\n    project_id: p\n", "profiles:\n  default:\n    key_id: k\n    secret: fixture-secret-fuzz-profile\n", "default")
 	f.Add("", "", "default")
 	f.Add("profiles: [", "profiles: {}", "prod")
 	f.Add("profiles:\n  default:\n    disk_size: lots\n", "", "default")
@@ -194,7 +195,7 @@ func FuzzProfileFiles(f *testing.F) {
 func FuzzSaveProfileRoundTrip(f *testing.F) {
 	f.Add("p", "key", "secret", "ru.AZ-1")
 	f.Add("", "a:b", "#not-a-comment", "- x")
-	f.Add("null", "~", "yes", "0x1F")
+	f.Add("null", "~", "0x1F00000000", "yes")
 	f.Add("\"quoted\"", "'single'", "multi\nline", "tab\there")
 	f.Add("\x00", "\xff", "\u2028", "  lead")
 	f.Fuzz(func(t *testing.T, project, keyID, secret, region string) {

@@ -1084,29 +1084,26 @@ func TestK8sErrors_CLIAndMCP_SanitizeSecretsAndControlChars(t *testing.T) {
 	)
 
 	payloads := []struct {
-		name         string
-		body         string
-		leaks        []string
-		wantExact    []string
-		allowOmitted bool
+		name      string
+		body      string
+		leaks     []string
+		wantExact []string
 	}{
 		{
-			name:         "bearer_password_secret_apikey",
-			body:         `{"message":"invalid cluster \u001b[31mred\u001b[0m \u0007\r\nBearer ` + bearerLeak + ` password=` + passLeak + ` secret=` + secretLeak + ` api_key=` + apiKeyLeak + `"}`,
-			leaks:        []string{bearerLeak, passLeak, secretLeak, apiKeyLeak},
-			wantExact:    []string{"Bearer [REDACTED]", "password=[REDACTED]", "secret=[REDACTED]", "api_key=[REDACTED]"},
-			allowOmitted: false,
+			name:      "bearer_password_secret_apikey",
+			body:      `{"message":"invalid cluster \u001b[31mred\u001b[0m \u0007\r\nBearer ` + bearerLeak + ` password=` + passLeak + ` secret=` + secretLeak + ` api_key=` + apiKeyLeak + `"}`,
+			leaks:     []string{bearerLeak, passLeak, secretLeak, apiKeyLeak},
+			wantExact: []string{"Bearer [REDACTED]", "password=[REDACTED]", "secret=[REDACTED]", "api_key=[REDACTED]"},
 		},
 		{
-			name:         "token_assignment",
-			body:         `{"message":"invalid cluster \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + `"}`,
-			leaks:        []string{tokenLeak},
-			wantExact:    []string{"token=[REDACTED]"},
-			allowOmitted: true, // sibling CLI tests register 3-byte "tok" in the process secret registry
+			name:      "token_assignment",
+			body:      `{"message":"invalid cluster \u001b[31mred\u001b[0m \u0007\r\ntoken=` + tokenLeak + `"}`,
+			leaks:     []string{tokenLeak},
+			wantExact: []string{"token=[REDACTED]"},
 		},
 	}
 
-	assertNoControlOrSecret := func(t *testing.T, label, s string, leaks, wantExact []string, allowOmitted bool) {
+	assertNoControlOrSecret := func(t *testing.T, label, s string, leaks, wantExact []string) {
 		t.Helper()
 		for _, leak := range leaks {
 			if strings.Contains(s, leak) {
@@ -1118,9 +1115,6 @@ func TestK8sErrors_CLIAndMCP_SanitizeSecretsAndControlChars(t *testing.T) {
 				t.Errorf("%s retained raw control rune %U in %q", label, r, s)
 				break
 			}
-		}
-		if allowOmitted && (strings.Contains(s, "[response body redacted]") || strings.Contains(s, "[тело ответа скрыто]")) {
-			return
 		}
 		for _, want := range wantExact {
 			if !strings.Contains(s, want) {
@@ -1167,7 +1161,7 @@ func TestK8sErrors_CLIAndMCP_SanitizeSecretsAndControlChars(t *testing.T) {
 									t.Fatalf("%s exit=%d want=%d stderr=%q", surface, code, clerrors.ExitAPI, stderr)
 								}
 								msg, _ := personText(stderr)
-								assertNoControlOrSecret(t, surface, msg, tc.leaks, tc.wantExact, tc.allowOmitted)
+								assertNoControlOrSecret(t, surface, msg, tc.leaks, tc.wantExact)
 
 							case "cli-json":
 								t.Setenv("EVO_LANG", i18n.EN)
@@ -1179,7 +1173,7 @@ func TestK8sErrors_CLIAndMCP_SanitizeSecretsAndControlChars(t *testing.T) {
 									t.Fatalf("cli-json exit=%d want=%d stdout=%q stderr=%q", code, clerrors.ExitAPI, out, stderr)
 								}
 								e := lastJSONError(t, stderr)
-								assertNoControlOrSecret(t, "cli-json.message", e.Message, tc.leaks, tc.wantExact, tc.allowOmitted)
+								assertNoControlOrSecret(t, "cli-json.message", e.Message, tc.leaks, tc.wantExact)
 								for _, r := range e.Hint {
 									if unicode.IsControl(r) {
 										t.Errorf("cli-json.hint retained control rune %U in %q", r, e.Hint)
@@ -1196,7 +1190,7 @@ func TestK8sErrors_CLIAndMCP_SanitizeSecretsAndControlChars(t *testing.T) {
 								}
 								fields := parseObject(reply.text)
 								errText, _ := fields["error"].(string)
-								assertNoControlOrSecret(t, "mcp.error", errText, tc.leaks, tc.wantExact, tc.allowOmitted)
+								assertNoControlOrSecret(t, "mcp.error", errText, tc.leaks, tc.wantExact)
 							}
 						})
 					}

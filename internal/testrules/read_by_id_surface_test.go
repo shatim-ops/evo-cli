@@ -233,7 +233,7 @@ func checkReadCardArguments(t *testing.T, tool tools.Tool, known readCardGaps) {
 	t.Cleanup(func() { httpretry.DefaultBase = original })
 	eng := &engine.Engine{
 		Config: config.Config{ProjectID: readCardProjectID, KeyID: "test", Secret: "test",
-			S3: config.S3Config{Endpoint: "https://fixture.invalid", AccessKey: "test", SecretKey: "test", Region: "test"}},
+			S3: config.S3Config{Endpoint: "https://fixture.invalid", AccessKey: "test", SecretKey: "fixture-secret-card-bucket", Region: "test"}},
 		Auth: readCardToken{}, StateDir: root,
 		Cloud:   provision.NewCloudRuAdapter(&http.Client{Transport: cloud}, "https://fixture.invalid"),
 		Printer: output.NewWithWriter(io.Discard, output.ModeJSON, false),
@@ -627,8 +627,8 @@ func runReadCardCLIIn(t *testing.T, lang, dir, stdin string, args ...string) str
 	cmd.Dir = dir
 	cmd.Env = []string{"EVO_TEST_READ_CARD=1", "EVO_LANG=" + lang, "COLUMNS=240", "GORACE=atexit_sleep_ms=0",
 		"HOME=" + dir, "CLOUDRU_CONFIG_DIR=" + filepath.Join(dir, "config"),
-		"CLOUDRU_PROJECT_ID=" + readCardProjectID, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=test",
-		"CLOUDRU_S3_ACCESS_KEY=test", "CLOUDRU_S3_SECRET_KEY=test"}
+		"CLOUDRU_PROJECT_ID=" + readCardProjectID, "CLOUDRU_KEY_ID=test", "CLOUDRU_SECRET=fixture-secret-read-card",
+		"CLOUDRU_S3_ACCESS_KEY=test", "CLOUDRU_S3_SECRET_KEY=fixture-secret-read-bucket"}
 	cmd.Stdin = strings.NewReader(stdin)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

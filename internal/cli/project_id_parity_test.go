@@ -144,7 +144,7 @@ func TestCompletion_InvalidProjectIDRefusedWithoutHTTP(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/iam/token":
-			return jsonResp(`{"access_token":"tok","expires_in":3600}`), nil
+			return jsonResp(`{"access_token":"fixture-iam-token-project-id","expires_in":3600}`), nil
 		case "/org/v3/projects":
 			return jsonResp(`{"projects":[{"id":"` + profileProject + `","name":"proj-default","status":"active"},{"id":"` + otherProject + `","name":"proj-other","status":"active"}]}`), nil
 		case "/api/v1/vms":

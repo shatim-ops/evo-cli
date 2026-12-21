@@ -41,7 +41,7 @@ func TestClientRetriesTransientAnswers(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := New("tok", "p1", srv.URL)
+	c := New("fixture-vpc-retry-token", "p1", srv.URL)
 	ctx := context.Background()
 
 	if _, err := c.ListVPCs(ctx); err != nil {

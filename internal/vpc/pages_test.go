@@ -58,7 +58,7 @@ func TestVPCLists_PageShapesAndContinuation(t *testing.T) {
 				io.WriteString(w, tc.pages[reads-1])
 			}))
 			defer srv.Close()
-			got, err := New("tok", "proj", srv.URL).ListVPCs(context.Background())
+			got, err := New("fixture-vpc-list-token", "proj", srv.URL).ListVPCs(context.Background())
 			if reads != len(tc.pages) {
 				t.Errorf("reads = %d, want %d", reads, len(tc.pages))
 			}
@@ -84,7 +84,7 @@ func TestVPCLists_PageShapesAndContinuation(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.WriteString(w, body)
 			}))
-			got, err := New("tok", "proj", srv.URL).ListRoutes(context.Background(), "vpc-1")
+			got, err := New("fixture-vpc-routes-token", "proj", srv.URL).ListRoutes(context.Background(), "vpc-1")
 			srv.Close()
 			if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
 				t.Errorf("body %s: got=%v err=%v, want nil and API_ERROR", body, got, err)
@@ -186,7 +186,7 @@ func TestVPCLists_PageShapesAndContinuation(t *testing.T) {
 					_, _ = io.WriteString(w, tc.pages[reads-1])
 				}))
 				defer srv.Close()
-				got, err := New("tok", "proj", srv.URL).ListRoutes(context.Background(), "vpc-1")
+				got, err := New("fixture-vpc-route-pages-token", "proj", srv.URL).ListRoutes(context.Background(), "vpc-1")
 				if tc.wantLen < 0 {
 					if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
 						t.Fatalf("got=%v err=%v, want nil and API_ERROR", got, err)

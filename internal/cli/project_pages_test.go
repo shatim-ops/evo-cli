@@ -35,7 +35,7 @@ func TestListProjects_FollowsNextPage(t *testing.T) {
 	orgProjectsURL = srv.URL + "/v3/projects"
 	defer func() { orgProjectsURL = old }()
 
-	got, err := listProjects(context.Background(), "tok")
+	got, err := listProjects(context.Background(), "fixture-iam-token-projects-next-page")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestListProjects_RetriesDroppedConnection(t *testing.T) {
 	orgClient = &http.Client{Timeout: 5 * time.Second, Transport: &httpretry.Transport{Backoff: time.Millisecond}}
 	defer func() { orgProjectsURL, orgClient = oldURL, oldClient }()
 
-	got, err := listProjects(context.Background(), "tok")
+	got, err := listProjects(context.Background(), "fixture-iam-token-projects-retry")
 	if err != nil {
 		t.Fatalf("dropped connection not repeated: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestListProjects_404IsKept(t *testing.T) {
 	orgProjectsURL = srv.URL + "/v3/projects"
 	defer func() { orgProjectsURL = old }()
 
-	_, err := listProjects(context.Background(), "tok")
+	_, err := listProjects(context.Background(), "fixture-iam-token-projects-404")
 	if err == nil || strings.Contains(err.Error(), "without the service's answer") || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("a 404 of the Organization API: %v", err)
 	}
@@ -112,7 +112,7 @@ func TestListProjects_EmptyPagesWithATokenEndTheList(t *testing.T) {
 	orgProjectsURL = srv.URL + "/v3/projects"
 	defer func() { orgProjectsURL = old }()
 
-	got, err := listProjects(context.Background(), "tok")
+	got, err := listProjects(context.Background(), "fixture-iam-token-projects-empty")
 	if err != nil || len(got) != 1 || calls.Load() != 2 {
 		t.Fatalf("projects %+v after %d requests, err %v; want p1 after 2", got, calls.Load(), err)
 	}
@@ -146,7 +146,7 @@ func TestListProjects_RejectsIncompleteContinuation(t *testing.T) {
 			saved := orgProjectsURL
 			orgProjectsURL = srv.URL
 			defer func() { orgProjectsURL = saved }()
-			items, err := listProjects(context.Background(), "token")
+			items, err := listProjects(context.Background(), "fixture-iam-token-projects-incomplete")
 			var typed *clierrors.CLIError
 			if !errors.As(err, &typed) || typed.Code != clierrors.CodeAPIError || items != nil {
 				t.Fatalf("partial items %v, error %v", items, err)

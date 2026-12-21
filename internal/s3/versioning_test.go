@@ -49,7 +49,7 @@ func TestPutAndRemoveObjectMeta_VersionedDeleteMarker(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cli, err := New(Config{Endpoint: srv.URL, AccessKey: "ak", SecretKey: "sk", Region: "ru-central-1"})
+	cli, err := New(Config{Endpoint: srv.URL, AccessKey: "ak", SecretKey: "fixture-s3-versioning-secret", Region: "ru-central-1"})
 	if err != nil {
 		t.Fatal(err)
 	}

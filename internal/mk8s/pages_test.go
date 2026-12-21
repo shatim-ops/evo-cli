@@ -57,7 +57,7 @@ func TestMK8sLists_PageShapesAndContinuation(t *testing.T) {
 				io.WriteString(w, tc.pages[reads-1])
 			}))
 			defer srv.Close()
-			got, err := New("tok", "proj", srv.URL).ListClusters(context.Background())
+			got, err := New("fixture-iam-token-cluster-pages", "proj", srv.URL).ListClusters(context.Background())
 			if reads != len(tc.pages) {
 				t.Errorf("reads = %d, want %d", reads, len(tc.pages))
 			}
@@ -112,7 +112,7 @@ func TestMK8sLists_PageShapesAndContinuation(t *testing.T) {
 					io.WriteString(w, tc.pages[reads-1])
 				}))
 				defer srv.Close()
-				got, err := New("tok", "proj", srv.URL).ListNodePools(context.Background(), "c1")
+				got, err := New("fixture-iam-token-nodepool-pages", "proj", srv.URL).ListNodePools(context.Background(), "c1")
 				if reads != len(tc.pages) {
 					t.Errorf("reads = %d, want %d", reads, len(tc.pages))
 				}
@@ -147,7 +147,7 @@ func TestMK8sLists_PageShapesAndContinuation(t *testing.T) {
 					io.WriteString(w, tc.body)
 				}))
 				defer srv.Close()
-				got, err := New("tok", "proj", srv.URL).ListClusterAddons(context.Background(), "c1")
+				got, err := New("fixture-iam-token-addon-pages", "proj", srv.URL).ListClusterAddons(context.Background(), "c1")
 				if tc.want < 0 {
 					if got != nil || clierrors.Reason(err) != clierrors.CodeAPIError {
 						t.Fatalf("got=%v err=%v, want nil and API_ERROR", got, err)

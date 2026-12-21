@@ -128,7 +128,7 @@ func TestResolve_IncompleteSharedCatalogFailsClosedWithoutSubstitution(t *testin
 			}, nil
 		})}
 		adapter := provision.NewCloudRuAdapter(client, "https://compute.invalid")
-		adapter.SetToken("tok")
+		adapter.SetToken("fixture-iam-token-image-visibility")
 		return &adapterImageCloud{projectViewCloud: base, adapter: adapter}
 	}
 

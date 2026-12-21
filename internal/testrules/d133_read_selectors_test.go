@@ -157,7 +157,7 @@ func execD133(t *testing.T, dir string, extraEnv []string, stdin string, args ..
 		"CLOUDRU_CONFIG_DIR=" + filepath.Join(dir, "config"),
 		"CLOUDRU_PROJECT_ID=" + readCardProjectID,
 		"CLOUDRU_KEY_ID=test",
-		"CLOUDRU_SECRET=test",
+		"CLOUDRU_SECRET=fixture-secret-read-selectors",
 	}, extraEnv...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var outBuf, errBuf bytes.Buffer

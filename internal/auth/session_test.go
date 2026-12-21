@@ -95,7 +95,7 @@ func TestToken_PreFlightOnTheWallClock(t *testing.T) {
 // file cache: the next call exchanges the key again instead of sending the
 // same token until its deadline. Another token is left alone.
 func TestIAMProvider_ForgetRejectedToken(t *testing.T) {
-	calls := newJWTIAMServer(t, time.Hour, func(n int32) string { return fmt.Sprintf("tok-%d", n) })
+	calls := newJWTIAMServer(t, time.Hour, func(n int32) string { return fmt.Sprintf("fixture-iam-token-forget-%d", n) })
 	cache := FileCache{Path: filepath.Join(t.TempDir(), "token.json")}
 	p := NewIAMProvider(testCreds, nil, cache)
 	tok, err := p.Token(context.Background())

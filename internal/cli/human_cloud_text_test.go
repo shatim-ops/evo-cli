@@ -35,7 +35,7 @@ func TestHumanOutput_CloudNamesAreSanitized(t *testing.T) {
 	fc.orgProject = `[{"id":"p-1","name":"` + cloudProbe + `"},{"id":"p-2","name":"two"}]`
 	var menu bytes.Buffer
 	con := newConsole(strings.NewReader("1\n"), &menu, true)
-	if _, err := chooseProject(context.Background(), "token", "", con, output.NewWithWriter(&menu, output.ModePlain, false)); err != nil {
+	if _, err := chooseProject(context.Background(), "fixture-iam-token-project-menu", "", con, output.NewWithWriter(&menu, output.ModePlain, false)); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(menu.String(), "PROBE") || hasProbeChars(menu.String()) {

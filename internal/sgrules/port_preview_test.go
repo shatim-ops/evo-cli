@@ -42,7 +42,7 @@ func TestD52_PortRuleOnSecondPageAndFreshApply(t *testing.T) {
 	}))
 	defer srv.Close()
 	client := provision.NewCloudRuAdapter(srv.Client(), srv.URL)
-	client.SetToken("test")
+	client.SetToken("fixture-iam-token-port-preview")
 	ctx := context.Background()
 	rules, err := client.ListSecurityGroupRules(ctx, "sg")
 	if err != nil {

@@ -492,35 +492,35 @@ func TestWhoami_D6_D13_D14_D55_ShowsServiceAccountName(t *testing.T) {
 			// and a manual configure profile without Login metadata.
 			profiles := map[string]config.Credentials{
 				"default": {
-					KeyID: "pers0000key0001", Secret: "sec-1",
+					KeyID: "pers0000key0001", Secret: "fixture-secret-whoami-1",
 					Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-1", Audience: "me"},
 				},
 				"temp": {
-					KeyID: "temp0000key0002", Secret: "sec-2",
+					KeyID: "temp0000key0002", Secret: "fixture-secret-whoami-2",
 					Login: &config.LoginKey{ServiceAccountID: "sa-1", ServiceAccountName: "evo", AccessKeyID: "ak-2", Audience: "me"},
 				},
 				"agent": {
-					KeyID: "agnt0000key0003", Secret: "sec-3",
+					KeyID: "agnt0000key0003", Secret: "fixture-secret-whoami-3",
 					Login: &config.LoginKey{ServiceAccountID: "sa-2", ServiceAccountName: "evo-agent", AccessKeyID: "ak-3", Audience: "agent"},
 				},
 				"legacy-me": {
-					KeyID: "legm0000key0004", Secret: "sec-4",
+					KeyID: "legm0000key0004", Secret: "fixture-secret-whoami-4",
 					Login: &config.LoginKey{ServiceAccountID: "sa-1", AccessKeyID: "ak-4", Audience: "me"},
 				},
 				"legacy-agent": {
-					KeyID: "lega0000key0005", Secret: "sec-5",
+					KeyID: "lega0000key0005", Secret: "fixture-secret-whoami-5",
 					Login: &config.LoginKey{ServiceAccountID: "sa-2", AccessKeyID: "ak-5", Audience: "agent"},
 				},
 				"recorded-custom": {
-					KeyID: "recc0000key0007", Secret: "sec-7",
+					KeyID: "recc0000key0007", Secret: "fixture-secret-whoami-7",
 					Login: &config.LoginKey{ServiceAccountID: "sa-7", ServiceAccountName: "recorded-name", AccessKeyID: "ak-7", Audience: "me"},
 				},
 				"v192-legacy": {
-					KeyID: "v1920000key0008", Secret: "sec-8",
+					KeyID: "v1920000key0008", Secret: "fixture-secret-whoami-8",
 					Login: &config.LoginKey{ServiceAccountID: "sa-192", AccessKeyID: "ak-192", Role: "project_admin", LoggedInAs: "user@example.com"},
 				},
 				"manual": {
-					KeyID: "manu0000key0006", Secret: "sec-6",
+					KeyID: "manu0000key0006", Secret: "fixture-secret-whoami-6",
 				},
 			}
 			for name, creds := range profiles {

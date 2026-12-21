@@ -89,7 +89,7 @@ func setupCLI(t *testing.T) *fakeCloud {
 				http.Error(w, "denied", fc.iamStatus)
 				return
 			}
-			tok := "tok-" + body.KeyID
+			tok := "fixture-iam-token-cli-" + body.KeyID
 			if fc.sub != "" {
 				tok = "h." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q}`, fc.sub))) + ".s"
 			}

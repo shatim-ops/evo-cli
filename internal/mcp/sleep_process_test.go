@@ -83,7 +83,7 @@ func TestSleepChild(t *testing.T) {
 // The first poll answers running; then the parent stops the child: once
 // it has read that answer (asleep between polls) or with the next poll in
 // flight, unanswered until the child goes on. While it is stopped the
-// operation finishes and, when refuse, the service starts refusing tok-1
+// operation finishes and, when refuse, the service starts refusing the first token
 // with 401 "Jwt is expired" (G140-3).
 type stoppedCloud struct {
 	mu        sync.Mutex
@@ -120,6 +120,7 @@ func (c *stoppedCloud) stop(t *testing.T) {
 }
 
 func (c *stoppedCloud) handler(t *testing.T) http.Handler {
+	const tokenPrefix = "fixture-iam-token-sleep-"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		c.mu.Lock()
@@ -127,7 +128,7 @@ func (c *stoppedCloud) handler(t *testing.T) http.Handler {
 			c.exchanges++
 			n := c.exchanges
 			c.mu.Unlock()
-			_, _ = io.WriteString(w, `{"access_token":"tok-`+strconv.Itoa(n)+`","expires_in":3600}`)
+			_, _ = io.WriteString(w, `{"access_token":"`+tokenPrefix+strconv.Itoa(n)+`","expires_in":3600}`)
 			return
 		}
 		if c.polls == 0 {
@@ -152,7 +153,7 @@ func (c *stoppedCloud) handler(t *testing.T) http.Handler {
 			_, _ = io.WriteString(w, `{"id":"op-1","done":true,"status":"DONE"}`)
 			return
 		}
-		refused := c.refuse && r.Header.Get("Authorization") == "Bearer tok-1"
+		refused := c.refuse && r.Header.Get("Authorization") == "Bearer "+tokenPrefix+"1"
 		c.mu.Unlock()
 		if refused {
 			w.WriteHeader(http.StatusUnauthorized)

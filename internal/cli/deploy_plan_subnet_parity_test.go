@@ -139,7 +139,7 @@ func TestDeployPlan_NoSubnetInZone_ParityRUENMCP(t *testing.T) {
 		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/auth/token"):
-			return jsonResp(http.StatusOK, `{"access_token":"tok","expires_in":3600}`), nil
+			return jsonResp(http.StatusOK, `{"access_token":"fixture-iam-token-subnet-plan","expires_in":3600}`), nil
 		case r.URL.Path == "/api/v1/availability-zones":
 			return jsonResp(http.StatusOK, `{"items":[{"id":"`+pvZone+`","name":"ru.AZ-1"}]}`), nil
 		case r.URL.Path == "/api/v1/flavors":
