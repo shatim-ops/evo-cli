@@ -403,30 +403,42 @@ import sys
 from unittest.mock import patch
 
 probe = runpy.run_path(sys.argv[1])
-url = "https://app.containers.cloud.ru"
+url = "https://app.containerapps.ru"
+legacy = "https://app.containers.cloud.ru"
 with patch("socket.getaddrinfo") as lookup, patch("subprocess.run") as request:
-    for invalid in ("http://app.containers.cloud.ru", url + "/tail", url + ":8443",
-                    "https://169.254.169.254", url + "@other.example", "bad'host"):
+    for invalid in ("https://containerapps.ru", "https://containers.cloud.ru",
+                    "http://app.containerapps.ru", url + "/tail", url + ":8443",
+                    url + "@evil.example", "https://evilcontainerapps.ru",
+                    "http://app.containers.cloud.ru", legacy + "/tail", legacy + ":8443",
+                    "https://169.254.169.254", legacy + "@other.example", "bad'host"):
         try:
             probe["container_status"](invalid, "page")
         except ValueError:
             continue
-        raise AssertionError("invalid ingress accepted")
+        raise AssertionError(f"invalid ingress accepted: {invalid}")
     lookup.assert_not_called()
-    for ip in ("127.0.0.1", "169.254.169.254", "10.0.0.1"):
-        lookup.return_value = [(None, None, None, "", (ip, 443))]
-        try:
-            probe["container_status"](url, "page")
-        except ValueError:
-            continue
-        raise AssertionError("unsafe DNS answer accepted")
+    for origin in (url, legacy):
+        for ip in ("127.0.0.1", "169.254.169.254", "10.0.0.1"):
+            lookup.return_value = [(None, None, None, "", (ip, 443))]
+            try:
+                probe["container_status"](origin, "page")
+            except ValueError:
+                continue
+            raise AssertionError(f"unsafe DNS answer accepted: {ip}")
     request.assert_not_called()
     lookup.return_value = [(None, None, None, "", ("203.0.113.1", 443))]
-    probe["container_status"](url, "page")
-    args = request.call_args.args[0]
-    assert args[1] == "--disable" and args[args.index("--noproxy") + 1] == "*"
-    assert args[args.index("--resolve") + 1] == "app.containers.cloud.ru:443:203.0.113.1"
-    assert args[args.index("--max-redirs") + 1] == "0" and args[-1] == url + "/"
+    for origin, host in ((legacy, "app.containers.cloud.ru"),
+                         (url, "app.containerapps.ru"),
+                         ("app.containerapps.ru", "app.containerapps.ru"),
+                         ("https://App-1.ContainerApps.RU/", "app-1.containerapps.ru")):
+        request.reset_mock()
+        probe["container_status"](origin, "page")
+        request.assert_called_once()
+        args = request.call_args.args[0]
+        assert args[1] == "--disable" and args[args.index("--noproxy") + 1] == "*"
+        assert args[args.index("--proto") + 1] == "=https"
+        assert args[args.index("--resolve") + 1] == f"{host}:443:203.0.113.1"
+        assert args[args.index("--max-redirs") + 1] == "0" and args[-1] == f"https://{host}/"
 
 for value in ("postgres://me@169.254.169.254/db", "host=127.0.0.1", "host=bad'quote",
               "postgres://me@bad'host/db", "2130706433", "host=::1"):

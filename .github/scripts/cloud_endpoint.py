@@ -61,10 +61,13 @@ def pg_host(connection):
 
 def container_status(url, output):
     # Container Apps returns a bare host or an HTTPS origin for publicUri.
-    match = re.fullmatch(rf"(?:https://)?((?:{LABEL}\.)+containers\.cloud\.ru)/?", url, re.ASCII)
+    match = re.fullmatch(
+        rf"(?:https://)?((?:{LABEL}\.)+(?:containerapps\.ru|containers\.cloud\.ru))/?",
+        url, re.ASCII | re.IGNORECASE,
+    )
     if not match:
         raise ValueError("invalid ingress")
-    host = hostname(match[1])
+    host = hostname(match[1]).lower()
     ip = resolved(host, 443)
     subprocess.run(
         ["curl", "--disable", "--silent", "--noproxy", "*", "--proto", "=https",
